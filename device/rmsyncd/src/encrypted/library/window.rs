@@ -520,11 +520,29 @@ impl Directory {
             key: key.key.clone(),
             from: Some(key.revision.clone()),
         };
+        let path = self.path.join(&key.library);
+        let prior = if ready {
+            // A completed transfer is explicit new input.
+            None
+        } else {
+            FailedOpen::prior(self.failed_open.get(doc), Some(key), &path)?
+        };
+        self.failed_open.remove(doc);
         let (mut log, remote) = tokio::task::block_in_place(|| {
             enrollment.journal(&self.path, Home::Library(&self.home), Some(sync))
+        })
+        .inspect_err(|error| {
+            if let Some(failed) = FailedOpen::new(Some(key), &path, error, prior) {
+                self.failed_open.insert(doc.clone(), failed);
+            }
         })?;
         if !ready {
-            return Err(self.bootstrap_book(doc, log, remote.ok_or_else(invalid)?, &key.revision));
+            return Err(self.bootstrap_book(
+                entry,
+                log,
+                remote.ok_or_else(invalid)?,
+                &key.revision,
+            ));
         }
         verify(self, &mut log)
     }

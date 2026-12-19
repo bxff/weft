@@ -21,6 +21,9 @@ pub(super) struct Pending {
     stock_files: Files,
     #[serde(skip)]
     stock_failure: Option<worker::Failure>,
+    // Pending owns a fixed key and has no registered revision yet.
+    #[serde(skip)]
+    failed_open: Option<FailedOpen>,
     #[serde(skip)]
     checked: Option<Checked>,
     #[serde(skip)]
@@ -229,6 +232,7 @@ impl Pending {
             stock: store.stock_owns_index,
             stock_files: Files::new(),
             stock_failure: None,
+            failed_open: None,
             checked: None,
             upload: None,
             log: None,
@@ -248,6 +252,7 @@ impl Pending {
         self.log = None;
         self.stock_files.clear();
         self.stock_failure = None;
+        self.failed_open = None;
         self.checked = None;
     }
 
@@ -637,6 +642,26 @@ impl Directory {
             let writer = stock
                 .map(|_| relay::Relay::book_writer(&self.relay.writer, &pending.library, true));
             if pending.log.is_none() {
+                // This reads the journal, not the PDF or EPUB. A journal
+                // error cannot establish that the source is oversized.
+                let mut failed = || {
+                    if pending.stock || !registered.contains(&doc.to_ascii_lowercase()) {
+                        skipped.insert(doc.clone(), false);
+                    }
+                };
+                // Pending keys are local and outside directory decoding.
+                // Only touch a scope path after validating its component.
+                if pending.library.len() != 32
+                    || !pending.library.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    failed();
+                    continue;
+                }
+                let path = self.path.join(&pending.library);
+                let Ok(prior) = FailedOpen::prior(pending.failed_open.as_ref(), None, &path) else {
+                    failed();
+                    continue;
+                };
                 let enrollment = Enrollment {
                     document: doc.clone(),
                     library: pending.library.clone(),
@@ -651,11 +676,17 @@ impl Directory {
                     writer.as_deref(),
                 ) {
                     Ok(book) => {
+                        pending.failed_open = None;
                         pending.log = Some(book.journal.clone());
                         // Capture locally until the directory and first save commit together.
                         pending.task = Some(start(book, state, registry, true));
                     }
-                    Err(e) => eprintln!("Encrypted capture pending: {}", e.kind()),
+                    Err(e) => {
+                        pending.failed_open = FailedOpen::new(None, &path, &e, prior);
+                        failed();
+                        eprintln!("Encrypted capture pending: {}", e.kind());
+                        continue;
+                    }
                 }
             }
             if let (Some(writer), Some(active)) = (writer, stock) {
