@@ -18,6 +18,7 @@ use std::{
 
 mod capture;
 mod delivery;
+mod recovery;
 pub(crate) mod storage;
 #[cfg(feature = "relay")]
 pub use capture::SiblingCapture;
@@ -147,6 +148,9 @@ pub struct Journal {
     checked_pages: std::cell::RefCell<BTreeMap<String, bool>>,
     uncertain: bool,
     disagreement: bool,
+    // Until re-open, old physical observations without their authenticated
+    // translation may be retained but must not replace a signed page.
+    unverified_v2: BTreeMap<String, BTreeSet<String>>,
     pending_keys: std::sync::OnceLock<BTreeSet<String>>,
 }
 
@@ -233,12 +237,15 @@ impl Journal {
             checked_pages: Default::default(),
             uncertain: false,
             disagreement,
+            unverified_v2: BTreeMap::new(),
             pending_keys: Default::default(),
         };
         if !journal.state.imported {
             crate::legacy::disk::import(&mut journal)?;
             journal.state.imported = true;
             journal.commit()?;
+        } else {
+            journal.recover_v2_views()?;
         }
         journal.check_root()?;
         Ok(journal)
@@ -428,16 +435,9 @@ impl Journal {
                 // Keep public legacy pins independent of local observations.
                 current.id = capture::observation(&install.writer, &install.installed);
                 for (key, (raw, aliases)) in files {
-                    current.files.insert(
-                        key.clone(),
-                        Value::Legacy(
-                            self.physical_chunks(&key, &raw)?,
-                            self.physical_chunks(
-                                &format!("revivals/{key}"),
-                                &postcard::to_allocvec(&aliases).map_err(io::Error::other)?,
-                            )?,
-                        ),
-                    );
+                    current
+                        .files
+                        .insert(key.clone(), self.legacy_value(&key, &raw, &aliases)?);
                 }
             }
             let pending = install
@@ -608,9 +608,10 @@ impl Journal {
     }
 
     pub fn unpublished(&self, writer: &str) -> bool {
-        self.state.copies.get(writer).is_some_and(|c| {
-            !c.stale.is_empty() || c.latest.as_deref().is_some_and(|id| !self.is_confirmed(id))
-        })
+        self.unverified_v2.contains_key(writer)
+            || self.state.copies.get(writer).is_some_and(|c| {
+                !c.stale.is_empty() || c.latest.as_deref().is_some_and(|id| !self.is_confirmed(id))
+            })
     }
 
     pub fn inventory(&self) -> Inventory {
@@ -635,6 +636,7 @@ impl Journal {
 
     pub fn pending_keys(&self) -> BTreeSet<String> {
         let mut keys = self.unresolved();
+        keys.extend(self.unverified_v2.values().flatten().cloned());
         for copy in self.state.copies.values() {
             keys.extend(copy.stale.iter().cloned());
         }
@@ -642,7 +644,8 @@ impl Journal {
     }
 
     fn unresolved(&self) -> BTreeSet<String> {
-        self.pending_keys
+        let mut keys = self
+            .pending_keys
             .get_or_init(|| {
                 let mut pending = self.log.pending().into_iter().collect::<BTreeSet<_>>();
                 let active = self.log.keys("").unwrap_or_default();
@@ -664,7 +667,18 @@ impl Journal {
                 }
                 pending
             })
-            .clone()
+            .clone();
+        // A physical override can outlive its signed predecessor. Do not
+        // release an unrecognized file just because the source is local.
+        if let Some((key, true)) = self.log.local_marker() {
+            if self.state.copies.values().any(|copy| {
+                matches!(copy.view.files.get(key), Some(value) if !matches!(value, Value::Missing))
+                    && self.local_metadata_key(&copy.view.id).ok().flatten() != Some(key)
+            }) {
+                keys.insert(key.into());
+            }
+        }
+        keys
     }
 
     pub fn has_pin_packets(&self, pins: &crate::Pins) -> bool {

@@ -1017,16 +1017,52 @@ impl Log {
             .is_none_or(|p| p.visible(Some(observed)))
     }
 
+    // A newly observed format marker from an older peer must not mask
+    // an unknown file at the same path. Inspect the original assignments,
+    // leaving the signed file winner and its state hash unchanged.
+    pub(crate) fn local_marker(&self) -> Option<(&str, bool)> {
+        use delta::{Cached, File};
+        self.paths
+            .range("native/".to_owned()..)
+            .next()
+            .filter(|(k, _)| k.starts_with("native/"))?;
+        let Cached::File(File::Inline(raw)) = self.view("document", None).ok()? else {
+            return None;
+        };
+        let doc = std::str::from_utf8(&raw).ok()?;
+        let digest = Vault::id(format!("{doc}.local").as_bytes());
+        let (key, path) = self.paths.get_key_value(&format!("native/{digest}"))?;
+        let prefix = self.base(key).map(|value| match value {
+            Cached::File(File::Inline(bytes)) => Some(bytes.as_slice()),
+            _ => None,
+        });
+        let entries = path
+            .values()
+            .filter(|v| v.visible(None))
+            .map(|v| match &v.data {
+                Change::File(File::Inline(bytes)) => Some(bytes.as_slice()),
+                _ => None,
+            });
+        Some((
+            key,
+            crate::catalogue::local_markers(key, doc, prefix.into_iter().chain(entries)),
+        ))
+    }
+
     pub fn pending(&self) -> Vec<String> {
         // A missing or conflicting sheet map can prevent resolving the
         // keys themselves. Keep that condition visible to the caller.
         let Ok(keys) = self.keys("") else {
             return vec!["content".into()];
         };
+        let local = self.local_marker();
         keys.into_iter()
             .filter(|k| {
-                k.starts_with("native/")
-                    || matches!(self.view(k, None), Err(_) | Ok(delta::Cached::Opaque(_)))
+                if k.starts_with("native/") {
+                    local != Some((k.as_str(), true))
+                } else {
+                    matches!(self.view(k, None), Err(_) | Ok(delta::Cached::Opaque(_)))
+                }
             })
             .collect()
     }

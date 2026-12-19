@@ -116,7 +116,7 @@ fn deliveries(history: &History, paths: Vec<PathBuf>) -> io::Result<Vec<Install>
     Ok(installs)
 }
 
-pub(crate) fn import(journal: &mut Journal) -> io::Result<()> {
+fn archive(journal: &Journal) -> io::Result<Option<(Importer, Vec<Install>)>> {
     let root = journal.root().to_owned();
     let vault = journal.log().vault();
     let mut paths = fs::read_dir(&root)?
@@ -200,7 +200,7 @@ pub(crate) fn import(journal: &mut Journal) -> io::Result<()> {
         }
     }
     if packets.is_empty() && receipts.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     // The old .pending-frontier cache cannot confirm a v3 save. Authenticate
     // every packet in order, including the local suffix it did not cover.
@@ -216,9 +216,59 @@ pub(crate) fn import(journal: &mut Journal) -> io::Result<()> {
     }
     let installs = deliveries(history, receipts)?;
     let rotations = history.rotations;
-    journal.begin_import(rotations as u32)?;
     importer.original.vault.keys.truncate(rotations + 1);
+    Ok(Some((importer, installs)))
+}
+
+pub(crate) fn import(journal: &mut Journal) -> io::Result<()> {
+    let Some((importer, installs)) = archive(journal)? else {
+        return Ok(());
+    };
+    journal.begin_import(importer.original.rotations as u32)?;
     journal.import_history(importer, installs)
+}
+
+// Only a copy installed by the local v2 writer needs its old physical
+// spelling. A remote import on a freshly paired v3 writer is unrelated.
+pub(crate) fn converted_writer(vault: &Vault, writer: &str) -> String {
+    let branch = derive(vault, "branch", writer.as_bytes());
+    log::writer(&derive(vault, "writer", &branch))
+}
+
+pub(crate) fn recover(
+    journal: &Journal,
+    expected: &BTreeMap<String, String>,
+) -> io::Result<InstalledPages> {
+    let (importer, installs) = archive(journal)?.ok_or_else(invalid)?;
+    for (writer, pin) in expected {
+        if !installs.iter().any(|install| {
+            install.writer == *writer
+                && install.installed == *pin
+                && Some(install.first.as_str()) == journal.attached(writer)
+        }) {
+            return Err(invalid());
+        }
+    }
+    // Never publish the reconstruction. Every logical save must already
+    // match the authenticated v3 log, even across a key rotation.
+    let mut pages: InstalledPages = expected
+        .values()
+        .map(|id| (id.clone(), BTreeMap::new()))
+        .collect();
+    importer
+        .finish_installed(
+            0,
+            |package| {
+                journal
+                    .log()
+                    .legacy_pin(&package.save.commitment)
+                    .ok_or(INVALID)?;
+                Ok(())
+            },
+            &mut pages,
+        )
+        .map_err(io::Error::other)?;
+    Ok(pages)
 }
 
 /// Offline exports include routing. Check the encrypted originals agree

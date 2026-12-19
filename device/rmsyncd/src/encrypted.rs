@@ -881,7 +881,11 @@ fn native_keys<'a>(
         if opaque::opaque(key) {
             let document = log.read(tip, "document")?.ok_or_else(invalid)?;
             let doc = std::str::from_utf8(&document).map_err(|_| invalid())?;
-            opaque::validate(key, doc, &log.read(tip, key)?.ok_or_else(invalid)?)?;
+            let data = log.read(tip, key)?.ok_or_else(invalid)?;
+            opaque::validate(key, doc, &data)?;
+            if weft_revisions::catalogue::local_metadata(key, &data, doc) {
+                continue;
+            }
         }
         if private_file(key) {
             log.read(tip, key)?;
@@ -928,6 +932,9 @@ fn inventory(store: &crate::store::Store, doc: &str) -> io::Result<Files> {
 fn scan_pages(mut files: Files, store: &crate::store::Store, doc: &str) -> io::Result<Files> {
     let root = &store.xochitl_dir;
     for path in store.extra_paths(doc)? {
+        if opaque::local_metadata(root, doc, &path)? {
+            continue;
+        }
         opaque::include(&mut files, root, doc, path)?;
     }
     let folder = root.join(doc);
