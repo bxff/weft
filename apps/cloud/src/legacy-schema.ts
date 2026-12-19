@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 
-// Revision deletion updates the meter, so remove the meter last.
+// Offline inventory of accepted, encrypted-only SQLite installations.
 export const billingTables = ["creem_checkouts", "creem_subscriptions", "creem_invoice_reversals"] as const;
 export const accountTables = ["device_tokens", "api_keys", "encrypted_revisions", "sync_window", "library_access", "encrypted_covers", "user_quotas", ...billingTables, "user_usage"] as const;
 const required = [...accountTables.filter(name => name !== "sync_window" && name !== "library_access" && name !== "encrypted_covers" && !name.startsWith("creem_")), "config"];
@@ -20,7 +20,7 @@ const emptyTables = new Set([
   "page_native_ink_origin_bases", "page_native_ink_origins",
 ]);
 
-export function checkAccountTables(db: Database, initializing = false) {
+export function checkAccountTables(db: Database) {
   const tables = db.query<{ name: string }, []>(
     "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'",
   ).all().map(({ name }) => name);
@@ -36,7 +36,7 @@ export function checkAccountTables(db: Database, initializing = false) {
       throw new Error("Unexpected unencrypted data or external files. Use the previous release and offline migration.");
     }
   }
-  if (!initializing && required.some(name => !tables.includes(name))) {
+  if (required.some(name => !tables.includes(name))) {
     throw new Error("Relay schema changed; review account purge inventory");
   }
   return accountTables.filter(table => tables.includes(table));

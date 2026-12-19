@@ -4,14 +4,14 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "start": "bun src/server.ts",
-    "test": "bun test"
+    "start": "bun --no-env-file src/server.ts",
+    "test": "bun test --timeout 180000"
   },
   "dependencies": {
     "@clerk/backend": "^3.2.0",
     "negotiator": "1.0.0"
   },
-  "description": "Bun and SQLite relay for encrypted notebook history.",
+  "description": "Bun and PostgreSQL 18 relay for encrypted notebook history.",
   "devDependencies": {
     "@types/bun": "1.3.14",
     "@types/negotiator": "0.6.4"

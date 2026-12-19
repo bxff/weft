@@ -1,0 +1,222 @@
+import type { SQL } from "bun";
+import {
+  check, checkpoint, CHUNK, fail, fields, isId, isStream, prepare, privateHeaders, requested, sha,
+} from "./pack-codec";
+import {
+  authority, commit, commitStreams, getObject, inventory, inventoryTag, type PackContext, publishCheckpoint, read, stage,
+} from "./pack-store";
+import { readBytes, readJson } from "./request";
+
+export { isStream };
+export { containsSave, exportPacks, initializePacks, inventoryTag, inventoryTags, type PackContext, pruneStaged, streamProof } from "./pack-store";
+
+const json = (value: unknown) => Response.json(value, { headers: privateHeaders });
+const denied = () => fail(403, "Access denied");
+const owner = (ctx: PackContext) => ctx.owner && (ctx.via === "clerk" || ctx.via === "selfhost");
+
+export async function appendPack(tx: SQL, ctx: PackContext,
+  admit: (delta: number, scope: string, staging?: boolean, smallEdits?: boolean) => Promise<void>,
+  generation: number, stream: string, entries: unknown) {
+  const batch = prepare(stream, entries);
+  return commit(tx, ctx, admit, stream, await authority(tx, ctx, stream, generation, true), batch, false);
+}
+
+export async function handlePacks(req: Request, ctx: PackContext): Promise<Response | undefined> {
+  const url = new URL(req.url);
+  if (url.pathname === "/api/encrypted/v3/commit") {
+    if (!owner(ctx) && ctx.via !== "apikey") denied();
+    if (req.method !== "POST") fail(405, "Method not allowed");
+    check(!url.search && !req.headers.has("x-weft-directory") && !req.headers.has("if-match"),
+      "Use per-stream inventory tags");
+    const { items } = fields(await readJson(req, 8 << 20), "items");
+    check(Array.isArray(items) && items.length && items.length <= 128);
+    const seen = new Set<string>();
+    const writes = items.map(item => {
+      const { stream, save, tag } = fields(item, "stream save tag");
+      check(isStream(stream) && !seen.has(stream) && (tag === null || isId(tag)));
+      seen.add(stream);
+      return { stream, tag, entry: prepare(stream, [save])[0]! };
+    });
+    await ctx.transaction(true, (tx, admit, generation) => commitStreams(tx, ctx, admit, generation, writes));
+    for (const stream of seen) notifyChanges(ctx.user, stream);
+    return json({ ok: true });
+  }
+  const match = /^\/api\/encrypted\/v3\/([^/]+)\/(inventory|events|read|append|replace|checkpoints|agreement|objects\/[^/]+)$/.exec(url.pathname);
+  if (!match) return;
+  const [, stream, op] = match;
+  check(isStream(stream) && op && !url.search, "Invalid encrypted route");
+  if (ctx.via === "share" && ctx.allowedStream !== stream) denied();
+
+  const get = req.method === "GET";
+  const post = req.method === "POST";
+  const view = <T>(fn: (tx: SQL, state: {generation: number; revision: number}) => Promise<T>) =>
+    ctx.transaction(false, async (tx, _, generation) =>
+      fn(tx, await authority(tx, ctx, stream, generation)), stream);
+  if (op === "inventory" && get) {
+    return view(async (tx, { generation }) => json({ generation, ...await inventory(tx, ctx.user, stream) }));
+  }
+  if (op === "events" && get) {
+    return events(req.signal, ctx.user, stream, () => view(async (_, state) => state.revision));
+  }
+  if (op === "agreement" && post) {
+    if (ctx.via === "share" || !owner(ctx) && !["device", "apikey"].includes(ctx.via)) denied();
+    const { writer, generation, tag, sealed } = fields(await readJson(req, 2048), "writer generation tag sealed");
+    check(isId(writer) && isId(tag) && Number.isSafeInteger(generation) && typeof sealed === "string"
+      && /^(?:[0-9a-f]{2}){41,512}$/.test(sealed));
+    const user = ctx.user;
+    return ctx.transaction(true, async (tx, _, current) => {
+      // Never create a stream or advance its revision for a comparison.
+      const [row] = await tx`SELECT shared, encode(tag, 'hex') AS tag FROM pack_streams
+        WHERE user_id=${user} AND stream=${stream} FOR UPDATE`;
+      if (!row || row.shared || !row.tag) denied();
+      if (generation !== current || tag !== row.tag) fail(409, "Different selection");
+      await tx`DELETE FROM pack_agreements WHERE user_id=${user} AND stream=${stream}
+        AND (tag <> ${tag} OR generation <> ${current})`;
+      const peers = await tx`SELECT writer, generation::float8 AS generation, tag, encode(sealed,'hex') AS sealed
+        FROM pack_agreements WHERE user_id=${user} AND stream=${stream} AND writer <> ${writer}
+        ORDER BY seen_at DESC,writer LIMIT 4`;
+      if (peers.length === 4) await tx`DELETE FROM pack_agreements WHERE user_id=${user}
+        AND stream=${stream} AND writer=${peers[3].writer}`;
+      await tx`INSERT INTO pack_agreements(user_id,stream,writer,generation,tag,sealed)
+        VALUES(${user},${stream},${writer},${current},${tag},decode(${sealed},'hex'))
+        ON CONFLICT(user_id,stream,writer) DO UPDATE SET sealed=excluded.sealed,seen_at=clock_timestamp()`;
+      return json({ peers });
+    },stream);
+  }
+  if (op === "read" && post) {
+    const { want, headers } = fields(await readJson(req, 1 << 20), "want headers");
+    check(headers === undefined || typeof headers === "boolean");
+    const ranges = requested(want);
+    return view(async tx => json(await read(tx, ctx.user, stream, ranges, !!headers)));
+  }
+  if (op.startsWith("objects/")) {
+    const id = op.slice(8);
+    check(isId(id));
+    if (get) {
+      const bytes = await view(tx => getObject(tx, ctx.user, stream, id));
+      return new Response(new Uint8Array(bytes), { headers: { ...privateHeaders, "content-type": "application/octet-stream" } });
+    }
+    if (req.method === "PUT") {
+      const data = await readBytes(req, CHUNK);
+      check(data.length && sha(data) === id, "Invalid object digest");
+      await ctx.transaction(true, async (tx, admit, current) => {
+        const { generation } = await authority(tx, ctx, stream, current, true);
+        await stage(tx, ctx.user, stream, generation, admit, id, data);
+      }, stream);
+      return json({ ok: true });
+    }
+  }
+  if (op === "checkpoints" && post) {
+    if (!owner(ctx) && ctx.via !== "device") denied();
+    const publication = checkpoint(stream, await readJson(req, 512 << 10));
+    await ctx.transaction(true, async (tx, admit, current) => {
+      const { generation } = await authority(tx, ctx, stream, current, true);
+      await publishCheckpoint(tx, ctx.user, stream, generation, admit, publication);
+    }, stream);
+    return json({ ok: true });
+  }
+  if ((op === "append" || op === "replace") && post) {
+    const replace = op === "replace";
+    if (replace && !owner(ctx)) denied();
+    const { saves } = fields(await readJson(req, 8 << 20), "saves");
+    const batch = prepare(stream, saves, replace);
+    const guard = req.headers.get("if-match");
+    await ctx.transaction(true, async (tx, admit, generation) => {
+      const state = await authority(tx, ctx, stream, generation, true);
+      if (guard !== null && guard !== await inventoryTag(tx, ctx.user, stream)) fail(412, "History changed");
+      await commit(tx, ctx, admit, stream, state, batch, replace);
+    }, stream);
+    notifyChanges(ctx.user, stream);
+    return json({ ok: true });
+  }
+  fail(405, "Method not allowed");
+}
+
+type Listener = { stream: string; wake: () => void };
+const listeners = new Map<string, Set<Listener>>();
+let total = 0;
+
+// Notify only after the enclosing transaction commits. A wake-up is local
+// and carries no data. Each connection must recheck its own authority before
+// reporting a change. The database revision covers other processes too.
+export function notifyChanges(user: string, stream?: string) {
+  for (const listener of listeners.get(user) ?? []) {
+    if (!stream || stream === listener.stream) listener.wake();
+  }
+}
+
+async function events(signal: AbortSignal, user: string, stream: string, current: () => Promise<number>) {
+  let revision = await current();
+  if (signal.aborted) return new Response(null, { status: 204 });
+  const group = listeners.get(user) ?? new Set<Listener>();
+  if (total >= 1024 || group.size >= 16) fail(429, "Too many event subscriptions");
+  let stop: () => void, cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      let timer: ReturnType<typeof setTimeout>;
+      let done = false, busy = false, dirty = false;
+      let last = performance.now();
+      const listener = {
+        stream,
+        wake() {
+          if (done || dirty) return;
+          dirty = true;
+          if (!busy) schedule(25);
+        },
+      };
+      function schedule(ms: number) {
+        clearTimeout(timer);
+        timer = setTimeout(checkRevision, ms);
+      }
+      async function checkRevision() {
+        if (done) return;
+        if (!controller.desiredSize) {
+          // Never hold a connection or accumulate events for a slow reader.
+          if (performance.now() - last >= 30_000) stop();
+          else schedule(1000);
+          return;
+        }
+        busy = true;
+        dirty = false;
+        let changed = false;
+        try {
+          const next = await current();
+          if (done) return;
+          changed = next !== revision;
+          if (changed || performance.now() - last >= 9500) {
+            controller.enqueue(Buffer.from(changed ? "data: changed\n\n" : ": keepalive\n\n"));
+            revision = next;
+            last = performance.now();
+          }
+        } catch {
+          stop();
+        } finally {
+          busy = false;
+          // Coalesce a burst, then sample once more to close the write race.
+          // Idle clients need a heartbeat and a cross-process check only.
+          if (!done) schedule(dirty ? 25 : changed ? 1000 : 10_000);
+        }
+      }
+      stop = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        signal.removeEventListener("abort", stop);
+        group.delete(listener);
+        total--;
+        if (!group.size) listeners.delete(user);
+        if (!cancelled) controller.close();
+      };
+      group.add(listener);
+      listeners.set(user, group);
+      total++;
+      signal.addEventListener("abort", stop, { once: true });
+      controller.enqueue(Buffer.from(": connected\n\n"));
+      schedule(1000);
+    },
+    cancel() { cancelled = true; stop(); },
+  });
+  return new Response(body, {
+    headers: { ...privateHeaders, "content-type": "text/event-stream", "x-accel-buffering": "no" },
+  });
+}

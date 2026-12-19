@@ -56,7 +56,8 @@ cat > "$scratch/bin/cat" <<'MOCK'
 #!/bin/bash
 case "${1:-}" in
     /proc/999/environ)
-        printf 'CLOUD_DB=%s\0WEFT_BACKUP_DIR=%s\0%s\0' "$WEFT_TEST_DB" "$HOME/weft/backups" "${WEFT_TEST_EXTRA:-}" ;;
+        printf 'WEFT_DATABASE_URL=%s\0WEFT_PG_STORAGE_PATH=%s\0WEFT_BACKUP_DIR=%s\0%s\0' \
+            "${WEFT_TEST_URL:-postgres://weft@localhost/relay?host=/run/postgresql}" "$WEFT_TEST_DB" "$HOME/weft/backups" "${WEFT_TEST_EXTRA:-}" ;;
     /proc/999/cmdline)
         printf '%s\0' bun src/server.ts ;;
     *) exec /bin/cat "$@" ;;
@@ -88,7 +89,7 @@ if [[ "${WEFT_TEST_FAIL_HEALTH:-}" == 1 ]] &&
         grep -Fq 'tested relay' "$HOME/weft/src/apps/cloud/src/server.ts"; then
     exit 1
 fi
-printf '{"daemon":"weft-cloud","authMode":"clerk","encryptedOnly":%s}\n' "${WEFT_TEST_ENCRYPTED:-true}"
+printf '{"daemon":"weft-cloud","authMode":"clerk","encryptedOnly":%s,"protocol":%s}\n' "${WEFT_TEST_ENCRYPTED:-true}" "${WEFT_TEST_PROTOCOL:-3}"
 MOCK
 cat > "$scratch/bin/timeout" <<'MOCK'
 #!/bin/bash
@@ -132,7 +133,8 @@ prepare() {
     printf 'existing database\n' > "$WEFT_TEST_HOME/weft/production.db"
     printf 'existing tablet binary\n' > "$WEFT_TEST_HOME/weft/releases/rmsyncd"
     printf 'existing tablet binary armv7\n' > "$WEFT_TEST_HOME/weft/releases/rmsyncd-armv7"
-    export WEFT_TEST_DB="$WEFT_TEST_HOME/weft/production.db"
+    export WEFT_TEST_DB="$WEFT_TEST_HOME/weft/cluster"
+    mkdir -p "$WEFT_TEST_DB"
     : > "$WEFT_TEST_LOG"
     /bin/cat > "$WEFT_TEST_HOME/.bun/bin/bun" <<'MOCK'
 #!/bin/bash
@@ -205,7 +207,20 @@ export WEFT_VPS=weft-mock-manual
 export RSYNC_RSH=ssh
 
 for script in scripts/deploy-vps-ci.sh scripts/deploy-vps.sh; do
-    for key in WEFT_SYNC_WINDOW_RESTORE WEFT_DELETION_LEDGER_PATH WEFT_LIBRARY_UPGRADE_DIR; do
+    for key in CLOUD_DB WEFT_LIBRARY_UPGRADE_DIR WEFT_SYNC_WINDOW_RESTORE WEFT_SYNC_WINDOW_REFRESH; do
+        prepare
+        WEFT_TEST_EXTRA="$key=obsolete" bash "$script" > "$scratch/unsafe" 2>&1 && exit 1
+        grep -Fq 'obsolete SQLite settings' "$scratch/unsafe"
+        if grep -E -q '^installed|^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
+    done
+    prepare
+    WEFT_TEST_PROTOCOL=2 bash "$script" > "$scratch/unsafe" 2>&1 && exit 1
+    grep -Fq 'protocol 3' "$scratch/unsafe"
+    WEFT_TEST_URL="postgres://weft:never-print-this@localhost/relay?host=$WEFT_TEST_HOME/weft/src/socket" \
+        bash "$script" > "$scratch/unsafe" 2>&1 && exit 1
+    grep -Fq 'Move the PostgreSQL socket outside' "$scratch/unsafe"
+    if grep -Fq 'never-print-this' "$scratch/unsafe" || grep -E -q '^installed|^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
+    for key in WEFT_BACKUP_DIR WEFT_BACKUP_KEY_FILE WEFT_BACKUP_SCRATCH WEFT_DELETION_LEDGER_PATH WEFT_PREVIOUS_SQLITE_PATH WEFT_PG_DATA WEFT_PG_STORAGE_PATH; do
         prepare
         WEFT_TEST_EXTRA="$key=$WEFT_TEST_HOME/weft/src/data" bash "$script" > "$scratch/unsafe" 2>&1 && exit 1
         grep -Fq "Move $key outside" "$scratch/unsafe"

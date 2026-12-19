@@ -37,25 +37,86 @@ services:
       - uptime-kuma:/app/data
 
   # ---------------------------------------------------------------------------
-  # weft cloud store
+  # PostgreSQL 18, Unix socket only. No database port or password is
+  # published. Archive and key volumes stay distinct from the live cluster.
+  # ---------------------------------------------------------------------------
+  postgres:
+    build: &database-build
+      context: .
+      dockerfile: apps/cloud/Dockerfile
+      target: weft-postgres
+    restart: unless-stopped
+    environment:
+      <<: &backup-env
+        WEFT_BACKUP_DATABASE_URL: postgres://postgres@localhost/weft?host=/var/run/postgresql
+        WEFT_BACKUP_DIR: /archive
+        WEFT_BACKUP_KEY_FILE: /keys/recovery.key
+        WEFT_PG_SERVER_BIN: /usr/lib/postgresql/18/bin
+        WEFT_PG_CLIENT_BIN: /usr/lib/postgresql/18/bin
+      PGDATA: /var/lib/postgresql/18/docker
+      POSTGRES_DB: weft
+      POSTGRES_PASSWORD_FILE: /keys/init-password
+      POSTGRES_INITDB_ARGS: --auth-local=peer --auth-host=scram-sha-256
+    volumes:
+      - cloud-postgres:/var/lib/postgresql
+      - cloud-socket:/var/run/postgresql
+      - cloud-archive:/archive
+      - cloud-keys:/keys
+    command:
+      - postgres
+      - -c
+      - listen_addresses=
+      - -c
+      - summarize_wal=on
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_timeout=60
+      - -c
+      - archive_command=bun --no-env-file /app/apps/cloud/src/archive.ts push '%p' '%f'
+    healthcheck:
+      test: ["CMD-SHELL", "test \"$$(head -n 1 $$PGDATA/postmaster.pid)\" = 1 && pg_isready -q -U postgres -d weft"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  backup:
+    build: *database-build
+    user: postgres
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: *backup-env
+    entrypoint: ["bash", "/app/backup-loop.sh"]
+    volumes:
+      - cloud-socket:/var/run/postgresql:ro
+      - cloud-archive:/archive
+      - cloud-keys:/keys:ro
+
+  # ---------------------------------------------------------------------------
+  # The relay has no access to PostgreSQL superuser credentials or backup keys.
   # ---------------------------------------------------------------------------
   cloud:
     build:
-      # Repo root context so packages/* workspace deps resolve in the image.
       context: .
       dockerfile: apps/cloud/Dockerfile
-      # Older updaters reject unknown build options before stopping the relay.
       target: encrypted-relay
     restart: unless-stopped
-    # Loopback-only publish: the public path is Caddy (TLS). Keeping 8080 on
-    # 127.0.0.1 preserves local dev + ssh-tunnel access without exposing the
-    # plaintext port to the internet.
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backup:
+        condition: service_started
     ports:
       - "127.0.0.1:8080:8080"
     environment:
       PORT: "8080"
-      CLOUD_DB: /data/weft.db
-      # Configure one sign-in method. The relay rejects both together.
+      WEFT_DATABASE_URL: postgres://bun@localhost/weft?host=/var/run/postgresql
+      WEFT_PG_STORAGE_PATH: /storage
+      WEFT_PREVIOUS_SQLITE_PATH: /legacy/weft.db
+      WEFT_BACKUP_DIR: /archive
+      WEFT_LEGACY_IMPORT: ${WEFT_LEGACY_IMPORT:-1}
       CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
       WEFT_PASSWORD: ${WEFT_PASSWORD:-}
       WEFT_ADMIN_USERS: ${WEFT_ADMIN_USERS:-}
@@ -63,20 +124,20 @@ services:
       WEFT_ACCOUNT_PROVIDER_ISSUER: ${WEFT_ACCOUNT_PROVIDER_ISSUER:-}
       WEFT_QUOTA_CREATED_BYTES: ${WEFT_QUOTA_CREATED_BYTES:-1073741824}
       WEFT_CAPACITY_BYTES: ${WEFT_CAPACITY_BYTES:-0}
-    command:
-      - sh
-      - -ec
-      - |
-        if [ -z "$${CLERK_SECRET_KEY}" ] && [ -z "$${WEFT_PASSWORD}" ]; then
-          echo "Set CLERK_SECRET_KEY or WEFT_PASSWORD in .env" >&2
-          exit 1
-        fi
-        exec bun src/server.ts
     volumes:
-      - cloud-data:/data
+      - cloud-socket:/var/run/postgresql:ro
+      - cloud-postgres:/storage:ro
+      - cloud-archive:/archive:ro
+      # Keep the previous volume read-only. A prior relay blocks first use
+      # until its stopped, encrypted source has passed the offline import.
+      - cloud-data:/legacy:ro
 
 volumes:
   cloud-data:
+  cloud-postgres:
+  cloud-socket:
+  cloud-archive:
+  cloud-keys:
   uptime-kuma:
   caddy-data:
   caddy-config:

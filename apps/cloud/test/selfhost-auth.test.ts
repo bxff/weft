@@ -1,3 +1,6 @@
+import { identity, save } from "./pack-fixture";
+import { libraryId, feed } from "./relay-fixture";
+import { testDatabase } from "./postgres";
 /**
  * #29 self-host auth: the shared-password login path (WEFT_PASSWORD) — exchange
  * the password for an HS256 session JWT, which then authenticates API calls.
@@ -17,21 +20,23 @@ const PASSWORD = 'correct horse battery staple'
 let server: CloudServer
 let base: string
 
-beforeAll(() => {
+let database: Awaited<ReturnType<typeof testDatabase>>;
+beforeAll(async () => {
+  database = await testDatabase();
     process.env.WEFT_PASSWORD = PASSWORD
     delete process.env.CLERK_SECRET_KEY
     delete process.env.WEFT_JWT_SECRET
     process.env.HOST = '127.0.0.1'
     process.env.WEFT_BACKUP_DIR = root + '/backups'
-    server = startCloud({ port: 0, db: root + '/primary.db' })
+    server  = await startCloud({ port: 0, db: database.url })
     base = `http://127.0.0.1:${server.port}`
 })
 test('an embedded relay leaves the service backup directory alone', () => {
     expect(existsSync(root + '/backups')).toBe(false)
 })
-afterAll(() => {
-    server.stop()
-    server.store.close()
+afterAll(async () => {
+    await server.stop();
+  await database.close();
     rmSync(root, { recursive: true, force: true })
     for (const [key, value] of environment) {
         if (value === undefined) delete process.env[key]
@@ -48,7 +53,7 @@ test('the health probe advertises password (self-host) login mode', async () => 
 test('a listener keeps the auth mode it started with', async () => {
     delete process.env.WEFT_PASSWORD
     try {
-        const local = startCloud({ port: 0, testLocal: true })
+        const local = await startCloud({ db:database.url, port: 0, testLocal: true })
         try {
             process.env.WEFT_PASSWORD = PASSWORD
             const login = await fetch(`http://127.0.0.1:${local.port}/api/login`, {
@@ -56,8 +61,7 @@ test('a listener keeps the auth mode it started with', async () => {
             })
             expect(login.status).toBe(404)
         } finally {
-            local.stop()
-            local.store.close()
+            await local.stop();
         }
     } finally { process.env.WEFT_PASSWORD = PASSWORD }
 })
@@ -116,20 +120,16 @@ test('dev-token impersonation is refused when self-host auth is configured', asy
     expect(r.status).toBe(401)
 })
 
-test('an encrypted relay stays encrypted after a restart and restore', async () => {
-    const dir = mkdtempSync(tmpdir() + '/weft-')
-    const db = dir + '/encrypted'
-    const start = (db: string) => startCloud({ port: 0, db })
-    const stop = (s: CloudServer) => { s.stop(); s.store.close() }
+test('an encrypted relay stays encrypted after a PostgreSQL restart', async () => {
+    await using db = await testDatabase()
+    await expect(startCloud({ port: 0, db: ':memory:' })).rejects.toThrow('persistent database')
+    const initial = await startCloud({ port: 0, db: db.url })
+    const first = await initial.store.getOrCreateJwtSecret()
+    await initial.stop()
+    const restored = await startCloud({ port: 0, db: db.url })
+    expect(await restored.store.getOrCreateJwtSecret()).toBe(first)
     try {
-        expect(() => start(':memory:')).toThrow('persistent database')
-        stop(start(db))
-        const relay = start(db)
-        const backup = relay.store.backup(dir + '/backup')
-        stop(relay)
-        const restored = start(backup + '/weft.db')
         const origin = `http://127.0.0.1:${restored.port}`
-        try {
             const login = await fetch(origin + '/api/login', {
                 method: 'POST', body: JSON.stringify({ password: PASSWORD }),
             })
@@ -140,14 +140,13 @@ test('an encrypted relay stays encrypted after a restart and restore', async () 
             }
             const pair = await fetch(origin + '/api/pair/encrypted', { method: 'POST', headers })
             expect((await pair.json()).token).toStartWith('che_')
-        } finally { stop(restored) }
-    } finally { rmSync(dir, { recursive: true, force: true }) }
+    } finally { await restored.stop() }
 })
 
 test('a signed-in session can pair, list and revoke scoped credentials', async () => {
     const login = await fetch(base + '/api/login', { method: 'POST', body: JSON.stringify({ password: PASSWORD }) })
     const session = { authorization: 'Bearer ' + (await login.json()).token }
-    const path = '/api/encrypted/' + 'a'.repeat(32)
+    const path = '/api/encrypted/v3/' + 'a'.repeat(32) + '/inventory'
     const get = (url: string, headers: Record<string, string>) => fetch(base + url, { headers })
     for (const device of [true, false]) {
         const label = device ? 'tablet' : 'script'
@@ -187,5 +186,19 @@ test('retired routes stay unavailable even to a signed-in owner', async () => {
             expect(response.status).toBe(404)
         }
     }
-    expect(server.store.usageTotal('self')).toBe(0)
+    expect(await server.store.usageTotal('self')).toBe(0)
+})
+
+test('session bearer supports origin-less reports and atomic sync, never a supplied cross-origin mismatch', async () => {
+    const login = await fetch(base + '/api/login', {method:'POST', body:JSON.stringify({password:PASSWORD})})
+    const headers = {authorization:'Bearer ' + (await login.json()).token}
+    const url = base + '/api/encrypted/v3/commit'
+    const writer = identity()
+    const packet = save(writer, libraryId, 1)
+    const body = JSON.stringify({items:[{stream:libraryId,tag:null,save:packet}]})
+    expect((await fetch(url, {method:'POST',headers:{...headers,origin:'https://other.invalid'},body})).status).toBe(403)
+    expect((await fetch(url, {method:'POST',headers,body})).status).toBe(200)
+    expect((await fetch(base + feed + '/status', {headers})).status).toBe(200)
+    expect((await fetch(base + feed + '/status', {headers:{...headers,origin:'null'}})).status).toBe(403)
+    expect((await fetch(base + feed + '/checkpoints', {method:'POST',headers,body:'{}'})).status).toBe(400)
 })

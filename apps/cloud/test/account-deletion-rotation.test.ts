@@ -1,11 +1,13 @@
-import { feed, seedRevision } from "./revision-fixture";
+import { testDatabase } from "./postgres";
+import { copyFixture, feed, libraryId, recoverFixture, seed } from "./relay-fixture";
+import { tag } from "./pack-fixture";
 import { expect, spyOn, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { accountDeletionConfig } from "../src/account-deletion";
-import { provisionLedger, recordDeletion, restoreWithLedger, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
+import { provisionLedger, recordDeletion, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
 import { startCloud, type CloudServer } from "../src/server";
 import { CloudStore } from "../src/store";
 
@@ -29,10 +31,10 @@ function bearer(user: string, factorAge = 0) {
   return "Bearer " + data + "." + sign("RSA-SHA256", Buffer.from(data), privateKey).toString("base64url");
 }
 
-async function until(check: () => boolean) {
+async function until(check: () => boolean | Promise<boolean>) {
   const deadline = Date.now() + 4_000;
-  while (!check() && Date.now() < deadline) await Bun.sleep(10);
-  expect(check()).toBe(true);
+  while (!await check() && Date.now() < deadline) await Bun.sleep(10);
+  expect(await check()).toBe(true);
 }
 
 for (const outcome of ["same-instance", "wrong-instance", "wrong-issuer", "offline", "legacy-ledger", "configuration-rollback"] as const) {
@@ -41,7 +43,8 @@ for (const outcome of ["same-instance", "wrong-instance", "wrong-issuer", "offli
     const ledger = join(root, "ledger.sqlite");
     provisionLedger(ledger, deployment);
     mkdirSync(join(root, "source"));
-    const source = new CloudStore(join(root, "source", "relay.sqlite"));
+    await using pg = await testDatabase();
+    const source = await CloudStore.open(pg.url);
     const previous = { ...process.env };
     const env = {
       HOST: "127.0.0.1",
@@ -69,6 +72,7 @@ for (const outcome of ["same-instance", "wrong-instance", "wrong-issuer", "offli
     expect(old.providerTag === rotated.providerTag).toBe(!incompatible);
 
     let relay: CloudServer | undefined;
+    let archive: Awaited<ReturnType<typeof copyFixture>> | undefined;
     let relayAddress = "";
     let proofCalls = 0;
     let providerDeletes = 0;
@@ -102,20 +106,18 @@ for (const outcome of ["same-instance", "wrong-instance", "wrong-issuer", "offli
     }) as typeof fetch);
 
     try {
-      source["db"].run("INSERT INTO config (key,value) VALUES (?,?)", [RESTORE_LEDGER_KEY, deployment]);
+      await source.sql`INSERT INTO config VALUES (${RESTORE_LEDGER_KEY},${deployment})`;
       for (const user of [owner, peer]) {
-        seedRevision(source, user, 1);
+        await seed(source, user);
       }
-      const archive = source.backup(join(root, "archives"));
-      const generation = recordDeletion(ledger, deployment, owner, old.providerTag);
-      const restored = restoreWithLedger({
-        archive, finalDir: join(root, "restored"), ledger, deployment, minimumGeneration: generation,
-      });
+      archive = await copyFixture(pg.url,root);
+      recordDeletion(ledger, deployment, owner, old.providerTag);
+      const restored = await recoverFixture(archive,{...env,WEFT_DELETION_MIN_GENERATION:"1"});
       for (const [name, value] of Object.entries(env)) setEnv(name, value);
-      relay = startCloud({ port: 0, db: restored, testClerkJwtKey: key, testAccountDeletionRetryMs: 25 });
+      relay = await startCloud({ port: 0, db: restored, testClerkJwtKey: key, testAccountDeletionRetryMs: 25 });
       relayAddress = "http://127.0.0.1:" + relay.port;
 
-      const readFeed = (user: string) => fetch(relayAddress + feed, {
+      const readFeed = (user: string) => fetch(relayAddress + feed + "/inventory", {
         headers: { authorization: bearer(user) },
       });
       const requestDeletion = (factorAge = 0, user = owner) => fetch(relayAddress + "/api/account", {
@@ -127,7 +129,7 @@ for (const outcome of ["same-instance", "wrong-instance", "wrong-issuer", "offli
       expect((await readFeed(peer)).status).toBe(200);
 
       if (outcome === "same-instance") {
-        await until(() => !!relay?.store.manualDeletion(owner, rotated.providerTag)?.completed);
+        await until(async () => !!(await relay?.store.manualDeletion(owner, rotated.providerTag))?.completed);
         expect(providerDeletes).toBe(1);
         expect(await healthy()).toBe(true);
       } else {
@@ -137,15 +139,15 @@ for (const outcome of ["same-instance", "wrong-instance", "wrong-issuer", "offli
         expect((await requestDeletion(0, peer)).status).toBe(503);
         expect((await readFeed(peer)).status).toBe(200);
         expect(providerDeletes).toBe(0);
-        expect(relay.store.manualDeletion(owner, old.providerTag)?.completed).toBe(false);
+        expect((await relay.store.manualDeletion(owner, old.providerTag))?.completed).toBe(false);
         if (incompatible) expect(proofCalls).toBe(0);
       }
       expect((await requestDeletion(99)).status).toBe(403);
     } finally {
-      relay?.stop();
-      relay?.store.close();
+      await relay?.stop();
+      await archive?.close();
       mock.mockRestore();
-      source.close();
+      await source.close();
       for (const name of Object.keys(env)) setEnv(name, previous[name]);
       rmSync(root, { recursive: true, force: true });
     }

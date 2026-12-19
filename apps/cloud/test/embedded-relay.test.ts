@@ -7,9 +7,11 @@ test('embedded relays leave process error handling and failure exit status to th
         const events = ['uncaughtException', 'unhandledRejection']
         const counts = () => events.map(event => process.listenerCount(event))
         const before = counts()
-        const relays = [startCloud({port: 0, testLocal: true}), startCloud({port: 0, testLocal: true})]
+        import {testDatabase} from './test/postgres'
+        await using db = await testDatabase()
+        const relays = await Promise.all([1,2].map(() => startCloud({db:db.url,port: 0, testLocal: true})))
         const during = counts()
-        for (const relay of relays) { relay.stop(); relay.store.close() }
+        for (const relay of relays) { await relay.stop(); }
         console.log(JSON.stringify({ before, during, after: counts() }))
         throw Error('failed after stopping both relays')
     `], {

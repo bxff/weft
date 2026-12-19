@@ -48,9 +48,9 @@ if (process.argv[2] === 'relay') {
     const url = new URL(process.argv[3].replace(/\/+$/, '') + '/api/health')
     const health = JSON.parse(await request(url, /application\/json/, 12))
     const modes = process.argv[4] === '--hosted' ? ['clerk'] : ['clerk', 'password']
-    if (health.daemon !== 'weft-cloud' || health.encryptedOnly !== true ||
+    if (health.daemon !== 'weft-cloud' || health.protocol !== 3 || health.encryptedOnly !== true ||
         health.libraryAccess !== true || !modes.includes(health.authMode)) {
-        throw new Error('Upgrade the relay to support encrypted library access before publishing the editor.')
+        throw new Error('Upgrade the relay to encrypted sync protocol 3 before publishing the editor.')
     }
     process.exit(0)
 }

@@ -1,4 +1,6 @@
-import { feed, seedRevision } from "./revision-fixture";
+import { testDatabase } from "./postgres";
+import { copyFixture, feed, libraryId, recoverFixture, seed } from "./relay-fixture";
+import { tag } from "./pack-fixture";
 import { expect, spyOn, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { createServer } from "node:http";
@@ -8,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startCloud, type CloudServer } from "../src/server";
 import { CloudStore } from "../src/store";
-import { provisionLedger, readDeletionIntents, restoreWithLedger, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
+import { provisionLedger, readDeletionIntents, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
 
 const secret = "sk_test_weft_loopback_only";
 const issuer = "https://weft-synthetic.clerk.invalid";
@@ -30,23 +32,23 @@ function session(factorAge = 0, delegated = false) {
   return body + "." + sign("RSA-SHA256", Buffer.from(body), privateKey).toString("base64url");
 }
 
-async function waitFor(predicate: () => boolean) {
+async function waitFor(predicate: () => boolean | Promise<boolean>) {
   const deadline = Date.now() + 4000;
-  while (!predicate() && Date.now() < deadline) await Bun.sleep(10);
-  expect(predicate()).toBe(true);
+  while (!await predicate() && Date.now() < deadline) await Bun.sleep(10);
+  expect(await predicate()).toBe(true);
 }
 
-function closeRelay(relay: CloudServer | undefined) {
+async function closeRelay(relay: CloudServer | undefined) {
   if (!relay) return;
-  relay.stop();
-  relay.store.close();
+  await relay.stop();
 }
 
 for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-success", "failed-local-fence"] as const) {
   test(`ledger-backed hosted deletion survives ${scenario}`, async () => {
     const scratch = mkdtempSync(join(tmpdir(), "weft-provider-worker-"));
-    const primary = join(scratch, "primary.db");
-    const store = new CloudStore(primary);
+    await using pg = await testDatabase();
+    const primary = pg.url;
+    const store = await CloudStore.open(primary);
     let preparedOpen = true;
     const ledger = join(scratch, "external.db");
     const deployment = "synthetic-tenant";
@@ -102,6 +104,7 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-
       finish(200, { object: "user", id: owner, deleted: true });
     });
     let relay: CloudServer | undefined;
+    let archive: Awaited<ReturnType<typeof copyFixture>> | undefined;
     try {
       await new Promise<void>(resolve => localProvider.listen(0, "127.0.0.1", resolve));
       const providerOrigin = "http://127.0.0.1:" + (localProvider.address() as AddressInfo).port;
@@ -120,21 +123,21 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-
       Object.assign(process.env, env);
 
       provisionLedger(ledger, deployment);
-      store["db"].run("INSERT INTO config (key,value) VALUES (?,?)", [RESTORE_LEDGER_KEY, deployment]);
-      seedRevision(store, owner, 1);
-      const { id, parent, branch } = seedRevision(store, peer, 2);
-      const listing = [{ id, parent, branch }];
-      const ownerToken = store.mintDeviceToken(owner, "synthetic owner");
-      const peerToken = store.mintDeviceToken(peer, "synthetic peer");
-      const archive = store.backup(join(scratch, "archives"));
-      store.close();
+      await store.sql`INSERT INTO config VALUES (${RESTORE_LEDGER_KEY},${deployment})`;
+      await seed(store, owner);
+      const row = await seed(store, peer);
+      const listing = { tag:tag(libraryId,[row]) };
+      const ownerToken = await store.mintDeviceToken(owner, "synthetic owner");
+      const peerToken = await store.mintDeviceToken(peer, "synthetic peer");
+      archive = await copyFixture(primary,scratch);
+      await store.close();
       preparedOpen = false;
-      const start = (db: string, retryMs: number) => {
-        const started = startCloud({ port: 0, db, testClerkJwtKey: jwtKey, testAccountDeletionRetryMs: retryMs });
+      const start = async (db: string, retryMs: number) => {
+        const started = await startCloud({ port: 0, db, testClerkJwtKey: jwtKey, testAccountDeletionRetryMs: retryMs });
         allowedRelayOrigin = "http://127.0.0.1:" + started.port;
         return started;
       };
-      const docs = (token: string) => fetch(allowedRelayOrigin + feed, { headers: { "x-device-token": token } });
+      const docs = (token: string) => fetch(allowedRelayOrigin + feed + "/inventory", { headers: { "x-device-token": token } });
       const requestDeletion = (bearer: string, confirmation: string, requestOrigin = origin) =>
         fetch(allowedRelayOrigin + "/api/account", {
           method: "DELETE", headers: { authorization: "Bearer " + bearer, origin: requestOrigin, "content-type": "application/json" },
@@ -142,12 +145,12 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-
         });
 
       process.env.WEFT_ACCOUNT_DELETION = "0";
-      relay = start(primary, 60_000);
+      relay = await start(primary, 60_000);
       expect((await requestDeletion(session(), "DELETE")).status).toBe(404);
       expect(readDeletionIntents(ledger, deployment, 0)).toEqual([]);
-      closeRelay(relay);
+      await closeRelay(relay);
       process.env.WEFT_ACCOUNT_DELETION = "1";
-      relay = start(primary, 60_000);
+      relay = await start(primary, 60_000);
       expect((await requestDeletion(session(), "DELETE", "https://wrong-origin.invalid")).status).toBe(404);
       expect((await requestDeletion(session(), "cancel")).status).toBe(400);
       expect((await requestDeletion(session(15), "DELETE")).status).toBe(403);
@@ -161,14 +164,14 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-
         if (response) expect(response.status).toBe(503);
         expect(readDeletionIntents(ledger, deployment, 1)).toEqual([{ seq: 1, user_id: owner, provider_tag: providerTag }]);
         await expect(docs(peerToken)).rejects.toThrow();
-        expect(() => relay!.store.encrypted.since(owner, "21".repeat(16), [])).toThrow();
+        await expect(relay!.store.usageTotal(owner)).rejects.toThrow();
         relay = undefined; // the failed primary already closed its listener and DB
         expect(outcomes).toEqual([]);
         process.env.WEFT_DELETION_MIN_GENERATION = "1";
-        relay = start(primary, 20);
+        relay = await start(primary, 20);
         expect((await docs(ownerToken)).status).toBe(401);
-        expect(await (await docs(peerToken)).json()).toEqual(listing);
-        await waitFor(() => relay!.store.manualDeletion(owner, providerTag)?.completed === true);
+        expect(await (await docs(peerToken)).json()).toMatchObject(listing);
+        await waitFor(async () => (await relay!.store.manualDeletion(owner, providerTag))?.completed === true);
         expect(outcomes.map(({ status }) => status)).toEqual([200]);
         return;
       }
@@ -176,29 +179,27 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-
       expect((await requestDeletion(session(), "DELETE")).status).toBe(202);
       expect(readDeletionIntents(ledger, deployment, 1)).toEqual([{ seq: 1, user_id: owner, provider_tag: providerTag }]);
       expect((await docs(ownerToken)).status).toBe(401);
-      expect(relay.store.manualDeletion(owner, providerTag)).toEqual({ completed: false });
+      expect(await relay.store.manualDeletion(owner, providerTag)).toEqual({ completed: false });
       expect(outcomes).toEqual([]);
-      closeRelay(relay);
+      await closeRelay(relay);
       relay = undefined;
-      const restored = restoreWithLedger({
-        archive, ledger, deployment, finalDir: join(scratch, "restored"), minimumGeneration: 1,
-      });
+      const restored = await recoverFixture(archive,{...env,WEFT_DELETION_MIN_GENERATION:"1"});
       process.env.WEFT_DELETION_MIN_GENERATION = "1";
       if (scenario === "rejection") {
         // A rotated credential cannot claim the old provider's pending job.
         process.env.CLERK_SECRET_KEY = "sk_test_weft_wrong_instance";
-        relay = start(restored, 20);
+        relay = await start(restored, 20);
         await Bun.sleep(80);
         expect(outcomes).toEqual([]);
-        closeRelay(relay);
+        await closeRelay(relay);
         relay = undefined;
         process.env.CLERK_SECRET_KEY = fixtureSecret;
       }
-      relay = start(restored, 650);
+      relay = await start(restored, 650);
       expect((await docs(ownerToken)).status).toBe(401);
       expect((await docs(peerToken)).status).toBe(401);
-      const paired = relay.store.mintDeviceToken(peer, "reconnected peer");
-      expect(await (await docs(paired)).json()).toEqual(listing);
+      const paired = await relay.store.mintDeviceToken(peer, "reconnected peer");
+      expect(await (await docs(paired)).json()).toMatchObject(listing);
 
       // Require a second attempt after an unrelated 404. Completing the job
       // on that response must fail even if the test stops the worker quickly.
@@ -211,40 +212,40 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-
         method: "DELETE", path: "/v1/users/" + owner, status: firstStatus,
       })));
       expect(present.has(owner)).toBe(scenario !== "lost-result");
-      expect(relay.store.manualDeletion(owner, providerTag)?.completed).toBe(false);
-      const pending = () => relay!.store["db"].query<{ attempts: number; due_at: number; completed_at: number | null }, [string]>(
-        "SELECT attempts,due_at,completed_at FROM account_manual_deletions WHERE user_id=?",
-      ).get(owner)!;
-      const retryAt = pending().due_at;
-      expect(pending()).toMatchObject({ attempts: failedAttempts, completed_at: null });
+      expect((await relay.store.manualDeletion(owner, providerTag))?.completed).toBe(false);
+      const pending = async () => (await relay!.store.sql`SELECT attempts,due_at::float8,completed_at
+        FROM account_manual_deletions WHERE user_id=${owner}`)[0];
+      const retryAt = (await pending()).due_at;
+      expect(await pending()).toMatchObject({ attempts: failedAttempts, completed_at: null });
       // A rejection or ambiguous response must survive process restart; the
       // account stays fenced and the persisted claim delays the next attempt.
-      closeRelay(relay);
+      await closeRelay(relay);
       relay = undefined;
       allow = true;
-      relay = start(restored, 20);
-      expect(pending()).toEqual({ attempts: failedAttempts, due_at: retryAt, completed_at: null });
-      await waitFor(() => relay!.store.manualDeletion(owner, providerTag)?.completed === true);
-      expect(pending().attempts).toBe(failedAttempts + 1);
+      relay = await start(restored, 20);
+      expect(await pending()).toEqual({ attempts: failedAttempts, due_at: retryAt, completed_at: null });
+      await waitFor(async () => (await relay!.store.manualDeletion(owner, providerTag))?.completed === true);
+      expect((await pending()).attempts).toBe(failedAttempts + 1);
       expect(outcomes.map(({ status }) => status)).toEqual([
         ...Array(failedAttempts).fill(firstStatus), scenario === "lost-result" ? 404 : 200,
       ]);
       expect(present.has(owner)).toBe(false);
       expect(present.has(peer)).toBe(true);
       expect((await docs(ownerToken)).status).toBe(401);
-      expect(await (await docs(paired)).json()).toEqual(listing);
+      expect(await (await docs(paired)).json()).toMatchObject(listing);
       await Bun.sleep(40);
       expect(outcomes).toHaveLength(failedAttempts + 1);
     } finally {
-      closeRelay(relay);
+      await closeRelay(relay);
+      await archive?.close();
       globalThis.fetch = nativeFetch;
       await new Promise<void>(resolve => localProvider.close(() => resolve()));
       for (const [key, value] of previous) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
-      if (preparedOpen) store.close();
+      if (preparedOpen) await store.close();
       rmSync(scratch, { recursive: true, force: true });
     }
-  }, 10_000);
+  }, 60_000);
 }

@@ -26,6 +26,7 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
             }
             res.setHeader('content-type', 'application/json')
             res.end(JSON.stringify({ daemon: 'weft-cloud', authMode: 'clerk', encryptedOnly: true,
+                protocol: scenario === 'legacy' ? undefined : scenario === 'incompatible' ? 4 : 3,
                 libraryAccess: scenario === 'preview' ? undefined : true }))
         } else if (req.url === '/') {
             res.setHeader('content-type', 'text/html; charset=utf-8')
@@ -69,8 +70,9 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
         scenario = 'restarting'
         await relay()
         assert.equal(scenario, 'restarted')
-        scenario = 'preview'
-        await assert.rejects(relay(), /Upgrade the relay/)
+        for (scenario of ['preview', 'legacy', 'incompatible']) {
+            await assert.rejects(relay(), /Upgrade the relay/)
+        }
         const verify = () => run('verify', build, sha, `http://127.0.0.1:${server.address().port}`, '--once')
         assert.match((await verify()).stdout, /loaded 2 startup modules/)
         for (const [failure, message] of [

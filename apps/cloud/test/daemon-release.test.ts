@@ -1,3 +1,4 @@
+import { testDatabase } from "./postgres";
 import { expect, test } from "bun:test";
 import { startCloud } from "../src/server";
 
@@ -9,9 +10,10 @@ test("a relay with old release settings cannot distribute tablet executables", a
   const previous = Object.keys(settings).map(key => [key, process.env[key]] as const);
   Object.assign(process.env, settings);
   try {
-    const server = startCloud({ port: 0, testLocal: true });
+    await using db = await testDatabase();
+    const server = await startCloud({ db:db.url, port: 0, testLocal: true });
     try {
-      const key = server.store.mintApiKey("owner", "tablet").key;
+      const key = (await server.store.mintApiKey("owner", "tablet")).key;
       for (const arch of ["aarch64", "armv7"]) {
         const res = await fetch(`http://127.0.0.1:${server.port}/api/daemon/release?arch=${arch}`, {
           headers: { authorization: "Bearer " + key },
@@ -19,8 +21,7 @@ test("a relay with old release settings cannot distribute tablet executables", a
         expect(res.status).toBe(404);
       }
     } finally {
-      server.stop();
-      server.store.close();
+      await server.stop();
     }
   } finally {
     for (const [key, value] of previous) {

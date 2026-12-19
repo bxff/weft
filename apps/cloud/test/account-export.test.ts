@@ -1,27 +1,8 @@
-import { seedRevision } from "./revision-fixture";
 import { expect, test } from "bun:test";
-import { generateKeyPairSync, sign } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { startCloud } from "../src/server";
 import { streamNotebookExport } from "../src/account-export";
-
-const owner = "user_synthetic_owner", peer = "user_synthetic_peer";
-const issuer = "https://mock.clerk.invalid";
-const origin = "https://synthetic.example";
-const fixtureSecret = "sk_test_fixture";
-const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-const jwtKey = publicKey.export({ type: "spki", format: "pem" }).toString();
-const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
-function jwt(sub: string, azp = origin, iss = issuer) {
-  const now = Math.floor(Date.now() / 1000);
-  const data = b64({ alg: "RS256", typ: "JWT" }) + "." + b64({
-    sub, azp, sid: "sess_synthetic_" + sub, iss, nbf: now - 60,
-    iat: now, exp: now + 60,
-  });
-  return data + "." + sign("RSA-SHA256", Buffer.from(data), privateKey).toString("base64url");
-}
+import { owner, peer, issuer, origin, jwt, relayFixture } from "./hosted-fixture";
+import { feed, libraryId, seed, sizedSave } from "./relay-fixture";
+import { identity, save } from "./pack-fixture";
 
 function tarEntries(archive: Uint8Array) {
   const files = new Map<string, Buffer>();
@@ -43,38 +24,9 @@ function tarEntries(archive: Uint8Array) {
   throw new Error("truncated archive");
 }
 
-function relayFixture(enabled: boolean, validConfig = true, options: Record<string, string> = {}) {
-  const root = mkdtempSync(join(tmpdir(), "weft-notebook-export-"));
-  const env = {
-    ...options,
-    HOST: "127.0.0.1",
-    WEFT_PASSWORD: undefined,
-    CLERK_SECRET_KEY: fixtureSecret,
-    WEFT_ACCOUNT_EXPORT: enabled ? "1" : undefined,
-    WEFT_ACCOUNT_AUTHORIZED_ORIGIN: origin,
-    WEFT_ACCOUNT_PROVIDER_ISSUER: validConfig ? issuer : undefined,
-  };
-  const old = Object.keys(env).map(key => [key, process.env[key]] as const);
-  function set(name: string, value: string | undefined) {
-    if (value === undefined) delete process.env[name];
-    else process.env[name] = value;
-  }
-  for (const [name, value] of Object.entries(env)) set(name, value);
-  const cloud = startCloud({ port: 0, db: join(root, "relay.sqlite"), testClerkJwtKey: jwtKey });
-  return {
-    cloud, base: "http://127.0.0.1:" + cloud.port,
-    close() {
-      cloud.stop();
-      cloud.store.close();
-      for (const [name, value] of old) set(name, value);
-      rmSync(root, { recursive: true, force: true });
-    },
-  };
-}
-
 test("hosted export is independently disabled and requires the configured provider", async () => {
   for (const [enabled, validConfig] of [[false, true], [true, false]] as const) {
-    const { base, close } = relayFixture(enabled, validConfig);
+    const { base, close } = await relayFixture(enabled, validConfig);
     try {
       expect((await (await fetch(base + "/api/health")).json()).accountExport).toBe(false);
       for (const path of ["/api/account/export", "/api/account/export/download"]) {
@@ -83,13 +35,13 @@ test("hosted export is independently disabled and requires the configured provid
         })).status).toBe(404);
       }
     } finally {
-      close();
+      await close();
     }
   }
 });
 
 test("a signed-in operator can budget encrypted history without exposing the library", async () => {
-  const { base, cloud, close } = relayFixture(false, true, { WEFT_ADMIN_USERS: owner, WEFT_CAPACITY_BYTES: "1360" });
+  const { base, cloud, close } = await relayFixture(false, true, { WEFT_ADMIN_USERS: owner, WEFT_CAPACITY_BYTES: "1360" });
   try {
     const headers = (sub: string) => ({ origin, authorization: "Bearer " + jwt(sub) });
     const stats = (h = headers(owner)) => fetch(base + "/api/admin/stats", { headers: h });
@@ -98,36 +50,33 @@ test("a signed-in operator can budget encrypted history without exposing the lib
     });
     expect((await stats(headers(peer))).status).toBe(404);
     expect((await stats({ ...headers(owner), origin: issuer })).status).toBe(404);
-    const api = cloud.store.mintApiKey(owner, "client").key;
+    const api = (await cloud.store.mintApiKey(owner, "client")).key;
     expect((await stats({ origin, authorization: "Bearer " + api })).status).toBe(401);
     expect((await limit(1, "sources")).status).toBe(400);
     expect((await limit(undefined)).status).toBe(400);
-    const rows = [1, 2, 3].map(n => {
-      const scope = ("0" + n).repeat(16), bytes = Buffer.alloc(66, 1);
-      bytes[65] = n;
-      return [scope, scope, "new", new Bun.CryptoHasher("sha256").update(bytes).digest("hex"), bytes.toString("base64")];
-    });
-    const commit = (n: number) => fetch(base + "/api/encrypted/commit", {
-      method: "POST", headers: headers(peer), body: JSON.stringify(rows.slice(0, n)),
+    const writer = identity();
+    const rows = [1, 2, 3].map(n => sizedSave(libraryId,n,578,writer));
+    const commit = (n: number) => fetch(base + feed + "/append", {
+      method: "POST", headers: headers(peer), body: JSON.stringify({ saves: rows.slice(0,n) }),
     });
     expect(await (await limit(1155)).json()).toMatchObject({ limit: 1155, overridden: true });
     expect(await (await commit(2)).json()).toMatchObject({ reason: "quota", usage: 0 });
     expect(await (await limit(null)).json()).toMatchObject({ overridden: false });
     expect(await (await commit(3)).json()).toMatchObject({ reason: "capacity" });
-    expect(cloud.store.usageTotal(peer)).toBe(0);
-    // Two saves of 66 bytes + 512 each fit exactly at 85%, even on retry.
+    expect(await cloud.store.usageTotal(peer)).toBe(0);
+    // Two metered saves of 578 bytes each fit exactly at 85%, even on retry.
     expect((await commit(2)).status).toBe(200);
     expect((await commit(2)).status).toBe(200);
     const usage = await stats();
     expect(usage.headers.get("cache-control")).toContain("no-store");
     expect(await usage.json()).toMatchObject({ totalBytes: 1156, topUsers: [{ user: peer, bytes: 1156 }] });
-    cloud.store.stageAccountPurge(peer);
+    await cloud.store.stageAccountPurge(peer);
     expect((await limit(0)).status).toBe(410);
-  } finally { close(); }
+  } finally { await close(); }
 });
 
 test("a hosted encrypted relay exports only the signed-in owner’s revisions", async () => {
-  const { base, cloud, close } = relayFixture(true);
+  const { base, cloud, close } = await relayFixture(true);
   try {
     expect(await (await fetch(base + "/api/health")).json()).toMatchObject({
       authMode: "clerk", accountExport: true, encryptedOnly: true, libraryAccess: true,
@@ -137,22 +86,22 @@ test("a hosted encrypted relay exports only the signed-in owner’s revisions", 
     const access = (credentials: Record<string, string>, body = "null") =>
       fetch(base + "/api/account/library", { method: "POST", headers: { origin, ...credentials }, body });
     const envelope = JSON.stringify(["x".repeat(160), { recovery: "a".repeat(80) }]);
-    const packet = Buffer.alloc(41, 1);
+    const packet = save(identity(),scope,1);
+    const forbidden = save(identity(),scope,1);
     for (const sub of [owner, peer]) {
-      const body = sub === owner ? packet : Buffer.concat([packet, Buffer.of(2)]);
-      const id = new Bun.CryptoHasher("sha256").update(body).digest("hex");
-      const put = await fetch(base + "/api/encrypted/" + scope + "/" + id + "?branch=" + scope, {
-        method: "PUT", headers: { ...headers(sub), "x-base-revision": "new" }, body,
+      const row = sub === owner ? packet : forbidden;
+      const put = await fetch(base + "/api/encrypted/v3/" + scope + "/append", {
+        method: "POST", headers: headers(sub), body: JSON.stringify({ saves: [row] }),
       });
       expect(put.status).toBe(200);
       if (sub === owner) expect((await access(headers(sub), JSON.stringify({
-        root: scope, anchor: id, before: null, envelope,
+        root: scope, anchor: row.commitment, before: null, generation: 0, envelope,
       }))).status).toBe(200);
     }
     expect((await (await access(headers(owner))).json()).envelope).toBe(envelope);
     expect((await (await access(headers(peer))).json()).envelope).toBeUndefined();
-    expect((await access({ "x-api-key": cloud.store.mintApiKey(owner, "app").key })).status).toBe(401);
-    expect((await access({ "x-device-token": cloud.store.mintDeviceToken(owner, "tablet") })).status).toBe(401);
+    expect((await access({ "x-api-key": (await cloud.store.mintApiKey(owner, "app")).key })).status).toBe(401);
+    expect((await access({ "x-device-token": await cloud.store.mintDeviceToken(owner, "tablet") })).status).toBe(401);
     expect((await fetch(base + "/api/documents", { headers: headers(owner) })).status).toBe(404);
     const grant = await fetch(base + "/api/account/export", { method: "POST", headers: headers(owner) });
     expect(grant.status).toBe(200);
@@ -160,19 +109,20 @@ test("a hosted encrypted relay exports only the signed-in owner’s revisions", 
       method: "POST", headers: { origin }, body: new URLSearchParams({ ticket: (await grant.json()).ticket }),
     });
     const files = tarEntries(await download.bytes());
-    expect(files.get("encrypted/0/content")).toEqual(packet);
+    expect(JSON.parse(files.get(`packs/${scope}/saves/0.json`)!.toString())).toEqual([packet]);
+    expect([...files.values()].some(bytes => bytes.includes(forbidden.commitment))).toBe(false);
     expect([...files.values()].some(bytes => bytes.includes(envelope))).toBe(false);
     expect(files.has("encrypted/1/content")).toBe(false);
     expect(files.has("complete.json")).toBe(true);
   } finally {
-    close();
+    await close();
   }
 });
 
 test("signed owner can redeem an export ticket only once at its issuing origin", async () => {
-  const { cloud, base, close } = relayFixture(true);
+  const { cloud, base, close } = await relayFixture(true);
   try {
-    seedRevision(cloud.store, owner, 1);
+    await seed(cloud.store, owner);
     const post = (token: string, browserOrigin = origin, method = "POST", path = "/api/account/export") =>
       fetch(base + path, {
         method, headers: { origin: browserOrigin, authorization: "Bearer " + token },
@@ -188,12 +138,12 @@ test("signed owner can redeem an export ticket only once at its issuing origin",
     expect((await post(jwt(owner, "https://unrelated.invalid"))).status).toBe(404);
     expect((await post(jwt(owner, origin, "https://different-issuer.invalid"))).status).toBe(404);
     expect((await post("dev:" + owner)).status).toBe(401);
-    const device = cloud.store.mintDeviceToken(owner, "fixture");
+    const device = await cloud.store.mintDeviceToken(owner, "fixture");
     expect((await fetch(base + "/api/account/export", {
       method: "POST", headers: { origin, "x-device-token": device },
     })).status).toBe(401);
     expect((await post(jwt(owner), origin, "DELETE", "/api/account")).status).toBe(404);
-    expect(cloud.store.isAccountFenced(owner)).toBe(false);
+    expect(await cloud.store.isAccountFenced(owner)).toBe(false);
     const startExport = () => post(jwt(owner));
     const exportTicket = async () => {
       const response = await startExport();
@@ -212,38 +162,42 @@ test("signed owner can redeem an export ticket only once at its issuing origin",
     expect(JSON.parse(files.get("documents.json")!.toString())).toEqual({ documents: [] });
     expect((await downloadWith(ticket)).status).toBe(404);
     const pending = await exportTicket();
-    cloud.store.stageAccountPurge(owner);
+    await cloud.store.stageAccountPurge(owner);
     expect((await downloadWith(pending)).status).toBe(404);
     expect((await startExport()).status).toBe(410);
-  } finally { close(); }
+  } finally { await close(); }
 });
 
 test("exports hold a stable revision snapshot and stop while the owner is fenced", async () => {
-  const { cloud, close } = relayFixture(true);
+  const { cloud, close } = await relayFixture(true);
   let finished = 0;
   try {
-    const root = seedRevision(cloud.store, owner, 1);
-    const stream = streamNotebookExport(cloud.store, owner, () => finished++);
-    seedRevision(cloud.store, owner, 2, root.id);
+    const root = await seed(cloud.store, owner);
+    const stream = await streamNotebookExport(cloud.store, owner, () => finished++);
+    await seed(cloud.store, owner);
     const files = tarEntries(await new Response(stream).bytes());
-    expect(files.get("encrypted/0/content")).toEqual(root.bytes);
+    expect(JSON.parse(files.get(`packs/${libraryId}/saves/0.json`)!.toString())).toEqual([root]);
     expect(files.has("encrypted/1/content")).toBe(false);
     expect(finished).toBe(1);
-    const paused = streamNotebookExport(cloud.store, owner, () => finished++).getReader();
+    const paused = (await streamNotebookExport(cloud.store, owner, () => finished++)).getReader();
     expect((await paused.read()).done).toBe(false);
-    cloud.store.stageAccountPurge(owner);
+    await cloud.store.stageAccountPurge(owner);
     await expect(paused.read()).rejects.toThrow("Account closed");
     expect(finished).toBe(2);
-  } finally { close(); }
+  } finally { await close(); }
 });
 
-test("canceling a partial download releases the SQLite snapshot immediately", async () => {
-  const { cloud, close } = relayFixture(true);
+test("canceling a partial download releases the PostgreSQL snapshot immediately", async () => {
+  const { cloud, close } = await relayFixture(true);
   let finished = 0;
   try {
-    const reader = streamNotebookExport(cloud.store, owner, () => finished++).getReader();
+    const reader = (await streamNotebookExport(cloud.store, owner, () => finished++)).getReader();
     expect((await reader.read()).done).toBe(false);
+    const idle = () => cloud.store.sql`SELECT 1 FROM pg_stat_activity
+      WHERE datname=current_database() AND state='idle in transaction'`;
+    expect((await idle()).length).toBe(1);
     await reader.cancel();
+    expect((await idle()).length).toBe(0);
     expect(finished).toBe(1);
-  } finally { close(); }
+  } finally { await close(); }
 });

@@ -72,6 +72,7 @@ jobs:
         with:
           ref: ${{ inputs.head_sha }}
           persist-credentials: false
+      - uses: ./.github/actions/postgres
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
@@ -102,7 +103,7 @@ jobs:
           trap 'rm -f "$harness"' EXIT
           git show "$GITHUB_SHA:scripts/preview-editor-smoke.ts" > "$harness"
           bunx playwright install --with-deps chromium
-          bun "$harness"
+          bun --no-env-file "$harness"
       - uses: actions/upload-artifact@v4
         with:
           name: weft-preview-${{ inputs.head_sha }}

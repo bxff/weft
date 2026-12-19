@@ -1,0 +1,130 @@
+import type { SQL } from "bun";
+import { appendPack, containsSave, inventoryTags, isStream, type PackContext } from "./packs";
+import type { CloudStore } from "./store";
+
+const hash = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+const invalid = () => Response.json({ error: "Invalid library access" }, { status: 400 });
+const conflict = () => Response.json({ error: "Library access changed" }, { status: 409 });
+
+/** Opaque password, passkey, recovery and browser slots retain the original wire format. */
+export function readEnvelope(envelope: unknown) {
+  if (typeof envelope !== "string" || envelope.length > 6 << 20 || !envelope.startsWith('["')) throw invalid();
+  let parsed;
+  try { parsed = JSON.parse(envelope); } catch { throw invalid(); }
+  if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" ||
+      parsed[0].length < 128 || !/^[A-Za-z0-9+/]+={0,2}$/.test(parsed[0]) ||
+      !parsed[1] || typeof parsed[1] !== "object" || Array.isArray(parsed[1]) ||
+      Object.keys(parsed[1]).length > 128 || !(parsed[1].password || parsed[1].passkey || parsed[1].recovery) ||
+      !!parsed[1].password !== !!parsed[1].salt ||
+      Object.entries(parsed[1]).some(([id, value]) => typeof value !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(value) ||
+        (id === "credential" ? !parsed[1].passkey || value.length > 2048 :
+          id === "salt" ? value.length !== 24 || !value.endsWith("==") :
+          !/^(password|passkey|recovery|link|[a-f0-9-]{36})$/.test(id) || value.length !== (id === "link" ? 92 : 80)))) {
+    throw invalid();
+  }
+  return parsed as [string, Record<string, string>];
+}
+
+export async function access(tx: SQL, user: string) {
+  const [record] = await tx`SELECT root,tag,envelope FROM library_access WHERE user_id=${user}`;
+  if (record && Bun.SHA256.hash(record.envelope, "hex") !== record.tag) throw Error("Invalid library access record");
+  const [data] = await tx`SELECT
+    coalesce((SELECT generation FROM accounts WHERE user_id=${user}),0) AS generation,
+    EXISTS(SELECT 1 FROM legacy_ciphertext WHERE user_id=${user}) AS import,
+    EXISTS(SELECT 1 FROM pack_streams WHERE user_id=${user} AND NOT shared AND revision>0) AS active`;
+  return { ...record, existing: !!record || data.active || data.import, generation: data.generation, import: data.import && process.env.WEFT_LEGACY_IMPORT !== "0" };
+}
+
+type Admit = (delta: number, scope: string, staging?: boolean) => Promise<void>;
+
+/** Lock the owner before checking the old profile. A rotation commits its
+ * new directory marker, access, generation and grant retirement together. */
+export async function enroll(
+  store: CloudStore, tx: SQL, ctx: PackContext, admit: Admit, current: number, input: unknown,
+) {
+  const user = ctx.user;
+  const { root, before, envelope, anchor, generation, rotate, revokeDevice, expected, save, additional = [] } =
+    (input ?? {}) as Record<string, unknown>;
+  if (!isStream(root) || !hash(anchor) || typeof envelope !== "string" || !Number.isSafeInteger(generation) ||
+      (rotate !== undefined && rotate !== true) || !Array.isArray(additional) || additional.length>127 ||
+      (!rotate && (revokeDevice !== undefined || expected !== undefined || additional.length)) ||
+      (revokeDevice !== undefined && (typeof revokeDevice !== "string" ||
+        !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(revokeDevice)))) throw invalid();
+  const [box] = readEnvelope(envelope);
+  const previous = await access(tx, user);
+  const tag = Bun.SHA256.hash(envelope, "hex");
+  const receipt = Bun.SHA256.hash(JSON.stringify(input), "hex");
+  if (previous.tag === tag && (await tx`SELECT 1 FROM library_access
+    WHERE user_id=${user} AND root=${root} AND receipt=${receipt}`).length) return previous;
+  if (generation !== current || (previous.root && previous.root !== root) ||
+      before !== (previous.tag ?? null) || tag === previous.tag) throw conflict();
+  if ((await tx`SELECT 1 FROM pack_streams WHERE user_id=${user} AND stream=${root} AND shared
+    UNION ALL SELECT 1 FROM sync_window WHERE user_id=${user} AND library=${root}`).length) throw conflict();
+
+  const appendMarker = async (stream: string, value: unknown) => {
+    const ids = (value as {objects?:unknown})?.objects;
+    if (!Array.isArray(ids) || ids.length>4096 || !ids.every(hash)) throw invalid();
+    if (rotate && ids.length) {
+      // PUT happened before the compare-and-swap. Rebind only the exact
+      // unexpired, unreferenced objects named by this signed marker.
+      const rows=await tx`UPDATE pack_objects SET generation=${current+1}
+        WHERE user_id=${user} AND stream=${stream} AND generation=${current}
+          AND expires_at>statement_timestamp() AND active_refs=0
+          AND id IN (SELECT jsonb_array_elements_text(${ids}::jsonb)) RETURNING id`;
+      if (rows.length!==ids.length) throw conflict();
+    }
+    const result=await appendPack(tx,ctx,admit,current+(rotate ? 1 : 0),stream,[value]);
+    if (result.inserted!==1) throw conflict();
+  };
+
+  if (rotate) {
+    if (!previous.envelope || readEnvelope(previous.envelope)[0] === box || !save || current >= 2147483647) throw conflict();
+    if (!Array.isArray(expected) || !expected.length || expected.length > 8192) throw invalid();
+    const tags = new Map<string, string>();
+    for (const entry of expected) {
+      if (!isStream(entry?.stream) || !hash(entry?.tag) || tags.has(entry.stream)) throw invalid();
+      tags.set(entry.stream, entry.tag);
+    }
+    const streams = [...tags.keys()];
+    // Offloading does not change the encrypted inventory tag. A device may
+    // have hidden a previously verified notebook while the browser prepared
+    // rotation. Recheck visibility before revoking the old credentials.
+    if (!tags.has(root) || (await tx`SELECT 1 FROM sync_window WHERE user_id=${user} AND state<>'online'
+          AND library IN (SELECT jsonb_array_elements_text(${streams}::jsonb)) LIMIT 1`).length ||
+        (await inventoryTags(tx, user, streams)).some((v, i) => v !== tags.get(streams[i]!))) {
+      throw conflict();
+    }
+    const seen = new Set([root]);
+    for (const item of additional) {
+      if (!isStream(item?.stream) || seen.has(item.stream) || !tags.has(item.stream) ||
+          !item.save) throw invalid();
+      seen.add(item.stream);
+      if (!(await tx`SELECT 1 FROM pack_streams WHERE user_id=${user} AND stream=${item.stream}
+          AND NOT shared AND revision>0 AND NOT EXISTS(SELECT 1 FROM sync_window
+            WHERE user_id=${user} AND library=${item.stream})`).length) throw conflict();
+      await appendMarker(item.stream,item.save);
+    }
+    if (revokeDevice && !await store.revoke(user, "device", revokeDevice, tx)) throw conflict();
+    await tx`UPDATE accounts SET generation=generation+1 WHERE user_id=${user}`;
+    await tx`UPDATE pack_streams SET shared_closed=true WHERE user_id=${user} AND shared AND NOT shared_closed`;
+    await tx`DELETE FROM encrypted_covers WHERE user_id=${user}`;
+    await tx`DELETE FROM tablet_reports WHERE user_id=${user}`;
+  }
+  if (save !== undefined) {
+    const marker = save as { commitment?: unknown; objects?: unknown };
+    if (!marker || marker.commitment !== anchor) throw invalid();
+    if (!rotate && previous.existing) throw conflict();
+    await appendMarker(root,save);
+  } else {
+    // A migrated owner can add a browser slot before conversion finishes.
+    const legacy = previous.import && current === 0 && previous.root === root &&
+      previous.envelope && readEnvelope(previous.envelope)[0] === box &&
+      (await tx`SELECT 1 FROM legacy_ciphertext WHERE user_id=${user} AND library=${root}
+        AND branch=${root} AND id=${anchor}`).length;
+    if (!legacy && !await containsSave(tx, user, root, current, anchor)) throw conflict();
+  }
+  await tx`INSERT INTO library_access(user_id,root,tag,envelope,receipt)
+    VALUES (${user},${root},${tag},${envelope},${receipt})
+    ON CONFLICT(user_id) DO UPDATE SET tag=excluded.tag,envelope=excluded.envelope,receipt=excluded.receipt`;
+  return access(tx, user);
+}

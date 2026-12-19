@@ -20,26 +20,29 @@ health() {
         http://127.0.0.1:8080/api/health) || return 1
     "$bun" --no-env-file -e '
         const status = JSON.parse(process.argv.at(-1));
-        if (status.daemon !== "weft-cloud" || status.encryptedOnly !== true ||
+        if (status.daemon !== "weft-cloud" || status.encryptedOnly !== true || status.protocol !== 3 ||
             !["password", "clerk"].includes(status.authMode)) process.exit(1);
     ' "$response"
 }
-health || fail "Expected a healthy encrypted relay. Migrate older libraries before switching source."
+health || fail "Expected an encrypted PostgreSQL relay on protocol 3. Complete docs/relay-recovery.md before switching source."
 
-# Determine the data path from the active process, not by sourcing the
-# private env file or printing its contents. A relative DB outside source
-# is also refused: its meaning must not change after restart.
+# Read active process settings without sourcing the deployment environment
+# or exposing database credentials in the process command line or logs.
 pid=$("${service[@]}" show --property=MainPID --value weft-cloud)
 [[ "$pid" =~ ^[1-9][0-9]*$ ]] || fail "No active Weft relay PID."
 db=
+storage=
 static=
 data=()
 got_env=0
 while IFS= read -r -d '' entry; do
     got_env=1
     case "$entry" in
-        CLOUD_DB=*) db=${entry#CLOUD_DB=} ;;
-        WEFT_BACKUP_DIR=*|WEFT_SYNC_WINDOW_RESTORE=*|WEFT_DELETION_LEDGER_PATH=*|WEFT_LIBRARY_UPGRADE_DIR=*) data+=("$entry") ;;
+        WEFT_DATABASE_URL=*) db=${entry#WEFT_DATABASE_URL=} ;;
+        WEFT_PG_STORAGE_PATH=*) storage=${entry#WEFT_PG_STORAGE_PATH=} ;;
+        CLOUD_DB=?*|WEFT_SYNC_WINDOW_RESTORE=?*|WEFT_SYNC_WINDOW_REFRESH=?*|WEFT_LIBRARY_UPGRADE_DIR=?*)
+            fail "Resolve obsolete SQLite settings with the offline cutover before deploying." ;;
+        WEFT_BACKUP_DIR=*|WEFT_BACKUP_KEY_FILE=*|WEFT_BACKUP_SCRATCH=*|WEFT_DELETION_LEDGER_PATH=*|WEFT_PREVIOUS_SQLITE_PATH=*|WEFT_PG_DATA=*|PGDATA=*) data+=("$entry") ;;
         CLOUD_STATIC_DIR=*) static=${entry#CLOUD_STATIC_DIR=} ;;
     esac
 done < <(cat "/proc/$pid/environ")
@@ -47,13 +50,11 @@ done < <(cat "/proc/$pid/environ")
 args=()
 while IFS= read -r -d '' entry; do args+=("$entry"); done < <(cat "/proc/$pid/cmdline")
 (( ${#args[@]} > 0 )) || fail "Cannot read the active Weft relay command."
-# Match the server's first --db / --static-dir argument (when present).
-db_arg=0
+# Data selection must be explicit in the environment, never a CLI fallback.
 static_arg=0
-for ((i=0; i+1<${#args[@]}; i++)); do
-    if [[ "${args[i]}" == --db ]] && (( ! db_arg )); then
-        db=${args[i+1]}
-        db_arg=1
+for ((i=0; i<${#args[@]}; i++)); do
+    if [[ "${args[i]}" == --db || "${args[i]}" == --db=* ]]; then
+        fail "Remove the retired --db argument after the offline cutover."
     fi
     if [[ "${args[i]}" == --static-dir ]] && (( ! static_arg )); then
         static=${args[i+1]}
@@ -74,8 +75,18 @@ check_data_path() {
         esac
     done
 }
-check_data_path "$db" CLOUD_DB
-[[ -f "$db" ]] || fail "The active relay database is not present at its configured path."
+socket=$(WEFT_PRECHECK_DB="$db" "$bun" --no-env-file -e '
+    try {
+        const url = new URL(process.env.WEFT_PRECHECK_DB);
+        if (!["postgres:", "postgresql:"].includes(url.protocol) || !url.username || url.pathname.length < 2) process.exit(1);
+        const socket = url.searchParams.get("host");
+        if (socket) process.stdout.write(socket);
+    } catch { process.exit(1); }
+') || fail "Expected an explicit PostgreSQL WEFT_DATABASE_URL on the running relay."
+unset db
+if [[ -n "$socket" ]]; then check_data_path "$socket" "the PostgreSQL socket"; fi
+check_data_path "$storage" WEFT_PG_STORAGE_PATH
+[[ -d "$storage" ]] || fail "WEFT_PG_STORAGE_PATH must be a local mount on the PostgreSQL volume."
 # Bun can load source-local env files implicitly. Do not silently drop them
 # during a source switch; the systemd runtime environment is outside source.
 for cwd in "$live" "$live/apps/cloud"; do
@@ -83,9 +94,6 @@ for cwd in "$live" "$live/apps/cloud"; do
         [[ ! -f "$cwd/$env_file" ]] || fail "Move source-local runtime settings to ~/weft/env first."
     done
 done
-check_data_path "$db-files" "the relay blob directory"
-check_data_path "$db-wal" "the SQLite WAL"
-check_data_path "$db-shm" "the SQLite shared-memory file"
 for entry in "${data[@]}"; do
     if [[ -n "${entry#*=}" ]]; then check_data_path "${entry#*=}" "${entry%%=*}"; fi
 done

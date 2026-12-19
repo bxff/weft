@@ -26,7 +26,7 @@ export function requireStorageHeadroom(path: string, reserve: number, incoming: 
   if (!hasStorageHeadroom(path, reserve, incoming)) throw new StorageHeadroomError(path);
 }
 
-export function isStorageCapacityError(error: unknown): error is Error & { code: "ENOSPC" | "EDQUOT" | "SQLITE_FULL" } {
-  return error instanceof Error && "code" in error &&
-    (error.code === "ENOSPC" || error.code === "EDQUOT" || error.code === "SQLITE_FULL");
+export function isStorageCapacityError(error: unknown) {
+  return error instanceof Error && ("errno" in error && error.errno === "53100" ||
+    "code" in error && (error.code === "ENOSPC" || error.code === "EDQUOT" || error.code === "53100"));
 }

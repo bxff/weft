@@ -1,5 +1,6 @@
-import { withFullDurability } from "./sqlite-durability";
-import type { Database } from "bun:sqlite";
+import type { SQL } from "bun";
+import { withinTransaction } from "./postgres";
+import { authorizeAccount, bind } from "./account-purge";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
 type Period = "month" | "annual";
@@ -46,119 +47,140 @@ function urlAt(v: unknown, allowed: Set<string>): string {
 
 // An account may have one link per billing period. Keep both receipt
 // bindings until Creem confirms payment or expiry, even across restarts.
-const checkoutTable = `CREATE TABLE IF NOT EXISTS creem_checkouts (
-  id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, period TEXT NOT NULL,
-  remote_id TEXT UNIQUE, checkout_url TEXT, UNIQUE(user_id, period)
-)`;
-// Never persist customer portal links, card details, raw events or credentials.
-export function creemLedger(db: Database) {
+export async function initializeBilling(tx: SQL) {
+  await tx.unsafe(`
+    CREATE TABLE creem_checkouts(
+      id text PRIMARY KEY, user_id text NOT NULL REFERENCES accounts ON DELETE CASCADE,
+      period text NOT NULL CHECK(period IN ('month','annual')), remote_id text UNIQUE, checkout_url text,
+      position bigint GENERATED ALWAYS AS IDENTITY, UNIQUE(user_id,period)
+    );
+    CREATE TABLE creem_customers(
+      customer text PRIMARY KEY, user_id text NOT NULL REFERENCES accounts ON DELETE CASCADE, UNIQUE(customer,user_id)
+    );
+    CREATE INDEX creem_customers_user ON creem_customers(user_id);
+    CREATE TABLE creem_subscriptions(
+      id text PRIMARY KEY, user_id text NOT NULL, customer text NOT NULL,
+      period text NOT NULL CHECK(period IN ('month','annual')), updated bigint NOT NULL, status text NOT NULL,
+      paid_until bigint NOT NULL, invoice_id text, invoice_period_start bigint,
+      FOREIGN KEY(customer,user_id) REFERENCES creem_customers(customer,user_id) ON DELETE CASCADE
+    );
+    CREATE INDEX creem_subscriptions_user ON creem_subscriptions(user_id);
+    CREATE TABLE creem_invoice_reversals(
+      user_id text NOT NULL REFERENCES accounts ON DELETE CASCADE,
+      subscription_id text NOT NULL, invoice_id text NOT NULL, PRIMARY KEY(user_id,subscription_id,invoice_id)
+    );
+  `).simple();
+}
+
+// No raw provider events, customer portal links, card details or credentials.
+export function creemLedger(db: SQL) {
+  const checkoutsFor = (userId: string, active = db) => withinTransaction(db, active, async tx => tx<Checkout[]>`
+    SELECT id,user_id,period,remote_id,checkout_url FROM creem_checkouts
+    WHERE user_id=${userId} ORDER BY position DESC`);
+  const forUser = (userId: string, active = db) => withinTransaction(db, active, async tx => tx<Subscription[]>`
+    SELECT id,user_id,customer,period,updated::float8, status,paid_until::float8
+    FROM creem_subscriptions WHERE user_id=${userId} ORDER BY paid_until DESC,updated DESC`);
+  const restoring = (active = db) => withinTransaction(db, active, async tx => !!(await tx`SELECT 1 FROM config WHERE key='creem_restore_pending'
+    AND EXISTS(SELECT 1 FROM config WHERE key='creem_billing_scope')`).length);
+  const onCheckout = (id: string, change: (tx: SQL, owner: string) => Promise<void>) => db.begin(async tx => {
+    const [row] = await tx`SELECT user_id FROM creem_checkouts WHERE id=${id}`;
+    if (!row) throw Error("Checkout binding changed");
+    await authorizeAccount(tx, row.user_id, true);
+    await change(tx, row.user_id);
+  });
   return {
-    initialize: () => db.transaction(() => {
-      db.exec(`
-        ${checkoutTable};
-        CREATE TABLE IF NOT EXISTS creem_subscriptions (
-          id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, customer TEXT NOT NULL,
-          period TEXT NOT NULL, updated INTEGER NOT NULL, status TEXT NOT NULL, paid_until INTEGER NOT NULL,
-          invoice_id TEXT, invoice_period_start INTEGER
-        );
-        CREATE TABLE IF NOT EXISTS creem_invoice_reversals (
-          user_id TEXT NOT NULL, subscription_id TEXT NOT NULL, invoice_id TEXT NOT NULL,
-          PRIMARY KEY (user_id, subscription_id, invoice_id)
-        ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS creem_subscriptions_user ON creem_subscriptions(user_id);
-        CREATE INDEX IF NOT EXISTS creem_customer ON creem_subscriptions(customer);
-      `);
-      if (!db.query("SELECT 1 FROM pragma_table_info('creem_checkouts') WHERE name='checkout_url'").get())
-        db.exec("ALTER TABLE creem_checkouts ADD COLUMN checkout_url TEXT");
-      // SQLite cannot drop the old inline UNIQUE(user_id). Preserve every
-      // request, including a lost create response with no remote ID.
-      if (db.query(`SELECT 1 FROM pragma_index_list('creem_checkouts') i WHERE i."unique"=1
-          AND (SELECT group_concat(name) FROM pragma_index_info(i.name))='user_id'`).get()) {
-        db.exec(`ALTER TABLE creem_checkouts RENAME TO previous_creem_checkouts;
-          ${checkoutTable};
-          INSERT INTO creem_checkouts SELECT id,user_id,period,remote_id,checkout_url FROM previous_creem_checkouts;
-          DROP TABLE previous_creem_checkouts;`);
-      }
-    }).immediate(),
     bind(mode: string, issuer: string, monthly: string, annual: string) {
-      const key = JSON.stringify([mode, issuer, monthly, annual]);
-      withFullDurability(db, () => db.transaction(() => {
-        db.run("INSERT OR IGNORE INTO config(key,value) VALUES ('creem_billing_scope',?)", [key]);
-        if (db.query<{ value: string }, []>("SELECT value FROM config WHERE key='creem_billing_scope'").get()?.value !== key) {
-          throw new Error("Creem billing scope differs from this relay database");
-        }
-      }).immediate(), "at-least-FULL");
+      return db.begin(tx => bind(tx, "creem_billing_scope", JSON.stringify([mode, issuer, monthly, annual])));
     },
-    checkoutsFor: (userId: string) => db.query<Checkout, [string]>("SELECT * FROM creem_checkouts WHERE user_id=? ORDER BY rowid DESC").all(userId),
-    checkoutFor(userId: string) { return this.checkoutsFor(userId)[0] ?? null; },
-    checkoutBy: (id: string) => db.query<Checkout, [string]>("SELECT * FROM creem_checkouts WHERE id=?").get(id),
-    reserve(userId: string, period: Period) {
-      withFullDurability(db, () => db.run("INSERT INTO creem_checkouts(id, user_id, period) VALUES (?,?,?) ON CONFLICT(user_id, period) DO NOTHING", [randomUUID(), userId, period]), "at-least-FULL");
-      return this.checkoutsFor(userId).find(row => row.period === period)!;
+    checkoutsFor, forUser, restoring,
+    async checkoutFor(userId: string) { return (await checkoutsFor(userId))[0] ?? null; },
+    async checkoutBy(id: string) {
+      return db.begin(async tx => {
+        return (await tx<Checkout[]>`SELECT id,user_id,period,remote_id,checkout_url FROM creem_checkouts WHERE id=${id}`)[0];
+      });
     },
-    attachCheckout(id: string, remoteId: string, url: string | null = null) {
-      withFullDurability(db, () => db.run(`UPDATE creem_checkouts SET remote_id=?, checkout_url=COALESCE(checkout_url,?)
-        WHERE id=? AND (remote_id IS NULL OR remote_id=?)`, [remoteId, url, id, remoteId]), "at-least-FULL");
-      const row = this.checkoutBy(id);
-      if (!row || row.remote_id !== remoteId) throw new Error("Checkout binding changed");
+    async reserve(userId: string, period: Period): Promise<Checkout> {
+      return db.begin(async tx => {
+        await authorizeAccount(tx, userId, true);
+        if (await restoring(tx) || (await forUser(userId, tx)).some(blocksCheckout)) throw Error("Billing changed");
+        await tx`INSERT INTO creem_checkouts(id,user_id,period) VALUES (${randomUUID()},${userId},${period})
+          ON CONFLICT(user_id,period) DO NOTHING`;
+        return (await checkoutsFor(userId, tx)).find(row => row.period === period)!;
+      });
     },
-    closeCheckout(id: string) {
-      withFullDurability(db, () => db.run("DELETE FROM creem_checkouts WHERE id=?", [id]), "at-least-FULL");
+    async attachCheckout(id: string, remoteId: string, url: string | null = null) {
+      await onCheckout(id, async (tx, owner) => {
+        const changed = await tx`UPDATE creem_checkouts SET remote_id=${remoteId},
+          checkout_url=coalesce(checkout_url,${url})
+          WHERE id=${id} AND user_id=${owner} AND (remote_id IS NULL OR remote_id=${remoteId}) RETURNING id`;
+        if (!changed.length) throw Error("Checkout binding changed");
+      });
     },
-    subscription: (id: string) => db.query<Subscription, [string]>("SELECT * FROM creem_subscriptions WHERE id=?").get(id),
-    forUser: (userId: string) => db.query<Subscription, [string]>("SELECT * FROM creem_subscriptions WHERE user_id=? ORDER BY paid_until DESC, updated DESC").all(userId),
-    restoring() {
-      return !!db.query(`SELECT 1 FROM config WHERE key='creem_restore_pending'
-        AND EXISTS(SELECT 1 FROM config WHERE key='creem_billing_scope')`).get();
+    async closeCheckout(id: string) {
+      await onCheckout(id, async (tx, owner) => {
+        await tx`DELETE FROM creem_checkouts WHERE id=${id} AND user_id=${owner}`;
+      });
     },
-    pending(userId: string) {
-      return this.restoring() || !!this.checkoutFor(userId) || this.forUser(userId).some(blocksCheckout);
+    async subscription(id: string) {
+      return db.begin(async tx => {
+        return (await tx<Subscription[]>`SELECT id,user_id,customer,period,updated::float8,status,paid_until::float8
+          FROM creem_subscriptions WHERE id=${id}`)[0];
+      });
     },
-    // An unpaid checkout is still Free only while the provider confirms it.
-    // A lost response, processing payment or overdue renewal is inconclusive.
-    plan(userId: string, unpaid?: ReadonlyMap<string, number>): StoragePlan {
-      const rows = this.forUser(userId);
+    async pending(user: string, tx = db) {
+      return await restoring(tx) || !!(await checkoutsFor(user, tx)).length || (await forUser(user, tx)).some(blocksCheckout);
+    },
+    async plan(user: string, unpaid?: ReadonlyMap<string, number>, tx = db): Promise<StoragePlan> {
+      const rows = await forUser(user, tx);
       if (rows.some(active)) return "plus";
-      const uncertain = this.checkoutsFor(userId).some(row => (unpaid?.get(row.id) ?? 0) <= Date.now());
-      return this.restoring() || uncertain || rows.some(row => !terminal(row)) ? "unknown" : "free";
+      const uncertain = (await checkoutsFor(user, tx)).some(row => (unpaid?.get(row.id) ?? 0) <= Date.now());
+      return await restoring(tx) || uncertain || rows.some(row => !terminal(row)) ? "unknown" : "free";
     },
-    publish: (row: Subscription, checkoutId: string | undefined, canWrite: (id: string) => boolean, invoice?: Invoice) => withFullDurability(db, () => db.transaction(() => {
-      if (!canWrite(row.user_id)) return;
-      if (db.query("SELECT 1 FROM creem_subscriptions WHERE customer=? AND user_id<>?").get(row.customer, row.user_id)) {
-        throw new Error("Customer account binding mismatch");
-      }
-      const existing = db.query<StoredSubscription, [string]>("SELECT * FROM creem_subscriptions WHERE id=?").get(row.id);
-      if (existing && (existing.user_id !== row.user_id || existing.customer !== row.customer)) throw new Error("Subscription binding mismatch");
-      const invoiceKey = invoice ? [row.user_id, row.id, invoice.id] : null;
-      if (invoice?.reversed && invoiceKey) {
-        db.run("INSERT OR IGNORE INTO creem_invoice_reversals VALUES (?,?,?)", invoiceKey);
-        // The provider may update an invoice without updating the subscription.
-        db.run("UPDATE creem_subscriptions SET paid_until=0 WHERE user_id=? AND id=? AND invoice_id=?", invoiceKey);
-      }
-      if (invoice && existing?.invoice_period_start != null) {
-        const older = invoice.periodStart < existing.invoice_period_start;
-        const unordered = invoice.periodStart === existing.invoice_period_start &&
-          row.updated === existing.updated && invoice.id !== existing.invoice_id;
-        if (older || unordered) return;
-      }
-      const wasReversed = invoiceKey && db.query("SELECT 1 FROM creem_invoice_reversals WHERE user_id=? AND subscription_id=? AND invoice_id=?").get(...invoiceKey);
-      db.run(`INSERT INTO creem_subscriptions
-        (id,user_id,customer,period,updated,status,paid_until,invoice_id,invoice_period_start) VALUES (?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(id) DO UPDATE SET period=excluded.period, updated=excluded.updated,
-        status=excluded.status, paid_until=excluded.paid_until,
-        invoice_id=COALESCE(excluded.invoice_id,creem_subscriptions.invoice_id),
-        invoice_period_start=COALESCE(excluded.invoice_period_start,creem_subscriptions.invoice_period_start)
-        WHERE excluded.updated >= creem_subscriptions.updated
-          AND (creem_subscriptions.status NOT IN ('canceled','expired') OR excluded.status IN ('canceled','expired'))`,
-      [row.id, row.user_id, row.customer, row.period, row.updated, row.status, wasReversed ? 0 : row.paid_until,
-        invoice?.id ?? null, invoice?.periodStart ?? null]);
-      if (checkoutId) db.run("DELETE FROM creem_checkouts WHERE id=? AND user_id=?", [checkoutId, row.user_id]);
-    }).immediate(), "at-least-FULL"),
+    async publish(row: Subscription, checkoutId: string | undefined, invoice?: Invoice) {
+      await db.begin(async tx => {
+        const owner = row.user_id;
+        await authorizeAccount(tx, owner, true);
+        const [existing] = await tx<StoredSubscription[]>`
+          SELECT id,user_id,customer,period,updated::float8,status,paid_until::float8,invoice_id,invoice_period_start::float8
+          FROM creem_subscriptions WHERE id=${row.id} FOR UPDATE`;
+        if (existing ? existing.user_id !== owner || existing.customer !== row.customer :
+            !checkoutId || !(await tx`SELECT 1 FROM creem_checkouts WHERE user_id=${owner} AND id=${checkoutId}`).length) {
+          throw Error("Subscription binding mismatch");
+        }
+        // A composite FK serializes simultaneous claims from different accounts.
+        await tx`INSERT INTO creem_customers VALUES (${row.customer},${owner}) ON CONFLICT DO NOTHING`;
+        if (invoice?.reversed) {
+          await tx`INSERT INTO creem_invoice_reversals VALUES (${owner},${row.id},${invoice.id}) ON CONFLICT DO NOTHING`;
+          await tx`UPDATE creem_subscriptions SET paid_until=0
+            WHERE user_id=${owner} AND id=${row.id} AND invoice_id=${invoice.id}`;
+        }
+        if (invoice && existing?.invoice_period_start != null &&
+            (invoice.periodStart < existing.invoice_period_start ||
+              invoice.periodStart === existing.invoice_period_start && row.updated === existing.updated &&
+              invoice.id !== existing.invoice_id)) return;
+        const reversed = invoice && (await tx`SELECT 1 FROM creem_invoice_reversals
+          WHERE user_id=${owner} AND subscription_id=${row.id} AND invoice_id=${invoice.id}`).length;
+        // A concurrent first claim must never mutate an existing owner's subscription.
+        await tx`INSERT INTO creem_subscriptions
+          VALUES (${row.id},${owner},${row.customer},${row.period},${row.updated},${row.status},
+                  ${reversed ? 0 : row.paid_until},${invoice?.id ?? null},${invoice?.periodStart ?? null})
+          ON CONFLICT(id) DO UPDATE SET period=excluded.period, updated=excluded.updated,
+            status=excluded.status, paid_until=excluded.paid_until,
+            invoice_id=coalesce(excluded.invoice_id,creem_subscriptions.invoice_id),
+            invoice_period_start=coalesce(excluded.invoice_period_start,creem_subscriptions.invoice_period_start)
+          WHERE excluded.user_id=creem_subscriptions.user_id AND excluded.customer=creem_subscriptions.customer
+            AND excluded.updated>=creem_subscriptions.updated
+            AND (creem_subscriptions.status NOT IN ('canceled','expired') OR excluded.status IN ('canceled','expired'))`;
+        if (!(await tx`SELECT 1 FROM creem_subscriptions
+          WHERE id=${row.id} AND user_id=${owner} AND customer=${row.customer}`).length) throw Error("Subscription binding mismatch");
+        if (checkoutId) await tx`DELETE FROM creem_checkouts WHERE id=${checkoutId} AND user_id=${owner}`;
+      });
+    },
   };
 }
 
-export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<typeof creemLedger>,
-  isOpen: (userId: string) => boolean, diskBacked: boolean, testProvider?: CreemProvider) {
+export async function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<typeof creemLedger>,
+  isOpen: (userId: string) => Promise<boolean>, testProvider?: CreemProvider) {
   if (env.WEFT_CREEM_ENABLED !== "1") return;
   const plusLimit = Number(env.WEFT_CREEM_PLUS_CREATED_BYTES);
   const freeLimit = Number(env.WEFT_FREE_SYNC_CAP_BYTES ?? 1024 ** 3);
@@ -170,7 +192,7 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
   const mode = env.WEFT_CREEM_MODE;
   const products = { month: env.WEFT_CREEM_MONTHLY_PRODUCT_ID, annual: env.WEFT_CREEM_ANNUAL_PRODUCT_ID };
   if (!origin || new URL(origin).origin !== origin || !origin.startsWith("https://") || !issuer ||
-      !apiKey || !secret || !diskBacked || !entityId(products.month, "prod") || !entityId(products.annual, "prod") ||
+      !apiKey || !secret || !entityId(products.month, "prod") || !entityId(products.annual, "prod") ||
       products.month === products.annual || (mode !== "test" && mode !== "live") ||
       !(mode === "test" ? env.CLERK_SECRET_KEY?.startsWith("sk_test_") : env.CLERK_SECRET_KEY?.startsWith("sk_live_"))) {
     throw new Error("Invalid Weft+ Creem billing configuration");
@@ -179,8 +201,8 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
       mode === "live" && (!Number.isSafeInteger(capacity) || plusLimit >= capacity * 0.85)) {
     throw new Error("Weft+ needs more storage than Free and must fit within hosted capacity");
   }
-  ledger.bind(mode, issuer, products.month!, products.annual!);
-  const restoring = ledger.restoring();
+  await ledger.bind(mode, issuer, products.month!, products.annual!);
+  const restoring = await ledger.restoring();
   const checkoutEnabled = env.WEFT_CREEM_CHECKOUT_ENABLED === "1" && !restoring;
   const expectedMode = (v: unknown) => mode === "live" ? v === "prod" : v === "test" || v === "sandbox";
   const base = mode === "live" ? "https://api.creem.io/v1/" : "https://test-api.creem.io/v1/";
@@ -204,14 +226,14 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
   async function reconcile(id: string, bound?: Checkout) {
     return serialize("subscription:" + id, async () => {
       const sub = object(await provider("subscriptions?subscription_id=" + encodeURIComponent(id)));
-      const existing = ledger.subscription(id);
+      const existing = await ledger.subscription(id);
       const meta = object(sub.metadata).referenceId;
-      const pending = typeof meta === "string" ? ledger.checkoutBy(meta) : null;
+      const pending = typeof meta === "string" ? await ledger.checkoutBy(meta) : null;
       const owner = existing?.user_id ?? bound?.user_id ?? pending?.user_id;
       const product = entityId(sub.product, "prod");
       const period = periodOf(product);
       const customer = entityId(sub.customer, "cust");
-      if (!owner || !isOpen(owner)) return;
+      if (!owner || !await isOpen(owner)) return;
       if (!period || !customer || sub.id !== id || !expectedMode(sub.mode) ||
           (bound && meta != null && meta !== bound.id) ||
           (bound && (bound.period !== period || bound.user_id !== owner)) ||
@@ -246,8 +268,8 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
           paidUntil = Math.min(through, time(sub.current_period_end_date) || through);
         }
       }
-      ledger.publish({ id, user_id: owner, customer, period, updated, status, paid_until: paidUntil },
-        bound?.id ?? pending?.id, isOpen, invoice);
+      await ledger.publish({ id, user_id: owner, customer, period, updated, status, paid_until: paidUntil },
+        bound?.id ?? pending?.id, invoice);
     });
   }
 
@@ -271,7 +293,7 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
         // the final catalogue price, subscription and invoice together.
         if (period !== checkout.period) await requireCatalog(period);
         await reconcile(id, { ...checkout, period });
-      } else if (state.status === "expired") ledger.closeCheckout(checkout.id);
+      } else if (state.status === "expired") await ledger.closeCheckout(checkout.id);
       else if (unpaidCheckout(state)) {
         if (unpaid.size >= 4096) unpaid.delete(unpaid.keys().next().value!);
         unpaid.set(checkout.id, Date.now() + 60_000);
@@ -292,7 +314,7 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
   // processing order or a checkout without a usable link blocks new sales.
   async function inspect(userId: string) {
     const links = new Map<string, string>();
-    const attempts = ledger.checkoutsFor(userId);
+    const attempts = await ledger.checkoutsFor(userId);
     await Promise.all(attempts.map(async row => {
       if (!row.remote_id) return;
       const state = await settle(row, row.remote_id);
@@ -300,14 +322,14 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
       if (unpaidCheckout(state) && url)
         links.set(row.id, urlAt(url, checkoutOrigins));
     }));
-    const remaining = ledger.checkoutsFor(userId);
+    const remaining = await ledger.checkoutsFor(userId);
     const retry = remaining.find(row => !row.remote_id);
     const blocked = remaining.some(row => row.remote_id && !links.has(row.id));
     return { links, retry, blocked, pending: retry ?? remaining[0] };
   }
 
-  function status(userId: string, { links, retry, blocked, pending }: Awaited<ReturnType<typeof inspect>>) {
-    const rows = ledger.forUser(userId);
+  async function status(userId: string, { links, retry, blocked, pending }: Awaited<ReturnType<typeof inspect>>) {
+    const rows = await ledger.forUser(userId);
     // A second renewal can still collect even after its paid term ends.
     const open = rows.filter(blocksCheckout);
     const paid = open.filter(active);
@@ -329,22 +351,22 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
 
   return {
     origin, plusLimit, checkoutEnabled,
-    plan(userId: string) {
-      return ledger.plan(userId, unpaid);
+    plan(userId: string, tx?: SQL) {
+      return ledger.plan(userId, unpaid, tx);
     },
     // Offline operator recovery. A lost create response can leave no
     // provider ID to poll, even after checkout has been disabled.
     async recoverCheckout(requestId: string, remoteId: string) {
-      const pending = ledger.checkoutBy(requestId);
-      if (!pending || pending.remote_id || !checkoutIdOf(remoteId) || !isOpen(pending.user_id))
+      const pending = await ledger.checkoutBy(requestId);
+      if (!pending || pending.remote_id || !checkoutIdOf(remoteId) || !await isOpen(pending.user_id))
         throw new Error("Expected an unresolved checkout");
       const state = await settle(pending, remoteId);
-      if (state.status === "pending" || state.status === "processing") ledger.attachCheckout(requestId, remoteId);
+      if (state.status === "pending" || state.status === "processing") await ledger.attachCheckout(requestId, remoteId);
       return state.status;
     },
     async refresh(userId: string) {
       return serialize("checkout:" + userId, async () => {
-        const existing = ledger.forUser(userId).filter(blocksCheckout);
+        const existing = (await ledger.forUser(userId)).filter(blocksCheckout);
         const [attempts] = await Promise.all([
           inspect(userId), ...existing.map(row => reconcile(row.id)),
         ]);
@@ -353,21 +375,21 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
     },
     async checkout(userId: string, period: Period, email?: string) {
       return serialize("checkout:" + userId, async () => {
-        if (!checkoutEnabled || !isOpen(userId)) return {};
+        if (!checkoutEnabled || !await isOpen(userId)) return {};
         const { links, retry, blocked } = await inspect(userId);
-        if (blocked || !isOpen(userId) || ledger.forUser(userId).some(blocksCheckout)) return {};
+        if (blocked || !await isOpen(userId) || (await ledger.forUser(userId)).some(blocksCheckout)) return {};
         // Only an idempotent retry can resolve a lost create response.
         if (retry && retry.period !== period) return { pendingPeriod: retry.period };
-        const attempts = ledger.checkoutsFor(userId);
+        const attempts = await ledger.checkoutsFor(userId);
         const previous = attempts.find(row => row.period === period);
         if (previous?.remote_id) {
           const url = links.get(previous.id);
           return url ? { url, period } : {};
         }
         await requireCatalog(period);
-        const rows = ledger.forUser(userId);
-        if (!isOpen(userId) || rows.some(blocksCheckout)) return {};
-        const pending = ledger.reserve(userId, period);
+        const rows = await ledger.forUser(userId);
+        if (!await isOpen(userId) || rows.some(blocksCheckout)) return {};
+        const pending = await ledger.reserve(userId, period);
         const record = rows[0];
         const state = object(await provider("checkouts", {
           product_id: products[pending.period], request_id: pending.id, metadata: { referenceId: pending.id },
@@ -379,9 +401,9 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
             entityId(state.product, "prod") !== products[pending.period] || !checkoutStates.has(String(state.status))) {
           throw new Error("Invalid Creem checkout response");
         }
-        if (!isOpen(userId)) return {};
+        if (!await isOpen(userId)) return {};
         const url = unpaidCheckout(state) ? urlAt(state.checkout_url, checkoutOrigins) : null;
-        ledger.attachCheckout(pending.id, remoteId, url);
+        await ledger.attachCheckout(pending.id, remoteId, url);
         if (!url) {
           await settle(pending, remoteId);
           return {};
@@ -389,16 +411,16 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
         // Payment may have started on the other link while creating this one,
         // even if its webhook has not arrived yet.
         const other = attempts.find(row => row.period !== period);
-        if (other?.remote_id && ledger.checkoutBy(other.id)) {
+        if (other?.remote_id && await ledger.checkoutBy(other.id)) {
           const latest = await settle(other, other.remote_id);
           if (!unpaidCheckout(latest) && latest.status !== "expired") return {};
         }
-        if (!isOpen(userId) || ledger.forUser(userId).some(blocksCheckout)) return {};
+        if (!await isOpen(userId) || (await ledger.forUser(userId)).some(blocksCheckout)) return {};
         return { url, period };
       });
     },
     async portal(userId: string) {
-      const rows = ledger.forUser(userId);
+      const rows = await ledger.forUser(userId);
       const row = rows.find(blocksCheckout) ?? rows[0];
       if (!row) return {};
       const link = object(await provider("customers/billing", { customer_id: row.customer }));
@@ -415,7 +437,7 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
       if (typeof event.eventType !== "string" || !entityId(event.id, "evt")) return 400;
       const payload = object(event.object);
       if (event.eventType === "checkout.completed") {
-        const checkout = typeof payload.request_id === "string" ? ledger.checkoutBy(payload.request_id) : null;
+        const checkout = typeof payload.request_id === "string" ? await ledger.checkoutBy(payload.request_id) : null;
         const id = checkoutIdOf(payload.id);
         if (checkout && id && (!checkout.remote_id || checkout.remote_id === id)) await settle(checkout, id);
         else if (restoring && !checkout) throw new Error("Unreconciled checkout");
@@ -423,12 +445,12 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
         const sub = event.eventType.startsWith("subscription.") ? payload : object(payload.subscription);
         const id = entityId(sub, "sub") || entityId(payload.subscription, "sub") || entityId(object(payload.transaction).subscription, "sub");
         const meta = object(sub.metadata).referenceId;
-        const pending = typeof meta === "string" ? ledger.checkoutBy(meta) : null;
+        const pending = typeof meta === "string" ? await ledger.checkoutBy(meta) : null;
         // A subscription notification may arrive first. Only the checkout
         // read can establish that the buyer switched to a bundled product.
         if (id && pending?.remote_id && periodOf(entityId(sub.product, "prod")) !== pending.period)
           await settle(pending, pending.remote_id);
-        else if (id && (ledger.subscription(id) || pending)) await reconcile(id);
+        else if (id && (await ledger.subscription(id) || pending)) await reconcile(id);
         else if (restoring && id) throw new Error("Unreconciled subscription");
       }
       return 204;

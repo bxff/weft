@@ -1,3 +1,4 @@
+import { testDatabase } from "./postgres";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,7 +9,9 @@ import { startCloud, type CloudServer } from "../src/server";
 let dir: string;
 let cloud: CloudServer;
 const sdk = "export const editor = 'native';\n".repeat(500);
-beforeAll(() => {
+let database: Awaited<ReturnType<typeof testDatabase>>;
+beforeAll(async () => {
+  database = await testDatabase();
   dir = mkdtempSync(join(tmpdir(), "weft-precompressed-"));
   writeFileSync(join(dir, "sdk.js"), sdk);
   writeFileSync(join(dir, "sdk.js.gz"), gzipSync(sdk));
@@ -25,11 +28,11 @@ beforeAll(() => {
   writeFileSync(join(dir, "_app/immutable/editor.example.js"), sdk);
   writeFileSync(join(dir, "_app/immutable/editor.example.js.br"), brotliCompressSync(Buffer.from(sdk)));
   writeFileSync(join(dir, "fonts/existing.woff2"), "font fixture");
-  cloud = startCloud({ port: 0, testLocal: true, staticDir: dir });
+  cloud = await startCloud({ db:database.url, port: 0, testLocal: true, staticDir: dir });
 });
-afterAll(() => {
-  cloud.stop();
-  cloud.store.close();
+afterAll(async () => {
+  await cloud.stop();
+  await database.close();
   rmSync(dir, { recursive: true, force: true });
 });
 
