@@ -186,6 +186,13 @@ impl Journal {
             return BTreeSet::new();
         };
         let mut stale = copy.stale.clone();
+        stale.extend(
+            self.unverified_v2
+                .get(writer)
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
         if !self.removed.is_empty() && copy.view.basis.tag != self.log.tag() {
             stale.extend(
                 self.removed

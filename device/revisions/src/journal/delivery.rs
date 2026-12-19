@@ -86,6 +86,15 @@ impl Journal {
         let Some(copy) = self.state.copies.get(writer) else {
             return Ok(None);
         };
+        if self.unverified_v2.contains_key(writer)
+            || copy
+                .pending
+                .as_ref()
+                .is_some_and(|d| !d.committed && d.keys.iter().any(|key| copy.stale.contains(key)))
+        {
+            // A new delivery must not displace the old physical proof.
+            return Ok(None);
+        }
         if resume {
             return Ok(copy.pending.clone());
         }
