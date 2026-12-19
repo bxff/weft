@@ -38,6 +38,8 @@ export class RmDocument {
         this.blocks = blocks
     }
 
+    static parse(data: ArrayBuffer | Uint8Array): RmDocument
+    static parse(data: ArrayBuffer | Uint8Array, options?: ReadOptions): RmDocument
     static parse(data: ArrayBuffer | Uint8Array, options?: ReadOptions): RmDocument {
         return new RmDocument([...readBlocks(data, options)])
     }

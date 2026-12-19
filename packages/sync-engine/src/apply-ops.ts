@@ -323,12 +323,38 @@ function paintOrder(doc: RmDocument) {
         if (order.length < 2) return
         const linked = (a: Origin, b: Origin) => crdtIdEquals(b.leftId, a.itemId) || crdtIdEquals(a.rightId, b.itemId)
         const run = order.filter(b => !b || b.deletedLength <= 1)
-        const chain = run.every((b, i) => b && b.type !== 'sceneGroupItem' && (!i || linked(run[i - 1]!, b)))
+        // Concurrent copies in the same gap name its two bounds, not one
+        // another. Require all named bounds around this pair in this
+        // layer, a known start and no compact erasures.
+        const first = order[0]
+        const anchored = run.length === order.length && first && isEndMarker(first.leftId)
+        let bounds: Map<string, number> | undefined
+        let writers: Map<number, string> | undefined
+        const siblings = (a: Origin, b: Origin, i: number) => {
+            if (!anchored || !crdtIdEquals(a.leftId, b.leftId) || !crdtIdEquals(a.rightId, b.rightId)) return false
+            // On an empty layer both origins are zero. Only accept a
+            // tied initial clock from two distinct registered writers.
+            if (isEndMarker(a.leftId) && isEndMarker(a.rightId)) {
+                if (a.itemId.part2 !== b.itemId.part2) return false
+                writers ??= doc.authorTable()
+                const x = writers.get(a.itemId.part1)
+                const y = writers.get(b.itemId.part1)
+                return x !== undefined && y !== undefined && x !== y
+            }
+            if (!bounds) {
+                bounds = new Map()
+                for (const [j, item] of run.entries()) if (item) bounds.set(crdtIdKey(item.itemId), j)
+            }
+            const left = isEndMarker(a.leftId) ? -1 : bounds.get(crdtIdKey(a.leftId))
+            const right = isEndMarker(a.rightId) ? run.length : bounds.get(crdtIdKey(a.rightId))
+            return left !== undefined && right !== undefined && left < i - 1 && right > i
+        }
+        const chain = run.every((b, i) => b && b.type !== 'sceneGroupItem' &&
+            (!i || linked(run[i - 1]!, b) || siblings(run[i - 1]!, b, i)))
         // An unknown first gap (for example a compact erase) cannot
         // prove a predecessor. Use the successor for the entire layer
         // so two adjacent moves never claim the same gap.
-        const first = order[0]
-        const forced = chain && run.length === order.length && first && isEndMarker(first.leftId)
+        const forced = chain && anchored
         if (forced) slots.set(crdtIdKey(first.itemId), null)
         else {
             after.add(crdtIdKey(parentId))
@@ -342,8 +368,10 @@ function paintOrder(doc: RmDocument) {
             const left = positions[i - 1]
             let right = positions[i]
             if (!right?.deletedLength) next = right
-            if (left && next && linked(left, next)) right = next
-            if (!left || !right || left.type === 'sceneGroupItem' || left.deletedLength > 1 || !linked(left, right)) continue
+            // When inserting before each tombstone, keep its immediate predecessor.
+            // A new copy can sit between two records that still link to each other.
+            if (!forced && left && next && linked(left, next)) right = next
+            if (!left || !right || left.type === 'sceneGroupItem' || left.deletedLength > 1 || (!forced && !linked(left, right))) continue
             const to = crdtIdKey(right.itemId)
             const from = crdtIdKey(left.itemId)
             // Writer sorting can move a bounded placement away from the

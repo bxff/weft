@@ -529,7 +529,7 @@ export interface ReadOptions {
     /** Required only when opening v3–5. An existing v6 migration is retained. */
     legacy?: LegacyPageOptions
     /** Reject an incomplete final frame, including a short header. */
-    strictFraming?: boolean
+    strictFraming?: boolean | undefined
     reader?: '3.26' | '3.29'
 }
 

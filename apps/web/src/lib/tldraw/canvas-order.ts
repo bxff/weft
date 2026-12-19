@@ -146,15 +146,32 @@ export function displayStack(
     const updates: Pick<Entry, 'id' | 'type' | 'index'>[] = []
     for (const rows of children.values()) {
         const painted = rows.filter(row => rank.has(row.id)).sort((a, b) => rank.get(a.id)! - rank.get(b.id)!)
-        const key = (shape: Entry) => preferred.get(shape.id) ?? shape.index
-        rows.sort((a, b) => {
-            if (a.type === 'device-text' || b.type === 'device-text') return a.type === b.type ? 0 : a.type === 'device-text' ? -1 : 1
-            const left = key(a), right = key(b)
-            return left === right ? (a.id < b.id ? -1 : 1) : left < right ? -1 : 1
-        })
-        let j = 0
-        const sorted = rows.map(row => rank.has(row.id) ? painted[j++]! : row)
-        const indices = siblingIndices(sorted.map(row => preferred.get(row.id)), sorted.map(row => row.index))
+        let sorted = painted
+        let indices = siblingIndices(painted.map(row => preferred.get(row.id)), painted.map(row => row.index))
+        if (painted.length !== rows.length) {
+            // Resolve the native stack first. Using a loose stroke's old SDK
+            // index can move an unpainted shape again on the next replay.
+            const native = new Map(painted.map((row, i) => [row.id, indices[i]!]))
+            const occupied = new Set(indices)
+            const key = (row: Entry) => native.get(row.id) ?? preferred.get(row.id)
+            sorted = rows.sort((a, b) => {
+                if (a.type === 'device-text' || b.type === 'device-text') return a.type === b.type ? 0 : a.type === 'device-text' ? -1 : 1
+                const aKey = key(a), bKey = key(b)
+                const left = aKey ?? a.index, right = bKey ?? b.index
+                if (left !== right) return left < right ? -1 : 1
+                // An unbound row must stay after a tie once it gets a fresh index.
+                if (aKey && !bKey) return -1
+                if (bKey && !aKey) return 1
+                return a.id < b.id ? -1 : 1
+            })
+            // A stored browser-only index can collide with a native one.
+            // Preserve the native key and fill the gap on the chosen side.
+            const anchors = sorted.map(row => {
+                const index = preferred.get(row.id)
+                return native.get(row.id) ?? (index && !occupied.has(index) ? index : undefined)
+            })
+            indices = siblingIndices(anchors, sorted.map(row => row.index))
+        }
         for (const [i, row] of sorted.entries()) {
             const index = indices[i]!
             if (index !== row.index) updates.push({ id: row.id, type: row.type, index })

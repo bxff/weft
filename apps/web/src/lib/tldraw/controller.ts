@@ -918,8 +918,11 @@ export class StudioController {
                 !isEqual(live.meta.weftHistory, d.meta.weftHistory)) return true
             // A tablet move changes the accepted pose independently of the hash.
             const desired = Mat.Translate(d.x, d.y).rotate(d.rotation)
-            return !sameTransform(this.editor.getShapeLocalTransform(live), desired) ||
-                hashOf(live, this.editor) !== revByShape.get(d.id)
+            if (live.type !== d.type || !sameTransform(this.editor.getShapeLocalTransform(live), desired)) return true
+            // Native erases and moves clear the projection hash. Compare the
+            // visible props directly so a replay keeps the derived sibling index.
+            const revision = revByShape.get(d.id)
+            return revision === '' ? !isEqual(live.props, d.props) : hashOf(live, this.editor) !== revision
         })
         if (toCreate.length) this.editor.createShapes(toCreate as never[])
         if (toUpdate.length) this.editor.updateShapes(toUpdate as never[])

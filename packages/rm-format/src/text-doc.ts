@@ -272,6 +272,8 @@ export interface CharPosition {
     deleted?: boolean
 }
 
+export function rootTextCharPositions(text: Text): CharPosition[]
+export function rootTextCharPositions(text: Text, options?: { includeSurrogateTails?: boolean | undefined }): CharPosition[]
 export function rootTextCharPositions(text: Text, { includeSurrogateTails = false } = {}): CharPosition[] {
     const expanded = expandRootTextSequence(text.items.allItems(), undefined, text.items.authors)
     const ids = expanded.orderedIds()

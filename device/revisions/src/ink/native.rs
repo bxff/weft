@@ -418,7 +418,11 @@ impl<'a> Item<'a> {
         let kind = header[3];
         let value = if b.is_empty() && matches!(kind, 3..=6 | 8 | 15) {
             require(links.deleted > 0)?;
-            Value::Empty
+            if kind == 6 {
+                Value::Opaque(b, None)
+            } else {
+                Value::Empty
+            }
         } else if matches!(kind, 3..=5 | 15) && !b.is_empty() {
             require(links.deleted == 0)?;
             let raw = b;
@@ -466,7 +470,12 @@ impl<'a> Item<'a> {
                 Value::Opaque(raw, asset)
             }
         } else {
-            require(kind == 8 && !b.is_empty())?;
+            // SceneTextItem and SceneTombstoneItem share the scene ID
+            // envelope. Their value, including its discriminator, is opaque.
+            require(matches!(kind, 6 | 8) && !b.is_empty())?;
+            if b.first() == Some(&0x6c) {
+                require(!sub(&mut &*b, 0x6c)?.is_empty())?;
+            }
             Value::Opaque(b, None)
         };
         let item = Self {
@@ -1415,7 +1424,11 @@ impl<'a> Page<'a> {
     // records. A fresh native observation can instead integrate repeated
     // register frames in the physical order the reader saw them.
     fn view(bytes: &'a [u8], s: &Slots, table: &Table) -> Option<Self> {
-        Self::parse(bytes, s, Some(table))
+        let page = Self::parse(bytes, s, Some(table))?;
+        if page.opaque.iter().any(|o| matches!(o, Opaque::Raw(_))) {
+            page.check_anchors()?;
+        }
+        Some(page)
     }
 
     fn parse(bytes: &'a [u8], s: &Slots, table: Option<&Table>) -> Option<Self> {
@@ -1505,7 +1518,7 @@ impl<'a> Page<'a> {
                         .push(Registry::read(header, b, s, &mut remaining)?);
                     Record::Images(page.images.len() - 1)
                 }
-                3..=5 | 8 | 15 => {
+                3..=6 | 8 | 15 => {
                     let (mut item, missing) = Item::read(header, b, s)?;
                     if table.is_some() {
                         if let Value::Glyph(glyph) = &mut item.value {
@@ -1517,7 +1530,13 @@ impl<'a> Page<'a> {
                     if kind == 3 {
                         page.opaque.push(Opaque::Glyph(item));
                     }
-                    if let Some(stamp) = missing {
+                    if kind == 6 {
+                        // The 3.29 reader retains SceneTextItem as an
+                        // unknown block. Reserve the SDK-visible IDs above,
+                        // but keep the complete frame and original slots.
+                        page.opaque.push(Opaque::Raw(raw));
+                        Record::Unknown(raw)
+                    } else if let Some(stamp) = missing {
                         page.unbound.insert(id, stamp);
                         if table.is_some() {
                             Record::Item(id)

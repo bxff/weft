@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { DefaultFillStyle, Mat, b64Vecs, defaultGeoTypeDefinitions, type TLGeoShape } from 'tldraw'
 import { RmDocument } from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink'
-import type { LocalOp } from '@weft/sync-engine'
+import { itemRefKey, RefResolver, type LocalOp, type OverlayDocument } from '@weft/sync-engine'
 import { applyOps } from '../../../../../packages/sync-engine/src/apply-ops'
 import { StudioController } from './controller'
 
@@ -101,4 +101,57 @@ test('pattern fill stays clipped, evenly spaced and diagonal in the rotated shap
         expect(offsets.length).toBeGreaterThan(25)
         expect(offsets.every((value, i) => !i || Math.abs(value - offsets[i - 1]! - 8 * scale) < tolerance)).toBe(true)
     }
+})
+
+test('an unpainted rectangle keeps its stored slot through native replay and deletion', () => {
+    const doc = RmDocument.empty(authorUuid)
+    const overlay: OverlayDocument = { shapes: [] }
+    const version = { ts: 1, actor: authorUuid }
+    const rectangle = (name: string, index: string, dash: string) => ({
+        id: 'shape:' + name, type: 'geo', parentId: 'page:p', x: 0, y: 0, rotation: 0, index,
+        props: { geo: 'rectangle', dash, fill: 'none', scale: 1, size: 'm', w: 200, h: 150, growY: 0 },
+    })
+    const empty = rectangle('empty', 'a1', 'none')
+    const box = rectangle('box', 'a2', 'solid')
+    const loose = { id: 'shape:pen', type: 'draw', parentId: 'page:p', index: 'a0' }
+    let shapes = [loose, empty, box]
+    let writes = 0
+    const controller = Object.assign(Object.create(StudioController.prototype), {
+        editor: {
+            getShapePageTransform: () => Mat.Translate(0, 0),
+            getShapeGeometry: () => ({ vertices, isClosed: true }),
+            getCurrentPageShapes: () => shapes,
+            run: (fn: () => void) => fn(),
+            updateShapes(updates: { id: string; index: string }[]) {
+                writes++
+                shapes = shapes.map(s => ({ ...s, ...updates.find(u => u.id === s.id) }))
+            },
+        },
+        pending: new Map(), overlayLayers: new Map(), session: { currentOverlay: overlay },
+    })
+    const ops = [empty, box].map(s => controller.projectShape(s, version, undefined, version))
+    applyOps(doc, overlay, ops, { authorUuid })
+    expect(overlay.shapes.find(s => s.shapeId === empty.id)!.rendered).toEqual([])
+    const line = doc.blocks.find(b => b.type === 'sceneLineItem')!.line!
+    const pen = doc.appendLine(line, { authorUuid })
+    const resolver = new RefResolver(doc)
+    controller.inkShapes = new Map([[itemRefKey(resolver.toRef(pen.itemId)!), loose.id]])
+    const saved = doc.serialize()
+    const replay = (expected: string[]) => {
+        const json = JSON.stringify(overlay)
+        controller.session = { document: RmDocument.parse(doc.serialize()), currentOverlay: JSON.parse(json) }
+        controller.applyBrowserOrder()
+        const stack = () => shapes.slice().sort((a, b) => a.index < b.index ? -1 : 1).map(s => s.id)
+        expect(stack()).toEqual(expected)
+        writes = 0
+        controller.applyBrowserOrder()
+        expect(writes).toBe(0)
+        expect(stack()).toEqual(expected)
+        expect(controller.session.document.serialize()).toEqual(saved)
+        expect(JSON.stringify(controller.session.currentOverlay)).toBe(json)
+    }
+    replay([empty.id, box.id, loose.id])
+    applyOps(doc, overlay, [{ type: 'remove-shape', shapeId: empty.id, version: { ...version, ts: 2 } }], { authorUuid })
+    shapes = shapes.filter(s => s.id !== empty.id)
+    replay([box.id, loose.id])
 })

@@ -488,7 +488,7 @@ impl<'a> ItemsById<'a> {
         let mut active = BTreeSet::new();
         for (&key, item) in &self.values {
             let id = resolved(key, table);
-            if item.links.deleted != 0 || self.detached.contains_key(&id) {
+            if item.header[3] == 6 || item.links.deleted != 0 || self.detached.contains_key(&id) {
                 continue;
             }
             let child = if let Value::Group(node) = item.value {

@@ -406,13 +406,6 @@ impl<'a> Page<'a> {
             .find(|r| matches!(r, Opaque::Migration(..)))
     }
 
-    fn raw_context(&self) -> impl Iterator<Item = &&'a [u8]> {
-        self.opaque.iter().filter_map(|o| match o {
-            Opaque::Raw(raw) => Some(raw),
-            _ => None,
-        })
-    }
-
     fn raw_extensions(&self) -> impl Iterator<Item = (u8, &'a [u8])> + '_ {
         self.order.iter().filter_map(|r| match r {
             Record::Raw(raw) if raw[4] != 0 => Some((raw[7], &raw[8..8 + usize::from(raw[4])])),
@@ -421,7 +414,11 @@ impl<'a> Page<'a> {
     }
 
     fn compatible_raw(&self, old: &Self) -> bool {
-        self.raw_context().eq(old.raw_context())
+        // The four or five known counters are local. New trailing
+        // properties still belong to their original document.
+        let tail = |page: &Self| page.format.map_or(&[][..], |(_, _, tail)| tail);
+        self.same_unknown(old)
+            && tail(self) == tail(old)
             && self.raw_extensions().eq(old.raw_extensions())
             && self.extensions == old.extensions
             && old.items.iter().all(|(id, item)| {
@@ -670,7 +667,11 @@ pub(in crate::ink) fn needs_native_pair(base: &[u8], incoming: &[u8], live: &[u8
                 // Only an optional ID and a fixed-width attribute can
                 // follow the pen move tag. A match needs a full parse.
                 5 => possible_move |= frame.payload.iter().rev().take(17).any(|&v| v == 0x7f),
-                _ => (),
+                1..=4 | 8 | 10 => (),
+                9 if prelude => (),
+                // Scene text, opaque records and late author tables
+                // need the same checks as a signed native delta.
+                _ => return Some((migration, image, possible_move, true)),
             }
             prelude &= prelude_frame(frame.header[3], frame.header[1]);
         }
@@ -678,10 +679,10 @@ pub(in crate::ink) fn needs_native_pair(base: &[u8], incoming: &[u8], live: &[u8
     }
     let a = authors(incoming)?;
     let mut b = authors(live)?;
-    let (left, a_image, a_pen, a_repeated) = profile(incoming, &a)?;
-    let (right, b_image, b_pen, b_repeated) = profile(live, &b)?;
+    let (left, a_image, a_pen, a_native) = profile(incoming, &a)?;
+    let (right, b_image, b_pen, b_native) = profile(live, &b)?;
     // Both editors can have already flattened a repeated source frame.
-    if a_repeated || b_repeated || left.id != right.id || profile(base, &authors(base)?)?.3 {
+    if a_native || b_native || left.id != right.id || profile(base, &authors(base)?)?.3 {
         return Some(true);
     }
     if !(a_image || b_image || (a_pen && b_pen)) {

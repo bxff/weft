@@ -1452,6 +1452,170 @@ fn repeated_native_nodes_apply_registered_fields_in_physical_order() {
     }
 }
 
+#[test]
+fn optional_frames_cannot_move_between_surviving_pens() {
+    let observed = |after| {
+        let mut w = page(2);
+        for clock in [14, 15] {
+            stroke(&mut w, (2, clock), END, 1, false);
+            if clock == after {
+                w.frame(&[0, 0, 1, 201], |w| w.data.extend([3, 1, 2]));
+                w.frame(&[2, 0, 3, 202, 7, 8], |w| w.data.extend([9]));
+            }
+        }
+        w.data
+    };
+    let (a, b) = (observed(14), observed(15));
+    let (x, y) = (checkpoint(&a), checkpoint(&b));
+    assert_ne!(x.normalized_hash(), y.normalized_hash());
+    for (before, after) in [(&x, &y), (&y, &x)] {
+        assert!(native_changes(Some(before.page()), after.page()).is_none());
+        assert!(crate::ink::native_restore(before.page(), after.page(), [5; 16], 0).is_none());
+        assert!(native_merge(before, after).is_none());
+        for observed in [false, true] {
+            assert!(merge(before.page(), after.page(), before.page(), observed, &[]).is_none());
+        }
+        assert!(native_apply(Some(before), &[initial(after.page())]).is_none());
+        assert_eq!(native_merge(before, before).as_ref(), Some(before));
+    }
+}
+
+#[test]
+fn an_optional_frame_needs_one_unambiguous_predecessor() {
+    let base = page(2).data;
+    let body = runs(2, &[(40, END, END, 0, "A")], 500., None);
+    let root = &body[base.len()..];
+    let extra = &[1, 0, 0, 0, 0, 0, 1, 201, 9][..];
+    for frames in [[root, extra, root], [root, root, extra]] {
+        let page = [&base[..], &frames.concat()].concat();
+        assert!(native_changes(None, &page).is_none());
+    }
+    // Repeated text elsewhere can still be safely integrated.
+    let safe = [&base[..], extra, root, root].concat();
+    let expected = [&base[..], extra, root].concat();
+    assert_eq!(checkpoint(&safe), checkpoint(&expected));
+}
+
+#[test]
+fn a_future_property_after_the_counters_cannot_be_discarded() {
+    let mut plain = page(0).data;
+    let mut data = &plain[HEADER.len()..];
+    let (start, end) = loop {
+        let start = plain.len() - data.len();
+        if block(&mut data).unwrap().0 == 10 {
+            break (start, plain.len() - data.len());
+        }
+    };
+    let future = |value| {
+        let mut bytes = plain.clone();
+        bytes[start] += 3;
+        bytes.splice(end..end, [0x91, 1, value]);
+        bytes
+    };
+    let a = future(2);
+    for b in [future(3), plain.clone()] {
+        assert!(native_changes(Some(&a), &b).is_none());
+        assert!(crate::ink::native_restore(&a, &b, [5; 16], 0).is_none());
+    }
+    // Local counter increments are still ignored.
+    plain[start + 9] += 1;
+    assert!(native_changes(Some(&page(0).data), &plain)
+        .unwrap()
+        .is_empty());
+}
+
+fn scene_marker(kind: u8, deleted: u32, tail: &[u8]) -> Vec<u8> {
+    let mut body = Writer::default();
+    body.frame(&[0, 0, 1, kind], |w| {
+        w.key(0x1f, (0, 11));
+        w.key(0x2f, (1, 15));
+        w.key(0x3f, END);
+        w.key(0x4f, END);
+        w.data.push(0x54);
+        w.data.extend(deleted.to_le_bytes());
+        w.data.extend(tail);
+    });
+    body.data
+}
+
+#[test]
+fn scene_text_and_tombstone_ids_reserve_their_entire_span_on_restore() {
+    for kind in [6, 8] {
+        // Same opaque discriminator and bytes as the SDK's wire control.
+        for tail in [&[][..], &[0x6c, 4, 0, 0, 0, 17, 99, 0, 255]] {
+            let marker = scene_marker(kind, 3, tail);
+            let make = |erase| {
+                let mut w = page(0);
+                stroke(&mut w, (1, 14), END, 1, erase);
+                w.data.extend(&marker);
+                w.data
+            };
+            let (active, erased) = (make(false), make(true));
+            let old = checkpoint(&erased);
+            assert_eq!(old.max_clock(), 17);
+            let (bytes, aliases) =
+                crate::ink::native_restore(&erased, &active, [1; 16], 0).unwrap();
+            assert_eq!(aliases[&([1; 16], 14)], ([1; 16], 18));
+            let edit = native_changes(Some(&erased), &bytes).unwrap();
+            let restored = native_apply(Some(&old), &[edit]).unwrap();
+            assert_eq!(restored.max_clock(), 18);
+            assert!(restored.page().windows(marker.len()).any(|v| v == marker));
+            assert_eq!(native_merge(&restored, &old), Some(restored));
+        }
+        for invalid in [&[0x6c, 0, 0, 0, 0][..], &[0x6c, 4, 0, 0, 0, 17]] {
+            let mut w = page(0);
+            w.data.extend(scene_marker(kind, 1, invalid));
+            assert!(native_changes(None, &w.data).is_none());
+        }
+    }
+}
+
+#[test]
+fn a_scene_text_block_preserves_its_original_slots_and_raw_position() {
+    // The 3.29 reader calls this an unknown CrdtTextItem and retains its
+    // complete payload. The SDK still exposes the IDs to other editors.
+    let names = [[1; 16], [9; 16], [2; 16]];
+    let mut source = blank(&names);
+    stroke(&mut source, (1, 14), END, 1, false);
+    let mut marker = scene_marker(6, 3, &[]);
+    marker[12] = 2;
+    source.data.extend(&marker);
+    stroke(&mut source, (1, 18), END, 2, false);
+    let original = checkpoint(&source.data);
+    assert_eq!(original.page(), source.data);
+    assert!(crate::ink::guest_ink(original.page()).is_err());
+    let mut peer = blank(&names);
+    stroke(&mut peer, (2, 16), END, 3, false);
+    assert!(native_merge(&original, &checkpoint(&peer.data)).is_none());
+}
+
+#[test]
+fn opaque_prelude_frames_survive_a_new_dictionary_and_peer_migration() {
+    let original = page(0).data;
+    let mut rest = &original[HEADER.len()..];
+    assert_eq!(block(&mut rest).unwrap().0, 9);
+    let names = &original[HEADER.len()..original.len() - rest.len()];
+    assert_eq!(block(&mut rest).unwrap().0, 0);
+    let optional = &[1, 0, 0, 0, 0, 0, 1, 201, 9][..];
+    for prefix in [[optional, names], [names, optional]] {
+        let source = [HEADER, &prefix.concat(), rest].concat();
+        let first = checkpoint(&source);
+        assert_eq!(native_merge(&first, &first).as_ref(), Some(&first));
+        let combined = native_merge(&first, &checkpoint(&original)).unwrap();
+        assert_eq!(checkpoint(combined.page()).page(), combined.page());
+        assert!(combined.page()[HEADER.len()..].starts_with(&prefix.concat()));
+    }
+    // A scene text tombstone before its dictionary previously made
+    // every replay generate another late, opaque copy of the dictionary.
+    let body = scene_marker(6, 1, &[]);
+    let late = [HEADER, &body, names, rest].concat();
+    assert!(native_apply(None, &[initial(&late)]).is_none());
+    let valid = [HEADER, names, &body, rest].concat();
+    let first = checkpoint(&valid);
+    assert_eq!(native_merge(&first, &first).as_ref(), Some(&first));
+    assert!(native_merge(&first, &checkpoint(&original)).is_none());
+}
+
 mod import;
 mod variants;
 

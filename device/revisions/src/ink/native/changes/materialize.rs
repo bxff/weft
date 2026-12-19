@@ -23,6 +23,54 @@ fn merge_node<'a>(
 }
 
 impl<'a> Page<'a> {
+    // Optional records are byte-preserved in runs immediately after
+    // their known predecessor. A moved run can refer to a different
+    // object even if every byte in the run is unchanged.
+    fn anchored(&self) -> impl Iterator<Item = (After<'a>, Record<'a>)> + '_ {
+        let mut anchor = After::Header;
+        self.order.iter().copied().map(move |record| {
+            let before = anchor;
+            if !matches!(record, Record::Unknown(_)) {
+                anchor = After::anchor(record);
+            }
+            (before, record)
+        })
+    }
+
+    // Merging repeated rows erases the distinction between them. An
+    // optional frame attached to one particular row must stay pending.
+    pub(in crate::ink::native) fn check_anchors(&self) -> Option<()> {
+        let mut attached = BTreeMap::new();
+        for (anchor, record) in self.anchored() {
+            if matches!(record, Record::Unknown(_)) {
+                match anchor {
+                    After::Prefix(9)
+                    | After::Record(Record::Info | Record::Text | Record::Layer(_)) => {
+                        attached.insert(anchor, false);
+                    }
+                    After::Record(Record::Images(_)) => require(self.images.len() == 1)?,
+                    _ => (),
+                }
+            }
+        }
+        if !attached.is_empty() {
+            for &record in &self.order {
+                if let Some(seen) = attached.get_mut(&After::anchor(record)) {
+                    require(!*seen)?;
+                    *seen = true;
+                }
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn same_unknown(&self, old: &Self) -> bool {
+        let unknown = |(_, r): &(_, _)| matches!(r, Record::Unknown(_));
+        self.anchored()
+            .filter(unknown)
+            .eq(old.anchored().filter(unknown))
+    }
+
     fn integrate_structure(
         &mut self,
         page: &Self,
@@ -53,7 +101,13 @@ impl<'a> Page<'a> {
 
     pub(super) fn display_order(&self, table: &Table) -> Option<Vec<Key>> {
         let mut groups = BTreeMap::<Key, Vec<&Item>>::new();
+        let mut opaque = 0;
         for item in self.items.values() {
+            // SceneTextItem is emitted through its preserved raw frame.
+            if item.header[3] == 6 {
+                opaque += 1;
+                continue;
+            }
             groups.entry(item.parent).or_default().push(item);
         }
         let mut out = Vec::with_capacity(self.items.len());
@@ -71,7 +125,7 @@ impl<'a> Page<'a> {
                 out.push(group[i].links.id);
             }
         }
-        require(out.len() == self.items.len())?;
+        require(out.len() + opaque == self.items.len())?;
         Some(out)
     }
 }
@@ -112,9 +166,8 @@ struct Context<'a> {
 
 impl<'a> Context<'a> {
     fn include(&mut self, page: &Page<'a>, use_migration: bool) -> Option<()> {
-        let mut anchor = After::Header;
         let mut unknown = Vec::new();
-        for &record in &page.order {
+        for (anchor, record) in page.anchored() {
             if let Record::Unknown(raw) = record {
                 unknown.push((anchor, raw));
                 continue;
@@ -170,19 +223,12 @@ impl<'a> Context<'a> {
                     }
                 }
             }
-            anchor = After::anchor(record);
         }
         if !unknown.is_empty() {
-            if !self.unknown.is_empty() {
-                require(
-                    unknown
-                        .iter()
-                        .map(|p| p.1)
-                        .eq(self.unknown.iter().map(|p| p.1)),
-                )?;
-                self.unknown = std::mem::take(&mut self.unknown).min(unknown);
-            } else {
+            if self.unknown.is_empty() {
                 self.unknown = unknown;
+            } else {
+                require(self.unknown == unknown)?;
             }
         }
         Some(())
@@ -244,6 +290,11 @@ impl<'a> Context<'a> {
         let expected = self.unknown.iter().map(|(_, raw)| *raw).collect::<Vec<_>>();
         let mut pending = BTreeMap::<_, Vec<_>>::new();
         for (anchor, raw) in self.unknown {
+            // A body frame would turn the generated dictionary into a
+            // late registration or hide an incoming migration record.
+            if anchor == After::Header || (anchor == After::Prefix(9) && !migration.is_empty()) {
+                require(prelude_frame(raw[7], raw[5]))?;
+            }
             pending
                 .entry(anchor)
                 .or_default()

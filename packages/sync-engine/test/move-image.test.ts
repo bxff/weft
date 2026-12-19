@@ -223,6 +223,83 @@ describe('move-image', () => {
         })
     }
 
+    test('dragging a copy placed between two photos keeps it below the upper photo', () => {
+        const fixture = imageDoc()
+        let doc = RmDocument.parse(fixture.doc.serialize())
+        const image = [...doc.tree().walk()].flatMap(([, v]) => v.kind === 'image' ? [v] : [])[0]!
+        const upper = doc.appendImage(image, { authorUuid: AUTHOR })
+        const before = new RefResolver(doc).toRef(upper.itemId)!
+        const apply = (op: NativeReplacement) =>
+            applyOps(doc, { shapes: [] }, [op], { authorUuid: AUTHOR }).nativeIds!.get(op)!
+        const reopen = () => {
+            doc = RmDocument.parse(doc.serialize())
+            return [...doc.tree().walk()].flatMap(([id, value]) => value.kind === 'image' ? [id.part2] : [])
+        }
+        const copy = apply({ type: 'copy-ink', item: fixture.itemRef, source: image, paint: { before, rank: 1 } })
+        expect(reopen()).toEqual([fixture.itemRef.clock, copy.clock, before.clock])
+        const vertices = image.vertices.map((n, i) => i % 4 ? n : n + 25)
+        const moved = apply({ type: 'move-image', item: copy, vertices })
+        expect(reopen()).toEqual([fixture.itemRef.clock, moved.clock, before.clock])
+        const placement = doc.blocks.find(b => b.type === 'sceneImageItem' && b.itemId.part2 === moved.clock)
+        expect(placement?.type === 'sceneImageItem' && imageMoveOrigin(placement.extraValueData))
+            .toEqual(new RefResolver(doc).toId(copy))
+    })
+
+    for (const gap of [0, 1, 2]) {
+        test.each([false, true])(`concurrent copies in gap ${gap} keep their depth when dragged (reverse=%s)`, reverse => {
+            const fixture = imageDoc()
+            let doc = RmDocument.parse(fixture.doc.serialize())
+            const image = [...doc.tree().walk()].flatMap(([, v]) => v.kind === 'image' ? [v] : [])[0]!
+            const lower = doc.blocks.find(b => b.type === 'sceneImageItem')!
+            const upper = doc.appendImage(image, { authorUuid: AUTHOR })
+            // Two offline copies use the same clock and origins. The tablet
+            // can save the two writers in either order after the upper photo.
+            const bounds = [crdtId(0, 0), lower.itemId, upper.itemId, crdtId(0, 0)]
+            const writers = [AUTHOR.slice(0, -1) + '2', AUTHOR.slice(0, -1) + '3']
+            for (const authorUuid of reverse ? writers.reverse() : writers) {
+                const copy = doc.appendImage(image, { authorUuid })
+                copy.itemId = crdtId(copy.itemId.part1, upper.itemId.part2 + 1)
+                copy.image!.timestamp = copy.itemId
+                copy.leftId = bounds[gap]!
+                copy.rightId = bounds[gap + 1]!
+            }
+            const reopen = () => {
+                doc.normalizeLayout()
+                doc = RmDocument.parse(doc.serialize())
+                const resolver = new RefResolver(doc)
+                return [...doc.tree().walk()].flatMap(([id, v]) => v.kind === 'image' ? [resolver.toRef(id)!] : [])
+            }
+            const expected = reopen()
+            const owners = [AUTHOR, AUTHOR]
+            owners.splice(gap, 0, ...writers.sort())
+            expect(expected.map(ref => ref.authorUuid)).toEqual(owners)
+            for (const index of [gap, ...[0, 1, 2, 3].filter(i => i !== gap)]) {
+                const vertices = image.vertices.map((v, i) => i % 4 ? v : v + 25)
+                const op: ImageMoveOp = { type: 'move-image', item: expected[index]!, vertices }
+                expected[index] = applyOps(doc, { shapes: [] }, [op], { authorUuid: AUTHOR }).nativeIds!.get(op)!
+                expect(reopen()).toEqual(expected)
+            }
+        })
+    }
+
+    test('the first two photos from independent writers can have no prior neighbor', () => {
+        const { doc } = imageDoc()
+        const original = doc.blocks.find(b => b.type === 'sceneImageItem')!
+        const peer = doc.appendImage(original.image!, { authorUuid: ASSET })
+        peer.itemId = crdtId(peer.itemId.part1, original.itemId.part2)
+        peer.image!.timestamp = peer.itemId
+        peer.leftId = peer.rightId = crdtId(0, 0)
+        const stack = (page: RmDocument) => {
+            const refs = new RefResolver(page)
+            return [...page.tree().walk()].flatMap(([id, v]) => v.kind === 'image' ? [refs.toRef(id)!] : [])
+        }
+        const [lower, upper] = stack(doc)
+        const vertices = original.image!.vertices.map((v, i) => i % 4 ? v : v + 25)
+        const op: ImageMoveOp = { type: 'move-image', item: lower!, vertices }
+        const moved = applyOps(doc, { shapes: [] }, [op], { authorUuid: AUTHOR }).nativeIds!.get(op)!
+        expect(stack(RmDocument.parse(doc.serialize()))).toEqual([moved, upper])
+    })
+
     test.each([true, false])('a rewritten file uses a bounded gap only for a proven first item (linked=%s)', linked => {
         const { doc, itemRef } = imageDoc()
         const lower = doc.blocks.find(block => block.type === 'sceneImageItem')!
