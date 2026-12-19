@@ -328,7 +328,7 @@ impl<'a> Context<'a> {
     }
 }
 
-pub(super) fn join(sources: &[Source], usage: RangeUse) -> Option<Records> {
+pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<Records> {
     let winner = sources
         .iter()
         .map(|s| s.migration)
@@ -385,9 +385,15 @@ pub(super) fn join(sources: &[Source], usage: RangeUse) -> Option<Records> {
                         .any(|r| matches!(r, Record::Images(_))),
             )?;
         }
+        // Optional records are emitted from Context, separately from
+        // the typed index. Keep their original identity checks.
+        let opaque = page.opaque_bytes();
+        if opaque && mode == Include::All {
+            usage = RangeUse::Identity;
+        }
         // A checkpoint's pinned dictionary names just the original
         // opaque context. Authors of later understood additions can move.
-        if !source.checkpoint && page.opaque_bytes() {
+        if !source.checkpoint && opaque {
             require(source.names.iter().all(|(&slot, &uuid)| {
                 source
                     .records

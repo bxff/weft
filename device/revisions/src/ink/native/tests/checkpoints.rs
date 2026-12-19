@@ -56,6 +56,11 @@ fn only_live_layer_pairs_and_pens_can_overlap_a_live_text_interior() {
         .find(|&(id, end)| id.0 != 0 && end > id.1 + 3 && text.live_string(id))
         .unwrap()
         .0;
+    let deleted = text
+        .deleted_spans()
+        .find(|&(id, end)| id.0 != 0 && end > id.1 + 1)
+        .unwrap()
+        .0;
     let at = |n| (start.0, start.1 + n);
     let mut group = page.items[&(0, 13)];
     group.links.id = at(2);
@@ -79,6 +84,12 @@ fn only_live_layer_pairs_and_pens_can_overlap_a_live_text_interior() {
         .values()
         .find(|i| matches!(i.value, Value::Line(..)))
         .unwrap();
+    for blocked in [start, at(1), (deleted.0, deleted.1 + 1)] {
+        pen.links.id = blocked;
+        page.items.insert(blocked, pen);
+        assert!(!valid(&page, RangeUse::Display));
+        page.items.shift_remove(&blocked);
+    }
     pen.links.id = at(3);
     page.items.insert(at(3), pen);
     assert!(valid(&page, RangeUse::Display));
