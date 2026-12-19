@@ -67,11 +67,15 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
         assert.notEqual(home, library)
         await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
         const relay = () => run('relay', `http://127.0.0.1:${server.address().port}`, '--hosted')
+        const rollout = () => run('rollout', `http://127.0.0.1:${server.address().port}`)
         scenario = 'restarting'
         await relay()
         assert.equal(scenario, 'restarted')
+        assert.equal((await rollout()).stdout.trim(), 'ready')
         for (scenario of ['preview', 'legacy', 'incompatible']) {
             await assert.rejects(relay(), /Upgrade the relay/)
+            if (scenario === 'legacy') assert.equal((await rollout()).stdout.trim(), 'migration')
+            else await assert.rejects(rollout(), /Upgrade the relay/)
         }
         const verify = () => run('verify', build, sha, `http://127.0.0.1:${server.address().port}`, '--once')
         assert.match((await verify()).stdout, /loaded 2 startup modules/)
