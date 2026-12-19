@@ -5,8 +5,9 @@
     import type { NotebookPage, StudioController } from './tldraw/controller'
     import { loadNotebookEditor } from './loadNotebookEditor'
 
-    let { docId, pageId, notebook, menuTarget, suspended = false, inline = false, failed }: {
+    let { docId, pageId, notebook, menuTarget, draftTarget, suspended = false, inline = false, failed }: {
         docId: string; pageId: string; notebook: NotebookPage; menuTarget?: HTMLElement | undefined; suspended?: boolean
+        draftTarget?: HTMLElement | undefined
         inline?: boolean; failed?: (message: string) => void
     } = $props()
 
@@ -15,7 +16,7 @@
     let container: HTMLDivElement
 
     let root: import('react-dom/client').Root | null = null
-    let render: ((target: HTMLElement | undefined, suspended: boolean) => void) | undefined
+    let render: ((target: HTMLElement | undefined, suspended: boolean, draft: HTMLElement | undefined) => void) | undefined
     let controller: StudioController | null = null
     // Making the canvas inert releases its keyboard focus. Restore it
     // only if the user hasn't moved to a different control in the meantime.
@@ -181,10 +182,10 @@
                 loadError = 'Couldn’t display this page.'
                 report(loadError)
             } })
-            render = (target, suspended) => root?.render(react.createElement(mod.TldrawApp, {
-                notebook, pageId, menuTarget: target, onController, suspended, inline, failed: report,
+            render = (target, suspended, draft) => root?.render(react.createElement(mod.TldrawApp, {
+                notebook, pageId, menuTarget: target, draftTarget: draft, onController, suspended, inline, failed: report,
             }))
-            render(menuTarget, suspended)
+            render(menuTarget, suspended, draftTarget)
         })().catch(() => {
             if (cancelled) return
             loadError = 'Could not load the editor.'
@@ -201,12 +202,13 @@
         }
     })
 
-    // Read both props even when React is still loading. A dialog can open
+    // Read these props even when React is still loading. A dialog can open
     // or close between this effect's first run and the editor mounting.
     $effect(() => {
         const target = menuTarget
         const paused = suspended
-        render?.(target, paused)
+        const draft = draftTarget
+        render?.(target, paused, draft)
     })
 </script>
 

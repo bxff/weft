@@ -262,6 +262,7 @@
     let retained = $state.raw<{ canvas: NotebookPage; revision: string; page: string }>()
     let tools: NonNullable<NotebookPage['tools']> = {}
     let menuTarget = $state<HTMLSpanElement>()
+    let draftTarget = $state<HTMLDivElement>()
     let canvas = $state.raw<NotebookPage>()
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let header = $state.raw<ReturnType<typeof NotebookHeader>>()
@@ -1579,6 +1580,11 @@
                 </span>
             {/if}
         </header>
+        {#if (excluded || archivedBranch) && !preview && !inspecting}
+            <!-- Keep a rejected draft accessible inside this unlocked account,
+                 outside the inert canvas. Dialogs still take precedence. -->
+            <div bind:this={draftTarget} inert={busy || branchDialog} translate="no" spellcheck="false"></div>
+        {/if}
         <div inert={busy || excluded || archivedBranch || branchDialog} translate="no" spellcheck="false" {...{ autocorrect: 'off', writingsuggestions: 'false' }} autocapitalize="off">
             {#if retained || !preview}
                 {@const live = retained?.canvas ?? canvas}
@@ -1586,7 +1592,8 @@
                     {#key live}
                         <Editor bind:this={editor} docId={session.document} pageId={retained?.page ?? pages[index]!}
                             failed={message => void failedEditor(live, message)}
-                            notebook={live} suspended={!!retained || branchDialog || archivedBranch} menuTarget={retained ? undefined : menuTarget} />
+                            notebook={live} suspended={!!retained || branchDialog || archivedBranch || excluded}
+                            {draftTarget} menuTarget={retained ? undefined : menuTarget} />
                     {/key}
                 </div>
             {/if}
