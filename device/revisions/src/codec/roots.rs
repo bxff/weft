@@ -4,6 +4,12 @@
 use crate::order::{register_rank, sequence_runs, Id, Item, Run};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A clock inversion witnesses a materialized text snapshot. At equal
+/// clocks compare UUIDs in native wire order, never file-local author slots.
+pub fn stored(ids: impl Iterator<Item = Id>) -> bool {
+    !ids.map(|Id(uuid, clock)| (clock, uuid)).is_sorted()
+}
+
 #[derive(Default)]
 pub struct Frame {
     /// Logical interval and whether it is erased.
@@ -20,6 +26,38 @@ pub struct Projection {
     pub width: Option<usize>,
     /// A change of width recenters the original column.
     pub center: bool,
+}
+
+/// Only these parts of the first root's geometry change on consolidation.
+/// A nonpositive wire width can differ from its displayed value.
+pub struct Geometry {
+    pub origin: Option<[f64; 2]>,
+    pub legacy: Option<f32>,
+}
+
+impl Projection {
+    pub fn geometry(&self, frames: &[Frame]) -> Geometry {
+        let value = self
+            .width
+            .and_then(|i| frames.get(i)?.width)
+            .map_or(0., |(_, v)| v);
+        Geometry {
+            origin: self.center.then_some([-f64::from(value) / 2., 234.]),
+            legacy: (self.center || value > 0.).then_some(value),
+        }
+    }
+}
+
+/// Visible width of a root carrying a field-5 extension. Keep both raw
+/// values on the wire even when neither describes a positive width.
+pub fn display_width(legacy: f64, registered: f64) -> f64 {
+    if registered > 0. {
+        registered
+    } else if legacy > 0. {
+        legacy
+    } else {
+        0.
+    }
 }
 
 fn wins(Id(a, next): Id, Id(b, current): Id) -> bool {
@@ -140,13 +178,9 @@ fn assemble_runs(frames: &[Frame]) -> Result<Vec<(usize, Run)>, &'static str> {
     // A clock inversion in the first root witnesses a physical snapshot.
     // Later roots instead replay chronologically, even if inverted.
     // A link into a later frame cannot safely be replayed.
-    let pinned = frames.first().is_some_and(|frame| {
-        frame.runs.windows(2).any(|pair| {
-            let a = pair[0].0.id;
-            let b = pair[1].0.id;
-            (a.1, a.0) > (b.1, b.0)
-        })
-    });
+    let pinned = frames
+        .first()
+        .is_some_and(|frame| stored(frame.runs.iter().map(|(item, _)| item.id)));
     for (f, frame) in frames.iter().enumerate() {
         for (item, _) in &frame.runs {
             for origin in [item.left, item.right].into_iter().flatten() {

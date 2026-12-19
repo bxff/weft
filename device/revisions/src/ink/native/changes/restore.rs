@@ -405,6 +405,18 @@ pub(crate) fn rebind_snapshot(
     bytes: &[u8],
     aliases: &BTreeMap<Portable, Portable>,
 ) -> Option<Vec<u8>> {
+    rebind(bytes, aliases, false)
+}
+
+#[cfg(unix)]
+pub(crate) fn rebind_physical(
+    bytes: &[u8],
+    aliases: &BTreeMap<Portable, Portable>,
+) -> Option<Vec<u8>> {
+    rebind(bytes, aliases, true)
+}
+
+fn rebind(bytes: &[u8], aliases: &BTreeMap<Portable, Portable>, physical: bool) -> Option<Vec<u8>> {
     let original = authors(bytes)?;
     let mut table = original.clone();
     table.insert(0, SYSTEM);
@@ -443,6 +455,13 @@ pub(crate) fn rebind_snapshot(
         let mut item = page.items[&*key];
         item.links.left = map(item.links.left);
         item.links.right = map(item.links.right);
+        // A physical delta cannot infer omission as an erasure. Hold a
+        // compact span crossing a remapped item instead of erasing the
+        // retired ID and leaving the revived mark silently visible.
+        if physical && item.links.deleted > 1 {
+            let end = key.1.checked_add(u64::from(item.links.deleted))?;
+            require(ids.range(*key..(key.0, end)).next().is_none())?;
+        }
         // A compact erase still covers its old range. The imported
         // selection independently retires any absent replacements.
         if item.links.deleted <= 1 && map(*key) != *key {

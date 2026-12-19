@@ -121,6 +121,18 @@ fn repeated_roots_replay_the_same_projection_after_a_delta_and_a_checkpoint() {
 }
 
 #[test]
+fn a_nonpositive_repeated_width_stays_on_the_wire_after_projection() {
+    let first = root(&[], 700., Some((2, 101)));
+    let last = root(&[], -200., Some((2, 102)));
+    let projected = checkpoint(&many(&[&first, &last]));
+    assert_eq!(
+        read_runs(projected.page()),
+        (String::new(), -200., Some((2, 102)))
+    );
+    assert_eq!(checkpoint(projected.page()), projected);
+}
+
+#[test]
 fn repeating_an_unknown_native_text_extension_cannot_discard_it() {
     let f = single("A");
     let mut ext = f.clone();

@@ -350,6 +350,7 @@ esac
             expect(existsSync(path('stock-active'))).toBe(false)
             expect(calls).toContain('restart xochitl')
             const unit = readFileSync(path('usr/lib/systemd/system/weft.service'), 'utf8')
+            expect(unit).toContain('CPUWeight=25\nIOWeight=25')
             expect(unit).toContain(`ExecCondition=${path('home/root/weft/boot-guard.sh')}`)
             expect(unit.includes(`ExecStartPre=${path('home/root/weft/boot-guard.sh')} --repair`)).toBe(auto)
             expect(readFileSync(path('home/root/weft/boot-guard.sh'), 'utf8')).toContain('weft-guard')

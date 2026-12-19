@@ -1,5 +1,5 @@
 import {
-    type RmBlock, type RootTextBlock, type TextItem, effectiveRootTextWidth, storedTextSequence, uuidToBytesLE,
+    type RmBlock, type RootTextBlock, type TextItem, storedTextSequence, textActors,
 } from './blocks.js'
 import { type CrdtId, crdtId } from './crdt-id.js'
 import { sequenceAuthors } from './crdt-sequence.js'
@@ -33,18 +33,12 @@ export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBloc
     if (!first || roots.length === 1) return first ?? null
     const version = { ...first.version }
     const authors = sequenceAuthors(blocks)
-    const table = new Uint8Array((authors.size + 1) * 16)
-    const actors = new Map([[0, 0]])
-    for (const [slot, uuid] of authors) {
-        if (!slot) continue
-        table.set(uuidToBytesLE(uuid), actors.size * 16)
-        actors.set(slot, actors.size)
-    }
-    const numbers: number[] = []
+    const { table, actor } = textActors(authors)
+    const numbers = [first.text.posX, first.text.posY, first.widthData?.legacy ?? first.text.width]
     const id = (key: CrdtId) => {
-        const actor = actors.get(key.part1)
-        if (actor === undefined) throw new Error('Missing native text author')
-        numbers.push(actor, key.part2)
+        const index = actor(key.part1)
+        if (index === undefined) throw new Error('Missing native text author')
+        numbers.push(index, key.part2)
     }
     const paragraphs = roots.map(root => [...root.text.styles])
     for (const [i, root] of roots.entries()) {
@@ -78,8 +72,8 @@ export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBloc
     const selected = transfer(table, numbers, api => api.roots()).numbers
     let cursor = 0
     const next = () => selected[cursor++]!
+    const posX = next(), posY = next(), legacy = next(), width = next()
     const register = roots[next()]?.widthData?.register
-    const center = next()
     const styles: RootTextBlock['text']['styles'] = new Map()
     for (let count = next(); count > 0; count--) {
         const [key, value] = paragraphs[next()]![next()]!
@@ -90,14 +84,9 @@ export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBloc
         const row = roots[next()]!.textItems[next()]!
         textItems.push(slice(row, next(), next()))
     }
-    const fallback = first.widthData?.legacy ?? first.text.width
-    const width = center ? register?.value ?? 0 : effectiveRootTextWidth(fallback, register?.value)
-    const text = {
-        ...first.text, styles, width, items: storedTextSequence(textItems, authors),
-        ...(center && { posX: -width / 2, posY: 234 }),
-    }
+    const text = { ...first.text, styles, posX, posY, width, items: storedTextSequence(textItems, authors) }
     const result: RootTextBlock = { ...first, version, textItems, text, storedTextOrder: true }
-    if (register) result.widthData = { legacy: width, register, extraData: EMPTY }
+    if (register) result.widthData = { legacy, register, extraData: EMPTY }
     else delete result.widthData
     return result
 }

@@ -1,6 +1,6 @@
 // Keep the installer and the tablet journal reader on the same release.
-export const weftCli = 'bunx @bxff/weft@0.1.8'
-export const tabletRelease = 'tablet-v0.3.0'
+export const weftCli = 'bunx @bxff/weft@0.1.9'
+export const tabletRelease = 'tablet-v0.3.1'
 
 export function setupCommand(origin: string, options: {
     legacyTablet: boolean

@@ -14,6 +14,8 @@ use std::cmp::Reverse;
 mod items;
 mod restore;
 pub use restore::native_restore;
+#[cfg(unix)]
+pub(crate) use restore::rebind_physical;
 #[cfg(test)]
 pub(crate) use restore::restore_annotation;
 pub(super) use restore::Restore;

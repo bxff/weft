@@ -19,7 +19,7 @@ test('reset instructions require a confirmed restore check', async ({ page }) =>
     await expect(page.getByRole('heading', { name: '3. Enable Developer Mode on Paper Pro.' })).toBeVisible()
     await expect(backup.getByText('factory-resets the tablet')).toBeVisible()
     await expect(backup.getByText('bun apps/cli/src/desktop.ts', { exact: true })).toHaveCount(0)
-    await expect(backup.getByText('bunx @bxff/weft@0.1.8 backup --output "$HOME/reMarkable backup"')).toBeVisible()
+    await expect(backup.getByText('bunx @bxff/weft@0.1.9 backup --output "$HOME/reMarkable backup"')).toBeVisible()
     await expect(backup.getByRole('link', { name: /turn on the stock USB web interface/i })).toHaveAttribute(
         'href',
         'https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files',
@@ -27,7 +27,7 @@ test('reset instructions require a confirmed restore check', async ({ page }) =>
     await expect(backup.getByRole('link', { name: 'http://10.11.99.1' })).toHaveAttribute('href', 'http://10.11.99.1')
     await expect(backup.getByText('.rmdoc', { exact: true })).toBeVisible()
     await expect(backup.getByText('under 100 MB')).toBeVisible()
-    await expect(backup.getByText('bunx @bxff/weft@0.1.8 restore --before-reset --input "$HOME/reMarkable backup"')).toBeVisible()
+    await expect(backup.getByText('bunx @bxff/weft@0.1.9 restore --before-reset --input "$HOME/reMarkable backup"')).toBeVisible()
     await expect(backup.getByText('Do not reset', { exact: true })).toBeVisible()
     await expect(backup.getByText(/two folders under the same parent/)).toBeVisible()
     await expect(page.getByRole('list', { name: 'Developer Mode reset instructions' })).toHaveCount(0)
@@ -44,8 +44,8 @@ test('reset instructions require a confirmed restore check', async ({ page }) =>
     await expect(generalScreenshot).toBeVisible()
     await expect(page.getByRole('region', { name: 'Developer Mode' }).getByRole('link', { name: 'restore it in step 4' })).toHaveAttribute('href', '#restore')
     await expect(page.locator('#restore')).toBeVisible()
-    await expect(page.getByText('bunx @bxff/weft@0.1.8 restore --input "$HOME/reMarkable backup"')).toBeVisible()
-    await expect(page.getByText('bunx @bxff/weft@0.1.8 doctor')).toBeVisible()
+    await expect(page.getByText('bunx @bxff/weft@0.1.9 restore --input "$HOME/reMarkable backup"')).toBeVisible()
+    await expect(page.getByText('bunx @bxff/weft@0.1.9 doctor')).toBeVisible()
     await expect(page.getByText('Settings › Help › Copyrights and licenses', { exact: true })).toBeVisible()
     await expect(backup.getByRole('link', { name: '50-day sync window' })).toHaveAttribute(
         'href',
@@ -113,7 +113,7 @@ test('setup uses the current site without issuing or displaying credentials', as
     await page.goto('/install')
     const command = page.locator('.installer-cmd')
     const origin = new URL(page.url()).origin
-    const release = 'bunx @bxff/weft@0.1.8 setup --connect ' + origin + ' --release tablet-v0.3.0'
+    const release = 'bunx @bxff/weft@0.1.9 setup --connect ' + origin + ' --release tablet-v0.3.1'
     const automatic = page.getByRole('checkbox', { name: 'Try to keep Weft after firmware updates' })
     await expect(automatic).not.toBeChecked()
     await expect(command).toHaveText(release + ' --no-auto-reinstall')
@@ -158,7 +158,7 @@ test('reMarkable 1/2 skips reset and uses the explicit experimental SSH command'
     const origin = new URL(page.url()).origin
     const automatic = page.getByRole('checkbox', { name: 'Try to keep Weft after firmware updates' })
     await expect(page.locator('.installer-cmd')).toHaveText(
-        'bunx @bxff/weft@0.1.8 setup --experimental-rm2 --connect ' + origin + ' --release tablet-v0.3.0 --no-auto-reinstall',
+        'bunx @bxff/weft@0.1.9 setup --experimental-rm2 --connect ' + origin + ' --release tablet-v0.3.1 --no-auto-reinstall',
     )
     await automatic.check()
     await expect(page.locator('.installer-cmd')).toHaveText('bun apps/cli/src/cli.ts setup --experimental-rm2 --connect ' + origin)
@@ -166,7 +166,7 @@ test('reMarkable 1/2 skips reset and uses the explicit experimental SSH command'
     await page.getByRole('button', { name: 'Switch to Paper Pro instructions' }).click()
     await expect(page.locator('#backup')).toBeVisible()
     await expect(page.locator('.installer-cmd')).toHaveText(
-        'bunx @bxff/weft@0.1.8 setup --connect ' + origin + ' --release tablet-v0.3.0 --no-auto-reinstall',
+        'bunx @bxff/weft@0.1.9 setup --connect ' + origin + ' --release tablet-v0.3.1 --no-auto-reinstall',
     )
     await expect(page.locator('.installer-cmd')).not.toContainText('--experimental-rm2')
 })

@@ -47,6 +47,7 @@ impl<'a> Text<'a> {
             });
         }
         let result = assemble(&frames).ok()?;
+        let geometry = result.geometry(&frames);
         let mut styles = IndexMap::new();
         for (frame, index) in result.styles {
             let (&target, &style) = roots.get(frame)?.styles.get_index(index)?;
@@ -63,16 +64,12 @@ impl<'a> Text<'a> {
             shell.stamp = None;
             shell.after = Cow::Borrowed(&[]);
         }
-        let width = result
-            .width
-            .and_then(|i| frames.get(i)?.width)
-            .map_or(0., |(_, v)| v);
-        if result.center {
+        if let Some([x, y]) = geometry.origin {
             let before = shell.before.to_mut();
-            before[5..13].copy_from_slice(&(-f64::from(width) / 2.).to_le_bytes());
-            before[13..21].copy_from_slice(&234_f64.to_le_bytes());
+            before[5..13].copy_from_slice(&x.to_le_bytes());
+            before[13..21].copy_from_slice(&y.to_le_bytes());
         }
-        if result.center || width > 0. {
+        if let Some(width) = geometry.legacy {
             shell.before.to_mut()[22..].copy_from_slice(&width.to_le_bytes());
         }
 

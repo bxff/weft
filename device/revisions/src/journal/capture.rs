@@ -161,6 +161,10 @@ impl Journal {
         {
             return Ok(Value::At(id.to_owned()));
         }
+        Ok(Value::Exact(self.physical_chunks(key, bytes)?))
+    }
+
+    pub(super) fn physical_chunks(&self, key: &str, bytes: &[u8]) -> io::Result<Vec<String>> {
         let mut ids = Vec::new();
         for piece in bytes.chunks(storage::CHUNK - 128) {
             let sealed = self
@@ -172,7 +176,7 @@ impl Journal {
             self.disk.stage(&id, &sealed)?;
             ids.push(id);
         }
-        Ok(Value::Exact(ids))
+        Ok(ids)
     }
 
     /// A page ID can be reused after an explicit deletion. Native clocks
@@ -315,6 +319,31 @@ impl Journal {
                     continue;
                 }
             }
+            // A pre-upgrade editor can still save and erase by its original
+            // identifiers before the first verified installation. Translate
+            // both sides of the observation, never the physical receipt.
+            let physical = after;
+            let (before, after) = if let Some(Value::Legacy(_, ids)) =
+                copy.and_then(|c| c.view.files.get(&key))
+            {
+                let mut encoded = Vec::new();
+                self.visit_chunks(&format!("revivals/{key}"), ids, |part| {
+                    encoded.extend_from_slice(part);
+                    Ok(())
+                })?;
+                let aliases = postcard::from_bytes(&encoded).map_err(|_| invalid())?;
+                let bound = |bytes: &[u8]| crate::ink::rebind_physical(bytes, &aliases);
+                let (Some(old), Some(new)) = (before.as_deref().and_then(bound), bound(&physical))
+                else {
+                    held.insert(key.clone());
+                    actual.insert(key, physical);
+                    continue;
+                };
+                actual.insert(key.clone(), physical);
+                (Some(old), new)
+            } else {
+                (before, physical)
+            };
             if copy.is_some() && native_ink(&key) {
                 let overlay = format!("{}/overlay", page(&key));
                 if let (Some(ink), Some(old)) = (&before, self.read(&base, &overlay)?) {
@@ -338,7 +367,7 @@ impl Journal {
                             || key.ends_with("/ink")
                             || key.ends_with("/overlay")))
             {
-                actual.insert(key.clone(), after.clone());
+                actual.entry(key.clone()).or_insert_with(|| after.clone());
             }
             if snapshot && key.ends_with("/overlay") {
                 batch.resolve(key, before, Some(after))
@@ -432,6 +461,13 @@ impl Journal {
         } else if self.state.copies.contains_key(writer) {
             let mut changed = BTreeMap::new();
             for (key, bytes) in &actual {
+                if let Some(Value::Legacy(_, ids)) = self.state.copies[writer].view.files.get(key) {
+                    changed.insert(
+                        key.clone(),
+                        Value::Legacy(self.physical_chunks(key, bytes)?, ids.clone()),
+                    );
+                    continue;
+                }
                 let mut value = self.physical(&id, key, bytes)?;
                 if !authored && matches!(value, Value::At(_)) {
                     value = Value::Pinned(Selection {

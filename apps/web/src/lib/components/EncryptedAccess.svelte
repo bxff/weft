@@ -32,6 +32,7 @@
     import { onDestroy, onMount, tick, untrack } from 'svelte'
     import { pushState, replaceState } from '$app/navigation'
     import { place } from '$lib/library-link'
+    import { reachesRestoreLimit } from '$lib/restore-text'
     import { openWithDeadline } from '$lib/open-deadline'
 
     type Client = typeof import('../../../../../device/revisions/client')
@@ -1252,7 +1253,20 @@
             const { book } = session!
             const page = pages[index]!
             const restore = action === 'restore'
-            if (restore) await book.restorePage(page, preview!.parent, displayed)
+            if (restore) {
+                const parent = preview!.parent
+                try { await book.restorePage(page, parent, displayed) }
+                catch (cause) {
+                    const live = editor?.idleNotebook()
+                    if (access.current() && retained?.page === page && live?.localRevision === retained.revision &&
+                        await reachesRestoreLimit(cause, book, parent, live.localRevision,
+                            live.document.rootTextBlock?.textItems, canvas?.journal.doc.rootTextBlock?.textItems)) {
+                        if (access.current()) error = 'Restoring this version would reach the page’s text limit. Your saved versions are still in History.'
+                        return
+                    }
+                    throw cause
+                }
+            }
             const held = !restore && mode() === 'local' ? null : await book.syncEditor(undefined, AbortSignal.timeout(12_000))
             if (!access.current()) return
             await readPage(undefined, restore ? undefined : await book.editorHistory(page, held ?? []))

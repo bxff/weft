@@ -71,6 +71,8 @@ fn pen_payload(data: &mut &[u8], version: u8, native: bool) -> Option<()> {
 }
 
 mod native;
+#[cfg(unix)]
+pub(crate) use native::changes::rebind_physical;
 #[cfg(test)]
 pub(crate) use native::changes::restore_annotation;
 pub(crate) use native::changes::{import_snapshot, rebind_snapshot, recorded_restore};

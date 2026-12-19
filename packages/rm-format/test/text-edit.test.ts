@@ -75,6 +75,25 @@ test('chronological independent runs compare the mapped native UUID bytes', () =
     expect(textOf(roundtrip(copy))).toBe('CDB')
 })
 
+test('snapshot detection uses all clock bits and reads missing authors as the system UUID', () => {
+    const { doc } = independentRuns()
+    const [a, b] = doc.rootTextBlock!.textItems
+    const high = 2 ** 40
+    for (const [first, second, stored] of [
+        [crdtId(1, high), crdtId(0xffff, high), true],
+        [crdtId(0xffff, high), crdtId(1, high), false],
+        [crdtId(0xffff, high), crdtId(0xfffe, high), false],
+        [crdtId(1, high), crdtId(2, high - 1), true],
+    ] as const) {
+        a!.itemId = first
+        b!.itemId = second
+        const bytes = doc.serialize()
+        const copy = RmDocument.parse(bytes)
+        expect(!!copy.rootTextBlock?.storedTextOrder).toBe(stored)
+        expect(copy.serialize()).toEqual(bytes)
+    }
+})
+
 test('editing a materialized snapshot preserves its physical text order', () => {
     const { doc, first, second: original } = independentRuns()
     // With equal clocks, the later run's smaller UUID identifies an inversion.
@@ -322,7 +341,9 @@ describe('inline format codes (bold/italic)', () => {
         const id = (offset: number) => crdtId(start.part1, start.part2 + offset)
         const author = { authorUuid: TABLET }
         setParagraphStyle(doc, crdtId(0, 0), ParagraphStyle.HEADING, author)
-        setParagraphStyle(doc, id(5), ParagraphStyle.BULLET, { ...author, extra: encodeStyleExtra({ indent: 1 }) })
+        const extra = encodeStyleExtra({ indent: 1 })
+        if (!extra) throw new Error('missing native indent property')
+        setParagraphStyle(doc, id(5), ParagraphStyle.BULLET, { ...author, extra })
         setParagraphStyle(doc, id(10), 10, author) // native numbered list
 
         // Construct the native wire codes directly, not through planFormatEdits:
