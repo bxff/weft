@@ -10,6 +10,20 @@ pub fn stored(ids: impl Iterator<Item = Id>) -> bool {
     !ids.map(|Id(uuid, clock)| (clock, uuid)).is_sorted()
 }
 
+/// Older browser pages allocated one clock per scalar. Their recovery
+/// view uses scalar positions only when a later run begins *inside* a
+/// supplementary-bearing string, irrespective of row or slot order.
+/// Duplicate starts alone retain the normal UTF-16 display mode.
+pub fn scalar_view(rows: impl Iterator<Item = (u16, u64, u64)> + Clone) -> bool {
+    let starts: BTreeSet<_> = rows.clone().map(|(s, c, _)| (s, c)).collect();
+    rows.filter(|&(_, _, n)| n > 1).any(|(s, c, n)| {
+        starts
+            .range((s, c.saturating_add(1))..(s, super::clock_end(c, n)))
+            .next()
+            .is_some()
+    })
+}
+
 #[derive(Default)]
 pub struct Frame {
     /// Logical interval and whether it is erased.

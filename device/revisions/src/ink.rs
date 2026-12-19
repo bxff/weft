@@ -76,8 +76,8 @@ pub(crate) use native::changes::rebind_physical;
 #[cfg(test)]
 pub(crate) use native::changes::restore_annotation;
 pub(crate) use native::changes::{
-    apply_borrowed, identity_apply, identity_hash, import_snapshot, rebind_snapshot,
-    recorded_restore,
+    apply_borrowed, covered_tail, identity_apply, identity_hash, import_snapshot, rebind_snapshot,
+    recorded_restore, snapshot_changes, unattached_ink,
 };
 pub use native::changes::{
     native_apply, native_changes, native_hash, native_merge, native_restore, NativeChange,

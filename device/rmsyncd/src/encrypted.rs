@@ -654,7 +654,8 @@ fn verify_member(log: &Journal, id: &str, doc: &str, kind: Option<&str>) -> io::
     }
     if let Some(kind) = kind {
         let bytes = log.read(id, "content")?.ok_or_else(invalid)?;
-        let content: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let content: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::other("Invalid installed catalogue"))?;
         if weft_revisions::catalogue::document_kind(&content) != Some(kind)
             || weft_revisions::catalogue::document_order(&content).is_none()
         {

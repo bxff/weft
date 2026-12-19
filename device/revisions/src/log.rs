@@ -76,6 +76,9 @@ pub struct Batch {
     // between direct replay and a restoration. Retain the verified delta
     // instead of both full pages. This is never populated by ordinary edits.
     imported_ink: BTreeMap<String, ink::NativeChange>,
+    // Newly recovered archive selections and edits to their exact held bytes
+    // use digest-checked replacements. Prior signed imports never opt in.
+    held_ink: BTreeSet<String>,
     // Resolutions have to be written even when choosing the value that the
     // publishing client already sees.
     force: BTreeSet<String>,
@@ -116,6 +119,14 @@ impl Batch {
             return Err(INVALID);
         }
         self.imported_ink.insert(key, edit);
+        Ok(())
+    }
+
+    pub(crate) fn hold_ink(&mut self, key: &str) -> R<()> {
+        if self.migration.is_none() || !key.ends_with("/ink") || !self.accepts(key) {
+            return Err(INVALID);
+        }
+        self.held_ink.insert(key.to_owned());
         Ok(())
     }
 
@@ -501,6 +512,7 @@ impl Log {
                 before.as_deref(),
                 after,
                 changes.force.contains(&key),
+                changes.held_ink.contains(&key),
                 &mut objects,
             )? {
                 if let Change::Fields(update) = &mut change {
@@ -1128,10 +1140,32 @@ impl Log {
     }
 
     fn view(&self, name: &str, have: Option<&[Have]>) -> R<delta::Cached> {
+        self.view_with_archive(name, have, None)
+    }
+
+    pub(crate) fn read_archived(
+        &self,
+        version: &str,
+        key: &str,
+        raw: &[u8],
+        recovered: &mut bool,
+    ) -> R<Option<Vec<u8>>> {
+        let have = self.selected(version)?;
+        self.view_with_archive(key, have.as_deref(), Some((raw, recovered)))?
+            .bytes(self, |_| Err(INVALID))
+    }
+
+    fn view_with_archive(
+        &self,
+        name: &str,
+        have: Option<&[Have]>,
+        archive: Option<(&[u8], &mut bool)>,
+    ) -> R<delta::Cached> {
         if self.fork.is_some() && self.linked.is_none() {
             return Err("Open the frozen Main selection first");
         }
-        if have.is_none() {
+        let cache = have.is_none() && archive.is_none();
+        if cache {
             if let Some(value) = self.cache.borrow().get(name) {
                 return Ok(value.clone());
             }
@@ -1170,8 +1204,8 @@ impl Log {
                 return Err(UNREADABLE);
             }
         }
-        let value = delta::fold(self, name, path, have)?;
-        if have.is_none() {
+        let value = delta::fold(self, name, path, have, archive)?;
+        if cache {
             self.cache.borrow_mut().insert(name.into(), value.clone());
         }
         Ok(value)

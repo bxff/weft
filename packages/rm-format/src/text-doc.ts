@@ -95,16 +95,17 @@ export function* expandItem(
 export function overlappingTextIds(
     items: readonly { itemId: CrdtId; value: string | number | null }[],
 ): boolean {
-    let ids: Set<string> | undefined
-    for (const item of items) {
-        if (typeof item.value !== 'string' || !/[\u{10000}-\u{10ffff}]/u.test(item.value)) continue
-        ids ??= new Set(items.map(row => crdtIdKey(row.itemId)))
-        const { part1, part2 } = item.itemId
-        for (let i = 1; i < item.value.length; i++) {
-            if (ids.has(crdtIdKey(crdtId(part1, part2 + i)))) return true
-        }
+    if (items.length < 2) return false
+    const hasPair = (v: unknown): v is string => typeof v === 'string' && /[\u{10000}-\u{10ffff}]/u.test(v)
+    if (!items.some(row => hasPair(row.value))) return false
+    const rows = new Float64Array(items.length * 3)
+    let at = 0
+    for (const { itemId, value } of items) {
+        rows[at++] = itemId.part1
+        rows[at++] = itemId.part2
+        rows[at++] = hasPair(value) ? value.length : 0
     }
-    return false
+    return !!transfer(EMPTY, rows, api => api.scalar_view()).numbers[0]
 }
 
 export function isSurrogateTail(value: string): boolean {

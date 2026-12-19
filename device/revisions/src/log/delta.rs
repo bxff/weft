@@ -75,19 +75,25 @@ impl Change {
         before: Option<&[u8]>,
         after: Option<Vec<u8>>,
         force: bool,
+        held: bool,
         objects: &mut Objects,
     ) -> R<Option<Self>> {
         let Some(next) = after else {
             return Ok(Some(Self::Remove));
         };
         let change = if key.ends_with("/ink") {
-            if let Some(edit) = ink::native_changes(before, &next) {
+            let observe = if held {
+                ink::snapshot_changes
+            } else {
+                ink::native_changes
+            };
+            if let Some(edit) = observe(before, &next) {
                 if edit.is_empty() {
                     return Ok(None);
                 }
                 Self::Native(edit)
-            } else if let (Some(old), Some(full)) = (before, ink::native_changes(None, &next)) {
-                if ink::native_changes(None, old).is_some() {
+            } else if let (Some(old), Some(full)) = (before, observe(None, &next)) {
+                if observe(None, old).is_some() {
                     Self::Opaque(
                         Some(Sha256::digest(old).into()),
                         File::capture(log, next, objects)?,
@@ -212,7 +218,14 @@ impl Cached {
         })
     }
 }
-pub(super) fn fold(log: &Log, name: &str, path: &Path, have: Option<&[Have]>) -> R<Cached> {
+
+pub(super) fn fold(
+    log: &Log,
+    name: &str,
+    path: &Path,
+    have: Option<&[Have]>,
+    archive: Option<(&[u8], &mut bool)>,
+) -> R<Cached> {
     let source = have;
     let paper = paper::page_key(name)
         .then(|| log.paper_scope(have))
@@ -310,6 +323,19 @@ pub(super) fn fold(log: &Log, name: &str, path: &Path, have: Option<&[Have]>) ->
             let mut edits = vec![];
             let mut state = None;
             for (_, v) in active() {
+                // Converting or replacing an older held enrollment still
+                // requires its exact signed predecessor fingerprint.
+                if initial.is_none() && opaque.is_none() {
+                    if let Change::Converted(digest, _) | Change::Opaque(Some(digest), _) = &v.data
+                    {
+                        if let Some(raw) = ink::NativeChange::held_original(&edits, Some(*digest)) {
+                            if ink::apply_borrowed(None, &edits).is_none() {
+                                opaque = Some(File::Inline(raw));
+                                edits.clear();
+                            }
+                        }
+                    }
+                }
                 match &v.data {
                     Change::Native(edit) if opaque.is_none() => edits.push(edit),
                     Change::Converted(old, edit) => {
@@ -357,7 +383,18 @@ pub(super) fn fold(log: &Log, name: &str, path: &Path, have: Option<&[Have]>) ->
             if let Some(f) = opaque {
                 return Ok(Cached::Opaque(f));
             }
-            let page = ink::apply_borrowed(initial, &edits).ok_or(UNREADABLE)?;
+            let Some(page) = ink::apply_borrowed(initial, &edits) else {
+                if initial.is_none() {
+                    let expected = archive.as_ref().map(|(raw, _)| Sha256::digest(raw).into());
+                    if let Some(raw) = ink::NativeChange::held_original(&edits, expected) {
+                        if let Some((_, recovered)) = archive {
+                            *recovered = true;
+                        }
+                        return Ok(Cached::Opaque(File::Inline(raw)));
+                    }
+                }
+                return Err(UNREADABLE);
+            };
             if let Some(id) = name.strip_suffix("/ink") {
                 let overlay = format!("{id}/overlay");
                 if let Some(overlays) = log.paths.get(&overlay) {

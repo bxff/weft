@@ -1,11 +1,11 @@
 /** Edit one native text column. The Rust revision engine reconciles separate pages. */
 import { type CrdtId, crdtId, crdtIdEquals, crdtIdKey, isEndMarker, lww } from './crdt-id.js'
 import { transfer } from './codec.js'
-import { CrdtSequence, type CrdtSequenceItem } from './crdt-sequence.js'
+import { CrdtSequence, type CrdtSequenceItem, runLength } from './crdt-sequence.js'
 import type { Text } from './scene-items.js'
-import { expandItem, expandRootTextSequence, isSurrogateTail, overlappingTextIds, paragraphStyleWriteExtra, rootTextFormatState } from './text-doc.js'
+import { expandItem, expandRootTextSequence, isSurrogateTail, paragraphStyleWriteExtra, rootTextFormatState } from './text-doc.js'
 import type { RmDocument } from './document.js'
-import { BlockType, storedTextSequence, usesStoredTextOrder, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
+import { BlockType, storedTextSequence, textActors, usesStoredTextOrder, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
 
 const ZERO = crdtId(0, 0)
 
@@ -117,9 +117,33 @@ export function insertFormatCode(
     return insertTextItem(doc, afterId, code, opts.authorUuid)
 }
 
-function checkTextIds(block: RootTextBlock): void {
-    if (overlappingTextIds(block.textItems)) {
-        throw new RootTextIdentityConflict('Overlapping native text IDs require recovery before editing')
+function checkTextIds(block: RootTextBlock, authors: ReadonlyMap<number, string>): void {
+    if (!block.textItems.length) return
+    const { table, actor } = textActors(authors, block.textItems.length * 3)
+    const rows = new Float64Array(block.textItems.length * 7)
+    let at = 0, splits = false
+    for (const row of block.textItems) {
+        for (const { part1, part2 } of [row.itemId, row.leftId, row.rightId]) {
+            const author = actor(part1)
+            if (author === undefined) throw new RootTextIdentityConflict('Missing native text author')
+            rows[at++] = author
+            rows[at++] = part2
+        }
+        rows[at++] = runLength(row, 1)
+        splits ||= !block.storedTextOrder && typeof row.value === 'string' && /[\uFEFF\u{10000}-\u{10ffff}]/u.test(row.value)
+    }
+    let cuts
+    try {
+        cuts = transfer(table, rows, api => api.check_text_ids(splits)).numbers
+    } catch (error) {
+        throw new RootTextIdentityConflict((error as Error).message)
+    }
+    for (let i = 0; i < cuts.length; i += 2) {
+        const { value } = block.textItems[cuts[i]!]!
+        const offset = cuts[i + 1]!
+        if (typeof value !== 'string') continue
+        if (isSurrogateTail(value.charAt(offset))) throw new RootTextIdentityConflict('A native insertion splits a surrogate pair')
+        checkTextBoundary(value, offset)
     }
 }
 
@@ -157,9 +181,10 @@ function insertTextItem(
 ): CrdtId {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text (createRootText first)')
-    checkTextIds(block)
+    const before = doc.authorTable()
+    checkTextIds(block, before)
     if (afterId) afterId = insertionAnchor(block, afterId)
-    const ids = expandedIds(block, doc.authorTable())
+    const ids = expandedIds(block, before)
     const at = afterId ? ids.findIndex(id => crdtIdEquals(id, afterId)) + 1 : 0
     if (afterId && !at) throw new Error(`unknown afterId ${crdtIdKey(afterId)}`)
     const itemId = doc.nextId(authorUuid, typeof value === 'string' ? value.length : 1)
@@ -231,7 +256,7 @@ export function deleteText(doc: RmDocument, ids: CrdtId[]): void {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text')
     if (!ids.length) return
-    checkTextIds(block)
+    checkTextIds(block, doc.authorTable())
     const before = block.textItems
     deleteTextFromBlock(block, ids)
     if (block.storedTextOrder || before.length < 2) return saveColumn(doc, block)
@@ -411,7 +436,7 @@ export function setParagraphStyle(
 ): void {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text')
-    checkTextIds(block)
+    checkTextIds(block, doc.authorTable())
     const ts = doc.nextId(opts.authorUuid)
     const key = crdtIdKey(anchorId)
     const extra = paragraphStyleWriteExtra(block.text.styles.get(key)?.extra, opts.extra, opts.indent)

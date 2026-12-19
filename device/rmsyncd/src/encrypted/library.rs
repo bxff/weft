@@ -252,42 +252,152 @@ impl<T: Send + 'static> Openings<T> {
     }
 }
 
+type JournalStamp = (FileStamp, Option<FileStamp>, Option<FileStamp>);
+type OpenRetry = (io::ErrorKind, &'static str, Duration);
+
 struct Parsed {
     enrollment: Enrollment,
     result: io::Result<(Journal, Option<relay::Relay>)>,
     failed: Option<FailedOpen>,
+    prior: Option<OpenRetry>,
 }
 
 // A failure before a worker exists cannot use worker::Failure. In
 // particular, replay of a rejected legacy journal can take seconds.
 // Independent books, including their uploads, must still make progress.
 struct FailedOpen {
-    book: Book,
-    stamp: FileStamp,
+    book: Option<Book>,
+    stamp: JournalStamp,
     retry: std::time::Instant,
+    kind: io::ErrorKind,
+    reason: &'static str,
+    delay: Duration,
 }
 
 impl FailedOpen {
-    fn stamp(path: &Path) -> Option<FileStamp> {
+    // Atomic replacements change the directory stamp. The state or log
+    // can also be repaired in place. Never walk loose objects or pages.
+    fn stamp(path: &Path) -> Option<JournalStamp> {
         let meta = path.symlink_metadata().ok()?;
         if !meta.is_dir() {
             return None;
         }
-        FileStamp::from_metadata(&meta)
+        let file = |name: &str| match path.join(name).symlink_metadata() {
+            Ok(m) if m.is_file() => Some(Some(FileStamp::from_metadata(&m)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
+            _ => None,
+        };
+        Some((
+            FileStamp::from_metadata(&meta)?,
+            file("journal.v3")?,
+            file("saves.v3")?,
+        ))
     }
 
-    fn new(book: &Book, path: &Path) -> Option<Self> {
+    fn new(
+        book: Option<&Book>,
+        path: &Path,
+        error: &io::Error,
+        prior: Option<OpenRetry>,
+    ) -> Option<Self> {
+        let kind = error.kind();
+        if !matches!(
+            kind,
+            io::ErrorKind::Other | io::ErrorKind::InvalidData | io::ErrorKind::FileTooLarge
+        ) {
+            return None;
+        }
+        let reason = pending_reason(error);
+        // A deterministic decode failure can consume minutes of CPU even
+        // when the relay and the editor are idle. Match the capture worker.
+        let delay = if kind == io::ErrorKind::Other && reason.is_empty() {
+            Duration::from_secs(30)
+        } else {
+            prior
+                .filter(|&(k, r, _)| (k, r) == (kind, reason))
+                .map_or(Duration::from_secs(120), |(_, _, d)| {
+                    (d * 2).min(Duration::from_secs(600))
+                })
+        };
         Some(Self {
-            book: book.clone(),
+            book: book.cloned(),
+            // A failed v2 conversion can replace its own v3 state. Record
+            // the resulting stamp after it releases the journal.
             stamp: Self::stamp(path)?,
-            retry: std::time::Instant::now() + Duration::from_secs(30),
+            retry: std::time::Instant::now() + delay,
+            kind,
+            reason,
+            delay,
         })
     }
 
-    fn unchanged(&self, book: &Book, path: &Path) -> bool {
-        self.retry > std::time::Instant::now()
-            && self.book == *book
-            && Self::stamp(path).as_ref() == Some(&self.stamp)
+    fn prior(
+        failure: Option<&Self>,
+        book: Option<&Book>,
+        path: &Path,
+    ) -> io::Result<Option<OpenRetry>> {
+        let Some(f) = failure
+            .filter(|f| f.book.as_ref() == book && Self::stamp(path).as_ref() == Some(&f.stamp))
+        else {
+            return Ok(None);
+        };
+        if f.retry > std::time::Instant::now() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(Some((f.kind, f.reason, f.delay)))
+    }
+}
+
+type Renewal = relay::Download<(io::Result<Option<Book>>, Option<FailedRenewal>)>;
+
+// Failure during a fetch is transient even when the response was invalid.
+// Wait without retaining the journal or a download/replay slot.
+struct FailedRenewal {
+    book: Book,
+    indexed: Option<String>,
+    archived: bool,
+    stamp: JournalStamp,
+    retry: std::time::Instant,
+}
+
+impl FailedRenewal {
+    fn watch(
+        entry: &Entry,
+        root: &Path,
+        archived: bool,
+        transfer: impl std::future::Future<Output = io::Result<Option<Book>>> + Send + 'static,
+    ) -> Renewal {
+        let book = entry.book.clone();
+        let indexed = entry.indexed.clone();
+        let root = root.to_owned();
+        relay::Download::start(move |slot| async move {
+            let result = transfer.await;
+            drop(slot);
+            let failed = match (&result, book) {
+                (Err(_), Some(book)) => {
+                    FailedOpen::stamp(&root.join(&book.library)).map(|stamp| Self {
+                        book,
+                        indexed,
+                        archived,
+                        stamp,
+                        retry: std::time::Instant::now() + Duration::from_secs(5),
+                    })
+                }
+                _ => None,
+            };
+            (result, failed)
+        })
+    }
+
+    fn unchanged(&self, entry: &Entry, root: &Path, archived: bool) -> bool {
+        self.retry > std::time::Instant::now() && self.same_input(entry, root, archived)
+    }
+
+    fn same_input(&self, entry: &Entry, root: &Path, archived: bool) -> bool {
+        entry.book.as_ref() == Some(&self.book)
+            && entry.indexed == self.indexed
+            && archived == self.archived
+            && FailedOpen::stamp(&root.join(&self.book.library)).as_ref() == Some(&self.stamp)
     }
 }
 
@@ -310,7 +420,8 @@ pub(super) struct Directory {
     retry_after: Option<String>,
     templates_due: std::time::Instant,
     covers: cover::Scan,
-    renewing: BTreeMap<String, relay::Download<io::Result<Option<Book>>>>,
+    renewing: BTreeMap<String, Renewal>,
+    failed_renewal: BTreeMap<String, FailedRenewal>,
     dirty: bool,
     trash: [BTreeMap<String, Files>; 2],
     incomplete: [BTreeMap<String, Files>; 2],
@@ -404,6 +515,7 @@ impl Key {
             opening: Openings::new(),
             failed_open: BTreeMap::new(),
             renewing: BTreeMap::new(),
+            failed_renewal: BTreeMap::new(),
         })
     }
 }
@@ -972,7 +1084,11 @@ impl Directory {
     ) -> io::Result<(bool, Vec<String>)> {
         self.moves.begin(entries)?;
         let now = std::time::Instant::now();
-        self.failed_open.retain(|_, failed| failed.retry > now);
+        self.failed_renewal.retain(|_, failed| failed.retry > now);
+        // Preserve the last failure through its next natural retry.
+        self.failed_open.retain(|_, failed| {
+            now.saturating_duration_since(failed.retry) < Duration::from_secs(600)
+        });
         let mut visible = BTreeSet::from([String::new()]);
         let mut books = vec![];
         let (mut writers, mut changed) =
@@ -1096,10 +1212,28 @@ impl Directory {
         {
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        let archived = self.no_install.contains(doc);
         let Some(job) = self.renewing.remove(doc) else {
+            if self
+                .failed_renewal
+                .get(doc)
+                .is_some_and(|f| f.unchanged(entry, &self.path, archived))
+            {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.failed_renewal.remove(doc);
             return Ok(false);
         };
-        if let Some(registration) = job.task.await?? {
+        let (result, failed) = job.task.await?;
+        if let Some(failed) = failed {
+            // Even a late failure must end this pass for the same request.
+            // A changed request can proceed immediately.
+            if !failed.same_input(entry, &self.path, archived) {
+                return Ok(false);
+            }
+            self.failed_renewal.insert(doc.clone(), failed);
+        }
+        if let Some(registration) = result? {
             if entry.book.as_ref() != Some(&registration) {
                 return Err(invalid());
             }
@@ -1111,16 +1245,16 @@ impl Directory {
     // Its immutable commitment and both local observations stay put.
     fn renew_key(
         &mut self,
-        doc: &str,
+        entry: &Entry,
         registration: Book,
         mut journal: Journal,
         relay: relay::Relay,
     ) {
-        let document = doc.to_owned();
+        let document = entry.document.clone();
+        let archived = self.no_install.contains(&document);
         self.renewing.insert(
-            doc.to_owned(),
-            relay::Download::start(move |slot| async move {
-                let _slot = slot;
+            document.clone(),
+            FailedRenewal::watch(entry, &self.path, archived, async move {
                 relay.refresh_key(&mut journal).await?;
                 journal.check_root()?;
                 let head = journal
@@ -1145,17 +1279,16 @@ impl Directory {
 
     fn bootstrap_book(
         &mut self,
-        doc: &str,
+        entry: &Entry,
         journal: Journal,
         mut remote: relay::Relay,
         pin: &str,
     ) -> io::Error {
         let pin = pin.to_owned();
-        let archived = self.no_install.contains(doc);
+        let archived = self.no_install.contains(&entry.document);
         self.renewing.insert(
-            doc.to_owned(),
-            relay::Download::start(move |slot| async move {
-                let _slot = slot;
+            entry.document.clone(),
+            FailedRenewal::watch(entry, &self.path, archived, async move {
                 let disk = Mutex::new(journal);
                 if archived {
                     remote.pull_pinned(&disk, &pin).await?;
@@ -1182,7 +1315,9 @@ impl Directory {
         if entry.book.is_some() && !self.opening.requested_now(doc) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        self.renewed(entry).await?;
+        if self.renewed(entry).await? {
+            self.failed_open.remove(doc);
+        }
         let mut transfer = false;
         if let Some((id, local)) = self.local.books.iter_mut().find(|(id, pending)| {
             id.eq_ignore_ascii_case(doc)
@@ -1219,8 +1354,14 @@ impl Directory {
                 if target != book {
                     return Err(invalid());
                 }
+                let missing_source = local.joined.is_none() && local.log.is_none();
                 if self.dirty {
                     self.persist_enrollment()?;
+                }
+                // Discovery opens the original writer. A competing target
+                // cannot complete the handoff until that journal is ready.
+                if missing_source {
+                    return Err(io::ErrorKind::WouldBlock.into());
                 }
             } else {
                 let rotated = local.key != book.key;
@@ -1249,14 +1390,12 @@ impl Directory {
                 from: (!deferred || book.key.contains('.')).then(|| book.revision.clone()),
             };
             let path = self.path.join(&book.library);
-            if self
-                .failed_open
-                .get(doc)
-                .is_some_and(|failure| failure.unchanged(book, &path))
-            {
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            self.failed_open.remove(doc);
+            let delayed = self.opening.jobs.get(doc).is_some_and(Option::is_some);
+            let prior = if delayed {
+                None
+            } else {
+                FailedOpen::prior(self.failed_open.get(doc), Some(book), &path)?
+            };
 
             // Never install or start a writer in the background. Each
             // pass still checks current visibility and registration first.
@@ -1264,28 +1403,23 @@ impl Directory {
             let home = self.home.clone();
             let sync = sync.clone();
             let key = book.clone();
-            let delayed = self.opening.jobs.get(doc).is_some_and(Option::is_some);
             let prepared = self
                 .opening
                 .read(doc, book, enrollment.from.is_some(), move || {
                     let result = enrollment.journal(&root, Home::Library(&home), Some(&sync));
-                    let failed = result.as_ref().err().and_then(|error| {
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::Other | io::ErrorKind::InvalidData
-                        ) {
-                            FailedOpen::new(&key, &path)
-                        } else {
-                            None
-                        }
-                    });
+                    let failed = result
+                        .as_ref()
+                        .err()
+                        .and_then(|error| FailedOpen::new(Some(&key), &path, error, prior));
                     Parsed {
                         enrollment,
                         result,
                         failed,
+                        prior,
                     }
                 })
                 .await?;
+            self.failed_open.remove(doc);
             if let Some(failed) = prepared.failed {
                 self.failed_open.insert(doc.clone(), failed);
             }
@@ -1295,8 +1429,18 @@ impl Directory {
                 crate::native_capture::private_child(&self.home, &self.path.join(&book.library))?;
                 journal.check_root()?;
             }
+            // A successful replay can still fail on the same immutable
+            // registration at admission. Never cache held or network waits.
+            let mut rejected = |error: &io::Error| {
+                let path = self.path.join(&book.library);
+                if let Some(failed) = FailedOpen::new(Some(book), &path, error, prepared.prior) {
+                    self.failed_open.insert(doc.clone(), failed);
+                }
+            };
             if deferred && !journal.live_contains(&book.library, &book.revision) {
-                return Err(io::Error::other("Missing original tablet journal"));
+                let error = io::Error::other("Missing original tablet journal");
+                rejected(&error);
+                return Err(error);
             }
             // The last authenticated key remains usable for an already
             // installed v2 editor. Its normal exchange verifies the archive
@@ -1314,7 +1458,7 @@ impl Directory {
                 if self.window.held(&book.library) {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
-                self.renew_key(doc, book.clone(), journal, relay.ok_or_else(invalid)?);
+                self.renew_key(entry, book.clone(), journal, relay.ok_or_else(invalid)?);
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             // Fetch missing checkpoints without blocking other notebooks. Reopen
@@ -1330,7 +1474,7 @@ impl Directory {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 return Err(self.bootstrap_book(
-                    doc,
+                    entry,
                     journal,
                     relay.ok_or_else(invalid)?,
                     &book.revision,
@@ -1343,7 +1487,8 @@ impl Directory {
                     self.home.sync_all()?;
                 }
                 enrollment.finish(journal, relay, Some(book.kind.clone()), None)
-            })?;
+            })
+            .inspect_err(rejected)?;
             if transfer {
                 if self.window.held(&book.library) {
                     return Err(io::ErrorKind::WouldBlock.into());
@@ -1627,6 +1772,51 @@ async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io:
     Ok(())
 }
 
+#[tokio::test]
+async fn failed_renewal_is_transient_and_bound_to_its_request() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("scope");
+    std::fs::create_dir(&path)?;
+    let mut entry = Entry {
+        document: "doc".into(),
+        metadata: String::new(),
+        excluded: false,
+        trashed_by: BTreeSet::new(),
+        book: Some(Book {
+            library: "scope".into(),
+            key: "old".into(),
+            revision: "anchor".into(),
+            kind: "notebook".into(),
+        }),
+        indexed: None,
+    };
+    let mut failed = FailedRenewal::watch(&entry, root.path(), false, async { Err(invalid()) });
+    entry.book.as_mut().unwrap().key = "next".into();
+    let (error, retry) = (&mut failed.task).await?;
+    assert!(error.is_err());
+    assert!(!failed.transferring());
+    let mut retry = retry.unwrap();
+    assert!(!retry.unchanged(&entry, root.path(), false));
+    entry.book.as_mut().unwrap().key = "old".into();
+    assert!(retry.unchanged(&entry, root.path(), false));
+    assert!(!retry.unchanged(&entry, root.path(), true));
+    entry.indexed = Some("next".into());
+    assert!(!retry.unchanged(&entry, root.path(), false));
+    entry.indexed = None;
+    let saved = retry.retry;
+    retry.retry = std::time::Instant::now();
+    assert!(retry.same_input(&entry, root.path(), false));
+    assert!(!retry.unchanged(&entry, root.path(), false));
+    retry.retry = saved;
+    std::fs::rename(&path, root.path().join("previous"))?;
+    std::fs::create_dir(&path)?;
+    assert!(!retry.unchanged(&entry, root.path(), false));
+    let ready = FailedRenewal::watch(&entry, root.path(), false, async { Ok(None) });
+    let (result, retry) = ready.task.await?;
+    assert!(result.is_ok() && retry.is_none());
+    Ok(())
+}
+
 #[test]
 fn failed_open_retries_new_input_and_rechecks_unchanged_journals() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -1638,17 +1828,48 @@ fn failed_open_retries_new_input_and_rechecks_unchanged_journals() -> io::Result
         revision: "c".repeat(64),
         kind: "notebook".into(),
     };
-    let mut failure = FailedOpen::new(&book, &root).unwrap();
-    assert!(failure.unchanged(&book, &root));
+    let failure = || FailedOpen::new(Some(&book), &root, &invalid(), None).unwrap();
+    // A pending registration has its own independent retry. A changed
+    // state or log clears it even if the directory itself is unchanged.
+    let mut pending = FailedOpen::new(None, &root, &invalid(), None).unwrap();
+    assert!(FailedOpen::prior(Some(&pending), None, &root).is_err());
+    assert!(FailedOpen::prior(Some(&pending), Some(&book), &root)?.is_none());
+    let probe = FileStamp::from_metadata(&tmp.path().metadata()?).unwrap();
+    pending.stamp.1 = Some(probe.clone());
+    assert!(FailedOpen::prior(Some(&pending), None, &root)?.is_none());
+    pending.stamp.1 = None;
+    pending.stamp.2 = Some(probe);
+    assert!(FailedOpen::prior(Some(&pending), None, &root)?.is_none());
+    let mut failed = failure();
+    assert!(FailedOpen::prior(Some(&failed), Some(&book), &root).is_err());
     let mut next = book.clone();
     next.key = "d".repeat(64);
-    assert!(!failure.unchanged(&next, &root));
+    assert!(FailedOpen::prior(Some(&failed), Some(&next), &root)?.is_none());
     std::fs::rename(&root, tmp.path().join("previous"))?;
     std::fs::create_dir(&root)?;
-    assert!(!failure.unchanged(&book, &root));
-    failure = FailedOpen::new(&book, &root).unwrap();
-    failure.retry = std::time::Instant::now();
-    assert!(!failure.unchanged(&book, &root));
+    assert!(FailedOpen::prior(Some(&failed), Some(&book), &root)?.is_none());
+    failed = failure();
+    assert_eq!(failed.delay, Duration::from_secs(120));
+    for expected in [240, 480, 600, 600] {
+        failed.retry = std::time::Instant::now();
+        let prior = FailedOpen::prior(Some(&failed), Some(&book), &root)?;
+        failed = FailedOpen::new(Some(&book), &root, &invalid(), prior).unwrap();
+        assert_eq!(failed.delay, Duration::from_secs(expected));
+    }
+    failed.retry = std::time::Instant::now();
+    let prior = FailedOpen::prior(Some(&failed), Some(&book), &root)?;
+    for (e, seconds) in [
+        (io::Error::other("Invalid encrypted object"), 120),
+        (io::Error::other("Invalid installed membership"), 120),
+        (io::Error::other("Missing original tablet journal"), 120),
+        (io::Error::other("Unknown reason"), 30),
+    ] {
+        let next = FailedOpen::new(Some(&book), &root, &e, prior).unwrap();
+        assert_eq!(next.delay, Duration::from_secs(seconds));
+    }
+    for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::NotFound] {
+        assert!(FailedOpen::new(Some(&book), &root, &kind.into(), prior).is_none());
+    }
     Ok(())
 }
 
