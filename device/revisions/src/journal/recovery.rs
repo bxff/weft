@@ -2,7 +2,25 @@
 //! tablet 0.3.0. Signed history and the old ciphertext are read-only.
 use super::*;
 
+const CHECK: &str = ".pending-v2-pages";
+const PURPOSE: &str = "v2-pages/3";
+
 impl Journal {
+    // An optimization only. An absent or non-matching marker always
+    // falls back to authenticating the original archive again.
+    pub(super) fn cache_unchanged_v2(&self, checked: &BTreeMap<String, String>) {
+        if !checked.is_empty() {
+            if let Ok(bytes) = postcard::to_allocvec(checked) {
+                let _ = self.disk.store_secret(
+                    self.log.vault(),
+                    CHECK,
+                    PURPOSE,
+                    &Sha256::digest(bytes),
+                );
+            }
+        }
+    }
+
     pub(super) fn legacy_value(
         &self,
         key: &str,
@@ -59,8 +77,6 @@ impl Journal {
         }
         // A cache miss only repeats verification. This marker may certify
         // the absence of aliases, never supply an alias or select a page.
-        const CHECK: &str = ".pending-v2-pages";
-        const PURPOSE: &str = "v2-pages/3";
         let digest = Sha256::digest(postcard::to_allocvec(&expected).map_err(io::Error::other)?);
         if self
             .disk
@@ -90,11 +106,7 @@ impl Journal {
             }
         };
         if pages.values().all(BTreeMap::is_empty) {
-            // The proof has already succeeded. Failure to cache this
-            // negative result must not block a verified notebook.
-            let _ = self
-                .disk
-                .store_secret(self.log.vault(), CHECK, PURPOSE, &digest);
+            self.cache_unchanged_v2(&expected);
             return Ok(());
         }
         let mut changed = false;

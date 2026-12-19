@@ -72,6 +72,10 @@ type FileChange = (Option<Vec<u8>>, Option<Vec<u8>>);
 #[derive(Default, Clone)]
 pub struct Batch {
     entries: BTreeMap<String, FileChange>,
+    // The archive importer has to check some native edits before choosing
+    // between direct replay and a restoration. Retain the verified delta
+    // instead of both full pages. This is never populated by ordinary edits.
+    imported_ink: BTreeMap<String, ink::NativeChange>,
     // Resolutions have to be written even when choosing the value that the
     // publishing client already sees.
     force: BTreeSet<String>,
@@ -94,17 +98,29 @@ pub struct Batch {
 impl Batch {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+            && self.imported_ink.is_empty()
             && self.inherited.is_empty()
             && self.legacy.is_empty()
             && self.fork.is_none()
     }
 
+    fn accepts(&self, key: &str) -> bool {
+        key_ok(key)
+            && self.entries.len() + self.imported_ink.len() < MAX_KEYS
+            && !self.entries.contains_key(key)
+            && !self.imported_ink.contains_key(key)
+    }
+
+    pub(crate) fn import_ink(&mut self, key: String, edit: ink::NativeChange) -> R<()> {
+        if self.migration.is_none() || !key.ends_with("/ink") || !self.accepts(&key) {
+            return Err(INVALID);
+        }
+        self.imported_ink.insert(key, edit);
+        Ok(())
+    }
+
     pub fn put(&mut self, key: String, before: Option<Vec<u8>>, after: Option<Vec<u8>>) -> R<()> {
-        if !key_ok(&key)
-            || self.entries.len() >= MAX_KEYS
-            || self.entries.contains_key(&key)
-            || before.iter().chain(&after).any(|buf| buf.len() > 128 << 20)
-        {
+        if !self.accepts(&key) || before.iter().chain(&after).any(|buf| buf.len() > 128 << 20) {
             return Err(INVALID);
         }
         if before != after {
@@ -119,7 +135,10 @@ impl Batch {
         before: Option<Vec<u8>>,
         after: Option<Vec<u8>>,
     ) -> R<()> {
-        if !key_ok(&key) || key.ends_with("/ink") || self.entries.len() >= MAX_KEYS {
+        if !key_ok(&key)
+            || key.ends_with("/ink")
+            || self.entries.len() + self.imported_ink.len() >= MAX_KEYS
+        {
             return Err(INVALID);
         }
         self.force.insert(key.clone());
@@ -470,6 +489,11 @@ impl Log {
         let reading = self.reading_page(&changes, observed);
         let mut objects = changes.staged;
         let mut edits = BTreeMap::new();
+        for (key, edit) in changes.imported_ink {
+            if !edit.is_empty() {
+                edits.insert(key, Change::Native(edit));
+            }
+        }
         for (key, (before, after)) in changes.entries {
             if let Some(mut change) = Change::capture(
                 self,
@@ -564,11 +588,9 @@ impl Log {
         save: &Save,
         objects: &Objects,
     ) -> R<Package> {
-        let (h, raw, _) = save.open(&self.vault, objects)?;
-        let body: Body = wire::decode(&raw)?;
+        let (h, mut body, _) = save.open(&self.vault, objects)?;
         let mut replacement = save.clone();
         let mut retained = Objects::new();
-        let mut body = body;
         for edit in body
             .edits
             .values_mut()
@@ -667,7 +689,7 @@ impl Log {
             }
             Ok(bytes)
         };
-        let (head, bytes, mut refs) = save.open_with(&self.vault, &mut load)?;
+        let (head, body, mut refs) = save.open_with(&self.vault, &mut load)?;
         if let Some(prior) = self.index.get(&save.writer, save.seq) {
             if prior.commitment != save.commitment || prior.signature != save.signature {
                 return Err(REUSE);
@@ -675,7 +697,6 @@ impl Log {
             // A retry can carry fresh ciphertext after a key change or an
             // independent conversion. Verify its actual object placement
             // before anyone uses the replacement to repair a local cache.
-            let body: Body = wire::decode(&bytes)?;
             refs.extend(body.references());
             refs.sort_unstable();
             refs.dedup();
@@ -706,7 +727,6 @@ impl Log {
         let mut have = self.index.have.clone();
         inventory::add(&mut have, &save.writer, save.seq);
         inventory::check(&have)?;
-        let body: Body = wire::decode(&bytes)?;
         inventory::check(&body.observed)?;
         if body.rules != RULES
             || body

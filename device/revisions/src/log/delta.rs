@@ -311,7 +311,7 @@ pub(super) fn fold(log: &Log, name: &str, path: &Path, have: Option<&[Have]>) ->
             let mut state = None;
             for (_, v) in active() {
                 match &v.data {
-                    Change::Native(edit) if opaque.is_none() => edits.push(edit.clone()),
+                    Change::Native(edit) if opaque.is_none() => edits.push(edit),
                     Change::Converted(old, edit) => {
                         let original = edit.original().ok_or(UNREADABLE)?;
                         if conversion == Some((old, original)) {
@@ -322,7 +322,7 @@ pub(super) fn fold(log: &Log, name: &str, path: &Path, have: Option<&[Have]>) ->
                         }
                         opaque = None;
                         conversion = Some((old, original));
-                        edits.push(edit.clone());
+                        edits.push(edit);
                     }
                     Change::Opaque(prior, f) => {
                         if opaque
@@ -332,7 +332,7 @@ pub(super) fn fold(log: &Log, name: &str, path: &Path, have: Option<&[Have]>) ->
                             continue;
                         }
                         let installed = if !edits.is_empty() || initial.is_some() {
-                            let n = ink::native_apply(initial, &edits).ok_or(UNREADABLE)?;
+                            let n = ink::apply_borrowed(initial, &edits).ok_or(UNREADABLE)?;
                             let raw = if initial.is_none() && edits.len() == 1 {
                                 edits[0].original()
                             } else {
@@ -357,7 +357,7 @@ pub(super) fn fold(log: &Log, name: &str, path: &Path, have: Option<&[Have]>) ->
             if let Some(f) = opaque {
                 return Ok(Cached::Opaque(f));
             }
-            let page = ink::native_apply(initial, &edits).ok_or(UNREADABLE)?;
+            let page = ink::apply_borrowed(initial, &edits).ok_or(UNREADABLE)?;
             if let Some(id) = name.strip_suffix("/ink") {
                 let overlay = format!("{id}/overlay");
                 if let Some(overlays) = log.paths.get(&overlay) {
