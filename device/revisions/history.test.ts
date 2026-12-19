@@ -55,6 +55,33 @@ test('equivalent restores share native record IDs even when one copy saw an unre
     }
     const marks = async (s: Stream) => (await read(s)).blocks.flatMap(block =>
         block.type === 'sceneLineItem' && block.line ? [block.line.points[0]!.x] : [])
+    for (const kind of ['ink','text']) {
+        const a = open(), b = open()
+        try {
+            const original = await put(a,[['content',sheet()],[ink,blank(p)],[q+'/ink',blank(q)]])
+            const edit = async (value: string) => {
+                const doc = parseTextPage((await a.read(a.version(),ink))!)
+                editPageText(await read(a),doc,value,crypto.randomUUID())
+                return put(a,[[ink,doc.serialize()]])
+            }
+            const first = kind === 'text' ? await edit('A') : await stroke(a,20)
+            const target = kind === 'text' ? await edit('AB') : await stroke(a,44)
+            const gone = restore(a,first)
+            for (const save of [original,first,target,gone]) accept(b,save)
+            // Only A has previously revived the second item. Both peers
+            // will independently restore the first item for the first time.
+            const partial = restore(a,target), blankA = restore(a,original), x = restore(a,target)
+            const blankB = restore(b,original), y = restore(b,target)
+            for (const packet of [x,blankA,partial,x]) accept(b,packet)
+            for (const packet of [blankB,y]) accept(a,packet)
+            for (const s of [a,b]) {
+                if (kind === 'text') expect(pageText(await read(s))).toBe('AB')
+                else expect(await marks(s)).toEqual([20,44])
+                expect(s.log.pending()).toHaveLength(0)
+            }
+            expect(a.log.state_hash()).toBe(b.log.state_hash())
+        } finally { a.close(); b.close() }
+    }
     // Both browsers edit the same native run. One erases the whole
     // word, the other keeps part of it. The replacement origins must agree.
     for (const full of ['ABC', 'X🌱Z', 'A\nB']) {

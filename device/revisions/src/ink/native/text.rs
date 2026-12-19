@@ -899,6 +899,7 @@ impl<'a> Text<'a> {
                 let (slot, mut clock) = run.links.id;
                 for ch in run.value.chars() {
                     cuts.insert((slot, clock));
+                    require(cuts.len() <= MAX_RECORDS)?;
                     clock += ch.len_utf16() as u64;
                 }
             }

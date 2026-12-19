@@ -2,7 +2,13 @@
 //! native author clocks or replace the page under a peer's later ink.
 use super::*;
 
+// Restore generations belong to individual positions. Earlier revivals of
+// some other character must not advance the generation of this character.
+type Writer = (Uuid, Vec<Slot>);
+
 pub(in crate::ink::native) struct Restore {
+    prior: Vec<Slot>,
+    used: Ranges,
     author: Slot,
     clock: u64,
     records: Option<Key>,
@@ -12,6 +18,14 @@ pub(in crate::ink::native) struct Restore {
 }
 
 impl Restore {
+    fn record_id(&self, id: Key) -> Key {
+        let earlier = self
+            .prior
+            .iter()
+            .find(|&&slot| covering(&self.used, (slot, id.1)).is_none());
+        (earlier.copied().unwrap_or(id.0), id.1)
+    }
+
     pub(in crate::ink::native) fn next(&mut self) -> Option<Key> {
         self.clock = self.clock.checked_add(1)?;
         (self.clock < LIMIT).then_some((self.author, self.clock))
@@ -27,6 +41,7 @@ impl Restore {
         let id = (slot, clock.checked_add(1)?);
         *clock = clock.checked_add(len)?;
         require(len > 0 && *clock < LIMIT)?;
+        let id = self.record_id(id);
         for offset in 0..len {
             let prior = (old.0, old.1 + offset);
             let new = (id.0, id.1 + offset);
@@ -97,7 +112,7 @@ impl Restore {
                     )?;
                     let clock = base.checked_add(index as u64 + 1)?;
                     require(clock < LIMIT)?;
-                    anchored.insert(key, (slot, clock));
+                    anchored.insert(key, self.record_id((slot, clock)));
                 }
             }
         }
@@ -254,14 +269,22 @@ pub(crate) fn recorded_restore(
         .chain(authors(desired)?.into_values())
         .collect();
     occupied.extend([SYSTEM, uuid(author)]);
+    let existing: BTreeMap<_, _> = authors(current)?
+        .into_iter()
+        .map(|(slot, id)| (id, slot))
+        .collect();
     let fresh = |lineage: &[u8]| {
+        let mut prior = Vec::new();
         (0..=Slot::MAX).find_map(|generation| {
             let digest = Sha256::new()
                 .chain_update(lineage)
                 .chain_update(generation.to_be_bytes())
                 .finalize();
             let candidate: Uuid = digest[..16].try_into().ok()?;
-            (!occupied.contains(&candidate)).then_some(candidate)
+            if let Some(&slot) = existing.get(&candidate) {
+                prior.push(slot);
+            }
+            (!occupied.contains(&candidate)).then(|| (candidate, std::mem::take(&mut prior)))
         })
     };
     let strokes = Sha256::new()
@@ -290,7 +313,7 @@ pub(crate) fn recorded_restore(
     let records = if count > 0 {
         fresh(&text.finalize())?
     } else {
-        strokes
+        strokes.clone()
     };
     let (bytes, ids) = restore(
         current,
@@ -450,7 +473,7 @@ fn restore(
     author: Uuid,
     clock_floor: u64,
     mode: Mode,
-    records: Option<(Uuid, Option<Uuid>)>,
+    records: Option<(Writer, Option<Writer>)>,
 ) -> Option<(Vec<u8>, BTreeMap<Portable, Portable>)> {
     require(author != SYSTEM && clock_floor < LIMIT)?;
     let live = authors(current)?;
@@ -461,8 +484,8 @@ fn restore(
     let wire = uuid(author);
     assign(&mut table, [wire], &BTreeSet::new())?;
     let slot = *table.iter().find(|(_, id)| **id == wire)?.0;
-    let record_slot = if let Some((writer, _)) = records {
-        Some(assign(&mut table, [writer], &BTreeSet::new())?.first()?.0)
+    let record_slot = if let Some(((writer, _), _)) = &records {
+        Some(assign(&mut table, [*writer], &BTreeSet::new())?.first()?.0)
     } else {
         None
     };
@@ -488,7 +511,14 @@ fn restore(
     let mut state = Restore {
         author: slot,
         imported: mode == Mode::Import,
-        anchored: records.is_some_and(|(_, anchored)| anchored.is_some()),
+        prior: records
+            .as_ref()
+            .and_then(|((_, prev), s)| s.as_ref().map(|_| prev.clone()))
+            .unwrap_or_default(),
+        used: page.text.iter().flat_map(Text::spans).collect(),
+        anchored: records
+            .as_ref()
+            .is_some_and(|(_, anchored)| anchored.is_some()),
         records: record_slot.map(|slot| (slot, target.max_clock(&b))),
         clock: clock_floor
             .max(page.max_clock(&a))
@@ -532,7 +562,11 @@ fn restore(
     if page.images != target.images {
         page.restore_images(&target, &mut state)?;
     }
-    if let Some((writer, Some(strokes))) = records {
+    if let Some(((writer, _), Some((strokes, previous)))) = records {
+        state.prior = previous;
+        if !state.prior.is_empty() {
+            state.used = ranges(&page.items)?;
+        }
         if writer != strokes {
             let slot = assign(&mut table, [strokes], &BTreeSet::new())?.first()?.0;
             state.records = Some((slot, target.max_clock(&b)));
