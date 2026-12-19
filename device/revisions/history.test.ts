@@ -56,6 +56,32 @@ test('equivalent restores share native record IDs even when one copy saw an unre
     const marks = async (s: Stream) => (await read(s)).blocks.flatMap(block =>
         block.type === 'sceneLineItem' && block.line ? [block.line.points[0]!.x] : [])
     for (const eraseFirst of [false,true]) {
+        const a = open(), b = open(), other = open()
+        try {
+            const original = await put(a,[['content',sheet()],[ink,blank(p)],[q+'/ink',blank(q)]])
+            const first = await stroke(a,20), target = await stroke(a,44)
+            const gone = restore(a,first)
+            for (const s of [b,other]) for (const save of [original,first,target,gone]) accept(s,save)
+            // One copy still has the first line. The other must recreate both.
+            const blanked = restore(a,original)
+            const x = restore(a,target), y = restore(b,target)
+            const erased = eraseFirst && restore(a,original)
+            const incoming = await stroke(other,70)
+            for (const s of [a,b]) expect(await marks(s)).toEqual(s === a && erased ? [] : [20,44])
+            accept(a,y)
+            if (erased) accept(b,erased)
+            for (const save of [x,blanked,x]) accept(b,save)
+            for (const s of [a,b]) {
+                expect(await marks(s)).toEqual(eraseFirst ? [] : [20,44])
+                accept(s,incoming)
+                expect((await marks(s)).sort((a,b)=>a-b)).toEqual(eraseFirst ? [70] : [20,44,70])
+                expect(s.log.pending()).toHaveLength(0)
+                expect(s.log.separate()).toHaveLength(0)
+            }
+            expect(a.log.state_hash()).toBe(b.log.state_hash())
+        } finally { a.close(); b.close(); other.close() }
+    }
+    for (const eraseFirst of [false,true]) {
         const a = open(), b = open()
         try {
             const original = await put(a,[['content',sheet()],[ink,blank(p)],[q+'/ink',blank(q)]])

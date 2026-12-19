@@ -6,6 +6,7 @@ pub(in crate::ink::native) struct Restore {
     author: Slot,
     clock: u64,
     records: Option<Key>,
+    anchored: bool,
     pub(in crate::ink::native) imported: bool,
     pub(super) remapped: BTreeMap<Key, Key>,
 }
@@ -72,30 +73,63 @@ impl Restore {
             .into_iter()
             .filter(|key| desired.items[key].value != Value::Empty)
             .collect::<Vec<_>>();
+        // An exact, single-item tombstone remains an origin even when
+        // another restorer still sees that stroke. Reserve a clock for
+        // every target position, including those this writer retains.
+        let mut anchored = BTreeMap::new();
+        if self.anchored {
+            require(self.remapped.is_empty())?;
+            let (slot, base) = self.records?;
+            let mut positions = order.clone();
+            positions.sort_unstable_by_key(|&(slot, clock)| resolved((slot, clock), table));
+            for (index, key) in positions.into_iter().enumerate() {
+                if !retained.contains(&key) {
+                    let target = &desired.items[&key];
+                    let tomb = page.items.get(&key)?;
+                    require(
+                        matches!(target.value, Value::Line(..))
+                            && target.erase(tomb.header) == *tomb,
+                    )?;
+                    let clock = base.checked_add(index as u64 + 1)?;
+                    require(clock < LIMIT)?;
+                    anchored.insert(key, (slot, clock));
+                }
+            }
+        }
         // For each insertion find the next still-live item to its right in
         // the same layer. A future restored mark cannot be an origin yet.
         let mut next = BTreeMap::new();
         let mut right = BTreeMap::new();
         for &key in order.iter().rev() {
             let parent = desired.items[&key].parent;
-            if retained.contains(&key) {
-                next.insert(parent, key);
-            } else {
+            if !retained.contains(&key) {
                 right.insert(key, next.get(&parent).copied().unwrap_or(END));
+            }
+            if self.anchored || retained.contains(&key) {
+                next.insert(parent, key);
             }
         }
         let mut prev = BTreeMap::new();
-        for key in order {
+        for &key in &order {
             let mut item = desired.items[&key];
             if retained.contains(&key) {
                 prev.insert(item.parent, key);
                 continue;
             }
             require(!desired.extensions.contains_key(&Record::Item(key)))?;
-            let id = self.allocate(key, 1)?;
+            let id = if let Some(&id) = anchored.get(&key) {
+                require(self.remapped.insert(key, id).is_none())?;
+                id
+            } else {
+                self.allocate(key, 1)?
+            };
             item.links = Links {
                 id,
-                left: prev.insert(item.parent, id).unwrap_or(END),
+                left: if self.anchored {
+                    key
+                } else {
+                    prev.insert(item.parent, id).unwrap_or(END)
+                },
                 right: right[&key],
                 deleted: 0,
             };
@@ -119,10 +153,17 @@ impl Restore {
                 _ => None,
             })
             .collect();
-        let fresh = page
-            .display_order(table)?
-            .into_iter()
-            .filter(|id| !existing.contains(id));
+        let display = page.display_order(table)?;
+        if self.anchored {
+            require(
+                display
+                    .iter()
+                    .copied()
+                    .filter(|id| page.items[id].value != Value::Empty)
+                    .eq(order.iter().map(|&key| self.map(key))),
+            )?;
+        }
+        let fresh = display.into_iter().filter(|id| !existing.contains(id));
         page.order.extend(fresh.map(Record::Item));
         Some(())
     }
@@ -208,15 +249,38 @@ pub(crate) fn recorded_restore(
         .chain(authors(desired)?.into_values())
         .collect();
     occupied.extend([SYSTEM, uuid(author)]);
-    let fresh = (0..=Slot::MAX).find_map(|generation| {
-        let digest = Sha256::new()
-            .chain_update(lineage)
-            .chain_update(generation.to_be_bytes())
-            .finalize();
-        let candidate: Uuid = digest[..16].try_into().ok()?;
-        (!occupied.contains(&candidate)).then_some(candidate)
+    let fresh = |lineage: &[u8]| {
+        (0..=Slot::MAX).find_map(|generation| {
+            let digest = Sha256::new()
+                .chain_update(lineage)
+                .chain_update(generation.to_be_bytes())
+                .finalize();
+            let candidate: Uuid = digest[..16].try_into().ok()?;
+            (!occupied.contains(&candidate)).then_some(candidate)
+        })
+    };
+    let strokes = Sha256::new()
+        .chain_update(b"weft/restore-strokes/3")
+        .chain_update(source)
+        .finalize();
+    let (bytes, ids) = restore(
+        current,
+        desired,
+        author,
+        0,
+        mode,
+        Some((fresh(&strokes)?, true)),
+    )
+    .or_else(|| {
+        restore(
+            current,
+            desired,
+            author,
+            0,
+            mode,
+            Some((fresh(&lineage)?, false)),
+        )
     })?;
-    let (bytes, ids) = restore(current, desired, author, 0, mode, Some(fresh))?;
     require(ids.len() == order.len() && order.iter().all(|(from, _)| ids.contains_key(from)))?;
     Some((bytes, ids))
 }
@@ -357,7 +421,7 @@ fn restore(
     author: Uuid,
     clock_floor: u64,
     mode: Mode,
-    records: Option<Uuid>,
+    records: Option<(Uuid, bool)>,
 ) -> Option<(Vec<u8>, BTreeMap<Portable, Portable>)> {
     require(author != SYSTEM && clock_floor < LIMIT)?;
     let live = authors(current)?;
@@ -368,7 +432,7 @@ fn restore(
     let wire = uuid(author);
     assign(&mut table, [wire], &BTreeSet::new())?;
     let slot = *table.iter().find(|(_, id)| **id == wire)?.0;
-    let record_slot = if let Some(writer) = records {
+    let record_slot = if let Some((writer, _)) = records {
         Some(assign(&mut table, [writer], &BTreeSet::new())?.first()?.0)
     } else {
         None
@@ -395,6 +459,7 @@ fn restore(
     let mut state = Restore {
         author: slot,
         imported: mode == Mode::Import,
+        anchored: records.is_some_and(|(_, anchored)| anchored),
         records: record_slot.map(|slot| (slot, target.max_clock(&b))),
         clock: clock_floor
             .max(page.max_clock(&a))
