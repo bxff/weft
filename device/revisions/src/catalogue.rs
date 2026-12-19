@@ -88,6 +88,16 @@ pub fn local_metadata(key: &str, bytes: &[u8], doc: &str) -> bool {
         && header[5..] == Sha256::digest(payload)[..]
 }
 
+pub(crate) fn local_markers<'a>(
+    key: &str,
+    doc: &str,
+    entries: impl Iterator<Item = Option<&'a [u8]>>,
+) -> bool {
+    let mut entries = entries.peekable();
+    entries.peek().is_some()
+        && entries.all(|bytes| bytes.is_some_and(|b| local_metadata(key, b, doc)))
+}
+
 pub fn uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| match index {
@@ -2553,6 +2563,18 @@ fn local_format_marker_must_match_the_original_name_and_payload() {
     envelope.extend(path.as_bytes());
     envelope.extend(payload);
     assert!(local_metadata(&key, &envelope, doc));
+    let marker = Some(envelope.as_slice());
+    let classify = |rows: &[Option<&[u8]>]| local_markers(&key, doc, rows.iter().copied());
+    assert!(classify(&[marker, marker]));
+    assert!(!classify(&[]));
+    assert!(!classify(&[None, marker]));
+    let payload = br#"{"contentFormatVersion":2,"more":true}"#;
+    let mut extra = envelope[..37 + path.len()].to_vec();
+    extra[5..37].copy_from_slice(&Sha256::digest(payload));
+    extra.extend(payload);
+    let unknown = Some(extra.as_slice());
+    assert!(!classify(&[unknown, marker]));
+    assert!(!classify(&[marker, unknown]));
     assert!(!local_metadata(
         &key,
         &envelope,

@@ -644,7 +644,8 @@ impl Journal {
     }
 
     fn unresolved(&self) -> BTreeSet<String> {
-        self.pending_keys
+        let mut keys = self
+            .pending_keys
             .get_or_init(|| {
                 let mut pending = self.log.pending().into_iter().collect::<BTreeSet<_>>();
                 let active = self.log.keys("").unwrap_or_default();
@@ -666,7 +667,18 @@ impl Journal {
                 }
                 pending
             })
-            .clone()
+            .clone();
+        // A physical override can outlive its signed predecessor. Do not
+        // release an unrecognized file just because the source is local.
+        if let Some((key, true)) = self.log.local_marker() {
+            if self.state.copies.values().any(|copy| {
+                matches!(copy.view.files.get(key), Some(value) if !matches!(value, Value::Missing))
+                    && self.local_metadata_key(&copy.view.id).ok().flatten() != Some(key)
+            }) {
+                keys.insert(key.into());
+            }
+        }
+        keys
     }
 
     pub fn has_pin_packets(&self, pins: &crate::Pins) -> bool {

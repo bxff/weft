@@ -52,13 +52,17 @@ impl Log {
         };
         let mut history = BTreeMap::new();
         let paper = self.paper_scope(None)?;
+        let marker = self.local_marker();
         for (name, path) in &self.paths {
             let mut rank = path.last_key_value().map(|(r, _)| r);
             rank = rank.max(self.prefix.as_ref().and_then(|p| p.last.get(name)));
             let Some(last) = rank else {
                 return Err(INVALID);
             };
-            let reduce = paper.for_key(name).is_none()
+            // Preserve unknown assignments at the exact marker path so
+            // a later local marker cannot erase the pending evidence.
+            let reduce = marker != Some((name.as_str(), false))
+                && paper.for_key(name).is_none()
                 && !matches!(name.as_str(), "content" | "metadata" | "pdf" | "epub")
                 && !(paper::page_key(name)
                     && (self.paths.contains_key("pdf") || self.paths.contains_key("epub")))

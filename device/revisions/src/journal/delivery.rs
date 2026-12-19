@@ -16,12 +16,32 @@ pub struct Delivery {
     pub(super) held: BTreeSet<String>,
 }
 
+// Older receipts could acknowledge a complete selection while retaining
+// its old catalogue or paper because the local marker was pending. An
+// initial spelling or a formatting-only observation is not such a hold.
+fn held_install(writer: &str, view: &View) -> bool {
+    ["content", "pdf", "epub"]
+        .iter()
+        .any(|key| view.files.contains_key(*key))
+        && view.id == observation(writer, &view.basis.tag)
+        && view.files.values().any(|value| match value {
+            Value::Missing | Value::At(_) => true,
+            Value::Pinned(s) => s.tag != view.basis.tag,
+            Value::Legacy(..) | Value::Exact(_) => false,
+        })
+}
+
 impl Journal {
     pub fn needs_install(&self, writer: &str) -> bool {
-        self.state
-            .copies
-            .get(writer)
-            .is_some_and(|copy| copy.pending.is_some() || copy.view.basis.tag != self.log.tag())
+        self.state.copies.get(writer).is_some_and(|copy| {
+            copy.pending.is_some()
+                || copy.view.basis.tag != self.log.tag()
+                || held_install(writer, &copy.view)
+                    && copy.stale.is_empty()
+                    && !self.unverified_v2.contains_key(writer)
+                    && matches!(self.log.local_marker(), Some((_, true)))
+                    && self.unresolved().is_empty()
+        })
     }
 
     pub(super) fn changes(&self, from: &str, to: &str) -> io::Result<BTreeSet<String>> {
@@ -109,10 +129,12 @@ impl Journal {
         let source = &selection.tag;
         let mut keys = self.changes(parent, source)?;
         keys.extend(copy.view.files.keys().cloned());
-        if let Some(local) = self.local_metadata_key(source)? {
-            keys.remove(local);
-        }
         let mut blocked = self.unresolved();
+        if let Some((local, true)) = self.log.local_marker() {
+            if !blocked.contains(local) {
+                keys.remove(local);
+            }
+        }
         blocked.extend(copy.stale.iter().cloned());
         // A reorder can also change the reading slot derived from the
         // stable page ID. Install both projections in one transaction.
@@ -278,4 +300,33 @@ impl Journal {
         }
         Ok(true)
     }
+}
+
+#[test]
+fn local_format_marker_retry_requires_a_held_install() {
+    let writer = "editor";
+    let mut view = View {
+        id: observation(writer, "selected"),
+        basis: Selection {
+            tag: "selected".into(),
+            have: vec![],
+        },
+        files: BTreeMap::new(),
+    };
+    let mut prior = view.basis.clone();
+    prior.tag = "prior".into();
+    view.files.insert("content".into(), Value::Exact(vec![]));
+    view.files
+        .insert("page/ink".into(), Value::Legacy(vec![], vec![]));
+    assert!(!held_install(writer, &view));
+    view.files
+        .insert("metadata".into(), Value::Pinned(view.basis.clone()));
+    assert!(!held_install(writer, &view));
+    view.files.insert("metadata".into(), Value::Pinned(prior));
+    assert!(held_install(writer, &view));
+    assert!(!held_install("another", &view));
+    view.files.remove("content");
+    assert!(!held_install(writer, &view));
+    view.files.insert("pdf".into(), Value::Missing);
+    assert!(held_install(writer, &view));
 }
