@@ -82,3 +82,46 @@ fn an_unregistered_cursor_cannot_borrow_a_concurrent_slot() {
         }
     }
 }
+
+#[test]
+fn independent_first_authors_can_insert_and_pick_a_template() {
+    let mut initial = doc(&[1, 2]);
+    initial["cPages"].as_object_mut().unwrap().remove("uuids");
+    let old = bytes(&initial);
+    assert!(catalogue::same_page_structure(&old, &bytes(&doc(&[1, 2]))).unwrap());
+    let mut log = first(&initial, &md());
+    let sheet = add(&initial, 0, 3);
+    let grid = catalogue::set_template(&old, &id(1), "Grid", &id(31)).unwrap();
+    let insert = authored(&log, 2, 1, &initial, &sheet);
+    let pick = authored(
+        &log,
+        3,
+        1,
+        &initial,
+        &serde_json::from_slice(&grid).unwrap(),
+    );
+    accept(&mut log, &insert);
+    accept(&mut log, &pick);
+    let merged = field(&log, "content");
+    assert_eq!(document_order(&merged), Some(vec![id(3), id(1), id(2)]));
+    assert_eq!(merged["cPages"]["pages"][1]["template"]["value"], "Grid");
+    assert_eq!(merged["cPages"]["uuids"].as_array().unwrap().len(), 2);
+    assert_eq!(field(&log, "metadata")["lastOpenedPage"], 2);
+}
+
+#[test]
+fn omitted_authors_do_not_let_an_editor_claim_existing_registers() {
+    for (name, value) in [
+        ("uuids", Value::Null),
+        ("lastOpened", json!({"value":id(2),"timestamp":"1:3"})),
+        ("original", json!({"value":0,"timestamp":"1:4"})),
+        ("future", json!({"value":"Lunch","timestamp":"12:34"})),
+    ] {
+        let mut initial = doc(&[1, 2]);
+        initial["cPages"].as_object_mut().unwrap().remove("uuids");
+        initial["cPages"][name] = value;
+        let raw = bytes(&initial);
+        assert!(catalogue::set_template(&raw, &id(1), "Grid", &id(31)).is_err());
+        assert!(revise_pages(&raw, vec![id(3), id(1), id(2)], &id(30), Some(id(3)), None).is_err());
+    }
+}

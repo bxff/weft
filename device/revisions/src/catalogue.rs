@@ -710,6 +710,16 @@ fn clock(pages: &[Value], slots: &HashSet<u64>, strict: bool) -> Option<u64> {
     (!strict || counter < 1 << 48).then_some(counter)
 }
 
+// Only a known v2 catalogue with system-owned registers can omit every
+// author. Establish that before assigning slot one to the first editor.
+fn initialize_authors(doc: &mut Value) -> Option<()> {
+    if doc["cPages"].get("uuids").is_none() {
+        structure(doc.clone(), false)?;
+        doc["cPages"]["uuids"] = json!([]);
+    }
+    Some(())
+}
+
 fn register(cp: &mut Value, actor: &str) -> Option<(u64, HashSet<u64>)> {
     let registry = cp.get_mut("uuids")?.as_array_mut()?;
     let (authors, slots) = authors(registry)?;
@@ -752,6 +762,7 @@ pub fn set_template(
     {
         return Err(invalid);
     }
+    initialize_authors(&mut doc).ok_or(invalid)?;
     let cp = &mut doc["cPages"];
     let (owner, slots) = register(cp, actor).ok_or(invalid)?;
     let pages = cp["pages"].as_array_mut().ok_or(invalid)?;
@@ -792,6 +803,7 @@ pub fn revise(
     {
         return None;
     }
+    initialize_authors(&mut content)?;
     let cover = content["coverPageNumber"]
         .as_u64()
         .and_then(|index| before.get(index as usize))
@@ -1024,7 +1036,7 @@ fn structure(mut doc: Value, canonical: bool) -> Option<(Value, HashSet<String>)
         doc.as_object_mut()?.remove("lastOpenedPage");
     }
     let group = doc.get_mut("cPages")?.as_object_mut()?;
-    let registry = group.remove("uuids")?;
+    let registry = group.remove("uuids").unwrap_or_else(|| json!([]));
     if group
         .keys()
         .any(|k| !matches!(k.as_str(), "original" | "lastOpened" | "pages"))
