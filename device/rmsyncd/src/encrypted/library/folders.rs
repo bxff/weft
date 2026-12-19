@@ -275,6 +275,7 @@ impl Directory {
             if !current() {
                 return Err(invalid());
             }
+            store.check_local_lock(doc)?;
             Self::validate_folder(&store.xochitl_dir, doc)
         };
         let published: serde_json::Value = serde_json::from_str(&entry.metadata)?;

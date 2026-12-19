@@ -181,7 +181,7 @@ impl Local<'_> {
         #[cfg(not(target_os = "linux"))]
         let _ = doc;
         let snapshot = || {
-            self.verify()?;
+            self.verify_document(doc)?;
             #[cfg(target_os = "linux")]
             let guards = self.state.store.lock_editor_page(doc)?;
             verify()?;
@@ -189,14 +189,19 @@ impl Local<'_> {
             if let Some(guard) = &guards {
                 guard.verify()?;
             }
-            self.verify()
+            self.verify_document(doc)
         };
         if self.stock.is_some() {
             // Stock must remain stopped up to the commit boundary.
             log.capture(writer, changes, snapshot)
         } else {
-            log.capture_observed(writer, changes, snapshot, || self.verify())
+            log.capture_observed(writer, changes, snapshot, || self.verify_document(doc))
         }
+    }
+
+    fn verify_document(self, doc: &str) -> io::Result<()> {
+        self.verify()?;
+        self.state.store.check_local_lock(doc)
     }
 
     fn verify(self) -> io::Result<()> {
@@ -931,6 +936,7 @@ fn inventory(store: &crate::store::Store, doc: &str) -> io::Result<Files> {
 
 fn scan_pages(mut files: Files, store: &crate::store::Store, doc: &str) -> io::Result<Files> {
     let root = &store.xochitl_dir;
+    store.check_local_lock(doc)?;
     for path in store.extra_paths(doc)? {
         if opaque::local_metadata(root, doc, &path)? {
             continue;
@@ -1075,7 +1081,7 @@ impl Notebook {
     // Local enrollment never waits for the network. While one copy is
     // waiting for an editor reload the other can still exchange changes.
     async fn join(&mut self, local: Local<'_>, pin: &str, deferred: bool) -> io::Result<bool> {
-        local.verify()?;
+        local.verify_document(&self.document)?;
         let writer = local.writer.ok_or_else(invalid)?;
         let root = &local.state.store.xochitl_dir;
         let joined = {
@@ -1121,7 +1127,7 @@ impl Notebook {
             Ok::<_, io::Error>(pins.selected)
         })?;
         drop(slot);
-        local.verify()?;
+        local.verify_document(&self.document)?;
         self.finish_restore(local.state, writer, &selected).await?;
         Ok(true)
     }
@@ -1137,7 +1143,7 @@ impl Notebook {
         observed: Option<Files>,
     ) -> io::Result<bool> {
         let _timing = crate::timing::CAPTURE.start();
-        local.verify()?;
+        local.verify_document(&self.document)?;
         let store = &local.state.store;
         let writer = local.writer;
         let root = &store.xochitl_dir;
@@ -1224,7 +1230,7 @@ impl Notebook {
             {
                 return Err(io::Error::other("Notebook changed during capture"));
             }
-            local.verify()
+            local.verify_document(&self.document)
         };
         if let Some(writer) = writer.filter(|_| !enrolling) {
             let stale = journal.stale_keys(writer);

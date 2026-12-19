@@ -228,6 +228,11 @@ impl Directory {
                         continue;
                     }
                     copy.verify()?;
+                    if let Err(e) = state.store.check_local_lock(doc) {
+                        book.stock_state = StockState::Unresolved;
+                        result = Err(e);
+                        continue;
+                    }
                     match fs::remove_dir(root.join(doc)) {
                         Ok(()) => (),
                         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => continue,
@@ -673,7 +678,9 @@ impl Notebook {
                 }
             }
             for (path, stamp) in files.values() {
-                super::folders::remove_sibling(path, stamp, || copy.verify())?;
+                super::folders::remove_sibling(path, stamp, || {
+                    copy.verify_document(&self.document)
+                })?;
             }
             Ok(true)
         })
@@ -2687,5 +2694,56 @@ fn local_format_marker_is_not_a_document_or_an_importable_resource() -> io::Resu
     assert!(local[orphan].blocked);
     assert!(local.contains_key(doc));
     assert!(scan_pages(Files::new(), &editor, doc).is_err());
+    Ok(())
+}
+
+#[test]
+fn live_document_lock_stays_busy_and_is_never_captured() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let doc = "10000000-1111-2222-3333-444444444444";
+    let other = "20000000-1111-2222-3333-444444444444";
+    let name = format!("{doc}.lock");
+    let path = root.join(&name);
+    let editor = crate::store::Store::new(root.clone());
+    let stock = crate::store::Store::new(root.clone()).with_stock_index();
+    let scan = |store, id| scan_pages(Files::new(), store, id);
+    let busy = || -> io::Result<()> {
+        for store in [&editor, &stock] {
+            let error = scan(store, doc).err().ok_or_else(invalid)?;
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(!incomplete(&error));
+            assert_eq!(
+                store.check_quiet(doc).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert!(scan(store, other)?.is_empty());
+        }
+        Ok(())
+    };
+    assert!(scan(&editor, doc)?.is_empty());
+    for bytes in [b"123\nxochitl\n".as_slice(), b"unknown"] {
+        fs::write(&path, bytes)?;
+        busy()?;
+        assert_eq!(fs::read(&path)?, bytes);
+    }
+    fs::remove_file(&path)?;
+    symlink(root.join("absent"), &path)?;
+    busy()?;
+    assert!(path.is_symlink());
+    fs::remove_file(&path)?;
+    fs::create_dir(&path)?;
+    busy()?;
+    fs::remove_dir(&path)?;
+    fs::create_dir(root.join(doc))?;
+    let nested = format!("{doc}/{name}");
+    fs::write(root.join(&nested), b"unknown")?;
+    for store in [&editor, &stock] {
+        store.check_quiet(doc)?;
+        let files = scan(store, doc)?;
+        assert_eq!(files.len(), 1);
+        assert!(files.contains_key(&opaque::key(&nested)));
+    }
     Ok(())
 }

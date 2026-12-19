@@ -1158,6 +1158,7 @@ impl Directory {
             .as_ref()
             .filter(|_| !self.opened.contains_key(doc))
         {
+            state.store.check_local_lock(doc)?;
             if !crate::dbus::trigger_reload(bus, doc, &[format!("{doc}.metadata")]).await {
                 return Err(io::Error::other("Editor reload pending"));
             }

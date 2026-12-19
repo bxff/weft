@@ -491,6 +491,7 @@ impl Directory {
     }
 
     fn discover(&mut self, doc: String, store: &Store) -> io::Result<Option<Entry>> {
+        store.check_local_lock(&doc)?;
         let path = store.xochitl_dir.join(format!("{doc}.metadata"));
         let bytes = read(&path)?;
         let meta: serde_json::Value = serde_json::from_slice(&bytes)?;

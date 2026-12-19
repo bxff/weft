@@ -59,32 +59,71 @@ pub fn local_payload(bytes: &[u8]) -> bool {
         && serde_json::from_slice::<Local>(bytes).is_ok_and(|s| s.version <= i32::MAX as u32)
 }
 
-/// Verify the original envelope before omitting the device-local marker
-/// from delivery. Keep the committed bytes and their hashes in History.
+// A lock in an old encrypted observation is not an instruction to
+// acquire a lock on another device. A live path is always handled as busy.
+fn archived_lock(bytes: &[u8]) -> bool {
+    if bytes.len() > 128 {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut lines = text.split('\n');
+    let (Some(pid), Some("xochitl"), Some(host), Some(machine), Some(boot), Some(""), None) = (
+        lines.next(),
+        lines.next(),
+        lines.next(),
+        lines.next(),
+        lines.next(),
+        lines.next(),
+        lines.next(),
+    ) else {
+        return false;
+    };
+    !pid.starts_with('0')
+        && pid.bytes().all(|c| c.is_ascii_digit())
+        && pid.parse::<i32>().is_ok_and(|n| n > 0)
+        && !host.is_empty()
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+        && machine.len() == 32
+        && machine.bytes().all(|c| c.is_ascii_hexdigit())
+        && uuid(boot)
+}
+
+pub(crate) fn local_keys(doc: &str) -> [String; 2] {
+    ["local", "lock"].map(|ext| {
+        format!(
+            "native/{}",
+            crate::Vault::id(format!("{doc}.{ext}").as_bytes())
+        )
+    })
+}
+
+/// Verify the path, document, payload and original envelope. Signed
+/// assignments stay intact even when the marker is local to one tablet.
 pub fn local_metadata(key: &str, bytes: &[u8], doc: &str) -> bool {
     use sha2::{Digest, Sha256};
-    const PATH_LEN: usize = 36 + ".local".len();
     let Some((header, rest)) = bytes.split_first_chunk::<37>() else {
         return false;
     };
-    if header[0] != 1 || header[1..5] != (PATH_LEN as u32).to_le_bytes() {
+    let length = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+    if header[0] != 1 || !matches!(length, 41 | 42) || !uuid(doc) {
         return false;
     }
-    let Some((path, payload)) = rest.split_at_checked(PATH_LEN) else {
+    let Some((path, payload)) = rest.split_at_checked(length) else {
         return false;
     };
-    let Some(owner) = std::str::from_utf8(path)
-        .ok()
-        .and_then(|n| n.strip_suffix(".local"))
-    else {
-        return false;
+    let recognized = match path.strip_prefix(doc.as_bytes()) {
+        Some(b".local") => local_payload(payload),
+        Some(b".lock") => archived_lock(payload),
+        _ => false,
     };
-    uuid(owner)
-        && owner == doc
+    recognized
         && key
             .strip_prefix("native/")
             .is_some_and(|id| id == crate::Vault::id(path))
-        && local_payload(payload)
         && header[5..] == Sha256::digest(payload)[..]
 }
 
@@ -2595,5 +2634,42 @@ fn local_format_marker_must_match_the_original_name_and_payload() {
         r#"{}"#,
     ] {
         assert!(!local_payload(bad.as_bytes()));
+    }
+}
+
+#[test]
+fn archived_lock_is_scoped_to_the_tablet_process_and_document() {
+    use sha2::{Digest, Sha256};
+    let doc = "ab5326fc-9649-42c4-91e4-8b54fa1ba135";
+    let body = "123\nxochitl\ntablet\n0123456789abcdef0123456789abcdef\n76543210-1234-4321-a123-0123456789ab\n";
+    let classify = |path: &str, payload: &str| {
+        let key = format!("native/{}", crate::Vault::id(path.as_bytes()));
+        let mut envelope = vec![1];
+        envelope.extend((path.len() as u32).to_le_bytes());
+        envelope.extend(Sha256::digest(payload.as_bytes()));
+        envelope.extend(path.as_bytes());
+        envelope.extend(payload.as_bytes());
+        local_metadata(&key, &envelope, doc)
+    };
+    let name = format!("{doc}.lock");
+    assert!(classify(&name, body));
+    for path in [
+        format!("{doc}.local"),
+        format!("{doc}/.lock"),
+        format!("{doc}.content.lock"),
+        name.replace("ab53", "ab54"),
+    ] {
+        assert!(!classify(&path, body));
+    }
+    for payload in [
+        body.replace("xochitl", "editor"),
+        body.replace("123\n", "0\n"),
+        body.replace("tablet", ""),
+        body.replace("789abcdef", "789abcdeg"),
+        body.replace("76543210-", "7654-3210-"),
+        format!("{body}\n"),
+        body.trim_end().to_string(),
+    ] {
+        assert!(!classify(&name, &payload));
     }
 }

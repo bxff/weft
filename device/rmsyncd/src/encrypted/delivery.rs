@@ -232,7 +232,7 @@ impl Notebook {
     // predecessor. Reopening keeps both the original receipt and the copy.
     fn retain_divergence(&self, local: Local<'_>, parent: &str, source: &str) -> io::Result<()> {
         let _timing = crate::timing::CAPTURE.start();
-        local.verify()?;
+        local.verify_document(&self.document)?;
         let doc = &self.document;
         let files = inventory(&local.state.store, doc)?;
         let log = self.journal.lock().unwrap();
@@ -257,7 +257,7 @@ impl Notebook {
         mut observed: Option<Files>,
     ) -> io::Result<bool> {
         let mut installed = false;
-        local.verify()?;
+        local.verify_document(&self.document)?;
         // The provisional editor may only *record* a local save while
         // upgrading. In particular it may not resume an old installation.
         if let Some(branch) = local
@@ -358,7 +358,7 @@ impl Notebook {
         let replay = crate::timing::REPLAY.start();
         let (mut changes, pages) =
             tokio::task::block_in_place(|| self.prepare(store, &delivery, resume))?;
-        local.verify()?;
+        local.verify_document(&self.document)?;
         if delivery.committed {
             return self
                 .finish(local, &delivery, &changes)
@@ -386,11 +386,11 @@ impl Notebook {
                 return Err(io::Error::other("Notebook changed before acknowledgement"));
             }
             let mut log = self.journal.lock().unwrap();
-            local.verify()?;
+            local.verify_document(&self.document)?;
             if !resume {
                 log.stage_delivery(&delivery)?;
             }
-            local.verify()?;
+            local.verify_document(&self.document)?;
             return log.finish_delivery(&delivery, || Ok(())).map(|_| false);
         }
         let affected = changes
@@ -433,7 +433,7 @@ impl Notebook {
             let locks = store.lock_editor_page(doc)?;
             store.check_quiet(doc)?;
             let verify_session = || {
-                local.verify()?;
+                local.verify_document(&self.document)?;
                 #[cfg(target_os = "linux")]
                 if let Some(lock) = &locks {
                     lock.verify()?;
@@ -492,6 +492,7 @@ impl Notebook {
             {
                 let folder = store.xochitl_dir.join(doc);
                 if restore::absent(&folder)? {
+                    verify_session()?;
                     fs::create_dir(folder)?;
                 }
                 sync_directory(&store.xochitl_dir)?;
@@ -640,10 +641,19 @@ impl Notebook {
                 Target::Ink(page) => {
                     let certify = |old| store.certify_page_for_refresh(doc, page, old, &c.target);
                     // The interrupted pass may already have refreshed the tree.
-                    if certify(c.prior.as_deref()).await.is_err() {
+                    if let Err(e) = certify(c.prior.as_deref()).await {
+                        if e.kind() == io::ErrorKind::WouldBlock {
+                            return Err(e);
+                        }
                         certify(Some(c.continued.as_deref().ok_or_else(invalid)?))
                             .await
-                            .map_err(|_| invalid())?;
+                            .map_err(|e| {
+                                if e.kind() == io::ErrorKind::WouldBlock {
+                                    e
+                                } else {
+                                    invalid()
+                                }
+                            })?;
                     }
                 }
                 Target::Asset(page, _) => store.certify_initial_asset(doc, page, &c.path)?,
@@ -691,7 +701,7 @@ impl Notebook {
             }
         }
         if cancel {
-            local.verify()?;
+            local.verify_document(&self.document)?;
             self.journal.lock().unwrap().cancel_delivery(&delivery)?;
             return Ok(false);
         }
@@ -754,9 +764,10 @@ impl Notebook {
             }
         }
         let mut log = self.journal.lock().unwrap();
-        local.verify()?;
+        local.verify_document(&self.document)?;
         log.finish_delivery(delivery, || {
             for file in displaced {
+                local.verify_document(&self.document)?;
                 fs::remove_file(&file)?;
                 sync_directory(file.parent().ok_or_else(invalid)?)?;
             }
