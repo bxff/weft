@@ -54,8 +54,6 @@ jobs:
         with:
           node-version: "22.22.3"
       - run: bun install --frozen-lockfile
-      - name: Smoke test the packed npm installer
-        run: npm run test:package --workspace @bxff/weft
       - run: node --test scripts/pages-smoke.test.mjs scripts/selfhost-update-channel.test.mjs scripts/selfhost-upgrade.test.mjs
       - name: Install and use the packed page codec
         run: npm run test:package --workspace @weft/rm-format
@@ -79,6 +77,8 @@ jobs:
         env:
           PUBLIC_CLOUD_URL: ""
           PUBLIC_CLERK_PUBLISHABLE_KEY: ""
+      - name: Smoke test the packed npm installer
+        run: npm run test:package --workspace @bxff/weft
       - run: bun test --timeout 180000 packages apps/cli apps/cloud apps/web infra/deletion-witness
 
   daemon:
@@ -110,7 +110,7 @@ jobs:
       - name: Build and test the encrypted notebook client
         run: |
           sh device/revisions/build.sh
-          bunx tsc --noEmit --target es2022 --lib esnext,dom,dom.iterable --module esnext --moduleResolution bundler --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes --typeRoots apps/cloud/node_modules/@types --types bun device/revisions/*.ts device/revisions/examples/http.ts tools/migrate/*.ts
+          bunx tsc --noEmit --target es2022 --lib esnext,dom,dom.iterable --module esnext --moduleResolution bundler --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes --typeRoots apps/cloud/node_modules/@types --types bun device/revisions/*.ts device/revisions/examples/*.ts tools/migrate/*.ts apps/cli/src/mcp.ts apps/cli/test/{mcp,planner,scene,shapes}.test.ts
           cargo build --manifest-path device/Cargo.toml --locked -p weft-revisions --example bridge
           bun test --timeout 180000 device/revisions/*.test.ts
       - uses: actions/checkout@v4

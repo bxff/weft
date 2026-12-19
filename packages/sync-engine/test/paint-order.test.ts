@@ -91,6 +91,26 @@ test('insert between blue and red, reorder, undo, redo and reopen retain unaffec
     }
 })
 
+test('moving several unindexed script shapes together preserves native order across reopen', () => {
+    const f = fixture()
+    const unindexed = (name: string, ts: number) => {
+        const op = draw(name, 'a1', ts)
+        delete op.shape.browserIndex
+        op.shape.x = ts * 10
+        for (const part of op.parts) for (const stroke of part.strokes) for (const p of stroke.points) p.x += ts * 10
+        return op
+    }
+    f.apply(unindexed('red', 1), unindexed('blue', 1))
+    const pen = f.pen()
+    const untouched = structuredClone(f.line(pen))
+    f.apply(unindexed('green', 1), unindexed('black', 1))
+    const before = ['red', 'blue', 'pen', 'green', 'black']
+    expect(f.view()).toEqual(before)
+    f.apply(unindexed('black', 2), unindexed('green', 2), unindexed('blue', 2), unindexed('red', 2))
+    expect(f.view()).toEqual(before)
+    expect(f.line(pen)).toEqual(untouched)
+})
+
 test('mixed peers, file normalization, layer visibility and detached ink leave pen marks in place', () => {
     const f = fixture()
     f.apply(draw('blue', 'a1'))

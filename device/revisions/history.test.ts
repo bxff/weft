@@ -103,7 +103,9 @@ test('History groups one writer through 90 seconds and pins the next page across
         expect(old.length).toBe(33)
         expect(late()).toBe(true)
         expect(initial.earlier!().versions).toEqual(old)
+        expect(book.pageVersions(initial.parent, p).map(row => row.id)).toEqual(old)
         const updated = await book.editorHistory(p)
         expect(updated.earlier!().versions.length).toBe(34)
+        expect(book.pageVersions(updated.parent, p).map(row => row.id)).toEqual(updated.earlier!().versions)
     } finally { book.close() }
 })

@@ -78,6 +78,10 @@ export type LocalOp =
           inkTargets?: { shapeId: string; item?: ItemRef }[]
           /** Target layer; omitted = the document's default (first) layer. */
           layer?: LayerRef
+          /** Most recently created layer in this batch. Mutually exclusive with layer. */
+          onNewLayer?: true
+          /** Check packed samples in addition to the part hash. */
+          exactProjection?: true
       }
     | { type: 'set-opacity'; shapeId: string; opacity: number; version: OpVersion }
     | { type: 'set-browser-index'; shapeId: string; from?: string; index: string; version: OpVersion; paint?: PaintPosition }
@@ -90,7 +94,7 @@ export type LocalOp =
           expectedDetached?: OverlayShape
           version: OpVersion
       }
-    | ({ type: 'paste-ink'; source: Line; layer?: LayerRef; argb?: number | undefined } & CanvasPlacement)
+    | ({ type: 'paste-ink'; source: Line; onNewLayer?: true; layer?: LayerRef; argb?: number | undefined } & CanvasPlacement)
     | ({ type: 'restore-ink' | 'copy-ink'; item: ItemRef; source: Line | Image; argb?: number | undefined } & CanvasPlacement)
     | ({ type: 'set-ink-index'; item: ItemRef; paint: PaintPosition } & CanvasPlacement)
     | { type: 'remove-ink'; items: ItemRef[] }
@@ -98,6 +102,7 @@ export type LocalOp =
           /** Native move: offset original samples for a translation, or use
            * baked points for a general transform. Both use native page units. */
           type: 'transform-ink'
+          exactTranslation?: true
           items: ({ ref: ItemRef; points: Point[]; translation?: { x: number; y: number } } & CanvasPlacement)[]
       }
     | { type: 'create-layer'; label: string }
@@ -386,6 +391,7 @@ function applyLocalOps(
     appendFresh?: (lines: Line[]) => SceneLineItemBlock[],
 ): ApplyResult {
     const result: ApplyResult = {}
+    let newLayer: CrdtId | undefined
     const paint = new PaintEdit()
     const items = new EditItems(doc)
     const children = new Map<string, NonNullable<Extract<LocalOp, { type: 'upsert-shape' }>['inkChildren']>>()
@@ -450,7 +456,8 @@ function applyLocalOps(
                     }
                     break
                 }
-                const layer = op.layer ? resolve(op.layer) : existing?.layer
+                if (op.onNewLayer && (!newLayer || op.layer)) throw Error('Expected a layer created in this batch')
+                const layer = op.onNewLayer ? layerIdToRef(doc, newLayer!) : op.layer ? resolve(op.layer) : existing?.layer
                 // A peer can retire the selected layer before a *new* pen
                 // mark lands. Keep it reachable on the current default and
                 // persist that placement. Never relocate an existing object.
@@ -469,7 +476,7 @@ function applyLocalOps(
                     existing &&
                     (!op.layer || (existing.layer?.authorUuid === layer?.authorUuid && existing.layer?.clock === layer?.clock)) &&
                     existing.state !== 'detached' &&
-                    op.shape.renderRevision !== '' &&
+                    !op.exactProjection && !op.onNewLayer && op.shape.renderRevision !== '' &&
                     existing.renderRevision === op.shape.renderRevision
                 ) {
                     // Opacity affects the browser only. Keep the accepted native refs.
@@ -502,21 +509,20 @@ function applyLocalOps(
                 const reused = new Map<string, RenderedPart>()
                 if (existing && existing.state !== 'detached') {
                     const resolver = new RefResolver(doc)
-                    const incomingHash = new Map(
-                        op.parts.map((p) => [p.partKey, hashStrokes(p.strokes, opts.pen)]),
-                    )
-                    const lengths = new Map(op.parts.map(p => [p.partKey, p.sourceLength]))
+                    const incoming = new Map(op.parts.map(p => [p.partKey, p]))
                     const targetParent = parentId ?? doc.defaultLayerId()
                     for (const part of existing.rendered) {
                         if (part.contentHash === undefined) continue
-                        if (lengths.get(part.partKey) !== part.sourceLength) continue
-                        if (incomingHash.get(part.partKey) !== part.contentHash) continue
+                        const next = incoming.get(part.partKey)
+                        if (!next || next.sourceLength !== part.sourceLength || next.strokes.length !== part.items.length) continue
+                        if (hashStrokes(next.strokes, opts.pen) !== part.contentHash) continue
                         let allLive = part.items.length > 0
                         let sameLayer = true
-                        for (const ref of part.items) {
+                        for (const [i, ref] of part.items.entries()) {
                             const id = resolver.toId(ref)
                             const block = id ? items.line(id) : null
-                            if (!block || block.deletedLength > 0) {
+                            if (!block || !block.line || block.deletedLength > 0 ||
+                                (op.exactProjection && !matchesProjectedStroke(block.line, next.strokes[i]!, opts.pen))) {
                                 allLive = false
                                 break
                             }
@@ -682,7 +688,8 @@ function applyLocalOps(
                 break
             }
             case 'paste-ink': {
-                const parentId = op.layer && layerRefToId(doc, resolve(op.layer))
+                if (op.onNewLayer && (!newLayer || op.layer)) throw Error('Expected a layer created in this batch')
+                const parentId = op.onNewLayer ? newLayer : op.layer && layerRefToId(doc, resolve(op.layer))
                 if (op.layer && !parentId) throw Error('The selected layer is no longer available')
                 const line = doc.appendLine({ ...op.source, moveId: null }, { authorUuid: opts.authorUuid, ...(parentId && { parentId }) })
                 writeInkColor(line, op.argb)
@@ -787,7 +794,7 @@ function applyLocalOps(
                 break
             }
             case 'create-layer': {
-                doc.createLayer(op.label, { authorUuid: opts.authorUuid })
+                newLayer = doc.createLayer(op.label, { authorUuid: opts.authorUuid })
                 break
             }
             case 'set-layer-visible': {
@@ -820,8 +827,8 @@ function applyLocalOps(
                             if (!id) continue
                             const block = items.line(id)
                             if (!block || block.deletedLength > 0 || !block.line) continue
-                            const translation = block.version.min === 0 && block.version.current === 2 &&
-                                block.extraData.length === 0 && block.extraValueData.length === 0 ? it.translation : undefined
+                            const translation = block.version.current === 2 && !block.extraData.length &&
+                                (move.exactTranslation || block.version.min === 0 && !block.extraValueData.length) ? it.translation : undefined
                             const points = translation
                                 ? block.line.points.map((point) => ({
                                     ...point,
@@ -882,6 +889,20 @@ function applyLocalOps(
         }
     }
     return result
+}
+
+// Compare the native representation after coordinate rounding and v2 sample
+// packing. A matching part hash alone cannot establish ownership or exactness.
+export function matchesProjectedStroke(line: Line, stroke: InkStroke, pen = Pen.MARKER_2) {
+    const stored = (n: number) => Math.fround(Math.round(n * 100) / 100)
+    return line.tool === (stroke.pen ?? pen) && line.thicknessScale === 2 && line.startingLength === 0 &&
+        line.color === tldrawColorToPenColor(stroke.color) && line.points.length === stroke.points.length &&
+        stroke.points.every((p, k) => {
+            const q = line.points[k]!
+            return Math.fround(q.x) === stored(p.x) && Math.fround(q.y) === stored(p.y) &&
+                Math.trunc(q.width) === Math.trunc(p.width) && q.speed === p.speed &&
+                q.direction === p.direction && q.pressure === p.pressure
+        })
 }
 
 /** Hash the values actually minted, including stroke boundaries, pen and

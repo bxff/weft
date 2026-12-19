@@ -19,7 +19,7 @@ import { polylineToPoints, directionByte } from '../src/points'
 import { walkPathCommands, applyDashPattern, polylineLength, flattenCubic } from '../src/path'
 import { textToGlyphParts, extractContours } from '../src/text'
 import { strokeToSvg } from '../src/render-svg'
-import { Pen, PenColor } from '@weft/rm-format'
+import { PaperProPen, Pen, PenColor } from '@weft/rm-format'
 
 const WEB_FONTS = join(import.meta.dir, '../../../apps/web/static/fonts')
 
@@ -44,6 +44,11 @@ describe('pen formulas', () => {
 })
 
 describe('palette', () => {
+    test('Paper Pro tool names keep legacy SVG and browser styles by file ID', () => {
+        expect([Pen.PENCIL_2, Pen.BALLPOINT_2, Pen.MECHANICAL_PENCIL_2]).toEqual([13, 14, 15])
+        expect([PaperProPen.MECHANICAL_PENCIL_2, PaperProPen.PENCIL_2, PaperProPen.BALLPOINT_2]).toEqual([13, 14, 15])
+        expect([13, 14, 15].map(penToBrush)).toEqual(['pencil', 'ballpoint', 'mechanicalPencil'])
+    })
     test('pen -> brush family', () => {
         expect(penToBrush(Pen.MARKER_2)).toBe('marker')
         expect(penToBrush(Pen.ERASER)).toBeNull()

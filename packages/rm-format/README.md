@@ -17,6 +17,14 @@ await writeFile('copy.rm', page.serialize())
 
 For a blank page, use `RmDocument.empty(crypto.randomUUID())`. Keep the same author UUID for later edits. A page can assign that UUID a different numeric slot after it is saved on the tablet.
 
+The Paper Pro 3.29 tool names for three wire IDs differ from historical SDK names. The SDK keeps the original `Pen` values so existing code still writes the same bytes. Use the corresponding `PaperProPen` constant when choosing these tools by name.
+
+| Native tool | ID | Historical SDK name |
+| --- | --- | --- |
+| `PaperProPen.MECHANICAL_PENCIL_2` | 13 | `Pen.PENCIL_2` |
+| `PaperProPen.PENCIL_2` | 14 | `Pen.BALLPOINT_2` |
+| `PaperProPen.BALLPOINT_2` | 15 | `Pen.MECHANICAL_PENCIL_2` |
+
 ## Reading pages
 
 The default reader follows the Paper Pro 3.29 block version limits. Use `{ reader: '3.26' }` to check compatibility with the earlier reader. An unsupported required block fails the entire read. Optional unknown blocks, opaque values and header extensions retain their bytes. Use `strictFraming: true` for imports and archive checks. The default editor recovery mode accepts an incomplete final header.

@@ -1,5 +1,5 @@
 import { orderedOps, gpuGrain } from './ordered-ops'
-import { Pen } from '@weft/rm-format'
+import { PaperProPen, Pen } from '@weft/rm-format'
 import { type NativeStroke, type NativeCamera } from '@weft/rm-ink/paper-pro'
 
 const vert = `#version 300 es
@@ -497,7 +497,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                     }
                     if (!marker) {
                         const m =
-                            (Math.fround(line.thicknessScale) * (line.tool === Pen.BALLPOINT_2 ? 18 : 4) +
+                            (Math.fround(line.thicknessScale) * (line.tool === PaperProPen.PENCIL_2 ? 18 : 4) +
                                 2) /
                             2
                         r = l + Math.fround(r - l) + m

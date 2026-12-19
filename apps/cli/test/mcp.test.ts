@@ -1,0 +1,492 @@
+import { expect, test } from 'bun:test'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Client } from '@modelcontextprotocol/client'
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
+import { decode } from 'fast-png'
+import { startCloud } from '../../cloud/src/server'
+import { testDatabase } from '../../cloud/test/postgres'
+import { init, Library, MemoryStorage } from '../../../device/revisions/client'
+import { polylineToPoints } from '../../../packages/rm-ink/src/points'
+import { parseTextPage } from '../../../packages/sync-engine/src/page-text'
+import { applyOps } from '../../../packages/sync-engine/src/apply-ops'
+import { changes, edits } from '../src/ink'
+import { render, scene } from '../src/scene'
+import { Pen, PenColor, RmDocument } from '../../../packages/rm-format/src/index'
+import { RefResolver } from '../../../packages/sync-engine/src/refs'
+
+const runtime = process.env.WEFT_TEST_CLI ? 'node' : process.execPath
+const childEnv = { PATH: process.env.PATH! }
+const cli = process.env.WEFT_TEST_CLI ?? join(import.meta.dir, '../src/cli.ts')
+
+test('encrypted native ink and text survive MCP preview, save, history and a fresh SDK open', async () => {
+    await init({ module_or_path: await Bun.file(new URL('../../../device/target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const account = await relay.store.mintApiKey('u', 'mcp')
+    const root = mkdtempSync(join(tmpdir(), 'weft-mcp-'))
+    const file = join(root, 'key')
+    const env = { ...childEnv, WEFT_RELAY: url, WEFT_API_KEY_FILE: file }
+    async function tool(name: string, args: Record<string, unknown>, config: Record<string, string> = env) {
+        const proc = Bun.spawn([runtime, cli, 'tool', name], {
+            env: config, stdin: new Blob([JSON.stringify(args)]), stdout: 'pipe',
+        })
+        const output = await new Response(proc.stdout).json()
+        expect(await proc.exited).toBe(0)
+        return output
+    }
+    const clients: Client[] = []
+    async function connect(write: boolean, scope?: string) {
+        const client = new Client({ name: 'ink-test', version: '1' })
+        clients.push(client)
+        await client.connect(new StdioClientTransport({
+            command: runtime, args: [cli, 'mcp', ...(write ? ['--write'] : [])],
+            env: { ...env, ...(scope && { WEFT_DOCUMENT_ID: scope }) },
+        }))
+        const names = (await client.listTools()).tools.map(t => t.name)
+        const call = async (name: string, args: Record<string, unknown>, error = false) => {
+            const result = await client.callTool({ name, arguments: args })
+            const first = result.content[0]
+            if (first?.type !== 'text') throw Error('Expected tool metadata')
+            if (error) {
+                expect(result.isError).toBe(true)
+                expect(first.text).not.toContain(account.key)
+                expect(first.text).not.toContain('internal server error')
+                return
+            }
+            if (result.isError) throw Error(first.text)
+            const image = result.content[1]
+            if (image?.type === 'image') expect(image.mimeType).toBe('image/png')
+            return { ...JSON.parse(first.text), ...(image?.type === 'image' && { png: image.data }) }
+        }
+        return { names, call }
+    }
+    const token = async () => account.key
+    const library = await Library.create(url, token, new MemoryStorage())
+    try {
+        const other = await library.createItem('notebook', 'Private')
+        const loaded = await Library.recover(await library.verifiedKeyFile(), url, token, new MemoryStorage())
+        const key = loaded.apiKey(account.key)
+        const profile = loaded.tabletProfile('che_' + '9'.repeat(64))
+        const profileFile = join(root, 'tablet.json')
+        writeFileSync(profileFile, JSON.stringify(profile), { mode: 0o600 })
+        const setup = Bun.spawnSync([runtime, cli, 'setup', '--host', 'root@127.0.0.1',
+            '--profile', profileFile, '--dry-run'], { env: childEnv })
+        expect(setup.exitCode).toBe(0)
+        const plan = setup.stdout.toString() + setup.stderr.toString()
+        expect(plan).toContain('stage cloud config')
+        expect(plan).not.toContain(profile.directory.key)
+        expect(plan).not.toContain(profile.sync.token)
+        loaded.close()
+        writeFileSync(file, key + '\n', { mode: 0o600 })
+        const reader = await connect(false)
+        expect(reader.names).toContain('preview_ops')
+        for (const name of ['apply_ops', 'apply_preview', 'restore_page', 'replace_text', 'create_notebook']) {
+            expect(reader.names).not.toContain(name)
+        }
+        const writer = await connect(true)
+        const { document } = await writer.call('create_notebook', { name: 'Sketch' })
+        const { names, call } = await connect(true, document)
+        expect(names).not.toContain('create_notebook')
+        expect((await call('list_documents', {})).items.map((i: { document: string }) => i.document)).toEqual([document])
+        await call('list_pages', { document: other }, true)
+        const { items, revision } = await call('list_pages', { document })
+        const target = { document, page: items[0].page }
+        const start = await call('read_page', target)
+        const layer = start.layers[0].id
+        const first = { x: 20, y: 20, width: 14, pressure: 99, speed: 23, direction: 14 }
+        const stroke = { brush: 'fineliner', color: 'blue', thicknessScale: 1.2, startingLength: 0.5,
+            points: [first, { x: 80, y: 80, width: 16, speed: 65535, direction: 255, pressure: 0 }] }
+        const raw = { type: 'raw', layer, strokes: [stroke] }
+        const draw = { ...target, revision, ops: [raw] }
+        const viewport = { x: 0, y: 0, width: 120, height: 120, scale: 1 }
+        await reader.call('render_ink', { ...draw, viewport }, true)
+        await reader.call('preview_ops', { ...target, ops: [raw], viewport }, true)
+        const preview = await reader.call('preview_ops', { ...draw, viewport })
+        expect(decode(Buffer.from(preview.png, 'base64')).data.some(n => n === 0)).toBe(true)
+        expect((await call('read_page', target)).revision).toBe(revision)
+        await call('apply_ops', { ...draw, ops: [{ ...raw, layer: 'missing' }] }, true)
+        await call('apply_ops', { ...draw, ops: [{ ...raw, strokes: [stroke, { ...stroke, points: [first, { ...first, width: -1 }] }] }] }, true)
+        const saved = await call('apply_ops', draw)
+        expect(saved.revision).not.toBe(revision)
+        await call('apply_ops', draw, true)
+        await reader.call('preview_ops', { ...draw, viewport }, true)
+        expect((await call('render_ink', { ...target, viewport })).png).toBe(preview.png)
+        const { strokes } = await call('read_page', target)
+        expect(strokes.total).toBe(1)
+        const ids = [strokes.items[0].id]
+        expect(saved.created).toEqual(ids)
+        expect(saved.moved).toEqual({})
+        await call('apply_ops', { ...target, revision: saved.revision,
+            ops: [{ type: 'erase', ids: [...ids, ...ids] }] }, true)
+        const detail = await call('read_page', { ...target, strokeId: ids[0], limit: 1 })
+        expect(detail.items[0]).toEqual(stroke.points[0])
+        expect(detail.next).toBe(1)
+        const rest = await call('read_page', { ...target, strokeId: ids[0], revision: detail.revision, offset: detail.next })
+        expect([...detail.items, ...rest.items]).toEqual(stroke.points)
+        const { brush, color, thicknessScale, startingLength } = detail.stroke
+        const copy = { brush, color, thicknessScale, startingLength, points: [...detail.items, ...rest.items] }
+        expect(copy).toEqual(stroke)
+        await reader.call('preview_ops', { ...target, revision: detail.revision, ops: [{ ...raw, strokes: [copy] }] })
+        const text = await call('replace_text', { ...target, revision: saved.revision, text: 'Robot studies' })
+        const fresh = await Library.fromApiKey(key, url, new MemoryStorage())
+        const { book, tip } = await fresh.open(document)
+        try {
+            expect(tip).toBe(text.revision)
+            expect(await book.text(tip, target.page)).toBe('Robot studies')
+            const data = await book.page(tip, target.page)
+            const line = [...data.doc.tree().walk()].find(([, item]) => item.kind === 'line')?.[1]
+            if (line?.kind !== 'line') throw Error('Missing native ink')
+            expect(line.tool).toBe(Pen.FINELINER_2)
+            expect(line.color).toBe(PenColor.BLUE)
+            expect(line.points[0]).toEqual(first)
+            // The script API must reject an obsolete parent even if the
+            // requested text already matches the current draft.
+            await expect(book.updateText(saved.revision, target.page, 'Robot studies', 'exact'))
+                .rejects.toMatchObject({ status: 409 })
+            await expect(book.updateInk(saved.revision, target.page, [
+                { type: 'create-layer', label: 'Rejected' },
+            ])).rejects.toMatchObject({ status: 409 })
+            expect(await book.pending()).toEqual([])
+        } finally { book.close(); fresh.close() }
+        const edit = (revision: string, operation: unknown, error = false) =>
+            call('apply_ops', { ...target, revision, ops: [operation] }, error)
+        const moved = await edit(text.revision, { type: 'move', ids, dx: 2, dy: -3 })
+        const after = (await call('read_page', target)).strokes.items[0]
+        expect(after.bounds.left).toBe(22)
+        expect(moved.moved).toEqual({ [ids[0]]: after.id })
+        const hide = { type: 'visibility', layer, visible: false }
+        for (const ops of [[hide, raw], [raw, hide], [hide, { type: 'erase', ids: [after.id] }]]) {
+            await call('apply_ops', { ...target, revision: moved.revision, ops }, true)
+        }
+        const hidden = await edit(moved.revision, { type: 'visibility', layer, visible: false })
+        await edit(hidden.revision, raw, true)
+        const shown = await edit(hidden.revision, { type: 'visibility', layer, visible: true })
+        const erased = await edit(shown.revision, { type: 'erase', ids: [after.id] })
+        const blank = await call('read_page', target)
+        expect(blank.strokes.total).toBe(0)
+
+        // The new layer and the pressure-sensitive curve must commit together.
+        const add = { type: 'add_layer', name: 'Detail' }
+        const curve = {
+            start: [20, 80], cubics: [[[20, 20], [100, 20], [100, 80]]],
+            pressureProfile: [[0, 0.2], [0.5, 1], [1, 0.4]],
+            tiltXProfile: [[0, 0], [0.5, 1], [1, 0]],
+        }
+        const pencil = { type: 'draw', layer: '$new', brush: 'pencil', color: 'red', thicknessScale: 2, tiltY: 0, strokes: [curve] }
+        const sketch = { ...target, revision: erased.revision, ops: [add, pencil] }
+        const crop = { ...sketch, viewport }
+        const proposed = await reader.call('preview_ops', crop)
+        expect((await tool('preview_ops', crop)).png).toBe(proposed.png)
+        expect(proposed.complete).toBe(false)
+        expect(proposed.warnings).toContain('Native typed text omitted.')
+        expect(decode(Buffer.from(proposed.png, 'base64')).data.some(n => n < 255)).toBe(true)
+        await call('apply_ops', { ...sketch, unexpected: true }, true)
+        await call('apply_ops', { ...sketch, ops: [add, { ...pencil, strokes: [{ ...curve, tilt: 5 }] }] }, true)
+        await call('apply_ops', { ...sketch, ops: [...sketch.ops, { ...raw, layer: 'missing' }] }, true)
+        const long = { ...pencil, strokes: [{ points: [[0, 0], [100000, 0]] }] }
+        await call('apply_ops', { ...sketch, ops: [add, pencil, long] }, true)
+        expect(await reader.call('read_page', target)).toEqual(blank)
+
+        expect(proposed.previewId).toBeUndefined()
+        const previous = await call('preview_ops', crop)
+        const current = await call('preview_ops', crop)
+        expect(current.png).toEqual(proposed.png)
+        const accept = { ...target, revision: erased.revision, previewId: current.previewId }
+        await writer.call('apply_preview', accept, true)
+        await call('apply_preview', { ...accept, previewId: previous.previewId }, true)
+        await call('apply_preview', { ...accept, page: crypto.randomUUID() }, true)
+        const added = await call('apply_preview', accept)
+        await call('apply_preview', accept, true)
+        expect(added.created).toHaveLength(1)
+        const pageView = await reader.call('read_page', target)
+        expect(pageView.layers).toHaveLength(2)
+        const detailLayer = pageView.layers.find((l: { name: string }) => l.name === 'Detail')
+        expect(pageView.strokes.items).toEqual([expect.objectContaining({
+            id: added.created[0], layer: detailLayer.id, brush: 'pencil', color: 'red', editable: true,
+        })])
+        const samples = await reader.call('read_page', { ...target, strokeId: added.created[0], limit: 200 })
+        expect(samples.items[0]).toMatchObject({ x: 20, y: 80, pressure: 51, width: 18 })
+        const middle = samples.items.find((p: {x: number}) => p.x === 60)
+        expect(middle.y).toBe(35)
+        expect(middle.pressure).toBeGreaterThan(180)
+        expect(middle.pressure).toBeLessThan(255)
+        expect(middle.width).toBeGreaterThan(140)
+        expect(samples.items.at(-1)).toMatchObject({ x: 100, y: 80, direction: 62 })
+        expect((await reader.call('render_ink', { ...target, viewport })).png).toBe(proposed.png)
+        const history = await call('page_history', target)
+        expect(history.items.slice(0, 2)).toEqual([{ id: added.revision }, { id: erased.revision }])
+        expect(history.items).toContainEqual({ id: text.revision })
+        await call('page_history', { ...target, revision: erased.revision, offset: 1 }, true)
+        expect((await call('page_history', { ...target, revision: history.revision, offset: 1, limit: 1 })).items)
+            .toEqual([{ id: erased.revision }])
+        await call('restore_page', { ...target, revision: added.revision, source: added.revision }, true)
+        await call('restore_page', { ...target, revision: added.revision, source: text.revision })
+        const restored = await call('read_page', target)
+        expect(restored.layers).toHaveLength(1)
+        expect(restored.strokes.total).toBe(1)
+        expect(restored.strokes.items[0].brush).toBe('fineliner')
+        expect((await tool('read_text', target)).text).toBe('Robot studies')
+        // Older editor records have no opacity, coordinateSpace or per-field versions.
+        await library.refresh()
+        const legacy = await library.open(other)
+        const page = (await legacy.book.pages(legacy.tip))[0]!
+        try {
+            await legacy.book.saveOps(legacy.tip, page, [{
+                type: 'upsert-shape', shape: { shapeId: 'label', kind: 'text', props: { text: 'I' },
+                    x: 10, y: 20, rotation: 0, renderRevision: 'I', version: { ts: 1, actor: 'a' } },
+                parts: [{ partKey: 'glyph:0', strokes: [{ color: 'black',
+                    points: polylineToPoints([{ x: 10, y: 20 }, { x: 10, y: 40 }], { width: 40 }) }] }],
+            }])
+            expect(await legacy.book.syncEditor()).toEqual([])
+        } finally { legacy.book.close() }
+        const old = { document: other, page }
+        const prior = await writer.call('read_page', old)
+        const projected = prior.strokes.items[0]
+        expect(projected.editable).toBe(false)
+        expect(projected.shapeId).toBe('label')
+        expect(prior.shapes.items[0].strokeIds).toEqual([projected.id])
+        await writer.call('apply_ops', { ...old, revision: prior.revision,
+            ops: [{ type: 'erase', ids: [projected.id] }] }, true)
+        const brushes = ['fineliner', 'ballpoint', 'pencil', 'mechanicalPencil', 'marker',
+            'highlighter', 'shader', 'paintbrush', 'calligraphy']
+        await reader.call('get_brushes', { unexpected: true }, true)
+        const guide = await reader.call('get_brushes', {})
+        expect(guide.brushes.map((b: { brush: string }) => b.brush).sort()).toEqual([...brushes].sort())
+        expect(await tool('get_brushes', {}, childEnv)).toEqual(guide)
+        const batch = { ...old, revision: prior.revision, ops: brushes.map((brush, i) => ({
+            type: 'draw', layer: prior.layers[0].id, brush, pressure: 0.75, thicknessScale: 2,
+            color: brush === 'highlighter' ? 'yellow' : 'black',
+            ...(['marker', 'paintbrush', 'calligraphy', 'pencil'].includes(brush) && { tiltX: 0.6, tiltY: 0 }),
+            ...(brush === 'paintbrush' && { zoom: 1 }),
+            ...(brush === 'calligraphy' && { rightHandMode: true, rotationDegrees: 0 }),
+            strokes: [{ points: [[20 + i * 4, 20], [80 + i * 4, 80]] }],
+        })) }
+        const proof = await reader.call('preview_ops', { ...batch, viewport })
+        expect(proof.omitted).toBe(0)
+        await call('apply_ops', batch, true)
+        const receipt = await writer.call('apply_ops', batch)
+        const result = await reader.call('read_page', old)
+        expect(result.shapes).toEqual(prior.shapes)
+        expect(result.strokes.items).toContainEqual(projected)
+        const marks = result.strokes.items.filter((s: { editable: boolean }) => s.editable)
+        expect(marks.map((s: { id: string }) => s.id).sort()).toEqual(receipt.created.sort())
+        expect(marks.map((s: { brush: string }) => s.brush).sort()).toEqual(brushes.sort())
+        expect((await reader.call('render_ink', { ...old, viewport })).png).toBe(proof.png)
+        // Mix a tldraw object and tablet samples, then reopen on an independent reader.
+        const object = { type: 'create_shape', kind: 'geo', layer, x: 10, y: 8, w: 100, h: 85, text: 'A' }
+        const drawing = { ...target, revision: restored.revision }
+        const outlined = { ...drawing, viewport, ops: [{ ...object, geo: 'cloud', dash: 'draw' }] }
+        const standalone = await tool('preview_ops', outlined)
+        const again = await reader.call('preview_ops', outlined)
+        expect(again.shapes).toEqual(standalone.shapes)
+        expect(again.png).toEqual(standalone.png)
+        const mixed = await call('preview_ops', { ...drawing, viewport, ops: [object, { type: 'draw', layer,
+            brush: 'pencil', color: 'black', thicknessScale: 2, tiltX: 0, tiltY: 0, strokes: [{ points: [{ x: 10, y: 10, pressure: 0.1 }, { x: 88, y: 18, pressure: 1 }] }] }] })
+        const created = await call('apply_preview', { ...drawing, previewId: mixed.previewId })
+        expect(created.shapes).toEqual(mixed.shapes)
+        expect((await reader.call('render_ink', { ...target, viewport })).png).toEqual(mixed.png)
+        const shapeId = created.shapes[0]
+        const record = (await reader.call('read_page', target)).shapes.items[0]
+        expect(record).toMatchObject({ editable: true, shapeId, fields: { text: 'A' } })
+        const mod = { type: 'update_shape', shapeId, text: 'B', color: 'red' }
+        await call('apply_ops', { ...drawing, ops: [mod] }, true)
+        const updated = await call('apply_ops', { ...target, revision: created.revision, ops: [mod] })
+        expect((await reader.call('read_page', target)).shapes.items[0].fields.text).toBe('B')
+        const deleted = await call('apply_ops', { ...target, revision: updated.revision, ops: [{ type: 'delete_shape', shapeId }] })
+        expect((await reader.call('read_page', target)).shapes.total).toBe(0)
+
+        expect(reader.names).not.toContain('preview_handwriting')
+        expect((await reader.call('read_page', target)).revision).toBe(deleted.revision)
+        const highlight = { ...stroke, brush: 'highlighter', color: 'custom', argb: 0xffaaff00,
+            points: [{ ...first, x: 20.125, width: 120 }, { ...first, x: 75, width: 120 }] }
+        const custom = { ...target, revision: deleted.revision, ops: [{ ...raw, strokes: [highlight] }] }
+        const colored = await call('preview_ops', { ...custom, viewport })
+        const pasted = await call('apply_preview', { ...target, revision: deleted.revision, previewId: colored.previewId })
+        expect((await reader.call('render_ink', { ...target, viewport })).png).toEqual(colored.png)
+        const shifted = await edit(pasted.revision, { type: 'move', ids: pasted.created, dx: 1, dy: 0 })
+        const shiftedId = shifted.moved[pasted.created[0]]
+        const mark = await reader.call('read_page', { ...target, strokeId: shiftedId })
+        expect(mark.stroke).toMatchObject({ color: 'custom', argb: highlight.argb, editable: true })
+        expect(mark.items[0]).toEqual({ ...highlight.points[0], x: 21.125 })
+        const cleared = await edit(shifted.revision, { type: 'erase', ids: [shiftedId] })
+        const diagram = { ...target, revision: cleared.revision, ops: [
+            { op: 'add', kind: 'box', layer, id: 'a', at: { x: 0, y: 100 }, w: 200, h: 110, text: 'Hi' },
+            { op: 'duplicate', subject: 'a', id: 'b', at: { x: 220, y: 100 }, text: 'Yo' },
+            { op: 'restyle', targets: ['a', 'b'], color: 'blue' },
+        ] }
+        const diagramPreview = await reader.call('preview_ops', { ...diagram, viewport })
+        expect(diagramPreview.shapes).toHaveLength(2)
+        await call('apply_ops', { ...diagram, ops: [...diagram.ops, { op: 'remove', targets: ['missing'] }] }, true)
+        expect((await reader.call('read_page', target)).revision).toBe(cleared.revision)
+        const diagramSaved = await call('apply_ops', diagram)
+        const objects = (await reader.call('read_page', target)).shapes.items
+        expect(objects).toHaveLength(2)
+        for (const [i, text] of ['Hi', 'Yo'].entries()) {
+            expect(objects[i]).toMatchObject({ editable: true, shapeId: diagramSaved.shapes[i], fields: { text, color: 'blue' } })
+        }
+        // Concurrent script approvals for one parent must not be merged
+        // or picked up by a later editor retry.
+        const clients = await Promise.all([0, 1].map(async () => {
+            const client = await Library.fromApiKey(key, url, new MemoryStorage())
+            return { client, ...await client.open(document) }
+        }))
+        try {
+            const results = await Promise.allSettled(clients.map(({ book, tip }, i) =>
+                book.updateText(tip, target.page, 'Draft ' + i, 'exact')))
+            expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1)
+            expect(results.find(r => r.status === 'rejected')?.reason).toMatchObject({ status: 409 })
+            const winner = results.findIndex(r => r.status === 'fulfilled')
+            for (const { book, library: scope } of clients) {
+                expect(await book.pending()).toEqual([])
+                await book.pull()
+                expect(await book.text(book.head(scope)!, target.page)).toBe('Draft ' + winner)
+            }
+        } finally {
+            for (const { book, client } of clients) { book.close(); client.close() }
+        }
+        await relay.store.revoke('u', 'apikey', account.id)
+        await call('list_documents', {}, true)
+    } finally {
+        await Promise.all(clients.map(c => c.close()))
+        library.close()
+        await relay.stop()
+        rmSync(root, { recursive: true, force: true })
+    }
+}, 90000)
+
+test('native pages saved before MCP keep existing ink and omit nested marks from editing', async () => {
+    async function read(name: string) {
+        const bytes = await Bun.file(join(import.meta.dir, '../../../fixtures', name)).bytes()
+        return { doc: parseTextPage(bytes, true), overlay: { shapes: [] }, template: undefined, source: undefined }
+    }
+    const page = await read('ferrari-bridge-real-page.rm')
+    const original = scene(page)
+    expect(original.strokes).toHaveLength(7)
+    const ops = edits(original, [{ type: 'raw', layer: original.layers[0]!.id, strokes: [
+        { brush: 'ballpoint', color: 'black', thicknessScale: 2, startingLength: 0, points: [
+            { x: 0, y: 10, pressure: 128, direction: 32, width: 12, speed: 0 },
+            { x: 30, y: 40, pressure: 128, direction: 32, width: 12, speed: 170 },
+        ] },
+    ] }])
+    applyOps(page.doc, page.overlay, ops, { authorUuid: crypto.randomUUID() })
+    const saved = scene({ ...page, doc: parseTextPage(page.doc.serialize(), true) })
+    expect(saved.strokes).toHaveLength(8)
+    for (const stroke of original.strokes) expect(saved.strokes).toContainEqual(stroke)
+    const copy = await read('ferrari-bridge-real-page.rm')
+    const imported = original.strokes.find(s => s.ref?.clock === 36)!
+    const move = edits(scene(copy), [{ type: 'move', ids: [imported.id], dx: 1, dy: 0 }])
+    const applied = applyOps(copy.doc, copy.overlay, move, { authorUuid: crypto.randomUUID() })
+    const { moved } = changes(copy.doc, move, applied)
+    const translated = scene(copy).strokes.find(s => s.id === moved[imported.id])!
+    expect(translated.line.points).toEqual(imported.line.points.map(p => ({ ...p, x: Math.fround(p.x + 1) })))
+    const crop = { x: -556.9003295898438, y: 2170.043701171875, width: 512, height: 512, scale: 2 }
+    expect(render(copy, crop).png).toBe(render({ ...copy, doc: parseTextPage(copy.doc.serialize(), true) }, crop).png)
+    const old = page.doc.findLineItem(new RefResolver(page.doc).toId(original.strokes[0]!.ref!)!)
+    if (old?.type !== 'sceneLineItem' || !old.line) throw Error('Missing native fixture line')
+    old.version = { min: 1, current: 1 }
+    Object.assign(old.line.points[0]!, { width: 4.5, pressure: 127.5, speed: 1.5, direction: -63.75 })
+    const legacy = scene({ ...page, doc: parseTextPage(page.doc.serialize(), true) })
+    const ids = [original.strokes[0]!.id]
+    expect(legacy.strokes.find(s => s.id === ids[0])?.editable).toBe(false)
+    expect(() => edits(legacy, [{ type: 'move', ids, dx: 5, dy: 0 }])).toThrow()
+    expect(() => edits(original, [{ type: 'move', ids, dx: 0, dy: 0 }])).toThrow()
+    expect(() => edits(original, [{ type: 'add_layer', name: '\ud800' }])).toThrow()
+    const nested = await read('mako-p1.rm')
+    const view = scene(nested)
+    expect(view.strokes).toHaveLength(0)
+    expect(render(nested, { x: 0, y: 0, width: 64, height: 64, scale: 1 }).omitted).toBe(720)
+})
+
+test('offline CLI rejects unexpected fields for an empty tool schema', () => {
+    const child = Bun.spawnSync([runtime, cli, 'tool', 'get_brushes'], {
+        env: childEnv, stdin: Buffer.from(JSON.stringify({ unexpected: true })),
+    })
+    expect(child.exitCode).toBe(1)
+    expect(child.stdout.length).toBe(0)
+})
+
+test('MCP rejects invalid scope, shared key files and stdin keys before serving', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weft-config-'))
+    try {
+        const file = join(dir, 'key')
+        writeFileSync(file, 'never-print-this')
+        chmodSync(file, 0o644)
+        function reject(config: Record<string, string>, message: string) {
+            const child = Bun.spawnSync([runtime, cli, 'mcp'], {
+                env: { ...childEnv, WEFT_RELAY: 'http://127.0.0.1', WEFT_API_KEY_FILE: file, ...config }, stdin: 'ignore',
+            })
+            expect(child.exitCode).toBe(1)
+            expect(child.stdout.length).toBe(0)
+            expect(child.stderr.toString()).toContain(message)
+            expect(child.stderr.toString()).not.toContain('never-print-this')
+        }
+        reject({ WEFT_DOCUMENT_ID: '' }, 'Invalid WEFT_DOCUMENT_ID')
+        reject({ WEFT_API_KEY_FILE: '-' }, 'private WEFT_API_KEY_FILE')
+        reject({}, 'private API key file')
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('shader previews retain coverage and opaque alpha on fractional crops', () => {
+    const page = { doc: RmDocument.empty(crypto.randomUUID()), overlay: { shapes: [] }, template: undefined, source: undefined }
+    const view = scene(page)
+    const ops = edits(view, [{ type: 'raw', layer: view.layers[0]!.id, strokes: [
+        { brush: 'shader', color: 'black', thicknessScale: 1, startingLength: 0, points: [
+            { x: 20, y: 20, width: 48, pressure: 128, direction: 32, speed: 0 },
+            { x: 80, y: 80, width: 48, pressure: 128, direction: 32, speed: 339 },
+        ] },
+    ] }])
+    applyOps(page.doc, page.overlay, ops, { authorUuid: crypto.randomUUID() })
+    for (const [x, y] of [[0.15, 0.2], [-0.5, 0]] as const) {
+        const { png } = render(page, { x, y, width: 100, height: 100, scale: 1 })
+        const { data } = decode(Buffer.from(png, 'base64'))
+        expect(data.some(n => n < 255)).toBe(true)
+        expect(data.every((n, i) => i % 4 !== 3 || n === 255)).toBe(true)
+    }
+})
+
+test('batch limits include repeated vertices, separate draw calls and expanded points', () => {
+    const doc = RmDocument.empty(crypto.randomUUID())
+    const view = scene({ doc, overlay: { shapes: [] }, template: undefined, source: undefined })
+    const layer = view.layers[0]!.id
+    const stroke = { points: [[0, 0], [1, 1]] } as const
+    const draw = { type: 'draw', layer, brush: 'fineliner', color: 'black', thicknessScale: 2, pressure: 1, strokes: [stroke] } as const
+    const repeated = { ...draw, strokes: [{ points: [...Array(4095).fill([0, 0]), [1, 1]] }] }
+    const expanded = { ...draw, strokes: [{ points: [[0, 0], [16000, 0]] }] } as const
+    expect(() => edits(view, Array(5).fill(repeated))).toThrow('samples')
+    expect(() => edits(view, Array(5).fill(expanded))).toThrow('samples')
+    expect(() => edits(view, [draw, { ...draw, strokes: Array(128).fill(stroke) }])).toThrow('128')
+})
+
+test('the overview fits wide marks, and duplicate author slots make ink read-only', () => {
+    const authorUuid = crypto.randomUUID()
+    const doc = RmDocument.empty(authorUuid)
+    const page = { doc, overlay: { shapes: [] }, template: undefined, source: undefined }
+    const layer = scene(page).layers[0]!.id
+    const draw = { type: 'draw', layer, brush: 'highlighter', color: 'yellow', pressure: 1, thicknessScale: 3,
+        strokes: [{ points: [[0, 0], [0, 100]] }] } as const
+    applyOps(doc, page.overlay, edits(scene(page), [draw]), { authorUuid })
+    const { bounds, complete } = render(page)
+    expect(complete).toBe(true)
+    expect(bounds.left).toBeLessThan(-50)
+    expect(bounds.top).toBeLessThan(-50)
+    const second = doc.createLayer('Hidden', { authorUuid })
+    const first = doc.blocks.find(b => b.type === 'sceneLineItem')!
+    const other = doc.appendLine(first.line!, { authorUuid, parentId: second })
+    doc.setLayerVisible(second, false, { authorUuid })
+    const before = other.itemId
+    other.itemId = first.itemId
+    const ambiguous = scene({ ...page, doc: parseTextPage(doc.serialize(), true) })
+    expect(ambiguous.strokes).toHaveLength(2)
+    expect(ambiguous.strokes.every(s => !s.editable)).toBe(true)
+    expect(() => edits(ambiguous, [{ type: 'erase', ids: [ambiguous.strokes[0]!.id] }])).toThrow('duplicate')
+    other.itemId = before
+    const authors = doc.blocks.find(b => b.type === 'authorIds')!
+    authors.authors.set(2, authorUuid)
+    const view = scene({ ...page, doc: parseTextPage(doc.serialize(), true) })
+    expect(view.strokes[0]!.editable).toBe(false)
+    expect(view.layers[0]!.editable).toBe(false)
+    expect(() => edits(view, [{ type: 'erase', ids: [view.strokes[0]!.id] }, draw])).toThrow('duplicate author')
+})

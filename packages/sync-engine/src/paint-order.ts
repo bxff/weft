@@ -239,6 +239,26 @@ export class PaintEdit {
             for (const [at, slot] of slots) {
                 slot.sort((a, b) => (a.paint?.rank ?? Infinity) - (b.paint?.rank ?? Infinity) ||
                     (a.shape && b.shape ? comparePath(key(a.shape), key(b.shape)) : 0))
+                // A redraw can replace several adjacent projections in one
+                // gap. Preserve their native sequence even if they have no
+                // browser indices, or competing inserts share the same key.
+                // Explicit placement and changed group slots still take priority.
+                if (slot.length > 1) {
+                    const fixedSlots: number[] = []
+                    const redraws: { run: Run; rank: number }[] = []
+                    for (const [i, run] of slot.entries()) {
+                        if (run.paint || !run.shape || !run.prior) continue
+                        const prior = this.changes.get(run.shape.shapeId)?.prior
+                        const rank = order.get(run.prior)
+                        if (rank === undefined || !prior || prior.browserIndex !== run.shape.browserIndex ||
+                            prior.parentId !== run.shape.parentId ||
+                            (this.groups.size && key(run.shape).some((id, j) => j % 2 === 1 && this.groups.has(id)))) continue
+                        fixedSlots.push(i)
+                        redraws.push({ run, rank })
+                    }
+                    redraws.sort((a, b) => a.rank - b.rank)
+                    for (const [i, { run }] of redraws.entries()) slot[fixedSlots[i]!] = run
+                }
                 let last = -1
                 let pending: Mark[] = []
                 const flush = (before?: Item) => {

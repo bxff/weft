@@ -11,7 +11,7 @@ import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/
 import init, { EditSet, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, valid_image } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 import { Stream, origin, json, post, randomKey, RelayUnavailable, TabletRequired, withBlobs } from './stream'
-import type { Save, Sealed } from './browser'
+import type { Allocation, Save, Sealed } from './browser'
 import type { ShareKey, BranchKey, BranchLog } from './branches'
 import { convert, alreadyConverted, type OpenOptions } from './convert'
 
@@ -2452,7 +2452,43 @@ export class Notebook {
         return { doc, source, template, overlay: parseOverlay(await stream.read(tip, page + '/overlay')) }
     }
 
-    async updateText(revision:string,page:string,text:string){
+    private exactParent(parent: string) {
+        this.writable()
+        if (this.active !== this.main || this.main.connection.guest || this.main.connection.shared)
+            throw Error('Open the original notebook to use conditional edits')
+        if (this.main.version() !== parent || this.main.tag !== parent)
+            throw new PageTextError(409, 'Page changed. Read the page again')
+    }
+
+    // A script's approval covers exactly the inventory the user inspected.
+    // Never put this proposal in the editor outbox, which would replay the
+    // write even after the server rejected its expected parent.
+    private async commitExact(parent: string, batch: EditSet, kind = 'edit') {
+        try { this.exactParent(parent) }
+        catch (error) { batch.free(); throw error }
+        const stream = this.main
+        const proposal = stream.prepare(batch, kind, parent)
+        await stream.stage(proposal)
+        this.exactParent(parent)
+        const items: Upload[] = [{ stream: stream.scope, tag: parent, save: proposal.save }]
+        try {
+            const receipt = await json<{ ok: true }>(await stream.request('/api/encrypted/v3/commit', post({ items })))
+            if (receipt.ok !== true) throw Error('Missing commit receipt')
+        } catch (error) {
+            if ((error as {status?: number})?.status === 412)
+                throw new PageTextError(409, 'Page changed. Read the page again')
+            throw error
+        }
+        await stream.pull()
+        const tip = stream.version()
+        if (!stream.confirmed(proposal.save.commitment)) throw Error('Unconfirmed notebook update')
+        if (this.active !== stream || !this.sameVersion(proposal.save.commitment, tip))
+            throw new PageTextError(409, 'Saved, then changed. Read the page again')
+        this.displayed = tip
+        return tip
+    }
+
+    async updateText(revision:string,page:string,text:string,mode:'merge'|'exact'='merge'){
         this.writable()
         if(typeof text==='string' && text.length>MAX_TEXT_UNITS) throw new PageTextError(413,'Text too long')
         checkText(text)
@@ -2460,6 +2496,10 @@ export class Notebook {
         const stale = new PageTextError(409,'Page changed. Read the page again')
         const stream=this.active
         const live=this.head(this.library)
+        if (mode === 'exact') return this.edit(async () => {
+            const saved = await this.savePage(revision, page, text, undefined, undefined, true)
+            return { revision: saved.revision, text: pageText(saved.doc) }
+        })
         const receipt=Vault.id(encode(['text',revision,page,text]))
         if(!live) throw stale
         const previous=stream.log.requested(receipt)
@@ -2498,6 +2538,30 @@ export class Notebook {
 
     async saveOps(parent: string, page: string, ops: LocalOp[]) {
         return (await this.edit(() => this.savePage(parent, page, ops))).revision
+    }
+
+    async updateInk(parent: string, page: string, ops: Extract<LocalOp, {type:
+        'paste-ink' | 'transform-ink' | 'remove-ink' | 'create-layer' | 'set-layer-visible' |
+        'upsert-shape' | 'remove-shape'}>[]) {
+        return this.edit(async () => {
+            await this.pull()
+            return this.savePage(parent, page, ops, undefined, undefined, true)
+        })
+    }
+
+    // Save IDs for historical page selections are pinned when page_history
+    // runs. A later one-shot command opens a new log and must pin them again.
+    pageVersions(parent: string, page: string) {
+        const versions: { id: string; restoredFrom?: string }[] = []
+        let cursor = ''
+        do {
+            const batch: HistoryBatch = JSON.parse(this.active.log.page_history(page, parent, cursor))
+            for (const row of batch.saves) versions.push({
+                id: versions.length ? row.version : parent, ...(row.restored && { restoredFrom: row.restored }),
+            })
+            cursor = batch.before ?? ''
+        } while (cursor)
+        return versions
     }
 
     private pageMatches(a:string,b:string,page:string){
@@ -2599,9 +2663,15 @@ export class Notebook {
         return match
     }
 
-    async restorePage(page:string,parent:string,source:string){
+    async restorePage(page:string,parent:string,source:string,mode:'merge'|'exact'='merge'){
         return this.edit(async()=>{
             const s=this.active
+            if (mode === 'exact') {
+                await this.pull()
+                this.exactParent(parent)
+                if (source === parent || !this.pageVersions(parent, page).some(v => v.id === source))
+                    throw new PageTextError(409, 'Choose a prior version from page_history')
+            }
             await s.originals()
             if(!this.sameVersion(parent,s.version()) || !s.log.contains(source)) throw Error('Page history changed')
             const refs=new Set<string>()
@@ -2613,6 +2683,7 @@ export class Notebook {
             if(!this.sameVersion(parent,s.version())) throw Error('Page history changed')
             const changes=withBlobs(objects,b=>s.log.restore(source,page,b))
             if(changes.is_empty()) {changes.free();return parent}
+            if(mode==='exact') return this.commitExact(parent,changes,'restore')
             const id=await this.recordEdit(parent,changes,'restore')
             await this.publish(id)
             return id
@@ -2638,8 +2709,9 @@ export class Notebook {
         }}
     }
 
-    private async savePage(parent:string,page:string,edit:string|LocalOp[],photo?:Uint8Array,author?:string){
-        this.requireParent(parent)
+    private async savePage(parent:string,page:string,edit:string|LocalOp[],photo?:Uint8Array,author?:string,exact=false){
+        if (exact) this.exactParent(parent)
+        else this.requireParent(parent)
         const inkOnly=typeof edit!=='string' && !edit.some(op=>op.type==='edit-root-text')
         const [{key,before,doc:base},prior]=await Promise.all([
             this.nativePage(parent,page,inkOnly),this.read(parent,page+'/overlay')])
@@ -2650,7 +2722,7 @@ export class Notebook {
         let revision=parent
         const noop=Error('No change')
         try {
-            revision=await this.record(parent,a=>{
+            const build = (a: Pick<Allocation,'authorUuid'|'native'>) => {
                 const authorUuid=a.authorUuid
                 const clockFloor=a.native[page]??0
                 const doc=parseTextPage(originalPage, inkOnly)
@@ -2694,7 +2766,12 @@ export class Notebook {
                 if(asset) batch.put(asset,undefined,photo)
                 result={doc:saved, overlay:overlay??parseOverlay(prior),...bindings}
                 return {batch,native:{[page]:doc.maxClock()},modified:Date.now()}
-            })
+            }
+            // Guarded scripts each have a fresh writer, independent of the
+            // shared browser identity and its outstanding clock reservations.
+            revision = exact
+                ? await this.commitExact(parent, build({authorUuid: crypto.randomUUID(), native: {}}).batch)
+                : await this.record(parent, build)
         } catch(error) {
             if(error!==noop) throw error
         }

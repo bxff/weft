@@ -9,5 +9,6 @@ Your browser and tablet encrypt your notes before they reach the relay. The stan
 - [Open Weft](https://weft.page/library), see [how sync works](./apps/web/src/lib/docs/content/sync.md) or [host it yourself](./apps/web/src/lib/docs/content/self-hosting.md).
 - [Back up your tablet over USB](./apps/cli/BACKUP.md) before [setup](https://weft.page/install). Enabling Developer Mode erases the Paper Pro.
 - [Connect a script](./apps/web/src/lib/docs/content/api.md) or read and write individual pages with [`@bxff/rm-format`](./packages/rm-format).
+- [Connect your own agent](./apps/cli/MCP.md) to preview and edit native ink and tldraw objects through the local MCP server.
 
 Weft’s source is under the [MIT License](./LICENSE).

@@ -1,5 +1,5 @@
 import { PAPER_PRO_PERMUTATION } from "./permutation";
-import { Pen, PenColor, type Line } from "@weft/rm-format";
+import { PaperProPen, Pen, PenColor, type Line } from "@weft/rm-format";
 import { finelinerStrokeSpans } from "./fineliner-stroke";
 import { highlighterStrokeSpans } from "./highlighter-stroke";
 import { grainStrokeSpans } from "./marker-stroke";
@@ -26,12 +26,12 @@ export type NativeStroke = { line: Line; argb?: number };
 type NativeBrush = "pencil" | "fineliner" | "mechanical-pencil" | "shader" | "grain" | "highlighter";
 
 const brushForTool: Partial<Record<Pen, NativeBrush>> = {
-  [Pen.PENCIL_2]: "pencil",
-  [Pen.BALLPOINT_2]: "pencil",
+  [PaperProPen.MECHANICAL_PENCIL_2]: "pencil",
+  [PaperProPen.PENCIL_2]: "pencil",
   [Pen.FINELINER_1]: "fineliner",
   [Pen.FINELINER_2]: "fineliner",
   [Pen.CALLIGRAPHY]: "fineliner",
-  [Pen.MECHANICAL_PENCIL_2]: "mechanical-pencil",
+  [PaperProPen.BALLPOINT_2]: "mechanical-pencil",
   [Pen.SHADER]: "shader",
   [Pen.MARKER_2]: "grain",
   [Pen.PAINTBRUSH_2]: "grain",

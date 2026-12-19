@@ -30,6 +30,7 @@ export {
 
 export {
     Pen,
+    PaperProPen,
     PenColor,
     ParagraphStyle,
     type Point,

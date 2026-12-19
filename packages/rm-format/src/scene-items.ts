@@ -56,6 +56,16 @@ export enum Pen {
     UNDEFINED = 24,
 }
 
+/**
+ * Paper Pro 3.29 names for the three tools with historical SDK aliases.
+ * Keep Pen's persisted numeric values and reverse lookup stable.
+ */
+export const PaperProPen = Object.freeze({
+    MECHANICAL_PENCIL_2: Pen.PENCIL_2, // 13, SharpPencilv2
+    PENCIL_2: Pen.BALLPOINT_2, // 14, Pencilv2
+    BALLPOINT_2: Pen.MECHANICAL_PENCIL_2, // 15, Ballpointv2
+})
+
 export enum ParagraphStyle {
     BASIC = 0,
     PLAIN = 1,
