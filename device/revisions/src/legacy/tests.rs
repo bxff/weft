@@ -255,3 +255,121 @@ fn cached_v2_acknowledgements_never_skip_validation_or_confirm_v3_saves() {
         assert!(journal.matches_entry(&tip, "title", b"offline"));
     }
 }
+
+#[test]
+fn offline_v2_drafts_keep_receipts_and_must_predate_the_rotation() -> Result3<()> {
+    let mut old = Importer::new(vault());
+    let base = add(&mut old, (LIVE, ROOT, 0, ""), title("", "base"))?;
+    let fork = add(&mut old, (WRITER, &base, 1, ""), None)?;
+    let next = Vault::from_hex(
+        LIVE,
+        &format!(
+            "{}.{}{}",
+            "02".repeat(32),
+            hex::encode(old.history().frontier_digest()),
+            "03".repeat(32)
+        ),
+    )?;
+    let rotate = next.seal(Kind::Revision, &packet((LIVE, &base, 7, ""), None))?;
+    let draft = vault().seal(
+        Kind::Revision,
+        &packet((WRITER, &fork, 0, ""), title("base", "offline")),
+    )?;
+    let id = Vault::id(&draft);
+    let cut = Vault::id(&rotate);
+    let mut reader = Importer::new(next.clone());
+    for (pin, sealed) in &old.packets {
+        reader.ingest(pin, sealed, true)?;
+    }
+    // A private row cannot take the place of a missing authenticated rotation.
+    assert_eq!(reader.queued(&id, &draft, WRITER, &fork), Err(STALE));
+    assert_eq!(reader.queued(&cut, &rotate, LIVE, &base), Err(STALE));
+    reader.ingest(&cut, &rotate, true)?;
+    // Only the local queue can replay stale drafts, never the archive reader.
+    assert_eq!(reader.ingest(&id, &draft, true), Err(STALE));
+    assert_eq!(reader.queued(&id, &draft, WRITER, &base), Err(STALE));
+    let late = vault().seal(Kind::Revision, &packet((WRITER, &fork, 4, &cut), None))?;
+    assert_eq!(
+        reader.queued(&Vault::id(&late), &late, WRITER, &fork),
+        Err(STALE)
+    );
+    reader.queued(&id, &draft, WRITER, &fork)?;
+    let mut log = Log::new(next);
+    reader.finish(0, |p| log.receive(&p.save, &p.objects).map(drop))?;
+    for (pin, expected) in [
+        (&base[..], "base"),
+        (&fork, "base"),
+        (&cut, "base"),
+        (&id, "offline"),
+        ("", "offline"),
+    ] {
+        assert_eq!(
+            log.read(pin, "title", |_| Err(INVALID))?.as_deref(),
+            Some(expected.as_bytes())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn v3_rotations_require_proven_cuts_and_recover_under_the_current_key() -> Result3<()> {
+    let mut old = Importer::new(vault());
+    let base = add(&mut old, (LIVE, ROOT, 0, ""), title("", "base"))?;
+    let receipt = old.packets[&base].clone();
+    let mut before = Log::new(vault());
+    let mut rows = vec![];
+    let mut saves = vec![];
+    old.finish(0, |p| {
+        rows.push((0, p.save.writer.clone(), p.save.seq));
+        before.receive(&p.save, &p.objects)?;
+        saves.push(p);
+        Ok(())
+    })?;
+    let current = Vault::from_hex(
+        LIVE,
+        &format!("{}.{}{}", "02".repeat(32), before.tag(), "04".repeat(32)),
+    )?;
+    let mut log = Log::new(current);
+    let mut wrong = Log::new(Vault::from_hex(
+        LIVE,
+        &format!("{}.{}{}", "02".repeat(32), "00".repeat(32), "04".repeat(32)),
+    )?);
+    for p in saves {
+        log.receive(&p.save, &p.objects)?;
+        wrong.receive(&p.save, &p.objects)?;
+    }
+    assert!(Importer::resumed(&wrong, 1, rows.clone()).is_err());
+    assert!(Importer::resumed(&before, 1, rows.clone()).is_err());
+    assert!(Importer::resumed(&log, 1, vec![]).is_err());
+    assert!(Importer::resumed(&log, 2, rows.clone()).is_err());
+    let mut invalid = rows.clone();
+    invalid[0].2 += 1;
+    assert!(Importer::resumed(&log, 1, invalid).is_err());
+    assert!(Importer::resumed(&log, 1, rows.clone())?
+        .finish(0, |_| Ok(()))
+        .is_err());
+    let mut reader = Importer::resumed(&log, 1, rows)?;
+    reader.ingest(&base, &receipt, true)?;
+    let fork = vault().seal(Kind::Revision, &packet((WRITER, &base, 1, ""), None))?;
+    let parent = Vault::id(&fork);
+    reader.queued(&parent, &fork, WRITER, &base)?;
+    let draft = vault().seal(
+        Kind::Revision,
+        &packet((WRITER, &parent, 0, ""), title("base", "offline")),
+    )?;
+    let id = Vault::id(&draft);
+    reader.queued(&id, &draft, WRITER, &parent)?;
+    reader.finish(1, |p| {
+        assert_eq!(p.save.generation, 1);
+        if log.receive(&p.save, &p.objects)? {
+            assert!(before.receive(&p.save, &p.objects).is_err());
+        }
+        Ok(())
+    })?;
+    assert!(log.contains(&id));
+    assert_eq!(
+        log.read("", "title", |_| Err(INVALID))?.as_deref(),
+        Some("offline".as_bytes())
+    );
+    Ok(())
+}

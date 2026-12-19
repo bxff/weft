@@ -155,3 +155,5 @@ Updating from Main brings in later changes. Publishing sends the reviewed work b
 ![View and edit links use a separate encrypted stream for the shared notebook.](./figures/access.svg)
 
 A public link uses a separate key and stream. Anyone with a view link can read the shared copy. Anyone with an edit link can contribute to it. Revoking a link stops future access through the relay. A reader may already have saved a copy.
+
+If a guest marks up a PDF while you replace it, Weft keeps their ink with the version they saw. Revoke the edit link to keep working. To bring the ink back, restore the original pages and backgrounds, then choose **Retry saved edits** in Share.

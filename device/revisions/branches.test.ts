@@ -28,6 +28,7 @@ const initial = () => new Map([['content', content()], [ink, text('first page')]
 // Immutable fixture snapshots stand in for the native log. The tests exercise
 // owner orchestration, review and persistence, not a second merge algorithm.
 class SnapshotStream {
+    readonly log = { same_page_lifetime: () => true }
     versions = new Map<string, Map<string, Uint8Array>>()
     reads: string[] = []
     tag = ''

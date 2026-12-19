@@ -3,8 +3,10 @@ import { testDatabase } from '../../apps/cloud/test/postgres'
 import { startCloud } from '../../apps/cloud/src/server'
 import { RmDocument } from '../../packages/rm-format/src/index'
 import { editPageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
-import { init, MemoryStorage, newNotebookKey, Notebook, EditSet, ScriptSession } from './client'
-import { collect, randomKey, unpack, withBlobs } from './stream'
+import type { Save } from './browser'
+import { blankNotebook, init, MemoryStorage, newNotebookKey, Notebook, EditSet, ScriptSession } from './client'
+import { collect, randomKey, Stream, unpack, withBlobs } from './stream'
+import { Branches } from './branches'
 
 beforeAll(async () => {
     await init({ module_or_path: await Bun.file(new URL('../target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
@@ -22,6 +24,158 @@ function annotated(id: string, text: string) {
     editPageText(parseTextPage(blank(id)),page,text,crypto.randomUUID())
     return page.serialize()
 }
+
+test('stale text and layout edits cannot follow a reused page ID into its replacement', async () => {
+    for (const kind of ['ink', 'catalogue', 'both', 'unchanged']) {
+        const profile = newNotebookKey('http://127.0.0.1:1')
+        const book = await Notebook.open(profile, async () => { throw Error('offline') },
+            new MemoryStorage(), undefined, 'local', {generation:1})
+        // The local log already contains every save the next pull would see.
+        book.pull = async () => {}
+        book.publish = async id => id
+        try {
+            const write = async (files: [string, Uint8Array | null][]) => {
+                const edits = await book.main.edits(new Map(files))
+                return book.main.append(() => ({batch: edits()}))
+            }
+            const first = await write([['content',sheet()],[p+'/ink',blank(p)],[q+'/ink',blank(q)]])
+            const pin = (await book.editorPage(p)).revision
+            const drop = kind === 'ink' || kind === 'both'
+            const retire = kind === 'catalogue' || kind === 'both'
+            if (drop || retire) {
+                const files: [string, Uint8Array | null][] = []
+                if (drop) files.push([p+'/ink',null])
+                if (retire) files.push(['content',sheet(true)])
+                await write(files)
+            }
+            const files: [string, Uint8Array][] = [[p+'/ink',annotated(p,'replacement')]]
+            if (retire) files.push(['content',sheet()])
+            if (kind === 'unchanged') files.push(['page-'+p+'/name',new TextEncoder().encode('Peer')])
+            await write(files)
+            const current = book.main.version(), pending = await book.pending()
+            expect(await book.text(current,p)).toBe('replacement')
+            if (kind === 'unchanged') {
+                const named = await book.renamePage(pin,p,'Local')
+                expect((await book.pageNames(named))[p]).toBe('Local')
+                const {text} = await book.updateText(pin,p,'offline')
+                expect(text).toContain('replacement')
+                expect(text).toContain('offline')
+                continue
+            }
+            for (const version of [pin,first])
+                await expect(book.updateText(version,p,'offline')).rejects.toMatchObject({status:409})
+            await expect(book.renamePage(pin,p,'Wrong page')).rejects.toThrow('Page changed')
+            await expect(book.setTemplate(pin,p,'Grid')).rejects.toThrow('Page changed')
+            await expect(book.saveOrder(pin,[q,p])).rejects.toThrow('Page changed')
+            await expect(book.saveOrder(pin,[q],{retire:p})).rejects.toThrow('Page changed')
+            expect(book.main.version()).toBe(current)
+            expect(await book.pending()).toEqual(pending)
+            expect((await book.updateText(pin,q,'still here')).text).toBe('still here')
+        } finally { book.close() }
+    }
+})
+
+test('queued layout edits stay with the retired sheet in either delivery order', async () => {
+    const profile = newNotebookKey('http://127.0.0.1:1')
+    const open = () => Notebook.open(profile, async () => { throw Error('offline') },
+        new MemoryStorage(), undefined, 'local', {generation:1})
+    const deliver = (book: Notebook, saves: Save[]) => {
+        for (const save of saves)
+            withBlobs(new Map(), b => book.main.log.receive(JSON.stringify(save), b))
+    }
+    const start = await open()
+    const first = await start.stage(profile.library,'new',blankNotebook(crypto.randomUUID(),'Layout','',p))
+    await start.saveOrder(first,[p,q],{add:q})
+    const root = await start.main.cache.pending()
+    start.close()
+    for (const mode of ['ink','catalogue','both']) {
+        const peer = await open()
+        deliver(peer,root)
+        const content = JSON.parse(new TextDecoder().decode(await peer.read(peer.main.version(),'content')))
+        const entry = content.cPages.pages.find((v: {id: string}) => v.id === p)
+        for (const retired of [true,false]) {
+            const files = new Map<string,Uint8Array|null>()
+            if (mode !== 'ink') {
+                entry.deleted = {value:retired ? 1 : 0, timestamp:retired ? '1:50' : '1:51'}
+                files.set('content',encode(content))
+            }
+            if (!retired || mode !== 'catalogue') files.set(p+'/ink',retired ? null : annotated(p,'replacement'))
+            const edits = await peer.main.edits(files)
+            await peer.main.append(() => ({batch:edits()}))
+        }
+        const replacement = await peer.main.cache.pending()
+        peer.close()
+        for (const edit of ['ink','name','template','move','retire']) {
+            const local = await open(), reverse = await open(), resumed = await open()
+            try {
+                deliver(local,root)
+                const pin = (await local.editorPage(p)).revision, base = local.main.version()
+                const id = edit === 'ink' ? await local.saveText(pin,p,'queued')
+                    : edit === 'name' ? await local.renamePage(pin,p,'Old name')
+                    : edit === 'template' ? await local.setTemplate(pin,p,'Grid')
+                    : edit === 'move' ? await local.saveOrder(pin,[q,p])
+                    : await local.saveOrder(pin,[q],{retire:p})
+                // The next template may rely on the previous save's native author slot.
+                await local.setTemplate(id,q,'Lines')
+                const mine = await local.main.cache.pending(), early = local.main.version()
+                await local.pageNames(local.main.version())
+                deliver(local,replacement)
+                deliver(reverse,[...root,...replacement,...mine].reverse())
+                const snapshot = local.main.log.checkpoint(randomKey(),local.main.generation)
+                const tag = JSON.parse(snapshot.info()).id, contents = snapshot.blobs()
+                try { resumed.main.log.resume(tag,contents) }
+                finally { contents.free() }
+                for (const book of [local,reverse,resumed]) {
+                    const tip = book.main.version()
+                    expect(book.main.log.state_hash()).toBe(local.main.log.state_hash())
+                    expect(book.main.log.separate()).toEqual([id])
+                    expect(await book.pages(tip)).toEqual([p,q])
+                    expect((await book.pageNames(tip))[p]).toBeUndefined()
+                    expect((await book.editorPage(p,tip)).template).toBe('Blank')
+                    expect((await book.editorPage(q,tip)).template).toBe('Lines')
+                    expect(await book.text(tip,p)).toBe('replacement')
+                    expect((await book.editorHistory(p)).separate).toEqual([id])
+                    expect((await book.editorHistory(q)).separate).toEqual([])
+                }
+                const draft = () => Notebook.open(newNotebookKey(profile.relay),async () => { throw Error('offline') },
+                    new MemoryStorage(), undefined, 'local', {generation:1})
+                const inherited = await draft()
+                try {
+                    // An earlier fork already contains the now-separated edit.
+                    deliver(inherited,[inherited.main.prepare(local.main.log.fork(early),'branch').save])
+                    inherited.main.log.link(local.main.log)
+                    const change = new EditSet()
+                    try {
+                        expect(() => withBlobs(new Map(), b => inherited.main.log.include(
+                            change,local.main.log,local.main.version(),false,b
+                        ))).toThrow('Review the previously published page layout')
+                    } finally { change.free() }
+                } finally { inherited.close() }
+                const branch = await draft()
+                try {
+                    const fork = branch.main.prepare(local.main.log.fork(base),'branch')
+                    deliver(branch,[fork.save])
+                    branch.main.log.link(local.main.log)
+                    for (let i=0; i<2; i++) {
+                        const change = new EditSet()
+                        withBlobs(new Map(), b => branch.main.log.include(change,local.main.log,local.main.version(),false,b))
+                        if (i) {
+                            expect(change.is_empty()).toBe(true)
+                            change.free()
+                        } else deliver(branch,[branch.main.prepare(change,'update').save])
+                    }
+                    const tip = branch.main.version()
+                    expect(branch.main.log.same_page_lifetime(local.main.log,p)).toBe(true)
+                    expect(await branch.pages(tip)).toEqual([p,q])
+                    expect((await branch.pageNames(tip))[p]).toBeUndefined()
+                    expect((await branch.editorPage(p,tip)).template).toBe('Blank')
+                    expect((await branch.editorPage(q,tip)).template).toBe('Lines')
+                    expect(await branch.text(tip,p)).toBe('replacement')
+                } finally { branch.close() }
+            } finally { local.close(); reverse.close(); resumed.close() }
+        }
+    }
+})
 
 test('a checkpoint can split a two-page save after another device retires only the first page', async () => {
     await using db = await testDatabase()
@@ -72,6 +226,63 @@ test('a checkpoint can split a two-page save after another device retires only t
             } finally { fresh.close() }
         }
     } finally { one.close(); two.close(); await app.stop(); app.store.close() }
+})
+
+test('an offline draft reopens with pending edits after Main resumes a checkpoint', async () => {
+    const profile = newNotebookKey('http://127.0.0.1:1')
+    const disk = new MemoryStorage()
+    let requests = 0
+    const token = async () => { requests++; throw Error('Offline') }
+    const open = () => Notebook.open(profile, token, disk, undefined, 'local')
+    const owner = await open()
+    const key = newNotebookKey(profile.relay)
+    const draft = new Stream(key, { store: disk, token, lineage: owner.main })
+    const cache = async (stream: Stream, batch: EditSet, kind = 'edit') => {
+        const tx = stream.prepare(batch, kind)
+        await stream.cache.receive([tx.save], tx.objects)
+        await stream.local()
+    }
+    const label = 'page-' + p + '/name'
+    try {
+        const initial = new EditSet()
+        initial.put('content', undefined, sheet())
+        initial.put(p+'/ink', undefined, blank(crypto.randomUUID()))
+        await cache(owner.main, initial)
+        const version = owner.main.version()
+        await cache(draft, owner.main.log.fork(version), 'branch')
+        draft.log.link(owner.main.log)
+        const entry = new EditSet()
+        entry.put('branch/' + draft.scope, undefined, encode({
+            stream: draft.scope, key: key.key, base: owner.main.pin(version), name: 'Draft',
+        }))
+        await cache((await owner.branchLog()).catalogue, entry)
+        const local = await draft.edits(new Map([[label, new TextEncoder().encode('Offline')]]))
+        await draft.append(() => ({ batch: local() }))
+        const later = new EditSet()
+        later.put(label, undefined, new TextEncoder().encode('Later on Main'))
+        await cache(owner.main, later)
+        const cp = owner.main.log.checkpoint(randomKey(), owner.main.generation)
+        const id = JSON.parse(cp.info()).id, parts = collect(cp.blobs()), manifest = parts.get(id)!
+        parts.delete(id)
+        await owner.main.cache.checkpoint(id, manifest, parts)
+    } finally { draft.close(); owner.close() }
+    for (const evicted of [false, true]) {
+        if (evicted) {
+            for (const file of await disk.keys('v3/' + profile.library + '/save/')) await disk.delete(file)
+        }
+        const book = await open()
+        try {
+            expect(book.main.log.reduced()).toBe(true)
+            const log = await book.branchLog(), branches = new Branches(log)
+            if (evicted) await expect(branches.switch(key.library, true)).rejects.toThrow('Reconnect')
+            else {
+                await branches.switch(key.library, true)
+                expect(await book.pending()).toHaveLength(1)
+                expect(new TextDecoder().decode(await log.current.read(log.current.version(), label))).toBe('Offline')
+            }
+            expect(requests).toBe(0)
+        } finally { book.close() }
+    }
 })
 
 test('conditional writes survive gaps and restored counters without publishing rejected changes', async () => {

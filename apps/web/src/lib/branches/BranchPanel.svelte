@@ -68,6 +68,9 @@
         if (sharing === 'ink') return 'A page contains hidden layers or unsupported ink. Make the layers visible before sharing.'
         if (sharing === 'image') return 'A linked photo is missing or can’t be displayed. Check the photos on this branch.'
         if (sharing === 'shape') return 'A shape can’t be shared safely. Check for external links and unsupported formatting.'
+        if ((cause as { paper?: boolean })?.paper) return active?.links.includes('edit')
+            ? 'A guest edited an earlier page or PDF. Revoke the edit link in Share to keep those edits separate and continue.'
+            : 'These edits need the original pages and backgrounds. Restore them before retrying.'
         if (sharing === 'edit') return 'A public edit could not be verified. Revoke the edit link in Share to keep that edit separate and continue.'
         if (cause instanceof Error) {
             if (cause.message === 'Invalid branch name') return 'Enter a branch name up to 80 characters.'
@@ -214,7 +217,7 @@
         <p class="mt-2">Unavailable templates appear as blank paper. Page names stay private.</p>
         {#if active.retained}
             <p class="mt-3" role="alert">A revoked link has edits that couldn’t be verified or synced.
-                They’re saved separately and won’t be merged.</p>
+                They’re saved separately and won’t be merged. Retry with the original pages and backgrounds.</p>
             <button class="wf-dialog-button mt-2" disabled={working || local}
                 onclick={() => execute(branches => branches.retryEdits())}>Retry saved edits</button>
         {/if}

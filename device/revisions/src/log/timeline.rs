@@ -21,15 +21,15 @@ pub struct PageHistory {
     pub before: Option<String>,
 }
 
-struct Background {
-    content: Vec<u8>,
-    documents: [Option<[u8; 32]>; 2],
+pub(super) struct Background {
+    pub(super) content: Vec<u8>,
+    pub(super) documents: [Option<[u8; 32]>; 2],
 }
 
 impl Log {
     // Checkpoints retain all catalogue and document assignments. Comparing
     // an external PDF only needs its digest, even when it is hundreds of MB.
-    fn background(&self, selected: &[Have]) -> R<Option<Background>> {
+    pub(super) fn background(&self, selected: &[Have]) -> R<Option<Background>> {
         let domain = missing(selected, &self.archived)?;
         let content = self.view("content", Some(&domain))?;
         let Some(content) = content.bytes(self, |_| Err(MISSING))? else {

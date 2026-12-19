@@ -387,6 +387,178 @@ impl Updates {
     }
 }
 
+// A queued, standalone layout gesture is based on the page that was
+// visible when the editor signed it. Its decision cannot follow a deleted
+// page into a later one that happens to use the same ID. Preserve the
+// assignment in History and project only the author's slot declaration,
+// which a subsequent edit to a different page may already reference.
+impl Updates {
+    fn layout_only(&self) -> bool {
+        self.writes.keys().all(|(id, name)| match id.as_str() {
+            "@authors" | "@tie" => true,
+            "@catalogue" => name == "lastOpened",
+            "" => matches!(
+                name.as_str(),
+                "coverPageNumber" | "lastOpenedPage" | "pageCount"
+            ),
+            _ => {
+                crate::catalogue::uuid(id)
+                    && matches!(name.as_str(), "idx" | "deleted" | "template")
+            }
+        })
+    }
+
+    pub(super) fn use_authors(&mut self, other: &Self) {
+        if self.original.is_none() {
+            for (path, value) in &other.writes {
+                if path.0 == "@authors" && value.is_some() {
+                    self.writes
+                        .entry(path.clone())
+                        .or_insert_with(|| value.clone());
+                }
+            }
+        }
+    }
+    pub(super) fn authors_only(&self) -> Self {
+        let mut kept = self.clone();
+        kept.writes
+            .retain(|(id, _), value| id == "@authors" && value.is_some());
+        kept.spelling = None;
+        kept
+    }
+}
+
+impl Log {
+    // A private fork keeps the original rank of every inherited assignment.
+    // Comparing those ranks across the two complete logs distinguishes a
+    // genuinely shared retirement from an ID reused on only one side, even
+    // when both live sheets have identical paper and empty native bytes.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn retirements(&self, page: &str) -> R<BTreeSet<Rank>> {
+        if self.prefix.is_some() {
+            return Err(HISTORY);
+        }
+        let mut cuts = BTreeSet::new();
+        let ink = format!("{page}/ink");
+        for (at, row) in self.paths.get(&ink).into_iter().flatten() {
+            if row.visible(None) && matches!(row.data, Change::Remove) {
+                cuts.insert(at.clone());
+            }
+        }
+        let visible = self.paper_scope(None)?;
+        let id = (page.to_owned(), "id".into());
+        let deleted = (page.to_owned(), "deleted".into());
+        for (at, row) in self.paths.get("content").into_iter().flatten() {
+            let Change::Fields(f) = &row.data else {
+                continue;
+            };
+            if row.visible(None)
+                && !visible.layout.contains_key(at)
+                && (f.writes.get(&id) == Some(&None)
+                    || f.writes
+                        .get(&deleted)
+                        .and_then(|v| v.as_deref())
+                        .map(read)
+                        .transpose()?
+                        .is_some_and(|v| v["value"] == 1))
+            {
+                cuts.insert(at.clone());
+            }
+        }
+        Ok(cuts)
+    }
+
+    pub(super) fn held_layout(&self, have: Option<&[Have]>) -> R<BTreeMap<Rank, BTreeSet<String>>> {
+        let mut held = BTreeMap::<Rank, BTreeSet<String>>::new();
+        let Some(content) = self.paths.get("content") else {
+            return Ok(held);
+        };
+        let visible = |at: &Rank| have.is_none_or(|h| at.in_set(h)) && !at.in_set(&self.archived);
+        let mut closed = Vec::new();
+        let mut reopened = BTreeMap::<&str, Vec<&Rank>>::new();
+        let mut recreated = BTreeMap::<&str, Vec<&Rank>>::new();
+        for at in self.removals.iter().filter(|at| visible(at)) {
+            for key in &self.timeline.get(at).ok_or(MISSING)?.removed {
+                let Some(page) = key.strip_suffix("/ink") else {
+                    continue;
+                };
+                closed.push((page, at, true));
+                if recreated.contains_key(page) {
+                    continue;
+                }
+                let entries = recreated.entry(page).or_default();
+                for row in self.paths.get(key).into_iter().flat_map(|p| p.values()) {
+                    if row.data.present() {
+                        entries.extend(row.publications.iter().filter(|r| visible(r)));
+                    }
+                }
+            }
+        }
+        for row in content.values().filter(|v| v.visible(have)) {
+            let Change::Fields(f) = &row.data else {
+                continue;
+            };
+            for ((page, field), value) in &f.writes {
+                if !matches!(field.as_str(), "id" | "deleted") || !crate::catalogue::uuid(page) {
+                    continue;
+                }
+                let deleted = if field == "id" {
+                    value.is_none()
+                } else {
+                    value
+                        .as_deref()
+                        .map(read)
+                        .transpose()?
+                        .is_some_and(|v| v["value"] == 1)
+                };
+                for at in row.publications.iter().filter(|r| visible(r)) {
+                    if deleted {
+                        closed.push((page.as_str(), at, false));
+                    } else {
+                        reopened.entry(page).or_default().push(at);
+                    }
+                }
+            }
+        }
+        for (page, cut, file) in closed {
+            // Two independent removals must not cancel one another. A newly
+            // written ink file cannot by itself supersede a catalogue removal.
+            let next = if file { &recreated } else { &reopened };
+            if !next.get(page).is_some_and(|next| {
+                next.iter()
+                    .any(|at| self.timeline.get(at).is_some_and(|e| cut.in_set(&e.seen)))
+            }) {
+                continue;
+            }
+            let removed = self.timeline.get(cut).ok_or(MISSING)?;
+            for (at, row) in content {
+                let Change::Fields(f) = &row.data else {
+                    continue;
+                };
+                if at == cut
+                    || !visible(at)
+                    || !row.publications.contains(at)
+                    || at.in_set(&removed.seen)
+                    || !f.writes.keys().any(|(id, k)| {
+                        id == page && matches!(k.as_str(), "idx" | "deleted" | "template")
+                    })
+                {
+                    continue;
+                }
+                let entry = self.timeline.get(at).ok_or(MISSING)?;
+                if entry.kind == "edit"
+                    && entry.changed == ["content"]
+                    && !cut.in_set(&entry.seen)
+                    && f.layout_only()
+                {
+                    held.entry(at.clone()).or_default().insert(page.to_owned());
+                }
+            }
+        }
+        Ok(held)
+    }
+}
+
 fn reading_fields(key: &str) -> (&'static str, &'static str) {
     if key == "directory" {
         ("m/lastOpened", "m/lastOpenedPage")

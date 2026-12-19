@@ -255,12 +255,24 @@ pub(super) fn fold(log: &Log, name: &str, path: &Path, have: Option<&[Have]>) ->
                 .rev()
                 .find(|(_, v)| matches!(v.data, Change::File(_)))
                 .map(|(at, _)| at);
+            let mut held = BTreeMap::new();
+            if name == "content" {
+                for at in log.held_layout(have)?.keys() {
+                    if let Some(Located {
+                        data: Change::Fields(f),
+                        ..
+                    }) = path.get(at)
+                    {
+                        held.insert(at.clone(), f.authors_only());
+                    }
+                }
+            }
             let updates = || {
                 active()
                     .filter(|(at, _)| boundary.is_none_or(|p| p < *at))
-                    .filter_map(|(_, v)| {
+                    .filter_map(|(at, v)| {
                         if let Change::Fields(f) = &v.data {
-                            Some(f)
+                            Some(held.get(at).unwrap_or(f))
                         } else {
                             None
                         }

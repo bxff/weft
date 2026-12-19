@@ -1004,6 +1004,12 @@ pub fn writer_seed(vault: &Vault, save: &Save, objects: &Objects) -> Result3<[u8
 pub struct Importer {
     original: History,
     packets: IndexMap<String, Vec<u8>>,
+    // A browser may have received additional v3 keys after the last v2
+    // rotation. Read the originals at their own cut, write only to the
+    // fully verified current vault.
+    destination: Option<(Vault, u32)>,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    queued_at: Option<usize>,
     // One recent, verified base per key. Offline branches can always
     // fall back to the old reader when a different base is required.
     recent: std::cell::RefCell<IndexMap<String, (Fingerprint, Vec<u8>)>>,
@@ -1014,8 +1020,53 @@ impl Importer {
         Self {
             original: History::new(vault),
             packets: IndexMap::new(),
+            destination: None,
+            #[cfg(any(test, target_arch = "wasm32"))]
+            queued_at: None,
             recent: Default::default(),
         }
+    }
+
+    /// A v3 key change pins the signed inventory immediately before it.
+    /// Local generation hints only select candidate ranges. Match every
+    /// cut against the authenticated log before separating any v3 keys.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn resumed(
+        log: &Log,
+        generation: u32,
+        mut rows: Vec<(u32, String, u64)>,
+    ) -> Result3<Self> {
+        let mut source = log.vault().clone();
+        let first = source
+            .keys
+            .len()
+            .checked_sub(generation as usize)
+            .ok_or(STALE)?;
+        if first == 0 || generation == 0 || rows.is_empty() {
+            return Err(STALE);
+        }
+        rows.sort_unstable();
+        let mut have = vec![];
+        let mut entries = rows.into_iter().peekable();
+        for (i, key) in source.keys[first..].iter().enumerate() {
+            while entries.peek().is_some_and(|row| row.0 == i as u32) {
+                let (_, writer, seq) = entries.next().ok_or(STALE)?;
+                if !(1..=log::MAX_SEQ).contains(&seq) {
+                    return Err(STALE);
+                }
+                log::observe(&mut have, &writer, seq);
+            }
+            if have.is_empty() || log.fingerprint(&have)? != hex::encode(key.cut) {
+                return Err(STALE);
+            }
+        }
+        if entries.next().is_some() {
+            return Err(STALE);
+        }
+        source.keys.truncate(first);
+        let mut reader = Self::new(source);
+        reader.destination = Some((log.vault().clone(), generation));
+        Ok(reader)
     }
 
     pub fn history(&self) -> &History {
@@ -1038,6 +1089,54 @@ impl Importer {
         _confirmed: bool,
     ) -> Result3<()> {
         self.receive(id, sealed, Some((branch, parent)))
+    }
+
+    /// A private draft can still be on an old key after the relay rotated.
+    /// Keep the original IDs. As in the v2 draft replay, require its own
+    /// era's parent and origins, and never treat it as a rotation record.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn queued(
+        &mut self,
+        id: &str,
+        sealed: &[u8],
+        branch: &str,
+        parent: &str,
+    ) -> Result3<()> {
+        let old = &self.original;
+        if !old.current_key() {
+            return Err(STALE);
+        }
+        let generation = old.vault.generation(sealed)?;
+        if generation == old.rotations && self.destination.is_none() {
+            return self.ingest_routed(id, sealed, branch, parent, false);
+        }
+        let packet = decode(&old.vault, id, sealed)?;
+        let h = &packet.header;
+        if h.branch != branch
+            || h.parent != parent
+            || old.contains(id)
+            || h.branch == old.live
+            || matches!(h.action, Action::Rotate | Action::Restore | Action::Merge)
+        {
+            return Err(STALE);
+        }
+        let first = self.queued_at.unwrap_or(self.packets.len());
+        for dependency in [parent, h.dependency()] {
+            if dependency.is_empty() {
+                continue;
+            }
+            let (index, _, prior) = self.packets.get_full(dependency).ok_or(STALE)?;
+            let epoch = old.vault.generation(prior)?;
+            if epoch > generation || index >= first && (generation != epoch || dependency != parent)
+            {
+                return Err(STALE);
+            }
+        }
+        let files = old.validate(&packet)?;
+        self.queued_at = Some(first);
+        self.original.install(id, packet.header, files);
+        self.packets.insert(id.to_owned(), sealed.to_vec());
+        Ok(())
     }
 
     fn receive(&mut self, id: &str, sealed: &[u8], route: Option<(&str, &str)>) -> Result3<()> {
@@ -1140,7 +1239,11 @@ impl Importer {
         if !old.current_key() || !old.parts.is_empty() {
             return Err(STALE);
         }
-        let mut log = Log::new(old.vault.clone());
+        let mut log = match &self.destination {
+            None => Log::new(old.vault.clone()),
+            Some((vault, expected)) if *expected == generation => Log::new(vault.clone()),
+            _ => return Err(STALE),
+        };
         let mut counters = BTreeMap::<&str, u64>::new();
         let mut positions = BTreeMap::<&str, (log::Clock, Vec<Have>)>::new();
         let mut parts = BTreeMap::<&str, Vec<&str>>::new();

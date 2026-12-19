@@ -370,7 +370,7 @@ export class Branches {
             return input
         } catch (cause) {
             const issue = cause as { status?: number; name?: string; sharing?: string } | null
-            if (link.role !== 'edit' || issue?.status || signal?.aborted || cause instanceof TypeError ||
+            if (link.role !== 'edit' || issue?.sharing === 'edit' || issue?.status || signal?.aborted || cause instanceof TypeError ||
                 issue?.name === 'AbortError' || issue?.name === 'TimeoutError') throw cause
             throw Object.assign(Error('Unverified public edits'), { sharing: 'edit' })
         }
@@ -468,12 +468,16 @@ export class Branches {
         const entry = find(selection, this.current)
         if (entry.state !== 'active') throw stale()
         const retained: BranchKey[] = []
+        let separate: unknown
         for (const link of entry.retained ?? []) {
             try { await this.recover(entry, link) }
-            catch { retained.push(link) }
+            catch (cause) {
+                if ((cause as { paper?: boolean })?.paper) separate = cause
+                retained.push(link)
+            }
         }
         if (retained.length === entry.retained?.length)
-            throw Object.assign(Error('Unverified public edits'), { sharing: 'edit' })
+            throw separate ?? Object.assign(Error('Unverified public edits'), { sharing: 'edit' })
         await this.write(selection, record({ ...entry, retained }, 'recovered'))
     }
 

@@ -609,3 +609,47 @@ fn raw_browser_props_require_valid_unicode() {
     assert!(!valid(r#""\uD800""#));
     assert!(valid(r#""\uD800\uDC00""#));
 }
+
+#[test]
+fn archived_label_cannot_claim_a_main_stroke() {
+    let derive = |archived: bool, erase: u8| {
+        let (mut main, _, ink, overlay) = setup("a");
+        if archived {
+            let mut archive = Batch::default();
+            archive.import(&"1".repeat(64), [7; 32], [3; 32]).unwrap();
+            archive.named_draft = Some("legacy".into());
+            let draft = drawing("x", &[15], 20);
+            put(
+                &mut archive,
+                OVERLAY,
+                Some(overlay.to_string().as_bytes()),
+                draft.to_string().as_bytes(),
+            );
+            let saved = main
+                .prepare(
+                    crate::log::WriteContext::new(&[2; 32], 1, (0, 0), 20, 0),
+                    "import",
+                    archive,
+                )
+                .unwrap();
+            accept(&mut main, &saved);
+            let other = main
+                .read(&saved.save.commitment, OVERLAY, |_| Err("missing"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&other).unwrap()["shapes"][0]["props"]["text"],
+                "x"
+            );
+        }
+        let next = page(&ink, &[erase], &[]);
+        let edit = concurrent(&main, 3, 30, &ink, Some(&next), &overlay, None);
+        accept(&mut main, &edit);
+        assert!(main.pending().is_empty());
+        (read(&main, INK), read(&main, OVERLAY))
+    };
+    // Only stroke 14 belongs to the label on Main.
+    for erase in [15, 14, 16] {
+        assert_eq!(derive(false, erase), derive(true, erase));
+    }
+}

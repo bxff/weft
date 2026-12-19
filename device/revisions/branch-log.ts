@@ -6,6 +6,7 @@ import { publicState, validateIncoming, validateSharedView } from './public-stat
 type Journal = Awaited<ReturnType<BranchLog['preview']>>['journal']
 type Action = 'merge' | 'update'
 const stale = () => Object.assign(Error('Review the latest changes'), { status: 412 })
+const separate = () => Object.assign(Error('Guest edits need their original page and paper'), { sharing: 'edit', paper: true })
 const snapshot = (stream: Stream, version = stream.version()): Frozen =>
     ({ stream, version, pin: stream.pin(version), tag: stream.tag })
 
@@ -51,17 +52,22 @@ async function receive(shared: Stream, branch: Stream) {
     const batch = await imported(branch, input, true)
     if (batch.is_empty()) {
         batch.free()
-        return
+        throw separate()
     }
     const proposal = await branch.propose(batch, 'guest', local.version)
     // Validate the materialized combination before installing it. A link
     // might already be revoked, so only the recipient needs a write fence.
     const trial = await branch.simulate(proposal)
+    let withheld: boolean
     try {
         if (trial.log.pending().some(key => !branch.log.pending().includes(key))) throw Error('Unresolved public edit')
         await validateIncoming(snapshot(trial), local, { assets, local, privateMerge: true })
+        withheld = trial.log.guest_edits(shared.log, input.version).length > 0
     } finally { trial.close() }
     await branch.guarded(proposal, guarded(local))
+    // Independent edits on the current paper are already safe in the
+    // branch. Keep the link and its other receipts until explicitly resolved.
+    if (withheld) throw separate()
 }
 
 export function ownerBranches(main: Stream, catalogue: Stream, current: () => Stream,
@@ -180,7 +186,9 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
             const updates = new Map<string, Uint8Array | null>(state)
             for (const key of shared.keys(audience.version)) if (!state.has(key)) updates.set(key, null)
             const batch = (await shared.edits(updates, audience.version))()
-            if (batch.is_empty()) batch.free()
+            // A new page can reuse both an ID and the original blank bytes.
+            // Refresh the signed lifetime receipt even when pixels match.
+            if (batch.is_empty() && branch.log.current_projection(shared.log)) batch.free()
             else {
                 branch.log.projection(batch)
                 const proposal = await shared.propose(batch, 'project', audience.version)

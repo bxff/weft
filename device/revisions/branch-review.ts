@@ -142,7 +142,7 @@ function sheetLabel(sheet: Sheet, field: keyof typeof registers) {
 function differs(a: Snapshot, b: Snapshot, id: string, keys: string[]) {
     const left = a.sheets.get(id), right = b.sheets.get(id)
     if (!left || !right) return !!left !== !!right
-    return left.idx !== right.idx || left.template !== right.template || left.redir !== right.redir ||
+    return !equal(a.paper, b.paper) || left.idx !== right.idx || left.template !== right.template || left.redir !== right.redir ||
         keys.some(key => identity(a.source, key) !== identity(b.source, key))
 }
 
@@ -157,8 +157,9 @@ function movedAnnotations(id: string, base: Snapshot, target: Snapshot, incoming
         const key = id + '/' + field
         return identity(base.source, key) !== identity(view.source, key)
     })
-    if (!base.sheets.has(id) || !target.sheets.has(id) || !incoming.sheets.has(id) ||
-        equal(paper(target), paper(incoming))) return false
+    if (!base.sheets.has(id) || !target.sheets.has(id) || !incoming.sheets.has(id)) return false
+    if (!target.source.stream.log.same_page_lifetime(incoming.source.stream.log, id)) return true
+    if (equal(paper(target), paper(incoming))) return false
     return !equal(paper(target), paper(base)) && marks(incoming) || !equal(paper(incoming), paper(base)) && marks(target)
 }
 

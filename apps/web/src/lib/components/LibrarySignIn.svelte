@@ -148,7 +148,8 @@
                 return selfHostSignIn(settings)
             statusUnknown = stage === 'account'
             const { name, status } = cause as { name?: string; status?: number }
-            error = name === 'QuotaExceededError' ? 'This browser ran out of space. Free up disk space and try again.'
+            error = name === 'PreviousEdits' ? (cause as Error).message
+                : name === 'QuotaExceededError' ? 'This browser ran out of space. Free up disk space and try again.'
                 : status === 401 || status === 403 ? 'Sign in again to continue with this account.'
                 : statusUnknown ? 'Couldn’t check your sign-in settings. Check your connection and try again.'
                 : stage === 'browser' ? 'Couldn’t read the saved key in this browser. Keep your site data and try again.'
@@ -200,6 +201,11 @@
             show(opened)
         } catch (cause) {
             if (opened && !('book' in opened)) opened.close()
+            if (cause instanceof Error && cause.name === 'PreviousEdits') {
+                error = cause.message
+                checking = false
+                return
+            }
             const { status, capacity } = cause as { status?: number; capacity?: boolean }
             error = (cause as Error).name === 'QuotaExceededError' ? 'This browser ran out of space. Free up disk space and resume setup.'
                 : !prepared ? method === 'passkey' ? 'Couldn’t save a passkey. Try again or use a recovery code.'
@@ -231,8 +237,9 @@
         try {
             const key = method === 'passkey' ? (await passkey(access, undefined, account.credential)).key : value
             await reopen(await account.connect(method, key))
-        } catch {
-            error = account?.recognized ? 'Couldn’t open your library. Check your connection and try again.'
+        } catch (cause) {
+            error = cause instanceof Error && cause.name === 'PreviousEdits' ? cause.message
+                : account?.recognized ? 'Couldn’t open your library. Check your connection and try again.'
                 : method === 'passkey' ? 'Couldn’t use that passkey. Try again or use a code.'
                 : method === 'password' ? 'Couldn’t open your library. Check your Weft password and try again.'
                 : 'Couldn’t open your library. Check the code and try again.'
@@ -259,7 +266,8 @@
             }
             else opened.close()
         } catch (cause) {
-            error = (cause as { status?: number }).status === 423 ? 'Sync the missing notebooks on your tablet and try again.'
+            error = cause instanceof Error && cause.name === 'PreviousEdits' ? cause.message
+                : (cause as { status?: number }).status === 423 ? 'Sync the missing notebooks on your tablet and try again.'
                 : 'Couldn’t verify this key with the current account.'
         }
         finally { busy = false }

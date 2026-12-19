@@ -448,7 +448,9 @@
                 if (!issue) throw cause
                 // Keep the owner's editable copy in sync even when a guest
                 // change or a new audience projection cannot be accepted.
-                sharingIssue = issue === 'edit'
+                sharingIssue = (cause as { paper?: boolean })?.paper
+                    ? 'A guest edited an earlier page or PDF. Revoke the edit link in Branches → Share to keep those edits separate.'
+                    : issue === 'edit'
                     ? 'A public edit failed verification. Revoke the edit link in Branches → Share to keep it separate.'
                     : 'Sharing paused. Check this branch for unsupported pages or hidden layers.'
                 return branch

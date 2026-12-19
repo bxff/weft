@@ -1,5 +1,7 @@
 // Read-only import of the pre-log browser journal. Retain the old database
 // until the unlocked client has verified both the conversion and its upload.
+import type { Stream } from './stream'
+import { Vault } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export type OldRow = {
@@ -88,4 +90,78 @@ export async function readOldJournal(store: KeyValueStorage, relay: string, stre
         follow(id, 'stage')
     }
     return [...rows.values()]
+}
+
+export class PreviousEdits extends Error {
+    override name = 'PreviousEdits'
+    constructor(recover: boolean) {
+        super(recover
+            ? 'This browser still has older edits that need recovery. Keep this browser’s site data and contact support before continuing.'
+            : 'An older tab has unsynced edits. Save and close older tabs, then reconnect here and try again. Keep this browser’s site data.')
+    }
+}
+
+// A v2 tab can advance after the v3 import, even after a different device
+// rotates the library key. Read small pointers only. Old ciphertext stays
+// untouched, including after we have verified the exact tips on the relay.
+export async function previousEdits(root: Stream) {
+    const base = root.relay + '/api/encrypted/'
+    const store = root.store
+    const refs = new Map<string, Set<string>>()
+    const pointers: string[] = []
+    function add(library: string, id: string) {
+        if (!scope.test(library) || !digest.test(id)) throw new PreviousEdits(true)
+        if (!refs.has(library)) refs.set(library, new Set())
+        refs.get(library)!.add(id)
+    }
+    for (const name of await store.keys(base)) {
+        const [library, kind, id] = name.slice(base.length).split('/')
+        if (kind === 'pending') add(library!, id!)
+        if (kind === 'editor' || kind === 'draft') pointers.push(name)
+    }
+    pointers.push(...await store.keys('outbox/' + base))
+    function collect(value: Uint8Array | null, index: number) {
+        if (!value) throw new PreviousEdits(false)
+        const name = pointers[index]!
+        const library = name.slice(name.indexOf(base) + base.length).split('/')[0]!
+        for (const id of tips(value)) add(library, id)
+    }
+    if (pointers.length) {
+        if (store instanceof IdbStorage) await store.readBatch(pointers, collect)
+        else for (const [i, name] of pointers.entries()) collect(await store.get(name), i)
+    }
+    if (!refs.size) return
+    const marker = 'v3/' + root.scope + '/previousEdits'
+    const snapshot = Vault.id(new TextEncoder().encode(JSON.stringify(
+        [...refs.keys()].sort().map(scope => [scope, [...refs.get(scope)!].sort()]))))
+    const prior = await store.get(marker)
+    if (prior) {
+        const [anchor, verified] = decode(root.log.open_local('previousEdits', prior))
+        if (snapshot === verified && root.log.contains(anchor)) return
+    }
+
+    // A successfully published v2 editor can retain its last pointer. Those
+    // tips already occur in the old relay archive, even for a deferred book.
+    for (const [library, ids] of refs) {
+        await store.visit(base + library + '/entry/', null, (_, bytes) => {
+            ids.delete(decode(bytes).id)
+        })
+        if (!ids.size) refs.delete(library)
+    }
+    async function acknowledge() {
+        if (!root.anchor || !root.log.contains(root.anchor)) return
+        const bytes = new TextEncoder().encode(JSON.stringify([root.anchor, snapshot]))
+        await store.set(marker, root.log.seal_local('previousEdits', bytes))
+    }
+    if (!refs.size) {
+        // Closed v2 tabs often retain editor pointers to published work.
+        // Avoid scanning their entire journal again on each library open.
+        await acknowledge()
+        return
+    }
+    return {
+        scopes: refs,
+        missing: (stream: Stream) => [...refs.get(stream.scope) ?? []].some(id => !stream.confirmed(id)),
+        acknowledge,
+    }
 }

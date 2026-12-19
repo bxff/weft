@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
+import { Library, MemoryStorage } from './client'
 import { startCloud } from '../../apps/cloud/src/server'
 import { CloudStore } from '../../apps/cloud/src/store'
 import { verifiedFixture } from '../../apps/cloud/test/relay-fixture'
@@ -703,18 +704,57 @@ for (const condition of ['no pin', 'a refreshed profile', 'an older key', 'an in
 
 // Old Free kept this tablet's only copy, an empty local editor fork, and
 // a directory listing pinned to the original ciphertext hash (cfc14857).
+const previousDirectory = [
+    'AZv4nVTQGMPH6w8+Fkq7ka3Lq3McOQR0Ym5XDFFLhyo1oclqaPyMT7fY4lcmjGiop8JVHBXRmyjHFQYfmaNnMtpsYdfzibjAUJo2nNEkAk/5wBoQgnUNkZIxcrCjHa6UONNhC6dOhpqYxJa5XcdjGOA1ft8iW9YnJFvHF1CXs/sCjUmzFOewmQNO6LJCVzF29OkFWQ/5eRBWxL7zlBog4dzJ8rTuHabd58NqP4M/nKKS1EmBxTrmp0SCeI5j5tIBb9xIoPyO6Cp6MRAZLZ4NN1Bz1OYj4Y5M9yAtJqzM9X/kjjFjILU4OQey4AvzndQN2+/S1pYPll/eQujUz9TFdktnjA2/ITpq5YflA1aXrVkqv01Y7JpWbtTpkqBKttHAzTJw0RSWnNB1YfZcPkwRQLmIDC58nKTPenNpfweT6qi7hRU/rJodCarhPeOem68QzDIjFnOgqGGh0/z/qrCa8nME5zcK8T3la2coz42Uzr2yYM53/BHuBzXZlQEQu4pEZBtSPnzwIJ7JLPx9/a+Mty7HPznsyxoso9RC0RawOcC6IaTwQ5lvRDezt890ZFLxdnOmUwICywaSMhf1/gjIR6EquHvzst36mDCH5wkF3fB+XvrJuNKHrYgxzk85SrVuLIOSbU1+usVx0OTfs+Lde7TFzamC9sQnxtfUy91VjpSO+DxgUaNjneSsL+hNQy5edjs349ViS0yV4NctbJjdWaccb3hoR0tVE8WP1w3EnDjaMWAuJniDHQz9aXwCtdaFjNe2CeOkWGig8IkNcOIT0a/5zrhqFGof1CdTHePM6CecnW+ygz9i07yM1tJUv0ml5+R6iyMlWhj51iOtBxmwRm/3smlYJB2b9t3RTybBhL+pljRbbc5sRDFLxROH9Gbi8NXunVLbN4wlOfw8f5ENoljnOXaaIBDURFMtj6UM',
+    'AckF40l5schAQ+T/YLJRglSftU6668l6HqXbAjWDNAHV9A7cXxLaf+havvtS/2D0bWuJOUIJgubxU+cDqJ8AP1yhVWhQIRdp5jZraQi6V9oBa2wDbappyHZTPEAACsD/UfJt4rTWI9oflZA1/Qh1smo45wgrDX7nxV0i0Zv2sc3iM6OZUDsWkHlWVfx+3Q==',
+    'AZHOdDs2pyqY3MpfJlVWr7dxRHVWovJurv76TKzxBbDv8g11qv+Uzc0r3g7wd++7fi40MM6eHuqFd/w/fOeXHrsBZ9PDW81DF0dT2ROHDeC04G7FoWnUiem/PXnhcRWXnndhsW5Q3d3NG8I1vft0zm6gJbPLycNXjdiBooj24MmvteAay4gHKaky/fA3PmYgWnRMX4Bj4M3xePMiJJMUTfJYLFikJH+qE/lTr3gXyUE3id3+J3s9KMrFAyrwiMgCe1Ny4bh3VEx70mIV/a7As06AlmQJJetXDZIrcCX8z6pGuGLGR5OWGAXvqX2p6z3ZZXtjpWaEkl2LHKFjGr9gmA7oXVmy5QbNTXmyQDkUyp0f8E3updxyHVtCdIvQvv5EUkaURtGSbBE6SolaOH3KRZaFsEk8eWDq+FhORA8lAbPw2BGF4vZAihbJ70tJcVjIHF3180Z1Dj/jrBD5G0iKTNaWfPG+uWpvxDmAkf3Fe9k7Ac5osFt68SEeP1YH3ZO5GxmlCz69Om9nrDHURB3DifWCdXSHJ8IjWnhlqXcAemKRoGANYfkuKeO8LJbUEFTMeRzpmDYRnAuSuSuuu11Nk4uQYorknDj3pKR2QbeGaNSpWTviKboKnEMXmLVA7Gj6xHlw2WEchcf8a8a3vOhkNmEy0Zo1sJTrrucNmGra3qb9VzT6Bob7CAvacA==',
+    'AYFJmHmkCSmDk3PR6OoWW2oS63LQk73KPX+8goSD4D5mu0sdTf0/pZsEg1Qxq/sExD82XyCjjXQ8WEC3ONaduYRLdlPSmfcjdKIieiyZIJmJ0h5RZtLTUyhi2XKyvf2uwM2cd8rxtrQ='
+].map(s => Buffer.from(s, 'base64')) as [Buffer, Buffer, Buffer, Buffer]
+
+test('a late edit from an older browser tab is published once after conversion', () =>
+    trial(async ({ db, cloud, sync }) => {
+        const [initial, fork, listing] = previousDirectory
+        const library = '01'.repeat(16), directory = '03'.repeat(16), key = '04'.repeat(32)
+        const id = Vault.id(initial), revision = Vault.id(listing), late = Vault.id(fork)
+        const token = (await cloud.store.mintApiKey(user, 'conversion')).key
+        await db.sql`INSERT INTO legacy_ciphertext VALUES
+            (${user},${directory},1,${directory},'new',${revision},${listing}),
+            (${user},${library},1,${library},'new',${id},${initial})`
+        const local = new MemoryStorage()
+        const profile = JSON.stringify({ version: 2, library: directory, key, relay: sync.relay, revision })
+        const reopen = () => Library.recover(profile, sync.relay, async () => token, local, undefined, 'online',
+            { generation: 0, convert: true })
+        const url = sync.relay + '/api/encrypted/' + library
+        const inspect = async (expected: boolean) => {
+            const account = await reopen()
+            try {
+                const { book } = await account.open('00000000-1111-2222-3333-444444444444')
+                try {
+                    expect(book.hasRevision(id)).toBe(true)
+                    expect(book.hasRevision(late)).toBe(expected)
+                    expect(book.main.log.count()).toBe(expected ? 2 : 1)
+                } finally { book.close() }
+            } finally { account.close() }
+        }
+        await inspect(false)
+        await local.set(url + '/cursor', encode({ count: 1, last: id }))
+        await local.set(url + '/entry/0', encode({ id, branch: library, parent: 'new' }))
+        await local.set(url + '/' + id, initial)
+        await local.set(url + '/' + late, fork)
+        await local.set(url + '/editor', encode(late))
+        await local.set('outbox/' + url, encode(late))
+        await inspect(true)
+        await inspect(true)
+        expect(Vault.id((await local.get(url + '/' + late))!)).toBe(late)
+    }), 60_000)
+
 for (const [mode, title] of [
     ['cold', 'Free leaves a migrated cold notebook on the tablet until requested and tracks its next open'],
     ['offline', 'the first directory upgrade keeps recording pen and undo during a retained archive outage'],
     ['rotation', 'the migrated child keeps recording while awaiting its own retained key rotation'],
 ] as const) test(title, () =>
     trial(async ({ db, cloud, sync, tablet, peer, intercept }) => {
-        const [initial, fork, listing, enrollment] = [
-            'AZv4nVTQGMPH6w8+Fkq7ka3Lq3McOQR0Ym5XDFFLhyo1oclqaPyMT7fY4lcmjGiop8JVHBXRmyjHFQYfmaNnMtpsYdfzibjAUJo2nNEkAk/5wBoQgnUNkZIxcrCjHa6UONNhC6dOhpqYxJa5XcdjGOA1ft8iW9YnJFvHF1CXs/sCjUmzFOewmQNO6LJCVzF29OkFWQ/5eRBWxL7zlBog4dzJ8rTuHabd58NqP4M/nKKS1EmBxTrmp0SCeI5j5tIBb9xIoPyO6Cp6MRAZLZ4NN1Bz1OYj4Y5M9yAtJqzM9X/kjjFjILU4OQey4AvzndQN2+/S1pYPll/eQujUz9TFdktnjA2/ITpq5YflA1aXrVkqv01Y7JpWbtTpkqBKttHAzTJw0RSWnNB1YfZcPkwRQLmIDC58nKTPenNpfweT6qi7hRU/rJodCarhPeOem68QzDIjFnOgqGGh0/z/qrCa8nME5zcK8T3la2coz42Uzr2yYM53/BHuBzXZlQEQu4pEZBtSPnzwIJ7JLPx9/a+Mty7HPznsyxoso9RC0RawOcC6IaTwQ5lvRDezt890ZFLxdnOmUwICywaSMhf1/gjIR6EquHvzst36mDCH5wkF3fB+XvrJuNKHrYgxzk85SrVuLIOSbU1+usVx0OTfs+Lde7TFzamC9sQnxtfUy91VjpSO+DxgUaNjneSsL+hNQy5edjs349ViS0yV4NctbJjdWaccb3hoR0tVE8WP1w3EnDjaMWAuJniDHQz9aXwCtdaFjNe2CeOkWGig8IkNcOIT0a/5zrhqFGof1CdTHePM6CecnW+ygz9i07yM1tJUv0ml5+R6iyMlWhj51iOtBxmwRm/3smlYJB2b9t3RTybBhL+pljRbbc5sRDFLxROH9Gbi8NXunVLbN4wlOfw8f5ENoljnOXaaIBDURFMtj6UM',
-            'AckF40l5schAQ+T/YLJRglSftU6668l6HqXbAjWDNAHV9A7cXxLaf+havvtS/2D0bWuJOUIJgubxU+cDqJ8AP1yhVWhQIRdp5jZraQi6V9oBa2wDbappyHZTPEAACsD/UfJt4rTWI9oflZA1/Qh1smo45wgrDX7nxV0i0Zv2sc3iM6OZUDsWkHlWVfx+3Q==',
-            'AZHOdDs2pyqY3MpfJlVWr7dxRHVWovJurv76TKzxBbDv8g11qv+Uzc0r3g7wd++7fi40MM6eHuqFd/w/fOeXHrsBZ9PDW81DF0dT2ROHDeC04G7FoWnUiem/PXnhcRWXnndhsW5Q3d3NG8I1vft0zm6gJbPLycNXjdiBooj24MmvteAay4gHKaky/fA3PmYgWnRMX4Bj4M3xePMiJJMUTfJYLFikJH+qE/lTr3gXyUE3id3+J3s9KMrFAyrwiMgCe1Ny4bh3VEx70mIV/a7As06AlmQJJetXDZIrcCX8z6pGuGLGR5OWGAXvqX2p6z3ZZXtjpWaEkl2LHKFjGr9gmA7oXVmy5QbNTXmyQDkUyp0f8E3updxyHVtCdIvQvv5EUkaURtGSbBE6SolaOH3KRZaFsEk8eWDq+FhORA8lAbPw2BGF4vZAihbJ70tJcVjIHF3180Z1Dj/jrBD5G0iKTNaWfPG+uWpvxDmAkf3Fe9k7Ac5osFt68SEeP1YH3ZO5GxmlCz69Om9nrDHURB3DifWCdXSHJ8IjWnhlqXcAemKRoGANYfkuKeO8LJbUEFTMeRzpmDYRnAuSuSuuu11Nk4uQYorknDj3pKR2QbeGaNSpWTviKboKnEMXmLVA7Gj6xHlw2WEchcf8a8a3vOhkNmEy0Zo1sJTrrucNmGra3qb9VzT6Bob7CAvacA==',
-            'AYFJmHmkCSmDk3PR6OoWW2oS63LQk73KPX+8goSD4D5mu0sdTf0/pZsEg1Qxq/sExD82XyCjjXQ8WEC3ONaduYRLdlPSmfcjdKIieiyZIJmJ0h5RZtLTUyhi2XKyvf2uwM2cd8rxtrQ='
-        ].map(s => Buffer.from(s, 'base64')) as [Buffer, Buffer, Buffer, Buffer]
+        const [initial, fork, listing, enrollment] = previousDirectory
         const hash = (data: Buffer) => Bun.SHA256.hash(data, 'hex')
         const anchor = hash(initial), rotation = mode === 'rotation'
         let from = hash(listing), childKey = '02'.repeat(32)

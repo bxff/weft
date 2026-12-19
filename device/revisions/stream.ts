@@ -451,13 +451,13 @@ export class Stream {
         })
     }
 
-    async originals(signal?: AbortSignal) {
+    async originals(signal?: AbortSignal, allowNetwork = true) {
         if (!this.log.reduced()) return
-        return this.guard(() => this.expand(signal))
+        return this.guard(() => this.expand(signal, allowNetwork))
     }
 
     // The caller already holds the stream guard.
-    private async expand(signal?: AbortSignal) {
+    private async expand(signal?: AbortSignal, allowNetwork = true) {
         if (!this.log.reduced()) return
         // Keep the displayed history intact until every signed original
         // is available. An empty cache must not resume this checkpoint again.
@@ -465,8 +465,10 @@ export class Stream {
         try {
             const before = await this.store.get(this.epochKey)
             await original.replay()
-            if (missing(this.have, original.have).length)
+            if (missing(this.have, original.have).length) {
+                if (!allowNetwork) throw Error('Reconnect to open this document')
                 await original.fetchPages(await original.inventory(signal), signal)
+            }
             // Another tab or this editor could have saved during the fetch.
             // restore_pins checks complete signed coverage again at swap.
             if (!sameBytes(before, await this.store.get(this.epochKey))) await original.replay()

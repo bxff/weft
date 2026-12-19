@@ -4,6 +4,12 @@ impl Log {
     /// Derive editable label/shape consequences from the same native page
     /// the user edited. Never infer an erasure from a missing raw record.
     pub(super) fn follow_lines(&self, batch: &mut Batch, observed: &[Have]) -> R<()> {
+        // An import receipt records that we have the archived draft. Its
+        // bindings are absent from the Main page the editor actually saw.
+        let main = (!self.archived.is_empty())
+            .then(|| missing(observed, &self.archived))
+            .transpose()?;
+        let observed = main.as_deref().unwrap_or(observed);
         let mut shapes = vec![];
         for (key, (prior, next)) in &batch.entries {
             let (Some(page), Some(before), Some(after)) = (key.strip_suffix("/ink"), prior, next)

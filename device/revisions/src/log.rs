@@ -77,7 +77,8 @@ pub struct Batch {
     force: BTreeSet<String>,
     staged: Objects,
     observed_clock: Clock,
-    owner: Option<[u8; 32]>,
+    // Kept only while preparing a signed projection.
+    owner: Option<([u8; 32], [u8; 32])>,
     legacy: Vec<String>,
     pub(crate) named_draft: Option<String>,
     // A physical view may keep an older catalogue while a new page waits
@@ -85,6 +86,7 @@ pub struct Batch {
     pub(crate) reading_basis: Option<Vec<u8>>,
     migration: Option<([u8; 32], [u8; 32])>,
     inherited: Vec<Contribution>,
+    layout_authors: Option<fields::Updates>,
     intent: Option<Intent>,
     fork: Option<Fork>,
 }
@@ -487,6 +489,24 @@ impl Log {
                 edits.insert(key, change);
             }
         }
+        if let Some(authors) = changes.layout_authors {
+            if !authors.empty()
+                && changes
+                    .inherited
+                    .iter()
+                    .any(|c| c.edits.contains_key("content"))
+            {
+                // Slot declarations belong to this new publication. Do not
+                // mutate a signed assignment under its original identity.
+                match edits.get_mut("content") {
+                    Some(Change::Fields(f)) => f.use_authors(&authors),
+                    None => {
+                        edits.insert("content".into(), Change::Fields(authors));
+                    }
+                    _ => return Err(UNREADABLE),
+                }
+            }
+        }
         if skip_empty
             && edits.is_empty()
             && changes.legacy.is_empty()
@@ -494,6 +514,15 @@ impl Log {
             && changes.fork.is_none()
         {
             return Ok(None);
+        }
+        if let Some((key, removals)) = changes.owner {
+            changes.intent = Some(Intent::Request(guest::observation(
+                &key,
+                &removals,
+                &self.scope(),
+                &who,
+                seq,
+            )));
         }
         let mut body = Body {
             rules: RULES,
@@ -508,7 +537,7 @@ impl Log {
         let data = wire::encode(&body)?;
         let digest = body.digest(&data)?;
         let origin = match changes.owner {
-            Some(key) if kind == "project" => {
+            Some((key, _)) if kind == "project" => {
                 Some(branch::attest(&key, &self.scope(), &who, seq, &digest))
             }
             Some(_) => return Err(INVALID),
@@ -835,8 +864,13 @@ impl Log {
             // offline photos belong to it, even if their files didn't change.
             let pages: BTreeSet<_> = keys.iter().filter_map(|k| k.strip_suffix("/ink")).collect();
             if !pages.is_empty() {
-                cache
-                    .retain(|name, _| name.split_once('/').is_none_or(|(p, _)| !pages.contains(p)));
+                self.page_order.take();
+                cache.remove("content");
+                cache.remove("metadata");
+                cache.retain(|name, _| {
+                    name.split_once('/')
+                        .is_none_or(|(p, _)| !pages.contains(p.strip_prefix("page-").unwrap_or(p)))
+                });
             }
         }
         for key in keys {

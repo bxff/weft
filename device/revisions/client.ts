@@ -14,6 +14,7 @@ import { Stream, origin, json, post, randomKey, RelayUnavailable, TabletRequired
 import type { Allocation, Save, Sealed } from './browser'
 import type { ShareKey, BranchKey, BranchLog } from './branches'
 import type { OpenOptions } from './convert'
+import { previousEdits, PreviousEdits } from './browser-import'
 
 export { init, EditSet, EditSet as Changes, IdbStorage, MemoryStorage, TabletRequired, RelayUnavailable }
 export type NotebookKey = { relay: string; library: string; key: string }
@@ -787,30 +788,51 @@ export class Library {
                 }
             }
             root = await Notebook.open(key, token, store, signal, mode, options)
+            const local = await previousEdits(root.main)
             const needsUpgrade = options.convert ?? (!root.hasRevision(revision) && mode !== 'local')
-            const migration = needsUpgrade && import.meta.env?.WEFT_LEGACY_IMPORT !== '0' && await import('./convert')
-            if (migration && !await migration.converted(root.main, 'allConverted')) {
+            const firstImport = root.generation === 0 && needsUpgrade
+            const migration = (firstImport || !!local && mode !== 'local') &&
+                import.meta.env?.WEFT_LEGACY_IMPORT !== '0' && await import('./convert')
+            const full = firstImport && migration && !await migration.converted(root.main, 'allConverted')
+            if (full || local) {
+                const retry = () => new PreviousEdits(mode !== 'local' && !migration)
+                const verify = async (stream: Stream, anchor: string, required: boolean) => {
+                    const missing = local?.missing(stream)
+                    if (!required && !missing) return
+                    if (!migration || mode === 'local' && missing) throw retry()
+                    const pending = await migration.convert(stream, anchor, mode === 'local')
+                    if (local?.missing(stream)) throw retry()
+                    return pending
+                }
                 options.progress?.({phase:'checking',checked:0,total:0})
-                const pending = await migration.convert(root.main, revision, mode === 'local')
+                const pending = await verify(root.main, revision, full)
                 const directory = await Library.#read(root, library, revision, proof)
-                const books = directory.entries.flatMap(e => e.book ? [e.book] : [])
+                const books = directory.entries.flatMap(e => e.book && (full || local?.scopes.has(e.book.library)) ? [e.book] : [])
+                if (local) {
+                    const known = new Set([library, ...books.map(b => b.library)])
+                    for (const scope of local.scopes.keys()) if (!known.has(scope)) throw new PreviousEdits(true)
+                }
                 const total = books.length
                 let checked = 0
                 options.progress?.({phase:'sending',checked,total})
                 for (const entry of books) {
                     signal?.throwIfAborted()
-                    if (!pending.has(entry.library)) {
+                    if (!pending?.has(entry.library)) {
                         const child = await Notebook.open({ ...entry, relay }, token, store, signal, mode,
                             { generation: root.generation })
                         try {
-                            if (!await migration.converted(child.main)) await migration.convert(child.main, entry.revision, mode === 'local')
+                            await verify(child.main, entry.revision, !!full && !!migration && !await migration.converted(child.main))
                             if (!child.coversProof(proof) || !child.hasRevision(entry.revision))
                                 throw Error('Could not verify the converted notebook')
                         } finally { child.close() }
-                    }
+                    } else if (local?.scopes.has(entry.library)) throw retry()
                     options.progress?.({phase:'sending',checked:++checked,total})
                 }
-                await migration.markConverted(root.main, root.anchor, 'allConverted')
+                await local?.acknowledge()
+                // Re-read after conversion. No old pointer that changed during
+                // import can be counted as part of the verified snapshot.
+                if (await previousEdits(root.main)) throw retry()
+                if (migration && full) await migration.markConverted(root.main, root.anchor, 'allConverted')
                 options.progress?.({phase:'complete',checked,total})
             }
             const snapshot = await Library.#read(root, library, revision, proof)
@@ -1764,6 +1786,9 @@ export class Library {
         await transfer?.report(prepared)
         let sent = false, busy = false
         const submit = async () => {
+            // The v2 editor shares this key-change lock. Catch a late save
+            // before the old key is retired, even after a successful import.
+            if (await previousEdits(root.main)) throw new PreviousEdits(false)
             const pending = new Set(await LocalLog.pendingStreams(store))
             if (expected.some(e => pending.has(e.stream))) throw Error('Sync pending edits before changing keys')
             check()
@@ -2172,7 +2197,9 @@ export class Notebook {
                     catch(error) { if(!(error instanceof RelayUnavailable) || !stream.log.count()) throw error }
                 }
                 if(!shared && stream.log.count()){
-                    if(!local) await this.main.originals()
+                    // A checkpoint can cover the entire local history. Link
+                    // the draft to its exact originals even when offline.
+                    await this.main.originals(undefined,!local)
                     try {stream.log.link(this.main.log)}
                     catch(error) {
                         if(local) throw Error('Open this branch online first',{cause:error})
@@ -2524,7 +2551,7 @@ export class Notebook {
             const tip=stream.version()
             return {revision:tip,text:await this.text(tip,page)}
         }
-        if(!this.hasRevision(revision)) throw stale
+        if(!this.hasRevision(revision) || !stream.log.can_merge_page(revision,page)) throw stale
         const base=await this.nativePage(revision,page)
         const current=await this.nativePage(live,page)
         if(!samePaper(base.source,current.source)) throw stale
@@ -2598,8 +2625,10 @@ export class Notebook {
         for(const revision of new Set([...held, ...stream.log.separate()])){
             const order=await this.pages(revision)
             const changed=stream.log.changed(revision)
-            const affected = (id: string) => changed.some(key => key.startsWith(id + '/') &&
-                (pendingKeys.has(key) || stream.log.separate_page(revision,id)))
+            const affected = (id: string) => changed.some(key =>
+                key.startsWith(id + '/') && pendingKeys.has(key) ||
+                (key.startsWith(id + '/') || key === pageNameKey(id) || key === 'content' && changed.length === 1) &&
+                stream.log.separate_page(revision,id))
             if (affected(page)) separate.push(revision)
             order.forEach((id,i)=>{
                 if(!pages.has(id) && affected(id))
@@ -2828,6 +2857,7 @@ export class Notebook {
     renamePage(parent: string, page: string, name: string) {
         return this.edit(async () => {
             this.requireParent(parent, true)
+            if (!this.active.log.can_merge_page(parent, page)) throw Error('Page changed')
             const changes = await this.pageRename(parent, page, name)
             return changes ? this.recordEdit(parent, changes) : parent
         })
@@ -2842,6 +2872,7 @@ export class Notebook {
     setTemplate(parent: string, page: string, name: string) {
         return this.edit(async () => {
             this.requireParent(parent, true)
+            if (!this.active.log.can_merge_page(parent, page)) throw Error('Page changed')
             const before = await this.contents(parent)
             const after = set_template(before, page, name, await this.active.cache.author())
             if (sameBytes(before, after)) return parent
@@ -2859,6 +2890,7 @@ export class Notebook {
         const before = await this.read(parent, 'content')
         if (!before) throw Error('Reopen the notebook before moving pages')
         this.requireParent(parent)
+        if (!this.active.log.can_merge_order(parent)) throw Error('Page changed')
         const actor = await this.active.cache.author()
         const add = change && 'add' in change ? change.add : undefined
         const retire = change && 'retire' in change ? change.retire : undefined

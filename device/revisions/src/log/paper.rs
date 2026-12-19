@@ -81,7 +81,11 @@ impl Log {
     // page or redirect it to another sheet without replacing the PDF at all.
     // Only simultaneous edits are at risk. An observed mark was already
     // part of the layout chosen by the device that changed it.
-    fn other_sheets(&self, have: Option<&[Have]>) -> R<BTreeMap<String, Vec<Have>>> {
+    fn other_sheets(
+        &self,
+        have: Option<&[Have]>,
+        held: &BTreeMap<Rank, BTreeSet<String>>,
+    ) -> R<BTreeMap<String, Vec<Have>>> {
         let mut hidden = BTreeMap::<String, Vec<Have>>::new();
         let Some(path) = self.paths.get("content").filter(|p| p.len() > 1) else {
             return Ok(hidden);
@@ -99,6 +103,9 @@ impl Log {
             );
         }
         for boundary in candidates {
+            if held.contains_key(boundary) {
+                continue;
+            }
             let prior = &self.timeline.get(boundary).ok_or(MISSING)?.seen;
             if !path.values().any(|v| v.visible(Some(prior))) {
                 continue;
@@ -198,9 +205,11 @@ impl Log {
                 return Ok(cached.clone());
             }
         }
+        let layout = self.held_layout(have)?;
         let mut scope = Scope {
             files: self.other_paper(have)?,
-            sheets: self.other_sheets(have)?,
+            sheets: self.other_sheets(have, &layout)?,
+            layout,
             ..Default::default()
         };
         // A deleted ink file ends the page's lifetime even when a later
@@ -291,6 +300,62 @@ impl Log {
         Ok(scope)
     }
 
+    pub fn can_merge_page(&self, version: &str, page: &str) -> R<bool> {
+        self.same_pages(version, Some(page))
+    }
+
+    pub fn can_merge_order(&self, version: &str) -> R<bool> {
+        self.same_pages(version, None)
+    }
+
+    // A text rebase and layout decisions depend on the page the editor saw.
+    // Check intervening retirements even when both endpoints have the same
+    // UUID and paper, or a checkpoint collapsed the ink.
+    fn same_pages(&self, version: &str, page: Option<&str>) -> R<bool> {
+        if self.receipt(version).is_ok_and(|r| r.named_draft.is_some()) {
+            return Ok(false);
+        }
+        let Some(observed) = self.selected(version)? else {
+            return Ok(true);
+        };
+        let affected = |id: &str| page.is_none_or(|p| p == id);
+        for at in self.removals.iter().filter(|at| !at.in_set(&observed)) {
+            let removed = &self.timeline.get(at).ok_or(MISSING)?.removed;
+            if removed
+                .iter()
+                .any(|f| f.strip_suffix("/ink").is_some_and(affected))
+            {
+                return Ok(false);
+            }
+        }
+        let Some(path) = self.paths.get("content") else {
+            return Ok(true);
+        };
+        for value in path.values().filter(|v| v.visible(None)) {
+            if matches!(&value.data, Change::Fields(f) if !f.changes_sheet()) {
+                continue;
+            }
+            for at in &value.publications {
+                if at.in_set(&observed) || at.in_set(&self.archived) {
+                    continue;
+                }
+                let mut seen =
+                    missing(&self.timeline.get(at).ok_or(MISSING)?.seen, &self.archived)?;
+                let Some(old) = self.sheets(Some(&seen))? else {
+                    continue;
+                };
+                inventory::add(&mut seen, &at.writer, at.seq);
+                let new = self.sheets(Some(&seen))?;
+                if old.iter().any(|(id, sheet)| {
+                    affected(id) && new.as_ref().and_then(|s| s.get(id)) != Some(sheet)
+                }) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     pub fn separate_page(&self, id: &str, page: &str) -> R<bool> {
         let rank = self.ids.get(id).ok_or(MISSING)?;
         Ok(self.paper_scope(None)?.hides(page, rank))
@@ -298,18 +363,19 @@ impl Log {
 
     pub fn separate(&self) -> R<Vec<String>> {
         let scope = self.paper_scope(None)?;
-        if scope.common.is_none() && scope.visible.is_empty() {
+        if scope.common.is_none() && scope.visible.is_empty() && scope.layout.is_empty() {
             return Ok(vec![]);
         }
         Ok(self
             .timeline
             .iter()
             .filter(|(rank, entry)| {
-                entry
-                    .changed
-                    .iter()
-                    .filter_map(|k| annotation(k))
-                    .any(|page| scope.hides(page, rank))
+                scope.layout.contains_key(*rank)
+                    || entry
+                        .changed
+                        .iter()
+                        .filter_map(|k| annotation(k))
+                        .any(|page| scope.hides(page, rank))
             })
             .map(|(_, receipt)| receipt.id.clone())
             .collect())
@@ -325,7 +391,12 @@ enum Paper {
 type Sheets = BTreeMap<String, Paper>;
 
 fn annotation(key: &str) -> Option<&str> {
-    let (id, _) = key.split_once('/')?;
+    let (id, file) = key.split_once('/')?;
+    let id = if file == "name" {
+        id.strip_prefix("page-").unwrap_or(id)
+    } else {
+        id
+    };
     crate::catalogue::uuid(id).then_some(id)
 }
 
@@ -334,6 +405,7 @@ fn annotation(key: &str) -> Option<&str> {
 #[derive(Default)]
 pub(super) struct Scope {
     pub(super) expand: BTreeSet<String>,
+    pub(super) layout: BTreeMap<Rank, BTreeSet<String>>,
     files: Vec<Have>,
     sheets: BTreeMap<String, Vec<Have>>,
     common: Option<Vec<Have>>,
@@ -342,7 +414,12 @@ pub(super) struct Scope {
 
 impl Scope {
     pub(super) fn hides(&self, page: &str, rank: &Rank) -> bool {
-        rank.in_set(&self.files) || self.sheets.get(page).is_some_and(|s| rank.in_set(s))
+        rank.in_set(&self.files)
+            || self.sheets.get(page).is_some_and(|s| rank.in_set(s))
+            || self
+                .layout
+                .get(rank)
+                .is_some_and(|pages| pages.contains(page))
     }
     pub(super) fn for_key(&self, name: &str) -> Option<&[Have]> {
         let id = annotation(name)?;

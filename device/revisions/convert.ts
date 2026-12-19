@@ -58,14 +58,23 @@ async function legacy(stream: Stream, input: PreviousLog) {
 // Each notebook is independent. An acknowledged conversion is checked
 // against the local signed receipt, so the whole sequence is retryable.
 export async function convert(stream: Stream, anchor: string, offline = false) {
-    const input = new PreviousLog(stream.vault)
+    const generation = stream.generation
+    if (generation && offline) throw Error('Reconnect to verify the earlier library keys')
+    if (generation) await stream.originals()
+    const input = generation ? PreviousLog.resume(stream.log, generation, JSON.stringify(
+        (await stream.cache.saved()).filter(row => row.generation < generation)
+            .map(row => [row.generation, row.writer, row.seq]),
+    )) : new PreviousLog(stream.vault)
     try {
         const local: OldRow[] = await readOldJournal(stream.store, stream.relay, stream.scope,
             (id, bytes) => input.route(id, bytes))
         const { seen, pending } = offline ? { seen: new Set<string>(), pending: new Set<string>() } :
             await legacy(stream, input)
+        // Only actual offline saves may extend an already rotated log.
+        if (generation && [...seen].some(id => !stream.confirmed(id))) throw Error('Missing pre-rotation receipt')
         for (const { id, sealed, branch, parent, pending: unsent } of local) {
             if (seen.has(id)) continue
+            if (generation && !unsent && !stream.confirmed(id)) throw Error('Missing pre-rotation receipt')
             if (!sealed) throw Error('An earlier save must be downloaded before converting this notebook')
             input.ingest(id, sealed, branch, parent, !unsent)
             seen.add(id)
@@ -100,7 +109,9 @@ export async function convert(stream: Stream, anchor: string, offline = false) {
                 }
                 commitments.push(save.commitment)
             }
-            if (!check.contains(anchor) || check.held()) throw Error('Incomplete notebook history')
+            if (!(check.contains(anchor) || generation && stream.confirmed(anchor)) || check.held()) {
+                throw Error('Incomplete notebook history')
+            }
         } finally { check.free() }
         await stream.send(uploads)
         await stream.pull()

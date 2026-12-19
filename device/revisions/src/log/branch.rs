@@ -124,7 +124,14 @@ impl Log {
                     at.clone(),
                     Located {
                         publications: BTreeSet::new(),
-                        data: entry.data.clone(),
+                        data: match &entry.data {
+                            Change::Fields(f)
+                                if name == "content" && visible.layout.contains_key(at) =>
+                            {
+                                Change::Fields(f.authors_only())
+                            }
+                            _ => entry.data.clone(),
+                        },
                         archive: false,
                     },
                 );
@@ -157,7 +164,7 @@ impl Log {
                 .filter(|key| key.ends_with("/overlay"))
                 .cloned(),
         );
-        batch.owner = Some(self.vault.keys[0].check)
+        batch.owner = Some((self.vault.keys[0].check, self.removal_digest()))
     }
 
     pub(super) fn projected_by(&self, source: &Self, at: &Rank) -> bool {
@@ -174,6 +181,20 @@ impl Log {
                         )
                 })
         })
+    }
+
+    fn inclusion_scope(
+        &self,
+        source: &Self,
+        have: &[Have],
+        guest: bool,
+    ) -> R<(Vec<Have>, std::sync::Arc<paper::Scope>)> {
+        let domain = missing(have, &source.archived)?;
+        if guest {
+            return Ok((guest::matching(self, source, &domain)?, Default::default()));
+        }
+        let visible = source.paper_scope(Some(&domain))?;
+        Ok((domain, visible))
     }
 
     /// Collect the smallest independent set of edits needed to update the
@@ -211,15 +232,45 @@ impl Log {
         };
         let mut forwarded: BTreeMap<Rank, Contribution> = BTreeMap::new();
         let mut staged = Objects::new();
-        let domain = missing(&have, &source.archived)?;
-        let visible = source.paper_scope(Some(&domain))?;
+        let (domain, visible) = self.inclusion_scope(source, &have, guest)?;
         for (name, path) in &source.paths {
             let selection = visible.for_key(name).unwrap_or(&domain);
             for (at, v) in path {
-                if v.archive || !v.visible(Some(selection)) || v.publications.is_empty() {
+                if v.archive || v.publications.is_empty() || at.stream == self.scope() {
                     continue;
                 }
-                if at.stream == self.scope() {
+                if !v.visible(Some(selection)) {
+                    // This fork may have inherited the old marks before a
+                    // late retirement separated them on the source. Omitting
+                    // them now does not retract that earlier publication.
+                    if v.visible(Some(&domain))
+                        && self.paths.get(name).is_some_and(|p| p.contains_key(at))
+                    {
+                        return Err("Review the previously published page layout");
+                    }
+                    continue;
+                }
+                if name == "content" && visible.layout.contains_key(at) {
+                    let Change::Fields(f) = &v.data else {
+                        return Err(INVALID);
+                    };
+                    if guest {
+                        return Err(INVALID);
+                    }
+                    // An earlier review may already have published this
+                    // decision. Do not turn a new layout into its consent.
+                    if self
+                        .paths
+                        .get(name)
+                        .and_then(|p| p.get(at))
+                        .is_some_and(|v| v.data == Change::Fields(f.clone()))
+                    {
+                        return Err("Review the previously published page layout");
+                    }
+                    match &mut batch.layout_authors {
+                        Some(known) => known.use_authors(f),
+                        None => batch.layout_authors = Some(f.authors_only()),
+                    }
                     continue;
                 }
                 let identity = (at.stream.clone(), at.writer.clone(), at.seq);
@@ -252,7 +303,7 @@ impl Log {
                         ("ink", Change::Native(_))
                         | ("overlay", Change::Shapes(_) | Change::Remove) => (),
                         (_, Change::File(_)) if crate::catalogue::valid_asset_filename(file) => {
-                            let raw = source.read(version, name, &mut fetch)?.ok_or(INVALID)?;
+                            let raw = source.read(&receipt.id, name, &mut fetch)?.ok_or(INVALID)?;
                             if !crate::catalogue::valid_image(file, &raw) {
                                 return Err(INVALID);
                             }
@@ -306,8 +357,7 @@ impl Log {
     pub fn forwarded(&self, source: &Self, version: &str, guest: bool) -> R<Vec<String>> {
         let have = source.selection(version)?;
         let mut ids = BTreeSet::new();
-        let domain = missing(&have, &source.archived)?;
-        let visible = source.paper_scope(Some(&domain))?;
+        let (domain, visible) = self.inclusion_scope(source, &have, guest)?;
         for (name, path) in &source.paths {
             let selection = visible.for_key(name).unwrap_or(&domain);
             if !shareable(name) {

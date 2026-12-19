@@ -171,6 +171,22 @@ test('keeping an edited page over a removal preserves the original order and ink
     }), 40_000)
 
 for (const action of ['merge', 'update'] as const) {
+    for (const retiredOn of ['branch','main']) {
+        test(action + ' checks marks against a reused page ID on ' + retiredOn, () =>
+            fixture(async ({ main, branches, active }) => {
+                await branches.create('Earlier sheet')
+                const retiring = retiredOn === 'main' ? main : active()
+                const writer = retiredOn === 'main' ? active() : main
+                await retiring.commit(new Map([[ink,null]]))
+                await retiring.commit(new Map([[ink,RmDocument.empty(page).serialize()]]))
+                await writer.commit(await next(writer,42))
+                const review = await branches.review(action)
+                expect(review.pages.find(v => v.id === page)?.differentPaper).toBeTrue()
+                await expect(branches.apply(review,new Map())).rejects.toThrow('Check annotations')
+                await branches.apply(review,new Map(),new Set([page]))
+            }), 40_000)
+    }
+
     test(action + ' needs explicit confirmation before placing incoming marks over a changed PDF', () =>
         fixture(async ({ main, branches, active }) => {
             const [, content] = JSON.parse(decode(new_catalogue(encode({

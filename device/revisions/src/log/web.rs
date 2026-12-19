@@ -312,6 +312,15 @@ impl ClientLog {
     pub fn separate(&self) -> R<Vec<String>> {
         self.0.separate()
     }
+    pub fn same_page_lifetime(&self, peer: &ClientLog, page: &str) -> R<bool> {
+        Ok(self.0.retirements(page)? == peer.0.retirements(page)?)
+    }
+    pub fn can_merge_page(&self, version: &str, page: &str) -> R<bool> {
+        self.0.can_merge_page(version, page)
+    }
+    pub fn can_merge_order(&self, version: &str) -> R<bool> {
+        self.0.can_merge_order(version)
+    }
     pub fn separate_page(&self, id: &str, page: &str) -> R<bool> {
         self.0.separate_page(id, page)
     }
@@ -482,6 +491,9 @@ impl ClientLog {
     pub fn projection(&self, batch: &mut EditSet) {
         self.0.mark_projection(&mut batch.0)
     }
+    pub fn current_projection(&self, shared: &ClientLog) -> bool {
+        self.0.current_projection(&shared.0, &shared.0.index.have)
+    }
     pub fn already_restored(&self, current: &str, v: &str, page: &str) -> R<bool> {
         self.0.already_restored(current, v, page)
     }
@@ -548,6 +560,17 @@ impl PreviousLog {
             VecDeque::new(),
         ))
     }
+    pub fn resume(log: &ClientLog, generation: u32, receipts: &str) -> R<Self> {
+        require_import()?;
+        Ok(Self(
+            Some(crate::legacy::Importer::resumed(
+                &log.0,
+                generation,
+                parse(receipts)?,
+            )?),
+            VecDeque::new(),
+        ))
+    }
     pub fn route(&self, id: &str, sealed: &[u8]) -> R<Vec<String>> {
         require_import()?;
         self.0.as_ref().ok_or(INVALID)?.route(id, sealed)
@@ -561,10 +584,12 @@ impl PreviousLog {
         confirmed: bool,
     ) -> R<()> {
         require_import()?;
-        self.0
-            .as_mut()
-            .ok_or(INVALID)?
-            .ingest_routed(id, bytes, branch, parent, confirmed)
+        let input = self.0.as_mut().ok_or(INVALID)?;
+        if confirmed {
+            input.ingest_routed(id, bytes, branch, parent, true)
+        } else {
+            input.queued(id, bytes, branch, parent)
+        }
     }
     pub fn convert(&mut self, generation: u32) -> R<()> {
         require_import()?;
