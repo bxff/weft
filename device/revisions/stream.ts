@@ -575,19 +575,31 @@ export class Stream {
     // The reservation and the outbox live in one IndexedDB write. The
     // callback can run twice when storage has to make room, so it must not
     // mutate cached editor state or the WASM log.
-    async append(build: (a: Allocation) => Tx, kind = 'edit', basis = this.version(), active?: () => boolean) {
+    private allocate(build: (a: Allocation) => Tx, kind: string, basis: string,
+        delivery: 'outbox' | 'conditional', active?: () => boolean) {
         if (this.connection.guest === 'view') throw Error('Read-only link')
-        const sealed = await this.cache.append(a => {
+        return this.cache.append(a => {
             const { batch, ...report } = build(a)
             const outgoing = this.log.prepare(string({ ...a, generation: this.generation, now: Date.now(), kind }), batch, basis)
             return { ...unpack(outgoing), ...report }
-        }, () => !this.signal.aborted && (!active || active()))
+        }, () => !this.signal.aborted && (!active || active()), delivery)
+    }
+
+    async append(build: (a: Allocation) => Tx, kind = 'edit', basis = this.version(), active?: () => boolean) {
+        const sealed = await this.allocate(build, kind, basis, 'outbox', active)
         await this.accept(sealed.save, sealed.objects)
         return sealed.save.commitment
     }
 
-    // A guarded review has exactly one conditional submission. Never let
-    // an ordinary background retry apply an expired approval.
+    // Reserve a real writer slot only for a proposal we will submit. The
+    // callback may run twice. WASM takes ownership of the batch each time.
+    async propose(input: EditSet | ((a: Allocation) => Tx), kind: string, basis = this.version()) {
+        if (typeof input === 'function') return this.allocate(input, kind, basis, 'conditional')
+        try { return await this.allocate(() => ({ batch: input.copy() }), kind, basis, 'conditional') }
+        finally { input.free() }
+    }
+
+    // Previews and one-off initialization have no durable writer to advance.
     prepare(batch: EditSet, kind: string, from = this.version(), generation = this.generation) {
         if (this.connection.guest === 'view') throw Error('Read-only link')
         return unpack(this.log.prepare(string({
@@ -609,7 +621,7 @@ export class Stream {
         const { from = this.version(), kind = 'edit', guard } = options
         const make = await this.edits(updates, from)
         if (guard) {
-            const prepared = this.prepare(make(), kind, from)
+            const prepared = await this.propose(make(), kind, from)
             await this.guarded(prepared, guard)
             return prepared.save.commitment
         }
@@ -652,7 +664,7 @@ export class Stream {
         let auxiliary: Sealed | undefined
         if (more && finalize) {
             const batch = await more.edits(new Map([[finalize.key, finalize.value]]))
-            auxiliary = more.prepare(batch(), 'branch')
+            auxiliary = await more.propose(batch(), 'branch')
             await more.stage(auxiliary)
         }
         await this.stage(proposal)

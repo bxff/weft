@@ -71,6 +71,12 @@ export interface KeyValueStorage {
 export class MemoryStorage implements KeyValueStorage {
     private map = new Map<string, Uint8Array>()
 
+    /** Remove transient data between short-lived requests in a single turn. */
+    retain(keep: (key: string) => boolean, unless: (key: string) => boolean): void {
+        for (const key of this.map.keys()) if (unless(key)) return
+        for (const key of this.map.keys()) if (!keep(key)) this.map.delete(key)
+    }
+
     async get(key: string): Promise<Uint8Array | null> {
         const v = this.map.get(key)
         return v ? v.slice() : null

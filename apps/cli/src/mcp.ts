@@ -8,7 +8,7 @@ import { brushGuide, InputError } from './planner'
 import { changes, edits, name, ops } from './ink'
 import { describeStroke, render, scene, viewport } from './scene'
 import { version } from '../package.json'
-import { apiAccess, init, MemoryStorage, type Library, type Notebook } from '../../../device/revisions/client'
+import { apiAccess, init, ScriptSession, type Library, type Notebook } from '../../../device/revisions/client'
 import { readSecret } from '../../../device/revisions/examples/key-file'
 import { MAX_TEXT_UNITS, PageTextError, parseTextPage } from '../../../packages/sync-engine/src/page-text'
 
@@ -47,6 +47,9 @@ function defineTool<P extends S.Codec<unknown>>(name: string, description: strin
 }
 
 function registry(write: boolean, persistent: boolean, scope: string | undefined, access?: ReturnType<typeof apiAccess>) {
+    // One process represents one client. Reopen permissions on every call
+    // while retaining that client's encrypted writer and native counters.
+    const session = new ScriptSession()
     const tools: ReturnType<typeof defineTool<S.Codec<unknown>>>[] = []
     tools.push(defineTool('get_brushes', 'Native pen inputs, supported controls, colors and limits. Consult before drawing.',
         Tool.EmptyParams, false, async () => brushGuide))
@@ -55,9 +58,13 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
         if (mutation && !write) return
         tools.push(defineTool(name, description, S.Struct(fields), mutation, async (input, signal) => {
             if (!access) throw new InputError('Missing API key.')
-            const lib = await access(new MemoryStorage(), signal)
-            try { return await handle(lib, input) }
-            finally { lib.close() }
+            const document = input && typeof input === 'object' && 'document' in input && typeof input.document === 'string'
+                ? input.document : name === 'create_notebook' ? 'new' : ''
+            return session.use(document, async store => {
+                const lib = await access(store, signal)
+                try { return await handle(lib, input) }
+                finally { lib.close() }
+            })
         }))
     }
 

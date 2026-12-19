@@ -200,6 +200,8 @@ The CLI lays out plain labels using the bundled fonts and rejects missing glyphs
 
 ## Run the same batch in a shell
 
+For repeated edits, keep `weft mcp --write` running or reuse an SDK client. Each `weft tool --write` process starts a new writer, so a script that starts one process per stroke can exhaust the notebook’s writer limit.
+
 Save the full example under Draw a stroke as `edit.json`. Separate CLI invocations share no preview state. Review the PNG and warnings before sending the same file to `apply_ops`.
 
 ```sh

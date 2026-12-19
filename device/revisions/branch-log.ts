@@ -53,7 +53,7 @@ async function receive(shared: Stream, branch: Stream) {
         batch.free()
         return
     }
-    const proposal = branch.prepare(batch, 'guest', local.version)
+    const proposal = await branch.propose(batch, 'guest', local.version)
     // Validate the materialized combination before installing it. A link
     // might already be revoked, so only the recipient needs a write fence.
     const trial = await branch.simulate(proposal)
@@ -80,7 +80,7 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
         return { journal: view, read: (key: string) => stream.read(version, key) }
     }
 
-    async function proposed(plan: BranchPlan, action: Action, choices: Resolution[]) {
+    async function proposed(plan: BranchPlan, action: Action, choices: Resolution[], submit: boolean) {
         const [from, to] = action === 'merge' ? [plan.branch, plan.main] : [plan.main, plan.branch]
         await Promise.all([to.stream.originals(), from.stream.originals()])
         const batch = await imported(to.stream, from)
@@ -101,7 +101,9 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
                 throw error
             }
         }
-        return { target: to.stream, proposal: to.stream.prepare(batch, action, to.version) }
+        const proposal = submit ? await to.stream.propose(batch, action, to.version)
+            : to.stream.prepare(batch, action, to.version)
+        return { target: to.stream, proposal }
     }
 
     return {
@@ -146,7 +148,7 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
             } finally { trial.close() }
         },
         async result(plan, action, choices, page) {
-            const { target, proposal } = await proposed(plan, action, choices)
+            const { target, proposal } = await proposed(plan, action, choices, false)
             const trial = await target.simulate(proposal)
             try {
                 const input = snapshot(trial)
@@ -163,7 +165,7 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
             }
         },
         async include(plan, action, choices, guard) {
-            const { target, proposal } = await proposed(plan, action, choices)
+            const { target, proposal } = await proposed(plan, action, choices, true)
             await target.guarded(proposal, guard)
         },
         async project(source, shared) {
@@ -181,7 +183,7 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
             if (batch.is_empty()) batch.free()
             else {
                 branch.log.projection(batch)
-                const proposal = shared.prepare(batch, 'project', audience.version)
+                const proposal = await shared.propose(batch, 'project', audience.version)
                 const trial = await shared.simulate(proposal)
                 try {
                     if (trial.log.pending().length) throw Error('Incomplete projection')

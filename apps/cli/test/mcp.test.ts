@@ -135,6 +135,10 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         const { book, tip } = await fresh.open(document)
         try {
             expect(tip).toBe(text.revision)
+            // The same scoped MCP process drew the ink and set the text.
+            // A new reader should see its two saves under a single writer.
+            const have = JSON.parse(book.main.log.have()) as { ranges: number[][] }[]
+            expect(have.map(row => row.ranges)).toContainEqual([[1, 2]])
             expect(await book.text(tip, target.page)).toBe('Robot studies')
             const data = await book.page(tip, target.page)
             const line = [...data.doc.tree().walk()].find(([, item]) => item.kind === 'line')?.[1]

@@ -411,6 +411,31 @@ export function apiAccess(secret: string, relay: string) {
         Library.recover(file, relay, async () => authorization, store, signal)
 }
 
+/** One online scripting session per credential. Preserve the writer across
+ * documents without keeping every encrypted notebook in the process. */
+export class ScriptSession {
+    private storage = new MemoryStorage()
+    private document = ''
+    private active = 0
+    async use<T>(document: string, action: (store: MemoryStorage) => Promise<T>) {
+        // Repeated create requests use the same route for different documents.
+        if (document && (document === 'new' || this.document !== document)) {
+            if (!this.active) this.trim()
+            this.document = this.active ? '*' : document
+        }
+        this.active++
+        try { return await action(this.storage) }
+        finally {
+            if (!--this.active && this.document === '*') this.trim()
+        }
+    }
+
+    private trim() {
+        LocalLog.dropScriptCache(this.storage)
+        this.document = ''
+    }
+}
+
 export class Library {
     static async fromApiKey(secret: string, relay: string, store: KeyValueStorage, signal?: AbortSignal) {
         return apiAccess(secret, relay)(store, signal)
@@ -2193,7 +2218,7 @@ export class Notebook {
             throw Object.assign(Error('Library changed'),{status:412})
         const edits=new EditSet()
         edits.put('directory',before,after)
-        const {save,objects}=this.main.prepare(edits,'directory')
+        const {save,objects}=await this.main.propose(edits,'directory')
         if(objects?.size) await this.main.stage({objects},signal)
         const access=await enroll?.(save.commitment)
         if(access) {
@@ -2255,7 +2280,7 @@ export class Notebook {
         if (!entry.book || metadata === before) return { metadata }
         const changes = new EditSet(), encoder = new TextEncoder()
         changes.put(key, encoder.encode(before), encoder.encode(metadata))
-        const {save,objects}=this.main.prepare(changes,'listing',tip)
+        const {save,objects}=await this.main.propose(changes,'listing',tip)
         if(objects?.size) await this.main.stage({objects})
         return {metadata,row:{stream:this.library,tag:tip,save}}
     }
@@ -2463,11 +2488,11 @@ export class Notebook {
     // A script's approval covers exactly the inventory the user inspected.
     // Never put this proposal in the editor outbox, which would replay the
     // write even after the server rejected its expected parent.
-    private async commitExact(parent: string, batch: EditSet, kind = 'edit') {
+    private async commitExact(parent: string, batch: Parameters<Stream['propose']>[0], kind = 'edit') {
         try { this.exactParent(parent) }
-        catch (error) { batch.free(); throw error }
+        catch (error) { if (typeof batch !== 'function') batch.free(); throw error }
         const stream = this.main
-        const proposal = stream.prepare(batch, kind, parent)
+        const proposal = await stream.propose(batch, kind, parent)
         await stream.stage(proposal)
         this.exactParent(parent)
         const items: Upload[] = [{ stream: stream.scope, tag: parent, save: proposal.save }]
@@ -2767,10 +2792,8 @@ export class Notebook {
                 result={doc:saved, overlay:overlay??parseOverlay(prior),...bindings}
                 return {batch,native:{[page]:doc.maxClock()},modified:Date.now()}
             }
-            // Guarded scripts each have a fresh writer, independent of the
-            // shared browser identity and its outstanding clock reservations.
             revision = exact
-                ? await this.commitExact(parent, build({authorUuid: crypto.randomUUID(), native: {}}).batch)
+                ? await this.commitExact(parent, build)
                 : await this.record(parent, build)
         } catch(error) {
             if(error!==noop) throw error

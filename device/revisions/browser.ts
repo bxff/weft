@@ -1,4 +1,4 @@
-import { IdbStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
+import { IdbStorage, sameBytes, type KeyValueStorage, type MemoryStorage } from '../../packages/sync-engine/src/storage'
 
 export type Save = {
     writer: string; seq: number; commitment: string; signature: string
@@ -96,6 +96,11 @@ function checkSave(save: Save) {
  * the wrapping key shared by a notebook and its private draft lineage.
  * The log engine verifies signatures and object digests before receipt. */
 export class LocalLog {
+    static dropScriptCache(store: MemoryStorage) {
+        // A caller with an outstanding local edit still owns its journal.
+        store.retain(k => /^v3\/(?:[a-f0-9]{32}\/writer|native\/[a-f0-9]{32})$/.test(k), k => k.startsWith(queue))
+    }
+
     private readonly root: string
     private readonly lineage: string
     private readonly authorKey: string
@@ -139,10 +144,12 @@ export class LocalLog {
 
     // In particular, the latest native clock must be read *inside* the same
     // transaction as the append. Two tabs may have rendered the same basis.
-    async append<T extends Sealed>(seal: (at: Allocation) => T, active = () => true): Promise<T> {
+    async append<T extends Sealed>(seal: (at: Allocation) => T, active = () => true,
+        delivery: 'outbox' | 'conditional' = 'outbox'): Promise<T> {
         const key = this.root + 'writer'
         const date = this.root + 'modified'
-        const committed = await this.store.update([key, this.authorKey, date], ([writer, author, modified]) => {
+        let stale: Writer | undefined
+        const allocate = () => this.store.update([key, this.authorKey, date], ([writer, author, modified]) => {
             if (!active()) throw Error('Writer closed')
             const prior = writer && this.writerState(writer)
             const state = this.authorState(author)
@@ -150,6 +157,7 @@ export class LocalLog {
             const seq = (prior?.seq ?? 0) + 1
             const previous: Clock = prior?.clock ?? [0, 0]
             if (!counter(seq)) throw Error('Writer exhausted')
+            stale = prior ?? undefined
             const result = seal({ seed, seq, previous: [...previous], authorUuid: state.authorUuid, native: { ...state.native } })
             const { save, clock, objects, native } = result
             const id = checkSave(save)
@@ -157,13 +165,13 @@ export class LocalLog {
                 !validClock(clock) || clock[0] < previous[0] || clock[0] === previous[0] && clock[1] <= previous[1])
                 throw Error('Invalid writer advance')
             const sealed = this.wrapper.seal(encode({ stream: this.stream, seed, writer: save.writer, seq, clock }))
-            const writes: Write[] = [[key, sealed], [this.epoch, random()]]
-            if (result.modified !== undefined) {
+            const writes: Write[] = [[key, sealed]]
+            if (delivery === 'outbox' && result.modified !== undefined) {
                 if (!counter(result.modified)) throw Error('Invalid edit time')
                 const old = modified && Number(new TextDecoder().decode(modified))
                 if (!old || result.modified > old) writes.push([date, encode(result.modified)])
             }
-            if (native || !author) {
+            if (native || (!author && delivery === 'outbox')) {
                 for (const [page, end] of Object.entries(native ?? {})) {
                     if (!uuid.test(page) || !counter(end) || end < (state.native[page] ?? 0))
                         throw Error('Invalid native clock')
@@ -171,25 +179,39 @@ export class LocalLog {
                 }
                 writes.push([this.authorKey, this.wrapper.seal(encode(state))])
             }
-            const require = this.writeObjects(writes, new Set(save.objects), objects)
             if (!active()) throw Error('Writer closed')
+            // Another tab may write while a conditional request is in flight.
+            // Burn its counters even on rejection, but only a relay receipt
+            // can make the proposal visible. It must never be retried as ink.
+            if (delivery === 'conditional') return { result, writes }
+            writes.push([this.epoch, random()])
+            const require = this.writeObjects(writes, new Set(save.objects), objects)
             return { result, writes, require, insert: [
                 [this.root + 'seen/' + id, receipt(save)],
                 [this.root + 'save/' + id, encode(save)],
                 [this.outbox + id, this.marker(save)],
             ] }
         })
-        notifyBrowser(this.store, 'content')
+        const committed = await allocate().catch(async error => {
+            // Rust rejects a restored profile's old counter before it signs.
+            // Retry just the allocation once. Never retry a remote write here.
+            if (error !== 'Writer reused a save number' || !stale) throw error
+            await this.retireWriter(stale.writer, stale.seq)
+            return allocate()
+        })
+        if (delivery === 'outbox') notifyBrowser(this.store, 'content')
         return committed
     }
 
     // Never clear pending work, even after a cloned profile reused an ID.
-    async retireWriter(writer: string): Promise<void> {
+    async retireWriter(writer: string, expectedSeq?: number): Promise<void> {
         if (!digest.test(writer)) throw Error('Invalid writer')
         const key = this.root + 'writer'
         const retired = this.root + 'retired/' + writer
         const changed = await this.store.update([key], ([bytes]) => {
-            if (!bytes || this.writerState(bytes).writer !== writer) return { result: false }
+            const current = bytes && this.writerState(bytes)
+            if (!bytes || current?.writer !== writer || expectedSeq !== undefined && current.seq !== expectedSeq)
+                return { result: false }
             // Pending pre-rotation saves must still be signed by the original
             // writer, even after this profile starts a different writer.
             return { result: true, insert: [[retired, bytes]], writes: [[key, null], [this.authorKey, null]] }

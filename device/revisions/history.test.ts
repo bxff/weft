@@ -3,7 +3,7 @@ import { testDatabase } from '../../apps/cloud/test/postgres'
 import { startCloud } from '../../apps/cloud/src/server'
 import { RmDocument } from '../../packages/rm-format/src/index'
 import { editPageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
-import { init, MemoryStorage, newNotebookKey, Notebook, EditSet } from './client'
+import { init, MemoryStorage, newNotebookKey, Notebook, EditSet, ScriptSession } from './client'
 import { collect, randomKey, unpack, withBlobs } from './stream'
 
 beforeAll(async () => {
@@ -72,6 +72,61 @@ test('a checkpoint can split a two-page save after another device retires only t
             } finally { fresh.close() }
         }
     } finally { one.close(); two.close(); await app.stop(); app.store.close() }
+})
+
+test('conditional writes survive gaps and restored counters without publishing rejected changes', async () => {
+    const key = newNotebookKey('http://127.0.0.1:1')
+    const disk = new MemoryStorage()
+    const open = () => Notebook.open(key, async () => { throw Error('offline') }, disk, undefined, 'local')
+    const a = await open(), b = await open()
+    try {
+        const save = async (book: Notebook) => {
+            const changes = new EditSet()
+            changes.put('content', undefined, sheet())
+            return book.main.propose(changes, 'edit', '')
+        }
+        const writerKey = 'v3/' + key.library + '/writer'
+        const first = await save(a)
+        const one = (await disk.get(writerKey))!
+        const [second, rejected] = await Promise.all([save(b), save(a)])
+        const last = await save(b)
+        const writer = first.save.writer
+        expect([first, second, rejected, last].map(x => x.save.writer)).toEqual(Array(4).fill(writer))
+        expect([first, second, rejected, last].map(x => x.save.seq)).toEqual([1,2,3,4])
+        expect(await a.main.cache.pending()).toEqual([])
+        expect(await b.main.cache.saved()).toEqual([])
+        for (const tx of [last, second, first])
+            withBlobs(tx.objects ?? new Map(), blobs => a.main.log.receive(JSON.stringify(tx.save), blobs))
+        expect(JSON.parse(a.main.log.have())).toEqual([{writer, ranges:[[1,2],[4,4]]}])
+        await disk.set(writerKey, one)
+        const recovered = await save(a)
+        expect(recovered.save.writer).not.toBe(writer)
+        expect(recovered.save.seq).toBe(1)
+        expect(await a.main.cache.pending()).toEqual([])
+        expect(a.main.log.count()).toBe(3)
+    } finally { a.close(); b.close() }
+})
+
+test('a script switching notebooks releases page data but retains writer and native positions', async () => {
+    const key = newNotebookKey('http://127.0.0.1:1')
+    const client = new ScriptSession()
+    const write = (id: string) => client.use(id, async disk => {
+        const book = await Notebook.open(key, async () => { throw Error('offline') }, disk, undefined, 'local')
+        try {
+            expect(await disk.get('large-body')).toBeNull()
+            await disk.set('large-body', new Uint8Array(512))
+            const author = await book.main.cache.author()
+            const edits = new EditSet()
+            edits.put('content', undefined, sheet())
+            const { save } = await book.main.propose(edits, 'edit', '')
+            return [author, save.writer, save.seq] as const
+        } finally { book.close() }
+    })
+    const [author, writer] = await write(p)
+    expect(await write(q)).toEqual([author, writer, 2])
+    expect(await write(p)).toEqual([author, writer, 3])
+    expect(await write('new')).toEqual([author, writer, 4])
+    expect(await write('new')).toEqual([author, writer, 5])
 })
 
 test('History groups one writer through 90 seconds and pins the next page across a late arrival', async () => {
