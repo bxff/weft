@@ -57,6 +57,7 @@ export async function initialize(sql: SQL, provision: (tx: SQL) => Promise<void>
         cover_bytes bigint NOT NULL DEFAULT 0 CHECK(cover_bytes>=0),
         quota bigint CHECK(quota BETWEEN 0 AND 9007199254740991),
         generation integer NOT NULL DEFAULT 0 CHECK(generation>=0),
+        transfer_digest text CHECK(transfer_digest ~ '^[a-f0-9]{64}$'),
         deletion_pending text
       );
       CREATE FUNCTION refuse_deleted_owner() RETURNS trigger LANGUAGE plpgsql AS $$

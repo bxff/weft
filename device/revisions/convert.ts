@@ -18,12 +18,18 @@ export type OpenOptions = {
 const utf8 = new TextEncoder()
 const decode = (b: Uint8Array) => new TextDecoder('utf-8', { fatal: true }).decode(b)
 
-export function conversionKey(stream: Stream) { return 'v3/' + stream.scope + '/converted' }
-export async function alreadyConverted(stream: Stream) {
-    const mark = await stream.store.get(conversionKey(stream))
-    if (!mark) return false
-    const id = decode(stream.log.open_local('import', mark))
-    return stream.log.contains(id)
+type Marker = 'import' | 'allConverted'
+function marker(stream: Stream, kind: Marker) {
+    return 'v3/' + stream.scope + '/' + (kind === 'import' ? 'converted' : kind)
+}
+
+export async function converted(stream: Stream, kind: Marker = 'import') {
+    const mark = await stream.store.get(marker(stream, kind))
+    return !!mark && stream.log.contains(decode(stream.log.open_local(kind, mark)))
+}
+
+export function markConverted(stream: Stream, id: string, kind: Marker = 'import') {
+    return stream.store.set(marker(stream, kind), stream.log.seal_local(kind, utf8.encode(id)))
 }
 
 async function legacy(stream: Stream, input: PreviousLog) {
@@ -51,10 +57,10 @@ async function legacy(stream: Stream, input: PreviousLog) {
 
 // Each notebook is independent. An acknowledged conversion is checked
 // against the local signed receipt, so the whole sequence is retryable.
-export async function convert(stream: Stream, relay: string, anchor: string, offline = false) {
+export async function convert(stream: Stream, anchor: string, offline = false) {
     const input = new PreviousLog(stream.vault)
     try {
-        const local: OldRow[] = await readOldJournal(stream.store, relay, stream.scope,
+        const local: OldRow[] = await readOldJournal(stream.store, stream.relay, stream.scope,
             (id, bytes) => input.route(id, bytes))
         const { seen, pending } = offline ? { seen: new Set<string>(), pending: new Set<string>() } :
             await legacy(stream, input)
@@ -101,7 +107,7 @@ export async function convert(stream: Stream, relay: string, anchor: string, off
         if (commitments.some(id => !stream.confirmed(id)) || !stream.log.contains(anchor))
             throw Error('One or more saves still need verification')
         const last = commitments.at(-1)
-        if (last) await stream.store.set(conversionKey(stream), stream.log.seal_local('import', utf8.encode(last)))
+        if (last) await markConverted(stream, last)
         return pending
     } finally { input.free() }
 }

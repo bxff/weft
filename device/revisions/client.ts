@@ -13,7 +13,7 @@ import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../.
 import { Stream, origin, json, post, randomKey, RelayUnavailable, TabletRequired, withBlobs } from './stream'
 import type { Allocation, Save, Sealed } from './browser'
 import type { ShareKey, BranchKey, BranchLog } from './branches'
-import { convert, alreadyConverted, type OpenOptions } from './convert'
+import type { OpenOptions } from './convert'
 
 export { init, EditSet, EditSet as Changes, IdbStorage, MemoryStorage, TabletRequired, RelayUnavailable }
 export type NotebookKey = { relay: string; library: string; key: string }
@@ -787,10 +787,11 @@ export class Library {
                 }
             }
             root = await Notebook.open(key, token, store, signal, mode, options)
-            const needsUpgrade = options.convert || (!root.hasRevision(revision) && mode !== 'local')
-            if (needsUpgrade && !await root.imported(true)) {
+            const needsUpgrade = options.convert ?? (!root.hasRevision(revision) && mode !== 'local')
+            const migration = needsUpgrade && import.meta.env?.WEFT_LEGACY_IMPORT !== '0' && await import('./convert')
+            if (migration && !await migration.converted(root.main, 'allConverted')) {
                 options.progress?.({phase:'checking',checked:0,total:0})
-                const pending = await root.upgrade(revision, mode === 'local')
+                const pending = await migration.convert(root.main, revision, mode === 'local')
                 const directory = await Library.#read(root, library, revision, proof)
                 const books = directory.entries.flatMap(e => e.book ? [e.book] : [])
                 const total = books.length
@@ -802,14 +803,14 @@ export class Library {
                         const child = await Notebook.open({ ...entry, relay }, token, store, signal, mode,
                             { generation: root.generation })
                         try {
-                            if (!await child.imported()) await child.upgrade(entry.revision, mode === 'local')
+                            if (!await migration.converted(child.main)) await migration.convert(child.main, entry.revision, mode === 'local')
                             if (!child.coversProof(proof) || !child.hasRevision(entry.revision))
                                 throw Error('Could not verify the converted notebook')
                         } finally { child.close() }
                     }
                     options.progress?.({phase:'sending',checked:++checked,total})
                 }
-                await root.finishUpgrade()
+                await migration.markConverted(root.main, root.anchor, 'allConverted')
                 options.progress?.({phase:'complete',checked,total})
             }
             const snapshot = await Library.#read(root, library, revision, proof)
@@ -2066,16 +2067,6 @@ export class Notebook {
         } catch (error) { stream.close(); throw error }
     }
 
-    async imported(complete = false) {
-        if (!complete) return alreadyConverted(this.main)
-        const check = await this.store.get('v3/'+this.library+'/allConverted')
-        return !!check && this.main.log.contains(new TextDecoder().decode(this.main.log.open_local('allConverted',check)))
-    }
-    async upgrade(anchor:string, offline:boolean) { return convert(this.main,this.key.relay,anchor,offline) }
-    async finishUpgrade() {
-        await this.store.set('v3/'+this.library+'/allConverted', this.main.log.seal_local('allConverted',new TextEncoder().encode(this.anchor)))
-    }
-
     // The relay comes from the user's connection settings. A file must never
     // choose the destination for the caller's access token.
     static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: OpenMode = 'online', options:OpenOptions = {}) {
@@ -3048,18 +3039,6 @@ export class Notebook {
 export async function openSharedBranch(relay:string,share:ShareKey,signal:AbortSignal){
     await init()
     return Notebook.shared(relay,share,signal)
-}
-
-// One new tablet, one writer. Every notebook starts from its own verified head.
-export function restoreTablet(token: string, sessions: Awaited<ReturnType<typeof Notebook.recover>>[]) {
-    const profiles = sessions.map(session => session.tabletProfile(token))
-    const first = profiles[0]
-    if (!first || profiles.some(p => p.sync.relay !== first.sync.relay)) throw Error('Expected notebooks on one relay')
-    const encrypted = profiles.map(p => ({ ...p.encrypted[0]!, from: p.sync.from }))
-    if (new Set(encrypted.map(b => b.library)).size !== encrypted.length ||
-        new Set(encrypted.map(b => b.document.toLowerCase())).size !== encrypted.length) throw Error('Duplicate notebook')
-    const { relay, replica } = first.sync
-    return { encrypted, sync: { relay, replica, token } }
 }
 
 export async function openBrowser(file: string | undefined, relay: string, token: Token, signal: AbortSignal, account: string, mode: Access = 'online', enroll?: Enroll, options: OpenOptions = {}) {

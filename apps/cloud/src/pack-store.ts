@@ -258,7 +258,7 @@ export type PackContext = {
   owner: boolean;
   device?: string;
   allowedStream?: string;
-  transaction<T>(write: boolean, fn: (tx: SQL, admit: Charge, generation: number) => Promise<T>, stream?: string): Promise<T>;
+  transaction<T>(write: boolean, fn: (tx: SQL, admit: Charge, generation: number) => Promise<T>, stream?: string, beforeCommit?: () => void): Promise<T>;
 };
 
 // The caller acquires the owner's account lock and revalidates its credential

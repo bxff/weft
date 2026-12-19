@@ -29,10 +29,15 @@ export async function access(tx: SQL, user: string) {
   const [record] = await tx`SELECT root,tag,envelope FROM library_access WHERE user_id=${user}`;
   if (record && Bun.SHA256.hash(record.envelope, "hex") !== record.tag) throw Error("Invalid library access record");
   const [data] = await tx`SELECT
+    EXISTS(SELECT 1 FROM accounts WHERE user_id=${user} AND transfer_digest IS NOT NULL) AS transferring,
     coalesce((SELECT generation FROM accounts WHERE user_id=${user}),0) AS generation,
     EXISTS(SELECT 1 FROM legacy_ciphertext WHERE user_id=${user}) AS import,
     EXISTS(SELECT 1 FROM pack_streams WHERE user_id=${user} AND NOT shared AND revision>0) AS active`;
-  return { ...record, existing: !!record || data.active || data.import, generation: data.generation, import: data.import && process.env.WEFT_LEGACY_IMPORT !== "0" };
+  // The first rotation pins a v3 directory. Replaying the old archive into
+  // that key would try to verify its new anchor against the pre-rotation log.
+  return { ...record, ...(data.transferring && { transferring:true }),
+    existing: !!record || data.active || data.import, generation: data.generation,
+    import: data.import && data.generation===0 && process.env.WEFT_LEGACY_IMPORT !== "0" };
 }
 
 type Admit = (delta: number, scope: string, staging?: boolean) => Promise<void>;
@@ -40,7 +45,7 @@ type Admit = (delta: number, scope: string, staging?: boolean) => Promise<void>;
 /** Lock the owner before checking the old profile. A rotation commits its
  * new directory marker, access, generation and grant retirement together. */
 export async function enroll(
-  store: CloudStore, tx: SQL, ctx: PackContext, admit: Admit, current: number, input: unknown,
+  store: CloudStore, tx: SQL, ctx: PackContext, admit: Admit, current: number, input: unknown, claiming = false,
 ) {
   const user = ctx.user;
   const { root, before, envelope, anchor, generation, rotate, revokeDevice, expected, save, additional = [] } =
@@ -52,6 +57,7 @@ export async function enroll(
         !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(revokeDevice)))) throw invalid();
   const [box] = readEnvelope(envelope);
   const previous = await access(tx, user);
+  if (previous.transferring || claiming && !rotate) throw conflict();
   const tag = Bun.SHA256.hash(envelope, "hex");
   const receipt = Bun.SHA256.hash(JSON.stringify(input), "hex");
   if (previous.tag === tag && (await tx`SELECT 1 FROM library_access
@@ -78,7 +84,8 @@ export async function enroll(
   };
 
   if (rotate) {
-    if (!previous.envelope || readEnvelope(previous.envelope)[0] === box || !save || current >= 2147483647) throw conflict();
+    if (claiming ? previous.envelope || current !== 0 || !previous.import : !previous.envelope || readEnvelope(previous.envelope)[0] === box) throw conflict();
+    if (!save || current >= 2147483647) throw conflict();
     if (!Array.isArray(expected) || !expected.length || expected.length > 8192) throw invalid();
     const tags = new Map<string, string>();
     for (const entry of expected) {

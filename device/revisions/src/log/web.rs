@@ -527,9 +527,13 @@ pub fn missing_ranges(available: &str, held: &str) -> R<String> {
     json(&missing(&a, &b)?)
 }
 
-#[wasm_bindgen]
-pub fn save_writer(seed: &str) -> R<String> {
-    Ok(writer(&wire::raw(seed)?))
+// After cutover, build the editor with the relay's retirement setting.
+// Guard each WASM entry point so the linker can drop the v2 decoder.
+fn require_import() -> R<()> {
+    match option_env!("WEFT_LEGACY_IMPORT") {
+        Some("0") => Err("This build cannot convert previous journals"),
+        _ => Ok(()),
+    }
 }
 
 #[wasm_bindgen]
@@ -537,13 +541,15 @@ pub struct PreviousLog(Option<crate::legacy::Importer>, VecDeque<Outgoing>);
 #[wasm_bindgen]
 impl PreviousLog {
     #[wasm_bindgen(constructor)]
-    pub fn new(vault: &Vault) -> Self {
-        Self(
+    pub fn new(vault: &Vault) -> R<Self> {
+        require_import()?;
+        Ok(Self(
             Some(crate::legacy::Importer::new(vault.clone())),
             VecDeque::new(),
-        )
+        ))
     }
     pub fn route(&self, id: &str, sealed: &[u8]) -> R<Vec<String>> {
+        require_import()?;
         self.0.as_ref().ok_or(INVALID)?.route(id, sealed)
     }
     pub fn ingest(
@@ -554,12 +560,14 @@ impl PreviousLog {
         parent: &str,
         confirmed: bool,
     ) -> R<()> {
+        require_import()?;
         self.0
             .as_mut()
             .ok_or(INVALID)?
             .ingest_routed(id, bytes, branch, parent, confirmed)
     }
     pub fn convert(&mut self, generation: u32) -> R<()> {
+        require_import()?;
         let mut out = VecDeque::new();
         self.0.take().ok_or(INVALID)?.finish(generation, |p| {
             out.push_back(Outgoing(p));

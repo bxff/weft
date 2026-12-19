@@ -171,7 +171,21 @@
                 : method === 'recovery' ? await codeKey(code) : await passkey(access, identity || 'Weft')
             if (!access.signedIn()) return
             prepared = true
-            if (imported) {
+            if (account.transferring) {
+                if (method !== 'password') throw Error('Set a password to finish setup')
+                checking = false
+                const { file, ticket } = await account.transfer()
+                const previous = await recover(file, true)
+                if ('book' in previous) { previous.book.close(); throw Error('Expected a library') }
+                try {
+                    const rotation = await previous.prepareRotation(async updated => ({
+                        ...await account!.prepare(updated, method, key), ticket,
+                    }), { prior: progress, report })
+                    checking = true
+                    const result = await rotation.activate(rotation.keyFile, updated => account!.confirm(updated))
+                    return await finish(result)
+                } finally { previous.close() }
+            } else if (imported) {
                 await account.prepare(imported.file, method, key, false)
                 opened = imported.library
                 handedOff = true
@@ -190,9 +204,13 @@
             error = (cause as Error).name === 'QuotaExceededError' ? 'This browser ran out of space. Free up disk space and resume setup.'
                 : !prepared ? method === 'passkey' ? 'Couldn’t save a passkey. Try again or use a recovery code.'
                 : 'Couldn’t set up encryption in this browser. Try again.'
+                : account.transferring && status === 403 ? 'Sign out and sign back in to confirm this transfer.'
+                : account.transferring && status === 507 ? 'There isn’t enough space to finish setup. Your existing notes are safe.'
+                : account.transferring ? 'Transfer paused. Try again here to resume.'
                 : capacity ? 'This Weft server is at capacity. Try again later.'
                 : status === 507 ? 'There isn’t enough storage to create a library.'
                 : 'Couldn’t confirm setup. Check your connection and try again.'
+            checking = false
             // The relay might have saved the library before the connection dropped.
             if (prepared && (!status || status === 409 || status >= 500 && status !== 507) && access.signedIn()) {
                 imported?.library.close()
@@ -270,11 +288,11 @@
         {#if !busy}
             <button class="wf-link" onclick={() => resume()}>Resume import</button>
         {/if}
-    {:else if progress && checking}
-        <h2 class="mb-2 text-lg font-semibold">{busy ? 'Verifying your encrypted library' : 'Verification paused'}</h2>
-        <RotationProgress {progress} verifying />
+    {:else if progress && (checking || busy && account?.transferring)}
+        <h2 class="mb-2 text-lg font-semibold">{!busy ? 'Verification paused' : checking ? 'Verifying your encrypted library' : 'Securing your notebooks'}</h2>
+        <RotationProgress {progress} verifying={checking} />
         {#if busy}
-            <p>Weft is checking that each notebook opens with your new key.</p>
+            {#if checking}<p>Weft is checking that each notebook opens with your new key.</p>{/if}
         {:else}
             <button class="wf-library-action wf-library-action--primary" onclick={() => resume()}>Resume verification</button>
         {/if}
@@ -287,6 +305,14 @@
             <p>Reconnect to Weft to set up this browser.</p>
             <button class="wf-link" onclick={() => location.reload()}>Reconnect</button>
         {/if}
+    {:else if account.transferring}
+        <p class="mb-4">Set a password to open your existing notebooks. Weft will check each one before finishing setup.</p>
+        {#if hosted}
+            <label class="mb-3 block"><input type="checkbox" required bind:checked={accepted} /> I agree to the
+                <a href="/terms" class="wf-link" target="_blank" rel="noopener">Hosted Terms</a>.
+            </label>
+        {/if}
+        <LibraryPassword {identity} label={progress ? 'Resume setup' : 'Set password'} create disabled={needConsent} submit={value => setup('password', value)} />
     {:else if imported || !account.existing}
         {@const label = imported ? 'Open library' : 'Create library'}
         {#if imported?.deferred}
@@ -366,7 +392,7 @@
     {:else if !settings}
         <p>Finish setting up your existing library in <a class="wf-link" href="/settings">Settings</a>.</p>
     {/if}
-    {#if settings && account && !imported && !busy && !completed}
+    {#if settings && account && !account.transferring && !imported && !busy && !completed}
         {#if account.canRestoreHere}
             <p>This browser has a key for your library. Verify it to set up sign-in again.</p>
             <button class="wf-link mt-2" onclick={() => choose()}>Use this browser’s key</button>

@@ -7,13 +7,13 @@ export const issuer = "https://mock.clerk.invalid";
 export const origin = "https://synthetic.example";
 const fixtureSecret = "sk_test_fixture";
 const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-const jwtKey = publicKey.export({ type: "spki", format: "pem" }).toString();
+export const jwtKey = publicKey.export({ type: "spki", format: "pem" }).toString();
 const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
-export function jwt(sub: string, azp = origin, iss = issuer) {
+export function jwt(sub: string, azp = origin, iss = issuer, recent = false) {
   const now = Math.floor(Date.now() / 1000);
   const data = b64({ alg: "RS256", typ: "JWT" }) + "." + b64({
     sub, azp, sid: "sess_synthetic_" + sub, iss, nbf: now - 60,
-    iat: now, exp: now + 60,
+    iat: now, exp: now + 60, ...(recent && { fva: [0, -1] }),
   });
   return data + "." + sign("RSA-SHA256", Buffer.from(data), privateKey).toString("base64url");
 }

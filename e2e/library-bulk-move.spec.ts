@@ -57,7 +57,7 @@ test('notebook links open the scoped book in a new tab unless selecting', async 
     const destination = await link.getAttribute('href')
     const [other] = await Promise.all([context.waitForEvent('page'), link.click({ button: 'middle' })])
     await expect(other.locator('.tl-canvas')).toBeVisible()
-    expect(other.url()).toContain(destination + '/')
+    await expect.poll(() => other.url()).toContain(destination + '/')
     await other.close()
     await begin(page, 'Field notebook')
     await expect(link).toHaveCount(0)
@@ -65,7 +65,7 @@ test('notebook links open the scoped book in a new tab unless selecting', async 
     await button(page, 'Done').click()
     await link.click()
     await expect(page.locator('.tl-canvas')).toBeVisible()
-    expect(page.url()).toContain(destination + '/')
+    await expect.poll(() => page.url()).toContain(destination + '/')
 })
 
 test('another tab refreshes last opened, modified order and synced size without changing membership', async ({ page, context }) => {

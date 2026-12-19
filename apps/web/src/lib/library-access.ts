@@ -87,12 +87,12 @@ type Secret = CryptoKey | Awaited<ReturnType<typeof passkey>> | Awaited<ReturnTy
 type Device = Awaited<ReturnType<typeof browserDevice>>
 type Account = {
     existing: boolean; root?: string; tag?: string; envelope?: string
-    generation?: number; import?: boolean; usage?: { bytes: number; limit: number }
+    generation?: number; import?: boolean; transferring?: boolean; usage?: { bytes: number; limit: number }
 }
 type Slots = Record<string, string>
 type Method = 'password' | 'passkey' | 'recovery' | 'link'
 
-async function account(access: Access, change?: Enrollment): Promise<Account> {
+async function account(access: Access, change?: Enrollment | { requestTransfer: true }): Promise<Account> {
     const response = await fetch(access.scope.relay + '/api/account/library', {
         method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
         signal: AbortSignal.any([access.signal, AbortSignal.timeout(12_000)]),
@@ -160,6 +160,13 @@ export class LibraryAccess {
 
     get generation() { return this.record.generation ?? 0 }
     get convert() { return this.record.import === true }
+    get transferring() { return this.record.transferring === true && !this.enrolled }
+    async transfer() {
+        if (!this.transferring || !this.session.signedIn()) throw Error('Sign in to finish setup')
+        const {file,ticket} = await account(this.session, { requestTransfer:true }) as Account & { file?:unknown; ticket?:string }
+        if (!this.session.signedIn() || !file || typeof ticket !== 'string') throw Error('Library changed')
+        return { file:JSON.stringify(file), ticket }
+    }
     get usage() { return this.record.usage }
     get existing() { return this.record.existing }
     get enrolled() { return !!this.record.envelope }
@@ -270,7 +277,7 @@ export class LibraryAccess {
 
     // For a new library or rotation, hand this to the SDK before publication.
     async prepare(file: string, method: Exclude<Method, 'link'>, secret: Secret, commit = true) {
-        if (commit && this.record.existing) {
+        if (commit && this.record.existing && !this.transferring) {
             // Another browser may have joined since Settings opened. Rotate
             // only while this browser can still open the current profile.
             const fresh = await account(this.session)

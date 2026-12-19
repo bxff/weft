@@ -150,7 +150,7 @@ export class Usage {
     const device = auth.via === "device" ? auth.grant : undefined;
     return {
       user, via: auth.via, owner, ...(device && { device }), ...(guest && { allowedStream: guest.allowedStream }),
-      transaction: (write, action, stream) => this.store.transaction(auth, write, async tx => {
+      transaction: (write, action, stream, beforeCommit) => this.store.transaction(auth, write, async tx => {
         const generation = guest ? await guest.revalidate(tx, write) :
           (await tx`SELECT generation FROM accounts WHERE user_id=${user}`)[0]?.generation ?? 0;
         const check = async (scope: string) => {
@@ -180,6 +180,7 @@ export class Usage {
           growth += delta;
         }, generation);
         if (growth > 0) await this.admission(tx, user, growth, fresh);
+        beforeCommit?.();
         return result;
       }).catch(error => {
         if (guest && error instanceof Response && error.status === 507) {

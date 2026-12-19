@@ -12,6 +12,7 @@ import { hex, LegacySnapshot, rollbackCopy, REVISION_OVERHEAD, validEnvelope } f
 import { readEnvelope } from "./library-access";
 import { guardDeletionLedgerStartup, RESTORE_LEDGER_KEY, RESTORE_WITNESS_KEY } from "./offline-restore-ledger";
 import { CloudStore } from "./store";
+import { transfers } from "./transfers";
 import { mountedSnapshot } from "./snapshot-file";
 
 type Options = {
@@ -196,12 +197,14 @@ async function copyHistory(tx: SQL, primary: LegacySnapshot, archive: LegacySnap
 }
 
 async function verifyRetiredClaims(tx: SQL, env: NodeJS.ProcessEnv) {
-  if (!env.WEFT_LIBRARY_UPGRADE_DIR) return;
+  const dir=env.WEFT_PENDING_TRANSFER_DIR || env.WEFT_LIBRARY_UPGRADE_DIR;
+  if (!dir) return;
   // A consumed claim must still have its rotated root (or the owner's fence).
   // Never import the old transfer secret or silently adopt a stale primary.
   const issuer = env.WEFT_ACCOUNT_PROVIDER_ISSUER;
   const seen = new Set<string>();
-  for (const name of readdirSync(env.WEFT_LIBRARY_UPGRADE_DIR)) {
+  for (const name of readdirSync(dir)) {
+    if (env.WEFT_PENDING_TRANSFER_DIR && /^user_[A-Za-z0-9_-]+\.json$/.test(name)) continue;
     const match = /^([a-f0-9]{32})\.([a-f0-9]{64})\.used$/.exec(name);
     if (!issuer || !match || seen.has(match[1]!)) throw Error("Check retired transfer receipts before importing");
     const root = match[1]!;
@@ -216,7 +219,11 @@ async function verifyRetiredClaims(tx: SQL, env: NodeJS.ProcessEnv) {
 
 export async function importSQLite(address: string, options: Options) {
   const { source, rollback, owners, archive, env = process.env } = options;
-  if (env.WEFT_LIBRARY_UPGRADE_DIR && readdirSync(env.WEFT_LIBRARY_UPGRADE_DIR).some(name => !/^[a-f0-9]{32}\.[a-f0-9]{64}\.used$/.test(name))) {
+  if (env.WEFT_PENDING_TRANSFER_DIR && env.WEFT_LIBRARY_UPGRADE_DIR &&
+      realpathSync(env.WEFT_PENDING_TRANSFER_DIR)!==realpathSync(env.WEFT_LIBRARY_UPGRADE_DIR)) {
+    throw Error("Use the same private transfer directory throughout cutover");
+  }
+  if (!env.WEFT_PENDING_TRANSFER_DIR && env.WEFT_LIBRARY_UPGRADE_DIR && readdirSync(env.WEFT_LIBRARY_UPGRADE_DIR).some(name => !/^[a-f0-9]{32}\.[a-f0-9]{64}\.used$/.test(name))) {
     throw Error("Complete outstanding library claims in the previous release before importing");
   }
   const files=[source,rollback,...(archive ? [join(archive,"weft.db")] : [])].map(path=>realpathSync(path));
@@ -261,6 +268,13 @@ export async function importSQLite(address: string, options: Options) {
       // deletions that were not present at the primary's last checkpoint.
       await guardDeletionLedgerStartup(tx, env, snapshot ?? undefined);
       await verifyRetiredClaims(tx,env);
+      const claims=await transfers(tx,env,true);
+      if ((await tx`SELECT 1 FROM accounts a WHERE a.transfer_digest IS NULL AND left(a.user_id,5)='user_'
+        AND EXISTS(SELECT 1 FROM legacy_ciphertext WHERE user_id=a.user_id)
+        AND NOT EXISTS(SELECT 1 FROM credentials WHERE user_id=a.user_id)
+        AND NOT EXISTS(SELECT 1 FROM library_access WHERE user_id=a.user_id) LIMIT 1`).length) {
+        throw Error("Check unclaimed libraries before importing. Set WEFT_PENDING_TRANSFER_DIR to the private transfer directory.");
+      }
       cold?.verify();
       primary.verify();
       checkMount();
@@ -269,7 +283,7 @@ export async function importSQLite(address: string, options: Options) {
         (SELECT count(*)::int FROM credentials) AS credentials,
         (SELECT count(*)::int FROM legacy_ciphertext) AS retained FROM accounts`;
       const receipt = {
-        source:primary.checksum, recovery:cold?.checksum, owners, ...counts, active:totals.active,
+        source:primary.checksum, recovery:cold?.checksum, owners, transfers:claims?.size ?? 0, ...counts, active:totals.active,
         credentials:totals.credentials, retained:totals.retained, series:primary.get(BACKUP_SERIES),
       };
       if (owners===totals.active && (imported.credentials!==totals.credentials || counts.packets!==totals.retained)) {

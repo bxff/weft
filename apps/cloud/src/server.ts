@@ -13,6 +13,7 @@ import { isStorageCapacityError } from "./storage-headroom";
 import { readBytes, readJson } from "./request";
 import { Usage, envInt } from "./usage";
 import { SyncWindow } from "./sync-window";
+import { transfers } from "./transfers";
 import { access, enroll } from "./library-access";
 import { encryptedRoute } from "./library-routes";
 import { handlePacks, notifyChanges, pruneStaged } from "./packs";
@@ -162,6 +163,7 @@ async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness)
     try { await serving.release(); } catch { /* a shutdown backend has already dropped the lock */ }
     await store.close();
   };
+  let claims: Awaited<ReturnType<typeof transfers>>;
   let deletion: ReturnType<typeof startAccountDeletion> | null = null;
   let usage: Usage, window: SyncWindow, creem, selfHostSecret;
   try {
@@ -198,6 +200,7 @@ async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness)
       }
       await store.stageAccountPurge(pending.user_id, pending.deletion_pending);
     }
+    claims = await transfers(store.sql,process.env,false,opts.staticDir);
     creem = await createCreemBilling(process.env, store.creem,
       async user => !stopping && !await store.isAccountFenced(user), opts.testCreemProvider);
     usage = await Usage.open(store, creem, counters, !!secretKey);
@@ -388,7 +391,7 @@ async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness)
       req.signal.throwIfAborted();
       if (await store.holdAccountDeletion(user, deletionConfig.providerTag)) {
         for (const [ticket, grant] of accountExports) if (grant.userId === user) accountExports.delete(ticket);
-        try { await deletion.stage(user); }
+        try { await deletion.stage(user); claims?.purge(user); }
         catch (error) {
           if (error instanceof WitnessAppendRejected) await store.releaseAccountDeletion(user);
           else if (!witness) {
@@ -404,6 +407,12 @@ async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness)
     }
 
     if (await store.isAccountFenced(user)) return closed();
+    const pending=claims?.pending(user);
+    if (pending && (shares || issueKey || issueDevice || encrypted &&
+        (!claims?.issued(user) || auth.via!=="clerk" || !auth.clerkOwner || auth.clerkIssuer!==providerIssuer ||
+          auth.clerkAuthorizedParty!==accountOrigin || origin!==null && origin!==accountOrigin))) {
+      return json({error:"Finish setting up your library"},409,sensitiveHeaders);
+    }
     if (shares) return await handleShares(req, ctx) ?? missing();
     if (encrypted) {
       // A tablet can outlive a checkout or a missed renewal webhook. Avoid
@@ -425,10 +434,21 @@ async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness)
       if ((await authenticate(req, store, credentials))?.userId !== user) return unauthorized();
       if (input && (input as {rotate?:unknown}).rotate && !owner) return json({ error: "Sign in to change keys" }, 403);
       if (input && !usage.hasSpace(JSON.stringify(input).length)) return usage.capacityPause(user);
+      if ((input as {requestTransfer?:unknown} | null)?.requestTransfer===true) {
+        if (!owner || !isRecentClerkSession(auth)) return json({error:"recent-sign-in-required"},403,sensitiveHeaders);
+        if (!claims || !pending) return missing();
+        return ctx.transaction(false,async tx=>{
+          if (!(await access(tx,user)).transferring) return missing();
+          return json({existing:true,...claims.issue(user)},200,sensitiveHeaders);
+        });
+      }
+      let burn: (()=>void) | undefined;
       const response = await ctx.transaction(input !== null, async (tx, admit, generation) => {
-        const result = input === null ? await access(tx, user) : await enroll(store, tx, ctx, admit, generation, input);
+        if (input!==null && pending) burn=await claims!.claim(tx,user,input);
+        const result = input === null ? await access(tx, user) : await enroll(store, tx, ctx, admit, generation, input, !!burn);
         return json({ ...result, usage: await usage.report(user, tx) }, 200, sensitiveHeaders);
-      });
+      },undefined,()=>burn?.());
+      if (burn) claims!.purge(user);
       if (input !== null) notifyChanges(user);
       return response;
     }

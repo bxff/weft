@@ -134,7 +134,7 @@ export class Stream {
     private verifiedEpoch: Uint8Array | null | undefined
     private loading?: Promise<void>
     private generation_: number | undefined
-    private readonly relay: string
+    readonly relay: string
     private serial: Promise<unknown> = Promise.resolve()
     private checkpoints = 0
     private sealedSinceCheckpoint = 0
