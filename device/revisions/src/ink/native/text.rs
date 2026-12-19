@@ -68,6 +68,14 @@ impl<'a> Run<'a> {
             value.encode_utf16().count().max(1) as u64
         };
         require(links.id.1 + len <= LIMIT)?;
+        // Plain text has one canonical encoding (strict varint, flag 1,
+        // UTF-8). A slice has no wire cache. Reading that exact slice back
+        // must compare equal without suppressing opaque or marked values.
+        let wire = if encoding == Encoding::Plain && !value.is_empty() {
+            &[][..]
+        } else {
+            wire
+        };
         Some(Self {
             links,
             wire,

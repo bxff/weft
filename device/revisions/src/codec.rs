@@ -127,6 +127,52 @@ pub fn image_origin(extra: &mut &[u8]) -> Result<Option<(u16, u64)>, &'static st
     Ok((id != (0, 0)).then_some(id))
 }
 
+/// Return the original vertex indices of the four texture corners in
+/// top-left, top-right, bottom-right, bottom-left order. Paper Pro 3.29
+/// accepts either diagonal, any winding and reflected placements. It
+/// reconstructs an affine rectangle, not an arbitrary UV crop or mesh.
+/// This is an editing check. Decoding must preserve other layouts too.
+pub fn image_corners(vertices: &[f32; 16], indices: &[u32; 6]) -> Option<[usize; 4]> {
+    fn bit(value: f32) -> Option<usize> {
+        if value.abs() <= 0.01 {
+            Some(0)
+        } else {
+            ((value - 1.).abs() <= 0.01).then_some(1)
+        }
+    }
+    if !vertices.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut corners = [usize::MAX; 4];
+    for (i, xyuv) in vertices.chunks_exact(4).enumerate() {
+        let (u, v) = (bit(xyuv[2])?, bit(xyuv[3])?);
+        let slot = &mut corners[if v == 0 { u } else { 3 - u }];
+        if *slot != usize::MAX {
+            return None;
+        }
+        *slot = i;
+    }
+    // In each pair of triangles, the two omitted vertices must be opposite.
+    let mut masks = [0_u8; 2];
+    for (t, &index) in indices.iter().enumerate() {
+        let corner = corners.iter().position(|&i| i == index as usize)?;
+        masks[t / 3] |= 1 << corner;
+    }
+    masks.sort_unstable();
+    if !matches!(masks, [7, 13] | [11, 14]) {
+        return None;
+    }
+    let [a, b, c, d] = corners.map(|i| [vertices[i * 4], vertices[i * 4 + 1]]);
+    let x = [b[0] - a[0], b[1] - a[1]];
+    let y = [c[0] - b[0], c[1] - b[1]];
+    let dx = (d[0] - c[0]) + x[0];
+    let dy = (d[1] - c[1]) + x[1];
+    let w = x[0].hypot(x[1]);
+    let h = y[0].hypot(y[1]);
+    let cosine = (x[0] / w) * (y[0] / h) + (x[1] / w) * (y[1] / h);
+    (dx * dx + dy * dy <= 0.01 && cosine.abs() <= 0.01).then_some(corners)
+}
+
 #[path = "codec/roots.rs"]
 pub mod roots;
 

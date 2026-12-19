@@ -72,6 +72,33 @@ pub fn encode() -> bool {
 }
 
 #[no_mangle]
+pub fn image_corners() -> bool {
+    run(|input, output| {
+        let Some((coords, triangles)) = input.numbers.split_at_checked(16) else {
+            return Ok(());
+        };
+        let mut vertices = [0_f32; 16];
+        let mut indices = [0_u32; 6];
+        if triangles.len() != indices.len() {
+            return Ok(());
+        }
+        for (out, &v) in vertices.iter_mut().zip(coords) {
+            *out = v as f32;
+        }
+        for (out, &i) in indices.iter_mut().zip(triangles) {
+            if i != i as u32 as f64 {
+                return Ok(());
+            }
+            *out = i as u32;
+        }
+        if let Some(corners) = codec::image_corners(&vertices, &indices) {
+            output.numbers.extend(corners.map(|i| i as f64));
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
 pub fn image_origin() -> bool {
     run(|input, output| {
         let mut extra = &input.bytes[..];
@@ -81,6 +108,7 @@ pub fn image_origin() -> bool {
                 if let Some((slot, clock)) = origin {
                     output.numbers.extend([slot as f64, clock as f64]);
                 }
+                output.bytes.extend(extra);
             }
             [slot, clock] => {
                 if slot != slot as u16 as f64
@@ -287,18 +315,23 @@ pub fn stored_text_order() -> bool {
     })
 }
 
-/// One transfer for every physical root. The UUID table uses dense indices,
-/// including the system UUID at zero. Negative lengths denote erasures.
+/// A single transfer carries the plain text followed by the UUID table.
+/// Dense author index zero is the system UUID. Negative lengths are erasures.
 #[no_mangle]
 pub fn roots() -> bool {
-    use codec::roots::{assemble, Frame};
+    use codec::roots::{assemble_with_text, Frame};
     use order::{Id, Item};
     run(|input, output| {
-        let authors = input.bytes.as_chunks::<16>().0;
         let mut numbers = input.numbers.iter();
         let next = |it: &mut std::slice::Iter<'_, f64>| {
             it.next().copied().ok_or("Invalid native root layout")
         };
+        let (mut data, authors) = input
+            .bytes
+            .split_at_checked(next(&mut numbers)? as usize)
+            .ok_or("Truncated text authors")?;
+        let authors = authors.as_chunks::<16>().0;
+        let mut contents = Vec::new();
         let id = |it: &mut std::slice::Iter<'_, f64>| {
             let actor = authors
                 .get(next(it)? as usize)
@@ -314,11 +347,16 @@ pub fn roots() -> bool {
             if next(&mut numbers)? != 0. {
                 frame.width = Some((id(&mut numbers)?, next(&mut numbers)? as f32));
             }
+            let mut strings = Vec::new();
             for _ in 0..runs as usize {
                 let key = id(&mut numbers)?;
                 let left = id(&mut numbers)?;
                 let right = id(&mut numbers)?;
                 let len = next(&mut numbers)?;
+                let bytes = data
+                    .split_off(..next(&mut numbers)? as usize)
+                    .ok_or("Truncated text run")?;
+                strings.push(std::str::from_utf8(bytes).map_err(|_| "Invalid text run")?);
                 frame.runs.push((
                     Item {
                         id: key,
@@ -333,8 +371,9 @@ pub fn roots() -> bool {
                 frame.styles.push((id(&mut numbers)?, id(&mut numbers)?));
             }
             frames.push(frame);
+            contents.push(strings);
         }
-        let view = assemble(&frames)?;
+        let view = assemble_with_text(&frames, |f, r| contents[f][r])?;
         let geometry = view.geometry(&frames);
         let legacy = geometry.legacy.map_or(legacy, f64::from);
         let width = view

@@ -16,6 +16,7 @@ interface Native {
     roots(): number
     text_width(legacy: number, registered: number): number
     stored_text_order(): number
+    image_corners(): number
     image_origin(): number
     scene_stamps(): number
     varuint(): number
@@ -61,6 +62,14 @@ export function effectiveRootTextWidth(legacy: number, registered = 0): number {
     return native().text_width(legacy, registered)
 }
 
+/** Vertex indices for the tablet's TL, TR, BR, BL texture corners.
+ * Null means the placement should be preserved without editing. */
+export function imageCorners(vertices: readonly number[], indices: readonly number[]): [number, number, number, number] | null {
+    if (vertices.length !== 16 || indices.length !== 6) return null
+    const { numbers } = transfer(EMPTY, [...vertices, ...indices], api => api.image_corners())
+    return numbers.length ? [numbers[0]!, numbers[1]!, numbers[2]!, numbers[3]!] : null
+}
+
 /** Native image value field 5, preserved inside extraValueData. */
 export function imageMoveOrigin(extraValueData: Uint8Array): CrdtId | null {
     if (!extraValueData.length) return null
@@ -68,8 +77,9 @@ export function imageMoveOrigin(extraValueData: Uint8Array): CrdtId | null {
     return numbers.length ? crdtId(numbers[0]!, numbers[1]!) : null
 }
 
-/** Replace the first-placement link, retaining all subsequent optional fields. */
-export function withImageMoveOrigin(extraValueData: Uint8Array, firstPlacement: CrdtId): Uint8Array {
+/** Replace the first-placement link or remove it for a copy. Keep all later fields. */
+export function withImageMoveOrigin(extraValueData: Uint8Array, firstPlacement: CrdtId | null): Uint8Array {
+    if (firstPlacement === null) return transfer(extraValueData, [], api => api.image_origin()).data.slice()
     const { part1, part2 } = firstPlacement
     return transfer(extraValueData, [part1, part2], api => api.image_origin()).data.slice()
 }

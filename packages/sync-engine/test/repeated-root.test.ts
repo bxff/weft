@@ -1,4 +1,6 @@
 import { expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import {
     type TextItem, type RootTextBlock, END_MARKER, RmDocument, crdtId, createRootText, insertText,
     lww, rootTextCharPositions, writeBlocks,
@@ -128,4 +130,25 @@ test('consolidation retains the highest reader version and rejects unknown parag
     }
     first.text.styles.set('0:0', { timestamp: id(59), value: 1, extra: Uint8Array.of(0x21, 2, 0x34, 1, 0, 0, 0) })
     expect(pageText(parseTextPage(page(first, second)))).toBe('AB')
+})
+
+// The same captured input bytes drive the Rust checkpoint tests. Expected
+// text and IDs come from the first and second 3.29 reader/writer passes.
+test('captured repeated roots preserve text identities or remain untouched', () => {
+    const path = join(import.meta.dir, '../../../device/revisions/tests/fixtures/repeated-roots.json')
+    type Capture = { page: string; text?: string; ids?: string }
+    const captures: Record<string, Capture> = JSON.parse(readFileSync(path, 'utf8'))
+    for (const [name, { page, text, ids }] of Object.entries(captures)) {
+        const bytes = Buffer.from(page, 'base64')
+        const doc = RmDocument.parse(bytes, { strictFraming: true })
+        if (text === undefined) {
+            expect(() => parseTextPage(bytes, true), name).toThrow(PageTextError)
+            expect(() => doc.rootTextBlock, name).toThrow()
+        } else {
+            expect(pageText(doc), name).toBe(text)
+            const positions = rootTextCharPositions(doc.rootTextBlock!.text)
+            expect(positions.map(({ id }) => `${id.part1}:${id.part2}`).join(' '), name).toBe(ids)
+        }
+        expect(bytes.equals(doc.serialize()), name).toBeTrue()
+    }
 })

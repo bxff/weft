@@ -1,6 +1,6 @@
 //! Synthetic byte controls from the Paper Pro 3.29 page reader and writer.
 //! The archived ARM64 checks supplied the file header and stubbed device I/O.
-//! Keep only exact digests and the input generators here.
+//! Raw regression inputs contain only the previously captured test pages.
 use sha2::{Digest, Sha256};
 use weft_revisions::codec::{
     convert_legacy, decode_page, encode_page, image_origin, page_version, read_frame, read_id,
@@ -556,4 +556,41 @@ fn repeated_root_slices_keep_erasures_compact_across_an_interior_insert() {
             ),
         ]
     );
+}
+
+// Existing captures from the 3.29 reader. The SDK checks the corresponding
+// displayed characters and IDs in this same corpus. A missing expectation
+// means the input conflicts, drops a value or changes on native reopen.
+#[test]
+fn repeated_root_captures_preserve_sources_and_reopen_stably() {
+    use base64::prelude::*;
+    use weft_revisions::ink::{native_apply, native_changes};
+    #[derive(serde::Deserialize)]
+    struct Capture {
+        page: String,
+        text: Option<String>,
+    }
+    let cases: std::collections::BTreeMap<String, Capture> =
+        serde_json::from_str(include_str!("fixtures/repeated-roots.json")).unwrap();
+    for (name, capture) in cases {
+        let bytes = BASE64_STANDARD.decode(capture.page).unwrap();
+        assert_eq!(reencode(&bytes), bytes, "{name}");
+        let input = native_changes(None, &bytes);
+        if capture.text.is_none() {
+            assert!(input.is_none(), "{name}");
+            continue;
+        }
+        let input = input.expect(&name);
+        assert_eq!(input.original(), Some(bytes.as_slice()), "{name}");
+        let first = native_apply(None, &[input]).expect(&name);
+        let reopened = native_changes(None, first.page()).expect(&name);
+        let second = native_apply(None, &[reopened]).expect(&name);
+        assert_eq!(first, second, "{name}");
+        assert!(
+            native_changes(Some(&bytes), first.page())
+                .expect(&name)
+                .is_empty(),
+            "{name}"
+        );
+    }
 }

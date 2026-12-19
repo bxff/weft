@@ -1,9 +1,20 @@
+import { imageCorners } from '@weft/rm-format'
 import type { TLImageShape } from 'tldraw'
 
 type Texture = Pick<TLImageShape['props'], 'flipX' | 'flipY' | 'crop'>
+type Point = { x: number; y: number }
+export type ImageMesh = { vertices: number[]; indices: number[] }
+export type ImageFrame = {
+    origin: Point; right: Point; bottom: Point
+    texture: Texture
+    mesh: ImageMesh | null
+}
 
-// Each native corner is (x, y, u, v). tldraw crops the already flipped
-// image, so the crop coordinates must be mirrored along each flipped axis.
+const full: Texture = { flipX: false, flipY: false, crop: null }
+const quadIndices = [0, 1, 2, 2, 3, 0]
+
+// Older Weft pages may contain a fractional UV crop. tldraw crops the
+// already flipped image, so mirror the crop on each flipped axis.
 export function imageTexture(v: number[]): Texture | undefined {
     const u0 = v[2]!, v0 = v[3]!, u1 = v[10]!, v1 = v[11]!
     if (v.length !== 16 || v[6] !== u1 || v[7] !== v0 || v[14] !== u0 || v[15] !== v1 ||
@@ -15,20 +26,80 @@ export function imageTexture(v: number[]): Texture | undefined {
     return { flipX, flipY, crop: full ? null : { topLeft, bottomRight } }
 }
 
-export function imageVertices(source: number[], corners: { x: number; y: number }[], { flipX, flipY, crop }: Texture) {
-    // Preserve an unfamiliar native mapping verbatim on moves and copies.
-    if (!imageTexture(source)) {
-        const vertices = source.slice()
-        corners.forEach(({ x, y }, i) => {
-            vertices[4 * i] = x
-            vertices[4 * i + 1] = y
-        })
-        return vertices
+/** The tablet labels the corners by texture coordinate. Use the same
+ * diagonal midpoint and edge lengths. The editor needs positive extents,
+ * so express a reflected native basis through the texture's flip flags. */
+export function imageFrame({ vertices: v, indices }: ImageMesh): ImageFrame | undefined {
+    const corners = imageCorners(v, indices)
+    if (corners) {
+        const a = corners[0] * 4, b = corners[1] * 4, c = corners[2] * 4
+        const flipX = corners[1] === 0 || corners[2] === 0
+        const x = (v[b]! - v[a]!) * (flipX ? -1 : 1)
+        const y = (v[b + 1]! - v[a + 1]!) * (flipX ? -1 : 1)
+        const dx = v[c]! - v[b]!, dy = v[c + 1]! - v[b + 1]!
+        const flipY = x * dy - y * dx < 0
+        const ratio = Math.hypot(dx, dy) / Math.hypot(x, y)
+        const origin = { x: (v[a]! + v[c]! - x + y * ratio) / 2, y: (v[a + 1]! + v[c + 1]! - y - x * ratio) / 2 }
+        return {
+            origin, right: { x: origin.x + x, y: origin.y + y },
+            bottom: { x: origin.x - y * ratio, y: origin.y + x * ratio },
+            texture: { flipX, flipY, crop: null }, mesh: null,
+        }
     }
-    const { topLeft, bottomRight } = crop ?? { topLeft: { x: 0, y: 0 }, bottomRight: { x: 1, y: 1 } }
-    return corners.flatMap(({ x, y }, i) => {
-        const u = i === 0 || i === 3 ? topLeft.x : bottomRight.x
-        const v = i < 2 ? topLeft.y : bottomRight.y
-        return [x, y, flipX ? 1 - u : u, flipY ? 1 - v : v]
-    })
+    // Retain the actual triangles of an unfamiliar placement for read-only
+    // display. Never turn an arbitrary mesh into a new rectangular photo.
+    if (v.length < 12 || v.length % 4 || !v.every(Number.isFinite) || !indices.length ||
+        indices.length % 3 || indices.some(i => !Number.isInteger(i) || i < 0 || i >= v.length / 4)) return
+    let x = Infinity, y = Infinity, maxX = -Infinity, maxY = -Infinity
+    for (let i = 0; i < v.length; i += 4) {
+        x = Math.min(x, v[i]!)
+        y = Math.min(y, v[i + 1]!)
+        maxX = Math.max(maxX, v[i]!)
+        maxY = Math.max(maxY, v[i + 1]!)
+    }
+    if (!(maxX > x && maxY > y)) return
+    const vertices = v.slice()
+    for (let i = 0; i < v.length; i += 4) {
+        vertices[i] = (v[i]! - x) / (maxX - x)
+        vertices[i + 1] = (v[i + 1]! - y) / (maxY - y)
+    }
+    return {
+        origin: { x, y }, right: { x: maxX, y }, bottom: { x, y: maxY },
+        texture: full, mesh: { vertices, indices: indices.slice() },
+    }
+}
+
+/** Carry each original vertex through the change in editor basis. In
+ * particular, a translation leaves the native residuals and winding alone. */
+export function imageVertices(source: number[], corners: Point[], texture: Texture, indices = quadIndices) {
+    const frame = imageFrame({ vertices: source, indices })
+    if (!frame) throw Error('Invalid image placement')
+    const { origin, right, bottom } = frame
+    const ux = right.x - origin.x, uy = right.y - origin.y
+    const vx = bottom.x - origin.x, vy = bottom.y - origin.y
+    const det = ux * vy - uy * vx
+    const p = corners[0]!, q = corners[1]!, r = corners[3]!
+    const vertices = source.slice()
+    const current = frame.mesh ? imageTexture(source) : frame.texture
+    for (let i = 0; i < source.length; i += 4) {
+        const x = source[i]! - origin.x, y = source[i + 1]! - origin.y
+        const a = (x * vy - y * vx) / det
+        const b = (y * ux - x * uy) / det
+        vertices[i] = p.x + a * (q.x - p.x) + b * (r.x - p.x)
+        vertices[i + 1] = p.y + a * (q.y - p.y) + b * (r.y - p.y)
+        if (!current) continue
+        if (texture.crop || current.crop) {
+            // Older crop previews remain reversible. The editor and writer
+            // both reject new non-unit texture coordinates.
+            const { topLeft, bottomRight } = texture.crop ?? { topLeft: { x: 0, y: 0 }, bottomRight: { x: 1, y: 1 } }
+            const u = i === 0 || i === 12 ? topLeft.x : bottomRight.x
+            const v = i < 8 ? topLeft.y : bottomRight.y
+            vertices[i + 2] = texture.flipX ? 1 - u : u
+            vertices[i + 3] = texture.flipY ? 1 - v : v
+        } else {
+            if (texture.flipX !== current.flipX) vertices[i + 2] = 1 - source[i + 2]!
+            if (texture.flipY !== current.flipY) vertices[i + 3] = 1 - source[i + 3]!
+        }
+    }
+    return vertices
 }

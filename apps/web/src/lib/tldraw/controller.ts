@@ -68,7 +68,10 @@ import {
     PenColor,
     type Line,
     type SceneLineItemBlock,
+    type GlyphRange,
+    type SceneItem,
     type Image,
+    withImageMoveOrigin,
     type Text,
 } from '@weft/rm-format'
 import {
@@ -89,13 +92,19 @@ import {
     DEVICE_TEXT_LEFT_MARGIN_INK,
 } from './text-metrics'
 import { computeAnchorOffsets } from './text-anchor-layout'
-import { imageTexture, imageVertices } from './image-texture'
+import { drawableRect, pdfHighlightRecord, type PdfHighlightShape } from './PdfHighlightShapeUtil'
+import { imageFrame, imageVertices, type ImageFrame } from './image-texture'
 import { CanvasHistory, guardHistory, isReplayingHistory } from './canvas-history'
 import { canvasGroups, displayStack, validIndex } from './canvas-order'
 import { extractPlainText, projectionKeys, projectionRevision, RETRY_TEXT_PROJECTION, ShapeInkProjector } from './shape-projection'
 import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts'
 import { atom, getPointsFromDrawSegments } from 'tldraw'
 import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
+
+function paintItem(item: SceneItem): item is Line | Image | GlyphRange {
+    return item.kind === 'line' || item.kind === 'image' ||
+        item.kind === 'glyphRange' && item.rectangles.some(drawableRect)
+}
 
 const EMPTY_PHOTO_SRC = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
 type AnchorOffset = { dx: number; dy: number }
@@ -286,6 +295,7 @@ export class StudioController {
     private deviceTextSaveFailed = false
     private releaseHistory?: () => void
     private canvasGuardUnsub?: () => void
+    private nativeGuardUnsub?: () => void
     private anchorHistoryUnsub: (() => void) | null = null
     private storeUnsub: (() => void) | null = null
     constructor(private readonly opts: ControllerOptions) {
@@ -340,6 +350,7 @@ export class StudioController {
             return selectedShapeIds === next.selectedShapeIds && erasingShapeIds === next.erasingShapeIds
                 ? next : { ...next, selectedShapeIds, erasingShapeIds }
         })
+        this.nativeGuardUnsub = this.guardNativeMarks()
         this.renderInitial()
         // first render measured wraps before the RM webfonts were resident;
         // re-settle device-text layout once they load (no-op if cached)
@@ -552,6 +563,7 @@ export class StudioController {
         // switched-away controller stops reacting to the next page's edits
         this.releaseHistory?.()
         this.canvasGuardUnsub?.()
+        this.nativeGuardUnsub?.()
         this.anchorHistoryUnsub?.()
         this.anchorHistoryUnsub = null
         this.storeUnsub?.()
@@ -626,6 +638,13 @@ export class StudioController {
             if (block.type === 'sceneInfo' && block.paperSize) {
                 isPaperProScene ||= block.paperSize.includes(PAPER_PRO_SCREEN_WIDTH) &&
                     block.paperSize.includes(PAPER_PRO_SCREEN_HEIGHT)
+            } else if (block.type === 'sceneGlyphItem' && !block.deletedLength && block.glyph) {
+                const off = anchorOff.get(crdtIdKey(block.itemId))
+                for (const rect of block.glyph.rectangles) {
+                    if (!drawableRect(rect)) continue
+                    minX = Math.min(minX, rect.x + (off?.dx ?? 0))
+                    maxY = Math.max(maxY, rect.y + rect.h + (off?.dy ?? 0))
+                }
             } else if (block.type === 'sceneLineItem' && block.deletedLength === 0 && block.line) {
                 const off = anchorOff.get(crdtIdKey(block.itemId))
                 const dx = off?.dx ?? 0
@@ -640,12 +659,11 @@ export class StudioController {
                 block.image
             ) {
                 // an image near the bottom must grow the page like ink.
-                // Quad = 4 corners x (x,y,u,v).
                 const off = anchorOff.get(crdtIdKey(block.itemId))
                 const dx = off?.dx ?? 0
                 const dy = off?.dy ?? 0
                 const v = block.image.vertices
-                for (let i = 0; i + 1 < v.length && i < 16; i += 4) {
+                for (let i = 0; i + 1 < v.length; i += 4) {
                     if (v[i]! + dx < minX) minX = v[i]! + dx
                     if (v[i + 1]! + dy > maxY) maxY = v[i + 1]! + dy
                 }
@@ -785,7 +803,7 @@ export class StudioController {
         const resolver = new RefResolver(doc)
         const wantInk = new Set<string>()
         for (const [itemId, item] of doc.tree().walk()) {
-            if (item.kind !== 'line' && item.kind !== 'image') continue
+            if (!paintItem(item)) continue
             const ref = resolver.toRef(itemId)
             if (!ref) continue
             const key = itemRefKey(ref)
@@ -970,7 +988,7 @@ export class StudioController {
         return { x: local.e, y: local.f, rotation: Math.atan2(local.b, local.a), parentId: parent.shapeId as TLShapeId }
     }
 
-    /** Native sequence order, including pen marks and photos, is authoritative.
+    /** Native sequence order, including pen marks, highlights and photos, is authoritative.
      * A received revision only changes the SDK display. It cannot emit another
      * journal operation or replace a user's still-pending placement. */
     private applyBrowserOrder(): void {
@@ -992,7 +1010,7 @@ export class StudioController {
         }
         const ordered: TLShapeId[] = []
         for (const [id, item] of doc.tree().walk()) {
-            if (item.kind !== 'line' && item.kind !== 'image') continue
+            if (!paintItem(item)) continue
             const ref = refs.toRef(id)
             const owner = ref && owners.get(itemRefKey(ref))
             if (owner) ordered.push(owner)
@@ -1055,18 +1073,31 @@ export class StudioController {
     readonly initialCameraReady = atom('Notebook camera restored', false)
     onPaperProInkImported?: () => void
     private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number; placement?: { dx: number; dy: number; line: Line } }>()
-    private paintColors?: { document: OfflineSession['document']; values: Map<string, number | undefined> }
+    private paintColors?: {
+        document: OfflineSession['document']
+        values: Map<string, number | undefined>
+        opaqueImages: Set<string>
+    }
 
     private nativeColors(document: OfflineSession['document']) {
         if (this.paintColors?.document !== document) {
             const values = new Map<string, number | undefined>()
+            const opaqueImages = new Set<string>()
             const resolver = new RefResolver(document)
             for (const b of document.blocks) {
-                if (b.type !== 'sceneLineItem' || !b.line || !b.extraValueData.length) continue
+                // Undo cannot recover unknown inner fields from a tombstone.
+                // Keep these placements visible without allowing a local edit.
+                if (b.type === 'sceneImageItem' && b.image &&
+                    (b.headerExtension?.length || b.extraData.length || b.version.current > 2 ||
+                        b.extraValueData.length && withImageMoveOrigin(b.extraValueData, null).length)) {
+                    opaqueImages.add(crdtIdKey(b.itemId))
+                }
+                if (!(b.type === 'sceneLineItem' && b.line || b.type === 'sceneGlyphItem' && b.glyph)) continue
+                if (!b.extraValueData.length) continue
                 const ref = resolver.toRef(b.itemId)
-                if (ref) values.set(itemRefKey(ref), readViewerInkArgb(b.extraValueData))
+                if (ref) values.set(itemRefKey(ref), readViewerInkArgb(b.extraValueData, b.type === 'sceneGlyphItem' ? 10 : 8))
             }
-            this.paintColors = { document, values }
+            this.paintColors = { document, values, opaqueImages }
         }
         return this.paintColors.values
     }
@@ -1203,7 +1234,9 @@ export class StudioController {
         if (previous.type === 'image' && next.type === 'image') {
             const { assetId, w, h, crop, flipX, flipY } = previous.props
             return { ...next, ...geometry, props: { ...next.props, assetId, w, h, crop, flipX, flipY },
-                meta: { ...meta, weftNativeImageUuid: previous.meta.weftNativeImageUuid } }
+                isLocked: previous.isLocked,
+                meta: { ...meta, weftNativeImageUuid: previous.meta.weftNativeImageUuid,
+                    weftReadOnlyNative: previous.meta.weftReadOnlyNative, weftImageMesh: previous.meta.weftImageMesh } }
         }
         return next
     }
@@ -1238,7 +1271,7 @@ export class StudioController {
         // the Z-LAYERING test in sync-engine/test/session.test.ts).
         const page = this.editor.getCurrentPageId()
         const records: {
-            shape: TLShapePartial<TLDrawShape | TLImageShape>
+            shape: TLShapePartial<TLDrawShape | TLImageShape | PdfHighlightShape>
             key: string
             offset: AnchorOffset
             line: Line | undefined
@@ -1250,7 +1283,7 @@ export class StudioController {
         const selected = this.editor.inputs.getIsPointing() ? new Set(this.editor.getSelectedShapeIds()) : null
         const reserved = new Set(this.session.currentOverlay.shapes.map(s => s.shapeId))
         for (const [itemId, item] of doc.tree().walk()) {
-            if (item.kind !== 'line' && item.kind !== 'image') continue
+            if (!paintItem(item)) continue
             const ref = resolver.toRef(itemId)
             if (!ref) continue
             const key = itemRefKey(ref)
@@ -1266,6 +1299,13 @@ export class StudioController {
                     pendingStart = records.length
                 }
                 if (localPhoto) continue
+                if (item.kind === 'glyphRange') {
+                    const record = pdfHighlightRecord(existing, item, rmArgb ?? undefined, off, page)
+                    if (record && (live.x !== record.x || live.y !== record.y || !isEqual(live.props, record.props))) {
+                        moves.push({ key, offset: off, change: record })
+                    }
+                    continue
+                }
                 const prev = this.inkShapeOff.get(key) ?? NO_ANCHOR
                 const lineSource = this.inkLineSources.get(key)
                 const lineChanged = item.kind === 'line' && live.type === 'draw' &&
@@ -1279,7 +1319,11 @@ export class StudioController {
                 }
                 let change: TLShapePartial | undefined
                 if (item.kind === 'image' && live.type === 'image') {
-                    const geometry = this.nativeImageGeometry(item, off, live)
+                    const frame = imageFrame(item)
+                    if (!frame) continue
+                    const readOnly = !!frame.mesh || !!this.paintColors?.opaqueImages.has(crdtIdKey(itemId))
+                    const lockChanged = readOnly !== (live.meta.weftReadOnlyNative === true)
+                    const geometry = this.nativeImageGeometry(frame, off, live)
                     const asset = live.props.assetId ? this.editor.getAsset(live.props.assetId) : undefined
                     // A pasted or duplicated image may still use the old asset.
                     // Rebind only the native placement to a fresh source record.
@@ -1287,20 +1331,24 @@ export class StudioController {
                         ? this.createNativeImageAsset(item.filename, geometry?.w ?? live.props.w, geometry?.h ?? live.props.h)
                         : live.props.assetId
                     const uuid = bytesToUuidLE(item.uuid.value)
-                    const texture = imageTexture(item.vertices) ?? { crop: null, flipX: false, flipY: false }
+                    const texture = frame.texture
                     const geometryChanged = geometry && (live.x !== geometry.x || live.y !== geometry.y ||
                         live.rotation !== geometry.rotation || live.props.w !== geometry.w || live.props.h !== geometry.h)
-                    const previousQuad = this.inkImageSources.get(key)?.vertices
+                    const previous = this.inkImageSources.get(key)
+                    const previousQuad = previous?.vertices
                     // Native files store quad coordinates as float32. Compare
                     // the source, not rounding differences in SDK geometry.
                     const sourceGeometryChanged = previousQuad && (previousQuad.length !== item.vertices.length ||
-                        previousQuad.some((value, i) => Math.fround(value) !== Math.fround(item.vertices[i]!)))
+                        previousQuad.some((value, i) => Math.fround(value) !== Math.fround(item.vertices[i]!)) ||
+                        !isEqual(previous!.indices, item.indices))
                     if (assetId !== live.props.assetId || live.meta.weftNativeImageUuid !== uuid ||
-                        prev.dx !== off.dx || prev.dy !== off.dy || geometryChanged || sourceGeometryChanged) {
+                        prev.dx !== off.dx || prev.dy !== off.dy || geometryChanged || sourceGeometryChanged || lockChanged) {
                         const { w, h, ...position } = geometry ?? { w: live.props.w, h: live.props.h }
                         change = { id: existing, type: 'image', ...position, props: { w, h, assetId, ...texture },
+                            ...(lockChanged && { isLocked: readOnly }),
                             meta: { ...live.meta, weftNativeImageUuid: uuid, weftAnchorX: off.dx, weftAnchorY: off.dy,
-                                ...(sourceGeometryChanged &&
+                                weftImageMesh: frame.mesh, weftReadOnlyNative: readOnly,
+                                ...((sourceGeometryChanged || lockChanged) &&
                                     { weftNativeGeometry: Number(live.meta.weftNativeGeometry ?? 0) + 1 }) } }
                     }
                     this.inkImageSources.set(key, item)
@@ -1329,12 +1377,17 @@ export class StudioController {
             let id = grouped?.get(key)?.id ?? createShapeId(native)
             for (let i = 1; reserved.has(id) || this.editor.getShape(id); i++) id = createShapeId(native + '-' + i)
             reserved.add(id)
-            const record = item.kind === 'image' ? this.imageRecord(id, item, off) : lineToDrawShape(id, item)
+            const record = item.kind === 'glyphRange' ? pdfHighlightRecord(id, item, rmArgb ?? undefined, off, page)
+                : item.kind === 'image' ? this.imageRecord(id, item, off) : lineToDrawShape(id, item)
             if (!record) continue
             if (record.type === 'draw') {
                 record.x += off.dx * RM_SCALE
                 record.y += off.dy * RM_SCALE
                 record.meta = { ...record.meta, rmArgb, weftAnchorX: off.dx, weftAnchorY: off.dy }
+            }
+            if (record.type === 'image' && this.paintColors?.opaqueImages.has(crdtIdKey(itemId))) {
+                record.isLocked = true
+                record.meta = { ...record.meta, weftReadOnlyNative: true }
             }
             // Imported geometry is already in page space. Avoid SDK auto-parenting
             // to a local frame or focused group when a remote item arrives.
@@ -1372,10 +1425,13 @@ export class StudioController {
             if (localPhoto) this.editor.markHistoryStoppingPoint('insert photo')
             this.editor.createShapes(shapes)
             if (room > 0 && shapes.length > room) {
-                // The SDK rejects oversized batches atomically. Before the mixed
-                // batch, photos used their available slots before the ink batch.
-                const photos = shapes.filter(shape => shape.type === 'image').slice(0, room)
-                if (photos.length) this.editor.createShapes(photos)
+                // The SDK rejects oversized batches atomically. Preserve every
+                // previously displayable mark and fill free slots in paint order.
+                const excess = shapes.length - room
+                const omitted = new Set(shapes.filter(s => s.type === 'pdf-highlight').slice(-excess).map(s => s.id))
+                const fallback = omitted.size === excess ? shapes.filter(s => !omitted.has(s.id))
+                    : shapes.filter(s => s.type === 'image').slice(0, room)
+                if (fallback.length) this.editor.createShapes(fallback)
             }
 
             const created = this.editor.getCurrentPageShapeIds()
@@ -1422,15 +1478,11 @@ export class StudioController {
     }
 
     private nativeImageGeometry(
-        item: { vertices: number[] },
+        frame: ImageFrame,
         off: { dx: number; dy: number },
         shape?: TLShape,
     ) {
-        const v = item.vertices
-        if (v.length < 14) return
-        const [top, right, bottom] = this.nativePointsInParent([
-            { x: v[0]!, y: v[1]! }, { x: v[4]!, y: v[5]! }, { x: v[12]!, y: v[13]! },
-        ], off, shape)
+        const [top, right, bottom] = this.nativePointsInParent([frame.origin, frame.right, frame.bottom], off, shape)
         const dx = right!.x - top!.x
         const dy = right!.y - top!.y
         const w = Math.hypot(dx, dy)
@@ -1441,12 +1493,14 @@ export class StudioController {
 
     private imageRecord(
         id: TLShapeId,
-        item: { filename: string | null; vertices: number[]; uuid: { value: Uint8Array } },
+        item: Image,
         anchorOff?: { dx: number; dy: number },
     ): TLShapePartial<TLImageShape> | null {
         if (!item.filename) return null
         const filename = item.filename
-        const geometry = this.nativeImageGeometry(item, anchorOff ?? NO_ANCHOR)
+        const frame = imageFrame(item)
+        if (!frame) return null
+        const geometry = this.nativeImageGeometry(frame, anchorOff ?? NO_ANCHOR)
         if (!geometry) return null
         const { w, h, ...position } = geometry
         const assetId = this.createNativeImageAsset(filename, w, h)
@@ -1458,8 +1512,10 @@ export class StudioController {
             id,
             type: 'image',
             ...position,
-            props: { assetId, w, h, ...imageTexture(item.vertices) },
+            isLocked: !!frame.mesh,
+            props: { assetId, w, h, ...frame.texture },
             meta: { rmBrush: 'rm-image', weftNativeImageUuid: bytesToUuidLE(item.uuid.value),
+                weftImageMesh: frame.mesh, weftReadOnlyNative: !!frame.mesh,
                 weftAnchorX: anchorOff?.dx ?? 0, weftAnchorY: anchorOff?.dy ?? 0 },
         }
     }
@@ -1575,7 +1631,7 @@ export class StudioController {
     }
 
     private noteChange(record: TLShape, before?: TLShape, preservedPose = false): void {
-        if (record.typeName !== 'shape') return
+        if (record.typeName !== 'shape' || record.meta.weftReadOnlyNative === true) return
         const prior = this.pending.get(record.id)
         if (prior?.kind === 'delete') {
             // Undo before the erase flushes resumes any earlier gesture.
@@ -1618,7 +1674,7 @@ export class StudioController {
             if (moved || ordered) for (const id of this.editor.getShapeAndDescendantIds([record.id])) {
                 if (id === record.id) continue
                 const child = this.editor.getShape(id)
-                if (!child || child.meta.detached) continue
+                if (!child || child.meta.detached || child.meta.weftReadOnlyNative === true) continue
                 if (child.meta.rmBrush) {
                     if (ordered) this.queueNativeOrder(child)
                     if (moved) {
@@ -1968,7 +2024,7 @@ export class StudioController {
             const key = itemRefKey(item)
             const shape = this.inkShapes.get(key)
             const edit = shape && batch.get(shape)
-            if (!shape || edit?.kind !== 'delete') continue
+            if (!shape || edit?.kind !== 'delete' || this.detachedShapes.has(shape)) continue
             this.erased.set(shape, {
                 placement: { type: 'restore-ink', source, item, argb: this.nativeColors(doc).get(key) },
                 interrupted: edit.interrupted,
@@ -2436,6 +2492,26 @@ export class StudioController {
         return this.hiddenShapes.get().has(id)
     }
 
+    /** The SDK's lock is user-toggleable. These native records are display
+     * only. A newer page may still replace or erase them remotely. */
+    private guardNativeMarks(): () => void {
+        const effects = this.editor.sideEffects
+        const change = effects.registerBeforeChangeHandler('shape', (before, after, source) => {
+            if (source !== 'user') return after
+            if (before.meta.weftReadOnlyNative === true) return before
+            // Reject the entire crop gesture, including its position shift.
+            if (before.meta.rmBrush === 'rm-image' && after.type === 'image' && after.props.crop) return before
+            return after
+        })
+        const remove = effects.registerBeforeDeleteHandler('shape', (shape, source) => {
+            if (source === 'user' && shape.meta.weftReadOnlyNative === true) return false
+        })
+        return () => {
+            change()
+            remove()
+        }
+    }
+
     private readonly detachedInk = new Set<TLShapeId>()
     private readonly detachedShapes = new Set<TLShapeId>()
 
@@ -2474,6 +2550,10 @@ export class StudioController {
         const layers = doc.layers()
         this.detachedInk.clear()
         this.detachedShapes.clear()
+        for (const [key, id] of this.inkShapes) {
+            if (this.inkLineSources.has(key)) continue
+            if (this.editor.getShape(id)?.meta.weftReadOnlyNative === true) this.detachedShapes.add(id)
+        }
         for (const shape of this.session.currentOverlay.shapes) {
             if (shape.state !== 'detached') continue
             this.detachedShapes.add(shape.shapeId as TLShapeId)
@@ -2633,7 +2713,7 @@ export class StudioController {
     /** Project a dragged/resized/rotated rm-image shape to a move-image op. */
     private projectImageMove(shapeId: TLShapeId): NativeReplacement | null {
         const shape = this.editor.getShape(shapeId)
-        if (!shape || shape.type !== 'image') return null
+        if (!shape || shape.type !== 'image' || shape.meta.weftReadOnlyNative === true || shape.props.crop) return null
         // Undo and Duplicate can share one flush. The source may still
         // be a tombstone, but only the original gets its old paint slot.
         const entries = [...this.inkShapes]
@@ -2659,7 +2739,7 @@ export class StudioController {
             { x: shape.x, y: shape.y, rotation: shape.rotation,
                 m: [t.a, t.b, t.c, t.d, t.e - off.dx * RM_SCALE, t.f - off.dy * RM_SCALE] },
         )
-        const vertices = imageVertices(source.vertices, corners, props)
+        const vertices = imageVertices(source.vertices, corners, props, source.indices)
         if (live) return { type: 'move-image', item, vertices }
         return { type: restore ? 'restore-ink' : 'copy-ink', item, source: { ...source, vertices } }
     }
@@ -2970,7 +3050,7 @@ export class StudioController {
             if (block.type === 'sceneGroupItem' && !block.deletedLength && block.nodeId) {
                 ancestors.set(key(block.nodeId), key(block.parentId))
             }
-            if (block.type !== 'sceneLineItem' && block.type !== 'sceneImageItem') continue
+            if (block.type !== 'sceneLineItem' && block.type !== 'sceneImageItem' && block.type !== 'sceneGlyphItem') continue
             const ref = refs.toRef(block.itemId)
             if (ref) parent.set(itemRefKey(ref), key(block.parentId))
         }
