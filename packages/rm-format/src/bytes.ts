@@ -3,6 +3,7 @@
  * Little-endian throughout. Pure, no I/O.
  */
 
+import { EMPTY, transfer } from './codec.js'
 import { type CrdtId, crdtId } from './crdt-id.js'
 
 export const HEADER_V6 = new TextEncoder().encode(
@@ -56,7 +57,7 @@ export class DataStream {
     }
 
     seek(position: number): void {
-        if (position < 0 || position > this.length) {
+        if (!Number.isSafeInteger(position) || position < 0 || position > this.length) {
             throw new Error(`seek ${position} out of bounds [0, ${this.length}]`)
         }
         this.pos = position
@@ -72,7 +73,7 @@ export class DataStream {
     }
 
     private need(n: number): void {
-        if (this.pos + n > this.length) throw new EofError()
+        if (!Number.isSafeInteger(n) || n < 0 || this.pos + n > this.length) throw new EofError()
     }
 
     private grow(n: number): void {
@@ -135,21 +136,17 @@ export class DataStream {
     }
 
     readVaruint(): number {
-        let shift = 0
-        let result = 0
-        for (;;) {
-            const byte = this.readUint8()
-            // Beyond 32 bits, JS bitwise ops break; use multiplication.
-            result += (byte & 0x7f) * 2 ** shift
-            if (!(byte & 0x80)) return result
-            shift += 7
-            if (shift > 56) throw new Error('varuint too long')
-        }
+        this.need(1)
+        const data = this.getBytes().subarray(this.pos, this.pos + 8)
+        const { numbers } = transfer(data, [], api => api.varuint())
+        this.pos += numbers[1]!
+        return numbers[0]!
     }
 
     readCrdtId(): CrdtId {
-        const part1 = this.readUint8()
+        const part1 = this.readVaruint()
         const part2 = this.readVaruint()
+        if (part1 > 0xffff || part2 >= 2 ** 48) throw new RangeError('Invalid native ID')
         return crdtId(part1, part2)
     }
 
@@ -164,7 +161,7 @@ export class DataStream {
     readTag(expectedIndex: number, expectedType: TagType): void {
         const start = this.pos
         const x = this.readVaruint()
-        const index = x >> 4
+        const index = Math.floor(x / 16)
         const type = x & 0xf
         if (index !== expectedIndex || type !== expectedType) {
             this.pos = start
@@ -179,7 +176,7 @@ export class DataStream {
         const start = this.pos
         try {
             const x = this.readVaruint()
-            return x >> 4 === expectedIndex && (x & 0xf) === expectedType
+            return Math.floor(x / 16) === expectedIndex && (x & 0xf) === expectedType
         } catch {
             return false
         } finally {
@@ -229,21 +226,12 @@ export class DataStream {
     }
 
     writeVaruint(value: number): void {
-        if (value < 0) throw new Error('varuint must be non-negative')
-        for (;;) {
-            const low = value % 128
-            value = Math.floor(value / 128)
-            if (value > 0) this.writeUint8(low | 0x80)
-            else {
-                this.writeUint8(low)
-                return
-            }
-        }
+        this.writeBytes(transfer(EMPTY, [value], api => api.varuint()).data)
     }
 
     writeCrdtId(id: CrdtId): void {
-        if (id.part1 > 0xff || id.part1 < 0) throw new Error(`author index out of range: ${id.part1}`)
-        this.writeUint8(id.part1)
+        if (id.part1 > 0xffff || id.part2 >= 2 ** 48) throw new RangeError('Invalid native ID')
+        this.writeVaruint(id.part1)
         this.writeVaruint(id.part2)
     }
 
@@ -252,6 +240,7 @@ export class DataStream {
     }
 
     writeTag(index: number, type: TagType): void {
-        this.writeVaruint((index << 4) | type)
+        if (!Number.isSafeInteger(index) || index < 0) throw new RangeError('Invalid tag index')
+        this.writeVaruint(index * 16 + type)
     }
 }

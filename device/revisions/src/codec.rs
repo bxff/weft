@@ -1,0 +1,156 @@
+//! reMarkable page framing shared by the revision engine and browser codec.
+//! A record's minimum reader controls compatibility. A newer current version
+//! can add a header extension, optional fields or a completely opaque payload.
+
+pub const HEADER: &[u8] = b"reMarkable .lines file, version=6          ";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reader {
+    PaperPro326,
+    PaperPro329,
+}
+
+impl Reader {
+    /// Body dispatch. Migration information (tag 0) precedes body records.
+    pub fn supports(self, kind: u8, minimum: u8) -> bool {
+        let supported = match kind {
+            1 | 3 | 4 | 8 | 9 | 10 | 13 => 1,
+            2 | 5 | 6 | 7 => 2,
+            14 if self == Self::PaperPro329 => 3,
+            14 => 2,
+            15 if self == Self::PaperPro329 => 2,
+            _ => 0,
+        };
+        minimum <= supported
+    }
+}
+
+/// Author tables and unfamiliar optional metadata can precede the leading
+/// migration record. The first known non-table record ends this prelude.
+pub fn prelude_frame(kind: u8, minimum: u8) -> bool {
+    kind == 9 || (!matches!(kind, 0..=10 | 13..=15) && minimum == 0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Block<'a> {
+    /// Extension length, minimum reader, current version, block type.
+    pub header: [u8; 4],
+    pub extension: &'a [u8],
+    pub payload: &'a [u8],
+}
+
+pub fn frame_header(data: &mut &[u8]) -> Option<(u32, [u8; 4])> {
+    let fixed = data.split_off(..8)?;
+    Some((
+        u32::from_le_bytes(fixed[..4].try_into().ok()?),
+        fixed[4..].try_into().ok()?,
+    ))
+}
+
+pub fn read_frame<'a>(data: &mut &'a [u8]) -> Option<Block<'a>> {
+    let mut rest = *data;
+    let (size, header) = frame_header(&mut rest)?;
+    let extension = rest.split_off(..header[0] as usize)?;
+    let payload = rest.split_off(..size as usize)?;
+    *data = rest;
+    Some(Block {
+        header,
+        extension,
+        payload,
+    })
+}
+
+/// Read one frame, including the leading migration record when present.
+pub fn read_block<'a>(data: &mut &'a [u8]) -> Option<Block<'a>> {
+    let mut rest = *data;
+    let block = read_frame(&mut rest)?;
+    let [_, min, current, kind] = block.header;
+    if min > current || !(Reader::PaperPro329.supports(kind, min) || (kind == 0 && min == 1)) {
+        return None;
+    }
+    *data = rest;
+    Some(block)
+}
+
+/// Both halves of every ID use canonical unsigned base-128. The widest
+/// numeric field on the wire is a 48-bit clock, including reserved anchors.
+#[inline]
+pub fn read_var(data: &mut &[u8]) -> Option<u64> {
+    read_unsigned::<48>(data)
+}
+
+#[inline]
+pub(crate) fn read_unsigned<const BITS: u32>(data: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..BITS).step_by(7) {
+        let byte = *data.split_off_first()?;
+        value |= u64::from(byte & 127) << shift;
+        if byte < 128 {
+            return (value < (1 << BITS) && (shift == 0 || byte != 0)).then_some(value);
+        }
+    }
+    None
+}
+
+#[inline]
+pub fn write_var(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 128 {
+        out.push(value as u8 | 128);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+#[path = "codec/page.rs"]
+mod page;
+pub use page::{
+    decode_page, decode_text_value, encode_page, encode_text_value, scene_stamps, Fields,
+};
+
+pub fn read_id(data: &mut &[u8]) -> Option<(u16, u64)> {
+    Some((u16::try_from(read_var(data)?).ok()?, read_var(data)?))
+}
+
+/// Field 5 inside an image value identifies the first placement of a moved
+/// image. It is distinct from field 5 outside the value (deletion length).
+pub fn image_origin(extra: &mut &[u8]) -> Result<Option<(u16, u64)>, &'static str> {
+    if !extra.starts_with(&[0x5f]) {
+        return Ok(None);
+    }
+    let mut rest = &extra[1..];
+    let id = read_id(&mut rest).ok_or("Malformed image move origin")?;
+    if rest.first() == Some(&0x5f) {
+        return Err("Ambiguous image move origin");
+    }
+    *extra = rest;
+    // An explicitly stored end marker denotes an unlinked placement.
+    Ok((id != (0, 0)).then_some(id))
+}
+
+#[path = "codec/roots.rs"]
+pub mod roots;
+
+#[path = "codec/style.rs"]
+pub mod style;
+
+/// Inspect the fixed page header without approving, rejecting or interpreting
+/// any individual record. Capture may need to retain a future version.
+pub fn page_version(bytes: &[u8]) -> Option<u8> {
+    let header = bytes.get(..HEADER.len())?;
+    let field = header.strip_prefix(b"reMarkable .lines file, version=")?;
+    let digits = field.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || field[0] == b'0' || !field[digits..].iter().all(|b| *b == b' ') {
+        return None;
+    }
+    std::str::from_utf8(&field[..digits]).ok()?.parse().ok()
+}
+
+#[path = "codec/legacy.rs"]
+mod legacy;
+pub use legacy::{convert_legacy, split_lines, PageGeometry};
+
+#[cfg(unix)]
+#[path = "codec/import.rs"]
+mod import;
+#[cfg(unix)]
+pub use import::import_lines;

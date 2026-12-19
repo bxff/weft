@@ -168,18 +168,18 @@ test('a winning width cannot replace a destination implicit author table', () =>
 test('a full author table keeps the current width if the incoming author cannot be registered', () => {
     const base = RmDocument.parse(page(BASE_AUTHOR, 936, 100))
     const registry = base.blocks.find(block => block.type === 'authorIds')!
-    for (let slot = 2; slot <= 0xff; slot++) {
+    for (let slot = 2; slot <= 0xffff; slot++) {
         registry.authors.set(slot, BASE_AUTHOR)
     }
     mergeRootTextInto(base, RmDocument.parse(page(OTHER_AUTHOR, 700, 101)))
     expect(base.tree().rootText?.width).toBe(936)
-    expect(registry.authors.size).toBe(0xff)
+    expect(registry.authors.size).toBe(0xffff)
 })
 
 test('the last author slot goes to the incoming text before optional width metadata', () => {
     const base = RmDocument.parse(page(BASE_AUTHOR, 936, 100))
     const registry = base.blocks.find(block => block.type === 'authorIds')!
-    for (let slot = 2; slot < 0xff; slot++) {
+    for (let slot = 2; slot < 0xffff; slot++) {
         registry.authors.set(slot, BASE_AUTHOR)
     }
     const other = RmDocument.parse(page(OTHER_AUTHOR, 700, 101, 2, 'incoming text'))
@@ -187,8 +187,8 @@ test('the last author slot goes to the incoming text before optional width metad
     mergeRootTextInto(base, other)
     const root = base.blocks.find(block => block.type === 'rootText')!
     expect(root.textItems[0]?.value).toBe('incoming text')
-    expect(root.textItems[0]?.itemId.part1).toBe(0xff)
-    expect(registry.authors.get(0xff)).toBe(OTHER_AUTHOR)
+    expect(root.textItems[0]?.itemId.part1).toBe(0xffff)
+    expect(registry.authors.get(0xffff)).toBe(OTHER_AUTHOR)
     expect(root.text.width).toBe(936)
 })
 

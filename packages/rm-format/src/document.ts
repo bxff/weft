@@ -7,18 +7,23 @@
  * round-trip verbatim as RawBlocks.
  */
 
-import { type CrdtId, crdtId, crdtIdKey, END_MARKER, RESERVED_CLOCK_FLOOR } from './crdt-id.js'
+import { type CrdtId, crdtId, crdtIdEquals, crdtIdKey, END_MARKER, RESERVED_CLOCK_FLOOR } from './crdt-id.js'
 import {
     type RmBlock,
+    type ReadOptions,
     type SceneLineItemBlock,
     type SceneImageItemBlock,
     type AuthorIdsBlock,
+    canonicalAuthor,
+    toSequenceItem,
     readBlocks,
     writeBlocks,
 } from './blocks.js'
 import { type Line, type Image } from './scene-items.js'
 import { lww, type LwwValue } from './crdt-id.js'
-import { SceneTree, buildTree, displayedRootTextBlock } from './scene-tree.js'
+import { ROOT_ID, SceneTree, buildTree, displayedRootTextBlock, resolvedNodes } from './scene-tree.js'
+import { CrdtSequence, sequenceAuthors } from './crdt-sequence.js'
+import { imageMoveOrigin, sceneStamps } from './codec.js'
 
 /** Check a whole edit before allocating its first ID. */
 function nextClock(previous: number, count = 1): number {
@@ -29,12 +34,12 @@ function nextClock(previous: number, count = 1): number {
 export class RmDocument {
     readonly blocks: RmBlock[]
 
-    private constructor(blocks: RmBlock[]) {
+    private constructor(blocks: RmBlock[], private clockFloor = 0) {
         this.blocks = blocks
     }
 
-    static parse(data: ArrayBuffer | Uint8Array): RmDocument {
-        return new RmDocument([...readBlocks(data)])
+    static parse(data: ArrayBuffer | Uint8Array, options?: ReadOptions): RmDocument {
+        return new RmDocument([...readBlocks(data, options)])
     }
 
     /** Create the minimal valid empty page (mirrors xochitl's structure). */
@@ -43,7 +48,7 @@ export class RmDocument {
         const blocks: RmBlock[] = [
             {
                 type: 'authorIds', version: { min: 0, current: 0 },
-                extraData: EMPTY, authors: new Map([[1, authorUuid]]),
+                extraData: EMPTY, authors: new Map([[1, canonicalAuthor(authorUuid)]]),
             },
             {
                 // migrationId is the schema vintage marker: real device
@@ -90,6 +95,8 @@ export class RmDocument {
         return writeBlocks(this.blocks)
     }
 
+    /** The displayed column. With repeated roots this is a projection.
+     * Use the text edit operations to commit changes to its physical rows. */
     get rootTextBlock() {
         return displayedRootTextBlock(this.blocks)
     }
@@ -100,7 +107,16 @@ export class RmDocument {
         return new RmDocument(this.blocks.map((block) => {
             if (block.type === 'authorIds') return { ...block, authors: new Map(block.authors) }
             return 'itemId' in block ? { ...block } : block
-        }))
+        }), this.clockFloor)
+    }
+
+    /** Keep new IDs above reservations made by another tab or draft.
+     * The journal owns this floor. It is never written into the native file. */
+    reserveThrough(clock: number): void {
+        if (!Number.isSafeInteger(clock) || clock < 0 || clock >= RESERVED_CLOCK_FLOOR) {
+            throw new RangeError('Invalid page clock reservation')
+        }
+        this.clockFloor = Math.max(this.clockFloor, clock)
     }
 
     tree(): SceneTree {
@@ -110,18 +126,9 @@ export class RmDocument {
     // --- authors (numbers are file-local; resolve by UUID per document) ---
 
     authorTable(): Map<number, string> {
-        // xochitl appends a new authorIds block when an author joins a page
-        // instead of rewriting the first one, so a file can carry several.
-        // Merge them all (later blocks win per index): reading only the
-        // first block makes later authors' strokes resolve to a null ref
-        // and silently vanish from the render.
-        const merged = new Map<number, string>()
-        for (const block of this.blocks) {
-            if (block.type === 'authorIds') {
-                for (const [index, uuid] of block.authors) merged.set(index, uuid)
-            }
-        }
-        return merged
+        // Keep the leading author table authoritative. Old Weft files may
+        // also declare previously unknown slots in later blocks.
+        return sequenceAuthors(this.blocks)
     }
 
     /** First ID for the next edit. Check the full span before registering
@@ -136,25 +143,18 @@ export class RmDocument {
      *  existing registration and to avoid index collisions with authors
      *  registered in later blocks. */
     resolveAuthor(uuid: string, reservedSlots?: ReadonlySet<number>): number {
+        const author = canonicalAuthor(uuid)
         const merged = this.authorTable()
         for (const [index, existing] of merged) {
-            if (index > 0 && existing.toLowerCase() === uuid.toLowerCase()) return index
+            if (index > 0 && (existing === author || canonicalAuthor(existing) === author)) return index
         }
-        // Some older files lack author entries for stamps on moved ink and photos.
+        // A later registration must not give unresolved old references a
+        // new owner. This includes stamps, style keys and image move links.
         const stamps = new Set<number>()
-        for (const block of this.blocks) {
-            if (block.type === 'rootText' && block.widthData?.register) {
-                stamps.add(block.widthData.register.timestamp.part1)
-            } else if (block.type === 'sceneLineItem' && block.line) {
-                stamps.add(block.line.timestamp.part1)
-            } else if (block.type === 'sceneImageItem' && block.image) {
-                stamps.add(block.image.timestamp.part1)
-                stamps.add(block.image.uuid.timestamp.part1)
-            }
-        }
+        this.visitIds(id => stamps.add(id.part1))
         let index = 1
         while (merged.has(index) || reservedSlots?.has(index) || stamps.has(index)) index++
-        if (index > 0xff) throw new Error('No author slots remain in the page')
+        if (index > 0xffff) throw new Error('No author slots remain in the page')
         let table: AuthorIdsBlock | null = null
         for (const block of this.blocks) {
             if (block.type === 'authorIds') {
@@ -169,72 +169,108 @@ export class RmDocument {
             }
             this.blocks.unshift(table)
         }
-        table.authors.set(index, uuid)
+        table.authors.set(index, author)
         return index
     }
 
-    /**
-     * GLOBAL highest clock across ALL authors and every CrdtId in the file —
-     * not just item ids, but every minted timestamp (treeNode label/visible,
-     * sceneInfo currentLayer, rootText styles, image lww). Deep-scans blocks.
-     *
-     * DEVICE-CRITICAL (Lamport clock): reMarkable's per-author clocks are NOT
-     * independent — every new id continues from the GLOBAL maximum, so a new
-     * item always causally dominates anything it could reference. xochitl
-     * enforces this on load: an item whose clock is ≤ its left-origin's clock
-     * is rejected as "invalid origin" (the whole layer/stroke is dropped).
-     * The default layer's group item is 0:13, so the FIRST id any author
-     * mints must have clock > 13 — a per-author "start at 1" produces 1:4,
-     * clock 4 < 13, and the created layer silently fails to render.
-     *
-     * The optional authorIndex is ignored (kept for call-site compatibility):
-     * the clock is global by construction.
-     */
+    /** The next edit must dominate every ID on this page, including
+     * implicit IDs within text and deleted runs. Slot zero reserves the two
+     * text anchors. Neither is part of the allocation clock. */
     maxClock(_authorIndex?: number): number {
-        let max = 0
-        const visit = (value: unknown): void => {
-            if (!value || typeof value !== 'object') return
-            const obj = value as Record<string, unknown>
-            if (typeof obj.part1 === 'number' && typeof obj.part2 === 'number') {
-                // Reserved anchor sentinels (2^48-2/-1) are NOT clocks — counting
-                // them poisons every subsequent minted id to 2^48+ (runaway dup).
-                if (obj.part2 > max && obj.part2 < RESERVED_CLOCK_FLOOR) max = obj.part2
-                return // a CrdtId is a leaf
-            }
-            if (value instanceof Uint8Array) return
-            if (value instanceof Map) {
-                for (const v of value.values()) visit(v)
-                return
-            }
-            if (Array.isArray(value)) {
-                for (const v of value) visit(v)
-                return
-            }
-            for (const v of Object.values(obj)) visit(v)
-        }
-        for (const block of this.blocks) visit(block)
-        // Root-text runs occupy IMPLICIT per-char ids (itemId.part2 .. +len-1)
-        // that exist nowhere as stored CrdtIds. Ignoring them let a fresh
-        // edit mint a clock BELOW its own left reference; xochitl enforces
-        // causality and silently drops such an item.
-        for (const block of this.blocks) {
-            if ('itemId' in block && 'deletedLength' in block && block.deletedLength > 0) {
-                // Deleted scene ranges reserve every covered ID, not just the stored first ID.
-                max = Math.max(max, block.itemId.part2 + block.deletedLength - 1)
-            }
-            if (block.type !== 'rootText') continue
-            for (const item of block.textItems) {
-                const span =
-                    item.deletedLength > 0
-                        ? item.deletedLength
-                        : typeof item.value === 'string'
-                          ? Math.max(1, [...item.value].length)
-                          : 1
-                const tail = item.itemId.part2 + span - 1
-                if (tail > max) max = tail
-            }
-        }
+        let max = this.clockFloor
+        this.visitIds((id, count = 1) => {
+            if (id.part1 === 0 && id.part2 >= RESERVED_CLOCK_FLOOR) return
+            max = Math.max(max, id.part2 + Math.max(1, count) - 1)
+        })
         return max
+    }
+
+    private visitIds(visit: (id: CrdtId, count?: number) => void): void {
+        for (const block of this.blocks) {
+            if ('itemId' in block) {
+                visit(block.parentId)
+                visit(block.itemId, block.deletedLength)
+                if (block.leftId) visit(block.leftId)
+                if (block.rightId) visit(block.rightId)
+            }
+            switch (block.type) {
+                case 'migrationInfo':
+                    visit(block.migrationId)
+                    break
+                case 'sceneTree':
+                    visit(block.treeId)
+                    visit(block.nodeId)
+                    visit(block.parentId)
+                    break
+                case 'treeNode':
+                    visit(block.nodeId)
+                    visit(block.label.timestamp)
+                    visit(block.visible.timestamp)
+                    if (block.anchorId) {
+                        visit(block.anchorId.timestamp)
+                        visit(block.anchorId.value)
+                    }
+                    if (block.anchorType) visit(block.anchorType.timestamp)
+                    if (block.anchorThreshold) visit(block.anchorThreshold.timestamp)
+                    if (block.anchorOriginX) visit(block.anchorOriginX.timestamp)
+                    break
+                case 'sceneInfo':
+                    visit(block.currentLayer.timestamp)
+                    visit(block.currentLayer.value)
+                    if (block.backgroundVisible) visit(block.backgroundVisible.timestamp)
+                    if (block.rootDocumentVisible) visit(block.rootDocumentVisible.timestamp)
+                    for (const stamp of sceneStamps(block.extraData)) visit(stamp)
+                    break
+                case 'sceneGroupItem':
+                    if (block.nodeId) visit(block.nodeId)
+                    break
+                case 'sceneLineItem':
+                    if (block.line) {
+                        visit(block.line.timestamp)
+                        if (block.line.moveId) visit(block.line.moveId)
+                    }
+                    break
+                case 'sceneImageInfo':
+                    for (const image of block.images) {
+                        visit(image.filename.timestamp)
+                        visit(image.flags.timestamp)
+                    }
+                    break
+                case 'sceneImageItem':
+                    if (block.image) {
+                        visit(block.image.timestamp)
+                        visit(block.image.uuid.timestamp)
+                        const first = imageMoveOrigin(block.extraValueData)
+                        if (first) visit(first)
+                    }
+                    break
+                case 'rootText':
+                    visit(block.blockId)
+                    if (block.widthData?.register) visit(block.widthData.register.timestamp)
+                    for (const item of block.textItems) {
+                        visit(item.itemId, item.deletedLength || (typeof item.value === 'string' ? item.value.length : 1))
+                        visit(item.leftId)
+                        visit(item.rightId)
+                    }
+                    for (const [key, style] of block.text.styles) {
+                        const [slot, clock] = key.split(':').map(Number)
+                        visit(crdtId(slot!, clock!))
+                        visit(style.timestamp)
+                    }
+                    break
+            }
+        }
+    }
+
+    /** Resolve just the root sequence without building an entire stroke tree. */
+    private rootItems(authors = this.authorTable()): [CrdtId, CrdtId | null][] {
+        const sequence = new CrdtSequence<CrdtId | null>(undefined, authors, true)
+        for (const block of this.blocks) {
+            if ('itemId' in block && crdtIdEquals(block.parentId, ROOT_ID)) {
+                sequence.merge(toSequenceItem(block, block.type === 'sceneGroupItem' ? block.nodeId : null))
+            }
+        }
+        return sequence.entries()
     }
 
     /** Layers: live group items under the ROOT, with treeNode metadata.
@@ -243,26 +279,17 @@ export class RmDocument {
      *  lists hundreds of "layers", one per shape. Only root children are
      *  layers. */
     layers(): { nodeId: CrdtId; itemId: CrdtId; label: string; visible: boolean }[] {
-        const meta = new Map<string, { label: string; visible: boolean }>()
-        for (const block of this.blocks) {
-            if (block.type === 'treeNode') {
-                meta.set(crdtIdKey(block.nodeId), {
-                    label: block.label.value,
-                    visible: block.visible.value,
-                })
-            }
-        }
-        const rootKey = crdtIdKey(crdtId(0, 1))
+        const authors = this.authorTable()
+        const meta = resolvedNodes(this.blocks, authors)
         const out: { nodeId: CrdtId; itemId: CrdtId; label: string; visible: boolean }[] = []
-        for (const block of this.blocks) {
-            if (block.type !== 'sceneGroupItem' || block.deletedLength > 0 || !block.nodeId) continue
-            if (crdtIdKey(block.parentId) !== rootKey) continue
-            const m = meta.get(crdtIdKey(block.nodeId))
+        for (const [itemId, nodeId] of this.rootItems(authors)) {
+            if (!nodeId) continue
+            const m = meta.get(crdtIdKey(nodeId))
             out.push({
-                nodeId: block.nodeId,
-                itemId: block.itemId,
-                label: m?.label ?? '',
-                visible: m?.visible ?? true,
+                nodeId,
+                itemId,
+                label: m?.label.value ?? '',
+                visible: m?.visible.value ?? true,
             })
         }
         return out
@@ -276,8 +303,8 @@ export class RmDocument {
      *  position; a renderer that ignores this scatters the ink. */
     anchoredGroups(): { nodeId: CrdtId; anchorId: CrdtId; anchorType: number | null; originX: number | null }[] {
         const out: { nodeId: CrdtId; anchorId: CrdtId; anchorType: number | null; originX: number | null }[] = []
-        for (const block of this.blocks) {
-            if (block.type !== 'treeNode' || !block.anchorId) continue
+        for (const block of resolvedNodes(this.blocks).values()) {
+            if (!block.anchorId) continue
             out.push({
                 nodeId: block.nodeId,
                 anchorId: block.anchorId.value,
@@ -367,16 +394,11 @@ export class RmDocument {
 
     /** First non-tombstoned layer (group) node id to parent new strokes under. */
     defaultLayerId(): CrdtId | null {
-        for (const block of this.blocks) {
-            if (block.type === 'sceneGroupItem' && block.deletedLength === 0 && block.nodeId) {
-                return block.nodeId
-            }
-        }
-        return null
+        return this.rootItems().find(([, nodeId]) => nodeId)?.[1] ?? null
     }
 
     /**
-     * Append frontier: the id of the last item block in FILE order under
+     * Append frontier: the final ID of the last item block in FILE order under
      * `parentId`. This — not toposort order — is the only safe `leftId` for
      * end-appends.
      *
@@ -402,7 +424,10 @@ export class RmDocument {
                 // matter for the ROOT's child sequence (layers).
                 case 'sceneImageItem':
                 case 'sceneGroupItem':
-                    if (crdtIdKey(block.parentId) === parentKey) last = block.itemId
+                    if (crdtIdKey(block.parentId) === parentKey) {
+                        const { itemId, deletedLength } = block
+                        last = deletedLength > 1 ? crdtId(itemId.part1, itemId.part2 + deletedLength - 1) : itemId
+                    }
                     break
                 default:
                     break
@@ -455,9 +480,11 @@ export class RmDocument {
         let active = true
         const prepare = (count = 1) => {
             if (!active) throw new Error('stroke append scope has ended')
-            const clock = state?.clock ?? this.maxClock()
+            const clock = state ? Math.max(state.clock, this.clockFloor) : this.maxClock()
             nextClock(clock, count)
-            return state ??= { author: this.resolveAuthor(authorUuid), clock }
+            if (!state) state = { author: this.resolveAuthor(authorUuid), clock }
+            else state.clock = clock
+            return state
         }
         const append = (line: Line, parentId: CrdtId) => {
             const allocation = prepare()
@@ -506,12 +533,14 @@ export class RmDocument {
         const tree = this.tree()
         const parent = tree.get(parentId)
         if (!parent) return { leftId: this.appendFrontier(parentId), rightId: END_MARKER }
-        const ordered = parent.children.entries().map(([id]) => id)
-        const i = Math.max(0, Math.min(beforeIndex, ordered.length))
-        return {
-            leftId: i === 0 ? END_MARKER : ordered[i - 1]!,
-            rightId: i >= ordered.length ? END_MARKER : ordered[i]!,
+        let leftId = END_MARKER
+        let live = 0
+        for (const id of parent.children.orderedIds()) {
+            const { deletedLength } = parent.children.getItem(id)!
+            if (!deletedLength && live++ >= beforeIndex) return { leftId, rightId: id }
+            leftId = deletedLength > 1 ? crdtId(id.part1, id.part2 + deletedLength - 1) : id
         }
+        return { leftId, rightId: END_MARKER }
     }
 
     /**
@@ -579,34 +608,12 @@ export class RmDocument {
 
     tombstone(itemId: CrdtId): boolean {
         let found = false
+        const key = crdtIdKey(itemId)
         for (const block of this.blocks) {
-            switch (block.type) {
-                case 'sceneLineItem':
-                    if (crdtIdKey(block.itemId) === crdtIdKey(itemId)) {
-                        block.deletedLength = Math.max(1, block.deletedLength)
-                        block.line = null
-                        block.extraValueData = EMPTY
-                        found = true
-                    }
-                    break
-                case 'sceneGlyphItem':
-                    if (crdtIdKey(block.itemId) === crdtIdKey(itemId)) {
-                        block.deletedLength = Math.max(1, block.deletedLength)
-                        block.glyph = null
-                        block.extraValueData = EMPTY
-                        found = true
-                    }
-                    break
-                case 'sceneImageItem':
-                    if (crdtIdKey(block.itemId) === crdtIdKey(itemId)) {
-                        block.deletedLength = Math.max(1, block.deletedLength)
-                        block.image = null
-                        block.extraValueData = EMPTY
-                        found = true
-                    }
-                    break
-                default:
-                    break
+            if ((block.type === 'sceneLineItem' || block.type === 'sceneGlyphItem' || block.type === 'sceneImageItem') &&
+                crdtIdKey(block.itemId) === key) {
+                tombstoneItem(block)
+                found = true
             }
         }
         return found
@@ -632,6 +639,15 @@ export class RmDocument {
         this.blocks.length = 0
         this.blocks.push(...meta, ...items)
     }
+}
+
+/** Erase one resolved item, keeping its ID and insertion origins. */
+export function tombstoneItem(block: Extract<RmBlock, { type: 'sceneLineItem' | 'sceneGlyphItem' | 'sceneImageItem' }>) {
+    block.deletedLength = Math.max(1, block.deletedLength)
+    if (block.type === 'sceneLineItem') block.line = null
+    else if (block.type === 'sceneImageItem') block.image = null
+    else block.glyph = null
+    block.extraValueData = EMPTY
 }
 
 const EMPTY = new Uint8Array(0)

@@ -55,7 +55,7 @@ test('insert after a specific char lands mid-text and survives roundtrip', () =>
     expect(textOf(roundtrip(doc))).toBe('AXB')
 })
 
-test('editing independent copied runs preserves their wire-order text', () => {
+function independentRuns() {
     const doc = RmDocument.empty(WEB)
     createRootText(doc)
     const first = insertText(doc, null, 'AB', { authorUuid: WEB })
@@ -63,9 +63,27 @@ test('editing independent copied runs preserves their wire-order text', () => {
     const block = doc.rootTextBlock!
     block.textItems[1]!.leftId = crdtId(0, 0)
     block.textItems[1]!.rightId = crdtId(0, 0)
+    return { doc, first, second }
+}
 
+test('chronological independent runs compare the mapped native UUID bytes', () => {
+    const { doc, first } = independentRuns()
+    const copy = roundtrip(doc)
+    // The tablet UUID starts with 00 on the wire, the web UUID with 7c.
+    expect(!!copy.rootTextBlock?.storedTextOrder).toBe(false)
+    expect(textOf(copy)).toBe('CDAB')
+    deleteText(copy, [first])
+    expect(textOf(roundtrip(copy))).toBe('CDB')
+})
+
+test('editing a materialized snapshot preserves its physical text order', () => {
+    const { doc, first, second: original } = independentRuns()
+    // With equal clocks, the later run's smaller UUID identifies an inversion.
+    const second = crdtId(original.part1, first.part2)
+    doc.rootTextBlock!.textItems[1]!.itemId = second
     const bytes = doc.serialize()
     const copied = RmDocument.parse(bytes)
+    expect(copied.rootTextBlock?.storedTextOrder).toBe(true)
     expect(copied.serialize()).toEqual(bytes)
     expect(textOf(copied)).toBe('ABCD')
     insertText(copied, crdtId(first.part1, first.part2 + 1), 'X', { authorUuid: WEB })
@@ -76,6 +94,59 @@ test('editing independent copied runs preserves their wire-order text', () => {
     const deletedFirstRoot = RmDocument.parse(bytes)
     deleteText(deletedFirstRoot, [first])
     expect(textOf(roundtrip(deletedFirstRoot))).toBe('BCD')
+})
+
+test('astral text uses two native clocks and one editor position per scalar', () => {
+    const doc = RmDocument.empty(WEB)
+    createRootText(doc)
+    const first = insertText(doc, null, 'A🌱B', { authorUuid: WEB })
+    const id = (offset: number) => crdtId(first.part1, first.part2 + offset)
+    const text = roundtrip(doc).tree().rootText!
+    const positions = rootTextCharPositions(text)
+    expect(positions.map(p => [p.id, p.offset])).toEqual([[id(0), 0], [id(1), 1], [id(3), 3]])
+    expect(rootTextCharPositions(text, { includeSurrogateTails: true }).map(p => p.id))
+        .toEqual([id(0), id(1), id(2), id(3)])
+    const after = insertText(doc, id(1), '!', { authorUuid: WEB })
+    expect(after).toEqual(id(4))
+    expect(doc.rootTextBlock!.textItems.at(-1)).toMatchObject({ leftId: id(2), rightId: id(3) })
+    expect(textOf(roundtrip(doc))).toBe('A🌱!B')
+    for (const clock of [1, 2]) {
+        const copy = roundtrip(doc)
+        deleteText(copy, [id(clock)])
+        expect(textOf(roundtrip(copy))).toBe('A!B')
+        expect(copy.rootTextBlock!.textItems.find(item => item.deletedLength))
+            .toMatchObject({ itemId: id(1), deletedLength: 2, value: null })
+    }
+})
+
+test('concurrent insertion and erasure retain the native clocks of astral text', () => {
+    const doc = RmDocument.empty(WEB)
+    createRootText(doc)
+    const first = insertText(doc, null, '🌱b', { authorUuid: WEB })
+    const incoming = roundtrip(doc)
+    insertText(incoming, first, '𠀀', { authorUuid: TABLET })
+    deleteText(doc, [first])
+    const reversed = roundtrip(incoming)
+    mergeRootTextInto(reversed, roundtrip(doc))
+    mergeRootTextInto(doc, incoming)
+    expect(textOf(roundtrip(doc))).toBe('𠀀b')
+    expect(textOf(roundtrip(reversed))).toBe('𠀀b')
+})
+
+test('overlapping IDs from a scalar-counting writer remain readable without destructive edits', () => {
+    const doc = RmDocument.empty(WEB)
+    createRootText(doc)
+    const first = insertText(doc, null, '🌱', { authorUuid: WEB })
+    insertText(doc, first, 'a', { authorUuid: WEB })
+    const last = doc.rootTextBlock!.textItems[1]!
+    last.leftId = first
+    last.itemId = crdtId(first.part1, first.part2 + 1)
+    const bytes = doc.serialize()
+    const copy = RmDocument.parse(bytes)
+    expect(textOf(copy)).toBe('🌱a')
+    expect(() => insertText(copy, first, '!', { authorUuid: TABLET })).toThrow(/overlapping native text/i)
+    expect(() => deleteText(copy, [first])).toThrow(/overlapping native text/i)
+    expect(copy.serialize()).toEqual(bytes)
 })
 
 test('delete tombstones (ids preserved for anchors), splits runs correctly', () => {
@@ -176,6 +247,18 @@ describe('inline format codes (bold/italic)', () => {
 
     const T = (s: string, marks: string) =>
         [...s].map((_, i) => ({ bold: marks[i] === 'b' || marks[i] === 'x', italic: marks[i] === 'i' || marks[i] === 'x' }))
+
+    test('paired formatting codes surround both clocks of an astral character', () => {
+        const doc = RmDocument.empty(WEB)
+        createRootText(doc)
+        insertText(doc, null, 'a🌱b', { authorUuid: WEB })
+        applyPlan(doc, T('a🌱b', '.b.'))
+        expect(spansOf(roundtrip(doc))).toEqual([[
+            { text: 'a', bold: false, italic: false },
+            { text: '🌱', bold: true, italic: false },
+            { text: 'b', bold: false, italic: false },
+        ]])
+    })
 
     test('bolding a word writes 1/2 toggles that linearize as a bold span', () => {
         const doc = RmDocument.empty(WEB)

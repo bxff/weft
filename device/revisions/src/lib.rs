@@ -394,9 +394,11 @@ mod tests {
 
 pub mod access;
 pub mod catalogue;
+pub mod codec;
 pub mod directory;
 mod history;
 pub mod ink;
+pub mod order;
 mod overlay;
 #[cfg(all(unix, feature = "relay"))]
 pub mod relay;

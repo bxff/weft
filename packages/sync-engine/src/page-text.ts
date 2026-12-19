@@ -28,18 +28,16 @@ export function textFits(doc: RmDocument, expandDeleted = true) {
 }
 
 export function parseTextPage(bytes: Uint8Array, allowInkOnly = false) {
-    let doc
     try {
-        doc = RmDocument.parse(bytes)
+        const doc = RmDocument.parse(bytes)
         assertNoOpaqueRootText(doc)
-    } catch {
+        // Resolve all native root records before using text-anchored ink.
+        requireTextLayout(doc, allowInkOnly)
+        return doc
+    } catch (error) {
+        if (error instanceof PageTextError) throw error
         throw new PageTextError(422, 'Page has unsupported native text')
     }
-    const roots = doc.blocks.filter(block => block.type === 'rootText')
-    if (roots.length > 1) throw new PageTextError(422, 'Page has multiple native text blocks')
-    // Never draw text-anchored ink without its layout.
-    requireTextLayout(doc, allowInkOnly)
-    return doc
 }
 
 export function requireTextLayout(doc: RmDocument, allowInkOnly = false) {

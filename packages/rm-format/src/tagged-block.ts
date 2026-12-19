@@ -5,6 +5,7 @@
  * (not dropped), so unknown fields from newer firmware round-trip byte-exact.
  */
 
+import { EMPTY, transfer } from './codec.js'
 import { DataStream, TagType, UnexpectedTagError, EofError } from './bytes.js'
 import { type CrdtId, type LwwValue, lww } from './crdt-id.js'
 
@@ -14,13 +15,13 @@ export interface BlockHeader {
     blockType: number
     minVersion: number
     currentVersion: number
+    headerExtension?: Uint8Array
 }
 
 export class BlockOverflowError extends Error {
     override name = 'BlockOverflowError'
 }
 
-const EMPTY = new Uint8Array(0)
 
 export class TaggedBlockReader {
     readonly data: DataStream
@@ -38,19 +39,17 @@ export class TaggedBlockReader {
     /** Read the next block header, or null at EOF. */
     readBlockHeader(): BlockHeader | null {
         if (this.block) throw new Error('already in a block')
-        try {
-            const size = this.data.readUint32()
-            const unknown = this.data.readUint8()
-            if (unknown !== 0) throw new Error(`block header unknown byte = ${unknown}`)
-            const minVersion = this.data.readUint8()
-            const currentVersion = this.data.readUint8()
-            const blockType = this.data.readUint8()
-            this.block = { offset: this.data.tell(), size, blockType, minVersion, currentVersion }
-            return this.block
-        } catch (e) {
-            if (e instanceof EofError) return null
-            throw e
+        if (this.data.remaining() < 8) return null
+        const { numbers } = transfer(this.data.readBytes(8), [], api => api.frame())
+        const size = numbers[0]!, extension = this.data.readBytes(numbers[1]!)
+        if (size > this.data.remaining()) throw new EofError()
+        const header: BlockHeader = {
+            offset: this.data.tell(), size, minVersion: numbers[2]!,
+            currentVersion: numbers[3]!, blockType: numbers[4]!,
         }
+        if (extension.length) header.headerExtension = extension
+        this.block = header
+        return header
     }
 
     /** Finish the current block; returns any unread trailing bytes. */
@@ -97,6 +96,11 @@ export class TaggedBlockReader {
     beginSubblock(index: number): void {
         this.data.readTag(index, TagType.Length4)
         const size = this.data.readUint32()
+        const outer = this.subblockEnds.at(-1) ?? (this.block && this.block.offset + this.block.size)
+        if (outer != null && this.data.tell() + size > outer) {
+            throw new BlockOverflowError('Subblock exceeds enclosing field')
+        }
+        if (size > this.data.remaining()) throw new EofError()
         this.subblockEnds.push(this.data.tell() + size)
     }
 
@@ -226,34 +230,19 @@ export class TaggedBlockReader {
     }
 
     readString(index: number): string {
-        return this.subblock(index, () => {
-            const length = this.data.readVaruint()
-            const isAscii = this.data.readBool()
-            if (!isAscii) throw new Error('expected is_ascii flag')
-            return new TextDecoder('utf-8').decode(this.data.readBytes(length))
-        })
+        const [text, format] = this.readStringWithFormat(index)
+        if (format !== null) throw new BlockOverflowError('string subblock leftover')
+        return text
     }
 
     /** String subblock optionally followed by an int format code. */
     readStringWithFormat(index: number): [string, number | null, Uint8Array?] {
-        this.beginSubblock(index)
-        const start = this.data.tell()
-        const length = this.data.readVaruint()
-        const isAscii = this.data.readBool()
-        if (!isAscii) throw new Error('expected is_ascii flag')
-        const bytes = this.data.readBytes(length)
-        const str = new TextDecoder('utf-8').decode(bytes)
-        let fmt: number | null = null
-        if (this.data.checkTag(2, TagType.Byte4)) fmt = this.readInt(2)
-        const extra = this.endSubblock()
-        if (extra.length > 0) throw new BlockOverflowError('string subblock leftover')
-        // TextDecoder strips the leading UTF-8 marker. The format-code
-        // writer emits an empty string even if the native value had text.
-        const hasBom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
-        if (!hasBom && (fmt === null || length === 0)) return [str, fmt]
-        const end = this.data.tell()
-        this.data.seek(start)
-        return [str, fmt, this.data.readBytes(end - start)]
+        const bytes = this.readBytesSubblock(index)
+        const { numbers, data } = transfer(bytes, [], api => api.text_value(true))
+        const size = numbers[0]!
+        const text = new TextDecoder().decode(data.subarray(0, size))
+        const format = numbers[1] ? numbers[2]! : null
+        return data.length === size ? [text, format] : [text, format, data.slice(size)]
     }
 
     readIntPair(index: number): [number, number] {
@@ -289,13 +278,12 @@ export class TaggedBlockWriter {
     }
 
     /** Write a block; body is produced by `fn`. */
-    block(blockType: number, minVersion: number, currentVersion: number, fn: () => void): void {
+    block(blockType: number, minVersion: number, currentVersion: number, fn: () => void,
+        headerExtension: Uint8Array = EMPTY): void {
         const bytes = this.captureBody(fn)
-        this.data.writeUint32(bytes.length)
-        this.data.writeUint8(0)
-        this.data.writeUint8(minVersion)
-        this.data.writeUint8(currentVersion)
-        this.data.writeUint8(blockType)
+        const header = [bytes.length, headerExtension.length, minVersion, currentVersion, blockType]
+        this.data.writeBytes(transfer(EMPTY, header, api => api.frame()).data)
+        this.data.writeBytes(headerExtension)
         this.data.writeBytes(bytes)
     }
 
@@ -385,22 +373,13 @@ export class TaggedBlockWriter {
     }
 
     writeString(index: number, value: string): void {
-        this.subblock(index, () => {
-            const bytes = new TextEncoder().encode(value)
-            this.data.writeVaruint(bytes.length)
-            this.data.writeBool(true)
-            this.data.writeBytes(bytes)
-        })
+        this.writeStringWithFormat(index, value, null)
     }
 
     writeStringWithFormat(index: number, text: string, fmt: number | null): void {
-        this.subblock(index, () => {
-            const bytes = new TextEncoder().encode(text)
-            this.data.writeVaruint(bytes.length)
-            this.data.writeBool(true)
-            this.data.writeBytes(bytes)
-            if (fmt !== null) this.writeInt(2, fmt)
-        })
+        const bytes = new TextEncoder().encode(text)
+        const { data } = transfer(bytes, fmt === null ? [] : [fmt], api => api.text_value(false))
+        this.writeBytesSubblock(index, data)
     }
 
     writeIntPair(index: number, value: [number, number]): void {

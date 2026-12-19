@@ -17,6 +17,8 @@ try {
     const [{ filename, files, name }] = Object.values(JSON.parse(packed))
     assert.equal(name, '@bxff/rm-format')
     assert.ok(files.some(file => file.path === 'LICENSE'))
+    assert.ok(files.some(file => file.path === 'wasm.generated.js'))
+    assert.ok(files.some(file => file.path === 'wasm.generated.d.ts' && file.size < 1024))
     writeFileSync(join(consumer, 'package.json'), '{"private":true,"type":"module"}')
     run('npm', ['install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', './' + filename])
     const sample = `import { RmDocument } from ${JSON.stringify(name)}

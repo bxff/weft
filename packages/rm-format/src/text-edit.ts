@@ -7,10 +7,10 @@
  */
 
 import { type CrdtId, type LwwValue, RESERVED_CLOCK_FLOOR, crdtId, crdtIdEquals, crdtIdKey, isEndMarker, lww } from './crdt-id.js'
-import { DataStream } from './bytes.js'
-import { CrdtSequence, precedesInSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence.js'
+import { transfer } from './codec.js'
+import { CrdtSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence.js'
 import type { Text } from './scene-items.js'
-import { expandItem, expandRootTextSequence, paragraphStyleWriteExtra, rootTextFormatState } from './text-doc.js'
+import { expandItem, expandRootTextSequence, isSurrogateTail, overlappingTextIds, paragraphStyleWriteExtra, rootTextFormatState } from './text-doc.js'
 import type { RmDocument } from './document.js'
 import { BlockType, storedTextSequence, usesStoredTextOrder, uuidToBytesLE, effectiveRootTextWidth, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
 
@@ -22,10 +22,10 @@ const SYSTEM_UUID = '00000000-0000-0000-0000-000000000000'
  *  EXPANDED to per-char items: run-level integration cannot place an item
  *  whose left id points INSIDE another run (mid-run inserts, the normal
  *  case) — the linearizer expands for the same reason. */
-function reindex(block: RootTextBlock, expand = charsIn): void {
+function reindex(block: RootTextBlock, expand = charsIn, authors = block.text.items.authors): void {
     block.text.items = block.storedTextOrder
-        ? storedTextSequence(block.textItems)
-        : expandRootTextSequence(block.textItems, expand)
+        ? storedTextSequence(block.textItems, authors)
+        : expandRootTextSequence(block.textItems, expand, authors)
 }
 
 function isOpaqueRootText(block: RmDocument['blocks'][number]): block is RawBlock {
@@ -48,7 +48,7 @@ export function createRootText(
     assertNoOpaqueRootText(doc)
     const text: Text = {
         kind: 'text',
-        items: new CrdtSequence<string | number>([]),
+        items: new CrdtSequence<string | number>([], doc.authorTable()),
         styles: new Map(),
         posX: opts.posX ?? -468,
         posY: opts.posY ?? 234,
@@ -68,10 +68,29 @@ export function createRootText(
     doc.blocks.push(block)
 }
 
+/** Reading and ink-only changes preserve the physical root records. After
+ * a successful edit save one native column in place of the first record,
+ * keeping other blocks (including interleaved ink) in their original order. */
+function saveColumn(doc: RmDocument, column: RootTextBlock): void {
+    const blocks = doc.blocks
+    const first = blocks.findIndex(block => block.type === 'rootText')
+    if (first < 0 || blocks[first] === column) return
+    if (blocks.findIndex((block, i) => i > first && block.type === 'rootText') >= 0) {
+        doc.reserveThrough(doc.maxClock())
+        let next = first + 1
+        for (let i = next; i < blocks.length; i++) {
+            const block = blocks[i]!
+            if (block.type !== 'rootText') blocks[next++] = block
+        }
+        blocks.length = next
+    }
+    blocks[first] = column
+}
+
 /** Expanded (per-char) ids in document order, tombstones included. */
-function expandedIds(block: RootTextBlock, precedes = precedesInSequence): CrdtId[] {
+function expandedIds(block: RootTextBlock, authors = block.text.items.authors): CrdtId[] {
     if (block.storedTextOrder) return block.textItems.flatMap(item => charsIn(item).map(c => c.itemId))
-    return toposortItems(expandRootTextSequence(block.textItems, charsIn).allItems(), precedes)
+    return expandRootTextSequence(block.textItems, charsIn, authors).orderedIds()
 }
 
 /**
@@ -86,6 +105,8 @@ export function insertText(
     opts: { authorUuid: string },
 ): CrdtId {
     if (text.length === 0) throw new Error('empty insert')
+    if (/[\ud800-\udfff]/u.test(text)) throw new RootTextWireConflict('Invalid Unicode in text insertion')
+    checkTextBoundary(text, 0)
     return insertTextItem(doc, afterId, text, opts.authorUuid)
 }
 
@@ -105,6 +126,38 @@ export function insertFormatCode(
     return insertTextItem(doc, afterId, code, opts.authorUuid)
 }
 
+function checkTextIds(block: RootTextBlock): void {
+    if (overlappingTextIds(block.textItems)) {
+        throw new RootTextIdentityConflict('Overlapping native text IDs require recovery before editing')
+    }
+}
+
+/** The native UTF-8 reader strips one leading byte-order mark on each
+ * open. Prepending another only postpones the loss until the next save.
+ * Interior U+FEFF is ordinary text until an edit would expose it. */
+function checkTextBoundary(value: string, start: number): void {
+    if (value.charCodeAt(start) === 0xfeff) {
+        throw new RootTextWireConflict('The tablet would drop U+FEFF at the start of this text run')
+    }
+}
+
+/** The public position is the first clock of a scalar. Insert after its
+ * last clock, so a pair can never be cut in half by an editor command. */
+function insertionAnchor(block: RootTextBlock, after: CrdtId): CrdtId {
+    for (const item of block.textItems) {
+        if (item.itemId.part1 !== after.part1 || typeof item.value !== 'string') continue
+        const offset = after.part2 - item.itemId.part2
+        const point = item.value.codePointAt(offset)
+        if (point === undefined) continue
+        // Inserting between two characters makes the native saver split
+        // this run, even when our local representation is still compact.
+        const width = point > 0xffff ? 2 : 1
+        checkTextBoundary(item.value, offset + width)
+        return width === 2 ? crdtId(after.part1, after.part2 + 1) : after
+    }
+    return after
+}
+
 function insertTextItem(
     doc: RmDocument,
     afterId: CrdtId | null,
@@ -113,26 +166,24 @@ function insertTextItem(
 ): CrdtId {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text (createRootText first)')
-    const itemId = doc.nextId(authorUuid, typeof value === 'string' ? [...value].length : 1)
-    // Only a tie in the existing graph can let a sibling run jump
-    // ahead when a different author inserts into the middle of a word.
-    let tied = false
-    const ids = expandedIds(block, (a, b) => {
-        tied = true
-        return precedesInSequence(a, b)
-    })
+    checkTextIds(block)
+    if (afterId) afterId = insertionAnchor(block, afterId)
+    const ids = expandedIds(block, doc.authorTable())
     const at = afterId ? ids.findIndex(id => crdtIdEquals(id, afterId)) + 1 : 0
     if (afterId && !at) throw new Error(`unknown afterId ${crdtIdKey(afterId)}`)
+    const itemId = doc.nextId(authorUuid, typeof value === 'string' ? value.length : 1)
+    const authors = doc.authorTable()
     const leftId = ids[at - 1] ?? ZERO
     const rightId = ids[at] ?? ZERO
     const inserted = { itemId, leftId, rightId, deletedLength: 0, value }
     if (block.storedTextOrder) insertInStoredText(block.textItems, afterId, inserted)
     else block.textItems.push(inserted)
-    reindex(block)
+    reindex(block, charsIn, authors)
     // A trailing format code can also attach to the last physical run.
-    if (!block.storedTextOrder && (at < ids.length ? tied : typeof value === 'number')) {
+    if (!block.storedTextOrder && (at < ids.length || typeof value === 'number')) {
         preserveOrder(doc, block, ids.slice(0, at).concat(charsIn(inserted).map(c => c.itemId), ids.slice(at)))
     }
+    saveColumn(doc, block)
     return itemId
 }
 
@@ -170,15 +221,12 @@ function sliceStoredText(item: TextItem, chars: TextCharacter[], lo: number, hi:
         leftId: first.leftId,
         rightId: hi === chars.length ? item.rightId : ZERO,
         deletedLength: item.deletedLength ? hi - lo : 0,
-        value: item.deletedLength ? null : chars.slice(lo, hi).map(c => c.value).join(''),
+        value: item.deletedLength ? null : joinedText(chars.slice(lo, hi)),
     }
     if (lo === 0 && item.valueWire && typeof piece.value === 'string') {
         const payload = new TextEncoder().encode('\uFEFF' + piece.value)
-        const wire = new DataStream()
-        wire.writeVaruint(payload.length)
-        wire.writeBool(true)
-        wire.writeBytes(payload)
-        piece.valueWire = { decoded: piece.value, bytes: wire.getBytes() }
+        const bytes = transfer(payload, [], api => api.text_value(false)).data.slice()
+        piece.valueWire = { decoded: piece.value, bytes }
     }
     return piece
 }
@@ -192,16 +240,17 @@ export function deleteText(doc: RmDocument, ids: CrdtId[]): void {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text')
     if (!ids.length) return
+    checkTextIds(block)
     const before = block.textItems
     deleteTextFromBlock(block, ids)
-    if (block.storedTextOrder || before.length < 2) return
+    if (block.storedTextOrder || before.length < 2) return saveColumn(doc, block)
     // A split can create a standalone prefix, move a format boundary or
     // invert the clocks so a fresh reader uses the physical row order.
     const roots = (items: TextItem[]) => items.filter(item => isEndMarker(item.leftId) && isEndMarker(item.rightId)).length
     const prefix = before.length < block.textItems.length && roots(before) < roots(block.textItems)
     const snapshot = prefix || usesStoredTextOrder(block.textItems, doc.authorTable())
     if (snapshot || before.some(item => typeof item.value === 'number' && isEndMarker(item.rightId))) {
-        preserveOrder(doc, block, expandRootTextSequence(before, charsIn).orderedIds(), snapshot)
+        preserveOrder(doc, block, expandRootTextSequence(before, charsIn, doc.authorTable()).orderedIds(), snapshot)
     }
 }
 
@@ -229,6 +278,17 @@ function deleteTextFromBlock(
             out.push(item)
             continue
         }
+        for (const [i, c] of chars.entries()) {
+            if (typeof c.value !== 'string' || !isSurrogateTail(c.value) || !i) continue
+            const high = crdtIdKey(chars[i - 1]!.itemId)
+            const low = crdtIdKey(c.itemId)
+            if (kill.has(high) === kill.has(low)) continue
+            if (canRemoveProtected) {
+                throw new RootTextIdentityConflict('The deletion would split a native Unicode character')
+            }
+            kill.add(high)
+            kill.add(low)
+        }
         if (item.valueWire && canRemoveProtected && !canRemoveProtected(item)) {
             throw new RootTextWireConflict('Merging this deletion would discard native value bytes')
         }
@@ -254,7 +314,7 @@ function deleteTextFromBlock(
                 // xochitl writes NO value subblock for tombstones (null) —
                 // an empty-string value is a different wire shape the device
                 // mishandles when it later re-splits the run
-                value: nowDeleted ? null : seg.map((c) => c.value as string).join(''),
+                value: nowDeleted ? null : joinedText(seg),
             })
             seg = []
         }
@@ -310,7 +370,7 @@ export function planFormatEdits(
     text: Text,
     target: { bold: boolean; italic: boolean }[],
 ): FormatPlan | null {
-    const seq = expandRootTextSequence(text.items.allItems())
+    const seq = expandRootTextSequence(text.items.allItems(), undefined, text.items.authors)
     const ordered = seq.orderedIds()
 
     // pass 1: does the current code stream already produce `target`?
@@ -327,7 +387,7 @@ export function planFormatEdits(
             format.advance(item)
             continue
         }
-        if (v === '\n') continue
+        if (v === '\n' || isSurrogateTail(v)) continue
         const want = target[k]
         if (!want) return null // more live chars than target
         if (format.bold !== want.bold || format.italic !== want.italic) mismatch = true
@@ -345,7 +405,7 @@ export function planFormatEdits(
         let index = 0
         for (const id of ordered) {
             const item = seq.getItem(id)!
-            if (item.deletedLength || typeof item.value === 'number') continue
+            if (item.deletedLength || typeof item.value === 'number' || isSurrogateTail(item.value)) continue
             if (item.value !== '\n') {
                 const wanted = target[index++]![style]
                 if (wanted !== active) {
@@ -374,6 +434,7 @@ export function setParagraphStyle(
     const key = crdtIdKey(anchorId)
     const extra = paragraphStyleWriteExtra(block.text.styles.get(key)?.extra, opts.extra, opts.indent)
     block.text.styles.set(key, { ...lww(ts, style), ...(extra?.length && { extra }) })
+    saveColumn(doc, block)
 }
 
 /** Prefer the smaller wire UUID at equal clocks. An identical stamp takes the incoming value. */
@@ -475,12 +536,22 @@ export function mergeLegacyRootTextInto(base: RmDocument, other: RmDocument): vo
 function mergeRootText(base: RmDocument, other: RmDocument, lineage?: RootTextMergeLineage, legacy = false) {
     // A later run can exhaust the clock after an earlier run added an author.
     const current = base.rootTextBlock
+    if (!legacy) {
+        if (current) checkTextIds(current)
+        if (other.rootTextBlock) checkTextIds(other.rootTextBlock)
+    }
+    if (!other.rootTextBlock) {
+        if (!legacy) verifyOpaqueRootText(base, other)
+        if (lineage) lineage.result = lineage.publisher
+        return
+    }
     const draft = base.forkForInkEdits()
-    if (current) draft.blocks[base.blocks.indexOf(current)] = {
+    if (current) saveColumn(draft, {
         ...current, textItems: [...current.textItems],
         text: { ...current.text, styles: new Map(current.text.styles) },
-    }
+    })
     mergeTextDraft(draft, other, lineage, legacy)
+    if (current) saveColumn(base, current)
     // Keep references to ink and the original author table valid. A page
     // without a table gets one at the front when the first writer joins.
     if (draft.blocks[0]?.type === 'authorIds' && base.blocks[0]?.type !== 'authorIds') {
@@ -607,7 +678,7 @@ function mergeTextDraft(base: RmDocument, other: RmDocument, lineage: RootTextMe
                 },
             } : {}),
         } as RootTextBlock)
-        reindex(base.rootTextBlock!, legacy ? legacyTextCharacters : charsIn)
+        reindex(base.rootTextBlock!, legacy ? legacyTextCharacters : charsIn, base.authorTable())
         if (!legacy) mergeExistingTextAnchors(base, other, remap, reserved)
         if (lineage) lineage.result = lineage.relay
         return
@@ -630,16 +701,16 @@ function mergeTextDraft(base: RmDocument, other: RmDocument, lineage: RootTextMe
     // The native editor integrates runs with references into implicit
     // character IDs. Keep contiguous spans and use the native split
     // convention for partially shared runs and deletions.
-    const originalOrder = bb.storedTextOrder ? expandedIds(bb) : undefined
+    const originalOrder = bb.storedTextOrder ? expandedIds(bb, baseAuthors) : undefined
     const follow = legacy
         ? mergeLegacyTextRuns(base, bb, ob, remapItem, remap)
         : mergeTextRuns(base, bb, ob, baseAuthors, otherAuthors, remap, other.maxClock(), lineage)
     if (originalOrder) {
-        placeMergedSnapshotItems(bb, originalOrder, expandedIds(ob).map(follow), base.authorTable())
+        placeMergedSnapshotItems(bb, originalOrder, expandedIds(ob, otherAuthors).map(follow), base.authorTable())
     } else if (usesStoredTextOrder(bb.textItems, base.authorTable())) {
         // Re-clocked runs can arrive out of order. The tablet will read this
         // as a snapshot, so serialize its resolved character positions.
-        saveTextInDisplayOrder(bb, expandedIds(bb))
+        saveTextInDisplayOrder(bb, expandedIds(bb, base.authorTable()))
         if (usesStoredTextOrder(bb.textItems, base.authorTable())) bb.storedTextOrder = true
     }
     if (!legacy) mergeExistingTextAnchors(base, other, follow, reserved)
@@ -652,7 +723,7 @@ function mergeTextDraft(base: RmDocument, other: RmDocument, lineage: RootTextMe
             bb.text.styles.set(key, { ...style, timestamp: remap(style.timestamp) })
         }
     }
-    reindex(bb, legacy ? legacyTextCharacters : charsIn)
+    reindex(bb, legacy ? legacyTextCharacters : charsIn, mergedAuthors)
 }
 
 /** A receiver with a materialized list saves new characters at their merged
@@ -672,11 +743,7 @@ function placeMergedSnapshotItems(
             })
         }
     }
-    const order = toposortItems(graph, (a, b) => {
-        const left = textActor(a, authors)
-        const right = textActor(b, authors)
-        return left === right ? a.part2 < b.part2 : left < right
-    })
+    const order = toposortItems(graph, authors, { rejectCycles: true })
     saveTextInDisplayOrder(block, order)
 }
 
@@ -704,7 +771,7 @@ function saveTextInDisplayOrder(block: RootTextBlock, order: CrdtId[]): void {
 }
 
 function legacyTextCharacters(item: TextItem): TextCharacter[] {
-    return [...expandItem(item as TextCharacter)]
+    return item.deletedLength === 0 && item.value === null ? [] : [...expandItem(item as TextCharacter, true)]
 }
 
 /** The original relay run union, retaining its wire ordering and retry behavior. */
@@ -841,7 +908,8 @@ export function rootTextStateKey(doc: RmDocument, lineage?: RootTextLineage): st
     if (!block) return ''
     const authors = doc.authorTable()
     const identify = (id: CrdtId) => textIdentity(id, authors, lineage)
-    const sequence = new CrdtSequence(block.textItems.flatMap(charsIn))
+    const expand = overlappingTextIds(block.textItems) ? legacyTextCharacters : charsIn
+    const sequence = new CrdtSequence(block.textItems.flatMap(expand), authors)
     const origins = new Map(sequence.allItems().map(c => [identify(c.itemId), {
         left: lineage?.[textWireKey(c.itemId, authors)]?.left ?? identify(c.leftId),
         right: lineage?.[textWireKey(c.itemId, authors)]?.right ?? identify(c.rightId),
@@ -878,6 +946,16 @@ export function rootTextStateKey(doc: RmDocument, lineage?: RootTextLineage): st
 
 function charsIn(item: TextItem): TextCharacter[] {
     return item.deletedLength === 0 && item.value === null ? [] : [...expandItem(item as TextCharacter)]
+}
+
+/** A split must never turn half of a surrogate pair into U+FFFD on save. */
+function joinedText(chars: TextCharacter[], source?: TextItem): string {
+    const value = chars.map(c => c.value).join('')
+    if (/[\ud800-\udfff]/u.test(value)) {
+        throw new RootTextIdentityConflict('The split would divide a native Unicode character')
+    }
+    if (source?.valueWire?.decoded !== value) checkTextBoundary(value, 0)
+    return value
 }
 
 function sameWireText(
@@ -1082,7 +1160,7 @@ function mergeTextRuns(
             rightId: crdtIdEquals(last.rightId, item.rightId) ? follow(item.rightId) : ZERO,
             deletedLength: item.deletedLength > 0 ? chars.length : 0,
             value: item.deletedLength > 0 ? null : typeof item.value === 'string'
-                ? chars.map(c => c.value).join('') : item.value,
+                ? joinedText(chars, item) : item.value,
         })
     }
 
@@ -1098,14 +1176,11 @@ function mergeTextRuns(
                 rightId: logical.get(original.right)?.itemId ?? ZERO,
             }
         })
-        const precedes = (a: CrdtId, b: CrdtId) => {
-            const left = textActor(a, authors)
-            const right = textActor(b, authors)
-            return left !== right ? left < right
-                : Number(currentIdentity(a).split(':')[1]) < Number(currentIdentity(b).split(':')[1])
-        }
-        const order = toposortItems(logicalGraph, precedes)
-        const nativeOrder = toposortItems(merged)
+        const order = toposortItems(logicalGraph, authors, {
+            clockOf: id => Number(currentIdentity(id).split(':')[1]),
+            rejectCycles: true,
+        })
+        const nativeOrder = toposortItems(merged, authors, { rejectCycles: true })
         const alreadyProjected = [publisher, lineage?.relay].some(current =>
             current && Object.values(current).some(entry => entry.left !== undefined || entry.right !== undefined),
         )
@@ -1170,7 +1245,7 @@ function projectTextOrder(block: RootTextBlock, order: CrdtId[]): void {
                 leftId: first.leftId,
                 rightId: hi === chars.length ? item.rightId : ZERO,
                 deletedLength: item.deletedLength > 0 ? hi - lo : 0,
-                value: typeof item.value === 'string' ? chars.slice(lo, hi).map(c => c.value).join('') : item.value,
+                value: typeof item.value === 'string' ? joinedText(chars.slice(lo, hi), item) : item.value,
             }
             runs.push(segment)
             starts.set(start, { item: segment, last: chars[hi - 1]!.itemId, end: start + hi - lo })

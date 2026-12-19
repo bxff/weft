@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 
 const root = fileURLToPath(new URL('./', import.meta.url))
+execFileSync(process.execPath, ['build-wasm.mjs', '--check'], { cwd: root, stdio: 'inherit' })
 const output = join(root, 'dist/npm')
 rmSync(output, { recursive: true, force: true })
 mkdirSync(output, { recursive: true })

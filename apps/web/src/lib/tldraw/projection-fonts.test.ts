@@ -3,10 +3,12 @@ import { readFileSync } from 'node:fs'
 import { editorAssets } from './editor-assets'
 import { ProjectionFontLoader, projectionFontKey, type ProjectionFamily } from './projection-fonts'
 
-// Bun imports the paths. Vite inlines these same files as data URLs.
+// Depending on the Bun version, ?inline yields a file path or the same data URL as Vite.
 const fonts = { ...editorAssets.fonts }
-for (const key of Object.keys(fonts) as (keyof typeof fonts)[])
-    fonts[key] = 'data:font/woff;base64,' + readFileSync(fonts[key]).toString('base64')
+for (const key of Object.keys(fonts) as (keyof typeof fonts)[]) {
+    const source = fonts[key]
+    if (!source.startsWith('data:')) fonts[key] = 'data:font/woff;base64,' + readFileSync(source).toString('base64')
+}
 
 const originalFontFace = globalThis.FontFace
 

@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { BlockType, writeBlock } from '../src/blocks'
-import { createRootText, crdtId, deleteText, insertText, linearizeRootText, mergeRootTextInto, RmDocument, RootTextWireConflict } from '../src/index'
+import { createRootText, crdtId, deleteText, insertFormatCode, insertText, linearizeRootText, mergeRootTextInto, RmDocument, RootTextWireConflict } from '../src/index'
 import { TaggedBlockWriter } from '../src/tagged-block'
 
 const AUTHOR = '3db60462-7158-4c31-a2dd-0f47d0064342'
@@ -112,4 +112,39 @@ test('a merge cannot discard a protected value without evidence of an explicit e
     const before = base.serialize()
     expect(() => mergeRootTextInto(base, other)).toThrow(RootTextWireConflict)
     expect(base.serialize()).toEqual(before)
+})
+
+test('a literal leading U+FEFF must survive every native reopen or the edit is refused', () => {
+    const before = nativePage('AB')
+    const doc = RmDocument.parse(before)
+    const authorUuid = '11111111-0000-4000-a000-000000000001'
+    for (const anchor of [null, ITEM, crdtId(1, 21)]) {
+        expect(() => insertText(doc, anchor, '\uFEFFword', { authorUuid })).toThrow(RootTextWireConflict)
+        expect(doc.serialize()).toEqual(before)
+    }
+})
+
+test.each(['B', '🌱'])('splitting a run after %s cannot expose a new UTF-8 marker', previous => {
+    const before = nativePage(`A${previous}\uFEFFCD`)
+    const doc = RmDocument.parse(before)
+    const anchor = crdtId(1, 21)
+    const authorUuid = '11111111-0000-4000-a000-000000000001'
+    expect(() => insertText(doc, anchor, 'x', { authorUuid })).toThrow(RootTextWireConflict)
+    expect(() => insertFormatCode(doc, anchor, 1, { authorUuid })).toThrow(RootTextWireConflict)
+    expect(() => deleteText(doc, [anchor])).toThrow(RootTextWireConflict)
+    expect(doc.serialize()).toEqual(before)
+    expect(displayed(doc)).toBe(`A${previous}\uFEFFCD`)
+    deleteText(doc, [crdtId(1, 21 + previous.length)])
+    expect(displayed(RmDocument.parse(doc.serialize()))).toBe(`A${previous}CD`)
+})
+
+test('interior U+FEFF and a source UTF-8 signature survive edits outside the run', () => {
+    const original = nativePage('\uFEFFAB\uFEFFCD')
+    const doc = RmDocument.parse(original)
+    const wire = doc.rootTextBlock!.textItems[0]!.valueWire!.bytes
+    insertText(doc, crdtId(1, 24), 'x\uFEFFy', { authorUuid: AUTHOR })
+    const next = RmDocument.parse(doc.serialize())
+    expect(displayed(next)).toBe('AB\uFEFFCDx\uFEFFy')
+    expect(next.rootTextBlock!.textItems[0]!.valueWire!.bytes).toEqual(wire)
+    expect(RmDocument.parse(next.serialize()).serialize()).toEqual(next.serialize())
 })

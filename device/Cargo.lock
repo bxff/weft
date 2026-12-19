@@ -2201,6 +2201,7 @@ dependencies = [
  "memchr",
  "postcard",
  "reqwest",
+ "rustix",
  "serde",
  "serde_bytes",
  "serde_json",

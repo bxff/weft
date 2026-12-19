@@ -8,8 +8,9 @@
  * matched format codes 1/2 delimit bold ranges and 3/4 delimit italic ranges.
  */
 
+import { EMPTY, transfer } from './codec.js'
 import { type CrdtId, crdtId, crdtIdEquals, crdtIdKey, END_MARKER, isEndMarker } from './crdt-id.js'
-import { CrdtSequence, type CrdtSequenceItem } from './crdt-sequence.js'
+import { CrdtSequence, type AuthorMap, type CrdtSequenceItem } from './crdt-sequence.js'
 import { ParagraphStyle, type Text } from './scene-items.js'
 
 export interface TextSpan {
@@ -37,76 +38,36 @@ export interface TextParagraph {
  *  3 = indent. Unknown properties are ignored (bytes stay preserved). */
 export function parseStyleExtra(extra: Uint8Array | undefined): Map<number, number> {
     const out = new Map<number, number>()
-    if (!extra) return out
-    let i = 0
-    while (i + 1 < extra.length) {
-        if (extra[i] === 0x21 && i + 1 < extra.length) {
-            const prop = extra[i + 1]!
-            i += 2
-            // marker + 4 LE value bytes: max index i+4 must stay < length
-            if (i + 4 < extra.length && extra[i] === 0x34) {
-                const v =
-                    extra[i + 1]! |
-                    (extra[i + 2]! << 8) |
-                    (extra[i + 3]! << 16) |
-                    (extra[i + 4]! << 24)
-                if (!out.has(prop)) out.set(prop, v >>> 0)
-                i += 5
-            }
-        } else {
-            break // unknown layout: stop parsing (bytes are still preserved)
-        }
+    if (!extra?.length) return out
+    const { numbers } = transfer(extra, [], api => api.style())
+    for (let i = 0; i < numbers.length; i += 2) {
+        if (!out.has(numbers[i]!)) out.set(numbers[i]!, numbers[i + 1]!)
     }
     return out
 }
 
-/** Encode size/indent back to the wire extra layout. */
 export function encodeStyleExtra(props: { size?: number; indent?: number }): Uint8Array | undefined {
-    const pairs: number[] = []
-    const put = (prop: number, v: number) =>
-        pairs.push(0x21, prop, 0x34, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff)
-    if (props.size !== undefined && props.size !== 0) put(2, props.size)
-    if (props.indent !== undefined) put(3, props.indent)
-    return pairs.length ? new Uint8Array(pairs) : undefined
+    const { data } = transfer(EMPTY, [props.size ?? 0, props.indent ?? -1], api => api.style())
+    return data.length ? data.slice() : undefined
 }
 
-/** Browser style writes control size. Keep all other native property bytes
- * in their original order, including an opaque suffix we cannot interpret.
- * Omit indent to keep it, pass null to unset it, or set an explicit depth. */
+/** Omit indent to keep it, pass null to unset it, or set an explicit depth. */
 export function paragraphStyleWriteExtra(
-    previous: Uint8Array | undefined,
-    changes: Uint8Array | undefined,
+    previous: Uint8Array = EMPTY,
+    changes: Uint8Array = EMPTY,
     indent?: number | null,
 ): Uint8Array | undefined {
-    if (changes?.length && (changes.length !== 7 || changes[0] !== 0x21 || changes[1] !== 2 || changes[2] !== 0x34)) {
-        return changes // explicit full style record
-    }
-    const newIndent = indent == null ? undefined : encodeStyleExtra({ indent })
-    previous ??= new Uint8Array()
-    const out: number[] = []
-    let offset = 0
-    let hasSize = false
-    let hasIndent = false
-    while (offset + 7 <= previous.length && previous[offset] === 0x21 && previous[offset + 2] === 0x34) {
-        if (previous[offset + 1] === 2) {
-            if (!hasSize && changes) out.push(...changes)
-            hasSize = true
-        } else if (previous[offset + 1] === 3 && indent !== undefined) {
-            if (!hasIndent && newIndent) out.push(...newIndent)
-            hasIndent = true
-        } else {
-            out.push(...previous.subarray(offset, offset + 7))
-        }
-        offset += 7
-    }
-    if (!hasSize && changes) out.push(...changes)
-    if (!hasIndent && newIndent) out.push(...newIndent)
-    out.push(...previous.subarray(offset))
-    return out.length ? Uint8Array.from(out) : undefined
+    const bytes = new Uint8Array(previous.length + changes.length)
+    bytes.set(previous)
+    bytes.set(changes, previous.length)
+    const mode = indent === undefined ? 0 : indent === null ? 1 : 2
+    const { data } = transfer(bytes, [previous.length, mode, indent ?? 0], api => api.style())
+    return data.length ? data.slice() : undefined
 }
 
 export function* expandItem(
     item: CrdtSequenceItem<string | number>,
+    scalarIds = false,
 ): Generator<CrdtSequenceItem<string | number>> {
     if (item.deletedLength > 0) {
         // deleted run: per-char tombstones keep the implicit ids alive for
@@ -126,7 +87,9 @@ export function* expandItem(
         yield item
         return
     }
-    const chars = [...item.value]
+    // Native QString lengths and offsets count UTF-16 units. Keep the same
+    // two wire IDs for an astral character even after it is tombstoned.
+    const chars = scalarIds ? [...item.value] : item.value
     if (chars.length === 0) return
     let leftId = item.leftId
     let id = item.itemId
@@ -139,30 +102,56 @@ export function* expandItem(
     }
 }
 
+/** Early browser writers allocated just one clock per Unicode scalar. If
+ * another run occupies part of a surrogate-bearing run, native IDs collide.
+ * Keep its original scalar-based view available for reading and recovery. */
+export function overlappingTextIds(
+    items: readonly { itemId: CrdtId; value: string | number | null }[],
+): boolean {
+    let ids: Set<string> | undefined
+    for (const item of items) {
+        if (typeof item.value !== 'string' || !/[\u{10000}-\u{10ffff}]/u.test(item.value)) continue
+        ids ??= new Set(items.map(row => crdtIdKey(row.itemId)))
+        const { part1, part2 } = item.itemId
+        for (let i = 1; i < item.value.length; i++) {
+            if (ids.has(crdtIdKey(crdtId(part1, part2 + i)))) return true
+        }
+    }
+    return false
+}
+
+export function isSurrogateTail(value: string): boolean {
+    return value.length === 1 && /[\uDC00-\uDFFF]/.test(value)
+}
+
 /** Expand text runs for layout and edit positions without changing their stored origins. */
 export function expandRootTextSequence<T extends CrdtSequenceItem<string | number | null>>(
     items: readonly T[],
     expand?: (item: T) => Iterable<CrdtSequenceItem<string | number>>,
+    authors?: AuthorMap,
 ): CrdtSequence<string | number> {
-    const expanded = new CrdtSequence<string | number>()
+    const expanded = new CrdtSequence<string | number>(undefined, authors)
+    const scalarIds = !expand && overlappingTextIds(items)
     let previousRootTail: CrdtId | undefined
     let endOfText: CrdtId | undefined
     for (const item of items) {
-        // Copied native text can contain standalone runs with two empty origins.
-        // Preserve their wire order across edits that split a run into adjacent pieces.
+        // With no author mapping an old copied run has no stable identity
+        // for comparison. Only these views retain the historical wire fallback.
         const textRun = item.deletedLength > 0 || (typeof item.value === 'string' && item.value.length > 0)
-        const independent = textRun && isEndMarker(item.leftId) && isEndMarker(item.rightId)
+        const independent = !authors?.has(item.itemId.part1) && textRun && isEndMarker(item.leftId) && isEndMarker(item.rightId)
         const continuation = textRun && previousRootTail && isEndMarker(item.rightId) &&
             crdtIdEquals(item.leftId, previousRootTail) &&
             item.itemId.part1 === previousRootTail.part1 && item.itemId.part2 === previousRootTail.part2 + 1
         let first = true
-        const chars = expand ? expand(item) : expandItem({ ...item, value: item.value ?? '' })
+        const chars = expand ? expand(item) : expandItem({ ...item, value: item.value ?? '' }, scalarIds)
         for (const char of chars) {
             // A marker with an unbounded right origin appends at the current
             // end, including when its saved left origin names an earlier word.
             let left = char.leftId
-            if (independent && first && previousRootTail) left = previousRootTail
-            if (typeof char.value === 'number' && isEndMarker(char.rightId) &&
+            if (independent && first && previousRootTail && previousRootTail.part2 < char.itemId.part2) {
+                left = previousRootTail
+            }
+            if (!authors?.has(item.itemId.part1) && typeof char.value === 'number' && isEndMarker(char.rightId) &&
                 char.leftId.part2 < char.itemId.part2 && endOfText) left = endOfText
             if (isEndMarker(char.rightId)) endOfText = char.itemId
             expanded.merge(left === char.leftId ? char : { ...char, leftId: left })
@@ -210,7 +199,7 @@ export function rootTextFormatState(seq: CrdtSequence<string | number>, order: C
 }
 
 export function linearizeRootText(text: Text): TextParagraph[] {
-    const expanded = expandRootTextSequence(text.items.allItems())
+    const expanded = expandRootTextSequence(text.items.allItems(), undefined, text.items.authors)
     const ids = expanded.orderedIds()
     if (ids.length === 0) return []
 
@@ -283,8 +272,8 @@ export interface CharPosition {
     deleted?: boolean
 }
 
-export function rootTextCharPositions(text: Text): CharPosition[] {
-    const expanded = expandRootTextSequence(text.items.allItems())
+export function rootTextCharPositions(text: Text, { includeSurrogateTails = false } = {}): CharPosition[] {
+    const expanded = expandRootTextSequence(text.items.allItems(), undefined, text.items.authors)
     const ids = expanded.orderedIds()
     if (ids.length === 0) return []
     const out: CharPosition[] = []
@@ -312,7 +301,11 @@ export function rootTextCharPositions(text: Text): CharPosition[] {
                 continue
             }
             if (v === '\n') break
-            out.push({ id: ids[i]!, paragraphIndex, offset })
+            // Text edits address one scalar. Native handwriting may instead
+            // be attached to either UTF-16 clock belonging to that scalar.
+            if (includeSurrogateTails || !isSurrogateTail(v)) {
+                out.push({ id: ids[i]!, paragraphIndex, offset })
+            }
             offset += v.length
             i++
         }
