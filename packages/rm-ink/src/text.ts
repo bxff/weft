@@ -20,9 +20,43 @@ export interface TextLayout {
 }
 
 export interface GlyphPart {
-    /** Stable sub-part key: glyph index within the whole text run. */
+    /** Stable sub-part key: first source code point of this grapheme. */
     partKey: string
+    /** Number of source code points when the grapheme spans more than one. */
+    sourceLength?: number
     strokes: InkStroke[]
+}
+
+let graphemes: Intl.Segmenter | undefined
+
+/** Keep the fallback face and the native erase units on the same boundaries.
+ * Older WebViews can also import pages before Segmenter is available. */
+export function* glyphClusters(text: string): Iterable<string> {
+    if (typeof Intl.Segmenter === 'function') {
+        graphemes ??= new Intl.Segmenter('und', { granularity: 'grapheme' })
+        for (const { segment } of graphemes.segment(text)) yield segment
+    } else {
+        const unit = /\p{Regional_Indicator}{2}|[^\r\n][\p{Mark}\p{Emoji_Modifier}]*(?:\u200d[^\r\n][\p{Mark}\p{Emoji_Modifier}]*)*|[\r\n]/gu
+        for (const match of text.matchAll(unit)) yield match[0]
+    }
+}
+
+/** Combining marks and joined characters are one erase unit. Retain the
+ * original source interval even when a composed outline is available. */
+function sourceClusters(text: string) {
+    const clusters = new Map<number, { start: number; length: number; composed?: string }>()
+    if (/^[\x20-\x7e\n]*$/.test(text)) return clusters
+    let start = 0
+    for (const segment of glyphClusters(text)) {
+        const length = [...segment].length
+        if (length > 1) {
+            const composed = segment.normalize('NFC')
+            const range = { start, length, ...([...composed].length === 1 && { composed }) }
+            for (let i = 0; i < length; i++) clusters.set(start + i, range)
+        }
+        start += length
+    }
+    return clusters
 }
 
 function isFiniteNum(v: number): boolean {
@@ -213,6 +247,9 @@ export interface MeasuredSpan {
     fontSize?: number
     sourceIndex?: number
     color?: string
+    /** Browser-shaped fallback ink in local display units. An empty path
+     * array means this scalar is covered by its cluster's first span. */
+    fallback?: { width: number; paths: Xy[][] }
     /** Measured baseline y in the same scaled shape-local coordinates as y. */
     baseline?: number
     /** Inline marks painted in the text color, attached to their source glyphs. */
@@ -322,13 +359,24 @@ export function textToGlyphParts(
     const align = box.align ?? 'start'
 
     const parts: GlyphPart[] = []
+    const clusters = sourceClusters(layout.text)
+    const grouped = new Map<number, GlyphPart>()
     const emitGlyph = (
         ch: string, x: number, baseline: number, srcIdx: number,
         face = font, decorationEnd?: number, lines?: ReturnType<typeof decorationLines>,
-        size = fontSize, color = rmColor,
+        size = fontSize, color = rmColor, fallback?: MeasuredSpan['fallback'],
     ): void => {
+        const cluster = clusters.get(srcIdx)
+        const start = cluster?.start ?? srcIdx
         const strokes: InkStroke[] = []
-        try {
+        const composed = cluster?.composed && face.charToGlyphIndex?.(cluster.composed) ? cluster.composed : undefined
+        if (fallback) {
+            const width = tldrawWidthToRmMarkerWidth(fallback.width)
+            for (const path of fallback.paths) {
+                strokes.push({ points: polylineToPoints(mapToRmSpace(path, shape), { width }), color })
+            }
+        } else if (!composed || srcIdx === start) try {
+            if (composed) ch = composed
             const glyph = face.charToGlyph(ch)
             const path = glyph.getPath(x, baseline, size)
             const strokeWidth = Math.max(0.3, size * 0.04)
@@ -345,8 +393,11 @@ export function textToGlyphParts(
                 }
             }
         } catch {
-            // unknown glyph: advance only (a decoration can still cross it)
+            // A missing outline leaves this character uncovered.
         }
+        // The editor retries an incomplete label. An underline by itself
+        // must not make a missing character look successfully rendered.
+        if (!strokes.length && !grouped.has(start) && !/\s/u.test(ch)) return
         if (decorationEnd !== undefined && Number.isFinite(x) && Number.isFinite(decorationEnd) && x !== decorationEnd) {
             for (const { offset, width } of lines ?? []) {
                 const y = baseline + offset
@@ -356,7 +407,15 @@ export function textToGlyphParts(
                 })
             }
         }
-        if (strokes.length > 0) parts.push({ partKey: `glyph:${srcIdx}`, strokes })
+        if (!strokes.length) return
+        const prior = grouped.get(start)
+        if (prior) {
+            prior.strokes.push(...strokes)
+        } else {
+            const part = { partKey: `glyph:${start}`, strokes, ...(cluster && { sourceLength: cluster.length }) }
+            grouped.set(start, part)
+            parts.push(part)
+        }
     }
 
     // Browser-measured spans: place glyphs exactly where the DOM put them.
@@ -392,8 +451,8 @@ export function textToGlyphParts(
                 offsets && offsets.length === chars.length
                     ? span.x + offsets[i]!
                     : span.x + advances.slice(0, i).reduce((a, b) => a + b, 0) * fit
-            const runAsc = face === font ? asc : (face.ascender / face.unitsPerEm) * fontSize
-            const runDesc = face === font ? desc : (Math.abs(face.descender) / face.unitsPerEm) * fontSize
+            const runAsc = (face.ascender / face.unitsPerEm) * size
+            const runDesc = (Math.abs(face.descender) / face.unitsPerEm) * size
             const baseline = Number.isFinite(span.baseline) ? span.baseline! :
                 span.y + (span.h - (runAsc + runDesc)) / 2 + runAsc
             const right = span.x + span.w
@@ -426,7 +485,7 @@ export function textToGlyphParts(
                     if (bound > x && bound > span.x && x < right) end = Math.min(bound, right)
                 }
                 if (!isWhitespace || end !== undefined) {
-                    emitGlyph(ch, x, baseline, srcIdx ?? src, face, end, lines, size, span.color)
+                    emitGlyph(ch, x, baseline, srcIdx ?? src, face, end, lines, size, span.color, span.fallback)
                 }
             }
         }

@@ -28,11 +28,12 @@ export class CanvasHistory {
                 // advancing the browser writer's clock.
                 const changed: Owners = {}
                 if (!isEqual(a.poseVersion ?? a.version, b.poseVersion ?? b.version) ||
-                    a.x !== b.x || a.y !== b.y || a.rotation !== b.rotation) changed.pose = stamp
+                    a.x !== b.x || a.y !== b.y || a.rotation !== b.rotation || a.parentId !== b.parentId) changed.pose = stamp
                 if (!isEqual(a.propsVersion ?? a.version, b.propsVersion ?? b.version) ||
                     !isEqual(a.props, b.props)) changed.props = stamp
                 if (!isEqual(a.opacityVersion, b.opacityVersion) || a.opacity !== b.opacity) changed.opacity = stamp
-                if (!isEqual(a.browserIndexVersion, b.browserIndexVersion) || a.browserIndex !== b.browserIndex) changed.index = stamp
+                if (!isEqual(a.browserIndexVersion, b.browserIndexVersion) || a.browserIndex !== b.browserIndex ||
+                    a.parentId !== b.parentId) changed.index = stamp
                 if (Object.keys(changed).length) this.owners.set(id, { ...this.owners.get(id), ...changed })
             }
             // Groups live in the canvas. A group transform is one write to

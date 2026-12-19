@@ -32,6 +32,7 @@ const KEY_ID: usize = 16;
 struct Key {
     id: [u8; KEY_ID],
     cut: [u8; 32],
+    check: [u8; 32],
     cipher: XChaCha20Poly1305,
 }
 
@@ -42,7 +43,12 @@ impl Key {
             .chain_update(scope)
             .chain_update(prefix)
             .finalize();
+        use hmac::{Hmac, Mac};
+        let mut check = <Hmac<Sha256> as Mac>::new_from_slice(raw).map_err(|_| INVALID)?;
+        check.update(b"weft/verification/3");
+        check.update(scope);
         Ok(Self {
+            check: check.finalize().into_bytes().into(),
             id: hash[..KEY_ID].try_into().unwrap(),
             cut,
             cipher: XChaCha20Poly1305::new_from_slice(raw).map_err(|_| "Invalid content key")?,
@@ -396,20 +402,19 @@ pub mod access;
 pub mod catalogue;
 pub mod codec;
 pub mod directory;
-mod history;
 pub mod ink;
+#[cfg(unix)]
+pub mod journal;
+pub mod legacy;
+pub mod log;
 pub mod order;
 mod overlay;
 #[cfg(all(unix, feature = "relay"))]
 pub mod relay;
 #[cfg(all(unix, feature = "relay"))]
-pub use history::disk::SiblingCapture;
+pub use journal::SiblingCapture;
 #[cfg(unix)]
-pub use history::disk::{Delivery, Journal};
-#[cfg(unix)]
-pub use history::source::source_files;
-pub use history::source::MAX_SOURCE_BYTES;
-pub use history::{Action, Changes, DraftReplay, History, Reader};
+pub use journal::{source_files, Delivery, Journal, Provenance, MAX_SOURCE_BYTES};
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]

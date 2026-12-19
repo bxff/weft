@@ -2,12 +2,11 @@ import { readFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 import { startTestRelay } from './test-relay'
 
-test('self-hosted setup uses the signed-in library and rejects an incomplete profile', async ({ page }, testInfo) => {
+test('self-hosted setup uses the signed-in library and rejects an incomplete profile', async ({ page }) => {
     const password = 'setup-test-password'
     const relay = await startTestRelay({ WEFT_PASSWORD: password },
-        { db: testInfo.outputPath('setup.db'), staticDir: 'apps/web/build' })
+        { staticDir: 'apps/web/build' })
     try {
-        await page.route('**/api/encrypted/**', route => route.fulfill({ status: 507, json: { reason: 'quota' } }), { times: 1 })
         await page.goto(relay.origin + '/install')
         await expect(page.getByRole('heading', { name: 'Set up your reMarkable' })).toBeVisible()
         await page.goto(relay.origin + '/library')
@@ -17,7 +16,8 @@ test('self-hosted setup uses the signed-in library and rejects an incomplete pro
         await button('Use a recovery code').click()
         await expect(button('Create library')).toBeDisabled()
         await page.getByLabel('I’ve saved my recovery code').check()
-        const quota = page.waitForResponse('**/api/encrypted/**')
+        await page.route('**/api/account/library', route => route.fulfill({ status: 507, json: { reason: 'quota' } }), { times: 1 })
+        const quota = page.waitForResponse('**/api/account/library')
         await button('Create library').click()
         expect((await quota).status()).toBe(507)
         await expect(page.getByRole('alert')).toContainText('There isn’t enough storage to create a library.')

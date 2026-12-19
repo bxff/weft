@@ -175,9 +175,7 @@ impl Synchronizer {
     }
 
     #[zbus(name = "releaseEntryLock")]
-    fn release_entry_lock(&mut self, id: &str) {
-        eprintln!("dbus <- releaseEntryLock({id})");
-    }
+    fn release_entry_lock(&mut self, _id: &str) {}
 
     #[zbus(name = "requestAbortAndCleanup")]
     fn request_abort_and_cleanup(&mut self) {
@@ -196,8 +194,12 @@ impl Synchronizer {
 
     /// Called by xochitl when it wants a sync pass.
     #[zbus(name = "execute")]
-    fn execute(&mut self, base_path: &str, _request: ExecuteRequest, #[zbus(connection)] conn: &zbus::Connection) {
-        eprintln!("dbus <- execute({base_path})");
+    fn execute(
+        &mut self,
+        _base_path: &str,
+        _request: ExecuteRequest,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) {
         let conn = conn.clone();
         let pending = self.pending.clone();
         tokio::spawn(async move {
@@ -214,8 +216,12 @@ impl Synchronizer {
     }
 
     #[zbus(name = "triggerReload")]
-    fn trigger_reload(&mut self, doc_id: &str, changed_paths: Vec<String>, #[zbus(connection)] conn: &zbus::Connection) {
-        eprintln!("dbus <- triggerReload({doc_id}, {changed_paths:?})");
+    fn trigger_reload(
+        &mut self,
+        doc_id: &str,
+        changed_paths: Vec<String>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) {
         *self.pending.lock().unwrap() = Some((doc_id.to_owned(), changed_paths.clone()));
         let conn = conn.clone();
         let doc_id = doc_id.to_owned();
@@ -291,12 +297,16 @@ pub(crate) async fn start_paired(peer: Arc<crate::paired::Peer>) -> zbus::Result
     start_current(
         Builder::system()?.name(SERVICE)?,
         current::Synchronizer { peer: Some(peer) },
-    ).await
+    )
+    .await
 }
 
 async fn start_current(builder: Builder<'_>, service: current::Synchronizer) -> zbus::Result<Bus> {
     let conn = builder.serve_at(PATH, service)?.build().await?;
-    Ok(Bus { conn, profile: Profile::Current })
+    Ok(Bus {
+        conn,
+        profile: Profile::Current,
+    })
 }
 
 async fn start_on(builder: Builder<'_>, profile: Profile) -> zbus::Result<Bus> {
@@ -305,13 +315,17 @@ async fn start_on(builder: Builder<'_>, profile: Profile) -> zbus::Result<Bus> {
         return start_current(builder, current::Synchronizer::default()).await;
     }
 
-    let conn = builder.serve_at(PATH, Synchronizer::default())?.build().await?;
+    let conn = builder
+        .serve_at(PATH, Synchronizer::default())?
+        .build()
+        .await?;
     Ok(Bus { conn, profile })
 }
 
 /// Trigger a document reload (called by the cloud loop after it writes
 /// pulled pages / metadata so an open doc repaints).
 pub async fn trigger_reload(bus: &Bus, doc_id: &str, changed_paths: &[String]) -> bool {
+    let _timing = crate::timing::RELOAD.start();
     let result = match bus.profile {
         Profile::Legacy => emit_full_sync_sequence(bus.connection(), doc_id, changed_paths).await,
         Profile::Current => current::emit_reload(bus.connection(), doc_id, changed_paths).await,
@@ -339,9 +353,10 @@ async fn emit_full_sync_sequence(
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let id = doc_id.as_bytes().to_vec();
-    let paths = std::iter::once(id.clone()).chain(changed_paths.iter().map(|p| p.as_bytes().to_vec())).collect();
+    let paths = std::iter::once(id.clone())
+        .chain(changed_paths.iter().map(|p| p.as_bytes().to_vec()))
+        .collect();
     Synchronizer::document_finished(ctxt, (id,), (paths,), (vec![],)).await?;
-    eprintln!("dbus -> documentFinished({doc_id}, {changed_paths:?})");
 
     Synchronizer::sync_progress_changed(ctxt, (1, 0, 1.0, 1, 1, 4)).await?;
     Synchronizer::is_syncing_changed(ctxt, true).await?;

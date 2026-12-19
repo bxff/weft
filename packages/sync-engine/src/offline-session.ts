@@ -114,7 +114,7 @@ export class OfflineSession {
         const provisional = this.provisional
         this.provisional = undefined
         if (saved.revision !== parent) this.committed?.(saved.revision)
-        if (saved.rebased) {
+        if (saved.rebased || provisional) {
             // Another tab can take a provisional clock. Match the saved
             // placement by operation, before rendering any peer records.
             const remapped = new Map<string, ItemRef>()
@@ -122,7 +122,10 @@ export class OfflineSession {
                 const actual = saved.nativeIds?.get(op)
                 if (actual && itemRefKey(actual) !== itemRefKey(old)) remapped.set(itemRefKey(old), actual)
             }
-            this.onPatch(before, saved.rebased, remapped)
+            // The writer reservation can advance independently of the page
+            // displayed by this tab. Its own saved overlay is authoritative
+            // even when there are no peer shapes to render yet.
+            if (saved.rebased || remapped.size) this.onPatch(before, saved.rebased ?? saved.overlay, remapped)
         }
     }
 

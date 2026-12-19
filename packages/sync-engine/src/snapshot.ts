@@ -1,6 +1,7 @@
 /** V1 import container: magic, version, native byte length (u32 LE), .rm bytes, overlay JSON. */
 import { BlockType, buildTree, crdtIdKey, readBlocks } from '@weft/rm-format'
 import { itemRefKey, type OverlayDocument } from './types'
+import { SYSTEM_AUTHOR } from './refs'
 
 const knownBlocks = new Set<number>(Object.values(BlockType))
 
@@ -34,7 +35,7 @@ export function recoveryPage(bytes: Uint8Array, withProjections = false) {
             images.add(item.filename)
         }
         if (withProjections && item.kind === 'line') {
-            const authorUuid = authors.get(id.part1)
+            const authorUuid = id.part1 === 0 ? SYSTEM_AUTHOR : authors.get(id.part1)
             if (!authorUuid) throw Error('Missing page author')
             lines.add(itemRefKey({ authorUuid, clock: id.part2 }))
         }

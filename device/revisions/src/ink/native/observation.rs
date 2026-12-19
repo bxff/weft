@@ -18,7 +18,7 @@ fn register<'a>(data: &mut &'a [u8], key: u8) -> Option<&'a [u8]> {
 }
 
 // Only the default visible layer, with an optional device view.
-fn layer(input: &[u8], slots: &Slots) -> Option<(usize, u8)> {
+fn layer(input: &[u8], slots: &Slots) -> Option<(usize, Slot)> {
     let mut data = input;
     let mut migration = body(&mut data, 0, 1)?;
     let (author, 1) = slots.key(&mut migration, 0x1f)? else {
@@ -83,7 +83,9 @@ fn plain_layer(bytes: &[u8]) -> Option<PlainLayer<'_>> {
         count += usize::from(n);
     }
     let authors = authors(&bytes[..bytes.len() - data.len()])?;
-    require(authors.len() == count)?;
+    // This fast path compares the one-byte migration slot in situ. Larger
+    // author tables use the full native reader and remapper instead.
+    require(authors.len() == count && authors.keys().all(|&s| s < 128))?;
     let slots = Slots::new(&authors, &authors)?;
     let (len, author) = layer(data, &slots)?;
     let (header, pens) = data.split_at(len);
@@ -274,13 +276,13 @@ impl Observation {
         let slots = Slots::new(&old.authors, &self.table)?;
         // An older save can lack an unrelated pen's author. Inspect its
         // recorded ID first. Only a named, fully mapped pen is evidence.
-        let raw = Slots(std::array::from_fn(|i| i as u8));
+        let raw = Slots((0..128).collect(), std::cell::Cell::new(0));
         let current = Slots::new(&self.table, &self.table)?;
         while !old.pens.is_empty() {
             let mut start = old.pens;
             let pen = line(&mut old.pens, &raw)?;
             let (slot, clock) = pen.links.id;
-            let author = slots.0[slot as usize];
+            let author = slots.0.get(usize::from(slot)).copied().unwrap_or_default();
             let Some((_, (index, state))) = self
                 .edits
                 .range_mut((author, clock)..=(author, pen.end() - 1))

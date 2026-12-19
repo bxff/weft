@@ -54,7 +54,7 @@ impl Enrollment {
         for mark in self.folders.values_mut().flatten().flatten() {
             if let Some((Until::Confirmed(id), base)) = &mark.pending {
                 let offered = mark.offered.take();
-                if journal.history().is_confirmed(id) {
+                if journal.is_confirmed(id) {
                     if mark.base.parent != base.parent || mark.parent_at.is_none() {
                         mark.parent_at = Some(id.clone());
                     }
@@ -144,7 +144,7 @@ impl Directory {
             [Ok(("installed".into(), entry.metadata.as_bytes().to_vec()))],
             || Ok(()),
         )?;
-        log.history().head(&branch).ok_or_else(invalid)
+        log.ids().last().cloned().ok_or_else(invalid)
     }
 
     pub(super) fn validate_folder(root: &Path, doc: &str) -> io::Result<()> {
@@ -287,7 +287,7 @@ impl Directory {
             .folders
             .get(doc)
             .and_then(|copies| copies[side].as_ref());
-        let head = self.journal.lock().unwrap().history().head(&self.library);
+        let head = self.journal.lock().unwrap().head(&self.library);
         let mut mark = Seen {
             parent_at: head.clone(),
             replaced: known.and_then(|m| m.replaced.clone()),
@@ -353,7 +353,8 @@ impl Directory {
             let (branch, mut log) = self
                 .local_history("folder", &writer, doc, true)?
                 .ok_or_else(invalid)?;
-            let files = std::iter::once(Ok(("metadata".into(), bytes.clone()))).chain(
+            let raw = archive_key("metadata");
+            let files = std::iter::once(Ok((raw.clone(), bytes.clone()))).chain(
                 remote
                     .iter()
                     .map(|data| Ok(("remote/metadata".into(), data.clone()))),
@@ -376,7 +377,8 @@ impl Directory {
                 return Ok(installed);
             }
             let old = |id: &str, data: &[u8]| {
-                log.saw(id, "metadata", data)
+                log.saw(id, &raw, data)
+                    || log.saw(id, "metadata", data)
                     || stock
                         && (log.saw(id, "remote/metadata", data) || log.saw(id, "installed", data))
             };
@@ -396,7 +398,7 @@ impl Directory {
                     previous["parent"] = mark.base.parent.clone().into();
                     first = mark.base.clone();
                     for id in log.ids() {
-                        let Some(data) = log.read(id, "metadata")? else {
+                        let Some(data) = log.read(id, &raw)?.or(log.read(id, "metadata")?) else {
                             continue;
                         };
                         if serde_json::from_slice::<serde_json::Value>(&data)? == previous {
@@ -456,7 +458,7 @@ impl Directory {
                 // Only fields this file contributed can become its
                 // acknowledged base. Other fields still need delivery.
                 let captured = if stock {
-                    log.history().head(&branch)
+                    log.ids().last().cloned()
                 } else {
                     None
                 };
@@ -470,7 +472,7 @@ impl Directory {
             }
             if local == live {
                 let mut mark = mark;
-                mark.replaced = log.history().head(&branch);
+                mark.replaced = log.ids().last().cloned();
                 if let Some((p, stamp)) = sibling {
                     self.remember(doc, side, mark)?;
                     remove_sibling(p, stamp, verify)?;
@@ -507,7 +509,7 @@ impl Directory {
                 Until::Replaced {
                     swap: swap.clone(),
                     head,
-                    captured: log.history().head(&branch),
+                    captured: log.ids().last().cloned(),
                 },
                 live.clone(),
             ));
@@ -591,7 +593,7 @@ impl Directory {
             return Ok(false);
         };
         let log = self.journal.lock().unwrap();
-        let h = log.history();
+        let h = &*log;
         let head = h.head(&self.library).ok_or_else(invalid)?;
         for id in h
             .file_versions(&head, base, "directory")

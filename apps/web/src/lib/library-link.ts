@@ -1,11 +1,17 @@
 // The library ID is public. A link has no key, title or permission to open a book.
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
 
-export function place(hash: string) {
+export function place(hash: string): {
+    scope: string | undefined; kind: 'app' | 'folder'; id: string; page: string | undefined; branch?: string
+} | undefined {
     const parts = hash.slice(1).split('/')
     const scope = /^[0-9a-f]{32}$/.test(parts[0]!) ? parts.shift() : undefined
     const [kind, id, page] = parts
     if (!id || !uuid.test(id) && !(scope && kind === 'folder' && id === 'trash')) return
+    if (kind === 'app' && scope && page === 'branch' && parts.length === 5 &&
+        /^[0-9a-f]{32}$/.test(parts[3]!) && uuid.test(parts[4]!)) {
+        return { scope, kind, id, branch: parts[3]!, page: parts[4] }
+    }
     if (kind === 'folder' && parts.length === 2 ||
         kind === 'app' && (scope && parts.length === 2 || parts.length === 3 && page && uuid.test(page)))
         return { scope, kind, id, page }

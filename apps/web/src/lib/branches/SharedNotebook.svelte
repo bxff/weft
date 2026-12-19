@@ -1,0 +1,226 @@
+<script lang="ts">
+    import { onMount, untrack } from 'svelte'
+    import { Cloud, Eye, Pencil } from '@lucide/svelte'
+    import type { ShareKey } from '../../../../../device/revisions/branches'
+    import type { Notebook } from '../../../../../device/revisions/client'
+    import type { NotebookPage } from '../tldraw/controller'
+    import Editor from '../Editor.svelte'
+    import { NotebookPdf } from '../pdf-render'
+    import NotebookHeader from '../components/NotebookHeader.svelte'
+    import { pageView } from './page'
+
+    let props: {
+        book: Notebook
+        share: ShareKey
+        signal: AbortSignal
+        failed: (reason: 'denied' | 'open') => void
+    } = $props()
+
+    // The parent keys this component by session. A sync finishing after
+    // revocation must observe this session's aborted signal after unmount.
+    const { book, share, signal, failed } = untrack(() => ({ ...props }))
+    const viewer = $derived(share.role === 'view')
+    const pdf = new NotebookPdf()
+    const tools: NonNullable<NotebookPage['tools']> = {}
+    let editor = $state.raw<ReturnType<typeof Editor>>()
+    let canvas = $state.raw<NotebookPage>()
+    let menuTarget = $state<HTMLSpanElement>()
+    let pages = $state.raw<string[]>([])
+    let names = $state.raw<Record<string, string>>({})
+    let index = $state(0)
+    let busy = $state(false)
+    let blocked = $state(false)
+    let ready = $state(false)
+    let status = $state('')
+    let warning = $state('')
+    let displayed = ''
+    let timer: ReturnType<typeof setTimeout>
+    let opening: ReturnType<typeof setTimeout>
+    let exchange: Promise<void> | undefined
+    let life: AbortController | undefined
+
+    export async function save() {
+        if (!viewer) await editor?.save()
+    }
+
+    function schedule(delay = 5000) {
+        clearTimeout(timer)
+        if (signal.aborted || blocked) return
+        timer = setTimeout(() => {
+            if (!ready || busy || document.hidden || !navigator.onLine || exchange) return schedule()
+            exchange = sync().finally(() => {
+                exchange = undefined
+                schedule()
+            })
+        }, delay)
+    }
+
+    async function read(id?: string, tip = viewer && displayed || book.editorTip()) {
+        const nav = await book.navigation(tip)
+        const selected = id && nav.pages.includes(id) ? id : nav.pages[0]
+        if (!selected) throw Error('No shared pages')
+        const journal = await book.editorPage(selected, viewer ? tip : undefined)
+        const next = new AbortController()
+        const active = AbortSignal.any([signal, next.signal])
+        let version = journal.revision
+        const load = (key: string) => book.read(version, key)
+        const view = await pageView(selected, journal, load, pdf, active, viewer,
+            () => load('templates'))
+        if (signal.aborted || blocked) return
+        view.ready = () => {
+            if (!active.aborted) {
+                clearTimeout(opening)
+                ready = true
+                schedule(0)
+            }
+        }
+        view.hiddenShapes = shapes => {
+            if (!active.aborted && shapes.length) warning = 'Some shapes can’t be displayed.'
+        }
+        if (!viewer) {
+            const draft = book.localText(selected)
+            view.sharedEditor = true
+            view.tools = tools
+            view.camera = nav.camera(selected)
+            view.pendingText = async text => {
+                if (active.aborted) throw Error('Page closed')
+                await draft.save(text)
+            }
+            view.committed = revision => {
+                if (active.aborted) return
+                displayed = version = revision
+                status = 'Saved in this browser.'
+                schedule(500)
+            }
+            view.status = update => {
+                if (active.aborted) return
+                status = update === 'saving' ? 'Saving…' : update === 'saved' ? 'Saved in this browser.'
+                    : 'Couldn’t save this edit. Keep this page open and try again.'
+            }
+        }
+        life?.abort()
+        life = next
+        displayed = version
+        pages = nav.pages
+        names = nav.names
+        index = pages.indexOf(selected)
+        warning = ''
+        ready = false
+        canvas = view
+        clearTimeout(opening)
+        opening = setTimeout(() => failed('open'), 30_000)
+    }
+
+    async function jump(to: number | 'add' | 'remove') {
+        if (busy || blocked || !ready || typeof to !== 'number' || !pages[to]) return
+        busy = true
+        try {
+            await save()
+            await exchange
+            if (!signal.aborted && !blocked) await read(pages[to])
+        } catch {
+            status = 'Couldn’t switch pages. Check your changes and try again.'
+        } finally { busy = false }
+    }
+
+    async function retire() {
+        blocked = true
+        clearTimeout(timer)
+        try {
+            await save()
+            failed('denied')
+        } catch {
+            status = 'Access ended before this browser could save your last edit.'
+        }
+    }
+
+    async function sync() {
+        const previous = displayed
+        try {
+            const timeout = AbortSignal.any([signal, AbortSignal.timeout(15_000)])
+            await book.exchangeEditor(undefined, timeout)
+            if (signal.aborted || blocked || busy || displayed !== previous) return
+            // Read-only sessions have no active writer to adopt a new
+            // editor head. Replace their immutable preview directly.
+            const target = viewer ? book.editorTip() : book.editorUpdate()
+            if (target && target !== previous) {
+                if (!viewer && editor?.idleNotebook()?.localRevision !== previous) return
+                busy = true
+                try {
+                    if (!viewer) await book.adoptEditor(previous, target, book.editorRepair)
+                    await read(pages[index], target)
+                } catch {
+                    // After an adoption, never let the previous canvas accept
+                    // new input if the replacement page failed to render.
+                    if (!signal.aborted && previous !== book.editorTip()) failed('open')
+                    else status = 'Couldn’t load the latest changes. Retrying…'
+                    return
+                } finally { busy = false }
+            }
+            if (!signal.aborted && (viewer || editor?.idleNotebook()?.localRevision === displayed)) status = 'Synced.'
+        } catch (cause) {
+            if (signal.aborted) return
+            const code = (cause as { status?: number })?.status
+            if (code === 401 || code === 403 || code === 404) return retire()
+            status = code === 507 ? 'Shared storage is full. Your changes stay in this browser.'
+                : viewer ? 'Waiting to reconnect.' : 'Sync paused. Saved changes stay in this browser.'
+        }
+    }
+
+    onMount(() => {
+        const events = new AbortController()
+        const wake = () => schedule(0)
+        const offline = () => {
+            status = viewer ? 'Offline.' : 'Offline. Changes stay in this browser until you reconnect.'
+        }
+        window.addEventListener('online', wake, { signal: events.signal })
+        window.addEventListener('offline', offline, { signal: events.signal })
+        window.addEventListener('focus', wake, { signal: events.signal })
+        document.addEventListener('visibilitychange', wake, { signal: events.signal })
+        opening = setTimeout(() => failed('open'), 30_000)
+        void read().catch(() => { if (!signal.aborted) failed('open') })
+        return () => {
+            clearTimeout(opening)
+            clearTimeout(timer)
+            events.abort()
+            life?.abort()
+            pdf.close()
+        }
+    })
+</script>
+
+<div class="wf-notebook fixed inset-0 bg-gray-0" style:--wf-dock-width={viewer ? '0px' : '48px'}>
+    {#if blocked}
+        <div class="fixed inset-0 z-[12000] grid place-items-center bg-gray-0 p-6">
+            <div><p role="alert">{status || 'Closing this branch…'}</p>
+                <button class="wf-dialog-button mt-4" onclick={retire}>Retry local save</button>
+            </div>
+        </div>
+    {/if}
+    <header class="wf-notebook-header" aria-label="Shared branch">
+        <span bind:this={menuTarget} class="wf-header-menu"></span>
+        <span class="flex shrink-0 items-center gap-1.5 px-2 text-xs">
+            {#if viewer}<Eye size={15} />View only{:else}<Pencil size={15} />Can edit{/if}
+        </span>
+        {#if canvas}
+            <NotebookHeader {pages} {names} {index} title="Shared branch" busy={busy || !ready || blocked}
+                notebook={false} {jump} />
+            <button class="wf-editor-icon" disabled={busy || !ready || blocked} aria-label="Sync" onclick={() => schedule(0)}>
+                <Cloud size={17} />
+            </button>
+        {/if}
+        <span class="max-sm:fixed max-sm:top-14 max-sm:left-3 px-2 text-xs text-gray-7" aria-live="polite">
+            {status} {warning}
+        </span>
+    </header>
+    {#if canvas}
+        <div inert={busy || blocked} translate="no" spellcheck="false" autocapitalize="off">
+            {#key canvas}
+                <Editor bind:this={editor} docId={share.stream} pageId={pages[index]!} notebook={canvas}
+                    {menuTarget} failed={() => failed('open')} />
+            {/key}
+        </div>
+    {:else}
+        <p class="wf-editor-opening" role="status">Opening this page…</p>
+    {/if}
+</div>

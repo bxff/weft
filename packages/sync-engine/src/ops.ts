@@ -22,7 +22,7 @@ export function currentObjectVersion(overlay: OverlayDocument, id: string): OpVe
 /** A metadata-only reorder cannot replace the shape's accepted content. */
 export function mergeBrowserOrder(
     shape: OverlayShape,
-    other: Pick<OverlayShape, 'browserIndex' | 'browserIndexVersion' | 'version'> | undefined,
+    other: Pick<OverlayShape, 'browserIndex' | 'browserIndexVersion' | 'version' | 'parentId'> | undefined,
     deletedAt?: OpVersion,
 ): OverlayShape {
     const order = (s: NonNullable<typeof other>) => {
@@ -32,7 +32,7 @@ export function mergeBrowserOrder(
         return { index: s.browserIndex, version }
     }
     const current = order(shape)
-    const incoming = other && order(other)
+    const incoming = other && other.parentId === shape.parentId && order(other)
     if (incoming && (!current || compareVersion(incoming.version, current.version) > 0))
         return { ...shape, browserIndex: incoming.index, browserIndexVersion: incoming.version }
     if (current || (shape.browserIndex === undefined && shape.browserIndexVersion === undefined)) return shape

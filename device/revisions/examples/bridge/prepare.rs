@@ -101,9 +101,9 @@ pub fn journal(relay: &str, file: &[u8], dir: &Path) -> Result<String, Box<dyn s
             .into_iter()
             .map(Ok)
             .chain(sources.into_iter().flatten());
-        log.capture(&key.library, input, || Ok(()))?;
+        log.import_snapshot(input)?;
     }
-    let pin = log.history().head(&key.library).ok_or("Empty import")?;
+    let pin = log.ids().last().cloned().ok_or("Empty import")?;
     let read = |name| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         Ok(serde_json::from_slice(
             &log.read(&pin, name)?.ok_or("Missing catalogue")?,
@@ -123,10 +123,63 @@ pub fn journal(relay: &str, file: &[u8], dir: &Path) -> Result<String, Box<dyn s
     let content = read("content")?;
     drop(log);
     let log = open()?;
-    if log.history().head(&key.library).as_ref() != Some(&pin) {
+    if log.ids().last() != Some(&pin) || log.log().selection(&pin)? != log.log().have() {
         return Err("Import changed on disk".into());
     }
     let keys = log.keys(&pin);
     catalogue::complete(&content, None, |name| keys.contains(name))?;
+    Ok(pin)
+}
+
+/// Seal the listing only after every child has a verified durable anchor.
+/// The key and contents stay on stdin, outside command lines and process logs.
+pub fn library(relay: &str, file: &[u8], dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::Read;
+    use weft_revisions::{directory, log::Batch};
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Key {
+        relay: String,
+        library: String,
+        key: String,
+    }
+    let key: Key = serde_json::from_slice(file).map_err(|_| "Invalid directory key")?;
+    if key.relay != weft_revisions::relay::origin(relay)? {
+        return Err("Wrong relay".into());
+    }
+    let vault = Vault::from_hex(&key.library, &key.key)?;
+    let mut data = Vec::new();
+    io::stdin().lock().take(64 << 20).read_to_end(&mut data)?;
+    let rows: Vec<(String, String)> =
+        serde_json::from_slice(&data).map_err(|_| "Invalid library record")?;
+    let mut changes = Batch::default();
+    let mut files = vec![];
+    for (name, encoded) in rows {
+        let bytes = STANDARD
+            .decode(encoded)
+            .map_err(|_| "Invalid directory encoding")?;
+        match name.as_str() {
+            "directory" if !directory::decode(&bytes, &key.library)?.is_empty() => (),
+            "templates" if bytes.len() <= directory::TEMPLATE_LIMIT => {
+                directory::templates::Templates::open("", &bytes)?;
+            }
+            _ => return Err("Invalid directory entry".into()),
+        }
+        changes.put(name.clone(), None, Some(bytes.clone()))?;
+        files.push((name, bytes));
+    }
+    if !files.iter().any(|(k, _)| k == "directory") {
+        return Err("Missing directory".into());
+    }
+    fs::DirBuilder::new().mode(0o700).create(dir)?;
+    let mut log = Journal::open(dir, vault.clone())?;
+    let pin = log.publish("directory", changes)?;
+    drop(log);
+    let log = Journal::open(dir, vault)?;
+    for (name, bytes) in files {
+        if !log.verify_entry(&pin, &name, &bytes)? {
+            return Err("Directory verification failed".into());
+        }
+    }
     Ok(pin)
 }

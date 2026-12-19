@@ -1,0 +1,120 @@
+<script lang="ts">
+    import { onMount } from 'svelte'
+    import { goto } from '$app/navigation'
+    import { parseInvitation, publicRelay, verifyInvitation, type Invitation } from '$lib/branches/link'
+    import type { Notebook } from '../../../../../device/revisions/client'
+    import type { ShareKey } from '../../../../../device/revisions/branches'
+    import type SharedNotebook from '$lib/branches/SharedNotebook.svelte'
+
+    type Session = { book: Notebook; share: ShareKey; signal: AbortSignal; Editor: typeof SharedNotebook }
+    let session = $state.raw<Session>()
+    let active: AbortController | undefined
+    let editor = $state.raw<ReturnType<typeof SharedNotebook>>()
+    let invitation: Invitation | undefined
+    let relay = ''
+    let message = $state('')
+    let retry = $state(false)
+
+    function stop() {
+        active?.abort()
+        active = undefined
+        session?.book.close()
+        session = undefined
+    }
+
+    function failed(reason: 'denied' | 'open' | 'invalid') {
+        stop()
+        retry = reason === 'open'
+        if (!retry) invitation = undefined
+        message = reason === 'denied' ? 'This link no longer gives access. Ask the owner for a new link.'
+            : reason === 'invalid' ? 'This link is incomplete. Open the original link from the owner.'
+            : 'Couldn’t open this branch. Check your connection and try again.'
+    }
+
+    async function open() {
+        if (!invitation) return failed('invalid')
+        stop()
+        const current = active = new AbortController()
+        message = ''
+        retry = false
+        const timeout = setTimeout(() => {
+            if (active === current && !session) failed('open')
+        }, 30_000)
+        try {
+            const share = await verifyInvitation(relay, invitation, current.signal)
+            const [client, { default: Editor }] = await Promise.all([
+                import('../../../../../device/revisions/client'), import('$lib/branches/SharedNotebook.svelte'),
+            ])
+            current.signal.throwIfAborted()
+            await client.init()
+            const book = await client.openSharedBranch(relay, share, current.signal)
+            if (active !== current) return book.close()
+            session = { book, share, signal: current.signal, Editor }
+        } catch (cause) {
+            if (active !== current) return
+            const status = (cause as { status?: number })?.status
+            failed(status === 401 || status === 403 || status === 404 ? 'denied' : 'open')
+        } finally { clearTimeout(timeout) }
+    }
+
+    onMount(() => {
+        let live = true
+        let navigation = 0
+        async function takeLink() {
+            // A shallow route change retains the original URL in the
+            // history state. Replace the entire location before requesting
+            // access, including when the fragment is invalid.
+            const turn = ++navigation
+            const fragment = location.hash
+            if (location.search || fragment) {
+                try { await goto('/share', { replaceState: true, noScroll: true, keepFocus: true }) }
+                catch { if (live && turn === navigation) failed('invalid'); return }
+            }
+            if (!live || turn !== navigation) return
+            try {
+                await editor?.save()
+            } catch {
+                message = 'Couldn’t save your edits. Keep this tab open and open the other link in a new tab.'
+                return
+            }
+            if (!live || turn !== navigation) return
+            invitation = parseInvitation(fragment)
+            if (!invitation) return failed('invalid')
+            try { relay = publicRelay(fragment) } catch { return failed('invalid') }
+            await open()
+        }
+        // The router installs its root after this first mount callback.
+        queueMicrotask(() => { if (live) void takeLink() })
+        window.addEventListener('hashchange', takeLink)
+        return () => {
+            live = false
+            window.removeEventListener('hashchange', takeLink)
+            stop()
+            invitation = undefined
+        }
+    })
+</script>
+
+<svelte:head>
+    <meta name="referrer" content="no-referrer" />
+    <meta name="robots" content="noindex,nofollow" />
+</svelte:head>
+
+{#if session}
+    {#key session}
+        <session.Editor bind:this={editor} book={session.book} share={session.share} signal={session.signal} {failed} />
+    {/key}
+    {#if message}<p class="fixed top-16 left-3 z-[999] bg-gray-0 p-3" role="alert">{message}</p>{/if}
+{:else}
+    <main class="grid min-h-dvh place-items-center p-6">
+        <div class="max-w-sm">
+            <h1 class="mb-3 text-lg font-semibold text-gray-f">Shared branch</h1>
+            {#if message}
+                <p role="alert">{message}</p>
+                {#if retry}<button class="wf-dialog-button mt-4" onclick={open}>Try again</button>{/if}
+            {:else}
+                <p role="status">Opening this branch…</p>
+            {/if}
+        </div>
+    </main>
+{/if}

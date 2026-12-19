@@ -5,6 +5,13 @@ pub(super) use weft_revisions::relay::{Connection, Relay, StorageLimit};
 
 // Bound simultaneous downloads on startup without blocking local saves.
 pub(super) static TRANSFERS: Semaphore = Semaphore::const_new(weft_revisions::relay::MAX_TRANSFERS);
+// A checkpoint is a disposable accelerator. Only one background producer
+// can use a spare transfer slot across the library at a time.
+static BACKGROUND: Semaphore = Semaphore::const_new(1);
+
+pub(super) fn held(log: &Journal) -> bool {
+    log.install_blocked() || !log.pending_keys().is_empty()
+}
 
 // Initial downloads and key refreshes start before a book has a writer.
 // Count only the time they own a transfer slot, excluding queue and backoff.
@@ -52,6 +59,7 @@ pub(super) struct Signal {
     transferring: tokio::sync::Mutex<()>,
     ready: AtomicBool,
     confirmed: AtomicUsize,
+    sample_missed: AtomicBool,
     paused: AtomicBool,
     hidden: AtomicBool,
     pub(super) recording: AtomicBool,
@@ -70,28 +78,41 @@ impl Signal {
             transferring: tokio::sync::Mutex::new(()),
             ready: AtomicBool::new(false),
             confirmed: AtomicUsize::new(0),
+            sample_missed: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             hidden: AtomicBool::new(false),
             recording: AtomicBool::new(false),
             oversized: AtomicBool::new(false),
             held: AtomicBool::new(false),
             refused: Mutex::default(),
-            tips: Mutex::new(log.history().frontier()),
+            tips: Mutex::new(log.frontier()),
         })
     }
 
     // Pause only network exchange. The local writer keeps recording changes.
     pub fn pause(&self, value: bool) {
-        if self.paused.swap(value, Ordering::AcqRel) && !value {
+        if self.paused.swap(value, Ordering::AcqRel) != value {
+            self.schedule_change(value);
+        }
+    }
+
+    fn schedule_change(&self, stopped: bool) {
+        if stopped {
+            // Cancel an idle comparison or checkpoint, without leaving
+            // a new exchange queued on an already paused stream.
+            self.wake.notify_waiters();
+        } else {
             self.wake.notify_one();
         }
     }
 
     // A change to Free availability must never release a private notebook.
     pub fn hide(&self, hidden: bool) {
-        if self.hidden.swap(hidden, Ordering::AcqRel) && !hidden {
-            self.wake.notify_one();
-            self.received.notify_one();
+        if self.hidden.swap(hidden, Ordering::AcqRel) != hidden {
+            self.schedule_change(hidden);
+            if !hidden {
+                self.received.notify_one();
+            }
         }
     }
 
@@ -111,11 +132,40 @@ impl Signal {
         self.ready.load(Ordering::Acquire)
     }
 
+    pub(super) fn report_state(&self) -> (bool, bool, bool, bool) {
+        (
+            self.confirmed.load(Ordering::Acquire) != 0,
+            self.recording.load(Ordering::Acquire),
+            self.held.load(Ordering::Acquire),
+            self.oversized.load(Ordering::Acquire),
+        )
+    }
+
+    // Never hold up the whole directory behind a busy writer. Arm the
+    // notification before trying the lock so an unlock cannot race past it.
+    pub(super) fn sample(&self, journal: &Mutex<Journal>) -> bool {
+        self.sample_missed.store(true, Ordering::Release);
+        let Ok(log) = journal.try_lock() else {
+            return false;
+        };
+        self.sample_missed.store(false, Ordering::Release);
+        self.caught_up(&log)
+    }
+
+    pub(super) fn report_due(&self, before: (bool, bool, bool, bool)) -> bool {
+        self.sample_missed.swap(false, Ordering::AcqRel) || before != self.report_state()
+    }
+
     // Record the exact append-only journal boundary that cleared the
     // normal exchange checks. Any later capture invalidates this count.
-    fn pending(&self, relay: &Relay, log: &Journal, held: &[String]) -> bool {
-        let pending = relay.pending(log, held);
-        let confirmed = if !pending && held.is_empty() && relay.ready(log) {
+    fn pending(&self, relay: &Relay, log: &Journal) -> bool {
+        // Sample held pages and confirmations under the same journal lock.
+        // A completed exchange can predate a concurrent pen save.
+        let held = log.pending_keys().into_iter().collect::<Vec<_>>();
+        let blocked = log.install_blocked() || !held.is_empty();
+        self.held.store(blocked, Ordering::Release);
+        let pending = relay.pending(log, &held);
+        let confirmed = if !pending && !blocked && relay.ready(log) {
             log.ids().len()
         } else {
             0
@@ -128,19 +178,70 @@ impl Signal {
         let end = self.confirmed.load(Ordering::Acquire);
         end != 0
             && end == log.ids().len()
+            && log.fully_confirmed()
+            && !log.install_blocked()
             && !self.paused()
             && self.recording.load(Ordering::Acquire)
             && !self.held.load(Ordering::Acquire)
     }
 
     pub fn report(&self, log: &Journal) -> bool {
-        let next = log.history().frontier();
+        let next = log.frontier();
         let mut tips = self.tips.lock().unwrap();
         if *tips == next {
             return false;
         }
         *tips = next;
         true
+    }
+
+    async fn idle(&self, relay: &mut Relay, journal: &Mutex<Journal>, root: Option<&Signal>) {
+        let wake = self.wake.notified();
+        tokio::pin!(wake);
+        let due = || {
+            let log = journal.lock().unwrap();
+            relay.agreement_due(&log) || relay.checkpoint_due(&log)
+        };
+        if !self.paused() && due() {
+            // A new save preempts the quiet period, producer queue or
+            // upload. Failure is independent of the ordinary save receipt.
+            let background = async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let _turn = BACKGROUND.acquire().await.unwrap();
+                // Only one producer can queue behind normal transfers. A
+                // momentarily full pool must not skip the only idle check.
+                let _slot = TRANSFERS.acquire().await.unwrap();
+                if !self.paused() {
+                    let before = journal.lock().unwrap().disagreement();
+                    let _ = relay.agreement(journal).await;
+                    {
+                        let log = journal.lock().unwrap();
+                        if before != log.disagreement() {
+                            self.pending(relay, &log);
+                            self.received.notify_one();
+                            if let Some(root) = root {
+                                root.received.notify_one();
+                            }
+                        }
+                    }
+                    if !self.paused() {
+                        let _ = relay.checkpoint(journal).await;
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = &mut wake => return,
+                _ = background => (),
+            }
+        }
+        // Even if the save set stays unchanged, a later peer verdict can
+        // clear a hold. Only affected streams need a repair timer.
+        if !self.paused() && journal.lock().unwrap().disagreement() {
+            let _ = tokio::time::timeout(Duration::from_secs(300), wake).await;
+        } else {
+            wake.await;
+        }
     }
 }
 
@@ -152,29 +253,25 @@ pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
             .values()
             .cloned()
             .collect::<BTreeMap<_, _>>();
-        if clients.len() == 1 {
-            clients.values().next().unwrap().wake.notify_one();
-        } else {
-            let reports: Vec<_> = clients
-                .iter()
-                .filter(|(_, signal)| !signal.paused())
-                .map(|(id, signal)| (id.clone(), signal.tips.lock().unwrap().clone()))
-                .collect();
-            match connection.changed(&reports).await {
-                Ok(changed) => {
-                    for id in changed {
-                        clients[&id].wake.notify_one();
-                    }
+        let reports: Vec<_> = clients
+            .iter()
+            .filter(|(_, signal)| !signal.paused())
+            .map(|(id, signal)| (id.clone(), signal.tips.lock().unwrap().clone()))
+            .collect();
+        match connection.changed(&reports).await {
+            Ok(changed) => {
+                for id in changed {
+                    clients[&id].wake.notify_one();
                 }
-                Err(e) => {
-                    use io::ErrorKind::{ConnectionAborted, PermissionDenied, WouldBlock};
-                    eprintln!("Encrypted change check pending: {e}");
-                    // Fall back to individual pulls on a bad batch, without
-                    // waking every idle writer when the relay is offline.
-                    if !matches!(e.kind(), ConnectionAborted | PermissionDenied | WouldBlock) {
-                        for signal in clients.values() {
-                            signal.wake.notify_one();
-                        }
+            }
+            Err(e) => {
+                use io::ErrorKind::{ConnectionAborted, PermissionDenied, WouldBlock};
+                eprintln!("Encrypted change check pending: {}", e.kind());
+                // Fall back to individual pulls on a bad batch, without
+                // waking every idle writer when the relay is offline.
+                if !matches!(e.kind(), ConnectionAborted | PermissionDenied | WouldBlock) {
+                    for signal in clients.values() {
+                        signal.wake.notify_one();
                     }
                 }
             }
@@ -193,58 +290,56 @@ pub(super) async fn run(
         let log = journal.lock().unwrap();
         let ready = relay.ready(&log);
         signal.ready.store(ready, Ordering::Release);
-        signal.pending(&relay, &log, &[]) || (!ready && relay.from.is_some())
+        signal.pending(&relay, &log) || (!ready && relay.from.is_some())
     };
+    let mut retry = Duration::from_secs(5);
     loop {
         if !active || signal.paused() {
-            signal.wake.notified().await;
+            signal.idle(&mut relay, &journal, root.as_deref()).await;
+            if signal.paused() {
+                continue;
+            }
         }
         let revised = root.as_ref().map(|s| s.received.notified());
+        let before = signal.report_state();
+        let progress;
         let result = {
             let _slot = TRANSFERS.acquire().await.unwrap();
             if signal.paused() {
                 continue;
             }
             let _transfer = signal.transferring.lock().await;
-            let ready = relay.ready(&journal.lock().unwrap());
+            let _timing = crate::timing::RELAY.start();
+            let ready = {
+                let log = journal.lock().unwrap();
+                progress = log.progress();
+                relay.ready(&log)
+            };
             if ready {
-                relay.exchange(&journal).await
+                relay.exchange(&journal).await.map(drop)
             } else if let Some(pin) = relay.from.clone() {
-                let pulled = relay.bootstrap(&journal, &pin).await;
-                // A local fork can land during a second pull. Bootstrap
-                // requires a clean journal. Exchange can send that fork now.
-                if relay.ready(&journal.lock().unwrap()) {
-                    active = true;
-                    continue;
-                }
-                pulled.map(|()| Vec::new())
+                relay.bootstrap(&journal, &pin).await
             } else {
                 active = false;
                 continue;
             }
         };
         *signal.refused.lock().unwrap() = result.as_ref().err().and_then(StorageLimit::from_error);
-        if result.is_ok() {
-            signal.ready.store(true, Ordering::Release);
-        } else {
+        let newly_ready = result.is_ok() && !signal.ready.swap(true, Ordering::AcqRel);
+        if result.is_err() {
             signal.confirmed.store(0, Ordering::Release);
         }
-        if signal.report(&journal.lock().unwrap()) {
-            // Publish a new title or hand a revision to the stock worker.
-            if let Some(root) = &root {
-                root.received.notify_one();
-            }
+        let (changed, advanced) = {
+            let log = journal.lock().unwrap();
+            (signal.report(&log), progress != log.progress())
+        };
+        // A failed transfer can still have installed verified receipts. An
+        // unchanged poll or offline retry must not replay a blocked install.
+        if changed || newly_ready || advanced {
+            signal.received.notify_one();
         }
-        // One writer may be held while another reached the live journal.
-        signal.received.notify_one();
         active = match result {
-            Ok(held) => {
-                signal.held.store(!held.is_empty(), Ordering::Release);
-                if !held.is_empty() {
-                    eprintln!("Encrypted merge waiting for another edit");
-                }
-                signal.pending(&relay, &journal.lock().unwrap(), &held)
-            }
+            Ok(()) => signal.pending(&relay, &journal.lock().unwrap()),
             Err(_) if signal.hidden() => false,
             Err(e) => {
                 if e.kind() == io::ErrorKind::AlreadyExists {
@@ -256,10 +351,24 @@ pub(super) async fn run(
                     }
                 }
                 let operation = if signal.ready() { "sync" } else { "enrollment" };
-                eprintln!("Encrypted {operation} pending: {e}");
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                eprintln!("Encrypted {operation} pending: {}", e.kind());
                 true
             }
         };
+        if signal.report_due(before) || changed {
+            // Publish a new title, hand a revision to the stock worker or
+            // report a recovered receipt after recording the new boundary.
+            if let Some(root) = &root {
+                root.received.notify_one();
+            }
+        }
+        // Even a successful exchange can leave the same work pending.
+        // Keep the queue intact and let a fresh local save bypass backoff.
+        if active && !advanced && !newly_ready {
+            let _ = tokio::time::timeout(retry, signal.wake.notified()).await;
+            retry = (retry * 2).min(Duration::from_secs(60));
+        } else {
+            retry = Duration::from_secs(5);
+        }
     }
 }

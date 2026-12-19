@@ -3,10 +3,12 @@
     import AccountDevices from './AccountDevices.svelte'
     import CreemBilling from './CreemBilling.svelte'
     import { clerkEnabled, guardedAccountEmail } from '$lib/auth'
-    import { selfHostSignIn } from '$lib/library-link'
+    import { place, selfHostSignIn } from '$lib/library-link'
+    import { openWithDeadline } from '$lib/open-deadline'
     import type { Access } from '$lib/keys'
     import LibraryPassword from './LibraryPassword.svelte'
     import RecoveryCode from './RecoveryCode.svelte'
+    import RotationProgress from './RotationProgress.svelte'
     import { LibraryAccess, newCode, codeKey, newPassword, passkey, supportsPasskeys } from '$lib/library-access'
     import type { openBrowser, Library, TransferProgress } from '../../../../../device/revisions/client'
 
@@ -35,6 +37,7 @@
     let enter = $state<'recovery' | 'link'>()
 
     let progress = $state.raw<TransferProgress>()
+    let conversion = $state.raw<{ checked: number; total: number; phase: 'checking' | 'sending' | 'complete' }>()
     let completed = $state.raw<Library>()
     let checking = $state(false)
     let statusUnknown = $state(false)
@@ -54,7 +57,7 @@
     async function reopen(file: string) {
         const pending = !!progress?.receipt && progress.receipt.revision === JSON.parse(file).revision
         checking = pending
-        const opened = await recover(file, pending, !settings && !location.hash && !pending)
+        const opened = await recover(file, pending, !settings && !pending)
         if (!pending || !progress || 'book' in opened) return show(opened)
         try {
             await opened.verifyRotation(progress, report)
@@ -72,16 +75,46 @@
     async function recover(file: string, online = false, cached = false) {
         const { scope, token } = access
         const mode = access.localOnly || !navigator.onLine ? 'local' : online ? 'online' : 'prefer-online'
-        const { openBrowser } = await client()
-        const open = (source: typeof mode) => openBrowser(file, scope.relay, token, journal, scope.key, source)
-        // The account envelope has already been checked. Render its verified
-        // directory immediately, then let the existing background poll refresh it.
-        const opened = cached && mode === 'prefer-online' ? await open('local').catch(() => open(mode)) : await open(mode)
-        if (!online && !('book' in opened)) {
-            try { await account!.remember() }
-            catch (cause) { opened.close(); throw cause }
+        const stop = new AbortController()
+        const lifetime = AbortSignal.any([journal, stop.signal])
+        const signal = AbortSignal.any([access.signal, lifetime])
+        const load = async (keepAlive: () => void) => {
+            const { openBrowser } = await client()
+            signal.throwIfAborted()
+            const { generation, convert } = account!
+            const open = (source: typeof mode) => openBrowser(file, scope.relay, token, lifetime, scope.key, source,
+                undefined, { generation, convert, progress: next => {
+                    if (signal.aborted || !access.current()) return
+                    if (conversion?.phase !== next.phase || conversion.checked < next.checked) keepAlive()
+                    conversion = next
+                } })
+            // A known deep link can use the same verified local directory as
+            // the grid. Fetch first if the link points at a newer notebook.
+            const local = async () => {
+                const saved = await open('local')
+                const link = place(location.hash)
+                if (!link || 'book' in saved || link.id === 'trash' ||
+                    saved.list().some(item => item.document === link.id && !item.excluded && !item.availability)) return saved
+                saved.close()
+                throw Error('Link needs a directory refresh')
+            }
+            const opened = cached && !convert && mode === 'prefer-online' ? await local().catch(() => {
+                signal.throwIfAborted()
+                return open(mode)
+            }) : await open(mode)
+            try {
+                signal.throwIfAborted()
+                if (!online && !('book' in opened)) await account!.remember()
+                signal.throwIfAborted()
+                conversion = undefined
+                return opened
+            } catch (cause) {
+                if ('book' in opened) opened.book.close()
+                else opened.close()
+                throw cause
+            }
         }
-        return opened
+        return openWithDeadline(stop, signal, load)
     }
 
     // Svelte teardown can see the previous reactive value of imported
@@ -96,6 +129,8 @@
 
     async function resume(manual = false) {
         busy = true
+        checking = false
+        conversion = undefined
         error = ''
         let stage = 'account'
         try {
@@ -117,7 +152,8 @@
                 : status === 401 || status === 403 ? 'Sign in again to continue with this account.'
                 : statusUnknown ? 'Couldn’t check your sign-in settings. Check your connection and try again.'
                 : stage === 'browser' ? 'Couldn’t read the saved key in this browser. Keep your site data and try again.'
-                : checking ? 'Your password is set. Resume to finish verifying your notebooks.'
+                : conversion ? 'Import paused. Keep your browser data and reconnect to resume.'
+                : checking ? 'Your key has changed. Resume to finish verifying your notebooks.'
                 : 'Couldn’t verify the library directory. Try again without clearing your browser data.'
             if (status) error += ' (HTTP ' + status + ')'
         } finally { busy = false }
@@ -135,20 +171,7 @@
                 : method === 'recovery' ? await codeKey(code) : await passkey(access, identity || 'Weft')
             if (!access.signedIn()) return
             prepared = true
-            if (account.upgrading) {
-                if (method !== 'password') throw Error()
-                checking = false
-                const { file, ticket } = await account.transfer()
-                const previous = await recover(file, true)
-                if ('book' in previous) { previous.book.close(); throw Error() }
-                try {
-                    const rotation = await previous.prepareRotation(async updated => ({
-                        ...await account!.prepare(updated, 'password', key), ticket,
-                    }), { prior: progress, report })
-                    const result = await rotation.activate(rotation.keyFile, updated => account!.confirm(updated))
-                    return await finish(result)
-                } finally { previous.close() }
-            } else if (imported) {
+            if (imported) {
                 await account.prepare(imported.file, method, key, false)
                 opened = imported.library
                 handedOff = true
@@ -167,14 +190,11 @@
             error = (cause as Error).name === 'QuotaExceededError' ? 'This browser ran out of space. Free up disk space and resume setup.'
                 : !prepared ? method === 'passkey' ? 'Couldn’t save a passkey. Try again or use a recovery code.'
                 : 'Couldn’t set up encryption in this browser. Try again.'
-                : account.upgrading && status === 403 ? 'Sign out and sign back in to confirm this upgrade.'
-                : account.upgrading && status === 507 ? 'There isn’t enough space to finish the upgrade. Contact support. Your existing notes are unchanged.'
-                : account.upgrading && progress && !progress.receipt ? 'Setup paused before your password was set. Check your connection and resume here.'
                 : capacity ? 'This Weft server is at capacity. Try again later.'
                 : status === 507 ? 'There isn’t enough storage to create a library.'
                 : 'Couldn’t confirm setup. Check your connection and try again.'
             // The relay might have saved the library before the connection dropped.
-            if (prepared && (progress?.receipt || !status || status === 409 || status >= 500 && status !== 507) && access.signedIn()) {
+            if (prepared && (!status || status === 409 || status >= 500 && status !== 507) && access.signedIn()) {
                 imported?.library.close()
                 imported = undefined
                 code = ''
@@ -231,7 +251,7 @@
 <div class="max-w-md text-sm leading-relaxed text-gray-7">
     {#if completed}
         <h2 class="mb-2 text-lg font-semibold">Your library is ready</h2>
-        <p role="status">All {progress?.total} notebooks are encrypted and verified. Your Weft password is set.</p>
+        <p role="status">Verified {progress?.total} {progress?.total === 1 ? 'notebook' : 'notebooks'} with your new key.</p>
         <button class="mt-4 wf-library-action wf-library-action--primary" onclick={() => {
             const opened = completed!
             completed = undefined
@@ -239,22 +259,27 @@
         }}>Open library</button>
     {:else if statusUnknown && !busy}
         <button class="wf-link" onclick={() => resume(recovering)}>Try again</button>
-    {:else if progress && (checking || busy && account?.upgrading)}
-        {@const confirming = checking || (progress.receipt?.verified ?? 0) > 0}
-        {@const count = confirming ? progress.receipt?.verified ?? 0 : progress.checked}
-        <h2 class="mb-2 text-lg font-semibold">{!busy ? 'Verification paused' : confirming ? 'Verifying your encrypted library'
-            : progress.receipt ? 'Saving your new library key' : 'Preparing your notebooks'}</h2>
-        <p role="status">{count} of {progress.total} notebooks {confirming ? 'verified' : 'checked'}</p>
-        <progress class="my-3 block h-1.5 w-full accent-[var(--blue)]" aria-label={confirming ? 'Notebooks verified' : 'Notebooks checked'}
-            max={progress.total || 1} value={count}></progress>
+    {:else if conversion && (busy || account?.recognized && !recovering)}
+        <h2 class="mb-2 text-lg font-semibold">{conversion.phase === 'checking' ? 'Checking your saved notes'
+            : conversion.phase === 'sending' ? 'Importing your encrypted notes' : 'Opening your library'}</h2>
+        {#if conversion.total > 0}
+            <p role="status">{conversion.checked} of {conversion.total}</p>
+            <progress class="my-3 block h-1.5 w-full accent-[var(--blue)]" aria-label="Import progress"
+                max={conversion.total} value={conversion.checked}></progress>
+        {/if}
+        {#if !busy}
+            <button class="wf-link" onclick={() => resume()}>Resume import</button>
+        {/if}
+    {:else if progress && checking}
+        <h2 class="mb-2 text-lg font-semibold">{busy ? 'Verifying your encrypted library' : 'Verification paused'}</h2>
+        <RotationProgress {progress} verifying />
         {#if busy}
-            <p>{confirming ? 'Your password is set. Weft is checking that each notebook opens with your new key.'
-                : 'Keep this tab open to continue. If you close it, you can resume in this browser.'}</p>
+            <p>Weft is checking that each notebook opens with your new key.</p>
         {:else}
             <button class="wf-library-action wf-library-action--primary" onclick={() => resume()}>Resume verification</button>
         {/if}
     {:else if busy}
-        <p role="status">{account?.upgrading ? 'Opening your existing library…' : 'Opening your library…'}</p>
+        <p role="status">Opening your library…</p>
     {:else if !account || account.recognized && error && !imported && !recovering}
         <button class="wf-link" onclick={() => resume(recovering)}>Try again</button>
     {:else if access.localOnly || !navigator.onLine}
@@ -262,23 +287,6 @@
             <p>Reconnect to Weft to set up this browser.</p>
             <button class="wf-link" onclick={() => location.reload()}>Reconnect</button>
         {/if}
-    {:else if account.upgrading}
-        {#if progress}
-            <h2 class="mb-2 text-lg font-semibold">Resume setup</h2>
-            <p>{progress.checked} of {progress.total} notebooks checked. Weft will reuse the copies saved in this browser.
-                Confirm your password to continue.</p>
-        {:else}
-            <h2 class="mb-2 text-lg font-semibold">Protect your existing notes</h2>
-            <p>Choose a Weft password to open your notebooks on new devices. This browser will download and verify your library. Large libraries can take a few minutes.</p>
-        {/if}
-        {#if hosted}
-            <label class="mt-3 block"><input type="checkbox" required bind:checked={accepted} /> I agree to the
-                <a href="/terms" class="wf-link" target="_blank" rel="noopener">Hosted Terms</a>.
-            </label>
-        {/if}
-        <div class="mt-4">
-            <LibraryPassword {identity} label={progress ? 'Resume setup' : 'Secure my notes'} create disabled={needConsent} submit={value => setup('password', value)} />
-        </div>
     {:else if imported || !account.existing}
         {@const label = imported ? 'Open library' : 'Create library'}
         {#if imported?.deferred}
@@ -358,7 +366,7 @@
     {:else if !settings}
         <p>Finish setting up your existing library in <a class="wf-link" href="/settings">Settings</a>.</p>
     {/if}
-    {#if settings && account && !account.upgrading && !imported && !busy && !completed}
+    {#if settings && account && !imported && !busy && !completed}
         {#if account.canRestoreHere}
             <p>This browser has a key for your library. Verify it to set up sign-in again.</p>
             <button class="wf-link mt-2" onclick={() => choose()}>Use this browser’s key</button>

@@ -5,18 +5,22 @@ type BrowserDevice = {
     key: CryptoKey
     epoch: string
     root?: string
+    generation?: number
     cache?: string
-    transfer?: string
+    rotation?: string
 }
 
 function device(account: string, update: (stored?: BrowserDevice) => BrowserDevice | undefined) {
     return new Promise<BrowserDevice | undefined>((resolve, reject) => {
         const open = indexedDB.open('weft-browsers', 1)
         open.onupgradeneeded = () => open.result.createObjectStore('devices')
+        let blocked = false
+        open.onblocked = () => { blocked = true; reject(Error('Close other tabs and try again')) }
         open.onerror = () => reject(open.error)
         open.onsuccess = () => {
             const db = open.result
-            const tx = db.transaction('devices', 'readwrite')
+            if (blocked) return db.close()
+            const tx = db.transaction('devices', 'readwrite', { durability: 'strict' })
             db.close()
             const store = tx.objectStore('devices')
             const read = store.get(account)
@@ -49,13 +53,15 @@ export async function browserDevice(account: string, current: () => boolean) {
     }))!
 }
 
-export function cacheAccess(account: string, original: BrowserDevice, current: () => boolean, root: string, cache?: string) {
+export function cacheAccess(account: string, original: BrowserDevice, current: () => boolean, root: string,
+    generation: number, cache?: string) {
     return device(account, prior => {
         if (prior?.epoch !== original.epoch || !current()) throw Error('Account changed')
         if (prior.root && prior.root !== root) throw Error('Library changed')
-        if (prior.cache === cache) return prior
+        if (!Number.isSafeInteger(generation) || generation < (prior.generation ?? 0)) throw Error('Library key changed')
+        if (prior.cache === cache && prior.generation === generation) return prior
         if (prior.cache !== original.cache) throw Error('Library access changed')
-        const next = { ...prior, root }
+        const next = { ...prior, root, generation }
         if (cache) next.cache = cache
         else delete next.cache
         return next
@@ -63,13 +69,14 @@ export function cacheAccess(account: string, original: BrowserDevice, current: (
 }
 
 // A second tab must reload the latest checkpoint before taking over.
-export function saveTransfer(account: string, original: BrowserDevice, current: () => boolean, transfer?: string) {
+export function saveRotation(account: string, original: BrowserDevice, current: () => boolean, value?: string) {
     return device(account, prior => {
-        if (!current() || prior?.epoch !== original.epoch || prior.transfer !== original.transfer)
+        if (!current() || prior?.epoch !== original.epoch || prior.generation !== original.generation ||
+            prior.rotation !== original.rotation)
             throw Error('Transfer changed')
         const next = { ...prior }
-        if (transfer) next.transfer = transfer
-        else delete next.transfer
+        if (value) next.rotation = value
+        else delete next.rotation
         return next
     })
 }

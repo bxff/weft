@@ -3,6 +3,13 @@
 use super::*;
 use crate::store::Store;
 
+// The confirmed selection is immutable. Avoid opening every page of an
+// unpublished notebook on each directory pass while its upload is offline.
+struct Checked {
+    tip: String,
+    retry: Option<(std::time::Instant, io::ErrorKind)>,
+}
+
 #[derive(serde::Serialize, Deserialize)]
 pub(super) struct Pending {
     pub library: String,
@@ -12,6 +19,10 @@ pub(super) struct Pending {
     pub stock: bool,
     #[serde(skip)]
     stock_files: Files,
+    #[serde(skip)]
+    stock_failure: Option<worker::Failure>,
+    #[serde(skip)]
+    checked: Option<Checked>,
     #[serde(skip)]
     pub upload: Option<weft_revisions::relay::FirstSave>,
     #[serde(skip)]
@@ -45,16 +56,19 @@ fn parent(meta: &serde_json::Value) -> Option<&str> {
     meta["parent"].as_str().filter(|p| *p != "trash")
 }
 
-fn catalogue_files(root: &Path, doc: &str) -> io::Result<(serde_json::Value, Files)> {
-    let files = inventory(root, doc)?;
+fn catalogue_files(store: &Store, doc: &str) -> io::Result<(serde_json::Value, Files)> {
+    let files = inventory(store, doc)?;
     let content: serde_json::Value = serde_json::from_slice(&read(&files["content"].0)?)?;
     Ok((content, files))
 }
 
-pub(super) fn book_kind(root: &Path, doc: &str) -> io::Result<String> {
-    let (content, files) = catalogue_files(root, doc)?;
-    weft_revisions::catalogue::complete(&content, None, |key| files.contains_key(key))
-        .map_err(io::Error::other)?;
+pub(super) fn book_kind(store: &Store, doc: &str) -> io::Result<String> {
+    let (content, files) = catalogue_files(store, doc)?;
+    let staged = opaque::combined(&store.xochitl_dir, doc, &files, &content)?;
+    weft_revisions::catalogue::complete(&content, None, |key| {
+        files.contains_key(key) || staged.contains_key(key)
+    })
+    .map_err(io::Error::other)?;
     Ok(weft_revisions::catalogue::document_kind(&content)
         .ok_or_else(invalid)?
         .into())
@@ -115,7 +129,7 @@ pub(super) fn check_import(root: PathBuf, entries: &[Entry]) -> io::Result<()> {
             Some("DocumentType") => {
                 // Compare membership here. Enrollment still requires every notebook
                 // page before it can start a branch or install anything over it.
-                let (content, files) = catalogue_files(root, &doc)?;
+                let (content, files) = catalogue_files(&store, &doc)?;
                 let (kind, _) = weft_revisions::catalogue::inventory_kind(&content, |key| {
                     files.contains_key(key)
                 })
@@ -140,21 +154,73 @@ pub(super) fn check_pages(log: &mut Journal, tip: &str) -> io::Result<()> {
     let keys = log.keys(tip);
     weft_revisions::catalogue::complete(&content, None, |key| keys.contains(key))
         .map_err(io::Error::other)?;
+    // An unreadable native version can be preserved verbatim. A readable
+    // page referencing a photo, however, must wait for the actual bytes
+    // before first publication. Journal::pending_keys includes both cases.
+    let opaque = log.log().pending().into_iter().collect::<BTreeSet<_>>();
+    native_keys(log, tip, keys)?;
     log.with_shared_reads(|log| {
         for page in pages {
-            let ink = log.read(tip, &format!("{page}/ink"))?;
-            let shapes = log.read(tip, &format!("{page}/overlay"))?;
-            log.history()
-                .check_page(tip, tip, &page, ink, shapes)
-                .map_err(io::Error::other)?;
+            if !opaque.contains(&format!("{page}/ink")) {
+                log.check_page(tip, &page)?;
+            }
         }
         Ok(())
     })
 }
 
+#[test]
+fn delayed_photo_invalidates_a_pending_notebook_without_another_pen_edit() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::new(temp.path().canonicalize()?);
+    let doc = "11111111-2222-3333-4444-555555555551";
+    let page = "11111111-2222-3333-4444-555555555552";
+    let root = &store.xochitl_dir;
+    let content = format!(r#"{{"fileType":"notebook","pages":["{page}"]}}"#);
+    let metadata = br#"{"type":"DocumentType","visibleName":"Book","parent":""}"#;
+    fs::write(root.join(format!("{doc}.content")), &content)?;
+    fs::write(root.join(format!("{doc}.metadata")), metadata)?;
+    fs::create_dir(root.join(doc))?;
+    let scene = stock_photo_placement();
+    let photo = weft_revisions::ink::images(&scene).unwrap().pop().unwrap();
+    fs::write(store.page_path(doc, page), &scene)?;
+    let mut pending = Pending::new(&store, doc)?;
+    let history = tempfile::tempdir()?;
+    let mut log = Journal::open(
+        history.path(),
+        Vault::from_hex(&pending.library, &pending.key).unwrap(),
+    )?;
+    log.capture(
+        &pending.library,
+        [
+            Ok(("document".into(), doc.as_bytes().to_vec())),
+            Ok(("content".into(), content.into_bytes())),
+            Ok(("metadata".into(), metadata.to_vec())),
+            Ok((format!("{page}/ink"), scene)),
+        ],
+        || Ok(()),
+    )?;
+    pending.log = Some(Arc::new(Mutex::new(log)));
+    assert!(pending.candidate(doc).is_err());
+    let blocked = pending.checked.as_ref().unwrap().retry;
+    assert!(pending.candidate(doc).is_err());
+    assert_eq!(pending.checked.as_ref().unwrap().retry, blocked);
+    assert!(pending.upload.is_none());
+    let png = include_bytes!("../../../../../fixtures/test-photo.png");
+    pending.log.as_ref().unwrap().lock().unwrap().capture(
+        &pending.library,
+        [Ok((format!("{page}/{photo}"), png.to_vec()))],
+        || Ok(()),
+    )?;
+    assert!(pending.candidate(doc)?.is_some());
+    assert!(pending.checked.as_ref().unwrap().retry.is_none());
+    assert!(pending.upload.is_some());
+    Ok(())
+}
+
 impl Pending {
     fn new(store: &Store, doc: &str) -> io::Result<Self> {
-        let kind = book_kind(&store.xochitl_dir, doc)?;
+        let kind = book_kind(store, doc)?;
         let random = || Vault::generate_key().map_err(io::Error::other);
         Ok(Self {
             library: hex::encode(&random()?[..16]),
@@ -162,6 +228,8 @@ impl Pending {
             kind,
             stock: store.stock_owns_index,
             stock_files: Files::new(),
+            stock_failure: None,
+            checked: None,
             upload: None,
             log: None,
             task: None,
@@ -179,6 +247,8 @@ impl Pending {
         }
         self.log = None;
         self.stock_files.clear();
+        self.stock_failure = None;
+        self.checked = None;
     }
 
     pub(super) async fn handoff(
@@ -190,20 +260,14 @@ impl Pending {
     ) -> io::Result<()> {
         let writer = relay::Relay::book_writer(replica, &key.library, self.stock);
         if let Some(tip) = &self.joined {
-            if !child
-                .journal
-                .lock()
-                .unwrap()
-                .history()
-                .on_branch(&writer, tip)
-            {
+            if !child.journal.lock().unwrap().observed(&writer, tip) {
                 return Err(io::Error::other("Incomplete transferred notebook"));
             }
             return Ok(());
         }
         let source = self.log.as_ref().ok_or_else(invalid)?;
         let listed = indexed.unwrap_or(&key.revision);
-        if !child.journal.lock().unwrap().history().is_confirmed(listed) {
+        if !child.journal.lock().unwrap().is_confirmed(listed) {
             // A slow or unavailable notebook must not block library discovery.
             let mut remote = child.relay.take().ok_or_else(invalid)?;
             let log = child.journal.clone();
@@ -212,7 +276,7 @@ impl Pending {
                 let result = remote.bootstrap(&log, &pin).await;
                 drop(slot);
                 if let Err(e) = result {
-                    eprintln!("Encrypted registration pending: {e}");
+                    eprintln!("Encrypted registration pending: {}", e.kind());
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             }));
@@ -222,10 +286,7 @@ impl Pending {
         let (count, tip) = tokio::task::block_in_place(|| {
             let prior = source.lock().unwrap();
             let mut target = child.journal.lock().unwrap();
-            if !target
-                .history()
-                .live_range(&key.library, &key.revision, listed)
-            {
+            if !target.live_range(&key.library, &key.revision, listed) {
                 return Err(invalid());
             }
             verify_member(&target, &key.revision, &child.document, Some(&key.kind))?;
@@ -233,7 +294,7 @@ impl Pending {
             let task = self.task.as_ref().ok_or_else(invalid)?;
             task.abort();
             let count = prior.ids().len();
-            Ok::<_, io::Error>((count, target.history().head(&writer).ok_or_else(invalid)?))
+            Ok::<_, io::Error>((count, target.head(&writer).ok_or_else(invalid)?))
         })?;
         // A capture already executing on the blocking pool can finish after
         // cancellation. Let the next pass include that save before switching.
@@ -267,7 +328,7 @@ impl Pending {
             kind: Some(self.kind.clone()),
             journal: self.log.clone().ok_or_else(invalid)?,
             relay: None,
-            stamps: std::mem::take(&mut self.stock_files),
+            stamps: Files::new(),
             indexed: None,
         };
         let copy = Local {
@@ -277,28 +338,36 @@ impl Pending {
             wake: &signal.wake,
             deliver: false,
         };
-        if book.capture(copy, None)? {
+        copy.verify()?;
+        let input = worker::Inputs::read(&book, copy, false);
+        if let Some(failure) = self.stock_failure.as_ref().filter(|f| f.unchanged(&input)) {
+            return Err(failure.kind.into());
+        }
+        book.stamps = std::mem::take(&mut self.stock_files);
+        let result = book.capture_observed(copy, None, input.files.clone());
+        self.stock_files = book.stamps;
+        self.stock_failure = match &result {
+            Err(e) if input.files.is_some() && e.kind() == io::ErrorKind::InvalidData => Some(
+                worker::Failure::new(self.stock_failure.take(), input, e.kind(), None),
+            ),
+            _ => None,
+        };
+        if result? {
             signal.wake.notify_one();
         }
-        self.stock_files = book.stamps;
         Ok(())
     }
 
-    // The fork identifies the completed initial capture, even for multipart
-    // books. All edits made before registration remain on the same writer.
+    // Pin the original save. The listing and upload must reflect any later
+    // local observations made while waiting to register this notebook.
     pub(super) fn initial<'a>(&self, log: &'a Journal) -> io::Result<Option<(&'a str, String)>> {
-        let Some((writer, first)) = log
-            .ids()
-            .filter_map(|id| log.route(id))
-            .find(|(branch, _)| *branch != self.library)
-        else {
+        let Some(first) = log.initial() else {
             return Ok(None);
         };
-        let h = log.history();
-        if h.head(&self.library).as_deref() != Some(first) {
-            return Err(invalid());
-        }
-        Ok(Some((first, h.head(writer).ok_or_else(invalid)?)))
+        Ok(Some((
+            first,
+            log.live_head(&self.library).ok_or_else(invalid)?,
+        )))
     }
 
     fn candidate(&mut self, doc: &str) -> io::Result<Option<Entry>> {
@@ -309,8 +378,27 @@ impl Pending {
             return Ok(None);
         };
         let first = first.to_owned();
-        verify_member(&log, &tip, doc, Some(&self.kind))?;
-        check_pages(&mut log, &tip)?;
+        log.check_root()?;
+        let checked = self.checked.as_ref().filter(|c| c.tip == tip);
+        if let Some((deadline, kind)) = checked.and_then(|c| c.retry) {
+            if deadline > std::time::Instant::now() {
+                return Err(kind.into());
+            }
+        }
+        if checked.is_none_or(|c| c.retry.is_some()) {
+            let result = verify_member(&log, &tip, doc, Some(&self.kind))
+                .and_then(|_| check_pages(&mut log, &tip));
+            self.checked = Some(Checked {
+                tip: tip.clone(),
+                retry: result.as_ref().err().map(|e| {
+                    (
+                        std::time::Instant::now() + Duration::from_secs(120),
+                        e.kind(),
+                    )
+                }),
+            });
+            result?;
+        }
         let bytes = log.read(&tip, "metadata")?.ok_or_else(invalid)?;
         let book = Book {
             library: self.library.clone(),
@@ -369,7 +457,7 @@ impl Directory {
             for (key, (path, _)) in siblings {
                 add(&mut files, format!("remote/{key}"), path.clone())?;
             }
-            scan_pages(files, root, doc)
+            scan_pages(files, store, doc)
         };
         let files = scan()?;
         if files.is_empty() || !current() {
@@ -385,12 +473,20 @@ impl Directory {
             // The ordinary writer already holds this exact generation.
             return Ok(());
         }
+        // No catalogue proves the meaning of an unfamiliar loose file.
+        // Retain its exact name and bytes before keeping the handoff pending.
+        let loose = !files.contains_key("metadata")
+            && !files.contains_key("content")
+            && files.keys().any(|k| opaque::opaque(k));
         self.archive(doc, store, true, files, |saved| {
             if !current() || &scan()? != saved {
                 return Err(invalid());
             }
             Ok(())
         })?;
+        if loose {
+            return Err(invalid());
+        }
         Ok(())
     }
 
@@ -506,7 +602,7 @@ impl Directory {
                         {
                             partial.insert(doc);
                         } else {
-                            eprintln!("Encrypted discovery pending: {e}");
+                            eprintln!("Encrypted discovery pending: {}", e.kind());
                         }
                     }
                 }
@@ -558,7 +654,7 @@ impl Directory {
                         // Capture locally until the directory and first save commit together.
                         pending.task = Some(start(book, state, registry, true));
                     }
-                    Err(e) => eprintln!("Encrypted capture pending: {e}"),
+                    Err(e) => eprintln!("Encrypted capture pending: {}", e.kind()),
                 }
             }
             if let (Some(writer), Some(active)) = (writer, stock) {
@@ -566,7 +662,7 @@ impl Directory {
                     pending.capture_stock(doc, &writer, state, registry, &|| active(doc))
                 {
                     skipped.insert(doc.clone(), e.kind() == io::ErrorKind::FileTooLarge);
-                    eprintln!("Encrypted paired registration pending: {e}");
+                    eprintln!("Encrypted paired registration pending: {}", e.kind());
                     continue;
                 }
             }
@@ -592,7 +688,7 @@ impl Directory {
             match pending.candidate(doc) {
                 Ok(Some(entry)) => additions.push(entry),
                 Err(e) => {
-                    eprintln!("Encrypted registration pending: {e}");
+                    eprintln!("Encrypted registration pending: {}", e.kind());
                 }
                 _ => (),
             }
@@ -752,7 +848,7 @@ fn import_verifies_implicit_notebooks_without_changing_tablet_files() -> io::Res
     }
     fs::remove_file(root.join(doc).join(format!("{page}.rm")))?;
     check()?;
-    assert!(book_kind(root, doc).is_err());
+    assert!(book_kind(&Store::new(root.into()), doc).is_err());
     assert!(!root.join(doc).join(format!("{page}.rm")).exists());
     fs::write(root.join(format!("{doc}.pdf")), b"source")?;
     assert!(check().is_err());

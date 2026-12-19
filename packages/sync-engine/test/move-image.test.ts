@@ -15,6 +15,7 @@ import {
     writeBlocks,
     crdtId,
     crdtIdKey,
+    imageMoveOrigin,
     lww,
     uuidToBytesLE,
     bytesToUuidLE,
@@ -55,6 +56,16 @@ function imageDoc(): { doc: RmDocument; itemRef: { authorUuid: string; clock: nu
 }
 
 describe('move-image', () => {
+    test('an incomplete or non-finite quad leaves the old photo intact', () => {
+        const { doc, itemRef } = imageDoc()
+        const before = doc.serialize()
+        for (const vertices of [[], Array<number>(16).fill(NaN), Array<number>(16).fill(Number.MAX_VALUE)]) {
+            expect(() => applyOps(doc, { shapes: [] }, [{ type: 'move-image', item: itemRef, vertices }],
+                { authorUuid: AUTHOR })).toThrow('Invalid image placement')
+            expect(doc.serialize()).toEqual(before)
+        }
+    })
+
     test('an exhausted clock cannot remove an image or leave a partial registration', () => {
         const { doc, itemRef } = imageDoc()
         const image = doc.blocks.find(b => b.type === 'sceneImageItem')!.image!
@@ -92,9 +103,54 @@ describe('move-image', () => {
         expect(bytesToUuidLE(live.image!.uuid.value)).toBe(ASSET)
         // new item chains at the file-order frontier
         expect(crdtIdKey(live.leftId)).toBe(crdtIdKey(dead.itemId))
+        expect(live.extraValueData).toEqual(Uint8Array.of(0x5f, oldId.part1, oldId.part2))
         // byte-exact after the round trip
         const bytes = doc.serialize()
         expect(writeBlocks([...readBlocks(bytes)])).toEqual(bytes)
+    })
+
+    test('repeated drags keep the first placement and opaque fields, while a copy starts its own lineage', () => {
+        const fixture = imageDoc()
+        let doc = fixture.doc
+        const initial = doc.blocks.find(block => block.type === 'sceneImageItem')!
+        const inner = Uint8Array.of(0x61, 3)
+        const outer = Uint8Array.of(0x71, 9)
+        initial.extraValueData = inner
+        initial.extraData = outer
+        const original = initial.itemId
+        let item = fixture.itemRef
+        const apply = (op: NativeReplacement, authorUuid: string) => {
+            const replacement = applyOps(doc, { shapes: [] }, [op], { authorUuid }).nativeIds!.get(op)!
+            doc = RmDocument.parse(doc.serialize())
+            return replacement
+        }
+        const lookup = () => {
+            const id = new RefResolver(doc).toId(item)!
+            return doc.blocks.find((b): b is SceneImageItemBlock =>
+                b.type === 'sceneImageItem' && crdtIdKey(b.itemId) === crdtIdKey(id))!
+        }
+        for (const author of [ASSET, AUTHOR, ASSET]) {
+            const vertices = lookup().image!.vertices.map((v, i) => i % 4 ? v : v + 12)
+            const op = { type: 'move-image' as const, item, vertices }
+            item = apply(op, author)
+            const placed = lookup()
+            expect(placed.image!.vertices).toEqual(vertices)
+            expect(placed.image!.indices).toEqual([0, 1, 2, 2, 3, 0])
+            expect(placed.extraData).toEqual(outer)
+            expect(placed.extraValueData).toEqual(Uint8Array.of(0x5f, original.part1, original.part2, ...inner))
+            expect(imageMoveOrigin(placed.extraValueData)).toEqual(original)
+            const bytes = doc.serialize()
+            expect(applyOps(doc, { shapes: [] }, [op], { authorUuid: author }).nativeIds).toBeUndefined()
+            expect(doc.serialize()).toEqual(bytes)
+        }
+        const source = [...doc.tree().walk()].find(([, value]) => value.kind === 'image')![1]
+        if (source.kind !== 'image') throw Error('Missing image')
+        item = apply({ type: 'copy-ink', item, source }, ASSET)
+        const copy = lookup()
+        expect(imageMoveOrigin(copy.extraValueData)).toBeNull()
+        item = apply({ type: 'move-image', item, vertices: source.vertices }, AUTHOR)
+        expect(imageMoveOrigin(lookup().extraValueData)).toEqual(copy.itemId)
+        expect([...doc.tree().walk()].filter(([, value]) => value.kind === 'image')).toHaveLength(2)
     })
 
     test('idempotent re-apply on fresher bytes (409 rebase semantics)', () => {

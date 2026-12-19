@@ -25,23 +25,26 @@ export function unpackArrowProps(raw: object): { props: object; links?: Link[] }
     const { [storedLinks]: value, ...props } = raw
     const links = Array.isArray(value) && value.length <= 2 && value.every((v) => validLink.isValid(v))
         ? value as Link[] : undefined
-    const result = { props, links }
+    const result = links ? { props, links } : { props }
     parsed.set(raw, result)
     return result
 }
 
-export function restoreArrowLinks(editor: Editor, id: TLShapeId, raw: object): void {
+export function restoreArrowLinks(
+    editor: Editor, id: TLShapeId, raw: object, native?: ReadonlyMap<string, TLShapeId | undefined>,
+): void {
     const { links } = unpackArrowProps(raw)
     if (!links || editor.getShape(id)?.type !== 'arrow') return
     const current = editor.getBindingsFromShape<TLArrowBinding>(id, 'arrow')
     const pageShapes = editor.getCurrentPageShapeIds()
     const fromShape = editor.getShape(id)!
-    const desired = new Map(links.filter((link) => {
-        if (link.toId === id || !pageShapes.has(link.toId)) return false
-        const toShape = editor.getShape(link.toId)
-        return !!toShape && editor.canBindShapes({ fromShape, toShape, binding: 'arrow' })
-    })
-        .map((link) => [link.props.terminal, link]))
+    const desired = new Map(links.flatMap(link => {
+        const toId = native?.has(link.toId) ? native.get(link.toId) : link.toId
+        if (!toId || toId === id || !pageShapes.has(toId)) return []
+        const toShape = editor.getShape(toId)
+        if (!toShape || toShape.meta.detached || !editor.canBindShapes({ fromShape, toShape, binding: 'arrow' })) return []
+        return [[link.props.terminal, { ...link, toId }] as const]
+    }))
     for (const record of current) {
         const link = desired.get(record.props.terminal)
         if (link && link.toId === record.toId) {

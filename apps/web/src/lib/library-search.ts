@@ -13,7 +13,7 @@ function tags(rows: unknown) {
     return labels
 }
 
-export function indexPages(revision: string, source: Catalogue) {
+export function indexPages(revision: string, source: Catalogue, local?: string) {
     const byPage = new Map<string, unknown[]>()
     if (Array.isArray(source.pageTags)) for (const tag of source.pageTags) {
         if (typeof tag?.pageId !== 'string') continue
@@ -24,7 +24,7 @@ export function indexPages(revision: string, source: Catalogue) {
         const labels = tags(byPage.get(id))
         return labels.size || name || text ? [{ id, number: i + 1, name, labels, text: key(name + ' ' + text) }] : []
     })
-    return { revision, tips: source.tips, labels: tags(source.tags), pages, partial: source.partial }
+    return { revision, local, tips: source.tips, labels: tags(source.tags), pages, partial: source.partial }
 }
 
 export type Index = Map<string, ReturnType<typeof indexPages>>

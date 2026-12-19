@@ -1,0 +1,39 @@
+import { execFile } from 'node:child_process'
+import { homedir } from 'node:os'
+import { promisify } from 'node:util'
+import type { Page, Request } from '@playwright/test'
+import { button } from './notebook'
+
+export const commit = '**/api/encrypted/v3/commit'
+
+export function directoryId(page: Page) {
+    const id = new URL(page.url()).hash.slice(1).split('/')[0]
+    if (!id || !/^[0-9a-f]{32}$/.test(id)) throw Error('Expected an open notebook')
+    return id
+}
+
+// Ignore cover uploads, resource staging and the encrypted directory
+// last-opened update. Only a notebook save can satisfy an edit assertion.
+export function notebookAppend(request: Request, directory: string) {
+    const match = /^\/api\/encrypted\/v3\/([0-9a-f]{32})\/append$/.exec(new URL(request.url()).pathname)
+    return request.method() === 'POST' && !!match && match[1] !== directory
+}
+
+type Action = 'covers' | 'one-cover' | 'redraw-cover' | 'replace-cover' | 'status' | 'search' | 'untag'
+    | 'erase-suffix' | 'pierce-label' | 'replace-paper'
+
+// Hand the disposable profile to a separate Bun process. Keep the owner
+// token and key out of the test arguments, diagnostics and browser storage.
+export async function tabletFixture(page: Page, origin: string) {
+    if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw Error('Expected a disposable local relay')
+    await page.getByRole('link', { name: 'Settings' }).click()
+    await button(page, 'Add tablet').click()
+    const save = page.waitForEvent('download')
+    await button(page, 'Save tablet profile').click()
+    const file = await (await save).path()
+    return async (action: Action) => {
+        const { stdout } = await promisify(execFile)(homedir() + '/.bun/bin/bun',
+            ['--no-env-file', 'e2e/tablet-fixture.ts', action, origin, file], { env: { HOME: homedir() } })
+        return stdout.trim()
+    }
+}

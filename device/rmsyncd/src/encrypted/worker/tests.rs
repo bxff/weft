@@ -1,0 +1,477 @@
+use super::*;
+use crate::{server::AppState, store::Store};
+use std::sync::atomic::Ordering::Acquire;
+
+const DOC: &str = "00000000-1111-2222-3333-444444444444";
+const PAGE: &str = "00000000-1111-2222-3333-444444444445";
+const INSTALLED: &[u8] = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
+const DIVERGED: &[u8] = include_bytes!("../../../../../fixtures/ferrari-text-sizes-numbered.rm");
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    book: Notebook,
+    state: AppState,
+    writer: String,
+    signal: Arc<relay::Signal>,
+    projection: Vec<u8>,
+}
+
+impl Fixture {
+    fn new() -> io::Result<Self> {
+        Self::with_kind("notebook")
+    }
+
+    fn with_kind(kind: &str) -> io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
+        let base = temp.path().canonicalize()?;
+        let native = base.join("native");
+        let journal = base.join("history");
+        fs::create_dir_all(native.join(DOC))?;
+        fs::create_dir(&journal)?;
+        let store = Store::new(native.clone());
+        let state = AppState {
+            store,
+            dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(),
+            model: String::new(),
+        };
+        let scope = "01".repeat(16);
+        let writer = "02".repeat(16);
+        let mut log = Journal::open(&journal, Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+        fs::write(
+            native.join(format!("{DOC}.metadata")),
+            br#"{"type":"DocumentType","parent":"","visibleName":"A"}"#,
+        )?;
+        fs::write(
+            native.join(format!("{DOC}.content")),
+            format!(r#"{{"fileType":"{kind}","pages":["{PAGE}"]}}"#),
+        )?;
+        if kind != "notebook" {
+            fs::write(native.join(format!("{DOC}.{kind}")), b"original")?;
+        }
+        let path = state.store.page_path(DOC, PAGE);
+        fs::write(&path, weft_revisions::ink::empty_page(PAGE).unwrap())?;
+        let files = inventory(&state.store, DOC)?;
+        log.capture(
+            &scope,
+            std::iter::once(Ok(("document".into(), DOC.as_bytes().to_vec()))).chain(changed_files(
+                &native,
+                &files,
+                &Files::new(),
+            )),
+            || Ok(()),
+        )?;
+        let first = log.head(&scope).unwrap();
+        log.confirm(&log.inventory())?;
+        log.attach(&writer, Provenance::Editor, Some(&first))?;
+        log.capture(
+            &scope,
+            [Ok((format!("{PAGE}/ink"), INSTALLED.to_vec()))],
+            || Ok(()),
+        )?;
+        log.confirm(&log.inventory())?;
+        let projection = assert_native_projection(
+            &log,
+            &log.head(&scope).unwrap(),
+            &format!("{PAGE}/ink"),
+            &[&fs::read(path)?, INSTALLED],
+        );
+        let signal = relay::Signal::new(&log);
+        let book = Notebook {
+            document: DOC.into(),
+            library: scope,
+            kind: Some(kind.into()),
+            journal: Arc::new(Mutex::new(log)),
+            relay: None,
+            stamps: Files::new(),
+            indexed: None,
+        };
+        Ok(Self {
+            _temp: temp,
+            book,
+            state,
+            writer,
+            signal,
+            projection,
+        })
+    }
+
+    fn page(&self) -> PathBuf {
+        self.state.store.page_path(DOC, PAGE)
+    }
+
+    async fn step(&mut self, worker: &mut Worker) -> io::Result<()> {
+        let copy = Local {
+            state: &self.state,
+            writer: Some(&self.writer),
+            stock: None,
+            wake: &self.signal.wake,
+            deliver: true,
+        };
+        worker.advance(&mut self.book, copy, &self.signal).await
+    }
+
+    fn interrupted(&self) -> io::Result<()> {
+        let mut log = self.book.journal.lock().unwrap();
+        let pending = log.delivery(&self.writer, false)?.unwrap();
+        log.stage_delivery(&pending)?;
+        fs::write(self.page(), DIVERGED)
+    }
+
+    fn retained(&self) -> io::Result<(Journal, String)> {
+        let log = self.book.journal.lock().unwrap();
+        let (branch, vault) = log.local_copy(&self.writer, DOC)?;
+        let dir = log
+            .local_parent()?
+            .join(format!("unresolved-{DOC}"))
+            .join(&branch);
+        let copy = Journal::open(&dir, vault)?;
+        let id = copy.ids().last().unwrap().clone();
+        Ok((copy, id))
+    }
+}
+
+#[tokio::test]
+async fn privacy_and_free_changes_interrupt_idle_work_without_queuing_retries() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let signal = f.signal;
+    for stop in [relay::Signal::pause, relay::Signal::hide] {
+        let background = signal.wake.notified();
+        stop(&signal, true);
+        assert!(signal.paused());
+        tokio::time::timeout(Duration::from_secs(1), background)
+            .await
+            .unwrap();
+        let waiting = signal.wake.notified();
+        tokio::pin!(waiting);
+        stop(&signal, true);
+        assert!(!waiting.as_mut().enable());
+        stop(&signal, false);
+        assert!(!signal.paused());
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap();
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missed_status_sample_wakes_once_even_without_a_new_receipt() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let before = f.signal.report_state();
+    let busy = f.book.journal.lock().unwrap();
+    assert!(!f.signal.sample(&f.book.journal));
+    drop(busy);
+    assert!(f.signal.report_due(before));
+    assert!(!f.signal.report_due(before));
+    let _ = f.signal.sample(&f.book.journal);
+    assert!(!f.signal.report_due(before));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmed_book_reports_the_first_local_scan_without_waiting_for_a_new_receipt(
+) -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let root = relay::Signal::new(&f.book.journal.lock().unwrap());
+    let copy = Local {
+        state: &f.state,
+        writer: Some(&f.writer),
+        stock: None,
+        wake: &f.signal.wake,
+        deliver: false,
+    };
+    let local = run(&mut f.book, copy, None, &f.signal, Some(&root));
+    tokio::select! {
+        _ = local => panic!("writer stopped"),
+        result = tokio::time::timeout(Duration::from_secs(2), root.received.notified()) => result?,
+    }
+    assert!(f.signal.recording.load(Acquire));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_source_and_its_pen_saves_are_retained_separately() -> io::Result<()> {
+    for kind in ["pdf", "epub"] {
+        let mut f = Fixture::with_kind(kind)?;
+        let mut worker = Worker::default();
+        let path = f.state.store.xochitl_dir.join(format!("{DOC}.{kind}"));
+        let name = format!("{PAGE}/ink");
+        let mut first = None;
+        for (source, pen) in [(b"replaced", INSTALLED), (b"changed!", DIVERGED)] {
+            fs::write(&path, source)?;
+            fs::write(f.page(), pen)?;
+            assert_eq!(
+                f.step(&mut worker).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(!f.signal.recording.load(Acquire));
+            assert_eq!(fs::read(&path)?, source);
+            assert!(fs::read(f.page())? == pen);
+            let (copy, latest) = f.retained()?;
+            assert!(copy.matches_entry(&latest, kind, source));
+            assert!(copy.matches_entry(&latest, &archive_key(&name), pen));
+            let prior = first.get_or_insert(latest.clone());
+            assert!(copy.matches_entry(prior, kind, b"replaced"));
+            assert!(copy.matches_entry(prior, &archive_key(&name), INSTALLED));
+            let next = worker.failure.as_ref().unwrap().retry_at;
+            assert!(next > Instant::now() + Duration::from_secs(90));
+            f.step(&mut worker).await?;
+            assert_eq!(worker.failure.as_ref().unwrap().retry_at, next);
+            let log = f.book.journal.lock().unwrap();
+            assert_eq!(log.ids().len(), 2);
+            assert!(log.matches_entry("", kind, b"original"));
+            assert!(log.delivery(&f.writer, true)?.is_none());
+        }
+        fs::write(path, b"original")?;
+        f.step(&mut worker).await?;
+        assert!(worker.failure.is_none());
+        assert!(f.signal.recording.load(Acquire));
+        let log = f.book.journal.lock().unwrap();
+        assert!(log.matches_entry(&log.head(&f.writer).unwrap(), &name, DIVERGED));
+        assert!(log.unpublished(&f.writer));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provisional_editor_cannot_resume_an_interrupted_install() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let original = fs::read(f.page())?;
+    {
+        let mut log = f.book.journal.lock().unwrap();
+        let delivery = log.delivery(&f.writer, false)?.unwrap();
+        log.stage_delivery(&delivery)?;
+    }
+    let mut worker = Worker::default();
+    let copy = Local {
+        state: &f.state,
+        writer: Some(&f.writer),
+        stock: None,
+        wake: &f.signal.wake,
+        deliver: false,
+    };
+    assert!(worker.advance(&mut f.book, copy, &f.signal).await.is_err());
+    assert!(fs::read(f.page())? == original);
+    assert!(f
+        .book
+        .journal
+        .lock()
+        .unwrap()
+        .delivery(&f.writer, true)?
+        .is_some());
+    f.step(&mut worker).await?;
+    assert!(fs::read(f.page())? == f.projection);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_replay_is_quiet_until_real_change_and_keeps_all_versions() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    f.interrupted()?;
+    let mut worker = Worker::default();
+    let error = f.step(&mut worker).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    let at = worker.failure.as_ref().unwrap().retry_at;
+    assert!(at > Instant::now() + Duration::from_secs(90));
+    assert!(f.book.stamps.is_empty());
+    assert!(!f.signal.recording.load(Acquire));
+    let (copy, id) = f.retained()?;
+    let raw = archive_key(&format!("{PAGE}/ink"));
+    assert!(copy.matches_entry(&id, &raw, DIVERGED));
+    drop(copy);
+    for _ in 0..20 {
+        // Include a notification that arrived before we began waiting.
+        f.signal.received.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), worker.wait(&f.signal)).await?;
+        f.step(&mut worker).await?;
+        assert_eq!(worker.failure.as_ref().unwrap().retry_at, at);
+        assert!(!f.signal.recording.load(Acquire));
+    }
+    let mut next = DIVERGED.to_vec();
+    *next.last_mut().unwrap() ^= 1;
+    let temp = f.page().with_extension("tmp");
+    fs::write(&temp, &next)?;
+    fs::rename(&temp, f.page())?;
+    assert!(f.step(&mut worker).await.is_err());
+    assert_eq!(fs::read(f.page())?, next);
+    let (copy, next_id) = f.retained()?;
+    assert_ne!(next_id, id);
+    assert!(copy.matches_entry(&next_id, &raw, &next));
+    assert!(copy.matches_entry(&id, &raw, DIVERGED));
+    assert!(f
+        .book
+        .journal
+        .lock()
+        .unwrap()
+        .delivery(&f.writer, true)?
+        .is_some());
+    // Repairing the exact file is sufficient. Do not require a relay round trip.
+    fs::write(f.page(), &f.projection)?;
+    f.step(&mut worker).await?;
+    assert!(worker.failure.is_none());
+    assert!(f.signal.recording.load(Acquire));
+    assert!(f
+        .book
+        .journal
+        .lock()
+        .unwrap()
+        .delivery(&f.writer, true)?
+        .is_none());
+    assert!(fs::read(f.page())? == f.projection);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_writes_defer_installation_but_not_local_capture() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let mut worker = Worker::default();
+    let current = fs::read(f.page())?;
+    f.state.store.native_write(DOC);
+    assert_eq!(
+        f.step(&mut worker).await.unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(fs::read(f.page())?, current);
+    assert!(f
+        .book
+        .journal
+        .lock()
+        .unwrap()
+        .delivery(&f.writer, true)?
+        .is_none());
+    f.state.store.native_write(DOC);
+    fs::write(f.page(), DIVERGED)?;
+    f.step(&mut worker).await?;
+    let log = f.book.journal.lock().unwrap();
+    let installed = log.head(&f.writer).unwrap();
+    assert!(log.matches_entry(&installed, &format!("{PAGE}/ink"), DIVERGED));
+    assert_eq!(fs::read(f.page())?, DIVERGED);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_install_wakes_when_the_writer_goes_quiet() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let mut worker = Worker::default();
+    f.state.store.native_write(DOC);
+    assert_eq!(
+        f.step(&mut worker).await.unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    tokio::time::timeout(Duration::from_secs(2), worker.wait(&f.signal)).await?;
+    f.step(&mut worker).await?;
+    assert!(fs::read(f.page())? == f.projection);
+    assert!(worker.failure.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reused_page_name_keeps_old_pen_saves_out_of_the_replacement() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let mut worker = Worker::default();
+    let name = format!("{PAGE}/ink");
+    let replacement = weft_revisions::ink::empty_page(DOC).unwrap();
+    {
+        let mut log = f.book.journal.lock().unwrap();
+        let mut remove = weft_revisions::log::Batch::default();
+        remove
+            .put(name.clone(), Some(f.projection.clone()), None)
+            .unwrap();
+        log.publish("edit", remove)?;
+        let mut add = weft_revisions::log::Batch::default();
+        add.put(name.clone(), None, Some(replacement.clone()))
+            .unwrap();
+        log.publish("edit", add)?;
+        let acknowledged = log.inventory();
+        log.confirm(&acknowledged)?;
+        assert!(log.stale_keys(&f.writer).contains(&name));
+    }
+    let mut first = String::new();
+    for bytes in [DIVERGED, INSTALLED] {
+        fs::write(f.page(), bytes)?;
+        f.step(&mut worker).await?;
+        assert!(f.signal.held.load(Acquire));
+        assert!(fs::read(f.page())? == bytes);
+        let (private, latest) = f.retained()?;
+        let raw = archive_key(&name);
+        assert!(private.matches_entry(&latest, &raw, bytes));
+        if first.is_empty() {
+            first = latest;
+        } else {
+            assert_ne!(first, latest);
+            assert!(private.matches_entry(&first, &raw, DIVERGED));
+        }
+        let log = f.book.journal.lock().unwrap();
+        assert_eq!(log.ids().len(), 4);
+        assert!(log.matches_entry(&log.head(&f.writer).unwrap(), &name, bytes));
+        assert!(log.matches_entry("", &name, &replacement));
+        assert!(log.pending_keys().contains(&name));
+    }
+    fs::write(f.page(), replacement)?;
+    f.step(&mut worker).await?;
+    assert!(!f.signal.held.load(Acquire));
+    assert_eq!(f.book.journal.lock().unwrap().ids().len(), 4);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_progress_and_new_resources_each_release_a_failed_replay() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let mut worker = Worker::default();
+    f.interrupted()?;
+    assert!(f.step(&mut worker).await.is_err());
+    let prior = worker.failure.as_ref().unwrap().input.progress;
+    {
+        let mut log = f.book.journal.lock().unwrap();
+        log.capture(
+            &f.book.library,
+            [Ok(("pagedata".into(), b"Blank\n".to_vec()))],
+            || Ok(()),
+        )?;
+    }
+    assert!(f.step(&mut worker).await.is_err());
+    assert_ne!(worker.failure.as_ref().unwrap().input.progress, prior);
+    // The failed physical inputs are unchanged. No extra capture is due.
+    f.step(&mut worker).await?;
+    let root = &f.state.store.xochitl_dir;
+    let relative = format!("{DOC}/{PAGE}/assets/new.item");
+    let path = root.join(&relative);
+    fs::create_dir_all(path.parent().unwrap())?;
+    for bytes in [b"one", b"two"] {
+        fs::write(&path, bytes)?;
+        assert!(f.step(&mut worker).await.is_err());
+        let (private, latest) = f.retained()?;
+        let key = opaque::key(&relative);
+        assert_eq!(
+            opaque::validate(&key, DOC, &private.read(&latest, &key)?.unwrap())?,
+            bytes
+        );
+        f.step(&mut worker).await?;
+    }
+    assert!(fs::read(f.page())? == DIVERGED);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirming_an_exact_local_echo_also_installs_an_independent_peer_edit() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let mut worker = Worker::default();
+    let path = f.state.store.xochitl_dir.join(format!("{DOC}.pagedata"));
+    fs::write(&path, b"Blank\n")?;
+    let before = FileStamp::from_metadata(&path.symlink_metadata()?).unwrap();
+    f.step(&mut worker).await?;
+    {
+        let mut log = f.book.journal.lock().unwrap();
+        let current = log.inventory();
+        log.confirm(&current)?;
+    }
+    f.step(&mut worker).await?;
+    assert!(fs::read(f.page())? == f.projection);
+    assert!(FileStamp::from_metadata(&path.symlink_metadata()?).unwrap() == before);
+    assert!(!f.book.journal.lock().unwrap().needs_install(&f.writer));
+    Ok(())
+}

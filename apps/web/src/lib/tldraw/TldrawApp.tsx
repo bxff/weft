@@ -1,4 +1,5 @@
 import { PaperProInk } from './PaperProInk'
+import { DetachedActions } from './DetachedActions'
 
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import type React from 'react'
@@ -83,7 +84,7 @@ const controllers = new WeakMap<Editor, StudioController>()
 
 // The SDK keeps this callback for the lifetime of the editor, across page switches.
 function getShapeVisibility(shape: TLShape, editor: Editor): 'hidden' | 'inherit' {
-    return controllers.get(editor)?.isLayerHidden(shape.id) ? 'hidden' : 'inherit'
+    return shape.meta.detached || controllers.get(editor)?.isLayerHidden(shape.id) ? 'hidden' : 'inherit'
 }
 
 function beginDeviceTextEdit(editor: Editor, selectTool: boolean): void {
@@ -138,6 +139,14 @@ const uiOverrides: TLUiOverrides = {
     },
 }
 
+const guestOverrides: TLUiOverrides = {
+    ...uiOverrides,
+    actions(editor, actions, helpers) {
+        delete actions['edit-link']
+        return uiOverrides.actions!(editor, actions, helpers)
+    },
+}
+
 // Only image types RM and the asset upload path support; other formats and
 // video/embeds won't sync. Gate the picker/paste/drop at the editor level.
 const ACCEPTED_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg']
@@ -161,7 +170,6 @@ const editorOptions: Partial<TldrawOptions> = {
         operation === 'cut' && !canPaste(content) ? false : content,
 }
 
-const MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, monospace"
 function sameRect(a: PageGeometry, b: PageGeometry): boolean {
     return (
         Math.abs(a.x - b.x) < 1 &&
@@ -445,7 +453,7 @@ function LayersPanel({ controller }: { controller: StudioController }) {
 
     const hidden = !open && layers.every(layer => !layer.visible) ? layers.find(layer => layer.active) : undefined
     return <>
-        {hidden && (
+        {controller.canChangeLayers && hidden && (
             <button type="button" className="fixed top-[calc(var(--wf-chrome-top)+48px)] left-1/2 -translate-x-1/2
                 cursor-pointer rounded-md bg-gray-0 px-2 py-1 whitespace-nowrap max-sm:mt-10"
                 onClick={() => void controller.setLayerVisible(hidden.ref, true).catch(() => {})}>
@@ -467,98 +475,24 @@ function LayersPanel({ controller }: { controller: StudioController }) {
                             <TldrawUiButtonIcon icon={layer.active ? 'check' : 'none'} small />
                             <TldrawUiButtonLabel>{layer.label}</TldrawUiButtonLabel>
                         </TldrawUiButton>
-                        <TldrawUiButton type="icon" data-testid={`layer-eye-${layer.label}`}
+                        {controller.canChangeLayers && <TldrawUiButton type="icon" data-testid={`layer-eye-${layer.label}`}
                             aria-label={`${layer.visible ? 'Hide' : 'Show'} ${layer.label}`}
                             tooltip={`${layer.visible ? 'Hide' : 'Show'} ${layer.label}`}
                             onClick={() => void controller.setLayerVisible(layer.ref, !layer.visible).catch(() => {})}>
                             {layer.visible ? <Eye size={16} aria-hidden="true" /> : <EyeOff size={16} aria-hidden="true" />}
-                        </TldrawUiButton>
+                        </TldrawUiButton>}
                     </div>
                 ))}
             </div>
-            <div className="tlui-menu__group">
+            {controller.canChangeLayers && <div className="tlui-menu__group">
                 <TldrawUiButton type="menu" data-testid="layer-add" disabled={layers.length === 0}
                     onClick={() => void controller.createLayer(`Layer ${layers.length + 1}`).catch(() => {})}>
                     <TldrawUiButtonLabel>New layer</TldrawUiButtonLabel>
                     <TldrawUiButtonIcon icon="plus" small />
                 </TldrawUiButton>
-            </div>
+            </div>}
         </NotebookPanel>
     </>
-}
-
-function DetachedActions({ controller }: { controller: StudioController }) {
-    const editor = useEditor()
-    // Any visible detached shape on the page surfaces the bar, even an unselected
-    // one. The surviving tablet ink renders on top of the ghost, so a click
-    // usually selects loose ink, and a selection-gated bar becomes unreachable
-    // exactly when it is needed.
-    const detachedIds = useValue(
-        'detached-on-page',
-        () =>
-            editor
-                .getCurrentPageShapes()
-                .filter((s) => (s.meta as { detached?: boolean })?.detached && !editor.isShapeHidden(s))
-                .map((s) => s.id as string),
-        [editor],
-    )
-    if (detachedIds.length === 0) return null
-    return (
-        <div
-            style={{
-                position: 'fixed',
-                bottom: 64,
-                left: '50%',
-                transform: 'translateX(-50%)',
-                zIndex: 9999,
-                // the InFrontOfTheCanvas wrapper is pointer-events:none;
-                // without opting back in the buttons are visible but every
-                // click falls through to the canvas
-                pointerEvents: 'all',
-                display: 'flex',
-                gap: 10,
-                alignItems: 'center',
-                padding: '8px 14px',
-                borderRadius: 4,
-                background: 'var(--gray-1)',
-                border: '1px solid var(--gray-3)',
-                fontFamily: MONO,
-                fontSize: 13,
-            }}
-        >
-            <span style={{ color: 'var(--gray-b)', fontWeight: 600 }}>
-                Edited on tablet — shape detached
-            </span>
-            <button
-                style={btn('var(--blue)', 'var(--gray-0)', 'var(--blue)')}
-                onClick={() => detachedIds.forEach((id) => void controller.reattachShape(id).catch(() => {}))}
-            >
-                Re-attach (re-render)
-            </button>
-            <button
-                style={btn('transparent', 'var(--gray-b)', 'var(--gray-3)')}
-                onClick={() => detachedIds.forEach((id) => void controller.releaseShape(id).catch(() => {}))}
-            >
-                Keep as ink
-            </button>
-        </div>
-    )
-}
-
-function btn(bg: string, color: string, border: string): React.CSSProperties {
-    return {
-        padding: '5px 12px',
-        borderRadius: 3,
-        border: `1px solid ${border}`,
-        background: bg,
-        color,
-        fontFamily: MONO,
-        fontSize: 11,
-        fontWeight: 600,
-        letterSpacing: '0.06em',
-        textTransform: 'uppercase',
-        cursor: 'pointer',
-    }
 }
 
 export interface TldrawAppProps {
@@ -567,11 +501,13 @@ export interface TldrawAppProps {
     onController: (controller: StudioController | null) => void
     menuTarget?: HTMLElement | undefined
     suspended?: boolean
+    inline?: boolean
+    failed?: (message: string) => void
 }
 
 const fonts = new ProjectionFontLoader(editorAssets.fonts)
 
-export function TldrawApp({ pageId, notebook, onController, menuTarget, suspended }: TldrawAppProps) {
+export function TldrawApp({ pageId, notebook, onController, menuTarget, suspended, inline, failed }: TldrawAppProps) {
     const [failure, setFailure] = useState('')
     const preview = !!notebook.preview
     const [hiddenText, setHiddenText] = useState(false)
@@ -591,6 +527,11 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
         },
     }), [notebook])
     const pageBlocked = !canvasPage || !!failure
+    // Report readiness only after React has installed the usable page. A
+    // controller can exist while fonts, the camera or the page still fail.
+    useLayoutEffect(() => {
+        if (!pageBlocked) notebook.ready?.()
+    }, [pageBlocked, notebook])
     // Native text remains in the editor until onEditEnd commits the paragraph.
     const typing = useValue('editing device text', () => editor?.getEditingShapeId() === 'shape:device-text', [editor])
     useEffect(() => notebook.editingText?.(typing), [notebook, typing])
@@ -598,13 +539,21 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
     // A History preview has its own read-only canvas. Keep the original
     // SDK history intact without letting global shortcuts edit the page.
     useLayoutEffect(() => {
-        if (!editor || !suspended) return
+        // A new page can mount inside a modal switch. The SDK also blocks
+        // its initial createShapes calls while read-only. Keep the surface
+        // inert until it is populated, then suspend interactive editing.
+        if (!editor || !suspended || pageBlocked) return
         editor.blur()
         editor.updateInstanceState({ isReadonly: true })
         return () => {
-            if (!editor.isDisposed) editor.updateInstanceState({ isReadonly: false })
+            if (editor.isDisposed) return
+            editor.updateInstanceState({ isReadonly: preview })
+            // The SDK registers shortcuts when focused. Waiting for the
+            // next canvas click can lose the first shortcut after a dialog.
+            // Leave DOM focus where the browser restored it.
+            if (!preview) editor.focus({ focusContainer: false })
         }
-    }, [editor, suspended])
+    }, [editor, suspended, preview, pageBlocked])
 
     // Carry only drawing preferences between pages, never shapes or Undo.
     useLayoutEffect(() => {
@@ -670,9 +619,11 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
             }
             controller.onMetaChanged = updateBounds
             grow = setInterval(updateBounds, 2000)
-            if (!notebook.preview) notebook.ready?.()
         }).catch(() => {
-            if (!cancelled) setFailure('Couldn’t open this page.')
+            if (cancelled) return
+            const message = 'Couldn’t open this page.'
+            setFailure(message)
+            failed?.(message)
         })
         return () => {
             cancelled = true
@@ -682,9 +633,11 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
             controllers.delete(editor)
             controller.dispose()
         }
-    }, [controller, editor, notebook, onController])
+    }, [controller, editor, notebook, onController, failed])
 
-    const WeftMainMenu = useMemo(() => weftMainMenu(controller, pageId, menuTarget, !!notebook.templates), [controller, pageId, menuTarget, notebook])
+    const canChangeTemplate = !!notebook.templates && !('readOnly' in notebook.templates && notebook.templates.readOnly)
+    const WeftMainMenu = useMemo(() => weftMainMenu(controller, pageId, menuTarget, canChangeTemplate),
+        [controller, pageId, menuTarget, canChangeTemplate])
 
     const components = useMemo(
         () => ({
@@ -758,7 +711,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
 
     return (
         <div
-            className="wf-editor-surface fixed inset-0"
+            className={'wf-editor-surface inset-0 ' + (inline ? 'absolute' : 'fixed')}
             data-testid="editor-root"
         >
             <div
@@ -781,7 +734,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
                     onMount={setEditor}
                     hideUi={preview}
                     components={components}
-                    overrides={uiOverrides}
+                    overrides={notebook.sharedEditor ? guestOverrides : uiOverrides}
                     acceptedImageMimeTypes={ACCEPTED_IMAGE_MIME_TYPES}
                     acceptedVideoMimeTypes={NO_VIDEO}
                 >
@@ -794,7 +747,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
             </InkControllerContext.Provider>
             </div>
             {failure ? (
-                <div role="alert" className="wf-editor-opening wf-editor-surface z-[10000]">
+                <div role="alert" className="wf-editor-opening wf-editor-surface z-[10000]" style={inline ? { position: 'absolute' } : undefined}>
                     <span>{failure}</span>
                     {['ink', 'overlay'].map(name => (
                         <button key={name} className="wf-link" onClick={async () => {
@@ -804,10 +757,10 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
                             else notebook.status({ error: 'Couldn’t download this file.' })
                         }}>{name === 'ink' ? 'Download .rm' : 'Download shapes'}</button>
                     ))}
-                    <a className="wf-link" href="/library">Back to library</a>
+                    {!inline && <a className="wf-link" href="/library">Back to library</a>}
                 </div>
             ) : pageBlocked && (
-                <div role="status" className="wf-editor-opening wf-editor-surface z-[10000]">
+                <div role="status" className="wf-editor-opening wf-editor-surface z-[10000]" style={inline ? { position: 'absolute' } : undefined}>
                     <span>Opening this page</span>
                 </div>
             )}

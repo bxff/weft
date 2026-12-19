@@ -36,5 +36,6 @@ async fn health(
     if let Some(history) = offline {
         history.report(&mut result);
     }
+    crate::timing::report(&mut result);
     Json(result)
 }

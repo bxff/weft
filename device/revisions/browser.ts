@@ -1,0 +1,525 @@
+import { IdbStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
+
+export type Save = {
+    writer: string; seq: number; commitment: string; signature: string
+    generation: number; sealer: string; seal: string; header: string; body: string; objects: string[]
+}
+export type Clock = [number, number]
+export type Sealed = {
+    save: Save
+    clock: Clock
+    objects?: ReadonlyMap<string, Uint8Array>
+    native?: Record<string, number>
+    modified?: number
+}
+export type Allocation = {
+    seed: string; seq: number; previous: Clock; authorUuid: string; native: Record<string, number>
+}
+export type Wrapper = { seal(plain: Uint8Array): Uint8Array; open(bytes: Uint8Array): Uint8Array }
+export type Receipt = Pick<Save, 'writer' | 'seq' | 'commitment' | 'signature'>
+
+type Native = Pick<Allocation, 'authorUuid' | 'native'> & { lineage: string }
+type Writer = { stream: string; seed: string; writer: string; seq: number; clock: Clock }
+type Checkpoint = { id: string; objects: string[] }
+type Write = [string, Uint8Array | null]
+const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
+const decode = (bytes: Uint8Array) => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+const scope = /^[0-9a-f]{32}$/
+const digest = /^[0-9a-f]{64}$/
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const counter = (n: number) => Number.isSafeInteger(n) && n >= 0
+const validClock = (c: Clock) => Array.isArray(c) && c.length === 2 && c.every(counter) && c[1] <= 0xffffffff
+const queue = 'v3/send/'
+const random = () => crypto.getRandomValues(new Uint8Array(32))
+
+const fields = ['lastOpened', 'lastModified', 'size', 'content', 'directory'] as const
+export type BrowserField = typeof fields[number]
+export class BrowserStorage extends IdbStorage {
+    constructor(private readonly account: string, disposable?: string) { super(account, disposable) }
+    changed: ((field: BrowserField) => void) | undefined
+
+    // Broadcast only invalidations, never dates, document identifiers, sizes
+    // or content. Each tab reads its own unlocked, account-bound storage.
+    watch(library: string, refresh: (field: BrowserField) => void) {
+        let tabs: BroadcastChannel | undefined
+        try {
+            tabs = new BroadcastChannel('weft-cards/' + this.account + '/' + library)
+            tabs.onmessage = event => { if (fields.includes(event.data)) refresh(event.data) }
+        } catch { /* Focus and periodic reconciliation still work. */ }
+        const changed = (field: BrowserField) => {
+            tabs?.postMessage(field)
+            refresh(field)
+        }
+        this.changed = changed
+        return () => {
+            if (this.changed === changed) this.changed = undefined
+            tabs?.close()
+        }
+    }
+}
+
+export function notifyBrowser(store: KeyValueStorage, field: BrowserField) {
+    if (store instanceof BrowserStorage) {
+        try { store.changed?.(field) } catch { /* A UI refresh cannot invalidate a committed edit. */ }
+    }
+}
+
+function location({ writer, seq }: Receipt) {
+    if (!digest.test(writer) || !counter(seq) || !seq) throw Error('Invalid save ID')
+    return writer + '/' + String(seq).padStart(16, '0')
+}
+
+// Retain the signed commitment independently of the local body cache. A
+// refill or key rotation cannot rewrite a previously observed logical save.
+function receipt({ commitment, signature }: Receipt) {
+    if (!digest.test(commitment) || !/^[0-9a-f]{128}$/.test(signature)) throw Error('Invalid receipt')
+    return encode([commitment, signature])
+}
+
+function proof(id: string, row: Uint8Array): Receipt {
+    const [commitment, signature] = decode(row)
+    const result = { writer: id.slice(0, 64), seq: Number(id.slice(65)), commitment, signature }
+    if (location(result) !== id || !sameBytes(receipt(result), row)) throw Error('Invalid local receipt')
+    return result
+}
+
+function checkSave(save: Save) {
+    if (!counter(save.generation) || !digest.test(save.sealer) || !/^[0-9a-f]{128}$/.test(save.seal) ||
+        typeof save.body !== 'string' || !save.body || typeof save.header !== 'string' || !save.header ||
+        !Array.isArray(save.objects) || save.objects.length > 4096 ||
+        save.objects.some((id, i) => !digest.test(id) || i > 0 && save.objects[i - 1]! >= id))
+        throw Error('Invalid sealed save')
+    return location(save)
+}
+
+/** One account-scoped store per browser profile. Unlocked clients supply
+ * the wrapping key shared by a notebook and its private draft lineage.
+ * The log engine verifies signatures and object digests before receipt. */
+export class LocalLog {
+    private readonly root: string
+    private readonly lineage: string
+    private readonly authorKey: string
+    private readonly outbox: string
+    private readonly epoch: string
+
+    constructor(private readonly store: KeyValueStorage, private readonly stream: string,
+        lineage: string | undefined, private readonly wrapper: Wrapper, private readonly owner?: string) {
+        this.lineage = lineage ?? stream
+        if (!scope.test(stream) || !scope.test(this.lineage)) throw Error('Invalid log scope')
+        if (owner !== undefined && (!digest.test(owner) || this.lineage === stream)) throw Error('Invalid branch owner')
+        this.root = 'v3/' + stream + '/'
+        this.authorKey = 'v3/native/' + this.lineage
+        this.outbox = queue + stream + '/'
+        this.epoch = this.root + 'changed'
+    }
+
+    private authorState(bytes?: Uint8Array | null): Native {
+        if (!bytes) return { lineage: this.lineage, authorUuid: crypto.randomUUID(), native: {} }
+        const state: Native = decode(this.wrapper.open(bytes))
+        if (state.lineage !== this.lineage || !uuid.test(state.authorUuid) ||
+            !state.native || typeof state.native !== 'object' || Array.isArray(state.native) ||
+            Object.entries(state.native).some(([page, clock]) => !uuid.test(page) || !counter(clock)))
+            throw Error('Invalid native reservations')
+        return state
+    }
+
+    private writerState(bytes: Uint8Array): Writer {
+        const state: Writer = decode(this.wrapper.open(bytes))
+        if (state.stream !== this.stream || !digest.test(state.seed) || !digest.test(state.writer) ||
+            !counter(state.seq) || !state.seq || !validClock(state.clock)) throw Error('Invalid local writer')
+        return state
+    }
+
+    author(): Promise<string> {
+        return this.store.update([this.authorKey], ([prior]) => {
+            const state = this.authorState(prior)
+            return { result: state.authorUuid, writes: prior ? [] : [[this.authorKey, this.wrapper.seal(encode(state))]] }
+        })
+    }
+
+    // In particular, the latest native clock must be read *inside* the same
+    // transaction as the append. Two tabs may have rendered the same basis.
+    async append<T extends Sealed>(seal: (at: Allocation) => T, active = () => true): Promise<T> {
+        const key = this.root + 'writer'
+        const date = this.root + 'modified'
+        const committed = await this.store.update([key, this.authorKey, date], ([writer, author, modified]) => {
+            if (!active()) throw Error('Writer closed')
+            const prior = writer && this.writerState(writer)
+            const state = this.authorState(author)
+            const seed = prior?.seed ?? Array.from(random(), b => b.toString(16).padStart(2, '0')).join('')
+            const seq = (prior?.seq ?? 0) + 1
+            const previous: Clock = prior?.clock ?? [0, 0]
+            if (!counter(seq)) throw Error('Writer exhausted')
+            const result = seal({ seed, seq, previous: [...previous], authorUuid: state.authorUuid, native: { ...state.native } })
+            const { save, clock, objects, native } = result
+            const id = checkSave(save)
+            if (save.seq !== seq || save.writer !== save.sealer || prior && prior.writer !== save.writer ||
+                !validClock(clock) || clock[0] < previous[0] || clock[0] === previous[0] && clock[1] <= previous[1])
+                throw Error('Invalid writer advance')
+            const sealed = this.wrapper.seal(encode({ stream: this.stream, seed, writer: save.writer, seq, clock }))
+            const writes: Write[] = [[key, sealed], [this.epoch, random()]]
+            if (result.modified !== undefined) {
+                if (!counter(result.modified)) throw Error('Invalid edit time')
+                const old = modified && Number(new TextDecoder().decode(modified))
+                if (!old || result.modified > old) writes.push([date, encode(result.modified)])
+            }
+            if (native || !author) {
+                for (const [page, end] of Object.entries(native ?? {})) {
+                    if (!uuid.test(page) || !counter(end) || end < (state.native[page] ?? 0))
+                        throw Error('Invalid native clock')
+                    state.native[page] = end
+                }
+                writes.push([this.authorKey, this.wrapper.seal(encode(state))])
+            }
+            const require = this.writeObjects(writes, new Set(save.objects), objects)
+            if (!active()) throw Error('Writer closed')
+            return { result, writes, require, insert: [
+                [this.root + 'seen/' + id, receipt(save)],
+                [this.root + 'save/' + id, encode(save)],
+                [this.outbox + id, this.marker(save)],
+            ] }
+        })
+        notifyBrowser(this.store, 'content')
+        return committed
+    }
+
+    // Never clear pending work, even after a cloned profile reused an ID.
+    async retireWriter(writer: string): Promise<void> {
+        if (!digest.test(writer)) throw Error('Invalid writer')
+        const key = this.root + 'writer'
+        const retired = this.root + 'retired/' + writer
+        const changed = await this.store.update([key], ([bytes]) => {
+            if (!bytes || this.writerState(bytes).writer !== writer) return { result: false }
+            // Pending pre-rotation saves must still be signed by the original
+            // writer, even after this profile starts a different writer.
+            return { result: true, insert: [[retired, bytes]], writes: [[key, null], [this.authorKey, null]] }
+        })
+        if (changed) await this.forgetRetired(writer)
+    }
+
+    private async forgetRetired(writer: string) {
+        const prefix = this.outbox + writer + '/', retired = this.root + 'retired/' + writer
+        if (this.store instanceof IdbStorage)
+            await this.store.removeIf(prefix, [], keys => keys.length ? [] : [retired])
+        else if (!(await this.store.keys(prefix)).length) await this.store.delete(retired)
+    }
+
+    private objectKey(id: string) {
+        if (!digest.test(id)) throw Error('Invalid object ID')
+        return this.root + 'object/' + id
+    }
+
+    object(id: string) { return this.store.get(this.objectKey(id)) }
+
+    // The caller verified this checkpoint or asset chunk before caching it.
+    // An overlapping response must never overwrite an existing local object.
+    async cache(id: string, bytes: Uint8Array) {
+        if (!bytes.length || bytes.length > 4 << 20) throw Error('Invalid local object')
+        const key = this.objectKey(id)
+        await this.store.update([key], ([prior]) => {
+            if (prior) {
+                if (!sameBytes(prior, bytes)) throw Error('Conflicting local object')
+                return { result: undefined }
+            }
+            return { result: undefined, insert: [[key, bytes]], writes: [[this.epoch, random()]] }
+        }, { evict: false })
+    }
+
+    private writeObjects(writes: Write[], needed: Set<string>, objects?: ReadonlyMap<string, Uint8Array>) {
+        if (objects) for (const [id, bytes] of objects) {
+            if (!needed.delete(id) || !bytes.length || bytes.length > 4 << 20) throw Error('Invalid local object')
+            writes.push([this.objectKey(id), bytes])
+        }
+        return [...needed].map(id => this.objectKey(id))
+    }
+
+    static async pendingStreams(store: KeyValueStorage) {
+        const streams = new Set<string>()
+        for (const key of await store.keys(queue)) {
+            const stream = key.slice(queue.length, queue.length + 32)
+            if (scope.test(stream) && key[queue.length + 32] === '/') streams.add(stream)
+        }
+        return [...streams].sort()
+    }
+
+    // The opaque owner locates a draft's notebook without opening every
+    // catalogue. It is only a hint. The current encrypted catalogue must
+    // still authorize this exact private branch before an upload.
+    private marker(save: Save) {
+        return encode(this.owner ? [save.seal, this.owner] : save.seal)
+    }
+
+    static async outboxes(store: KeyValueStorage) {
+        const main = new Set<string>(), branches = new Map<string, Set<string>>()
+        const damaged = new Set<string>()
+        await store.visit(queue, null, (key, bytes) => {
+            const stream = key.slice(0, 32)
+            // Leave an unreadable marker in place and report it to the
+            // owner. Other notebooks still need a chance to reconnect.
+            let marker: unknown
+            try { marker = decode(bytes) } catch { /* checked below */ }
+            const draft = Array.isArray(marker) ? marker : undefined
+            const seal = draft ? draft[0] : marker
+            if (!scope.test(stream) || key[32] !== '/' || typeof seal !== 'string' || !/^[0-9a-f]{128}$/.test(seal) ||
+                draft && (draft.length !== 2 || typeof draft[1] !== 'string' || !digest.test(draft[1]))) {
+                damaged.add(stream)
+                return
+            }
+            if (!draft) {
+                main.add(stream)
+                return
+            }
+            const owner: string = draft[1]
+            let drafts = branches.get(owner)
+            if (!drafts) branches.set(owner, drafts = new Set())
+            drafts.add(stream)
+        }, { compact: true })
+        return { main, branches, damaged: damaged.size }
+    }
+
+    pending() { return this.read(true) }
+    saved(held?: (proof: Receipt) => boolean) { return this.read(false, held) }
+
+    private async read(pending: boolean, held?: (proof: Receipt) => boolean) {
+        const prefix = this.root + 'save/'
+        const result: Save[] = []
+        await this.store.visit(pending ? this.outbox : prefix, pending ? prefix : null, (id, row, linked) => {
+            const data = pending ? linked : row
+            if (!data) throw Error('Missing local save')
+            const save: Save = decode(data)
+            if (checkSave(save) !== id || pending && !sameBytes(row, this.marker(save))) throw Error('Invalid local save')
+            result.push(save)
+        }, held && { known: { prefix: this.root + 'seen/', includes: (id, row) => held(proof(id, row)) } })
+        return result
+    }
+
+    // Logical commitments survive eviction. Include local pending saves so
+    // callers can verify remote coverage after subtracting the exact outbox.
+    async receipts() {
+        const result: Receipt[] = []
+        await this.store.visit(this.root + 'seen/', null, (id, row) => {
+            result.push(proof(id, row))
+        }, { compact: true })
+        return result
+    }
+
+    // Called only after the destination confirms the exact save and resources.
+    // A retry from another tab may already have removed this one marker.
+    async ack(save: Save) {
+        const id = checkSave(save)
+        const key = this.outbox + id
+        const keys = [key, this.root + 'seen/' + id, this.root + 'retired/' + save.writer]
+        const done = await this.store.update(keys, ([pending, seen, retired]) => {
+            if (!pending || !sameBytes(pending, this.marker(save)) || !sameBytes(seen!, receipt(save))) return { result: 0 }
+            return { result: retired ? 2 : 1, writes: [[key, null]] }
+        })
+        if (done === 2) await this.forgetRetired(save.writer)
+        if (done) notifyBrowser(this.store, 'size')
+        return !!done
+    }
+
+    // Rewrap only the exact, still-unaccepted packet. Never consume a new
+    // sequence, advance a native clock or acknowledge the old representation.
+    async retry<T extends Sealed>(save: Save, reseal: (seed: string) => T) {
+        const id = checkSave(save)
+        const marker = this.outbox + id, body = this.root + 'save/' + id
+        const keys = [marker, body, this.root + 'seen/' + id, this.root + 'writer', this.root + 'retired/' + save.writer]
+        return this.store.update<T | undefined>(keys, ([pending, bytes, seen, active, retired]) => {
+            if (!pending || !sameBytes(pending, this.marker(save))) return { result: undefined }
+            const stored: Save | undefined = bytes && decode(bytes)
+            if (!stored || checkSave(stored) !== id || stored.seal !== save.seal ||
+                stored.generation !== save.generation || !sameBytes(seen!, receipt(stored)) || !sameBytes(seen!, receipt(save)))
+                throw Error('Invalid pending save')
+            const source = retired ?? active
+            const writer = source && this.writerState(source)
+            if (!writer || writer.writer !== save.writer || writer.seq < save.seq) throw Error('Missing original writer')
+            const result = reseal(writer.seed)
+            const next = result.save
+            if (checkSave(next) !== id || next.sealer !== writer.writer || next.generation <= stored.generation ||
+                next.seal === stored.seal || !sameBytes(receipt(next), seen!)) throw Error('Invalid replacement save')
+            const writes: Write[] = [[body, encode(next)], [marker, this.marker(next)], [this.epoch, random()]]
+            const require = this.writeObjects(writes, new Set(next.objects), result.objects)
+            return { result, writes, require }
+        })
+    }
+
+    async receive(saves: Save[], objects?: ReadonlyMap<string, Uint8Array>,
+        { evict = true, repair }: { evict?: boolean; repair?: Uint8Array | undefined } = {}) {
+        const rows = new Map<string, Save>()
+        const declared = new Set<string>()
+        for (const save of saves) {
+            const id = checkSave(save)
+            for (const ref of save.objects) declared.add(ref)
+            const prior = rows.get(id)
+            if (prior && !sameBytes(receipt(prior), receipt(save))) throw Error('Conflicting save ID')
+            if (!prior || save.generation > prior.generation) rows.set(id, save)
+        }
+        if (objects) for (const ref of objects.keys()) if (!declared.has(ref)) throw Error('Invalid local object')
+        const keys = [...rows.keys()].flatMap(id => [
+            this.root + 'seen/' + id, this.root + 'save/' + id, this.outbox + id,
+        ])
+        if (repair) keys.push(this.holdKey)
+        const changed = await this.store.update(keys, before => {
+            if (repair && !sameBytes(repair, before.at(-1)!)) throw Error('Comparison changed')
+            const writes: Write[] = []
+            const refs = new Set<string>()
+            let index = 0
+            for (const save of rows.values()) {
+                const seen = before[index], prior = before[index + 1], sending = before[index + 2]
+                const proof = receipt(save)
+                if (seen && !sameBytes(seen, proof)) throw Error('Conflicting save ID')
+                if (!seen) writes.push([keys[index]!, proof])
+                // An older relay reply cannot displace a newer generation or
+                // replace an exact sealed retry still owed by another tab.
+                let generation = -1
+                if (prior && !sending) {
+                    try {
+                        const parsed = decode(prior)?.generation
+                        if (!counter(parsed)) throw Error('Invalid local generation')
+                        generation = parsed
+                    } catch (error) {
+                        // Only a verified replay of the very same signed
+                        // commitment may repair an unreadable cached body.
+                        if (!repair || !seen) throw error
+                    }
+                }
+                if (repair && (sending || generation > save.generation)) throw Error('A newer edit is pending')
+                if (!prior || !sending && (generation < save.generation || repair && generation === save.generation)) {
+                    writes.push([keys[index + 1]!, encode(save)])
+                    for (const id of save.objects) refs.add(id)
+                }
+                index += 3
+            }
+            // Racing tabs can verify the same download independently.
+            // Never rewrite an existing body or its objects on a duplicate.
+            if (!writes.length) return { result: false }
+            const needed = objects && new Map([...objects].filter(([id]) => refs.has(id)))
+            const require = this.writeObjects(writes, refs, needed)
+            writes.push([this.epoch, random()])
+            return { result: true, writes, require }
+        }, { evict })
+        if (changed && !repair) notifyBrowser(this.store, 'content')
+    }
+
+    private manifests(bytes: Uint8Array | null) {
+        const list: Checkpoint[] = bytes ? decode(bytes) : []
+        if (!Array.isArray(list) || list.some(row => !digest.test(row.id) || !Array.isArray(row.objects) ||
+            row.objects.length > 4096 || row.objects.some(id => id === row.id || !digest.test(id))))
+            throw Error('Invalid checkpoint index')
+        return list
+    }
+
+    async checkpoints(): Promise<string[]> {
+        return this.manifests(await this.store.get(this.root + 'checkpoints')).map(row => row.id)
+    }
+
+    get holdKey() { return this.root + 'disagreement' }
+    get repairKey() { return this.root + 'repaired' }
+    get verifierKey() { return this.root + 'verifier' }
+    get readyKey() { return this.root + 'ready' }
+
+    // Reserve the ability to record a conflict before contacting a peer.
+    // Even when IndexedDB can no longer write one byte, it can delete this
+    // marker. A verifier without its marker always needs another replay.
+    async interrupted() {
+        const [seed, ready] = await this.store.getPair(this.verifierKey, this.readyKey)
+        return !!seed && !ready
+    }
+
+    // The nonce identifies this comparison. A late reply in another tab
+    // cannot release a newer hold. The bytes themselves carry no file data.
+    async hold(expected: Uint8Array | null = null, repair?: Uint8Array | null) {
+        const token = random()
+        const keys = [this.holdKey, this.repairKey]
+        await this.store.update(keys, ([current, repaired]) => {
+            if (!sameBytes(expected, current!) || repair !== undefined && !sameBytes(repair, repaired!))
+                throw Error('Comparison changed')
+            return { result: undefined, writes: [[this.holdKey, token]] }
+        }, { evict: false }).catch(async error => {
+            if (!expected && error?.name === 'QuotaExceededError') {
+                await this.store.update([...keys, this.verifierKey], ([held, prior, verifier]) => {
+                    if (held || !verifier || repair !== undefined && !sameBytes(repair, prior!))
+                        return { result: undefined }
+                    return { result: undefined, writes: [[this.readyKey, null], [this.epoch, null]] }
+                }, { evict: false })
+                notifyBrowser(this.store, 'content')
+            }
+            throw error
+        })
+        notifyBrowser(this.store, 'content')
+        return token
+    }
+
+    async release(token: Uint8Array, current: () => boolean) {
+        return this.store.update([this.holdKey], ([prior]) => {
+            if (!prior || !sameBytes(token, prior) || !current()) return { result: false }
+            // A verified replay has already cached the original saves.
+            // Leave object cleanup to prune, which knows which are shared.
+            return { result: true, writes: [[this.holdKey, null], [this.repairKey, token], [this.readyKey, token],
+                [this.root + 'checkpoints', null], [this.epoch, random()]] }
+        }, { evict: false })
+    }
+
+    async checkpoint(id: string, data: Uint8Array, objects?: ReadonlyMap<string, Uint8Array>, repair: Uint8Array | null = null) {
+        const key = this.root + 'checkpoints'
+        if (!data.length || data.length > 4 << 20) throw Error('Invalid checkpoint manifest')
+        await this.store.update([key, this.holdKey, this.repairKey, this.verifierKey, this.readyKey], ([bytes, held, repaired, seed, ready]) => {
+            if (held || !sameBytes(repaired!, repair) || seed && !ready) return { result: undefined }
+            const prior = this.manifests(bytes!).filter(row => row.id !== id)
+            const refs = [...(objects?.keys() ?? [])].filter(ref => ref !== id).sort()
+            if (refs.length > 4096 || objects?.has(id) && !sameBytes(objects.get(id)!, data))
+                throw Error('Invalid checkpoint references')
+            const writes: Write[] = [[this.epoch, random()], [this.objectKey(id), data],
+                [key, encode([{ id, objects: refs }, ...prior])]]
+            if (objects) for (const ref of refs) {
+                const bytes = objects.get(ref)!
+                if (!bytes.length || bytes.length > 4 << 20) throw Error('Invalid checkpoint object')
+                writes.push([this.objectKey(ref), bytes])
+            }
+            return { result: undefined, writes }
+        }, { evict: false })
+    }
+
+    // Only evict a complete, reverified remote copy. Read the protection
+    // sets off the hot path, then compare the epoch in the deleting transaction.
+    async prune(confirmed: Save[], idle?: () => boolean): Promise<boolean> {
+        const current = await this.store.get(this.epoch)
+        const keep = new Set<string>()
+        const proofs = new Map(confirmed.map(save => [checkSave(save), save]))
+        const pending = new Set(await this.store.keys(this.outbox))
+        if (idle && (pending.size || !idle())) return false
+        const writes: Write[] = []
+        for (const save of await this.saved()) {
+            const id = location(save)
+            const proof = proofs.get(id)
+            const eligible = proof && !pending.has(this.outbox + id) && proof.generation >= save.generation &&
+                sameBytes(receipt(proof), receipt(save))
+            if (eligible) writes.push([this.root + 'save/' + id, null])
+            else for (const obj of save.objects) keep.add(obj)
+        }
+        for (const row of this.manifests(await this.store.get(this.root + 'checkpoints'))) {
+            keep.add(row.id)
+            for (const obj of row.objects) keep.add(obj)
+        }
+        // Includes temporary checkpoint downloads and old representations
+        // from a reseal, provided no retained record still depends on them.
+        const objects = this.root + 'object/'
+        const unreferenced = (names: string[]) => names.filter(name => !keep.has(name.slice(objects.length)))
+        // Even rewriting a small epoch can fail at quota. A deletion cannot
+        // create new dependencies. Every operation that can does change the
+        // epoch, which is compared within the deleting transaction.
+        if (this.store instanceof IdbStorage) {
+            const [seed, ready] = await this.store.getPair(this.verifierKey, this.readyKey)
+            if (seed && !ready) return false
+            return this.store.removeIf(objects, [[this.epoch, current], [this.holdKey, null],
+                [this.verifierKey, seed], [this.readyKey, ready]], names =>
+                idle && !idle() ? [] : [...writes.map(([key]) => key), ...unreferenced(names)])
+        }
+        for (const name of unreferenced(await this.store.keys(objects))) writes.push([name, null])
+        if (!writes.length) return false
+        return this.store.update([this.epoch, this.holdKey, this.verifierKey, this.readyKey], ([seen, held, seed, ready]) =>
+            !held && !(seed && !ready) && sameBytes(current, seen!)
+            ? { result: true, writes: [...writes, [this.epoch, random()]] }
+            : { result: false })
+    }
+}

@@ -4,7 +4,7 @@
 use super::*;
 
 // A pen list can contain a legacy erase spanning IDs in the root list.
-fn layer_crossings(base: &Page) -> Option<Ranges> {
+fn layer_crossings(base: &Page, projection: bool) -> Option<Ranges> {
     let spans: Ranges = base
         .items
         .iter()
@@ -35,6 +35,20 @@ fn layer_crossings(base: &Page) -> Option<Ranges> {
         let Some(start) = hit(id).filter(|&k| k != id) else {
             continue;
         };
+        // A redundant physical tombstone inside the same pen interval
+        // has the same predecessor as its implicit native clock. It does
+        // not cover a pen by a different author at the same clock.
+        let outer = base.items[&start];
+        if projection
+            && item.links.deleted == 1
+            && matches!(item.header[3], 5 | 8)
+            && item.parent == outer.parent
+            && item.value == Value::Empty
+            && item.links.left == (id.0, id.1 - 1)
+            && item.links.right == outer.links.right
+        {
+            continue;
+        }
         let Value::Group(layer) = item.value else {
             return None;
         };
@@ -83,8 +97,17 @@ pub(super) fn projection_ranges(page: &mut Page) -> Option<()> {
     if let Some(spans) = ranges(&page.items) {
         return page.distinct(spans);
     }
-    let spans = layer_crossings(page)?;
+    let spans = layer_crossings(page, true)?;
     require(!spans.is_empty())?;
+    // The temporary projection collapses the enclosing span. Keep a
+    // duplicate single tombstone connected to its surviving predecessor.
+    for (&key, item) in &mut page.items {
+        if item.links.deleted == 1 {
+            if let Some(outer) = covering(&spans, key) {
+                item.links.left = outer;
+            }
+        }
+    }
     collapse(page, &spans, page.items.len());
     page.distinct(ranges(&page.items)?)?;
     page.verify(
@@ -101,7 +124,7 @@ pub(super) fn isolate_erasures<'a>(
     (local, incoming, names): (&mut Page<'a>, &'a [u8], &Table),
     (live, current, head): (&mut Page<'a>, &'a [u8], &Table),
 ) -> Option<()> {
-    let spans = layer_crossings(base)?;
+    let spans = layer_crossings(base, false)?;
     if spans.is_empty() {
         return Some(());
     }
@@ -480,7 +503,7 @@ impl<'a> Page<'a> {
                 node.combine(base.info.as_ref(), head, table, observed)?
             } else {
                 require(base.info.is_none())?;
-                node.check_layout()?;
+                require(node.extra.is_empty())?;
                 added.push(Record::Info);
                 node.clone()
             };
@@ -711,7 +734,7 @@ impl<'a> Page<'a> {
             let kind = item.header[3];
             require(item.header[2] <= if matches!(kind, 5 | 15) { 2 } else { 1 })?;
             match item.value {
-                Value::Opaque(_) => return None,
+                Value::Opaque(..) | Value::Glyph(_) => return None,
                 Value::Image(_) | Value::Group(_) | Value::Line(..) => {
                     require(old.is_none() && head.is_none())?
                 }

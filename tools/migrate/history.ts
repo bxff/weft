@@ -31,6 +31,25 @@ export function record(files: [string, Uint8Array][]) {
     return JSON.stringify(files.map(([name, bytes]) => [name, Buffer.from(bytes).toString('base64')])) + '\n'
 }
 
+// Some v1 checkpoints repeat an already erased line across rendered parts.
+// Retain the original with the source checkpoint. The editable projection
+// may claim each native line only once, including in older versions.
+function checkSnapshot(overlay: OverlayDocument, live: Set<string>) {
+    const checked = structuredClone(overlay)
+    const seen = new Set<string>()
+    for (const shape of checked.shapes) for (const part of shape.rendered) {
+        part.items = part.items.filter(item => {
+            if (typeof item.authorUuid !== 'string' || typeof item.clock !== 'number')
+                throw Error('Invalid browser stroke reference')
+            const key = itemRefKey(item)
+            if (seen.has(key) && !live.has(key)) return false
+            seen.add(key)
+            return true
+        })
+    }
+    if (!isPageOverlay(checked)) throw Error('Invalid overlay')
+}
+
 // A v1 browser shape can outlive the lines it drew on the tablet.
 // An unrelated tablet edit must not turn that old gap into a fresh erase.
 function unbindMissing(live: Set<string>, overlay: OverlayDocument) {
@@ -97,14 +116,16 @@ export function* history(db: PageReader, address: Address, fallback?: Uint8Array
         photos.set(file, bytes)
     }
 
-    let previous: Page | undefined, lines: Set<string> | undefined
+    let previous: Page | undefined
     function save(point: Point | null, state: Page, fromTablet = false) {
         // Early v1 clients wrote tldraw's own name for a pen stroke.
         for (const shape of state.overlay.shapes)
             if (String(shape.kind) === 'draw') shape.kind = 'draw-native'
-        if (!isPageOverlay(state.overlay)) throw Error('Invalid overlay')
         const native = recoveryPage(state.rm, state.overlay.shapes.some(s => s.rendered.length))
-        lines = native.lines
+        if (!isPageOverlay(state.overlay)) checkSnapshot(state.overlay, native.lines)
+        const projection = state.overlay.shapes.length ? unbindMissing(native.lines, state.overlay) ?? state.overlay : state.overlay
+        if (!isPageOverlay(projection)) throw Error('Invalid active overlay')
+        const original = projection === state.overlay ? undefined : state.overlay
         for (const name of native.images) {
             const saved = photos.get(name)
             const bytes = fromTablet ? tabletImage?.(name) : saved
@@ -113,8 +134,8 @@ export function* history(db: PageReader, address: Address, fallback?: Uint8Array
             if (!saved) photos.set(name, bytes)
         }
         const items: [string, Uint8Array][] = [
-            ['origin/point', json({ document, page, floor, point })],
-            [page + '/ink', state.rm], [page + '/overlay', json(state.overlay)],
+            ['origin/point', json({ document, page, floor, point, overlay: original })],
+            [page + '/ink', state.rm], [page + '/overlay', json(projection)],
         ]
         // v1 retained only the latest bytes for each filename.
         if (!previous) for (const [file, bytes] of photos) items.push([page + '/' + file, bytes])
@@ -160,6 +181,4 @@ export function* history(db: PageReader, address: Address, fallback?: Uint8Array
     if (!previous || !sameBytes(previous.rm, rm) || !sameBytes(json(previous.overlay), json(overlay)))
         // A tablet photo can accompany its own page, never a historical save.
         yield save(null, { rm, overlay }, !head && !previous)
-    const repaired = lines && overlay.shapes.length > 0 && unbindMissing(lines, overlay)
-    if (repaired) yield record([[page + '/overlay', json(repaired)]])
 }

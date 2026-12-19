@@ -370,6 +370,11 @@ export function watchGuardedPageScope(onChange: () => void, signal: AbortSignal,
     watchRelayChange(onChange, signal)
     window.addEventListener('storage', onChange, { signal })
     window.addEventListener(accountSelectionChanged, onChange, { signal })
+    // A frozen tab may have missed sign-out or a different account selection.
+    const wake = () => { if (!document.hidden) onChange() }
+    window.addEventListener('pageshow', wake, { signal })
+    window.addEventListener('focus', wake, { signal })
+    document.addEventListener('visibilitychange', wake, { signal })
     const provider = clerkPublishableKey()
     const listen = (clerk: ClerkLike | null) => {
         if (!clerk || signal.aborted || clerkPublishableKey() !== provider) return

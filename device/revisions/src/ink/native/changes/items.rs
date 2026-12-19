@@ -1,0 +1,639 @@
+//! Keep original insertions separate from observed erases and from the
+//! deletions generated while resolving rival moves for native display.
+use super::*;
+use std::borrow::Cow;
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub(super) struct Detached {
+    link: Id,
+    node: Option<Id>,
+    header: Header,
+    covered: BTreeSet<Id>,
+}
+
+pub(super) fn bounded(links: &[Detached]) -> bool {
+    links.len() <= MAX_RECORDS
+        && links.iter().map(|d| d.covered.len()).sum::<usize>() <= MAX_RECORDS
+}
+
+// Concurrent links to one group in the same parent follow the 3.29
+// reader's ordering by clock, then larger author UUID in wire order.
+fn membership_rank((author, clock): Id) -> (u64, Uuid) {
+    (clock, author)
+}
+
+fn origin(item: &Item) -> Option<Key> {
+    match item.value {
+        Value::Image(p) => p.origin(),
+        Value::Line(_, _, moved) => moved,
+        _ => None,
+    }
+}
+
+// A deleted value is empty on disk. Capture any move link that the editor
+// actually saw, even if the erase reaches a different peer before the move.
+// Index the observed ranges once. Erasing a long selection must not rescan
+// the whole page for every retired pen.
+pub(super) fn witness(
+    old: &Page,
+    page: &Page,
+    table: &Table,
+    evidence: &mut Evidence,
+) -> Option<()> {
+    let mut removals = BTreeMap::new();
+    for (&key, tomb) in &page.items {
+        if tomb.value == Value::Empty && old.items.get(&key) != Some(tomb) {
+            removals.insert((tomb.parent, key.0, key.1), tomb);
+        }
+    }
+    if removals.is_empty() {
+        return Some(());
+    }
+    // A nested deletion cannot shorten an enclosing interval.
+    let mut last = None;
+    removals.retain(|&(parent, slot, _), item| {
+        if last.is_some_and(|(p, s, end)| parent == p && slot == s && end >= item.end()) {
+            return false;
+        }
+        last = Some((parent, slot, item.end()));
+        true
+    });
+    let mut detached = BTreeMap::new();
+    for (&key, item) in &old.items {
+        if !matches!(item.value, Value::Group(..)) && origin(item).is_none() {
+            continue;
+        }
+        let Some((&(parent, slot, _), &tomb)) =
+            removals.range(..=(item.parent, key.0, key.1)).next_back()
+        else {
+            continue;
+        };
+        if parent != item.parent || key.0 != slot || key.1 >= tomb.end() {
+            continue;
+        }
+        let id = resolved(key, table);
+        if let Some(first) = origin(item) {
+            evidence.winners.push((resolved(first, table), id));
+        } else if let Value::Group(node) = item.value {
+            require(tomb.links.deleted == 1 && item.erase(tomb.header) == *tomb)?;
+            let link = Detached {
+                link: id,
+                node: Some(resolved(node, table)),
+                header: item.header,
+                covered: BTreeSet::new(),
+            };
+            require(detached.insert(node, link).is_none())?;
+        }
+    }
+    coverage(page, Some(old), table, detached.into_values(), evidence)
+}
+
+// A first observation may already contain an erased group. The tombstone
+// identifies the membership, but no longer names its layer. Keep the IDs
+// present in that observation and wait for an actual live membership with
+// the same ID. Do not infer the missing layer from its name or position.
+pub(super) fn initial_layers(page: &Page, table: &Table, evidence: &mut Evidence) -> Option<()> {
+    let links = page
+        .items
+        .values()
+        .filter(|i| i.header[3] == 4 && i.links.deleted == 1)
+        .map(|i| Detached {
+            link: resolved(i.links.id, table),
+            node: None,
+            header: i.header,
+            covered: BTreeSet::new(),
+        });
+    coverage(page, None, table, links, evidence)
+}
+
+fn coverage(
+    page: &Page,
+    old: Option<&Page>,
+    table: &Table,
+    links: impl Iterator<Item = Detached>,
+    evidence: &mut Evidence,
+) -> Option<()> {
+    let mut links = links.peekable();
+    if links.peek().is_none() {
+        return Some(());
+    }
+    // An initial snapshot can contain retired links from earlier restores.
+    // Only unreachable descendants can be attributed to those deletions.
+    let mut reachable = BTreeSet::new();
+    if old.is_none() {
+        let mut groups = BTreeMap::<Key, Vec<Key>>::new();
+        for item in page.items.values() {
+            if let Value::Group(node) = item.value {
+                groups.entry(item.parent).or_default().push(node);
+            }
+        }
+        let mut visit = vec![ROOT];
+        while let Some(node) = visit.pop() {
+            if reachable.insert(node) {
+                visit.extend(groups.remove(&node).unwrap_or_default());
+            }
+        }
+    }
+    // A deletion also covers any marks in this save and child links that
+    // were removed together. Omitting old marks is not an explicit erase.
+    let covered = page
+        .items
+        .values()
+        .chain(old.into_iter().flat_map(|p| p.items.values()))
+        .filter(|item| {
+            if item.links.deleted == 0 {
+                !reachable.contains(&item.parent)
+            } else {
+                item.header[3] == 4
+            }
+        })
+        .map(|item| resolved(item.links.id, table))
+        .collect::<BTreeSet<_>>();
+    let mut budget = MAX_RECORDS;
+    for mut link in links {
+        budget = budget.checked_sub(covered.len())?;
+        link.covered.clone_from(&covered);
+        link.covered.remove(&link.link);
+        evidence.detached.push(link);
+    }
+    Some(())
+}
+
+struct Erase<'a> {
+    item: Item<'a>,
+    generated: bool,
+    implicit: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ItemsById<'a> {
+    values: BTreeMap<Key, Item<'a>>,
+    erases: Vec<Erase<'a>>,
+    generated: BTreeSet<Id>,
+    observed: BTreeSet<Id>,
+    winners: BTreeMap<Id, Id>,
+    detached: BTreeMap<Id, Detached>,
+    disputed: BTreeSet<Key>,
+}
+
+impl<'a> ItemsById<'a> {
+    fn moved(&mut self, original: Id, id: Id) -> Option<()> {
+        require(
+            original != (SYSTEM, 0) && id != (SYSTEM, 0) && original.1 < LIMIT && id.1 < LIMIT,
+        )?;
+        let winner = self.winners.entry(original).or_insert(id);
+        if rank(id) > rank(*winner) {
+            *winner = id;
+        }
+        Some(())
+    }
+
+    pub(super) fn collect(
+        &mut self,
+        page: &Page<'a>,
+        e: &Evidence,
+        table: &Table,
+        slots: &BTreeMap<Uuid, Slot>,
+    ) -> Option<()> {
+        for &(original, id) in &e.winners {
+            self.moved(original, id)?;
+        }
+        let mut generated: BTreeSet<Id> = e.generated.iter().copied().collect();
+        let mut hidden = BTreeMap::new();
+        for link in &e.detached {
+            // The native page can show only one membership per layer.
+            // Replay any other live candidates before joining real erases.
+            if generated.contains(&link.link) {
+                let (author, clock) = link.node?;
+                let node = (*slots.get(&author)?, clock);
+                require(
+                    link.header[3] == 4
+                        && link.header[0] == 0
+                        && link.covered.is_empty()
+                        && node != ROOT
+                        && node != END
+                        && clock < LIMIT
+                        && hidden.insert(link.link, (node, link.header)).is_none(),
+                )?;
+                continue;
+            }
+            let old = self
+                .detached
+                .entry(link.link)
+                .or_insert_with(|| link.clone());
+            require(
+                link.header[3] == 4
+                    && old.header[0] == link.header[0]
+                    && (old.node.is_none() || link.node.is_none() || old.node == link.node),
+            )?;
+            old.node = old.node.or(link.node);
+            old.header = old.header.max(link.header);
+            old.covered.extend(&link.covered);
+        }
+        let mut implicit: BTreeSet<Id> = e.implicit.iter().copied().collect();
+        for (&key, item) in &page.items {
+            let mut item = *item;
+            let id = resolved(key, table);
+            if let Some((node, header)) = hidden.remove(&id) {
+                require(
+                    item.value == Value::Empty
+                        && item.links.deleted == 1
+                        && item.header == header
+                        && node != item.parent
+                        && generated.remove(&id),
+                )?;
+                item.value = Value::Group(node);
+                item.links.deleted = 0;
+            }
+            if item.value == Value::Empty {
+                let generated = generated.remove(&id);
+                let implicit = implicit.remove(&id);
+                require(
+                    (!generated && !implicit) || (generated != implicit && item.links.deleted == 1),
+                )?;
+                if generated {
+                    // Generated group erases must have a matching node above.
+                    require(item.header[3] != 4)?;
+                    self.generated.insert(id);
+                }
+                self.erases.push(Erase {
+                    item,
+                    generated,
+                    implicit,
+                });
+                continue;
+            }
+            if let Some(original) = origin(&item) {
+                self.moved(resolved(original, table), id)?;
+            }
+            if let Some(old) = self.values.get_mut(&key) {
+                require(
+                    old.parent == item.parent
+                        && old.links == item.links
+                        && old.header[3] == item.header[3],
+                )?;
+                if old.value != item.value {
+                    // Only a real observed tombstone can remove a payload
+                    // dispute. An invented deletion hiding a rival move
+                    // cannot stand in for that observation.
+                    require(
+                        origin(old) == origin(&item)
+                            && matches!(
+                                (old.value, item.value),
+                                (Value::Line(..), Value::Line(..))
+                                    | (Value::Glyph(_), Value::Glyph(_))
+                                    | (Value::Image(_), Value::Image(_))
+                            ),
+                    )?;
+                    self.disputed.insert(key);
+                }
+                old.header = old.header.max(item.header);
+            } else {
+                self.values.insert(key, item);
+            }
+        }
+        require(
+            hidden.is_empty()
+                && generated.is_empty()
+                && implicit.is_empty()
+                && self.values.len() <= MAX_RECORDS,
+        )
+    }
+
+    // Partition on observed boundaries, never on the size of a clock gap.
+    // An erase covering a billion IDs and one later pen needs at most three
+    // records. Keep each known pen's actual insertion origins. If we split
+    // off a single clock without its insertion, remember that its left link
+    // is inferred so the real insertion can refine it after a checkpoint.
+    fn erase_ranges(&mut self, table: &Table, evidence: &mut Evidence) -> Option<()> {
+        if self.erases.is_empty() {
+            return Some(());
+        }
+        let mut cuts = BTreeSet::new();
+        for item in self
+            .erases
+            .iter()
+            .map(|e| &e.item)
+            .chain(self.values.values())
+        {
+            let (a, start) = item.links.id;
+            cuts.insert((item.parent, a, start));
+            cuts.insert((item.parent, a, item.end()));
+        }
+        let mut budget = MAX_RECORDS.checked_add(self.erases.len())?;
+        let mut implicit = BTreeSet::new();
+        for erased in &self.erases {
+            let (slot, first) = erased.item.links.id;
+            let mut start = first;
+            for &(_, _, end) in cuts.range(
+                (erased.item.parent, slot, first + 1)
+                    ..=(erased.item.parent, slot, erased.item.end()),
+            ) {
+                budget = budget.checked_sub(1)?;
+                let key = (slot, start);
+                let mut tomb = erased.item;
+                tomb.links.id = key;
+                tomb.links.deleted = u32::try_from(end - start).ok()?;
+                if start != first {
+                    tomb.links.left = (slot, start - 1)
+                }
+                let mut inferred = erased.implicit || erased.item.links.deleted > 1;
+                if !erased.generated {
+                    self.observed.insert(resolved(key, table));
+                }
+                if let Some(peer) = self.values.get(&key) {
+                    require(
+                        peer.parent == tomb.parent
+                            && peer.end() == end
+                            && (peer.header[3] == tomb.header[3]
+                                || peer.header[3] == 8
+                                || tomb.header[3] == 8),
+                    )?;
+                    if peer.value == Value::Empty {
+                        let peer_inferred = implicit.contains(&key) || peer.links.deleted > 1;
+                        if peer_inferred == inferred {
+                            require(peer.links == tomb.links)?;
+                        } else if !peer_inferred {
+                            tomb.links = peer.links;
+                            inferred = false;
+                        }
+                        tomb.header = peer.header.max(tomb.header);
+                    } else {
+                        require(!matches!(peer.value, Value::Opaque(..)))?;
+                        if !inferred {
+                            require(peer.erase(tomb.header) == tomb)?;
+                        }
+                        tomb = peer.erase(tomb.header);
+                        inferred = false;
+                    }
+                }
+                if inferred && tomb.links.deleted == 1 {
+                    implicit.insert(key);
+                } else {
+                    implicit.remove(&key);
+                }
+                self.values.insert(key, tomb);
+                start = end;
+            }
+        }
+        evidence.implicit = implicit.into_iter().map(|id| resolved(id, table)).collect();
+        Some(())
+    }
+
+    // A checkpoint can retain an origin after its payload disappears, but
+    // the winner must still be a real move or a covered native tombstone.
+    // Reject an invented high clock that would suppress an unrelated mark.
+    fn verify_winners(&self, table: &Table, slots: &BTreeMap<Uuid, Slot>) -> Option<()> {
+        let mut targets = BTreeSet::new();
+        for (&original, &winner) in &self.winners {
+            let key = (*slots.get(&winner.0)?, winner.1);
+            require(targets.insert(key))?;
+            let (&first, item) = self.values.range(..=key).next_back()?;
+            require(first.0 == key.0 && key.1 < item.end())?;
+            if item.value == Value::Empty {
+                require(matches!(item.header[3], 5 | 8 | 15))?;
+            } else {
+                require(resolved(origin(item)?, table) == original)?;
+            }
+        }
+        Some(())
+    }
+
+    fn resolve_layers(&mut self, table: &Table, slots: &BTreeMap<Uuid, Slot>) -> Option<()> {
+        for record in self.detached.values_mut() {
+            let key = (*slots.get(&record.link.0)?, record.link.1);
+            if let Some(item) = self.values.get(&key) {
+                let Value::Group(node) = item.value else {
+                    return None;
+                };
+                let node = resolved(node, table);
+                require(record.node.is_none_or(|id| id == node))?;
+                record.node = Some(node);
+                record.header = record.header.max(item.header);
+            }
+        }
+        Some(())
+    }
+
+    // A restore creates a new link to the same layer. If two restores
+    // compete, keep all children and show only the native winning link.
+    // An erase that saw that winner and its hidden alternatives retires
+    // all of them. An independent erase must leave the other restore live.
+    fn layer_choices(&mut self, table: &Table) -> Option<()> {
+        let mut groups = BTreeMap::<Id, BTreeMap<Id, Key>>::new();
+        for (&key, item) in &self.values {
+            if let Value::Group(node) = item.value {
+                let id = resolved(key, table);
+                if !self.detached.contains_key(&id) {
+                    groups
+                        .entry(resolved(node, table))
+                        .or_default()
+                        .insert(id, key);
+                }
+            }
+        }
+        let mut retired = BTreeSet::new();
+        for old in self.detached.values() {
+            let Some(links) = old.node.and_then(|node| groups.get(&node)) else {
+                continue;
+            };
+            for &id in &old.covered {
+                if membership_rank(id) < membership_rank(old.link) && links.contains_key(&id) {
+                    retired.insert(id);
+                }
+            }
+        }
+        for (node, links) in groups {
+            let winner = links
+                .keys()
+                .copied()
+                .filter(|id| !retired.contains(id))
+                .max_by_key(|id| membership_rank(*id));
+            if links.len() == 1 && winner.is_some() {
+                continue;
+            }
+            let mut parent = None;
+            for (link, key) in links {
+                let item = self.values.get_mut(&key)?;
+                require(
+                    item.header[0] == 0
+                        && parent
+                            .replace(item.parent)
+                            .is_none_or(|old| old == item.parent),
+                )?;
+                if winner != Some(link) {
+                    self.generated.insert(link);
+                    self.detached.insert(
+                        link,
+                        Detached {
+                            link,
+                            node: Some(node),
+                            header: item.header,
+                            covered: BTreeSet::new(),
+                        },
+                    );
+                    *item = item.erase(item.header);
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn protect_layers(&mut self, table: &Table, slots: &BTreeMap<Uuid, Slot>) -> Option<()> {
+        self.layer_choices(table)?;
+        if self.detached.is_empty() {
+            return Some(());
+        }
+        let mut children = BTreeMap::<Key, Vec<(Id, Option<Key>)>>::new();
+        let mut active = BTreeSet::new();
+        for (&key, item) in &self.values {
+            let id = resolved(key, table);
+            if item.links.deleted != 0 || self.detached.contains_key(&id) {
+                continue;
+            }
+            let child = if let Value::Group(node) = item.value {
+                active.insert(node);
+                Some(node)
+            } else {
+                None
+            };
+            children.entry(item.parent).or_default().push((id, child));
+        }
+        // An ancestor can itself be detached at the same time as a child.
+        // Decide reachability from the deepest groups up. A rescued child
+        // participates in the decision for each of its possible parents.
+        let mut parents = BTreeMap::<Key, BTreeSet<Key>>::new();
+        for (&parent, items) in &children {
+            for (_, nested) in items {
+                if let Some(node) = nested {
+                    parents.entry(*node).or_default().insert(parent);
+                }
+            }
+        }
+        // Concurrent removals each cover the descendants they observed.
+        // Reconnect the highest-ranked membership for a truly unseen child.
+        struct Removal<'a> {
+            key: Key,
+            link: Id,
+            covered: Cow<'a, BTreeSet<Id>>,
+        }
+        let mut candidates = BTreeMap::<Key, Removal>::new();
+        for record in self.detached.values() {
+            let key = (*slots.get(&record.link.0)?, record.link.1);
+            let item = self.values.get_mut(&key)?;
+            require(
+                item.links.deleted <= 1
+                    && matches!(item.header[3], 4 | 8)
+                    && item.header[0] == record.header[0]
+                    && matches!(item.value, Value::Group(_) | Value::Empty),
+            )?;
+            let Some(id) = record.node else {
+                require(item.value == Value::Empty)?;
+                continue;
+            };
+            let node = (*slots.get(&id.0)?, id.1);
+            *item = item.erase(record.header);
+            if !active.contains(&node) && !self.generated.contains(&record.link) {
+                candidates
+                    .entry(node)
+                    .and_modify(|old| {
+                        old.covered.to_mut().extend(&record.covered);
+                        if membership_rank(record.link) > membership_rank(old.link) {
+                            old.key = key;
+                            old.link = record.link;
+                        }
+                    })
+                    .or_insert(Removal {
+                        key,
+                        link: record.link,
+                        covered: Cow::Borrowed(&record.covered),
+                    });
+                parents.entry(node).or_default().insert(item.parent);
+            }
+        }
+        let mut pending = BTreeMap::<Key, usize>::new();
+        for parent in parents.values().flatten() {
+            *pending.entry(*parent).or_default() += 1;
+        }
+        let mut next = parents
+            .keys()
+            .filter(|node| !pending.contains_key(*node))
+            .copied()
+            .collect::<Vec<_>>();
+        let mut budget = MAX_RECORDS.checked_mul(2)?;
+        while let Some(node) = next.pop() {
+            if let Some(record) = candidates.remove(&node) {
+                // A mark added inside a nested group needs the ancestors
+                // too. Only consult IDs actually seen on the deleting side.
+                let mut visit = vec![node];
+                let mut seen = BTreeSet::new();
+                let mut independent = false;
+                while let Some(parent) = visit.pop() {
+                    require(seen.insert(parent))?;
+                    for &(child, nested) in children.get(&parent).into_iter().flatten() {
+                        budget = budget.checked_sub(1)?;
+                        if !record.covered.contains(&child) {
+                            independent = true;
+                            break;
+                        }
+                        if let Some(group) = nested {
+                            visit.push(group)
+                        }
+                    }
+                    if independent {
+                        break;
+                    }
+                }
+                if independent {
+                    let item = self.values.get_mut(&record.key)?;
+                    item.links.deleted = 0;
+                    item.value = Value::Group(node);
+                    children
+                        .entry(item.parent)
+                        .or_default()
+                        .push((record.link, Some(node)));
+                }
+            }
+            for parent in parents.remove(&node).unwrap_or_default() {
+                let count = pending.get_mut(&parent)?;
+                *count = count.checked_sub(1)?;
+                if *count == 0 {
+                    next.push(parent)
+                }
+            }
+        }
+        require(parents.is_empty() && candidates.is_empty())?;
+        Some(())
+    }
+
+    pub(super) fn finish(
+        mut self,
+        table: &Table,
+        slots: &BTreeMap<Uuid, Slot>,
+        evidence: &mut Evidence,
+    ) -> Option<Items<'a>> {
+        self.resolve_layers(table, slots)?;
+        self.erase_ranges(table, evidence)?;
+        require(
+            self.disputed
+                .iter()
+                .all(|&key| self.observed.contains(&resolved(key, table))),
+        )?;
+        self.verify_winners(table, slots)?;
+        for (&key, item) in &mut self.values {
+            if let Some(original) = origin(item) {
+                let id = resolved(key, table);
+                if self.winners.get(&resolved(original, table)) != Some(&id) {
+                    self.generated.insert(id);
+                    *item = item.erase(item.header);
+                }
+            }
+        }
+        self.protect_layers(table, slots)?;
+        evidence.generated = self.generated.difference(&self.observed).copied().collect();
+        evidence.winners = self.winners.into_iter().collect();
+        evidence.detached = self.detached.into_values().collect();
+        require(bounded(&evidence.detached))?;
+        Some(self.values.into_iter().collect())
+    }
+}

@@ -3,9 +3,9 @@ import { startTestRelay } from './test-relay'
 
 // Each self-hosted instance has a single account and one library.
 export const test = base.extend({
-    baseURL: async ({}, use, info) => {
+    baseURL: async ({}, use) => {
         const relay = await startTestRelay({ WEFT_PASSWORD: 'browser-fixture' },
-            { db: info.outputPath('library.db'), staticDir: 'apps/web/build' })
+            { staticDir: 'apps/web/build' })
         try { await use(relay.origin) } finally { await relay.stopAndWait() }
     },
 })

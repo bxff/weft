@@ -1,0 +1,197 @@
+//! Retry one local writer only when it has something new to try. A
+//! transfer, an editor event and periodic repair can all wake this loop.
+//! None of those notifications alone implies the failed inputs changed.
+use super::*;
+use std::sync::atomic::Ordering::Release;
+use tokio::time::Instant;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Inputs {
+    pub(super) files: Option<Files>,
+    pub(super) progress: u64,
+    indexed: Option<String>,
+    joining: bool,
+    deliver: bool,
+    pub(super) siblings: Option<Files>,
+}
+
+impl Inputs {
+    pub(super) fn read(book: &Notebook, local: Local<'_>, joining: bool) -> Self {
+        // Snapshot before the attempt. A pen save or receipt arriving during
+        // a failed replay must not be mistaken for the input that failed.
+        let progress = book.journal.lock().unwrap().progress();
+        let indexed = book
+            .indexed
+            .as_ref()
+            .and_then(|v| v.lock().unwrap().clone());
+        let files = inventory(&local.state.store, &book.document).ok();
+        Self {
+            files,
+            progress,
+            indexed,
+            joining,
+            deliver: local.deliver,
+            siblings: None,
+        }
+    }
+}
+
+pub(super) struct Failure {
+    input: Inputs,
+    retry_at: Instant,
+    backoff: Duration,
+    pub(super) kind: io::ErrorKind,
+}
+
+impl Failure {
+    pub(super) fn new(
+        previous: Option<Self>,
+        input: Inputs,
+        error: io::ErrorKind,
+        quiet: Option<Duration>,
+    ) -> Self {
+        let (first, max) = match error {
+            // An editor lock or a deferred reload can clear without a save.
+            io::ErrorKind::WouldBlock => (Duration::from_millis(250), Duration::from_secs(5)),
+            // Initial enrollment has no local files to compare yet. The
+            // shared journal invalidates this delay as soon as it advances.
+            io::ErrorKind::Unsupported => (Duration::from_secs(120), Duration::from_secs(600)),
+            // Rechecking file stamps is cheap. Reconstructing both sides of
+            // an unchanged failed install can occupy a core for seconds.
+            io::ErrorKind::Other | io::ErrorKind::InvalidData | io::ErrorKind::FileTooLarge
+                if input.files.is_some() =>
+            {
+                (Duration::from_secs(120), Duration::from_secs(600))
+            }
+            _ => (Duration::from_secs(2), Duration::from_secs(30)),
+        };
+        let backoff = quiet.unwrap_or_else(|| {
+            previous
+                .filter(|prior| prior.input == input && prior.kind == error)
+                .map_or(first, |prior| (prior.backoff * 2).clamp(first, max))
+        });
+        Self {
+            input,
+            kind: error,
+            retry_at: Instant::now() + backoff,
+            backoff,
+        }
+    }
+
+    pub(super) fn unchanged(&self, input: &Inputs) -> bool {
+        self.retry_at > Instant::now() && self.input == *input
+    }
+}
+
+#[derive(Default)]
+struct Worker {
+    pin: Option<String>,
+    failure: Option<Failure>,
+}
+
+impl Worker {
+    async fn advance(
+        &mut self,
+        book: &mut Notebook,
+        copy: Local<'_>,
+        signal: &relay::Signal,
+    ) -> io::Result<()> {
+        if signal.hidden() || self.pin.is_some() && !signal.ready() {
+            signal.recording.store(false, Release);
+            self.failure = None;
+            return Ok(());
+        }
+        let input = {
+            let _permit = relay::SCANS.acquire().await.unwrap();
+            tokio::task::block_in_place(|| Inputs::read(book, copy, self.pin.is_some()))
+        };
+        if self.failure.as_ref().is_some_and(|f| f.unchanged(&input)) {
+            return Ok(());
+        }
+        let result = async {
+            let observed = if let Some(id) = &self.pin {
+                book.join(copy, id, false).await?;
+                self.pin = None;
+                None
+            } else {
+                input.files.clone()
+            };
+            book.update_observed(copy, observed).await.map(drop)
+        }
+        .await;
+        signal.oversized.store(
+            result
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::FileTooLarge),
+            Release,
+        );
+        signal.recording.store(
+            self.pin.is_none() && result.is_ok() && !signal.hidden(),
+            Release,
+        );
+        if result.is_ok() {
+            // An offline editor can preserve an opaque file before the
+            // first exchange. It must already be visible as pending.
+            signal
+                .held
+                .store(relay::held(&book.journal.lock().unwrap()), Release);
+        }
+        self.failure = match &result {
+            Ok(_) => None,
+            Err(error) => {
+                let quiet = (error.kind() == io::ErrorKind::WouldBlock)
+                    .then(|| copy.state.store.quiet_in(&book.document))
+                    .flatten();
+                Some(Failure::new(
+                    self.failure.take(),
+                    input,
+                    error.kind(),
+                    quiet,
+                ))
+            }
+        };
+        result
+    }
+
+    async fn wait(&self, signal: &relay::Signal) {
+        // Tokio Notify keeps a permit for a wake during a failed attempt.
+        if let Some(ref retry) = self.failure {
+            let _waiting = crate::timing::DEFERRED.start();
+            let _ = tokio::time::timeout_at(retry.retry_at, signal.received.notified()).await;
+        } else {
+            signal.received.notified().await;
+        }
+    }
+}
+
+pub(super) async fn run(
+    book: &mut Notebook,
+    copy: Local<'_>,
+    pin: Option<String>,
+    signal: &relay::Signal,
+    root: Option<&relay::Signal>,
+) {
+    let mut worker = Worker { pin, failure: None };
+    loop {
+        let before = signal.report_state();
+        if let Err(error) = worker.advance(book, copy, signal).await {
+            if error.kind() != io::ErrorKind::WouldBlock {
+                let operation = if worker.pin.is_some() {
+                    "enrollment"
+                } else {
+                    "notebook"
+                };
+                eprintln!("Encrypted {operation} pending: {}", error.kind());
+            }
+        }
+        // A newly registered notebook can already have a relay receipt.
+        // Finishing its first local scan then changes status without a pull.
+        if let Some(root) = root.filter(|_| signal.report_due(before)) {
+            root.received.notify_one();
+        }
+        worker.wait(signal).await;
+    }
+}
+
+#[cfg(test)]
+mod tests;

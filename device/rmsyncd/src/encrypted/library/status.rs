@@ -263,11 +263,7 @@ impl Directory {
                 if book.stock_state != StockState::Clear {
                     paired.insert(doc);
                 }
-                if book
-                    .journal
-                    .try_lock()
-                    .is_ok_and(|log| signal.caught_up(&log))
-                {
+                if signal.sample(&book.journal) {
                     confirmed += 1;
                     continue;
                 }

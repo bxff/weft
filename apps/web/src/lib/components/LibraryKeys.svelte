@@ -1,8 +1,9 @@
 <script lang="ts">
-    import { tick } from 'svelte'
+    import { onMount, tick } from 'svelte'
     import RecoveryCode from './RecoveryCode.svelte'
+    import RotationProgress from './RotationProgress.svelte'
     import { type LibraryAccess, codeKey, newCode } from '$lib/library-access'
-    import type { Library } from '../../../../../device/revisions/client'
+    import type { Library, TransferProgress } from '../../../../../device/revisions/client'
 
     let { library, account, download, current, changed, done, reconnect, recover }: {
         library: Library
@@ -26,6 +27,29 @@
     let offerHosted = $state(false)
     let profile = $state('')
     let picker: HTMLInputElement
+    let progress = $state.raw<TransferProgress>()
+    let switching = $state(false)
+
+    onMount(() => {
+        void account.transferProgress().then(prior => {
+            if (current() && !busy && !change) progress = prior
+        }).catch(() => { error = 'Couldn’t read key change progress. Reload Settings and try again.' })
+    })
+
+    async function report(next: TransferProgress) {
+        await account.saveProgress(next)
+        progress = next
+    }
+
+    async function dismiss() {
+        if (change && !change.submitted) {
+            busy = true
+            try { await account.saveProgress() }
+            catch { error = 'Couldn’t clear key change progress. Reload Settings to continue.'; return }
+            finally { busy = false }
+        }
+        done()
+    }
 
     async function save(hosted = false) {
         if (busy) return
@@ -61,7 +85,8 @@
         try {
             code = newCode()
             const key = await codeKey(code)
-            change = await library.prepareRotation(file => account.prepare(file, 'recovery', key))
+            const prior = await account.transferProgress()
+            change = await library.prepareRotation(file => account.prepare(file, 'recovery', key), { prior, report })
         } catch (cause) {
             if (!current()) return
             if (cause instanceof Error && 'pendingDocument' in cause) error = cause.message
@@ -91,12 +116,17 @@
                 error = 'Choose the new key you just saved.'
                 return
             }
+            switching = true
             const next = await change.activate(text, saved => account.confirm(saved))
             if (!current()) return next.close()
             changed(next)
             change = undefined
             uncertain = false
             rotated = true
+            try {
+                await account.saveProgress()
+                progress = undefined
+            } catch { error = 'The key changed. Reload Settings to finish verification.' }
         } catch (cause) {
             uncertain = change?.submitted ?? false
             const status = (cause as { status?: number }).status
@@ -107,13 +137,13 @@
                 change = undefined
                 downloaded = false
             } else error = 'Couldn’t confirm the change. Keep both keys and choose the new one again.'
-        } finally { busy = false }
+        } finally { busy = switching = false }
     }
 </script>
 
 <div class="wf-library-toolbar">
     <h1 class="wf-library-heading">{change ? 'Change library key' : profile ? 'Update your tablet' : 'Recovery key'}</h1>
-    {#if !busy && !uncertain}<button class="wf-nav" onclick={done}>{change ? 'Cancel' : 'Done'}</button>{/if}
+    {#if !busy && !uncertain}<button class="wf-nav" onclick={dismiss}>{change ? 'Cancel' : 'Done'}</button>{/if}
 </div>
 
 <div class="wf-settings text-gray-7" aria-busy={busy}>
@@ -185,11 +215,14 @@
             <section>
                 <h2>Replace a lost key</h2>
                 <p>Changing the key protects future edits. You’ll need to reconnect your devices and replace your API keys. Existing copies stay readable with the old key.</p>
-                <button class="wf-link" disabled={busy} onclick={prepare}>Change library key</button>
+                <button class="wf-link" disabled={busy} onclick={prepare}>{progress ? 'Resume key change' : 'Change library key'}</button>
             </section>
         {/if}
     {/if}
     {#if busy}<p role="status">{change ? 'Checking the new key…' : 'Checking the library…'}</p>{/if}
+    {#if progress && !rotated && !profile}
+        <RotationProgress {progress} verifying={switching || uncertain} />
+    {/if}
     {#if error}<p role="alert" class="text-red">{error}</p>{/if}
     {#if waiting.length}
         <ul class="my-3 max-h-40 list-disc overflow-auto pl-5 wrap-anywhere">

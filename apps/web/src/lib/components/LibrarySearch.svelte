@@ -4,19 +4,26 @@
     import { catalogue, indexPages, searchLibrary, type Index, type Item } from '$lib/library-search'
     import { folderPath, type Card } from './LibraryDialog.svelte'
 
-    let { library, entries, cards, online, busy, visit, close, search }: {
+    let { library, entries, cards, online, busy, visit, close, search, revision }: {
         library: Library
         entries: Map<string, Item>
         cards: Card[]
         online: boolean
         busy: boolean
+        revision: number
         visit: (item: Item, page?: string) => void
         close: () => void
         search: { query: string; tag: string; kind: string; index: Index }
     } = $props()
 
     let input: HTMLInputElement
-    onMount(() => { input.focus() })
+    onMount(() => {
+        input.focus()
+        const timer = setInterval(() => {
+            if (!document.hidden && !running && !busy && !stopped) start()
+        }, 30_000)
+        return () => clearInterval(timer)
+    })
     const index = $derived(catalogue(entries, search.index))
     const matches = $derived(searchLibrary(index, search.query, search.tag, search.kind))
     const books = $derived([...entries.values()].filter(item => item.kind !== 'folder' && !item.availability))
@@ -28,17 +35,21 @@
     let running = $state(false)
     let skipped = $state(0)
     let stop: AbortController | undefined
+    let remote = false
+    let stopped = $state(false)
 
-    // Polling replaces the list even when nothing changed. Re-index only
-    // on revision changes. Network reads always require an explicit click.
+    // A page edit can leave the entire directory unchanged. Focus and
+    // storage invalidations recheck the books while this search is active.
+    // Remote checks still require an explicit click in this search.
     $effect(() => {
         void versions
         void online
-        untrack(() => start(false))
+        void revision
+        untrack(() => { if (!document.hidden) start() })
         return () => stop?.abort()
     })
 
-    function start(remote: boolean) {
+    function start() {
         const request = new AbortController()
         stop?.abort()
         stop = request
@@ -47,29 +58,54 @@
             const file = entries.get(id)
             if (!file || file.availability || file.listingRevision !== row.revision) cache.delete(id)
         }
-        running = true
+        running = !stopped
         skipped = 0
-        void scan(books, cache, remote, request.signal).finally(() => {
+        void scan(books, cache, remote && online, request.signal).finally(() => {
             if (stop === request) running = false
         })
     }
 
     async function scan(files: Item[], cache: Index, remote: boolean, signal: AbortSignal) {
+        const local = await library.browserVersions().catch(() => undefined)
+        if (signal.aborted) return
+        const prior = new Map<string, string[]>()
+        for (const [id, row] of cache) {
+            const saved = local?.get(id)
+            if (local && saved?.revision !== row.local) cache.delete(id)
+            else if (remote && !row.partial && !saved?.pending) prior.set(id, row.tips)
+        }
+        // Stop means no more content reads, but a known stale result must
+        // still disappear when another tab edits its page.
+        if (stopped) return
+        const bounded = () => AbortSignal.any([signal, AbortSignal.timeout(15_000)])
+        // A failed bulk check falls back to individual verified reads.
+        const changed = prior.size ? await library.searchChanges(prior, bounded()).catch(() => undefined) : undefined
+        if (signal.aborted) return
+        // Drop all invalidated results before a slow size or page request.
+        // Cancelling that request must not leave known stale matches behind.
+        if (changed) for (const id of changed) cache.delete(id)
+        const scan = files.filter(({ document: id }) => {
+            if (!cache.has(id)) return true
+            if (!remote || local?.get(id)?.pending) return false
+            return !prior.has(id) || !changed || changed.has(id)
+        })
+        if (!scan.length) return
         // A cold search has to authenticate the complete encrypted journal.
         // Bound transient memory and leave larger files for normal opening.
-        const sizes = remote ? await library.syncedSizes(signal).catch(() => new Map<string, number>()) : undefined
-        for (const item of files) {
+        const sizes = remote ? await library.syncedSizes(bounded()).catch(() => new Map<string, number>()) : undefined
+        for (const item of scan) {
             if (signal.aborted) return
             const id = item.document
-            if (!remote && cache.has(id)) continue
-            if (sizes && (sizes.get(id) ?? Infinity) > 64 * 1024 * 1024) {
+            const saved = local?.get(id)
+            const online = remote && !saved?.pending
+            if (online && sizes && (sizes.get(id) ?? Infinity) > 64 * 1024 * 1024) {
                 skipped++
                 continue
             }
             try {
                 const prior = cache.get(id)
-                const data = await library.searchPages(id, remote ? 'online' : 'local', signal, prior?.partial ? undefined : prior?.tips)
-                if (data && !signal.aborted) cache.set(id, indexPages(item.listingRevision, data))
+                const data = await library.searchPages(id, online ? 'online' : 'local', bounded(), prior?.partial ? undefined : prior?.tips)
+                if (data && !signal.aborted) cache.set(id, indexPages(item.listingRevision, data, saved?.revision))
             } catch { if (remote && !signal.aborted) skipped++ }
         }
     }
@@ -107,9 +143,14 @@
     <div class="mb-3 flex flex-wrap gap-x-3 text-xs text-(--library-muted)">
         <span role="status">Tags and typed text · {complete} of {books.length} synced files indexed{running ? '…' : ''}</span>
         {#if running}
-            <button class="wf-link" onclick={() => stop?.abort()}>Stop</button>
-        {:else if online}
-            <button class="wf-link" onclick={() => start(true)}>Search synced files</button>
+            <button class="wf-link" onclick={() => { stopped = true; remote = false; stop?.abort() }}>Stop</button>
+        {:else}
+            {#if stopped}
+                <button class="wf-link" onclick={() => { stopped = false; start() }}>Resume local search</button>
+            {/if}
+            {#if online}
+                <button class="wf-link" onclick={() => { stopped = false; remote = true; start() }}>Search synced files</button>
+            {/if}
         {/if}
         {#if skipped && !running}
             <span>Couldn’t refresh {skipped} {skipped === 1 ? 'file' : 'files'}. Open large files first.</span>

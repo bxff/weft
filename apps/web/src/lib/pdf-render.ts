@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import type { PDFDocumentLoadingTask, PDFPageProxy } from 'pdfjs-dist'
 
 export type PaperImage = { data: string; w: number; h: number; blank?: boolean }

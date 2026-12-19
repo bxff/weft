@@ -84,13 +84,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("Set WEFT_CACHE".into()),
     };
     if args.len() > 1
-        && args
-            .peek()
-            .is_some_and(|s| matches!(s.as_str(), "--prepare-initial" | "--publish-initial"))
+        && args.peek().is_some_and(|s| {
+            matches!(
+                s.as_str(),
+                "--prepare-initial" | "--prepare-library" | "--publish-initial"
+            )
+        })
     {
         return Err("Unexpected arguments".into());
     }
-    let preparing = args.peek().is_some_and(|s| s == "--prepare-initial");
+    let library = args.peek().is_some_and(|s| s == "--prepare-library");
+    let preparing = library || args.peek().is_some_and(|s| s == "--prepare-initial");
     let mut file = Vec::new();
     if single {
         if args
@@ -125,7 +129,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if preparing {
-        println!("{}", prepare::journal(&relay, &file, cache)?);
+        let run = if library {
+            prepare::library
+        } else {
+            prepare::journal
+        };
+        println!("{}", run(&relay, &file, cache)?);
         return Ok(());
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -168,18 +177,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.next().is_some() {
         return Err("Choose a revision or --trace".into());
     }
-    if cursor.as_deref() == Some("--trace") {
-        for row in (0..).map_while(|slot| log.trace(slot)) {
-            println!("{row}");
+    let trace = cursor.as_deref() == Some("--trace");
+    let prior = match cursor {
+        Some(version) if !trace => log.selection(&version)?,
+        _ => vec![],
+    };
+    for revision in log.versions() {
+        let (writer, seq) = log.signed_position(&revision).ok_or("Missing save")?;
+        if weft_revisions::log::includes(&prior, writer, seq) {
+            continue;
         }
-        return Ok(());
-    }
-    for revision in log.revisions_since(&book.head(), cursor)? {
-        let files = log.changed_keys(&revision)?;
-        println!(
-            "{}",
-            serde_json::json!({ "revision": revision, "files": files })
-        );
+        let row = if trace {
+            serde_json::json!({"revision":revision,"writer":writer,"seq":seq,"kind":log.kind(&revision)})
+        } else {
+            serde_json::json!({"revision":revision,"files":log.changed(&revision)?})
+        };
+        println!("{row}");
     }
     Ok(())
 }

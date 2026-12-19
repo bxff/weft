@@ -2,7 +2,7 @@
 // file, kept separately, opens the directory and each notebook it contains.
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { Action, Changes, History, Vault, read_directory, type Templates } from '../../device/target/revisions/weft_revisions.js'
+import type { Templates } from '../../device/target/revisions/weft_revisions.js'
 import { newNotebookKey } from '../../device/revisions/client'
 import { json, record } from './history'
 
@@ -103,22 +103,16 @@ async function build(key: ReturnType<typeof newNotebookKey>, cache: string, item
     for await (const item of items) entries.push(await convert(key.relay, cache, item))
     if (!entries.length) throw Error('Empty library')
     entries.sort((a, b) => a.document < b.document ? -1 : a.document > b.document ? 1 : 0)
-    const bytes = json(entries)
-    read_directory(bytes, key.library)
-    const log = new History(Vault.from_hex(key.library, key.key))
-    try {
-        const change = new Changes()
-        change.put('directory', undefined, bytes)
-        const paper = templates?.finish()
-        if (paper) change.put('templates', undefined, paper)
-        const packet = log.prepare(key.library, 'new', Action.Edit, '', change)
-        const revision = Vault.id(packet)
-        log.receive(key.library, 'new', revision, packet)
-        if (log.directory_head(revision) !== revision) throw Error('Invalid library')
-        save(join(cache, 'directory'), packet)
-        sync(dirname(cache))
-        return revision
-    } finally {
-        log.free()
-    }
+    const files: [string, Uint8Array][] = [['directory', json(entries)]]
+    const paper = templates?.finish()
+    if (paper) files.push(['templates', paper])
+    const child = Bun.spawn([bridge, '--prepare-library'], {
+        env: { WEFT_RELAY: key.relay, WEFT_CACHE: join(cache, 'directory'), WEFT_KEY_FILE: '-' },
+        stdin: new Blob([JSON.stringify(key), '\n', record(files)]), stderr: 'inherit',
+    })
+    const revision = (await new Response(child.stdout).text()).trim()
+    if (await child.exited !== 0 || !/^[a-f0-9]{64}$/.test(revision)) throw Error('Directory conversion failed')
+    sync(cache)
+    sync(dirname(cache))
+    return revision
 }

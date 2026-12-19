@@ -95,7 +95,10 @@ impl Notebook {
         deferred: bool,
     ) -> io::Result<Pins> {
         let log = self.journal.lock().unwrap();
-        let h = log.history();
+        if log.install_blocked() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let h = &*log;
         let folder = root.join(&self.document);
         let marker = format!(".weft-enroll-{writer}");
         let fresh = absent(&folder.join(&marker))?;
@@ -114,13 +117,17 @@ impl Notebook {
         } else {
             marker_pin(&folder, &marker)?
         };
+        // The directory anchor is a save commitment while the selected tip
+        // can be an inventory tag. A deferred original must cover precisely
+        // that one registered selection, with no unpublished suffix.
+        let original = h.live_range(&self.library, &tip, registered);
         if !h.live_range(&self.library, registered, &tip)
-            || h.head(writer).is_none() && !h.is_confirmed(&tip) && !(deferred && tip == registered)
+            || h.head(writer).is_none() && !h.is_confirmed(&tip) && !(deferred && original)
         {
             return Err(invalid());
         }
         verify_member(&log, registered, &self.document, self.kind.as_deref())?;
-        let first = (fresh && tip != registered).then(|| registered.to_owned());
+        let first = (fresh && !original).then(|| registered.to_owned());
         Ok(Pins {
             selected: tip,
             first,
@@ -150,6 +157,9 @@ impl Notebook {
         writer: &str,
         log: &mut Journal,
     ) -> io::Result<bool> {
+        if log.install_blocked() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let store = &local.state.store;
         let root = &store.xochitl_dir;
         let doc = &self.document;
@@ -158,7 +168,7 @@ impl Notebook {
         let marker = format!(".weft-enroll-{writer}");
         let ready = self.staged_metadata(writer);
         let read = |key| log.read(pin, key)?.ok_or_else(invalid);
-        if !log.history().live_contains(&self.library, pin) || read("document")? != doc.as_bytes() {
+        if !log.live_contains(&self.library, pin) || read("document")? != doc.as_bytes() {
             return Err(invalid());
         }
         let metadata = read("metadata")?;
@@ -186,6 +196,19 @@ impl Notebook {
             }
             return Ok(false);
         }
+        store.check_quiet(doc)?;
+        // An unfamiliar file stays encrypted and pending. It is never a
+        // native destination. A missing typed dependency, on the other
+        // hand, would present the editor with a broken or blank document.
+        if log.head(&self.library).as_deref() == Some(pin)
+            && log.pending_keys().iter().any(|key| !opaque::opaque(key))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "A native dependency is pending",
+            ));
+        }
+        keys.retain(|key| !opaque::opaque(key));
         if absent(&folder.join(&marker))? {
             check_destination(store, doc, parent)?;
         } else if !store.can_apply_parent(doc, parent) {
@@ -263,7 +286,7 @@ impl Notebook {
         let inventory = || {
             let mut files = backing_files(root, doc)?;
             add(&mut files, "metadata".into(), root.join(&ready))?;
-            scan_pages(files, root, doc)
+            scan_pages(files, store, doc)
         };
         let files = inventory()?;
         if files.len() != targets.len() {
@@ -274,9 +297,9 @@ impl Notebook {
             if path != &target {
                 return Err(invalid());
             }
-            verify_capture(log, pin, capture_file(key, path, stamp)?)?;
+            verify_capture(log, pin, root, key, path, stamp)?;
         }
-        local.fork(log, Some(pin))?;
+        local.attach(log, Some(pin))?;
         owned(&folder, &marker, pin)?;
         if !store.can_apply_parent(doc, parent) || files != inventory()? {
             return Err(invalid());
@@ -299,15 +322,22 @@ impl Notebook {
         if absent(&folder.join(&marker))? {
             return Ok(());
         }
+        if self.journal.lock().unwrap().install_blocked() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         owned(&folder, &marker, pin)?;
         if absent(&state.store.xochitl_dir.join(format!("{doc}.metadata")))? {
             return Err(invalid());
         }
         sync_directory(&state.store.xochitl_dir)?;
         if let Some(bus) = &state.dbus {
+            state.store.check_quiet(doc)?;
             let paths = [format!("{doc}.metadata"), format!("{doc}.content")];
             if !crate::dbus::trigger_reload(bus, doc, &paths).await {
-                return Err(io::Error::other("Editor reload pending"));
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Editor reload pending",
+                ));
             }
         }
         owned(&folder, &marker, pin)?;

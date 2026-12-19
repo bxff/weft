@@ -1,6 +1,4 @@
-import { execFile } from 'node:child_process'
-import { homedir } from 'node:os'
-import { promisify } from 'node:util'
+import { tabletFixture } from './v3'
 import { expect } from '@playwright/test'
 import { button, createItem, createLibrary, test } from './notebook'
 
@@ -9,38 +7,16 @@ test.use({ serviceWorkers: 'block', trace: 'off', video: 'off', screenshot: 'off
 test('the tablet report opens above Library tools without flashing the Free explanation', async ({ page, baseURL }) => {
     await createLibrary(page)
     await createItem(page, 'Journal')
-    await page.getByRole('link', { name: 'Settings' }).click()
-    await button(page, 'Add tablet').click()
-    const save = page.waitForEvent('download')
-    await button(page, 'Save tablet profile').click()
-    const file = await (await save).path()
-    await promisify(execFile)(homedir() + '/.bun/bin/bun', ['--no-env-file', '-e', `
-        import { init, Library, MemoryStorage } from './device/revisions/client'
-        import { Vault, Kind } from './device/target/revisions/weft_revisions.js'
-        await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
-        const [origin, file] = process.argv.slice(-2)
-        const { sync, directory } = await Bun.file(file).json()
-        const { token } = await (await fetch(origin + '/api/login', { method: 'POST',
-            body: JSON.stringify({ password: 'browser-fixture' }) })).json()
-        const key = JSON.stringify({ version: 2, relay: origin, library: directory.library,
-            key: directory.key, revision: directory.from })
-        const owner = await Library.recover(key, origin, async () => token, new MemoryStorage())
-        await owner.add(['', 'trash'].map(parent => ({ document: crypto.randomUUID(),
-            metadata: JSON.stringify({ type: 'CollectionType', parent, visibleName: parent ? 'Old' : 'Fieldwork' }) })))
-        owner.close()
-        const body = Vault.from_hex(directory.library, directory.key)
-            .seal(Kind.TabletStatus, Uint8Array.of(3, 0, 0, 0, 242, 0, 0, 0, 16))
-        const response = await fetch(origin + '/api/encrypted/' + directory.library + '/status', {
-            method: 'PUT', body, headers: { 'x-device-token': sync.token } })
-        if (!response.ok) throw Error('Could not send tablet status')
-    `, baseURL!, file])
+    const tablet = await tabletFixture(page, baseURL!)
+    await tablet('status')
     let release!: () => void
     const gate = new Promise<void>(resolve => { release = resolve })
     await page.route('**/api/encrypted/**', async route => {
         const req = route.request()
         const url = new URL(req.url())
+        if (url.pathname.endsWith('/events')) return route.continue()
         if (url.pathname.endsWith('/status')) await gate
-        if (url.searchParams.has('window')) {
+        if (url.pathname.endsWith('/window')) {
             const { scopes } = req.postDataJSON()
             return route.fulfill({ json: { free: true, limit: 1024 ** 3, paused: false, capacity: false,
                 status: scopes.length ? [[scopes[0], 'tablet']] : [] }, headers: { 'x-weft-window': '1' } })

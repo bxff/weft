@@ -1,0 +1,734 @@
+//! Native edits for one page lifetime. Transport retries and multiple Connect
+//! reports can contain the same operation. Its author UUID and native clock
+//! survive both changes to the slot table and checkpoint compaction.
+//!
+//! All entry points return None on an unsupported combination. Retain the
+//! signed originals and leave the installed page alone in that case.
+use super::*;
+use crate::codec::read_block;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
+
+mod items;
+mod restore;
+pub use restore::native_restore;
+pub(super) use restore::Restore;
+pub(crate) use restore::{import_snapshot, rebind_snapshot, restore_annotation};
+mod materialize;
+pub(super) use materialize::sequence_item;
+
+const RULES: u8 = 1;
+const MAX_INPUT: usize = MAX_BYTES * 8;
+const SYSTEM: Uuid = [0; 16];
+
+// These UUIDs are in native wire order, including when stored outside .rm.
+// The overlay uses textual UUID order instead. Never compare local slots.
+type Id = (Uuid, u64);
+type Move = (Id, Id);
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+struct Evidence {
+    // Record the winning move even if an erase took its last value.
+    winners: Vec<Move>,
+    // A hidden rival is a materialization decision, not a user deletion.
+    generated: Vec<Id>,
+    // Singletons cut from a compact erase may lack actual insertion links.
+    implicit: Vec<Id>,
+    // Slot numbers referenced by uninterpreted bytes cannot be changed.
+    // A nonzero slot with the zero UUID reserves a missing legacy stamp.
+    pinned: Vec<(Slot, Uuid)>,
+    // An erased membership can be reattached to protect concurrent ink.
+    detached: Vec<items::Detached>,
+    text: text::TextOrder,
+    clock: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+struct Records {
+    #[serde(with = "serde_bytes")]
+    bytes: Vec<u8>,
+    evidence: Evidence,
+}
+
+/// A set of actual v6 frames, including its own author dictionary. A delta
+/// need not contain the rest of the scene or any unchanged stroke points.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NativeChange {
+    rules: u8,
+    initial: bool,
+    records: Records,
+}
+
+impl NativeChange {
+    /// Exact source bytes are available for an initial enrollment only.
+    pub fn original(&self) -> Option<&[u8]> {
+        self.initial.then_some(self.records.bytes.as_slice())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.bytes.is_empty()
+    }
+}
+
+/// Deterministic native view plus facts that the native writer cannot encode.
+/// Keep it with the verified save coverage. A .rm alone is not a checkpoint.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NativeCheckpoint {
+    rules: u8,
+    view: Records,
+    // Independent conversions are exceptional. Keep each distinct migration
+    // branch in this case only. Otherwise combining a partial checkpoint
+    // could make a legacy drawing win or lose due to grouping alone.
+    conversions: Vec<Records>,
+}
+
+impl NativeCheckpoint {
+    pub fn page(&self) -> &[u8] {
+        &self.view.bytes
+    }
+
+    /// Domain-separated input to the caller's keyed, encrypted receipt.
+    /// Includes winners after erasure, generated tombstones and pending data.
+    pub fn normalized_hash(&self) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"weft/native-checkpoint/1")
+            .chain_update(postcard::to_allocvec(self).expect("infallible native data"))
+            .finalize()
+            .into()
+    }
+
+    /// The caller also accounts for uncommitted reservations across drafts.
+    pub fn max_clock(&self) -> u64 {
+        self.view.evidence.clock
+    }
+
+    /// Different legacy conversions can force a native drawing choice.
+    /// Surface this in History and keep the originals available for review.
+    pub fn selected_conversion(&self) -> bool {
+        if self.conversions.len() < 2 {
+            return false;
+        }
+        // A missing clock integrates into every migration. Keeping it as
+        // a separate component protects subsequent merges, but only a
+        // genuine scene choice should raise a notice in History.
+        let mut chosen = None;
+        for record in &self.conversions {
+            let Some(source) = Source::read(record, true, true) else {
+                return true;
+            };
+            let migration = source.migration;
+            if migration.id.1 != 0 {
+                if let Some(old) = chosen {
+                    if migration.combine(old) != Include::All {
+                        return true;
+                    }
+                }
+                chosen = Some(migration);
+            }
+        }
+        false
+    }
+
+    fn inputs(&self) -> Option<&[Records]> {
+        require(self.rules == RULES)?;
+        Some(if self.conversions.is_empty() {
+            std::slice::from_ref(&self.view)
+        } else {
+            &self.conversions
+        })
+    }
+}
+
+fn resolved((slot, clock): Key, table: &Table) -> Id {
+    (if slot == 0 { SYSTEM } else { table[&slot] }, clock)
+}
+
+fn rank((uuid, clock): Id) -> (u64, Reverse<Uuid>) {
+    (clock, Reverse(uuid))
+}
+
+pub(super) fn prefer(a: Key, b: Key, table: &Table) -> bool {
+    rank(resolved(a, table)) > rank(resolved(b, table))
+}
+
+// Only an unresolved disagreement at the highest native stamp blocks a
+// register. A stronger value replaces every lower assignment, including a
+// disagreement. This is independent of delivery order and lets a checkpoint
+// without obsolete value history reach the same decision as a full replay.
+#[derive(Default)]
+pub(super) struct Conflicts<K>(BTreeSet<K>);
+
+impl<K: Ord> Conflicts<K> {
+    pub(super) fn update<'a>(
+        &mut self,
+        key: K,
+        chosen: &mut Register<'a>,
+        incoming: Register<'a>,
+        table: &Table,
+    ) -> bool {
+        if incoming.stamp == chosen.stamp {
+            if incoming.value != chosen.value {
+                self.0.insert(key);
+            }
+        } else if prefer(incoming.stamp, chosen.stamp, table) {
+            self.0.remove(&key);
+            *chosen = incoming;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn resolved(&self) -> Option<()> {
+        require(self.0.is_empty())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Conversion {
+    Missing,
+    Native,
+    Independent(Id),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Migration {
+    id: Id,
+    device: bool,
+    legacy: bool,
+}
+
+impl Migration {
+    fn read(body: &mut &[u8], table: &Table) -> Option<Self> {
+        tag(body, 0x1f)?;
+        let (slot, clock) = read_id(body)?;
+        require(clock < LIMIT)?;
+        let name = if slot == 0 {
+            SYSTEM
+        } else {
+            *table.get(&slot)?
+        };
+        tag(body, 0x21)?;
+        let device = *body.split_off_first()?;
+        let legacy = if body.first() == Some(&0x31) {
+            tag(body, 0x31)?;
+            *body.split_off_first()?
+        } else {
+            0
+        };
+        require(device <= 1 && legacy <= 1)?;
+        Some(Self {
+            id: (name, clock),
+            device: device != 0,
+            legacy: legacy != 0,
+        })
+    }
+
+    fn rank(self) -> (u64, bool, Reverse<Uuid>) {
+        (self.id.1, self.device, Reverse(self.id.0))
+    }
+
+    fn conversion(self) -> Conversion {
+        match self.id.1 {
+            0 => Conversion::Missing,
+            1 if !self.legacy => Conversion::Native,
+            _ => Conversion::Independent(self.id),
+        }
+    }
+
+    fn combine(self, other: Self) -> Include {
+        if self.id.1 == 0 || other.id.1 == 0 || self.id == other.id {
+            Include::All
+        } else if self.id.1.max(other.id.1) > 1 {
+            Include::None
+        } else if self.legacy || other.legacy {
+            Include::Text
+        } else {
+            Include::All
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Include {
+    All,
+    Text,
+    None,
+}
+
+struct Source<'a> {
+    records: &'a Records,
+    names: Table,
+    migration: Migration,
+    initial: bool,
+    checkpoint: bool,
+}
+
+impl<'a> Source<'a> {
+    fn read(records: &'a Records, initial: bool, checkpoint: bool) -> Option<Self> {
+        let names = authors(&records.bytes)?;
+        let mut data = records.bytes.strip_prefix(HEADER)?;
+        let mut migration = None;
+        while !data.is_empty() {
+            let frame = read_block(&mut data)?;
+            if frame.header[3] == 0 {
+                migration = Some(Migration::read(&mut &*frame.payload, &names)?);
+            }
+            if !prelude_frame(frame.header[3], frame.header[1]) {
+                break;
+            }
+        }
+        let e = &records.evidence;
+        require(
+            e.clock < LIMIT
+                && e.winners.len() <= MAX_RECORDS
+                && e.generated.len() <= MAX_RECORDS
+                && e.implicit.len() <= MAX_RECORDS
+                && items::bounded(&e.detached)
+                && e.text.bounded()
+                && (checkpoint || (e.generated.is_empty() && e.implicit.is_empty()))
+                && e.pinned.len() <= usize::from(Slot::MAX)
+                && e.pinned.windows(2).all(|p| p[0].0 < p[1].0),
+        )?;
+        Some(Self {
+            records,
+            names,
+            migration: migration.unwrap_or_default(),
+            initial,
+            checkpoint,
+        })
+    }
+}
+
+struct Dictionary {
+    table: Table,
+    by_uuid: BTreeMap<Uuid, Slot>,
+    pinned: Vec<(Slot, Uuid)>,
+}
+
+fn combined_table(sources: &[Source]) -> Option<Dictionary> {
+    let mut fixed = Table::new();
+    let mut names = BTreeSet::new();
+    for source in sources {
+        names.extend(source.names.values().copied());
+        for &(slot, uuid) in &source.records.evidence.pinned {
+            let expected = (uuid != SYSTEM).then_some(&uuid);
+            require(
+                slot != 0
+                    && source.names.get(&slot) == expected
+                    && fixed.insert(slot, uuid).is_none_or(|old| old == uuid),
+            )?;
+        }
+    }
+    let pinned = fixed.iter().map(|(&s, &id)| (s, id)).collect();
+    let reserved = fixed
+        .iter()
+        .filter_map(|(&slot, &uuid)| (uuid == SYSTEM).then_some(slot))
+        .collect();
+    fixed.retain(|_, id| *id != SYSTEM);
+    let mut table = fixed;
+    table.insert(0, SYSTEM);
+    assign(&mut table, names, &reserved)?;
+    let by_uuid: BTreeMap<_, _> = table.iter().map(|(&s, &id)| (id, s)).collect();
+    require(by_uuid.len() == table.len())?;
+    Some(Dictionary {
+        table,
+        by_uuid,
+        pinned,
+    })
+}
+
+impl<'a> Page<'a> {
+    fn max_clock(&self, slots: &Slots) -> u64 {
+        self.items
+            .values()
+            .map(|v| v.end() - 1)
+            .chain(
+                self.text
+                    .iter()
+                    .flat_map(|t| t.spans().map(|(_, end)| end - 1)),
+            )
+            .chain(std::iter::once(slots.1.get()))
+            .max()
+            .unwrap()
+    }
+
+    pub(super) fn opaque_bytes(&self) -> bool {
+        !self.extensions.is_empty()
+            || self.opaque.iter().any(|o| matches!(o, Opaque::Raw(_)))
+            || self.items.values().any(|i| matches!(i.value, Value::Opaque(..)))
+            || self.order.iter().any(|r| matches!(r, Record::Raw(raw) if raw[4] != 0))
+            || self.layers.values().chain(self.info.iter()).any(|n| !n.extra.is_empty())
+            || self.images.iter().any(Registry::has_extra)
+            || self.text.as_ref().is_some_and(Text::has_extra)
+            || self.format.is_some_and(|(_, _, rest)| !rest.is_empty())
+            || self.opaque.iter().any(|o| matches!(o,
+                Opaque::Migration(_, _, rest) if !matches!(rest, [0x21, _] | [0x21, _, 0x31, 0..=1])))
+    }
+
+    // Only the metadata stamps of known legacy pens and photos may
+    // lack authors. Reserve those holes and preserve all bound references
+    // on the affected records. A real item ID or link must always resolve.
+    fn pin_stamps(&self, table: &Table, pins: &mut Table) -> Option<()> {
+        for (&key, &slot) in &self.unbound {
+            require(!table.contains_key(&slot))?;
+            pins.insert(slot, SYSTEM);
+            let item = self.items.get(&key)?;
+            let origin = match item.value {
+                Value::Line(_, _, id) => id,
+                Value::Image(p) => p.origin(),
+                _ => return None,
+            };
+            for (s, _) in [key, item.parent, item.links.left, item.links.right]
+                .into_iter()
+                .chain(origin)
+            {
+                if s != 0 {
+                    pins.insert(s, *table.get(&s)?);
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn valid_ranges(&self) -> Option<()> {
+        if let Some(spans) = ranges(&self.items) {
+            return self.distinct(spans);
+        }
+        // A legacy pen-list erase can span a membership in the root
+        // sequence. Validate the projected lists and write the originals.
+        scene::projection_ranges(&mut self.clone())
+    }
+
+    fn migration(&self) -> Option<&Opaque<'a>> {
+        self.opaque
+            .iter()
+            .find(|r| matches!(r, Opaque::Migration(..)))
+    }
+
+    fn raw_context(&self) -> impl Iterator<Item = &&'a [u8]> {
+        self.opaque.iter().filter_map(|o| match o {
+            Opaque::Raw(raw) => Some(raw),
+            _ => None,
+        })
+    }
+
+    fn raw_extensions(&self) -> impl Iterator<Item = (u8, &'a [u8])> + '_ {
+        self.order.iter().filter_map(|r| match r {
+            Record::Raw(raw) if raw[4] != 0 => Some((raw[7], &raw[8..8 + usize::from(raw[4])])),
+            _ => None,
+        })
+    }
+
+    fn compatible_raw(&self, old: &Self) -> bool {
+        self.raw_context().eq(old.raw_context())
+            && self.raw_extensions().eq(old.raw_extensions())
+            && self.extensions == old.extensions
+            && old.items.iter().all(|(id, item)| {
+                !matches!(item.value, Value::Opaque(..)) || self.items.get(id) == Some(item)
+            })
+    }
+
+    fn changed(&self, old: &Self, record: Record<'_>, images_changed: bool) -> bool {
+        self.extensions.get(&record) != old.extensions.get(&record)
+            || match record {
+                Record::Unknown(_) => false,
+                Record::Raw(raw) => match raw[7] {
+                    0 | 9 => false,
+                    10 => self.format != old.format,
+                    _ => false,
+                },
+                Record::Tree(id) => self.trees.get(&id) != old.trees.get(&id),
+                Record::Layer(id) => self.layers.get(&id) != old.layers.get(&id),
+                Record::Info => self.info != old.info,
+                Record::Text => self.text != old.text,
+                // A repeated registration is resolved within the complete
+                // observed file before it competes with an independent edit.
+                Record::Images(_) => images_changed,
+                Record::Item(id) => self.items.get(&id) != old.items.get(&id),
+            }
+    }
+}
+
+/// Compare a stable observation with exactly what the editor was given.
+/// Missing native records alone never prove erasure. A rewritten author
+/// table does not turn an echo into a new user edit.
+pub fn native_changes(installed: Option<&[u8]>, observed: &[u8]) -> Option<NativeChange> {
+    let names = authors(observed)?;
+    let mut table = names.clone();
+    table.insert(0, SYSTEM);
+    let previous = if let Some(data) = installed {
+        let old = authors(data)?;
+        extend_authors(&mut table, &old)?;
+        let page = Page::view(data, &Slots::new(&old, &table)?, &table)?;
+        page.source_placements()?;
+        Some((old, page))
+    } else {
+        None
+    };
+    let slots = Slots::new(&names, &table)?;
+    let page = Page::view(observed, &slots, &table)?;
+    page.source_placements()?;
+    let mut change = NativeChange {
+        rules: RULES,
+        initial: true,
+        records: Records {
+            bytes: Vec::new(),
+            evidence: Evidence::default(),
+        },
+    };
+    let evidence = &mut change.records.evidence;
+    evidence.clock = page.max_clock(&slots);
+    if let Some((old_names, old)) = previous {
+        require(page.same_unbound(&old))?;
+        if page.opaque_bytes() || old.opaque_bytes() {
+            require(
+                page.compatible_raw(&old) && old_names.iter().all(|(s, u)| names.get(s) == Some(u)),
+            )?;
+        }
+        if page.migration() == old.migration() {
+            change.initial = false;
+            let mut data = observed.strip_prefix(HEADER)?;
+            let mut bytes = HEADER.to_vec();
+            let mut any = false;
+            let images_changed = page.images != old.images;
+            let mut emitted_text = false;
+            for &record in &page.order {
+                let before = data;
+                let frame = read_block(&mut data)?;
+                if matches!(record, Record::Unknown(_)) {
+                    continue;
+                }
+                let changed = page.changed(&old, record, images_changed);
+                if !changed && !matches!(frame.header[3], 0 | 9) {
+                    continue;
+                }
+                any |= changed;
+                if matches!(record, Record::Text) && frame.extension.is_empty() {
+                    // Repeated roots integrate in physical order within this
+                    // observation. Emit their joint delta exactly once.
+                    if !emitted_text {
+                        let mut writer = Writer::default();
+                        let text = page.text.as_ref()?;
+                        match &old.text {
+                            Some(prior) => text.difference(prior).write(&mut writer),
+                            None => text.write(&mut writer),
+                        }
+                        bytes.extend(writer.data);
+                        emitted_text = true;
+                    }
+                    continue;
+                }
+                bytes.extend_from_slice(&before[..before.len() - data.len()]);
+            }
+            if any {
+                // A body author table remains opaque in the original file.
+                // Carry any genuinely new bindings it supplied in the
+                // delta's leading dictionary so the delta stands alone.
+                if page
+                    .order
+                    .iter()
+                    .any(|record| matches!(record,Record::Unknown(raw) if raw[7] == 9))
+                {
+                    let included = authors(&bytes)?;
+                    let extra = names
+                        .iter()
+                        .filter(|(s, _)| !included.contains_key(*s))
+                        .map(|(&s, &name)| (s, name))
+                        .collect();
+                    add_authors(&mut bytes, extra)?;
+                }
+                items::witness(&old, &page, &table, evidence)?;
+                if old.text.is_none() {
+                    if let Some(t) = &page.text {
+                        evidence.text.observe(t, &table);
+                    }
+                }
+                change.records.bytes = bytes;
+            } else {
+                change.records.evidence = Evidence::default();
+                return Some(change);
+            }
+        }
+    }
+    if change.initial {
+        items::initial_layers(&page, &table, evidence)?;
+        if let Some(t) = &page.text {
+            evidence.text.observe(t, &table);
+        }
+        change.records.bytes = observed.to_vec();
+    }
+    let mut fixed = Table::new();
+    if page.opaque_bytes()
+        && (change.initial || Page::view(&change.records.bytes, &slots, &table)?.opaque_bytes())
+    {
+        fixed.clone_from(&names);
+    }
+    if change.initial {
+        page.pin_stamps(&table, &mut fixed)?;
+    }
+    evidence.pinned = fixed.into_iter().collect();
+    Some(change)
+}
+
+/// Join verified changes in any delivery order, including explicit erases
+/// that precede the records they retire. Verify referenced assets before
+/// installation. None means a dependency or decoder is still needed.
+pub fn native_apply(
+    base: Option<&NativeCheckpoint>,
+    changes: &[NativeChange],
+) -> Option<NativeCheckpoint> {
+    let old = if let Some(cp) = base {
+        cp.inputs()?
+    } else {
+        &[]
+    };
+    require(changes.iter().all(|c| c.rules == RULES))?;
+    combine(
+        old.iter().map(|r| (r, true, true)).chain(
+            changes
+                .iter()
+                .filter(|c| !c.is_empty())
+                .map(|c| (&c.records, c.initial, false)),
+        ),
+    )
+}
+
+pub fn native_merge(a: &NativeCheckpoint, b: &NativeCheckpoint) -> Option<NativeCheckpoint> {
+    combine(
+        a.inputs()?
+            .iter()
+            .chain(b.inputs()?)
+            .map(|r| (r, true, true)),
+    )
+}
+
+/// Hash only facts recoverable from a native page. Use the checkpoint method
+/// when comparing two peers that have retained the original move evidence.
+pub fn native_hash(page: &[u8]) -> Option<[u8; 32]> {
+    Some(native_apply(None, &[native_changes(None, page)?])?.normalized_hash())
+}
+
+fn combine<'a>(
+    inputs: impl Iterator<Item = (&'a Records, bool, bool)>,
+) -> Option<NativeCheckpoint> {
+    let mut groups = BTreeMap::<Conversion, Vec<Source>>::new();
+    let mut budget = MAX_INPUT;
+    let mut seen = HashSet::new();
+    for (records, initial, checkpoint) in inputs {
+        if !seen.insert((records, initial, checkpoint)) {
+            continue;
+        }
+        require(seen.len() <= MAX_RECORDS)?;
+        budget = budget.checked_sub(records.bytes.len())?;
+        let source = Source::read(records, initial, checkpoint)?;
+        groups
+            .entry(source.migration.conversion())
+            .or_default()
+            .push(source);
+    }
+    let mut conversions = Vec::new();
+    for sources in groups.into_values() {
+        require(sources.iter().any(|s| s.initial))?;
+        conversions.push(materialize::join(&sources)?);
+    }
+    let view = if conversions.len() == 1 {
+        conversions.pop()?
+    } else {
+        let sources = conversions
+            .iter()
+            .map(|r| Source::read(r, true, true))
+            .collect::<Option<Vec<_>>>()?;
+        materialize::join(&sources)?
+    };
+    Some(NativeCheckpoint {
+        rules: RULES,
+        view,
+        conversions,
+    })
+}
+
+// The legacy proof path must preserve the old journal's exact bytes and
+// physical slot assignments. Route native decisions it did not implement
+// through the new engine. Never synthesize a photo link by comparing pixels.
+pub(in crate::ink) fn needs_native_pair(base: &[u8], incoming: &[u8], live: &[u8]) -> Option<bool> {
+    fn profile(bytes: &[u8], table: &Table) -> Option<(Migration, bool, bool, bool)> {
+        let mut data = bytes.strip_prefix(HEADER)?;
+        let mut migration = Migration::default();
+        let mut image = false;
+        let mut possible_move = false;
+        let mut roots = 0;
+        let mut infos = 0;
+        let mut prelude = true;
+        while !data.is_empty() {
+            let frame = read_block(&mut data)?;
+            match frame.header[3] {
+                0 if prelude => migration = Migration::read(&mut &*frame.payload, table)?,
+                14 | 15 => image = true,
+                7 => roots += 1,
+                13 => infos += 1,
+                // Only an optional ID and a fixed-width attribute can
+                // follow the pen move tag. A match needs a full parse.
+                5 => possible_move |= frame.payload.iter().rev().take(17).any(|&v| v == 0x7f),
+                _ => (),
+            }
+            prelude &= prelude_frame(frame.header[3], frame.header[1]);
+        }
+        Some((migration, image, possible_move, roots > 1 || infos > 1))
+    }
+    let a = authors(incoming)?;
+    let mut b = authors(live)?;
+    let (left, a_image, a_pen, a_repeated) = profile(incoming, &a)?;
+    let (right, b_image, b_pen, b_repeated) = profile(live, &b)?;
+    // Both editors can have already flattened a repeated source frame.
+    if a_repeated || b_repeated || left.id != right.id || profile(base, &authors(base)?)?.3 {
+        return Some(true);
+    }
+    if !(a_image || b_image || (a_pen && b_pen)) {
+        return Some(false);
+    }
+    let current = Page::view(live, &Slots::new(&b, &b)?, &b)?;
+    extend_authors(&mut b, &a)?;
+    let draft = Page::view(incoming, &Slots::new(&a, &b)?, &b)?;
+    if a_pen && b_pen {
+        let moved = |p: &Page| {
+            p.items
+                .values()
+                .filter_map(|i| match i.value {
+                    Value::Line(_, _, Some(first)) => Some(first),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        if !moved(&draft).is_disjoint(&moved(&current)) {
+            return Some(true);
+        }
+    }
+    let linked = |page: &Page| {
+        page.items
+            .values()
+            .any(|i| matches!(i.value, Value::Image(p) if p.origin().is_some()))
+    };
+    let placements = |page: &Page| {
+        page.items
+            .iter()
+            .filter_map(|(&key, item)| matches!(item.value, Value::Image(_)).then_some(key))
+            .collect::<BTreeSet<_>>()
+    };
+    let x = placements(&draft);
+    let y = placements(&current);
+    let copies = !x.is_disjoint(&y)
+        && x.iter().any(|id| !current.items.contains_key(id))
+        && y.iter().any(|id| !draft.items.contains_key(id));
+    Some(
+        linked(&draft)
+            || linked(&current)
+            || copies
+            || (!current.images.is_empty()
+                && !draft.images.is_empty()
+                && current.images != draft.images),
+    )
+}
+
+#[cfg(test)]
+mod reference;

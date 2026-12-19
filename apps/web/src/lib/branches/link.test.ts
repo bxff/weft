@@ -1,0 +1,55 @@
+import { expect, test } from 'bun:test'
+import { parseInvitation, shareUrl, verifyInvitation } from './link'
+
+const invitation = { token: 'weft_share_' + 'a'.repeat(64), stream: 'c'.repeat(32), key: 'b'.repeat(64) }
+const app = 'https://app.example.invalid'
+const configured = 'https://relay.example.invalid'
+
+test('public links contain two independent secrets only in the fragment', () => {
+    const link = new URL(shareUrl(invitation, configured, app, configured))
+    expect(parseInvitation(link.hash)).toEqual(invitation)
+    for (const invalid of ['', link.hash + '.extra', '#v2' + link.hash.slice(3), link.hash.slice(0, -1),
+        link.hash.replace(invitation.key, 'a'.repeat(64)), decodeURIComponent(link.hash).toUpperCase()]) {
+        expect(parseInvitation(invalid)).toBeUndefined()
+    }
+    link.hash = ''
+    expect(link.href).toBe(app + '/share')
+    const hosted = 'https://my-weft.example.invalid'
+    expect(new URL(shareUrl(invitation, hosted, app, configured)).origin).toBe(hosted)
+    for (const input of ['http://relay.example.invalid', hosted + '/path', hosted + '?token', 'https://u:p@relay.example.invalid']) {
+        expect(() => shareUrl(invitation, input, app, configured)).toThrow()
+    }
+})
+
+test('authorization sends no content key or cookies and verifies grant scope, role and generation', async () => {
+    let result: unknown = { stream: invitation.stream, role: 'edit', generation: 1 }
+    let received: Request | undefined
+    const server = Bun.serve({
+        hostname: '127.0.0.1', port: 0,
+        fetch(req) {
+            received = new Request(req.url, { method: req.method, headers: req.headers })
+            if (result === 'redirect') return Response.redirect(new URL('/other', req.url))
+            return result === null ? new Response(null, { status: 403 }) : Response.json(result)
+        },
+    })
+    try {
+        const check = () => verifyInvitation(server.url.origin, invitation, AbortSignal.timeout(3000))
+        expect(await check()).toEqual({ ...invitation, role: 'edit', generation: 1 })
+        expect(received!.method).toBe('GET')
+        expect(received!.url).toBe(server.url.origin + '/api/shares/access')
+        expect(received!.headers.get('authorization')).toBe('Bearer ' + invitation.token)
+        expect(received!.headers.has('cookie')).toBeFalse()
+        expect(received!.headers.has('referer')).toBeFalse()
+        expect(JSON.stringify(Array.from(received!.headers))).not.toContain(invitation.key)
+        for (const invalid of [{ stream: 'x', role: 'view', generation: 1 }, { stream: invitation.stream, role: 'owner', generation: 1 },
+            { stream: invitation.stream, role: 'view', generation: 2 }, null]) {
+            result = invalid
+            await expect(check()).rejects.toMatchObject({ status: 403 })
+        }
+        result = 'redirect'
+        await expect(check()).rejects.toThrow()
+        expect(received!.url).toBe(server.url.origin + '/api/shares/access')
+    } finally {
+        server.stop(true)
+    }
+})

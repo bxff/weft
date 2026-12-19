@@ -1,5 +1,6 @@
 //! Page framing and the native reMarkable scene format.
-const HEADER: &[u8] = b"reMarkable .lines file, version=6          ";
+use crate::codec::{read_block, read_frame, HEADER};
+
 fn require(condition: bool) -> Option<()> {
     condition.then_some(())
 }
@@ -18,23 +19,15 @@ fn field<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
 }
 
 fn block<'a>(data: &mut &'a [u8]) -> Option<(u8, u8, &'a [u8])> {
-    let size = number(data)? as usize;
-    let [0, min, version, kind] = data.split_off(..4)? else {
-        return None;
-    };
-    // Framing alone also accepts blocks from newer editors.
-    Some((
-        *kind,
-        if min <= version { *version } else { u8::MAX },
-        data.split_off(..size)?,
-    ))
+    let frame = read_block(data)?;
+    Some((frame.header[3], frame.header[2], frame.payload))
 }
 
 pub fn framed(page: &[u8]) -> bool {
     let Some(mut data) = page.strip_prefix(HEADER) else {
         return false;
     };
-    while block(&mut data).is_some() {
+    while read_frame(&mut data).is_some() {
         if data.is_empty() {
             return true;
         }
@@ -42,26 +35,34 @@ pub fn framed(page: &[u8]) -> bool {
     false
 }
 
-fn pen_payload(data: &mut &[u8], version: u8, erasers: bool) -> Option<()> {
+fn pen_payload(data: &mut &[u8], version: u8, native: bool) -> Option<()> {
     *data = data.strip_prefix(&[3, 0x14])?;
     let tool = number(data)?;
-    require(matches!(tool, 0..=5 | 7 | 12..=18 | 21 | 23) || (erasers && matches!(tool, 6 | 8)))?;
+    // The 3.29 writer can retain every legacy tool and color, including
+    // reserved values and zero-sample lines. A proven browser pen append
+    // has a narrower set and cannot contain an eraser or an empty line.
+    require(if native {
+        tool <= 24
+    } else {
+        matches!(tool, 0..=5 | 7 | 12..=18 | 21 | 23)
+    })?;
     tag(data, 0x24)?;
-    require(number(data)? <= 13)?;
+    require(number(data)? <= if native { 17 } else { 13 })?;
     tag(data, 0x38)?;
     require(f64::from_le_bytes(data.split_off(..8)?.try_into().ok()?).is_finite())?;
     tag(data, 0x44)?;
     require(f32::from_bits(number(data)?).is_finite())?;
     tag(data, 0x5c)?;
     let points = field(data)?;
+    require(native || !points.is_empty())?;
     if version == 1 {
-        require(!points.is_empty() && points.len().is_multiple_of(24))?;
+        require(points.len().is_multiple_of(24))?;
         for mut sample in points.chunks_exact(4) {
             require(f32::from_bits(number(&mut sample)?).is_finite())?;
         }
         return Some(());
     }
-    require(version == 2 && !points.is_empty() && points.len().is_multiple_of(14))?;
+    require(version >= 2 && points.len().is_multiple_of(14))?;
     for mut xy in points.chunks_exact(14) {
         require(f32::from_bits(number(&mut xy)?).is_finite())?;
         require(f32::from_bits(number(&mut xy)?).is_finite())?;
@@ -70,13 +71,18 @@ fn pen_payload(data: &mut &[u8], version: u8, erasers: bool) -> Option<()> {
 }
 
 mod native;
-pub use native::empty_page;
-pub(crate) use native::images::PhotoErases;
+pub(crate) use native::changes::{import_snapshot, rebind_snapshot, restore_annotation};
+pub use native::changes::{
+    native_apply, native_changes, native_hash, native_merge, native_restore, NativeChange,
+    NativeCheckpoint,
+};
+pub(crate) use native::guest_delta;
 #[cfg(unix)]
 pub(crate) use native::{appended_to, erased_new, extended_parent};
+pub use native::{empty_page, guest_assets, guest_ink, Portable};
 pub(crate) use native::{
-    line_changes, live_lines, merge as reconcile, merge_recording, observe_from, offline_undo,
-    retire_lines, unused_aliases, uuid_string, LineChanges, Observation, Origin, Portable,
+    line_changes, live_line_origins, live_lines, live_placements, placement_changes, retire_lines,
+    retired, uuid_string, LineChanges,
 };
 
 /// Legacy pages have no v6 image bindings. A malformed v6 page must not
@@ -102,14 +108,26 @@ pub fn merge_scene(
     observed: bool,
     verified: &[String],
 ) -> Option<Vec<u8>> {
+    if native::changes::needs_native_pair(base, incoming, live)? {
+        // In particular, an erase no longer has the move link that was
+        // present in the common ancestor. Recover it from that ancestor.
+        let records = [
+            native_changes(None, base)?,
+            native_changes(Some(base), incoming)?,
+            native_changes(Some(base), live)?,
+        ];
+        let view = native_apply(None, &records)?;
+        require(images_bound(view.page(), verified))?;
+        return Some(view.page().to_vec());
+    }
     native::merge(
         base,
         incoming,
         live,
         if observed {
-            Origin::Mirror
+            native::Origin::Mirror
         } else {
-            Origin::Writer
+            native::Origin::Writer
         },
         verified,
     )

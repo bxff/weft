@@ -118,6 +118,20 @@ test('body/body START follows the second paragraph top without adding its baseli
     expect(computeAnchorOffsets(doc, measure).get('0:11')?.dy).toBe(303.546875)
 })
 
+test('an anchor on either native clock of an astral character stays on the same wrapped line', () => {
+    const text = 'first 🦆 on this line\n' + 'second '.repeat(50)
+    const doc = sentinelDocument(ANCHOR_TEXT_END, 1, text)
+    const first = rootTextCharPositions(doc.rootTextBlock!.text)[6]!.id
+    const at = (clock: number) => {
+        const group = doc.blocks.find(b => b.type === 'treeNode' && b.anchorId)
+        if (group?.type !== 'treeNode') throw Error('Missing anchored group')
+        group.anchorId = lww(crdtId(1, 1000), crdtId(first.part1, clock))
+        return computeAnchorOffsets(RmDocument.parse(doc.serialize()), measure).get('0:11')!
+    }
+    expect(at(first.part2).dy).toBe(267.59375)
+    expect(at(first.part2 + 1)).toEqual(at(first.part2))
+})
+
 // Native vectors in the synthetic notebook export agree on the baseline of
 // the last explicit source position. A final LF is on the preceding line.
 const wrapped = `ALPHA ${'MMMM '.repeat(14)}OMEGA`

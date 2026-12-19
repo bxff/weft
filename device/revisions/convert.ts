@@ -1,0 +1,107 @@
+// Single-use reader for an old account and unsent browser edits. The
+// previous protocol is never used to edit, sign in, or send an update.
+import { ClientLog, PreviousLog } from '../target/revisions/weft_revisions.js'
+import { json, Stream, unpack, withBlobs } from './stream'
+import { readOldJournal, type OldRow } from './browser-import'
+import type { Save } from './browser'
+
+type ImportPage = {
+    rows: { id: string; branch: string; parent: string; library: string; bytes: string }[]
+    next: string | null
+    pending?: { root: string; library: string; anchor: string }[]
+}
+export type OpenOptions = {
+    generation?: number | undefined
+    convert?: boolean | undefined
+    progress?: ((state: { checked: number; total: number; phase: 'checking' | 'sending' | 'complete' }) => void) | undefined
+}
+const utf8 = new TextEncoder()
+const decode = (b: Uint8Array) => new TextDecoder('utf-8', { fatal: true }).decode(b)
+
+export function conversionKey(stream: Stream) { return 'v3/' + stream.scope + '/converted' }
+export async function alreadyConverted(stream: Stream) {
+    const mark = await stream.store.get(conversionKey(stream))
+    if (!mark) return false
+    const id = decode(stream.log.open_local('import', mark))
+    return stream.log.contains(id)
+}
+
+async function legacy(stream: Stream, input: PreviousLog) {
+    let next: string | null = null
+    const cursors = new Set<string>()
+    const pending = new Set<string>()
+    const seen = new Set<string>()
+    do {
+        const path: string = '/api/encrypted/v3/import?library=' + stream.scope +
+            (next === null ? '' : '&after=' + encodeURIComponent(next))
+        const data = await json<ImportPage>(await stream.request(path))
+        for (const item of data.pending ?? []) pending.add(item.library)
+        for (const { id, branch, parent, library, bytes } of data.rows) {
+            if (seen.has(id) || library !== stream.scope || bytes.length > (45 << 20)) throw Error('Invalid history export')
+            const sealed = Uint8Array.from(atob(bytes), c => c.charCodeAt(0))
+            input.ingest(id, sealed, branch, parent, true)
+            seen.add(id)
+        }
+        next = data.next
+        if (next !== null && (!next || cursors.has(next))) throw Error('Incomplete history export')
+        if (next) cursors.add(next)
+    } while (next)
+    return { seen, pending }
+}
+
+// Each notebook is independent. An acknowledged conversion is checked
+// against the local signed receipt, so the whole sequence is retryable.
+export async function convert(stream: Stream, relay: string, anchor: string, offline = false) {
+    const input = new PreviousLog(stream.vault)
+    try {
+        const local: OldRow[] = await readOldJournal(stream.store, relay, stream.scope,
+            (id, bytes) => input.route(id, bytes))
+        const { seen, pending } = offline ? { seen: new Set<string>(), pending: new Set<string>() } :
+            await legacy(stream, input)
+        for (const { id, sealed, branch, parent, pending: unsent } of local) {
+            if (seen.has(id)) continue
+            if (!sealed) throw Error('An earlier save must be downloaded before converting this notebook')
+            input.ingest(id, sealed, branch, parent, !unsent)
+            seen.add(id)
+        }
+        if (!seen.size) {
+            if (stream.log.contains(anchor) || pending.has(stream.scope)) return pending
+            throw Error('Missing notebook history')
+        }
+        if (offline) throw Error('Reconnect once to verify the upgrade. Unsent edits are still on this device.')
+        input.convert(stream.generation)
+        // Verify every converted edit and its resources locally before the
+        // first append. Other browsers derive the same logical commitments.
+        const check = new ClientLog(stream.vault)
+        const staged = new Map<string, Uint8Array>()
+        const uploads: Save[] = []
+        const commitments: string[] = []
+        try {
+            for (let outgoing; (outgoing = input.take());) {
+                const sealed = unpack(outgoing)
+                const { save } = sealed
+                const raw = JSON.stringify(save)
+                for (const [id, bytes] of sealed.objects ?? []) staged.set(id, bytes)
+                const refs = new Map(save.objects.map(id => {
+                    const bytes = staged.get(id)
+                    if (!bytes) throw Error('Missing resource in converted notebook')
+                    return [id, bytes]
+                }))
+                withBlobs(refs, data => check.receive(raw, data))
+                if (stream.log.eligible(raw) || !stream.confirmed(save.commitment)) {
+                    await stream.stage({ objects: refs })
+                    uploads.push(save)
+                }
+                commitments.push(save.commitment)
+            }
+            if (!check.contains(anchor) || check.held()) throw Error('Incomplete notebook history')
+        } finally { check.free() }
+        await stream.send(uploads)
+        await stream.pull()
+        if (commitments.some(id => !stream.confirmed(id)) || !stream.log.contains(anchor))
+            throw Error('One or more saves still need verification')
+        const last = commitments.at(-1)
+        if (last) await stream.store.set(conversionKey(stream), stream.log.seal_local('import', utf8.encode(last)))
+        return pending
+    } finally { input.free() }
+}

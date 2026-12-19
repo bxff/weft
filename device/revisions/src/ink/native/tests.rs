@@ -1,5 +1,6 @@
+use super::observation::observe_from;
 use super::*;
-use crate::ink::{merge_scene as merge, observe_from};
+use crate::ink::merge_scene as merge;
 
 fn page(writer: u8) -> Writer {
     let mut names = vec![[1; 16]];
@@ -153,30 +154,13 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
             let steps = reconcile_overlay(&bytes, &twice, &first).unwrap();
             let once = reconcile_overlay(&original, &twice, &initial).unwrap();
             assert_ne!(steps, once);
-            let compatible = |other: &[u8]| {
-                crate::overlay::merge_overlay(
-                    Some(&original),
-                    &twice,
-                    &twice,
-                    &twice,
-                    [Some(&initial), Some(other), Some(&once)],
-                )
-                .is_some()
-            };
-            assert!(compatible(&steps));
-            for (field, edit) in [
-                ("x", 288.041.into()),
-                ("rotation", 1e-10.into()),
-                ("poseVersion", serde_json::json!({"ts":2,"actor":"other"})),
-                ("props", serde_json::json!({"text":"other"})),
-            ] {
-                let mut edited: serde_json::Value = serde_json::from_slice(&steps).unwrap();
-                edited["shapes"][0][field] = edit;
-                assert!(
-                    !compatible(&serde_json::to_vec(&edited).unwrap()),
-                    "{field}"
-                );
-            }
+            assert_eq!(
+                crate::ink::live_line_origins(&twice).unwrap(),
+                HashMap::from([
+                    (([2; 16], 18), ([1; 16], 14)),
+                    (([2; 16], 19), ([1; 16], 15))
+                ])
+            );
             let erased = erased.write(&table, &table, 0).unwrap();
             for observed in [false, true] {
                 for (a, b) in [(&twice, &erased), (&erased, &twice)] {
@@ -290,14 +274,14 @@ fn moved_prefix_and_erased_suffix(
             ],
             || Ok(()),
         )?;
-        let mut tips = Vec::new();
+        let root = log.initial().unwrap().to_owned();
         let mut attached = false;
         for (writer, group) in writers.iter().zip(order.split('/')) {
-            log.fork_writer(writer, None)?;
+            log.attach(writer, crate::Provenance::Editor, Some(&root))?;
             let (mut translated, mut trimmed) = (false, false);
             for change in group.chars() {
                 if change == 'O' {
-                    let tip = log.history().head(writer).unwrap();
+                    let tip = log.head(writer).unwrap();
                     let mut style: Value = serde_json::from_slice(&log.read(&tip, &obj)?.unwrap())?;
                     let shape = &mut style["shapes"][0];
                     shape["opacityVersion"] = json!({"ts":2,"actor":"c"});
@@ -325,7 +309,7 @@ fn moved_prefix_and_erased_suffix(
                 };
                 log.capture(writer, [Ok((key.clone(), ink.to_vec()))], || Ok(()))?;
                 if trimmed {
-                    let tip = log.history().head(writer).unwrap();
+                    let tip = log.head(writer).unwrap();
                     let local: Value = serde_json::from_slice(&log.read(&tip, &obj)?.unwrap())?;
                     assert_eq!(
                         local["shapes"][0]["props"]["richText"]["content"][0]["content"][0]["text"],
@@ -334,25 +318,17 @@ fn moved_prefix_and_erased_suffix(
                     );
                 }
             }
-            tips.push(log.history().head(writer).unwrap());
         }
         drop(log);
-        let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
-        for tip in tips {
-            let (_, packet) = log
-                .prepare_merge(&tip)
-                .unwrap_or_else(|e| panic!("{order}: {e}"))
-                .unwrap();
-            log.append(&Vault::id(&packet), &packet)?;
-        }
-        let tip = log.history().head(&live).unwrap();
+        let log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+        let tip = log.head(&live).unwrap();
         let result = log.read(&tip, &obj)?.unwrap();
         let doc: Value = serde_json::from_slice(&result)?;
         let shape = &doc["shapes"][0];
         assert_eq!(
             shape["state"],
             if attached { "live" } else { "detached" },
-            "{order}"
+            "{order} {doc}"
         );
         assert_eq!(
             shape["props"]["richText"]["content"][0]["content"][0]["text"],
@@ -532,7 +508,6 @@ fn a_cloned_pen_needs_a_known_writer_and_unclaimed_clock() {
         scope: [7; 32],
         raw: false,
         bare: true,
-        previous: None,
     };
     for origin in [
         Origin::Writer,
@@ -541,7 +516,6 @@ fn a_cloned_pen_needs_a_known_writer_and_unclaimed_clock() {
             scope: [7; 32],
             raw: false,
             bare: false,
-            previous: None,
         },
     ] {
         assert!(super::merge(&base, &a, &b, origin, &[]).is_none());
@@ -788,7 +762,9 @@ fn text_keeps_unicode_ids_and_rejects_reuse_inside_a_run() {
     assert!(text
         .targets(HashSet::from([(3, 16), (2, 18)]), false)
         .is_some());
-    assert!(text.targets(HashSet::from([(3, 17)]), false).is_none());
+    // QString occupies two native clocks for a supplementary scalar.
+    assert!(text.targets(HashSet::from([(3, 17)]), false).is_some());
+    assert!(text.targets(HashSet::from([(3, 18)]), false).is_none());
     assert_eq!(merge(&base, &a, &merged, true, &[]).unwrap(), merged);
     assert!(merge(&base, &a, &typed(2, Some("xxx"), false), true, &[]).is_none());
     let mut ink = page(2);
@@ -878,7 +854,6 @@ fn photo_move_requires_a_proven_predecessor_and_matching_asset() {
                 scope: [1; 32],
                 raw: false,
                 bare: true,
-                previous: None,
             },
             (names, Some(&mut photos)),
             &mut Vec::new(),
@@ -1117,25 +1092,12 @@ fn a_stock_sibling_waits_for_its_image_and_merge_across_restart() -> std::io::Re
     let view = format!(r#"{{"fileType":"notebook","pages":["{id}"],"sizeInBytes":"10249"}}"#);
     let asset = format!("{id}/de000000-0000-4000-a000-000000000001.png");
     let png = photo_png();
-    let confirm = |log: &mut Journal| {
-        for id in log.ids().cloned().collect::<Vec<_>>() {
-            if !log.history().is_confirmed(&id) {
-                log.received_locally(&id)?;
-            }
-        }
-        log.save_frontier()
-    };
-    let merge = |log: &mut Journal, writer: &str| {
-        confirm(log)?;
-        let tip = log.history().head(writer).unwrap();
-        let (_, bytes) = log.prepare_merge(&tip)?.unwrap();
-        log.append(&Vault::id(&bytes), &bytes)
-    };
+    let confirm = |log: &mut Journal| log.confirm(&log.inventory());
     let observe = |log: &mut Journal, body: Vec<u8>, image: &[u8]| {
         log.capture_siblings(
             &stock,
             ["content", key.as_str()].into_iter(),
-            |_| true,
+            |k| k != asset || !image.is_empty(),
             |k| {
                 Ok(if k == "content" {
                     view.as_bytes().to_vec()
@@ -1157,50 +1119,53 @@ fn a_stock_sibling_waits_for_its_image_and_merge_across_restart() -> std::io::Re
         ],
         || Ok(()),
     )?;
-    log.fork_mirror(&stock, None)?;
+    let root = log.initial().unwrap().to_owned();
+    log.attach(&stock, crate::Provenance::Stock, Some(&root))?;
     assert_eq!(observe(&mut log, photo(), &[])?, Pending);
-    assert_eq!(log.ids().len(), 2);
+    assert_eq!(log.ids().len(), 1);
     confirm(&mut log)?;
     assert_eq!(observe(&mut log, photo(), &[])?, Captured);
-    let incoming = log.history().head(&sibling).unwrap();
+    let incoming = log.head(&sibling).unwrap();
+    let rows = log.ids().len();
     assert_eq!(observe(&mut log, photo(), &[])?, Captured);
+    assert_eq!(log.ids().len(), rows);
     confirm(&mut log)?;
     drop(log);
     let mut log = open()?;
-    assert_eq!(observe(&mut log, page(0).data, &[])?, Pending);
+    // The receipt covers the scene but the sidecar still needs its
+    // registered resource. A restart cannot make the image disposable.
     assert_eq!(observe(&mut log, photo(), &[])?, Captured);
+    assert_eq!(log.read(&incoming, &key)?, Some(photo()));
     log.capture(&stock, [Ok((asset.clone(), png.clone()))], || Ok(()))?;
-    assert_eq!(observe(&mut log, photo(), &png)?, Pending);
-    merge(&mut log, &stock)?;
+    assert_eq!(observe(&mut log, photo(), &png)?, Captured);
     confirm(&mut log)?;
-    assert!(observe(&mut log, photo(), b"changed").is_err());
+    assert_eq!(observe(&mut log, photo(), b"changed")?, Captured);
+    assert_eq!(log.read("", &asset)?, Some(png.clone()));
     let mut edited = page(2);
     edited.data = photo();
     stroke(&mut edited, (2, 16), (2, 15), 0, false);
-    assert_eq!(observe(&mut log, edited.data.clone(), &png)?, Pending);
-    merge(&mut log, &sibling)?;
-    assert_eq!(observe(&mut log, edited.data.clone(), &png)?, Pending);
-    confirm(&mut log)?;
-    assert_eq!(log.read(&incoming, &key)?, Some(photo()));
     assert_eq!(observe(&mut log, edited.data.clone(), &png)?, Captured);
-    merge(&mut log, &sibling)?;
+    assert_eq!(observe(&mut log, edited.data.clone(), &png)?, Captured);
     confirm(&mut log)?;
-    let tip = log.history().head(&live).unwrap();
+    let tip = log.head(&live).unwrap();
     let rows = log.ids().len();
     assert_eq!(observe(&mut log, edited.data, &png)?, Merged(tip.clone()));
     assert_eq!(log.ids().len(), rows);
     assert_eq!(log.read(&tip, &asset)?, Some(png));
-    assert_eq!(log.read(&tip, "content")?, Some(view.into_bytes()));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&log.read(&tip, "content")?.unwrap())?,
+        serde_json::from_str::<serde_json::Value>(&view)?
+    );
     let page = log.read(&tip, &key)?.unwrap();
     assert_eq!(crate::ink::images(&page).unwrap().len(), 1);
     assert_eq!(live_lines(&page).unwrap().len(), 1);
     Ok(())
 }
 
-#[cfg(all(unix, feature = "relay"))]
+#[cfg(unix)]
 #[test]
 fn a_restore_covers_the_middle_of_an_offline_writer_suffix() -> std::io::Result<()> {
-    use crate::{Action, Journal, Vault};
+    use crate::{Journal, Vault};
     let dir = tempfile::tempdir()?;
     let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
     let (live, stock) = ("01".repeat(16), "02".repeat(16));
@@ -1209,44 +1174,36 @@ fn a_restore_covers_the_middle_of_an_offline_writer_suffix() -> std::io::Result<
     let save = |log: &mut Journal, writer: &str, ink: &Writer| {
         log.capture(writer, [Ok((key.clone(), ink.data.clone()))], || Ok(()))
     };
-    let merge = |log: &mut Journal| {
-        let source = log.history().head(&stock).unwrap();
-        let (_, bytes) = log.prepare_merge(&source)?.unwrap();
-        log.append(&Vault::id(&bytes), &bytes)
-    };
     let mut base = page(2);
     stroke(&mut base, (2, 14), END, 0, false);
     save(&mut log, &live, &base)?;
-    let first = log.history().head(&live).unwrap();
-    log.fork_mirror(&stock, None)?;
+    let first = log.initial().unwrap().to_owned();
+    log.attach(&stock, crate::Provenance::Stock, Some(&first))?;
     let mut early = page(2);
     stroke(&mut early, (2, 14), END, 0, false);
     stroke(&mut early, (2, 15), (2, 14), 1, false);
     save(&mut log, &stock, &early)?;
     stroke(&mut base, (2, 16), (2, 14), 2, false);
     save(&mut log, &stock, &base)?;
-    merge(&mut log)?;
-    let last = log.history().head(&live).unwrap();
-    let incoming = log.history().head(&stock).unwrap();
-    assert_eq!(
-        log.history().replay(&last, &key).unwrap(),
-        log.history().replay(&incoming, &key).unwrap()
-    );
-    let changes = log.history().page_restore(&last, &first, id).unwrap();
-    let bytes = log
-        .history()
-        .prepare(live.clone(), last, Action::Restore, first, changes)
+    // The second physical save omits 15. Neither this omission nor the
+    // future reappearance proves an erase. The explicit restore covers
+    // every native record observed so far, including that middle stroke.
+    let incoming = log.read("", &key)?.unwrap();
+    assert_eq!(live_lines(&incoming).unwrap().len(), 3);
+    let changes = log
+        .log()
+        .restore(&first, id, |key| {
+            log.object(key).map_err(|_| "missing object")
+        })
         .unwrap();
-    log.append(&Vault::id(&bytes), &bytes)?;
+    log.publish("restore", changes)?;
+    log.confirm(&log.inventory())?;
     let d = log.delivery(&stock, false)?.unwrap();
     log.stage_delivery(&d)?;
     log.finish_delivery(&d, || Ok(()))?;
     stroke(&mut early, (2, 17), (2, 15), 3, false);
     save(&mut log, &stock, &early)?;
-    merge(&mut log)?;
-    let merged = log
-        .read(&log.history().head(&live).unwrap(), &key)?
-        .unwrap();
+    let merged = log.read("", &key)?.unwrap();
     let lines = live_lines(&merged).unwrap();
     assert_eq!(lines.len(), 2);
     assert!(lines.contains_key(&([2; 16], 14)));
@@ -1302,7 +1259,8 @@ fn pen_after_first_annotation_with_an_api_receipt() -> std::io::Result<()> {
     let (main, writer) = ("01".repeat(16), "02".repeat(16));
     let key = "01234567-89ab-cdef-0123-456789abcdef/ink";
     log.capture(&main, [Ok(("api/text".into(), vec![1]))], || Ok(()))?;
-    log.fork_writer(&writer, None)?;
+    let root = log.initial().unwrap().to_owned();
+    log.attach(&writer, crate::Provenance::Editor, Some(&root))?;
     let mut first = page(2);
     stroke(&mut first, (1, 14), END, 0, false);
     log.capture(
@@ -1313,7 +1271,9 @@ fn pen_after_first_annotation_with_an_api_receipt() -> std::io::Result<()> {
         ],
         || Ok(()),
     )?;
+    log.confirm(&log.inventory())?;
     let delivery = log.delivery(&writer, false)?.unwrap();
+    log.stage_delivery(&delivery)?;
     let mut other = page(2);
     stroke(&mut other, (2, 15), END, 1, false);
     assert!(log.continued_ink(&delivery, key, &other.data).is_err());
@@ -1363,11 +1323,6 @@ fn stock_copy_before_or_after_offline_undo() -> std::io::Result<()> {
             let save = |log: &mut Journal, writer: &str, ink: &Writer| {
                 log.capture(writer, [Ok((key.clone(), ink.data.clone()))], || Ok(()))
             };
-            let merge = |log: &mut Journal, branch: &str| {
-                let source = log.history().head(branch).unwrap();
-                let (_, bytes) = log.prepare_merge(&source)?.unwrap();
-                log.append(&Vault::id(&bytes), &bytes)
-            };
             let blank = copy();
             save(&mut log, &live, &blank)?;
             if overlay {
@@ -1377,53 +1332,61 @@ fn stock_copy_before_or_after_offline_undo() -> std::io::Result<()> {
                     || Ok(()),
                 )?;
             }
-            if observed {
-                log.fork_mirror(&writer, None)?;
+            let root = log.head(&live).unwrap();
+            let provenance = if observed {
+                crate::Provenance::Stock
             } else {
-                log.fork_writer(&writer, None)?;
-            }
+                crate::Provenance::Editor
+            };
+            log.attach(&writer, provenance, Some(&root))?;
+            log.attach(&stock, crate::Provenance::Stock, Some(&root))?;
             let mut early = copy();
             stroke(&mut early, (2, 14), END, 0, false);
-            save(&mut log, &writer, &early)?;
-            let mut later = copy();
-            if explicit {
-                stroke(&mut later, (2, 14), END, 0, true);
-            }
-            save(&mut log, &writer, &later)?;
-            if additional {
-                let left = if explicit { (2, 14) } else { END };
-                stroke(&mut later, (1, 16), left, 2, false);
-                save(&mut log, &writer, &later)?;
-            }
+            let write = |log: &mut Journal| -> std::io::Result<()> {
+                save(log, &writer, &early)?;
+                let mut later = copy();
+                if explicit {
+                    stroke(&mut later, (2, 14), END, 0, true);
+                }
+                save(log, &writer, &later)?;
+                if additional {
+                    let left = if explicit { (2, 14) } else { END };
+                    stroke(&mut later, (1, 16), left, 2, false);
+                    save(log, &writer, &later)?;
+                }
+                Ok(())
+            };
             if first {
-                merge(&mut log, &writer)?;
+                write(&mut log)?;
             }
-            log.fork_mirror(&stock, None)?;
-            stroke(&mut early, (2, 15), (2, 14), 1, false);
-            save(&mut log, &stock, &early)?;
-            merge(&mut log, &stock)?;
+            let mut remote = Writer {
+                data: early.data.clone(),
+                ..Default::default()
+            };
+            stroke(&mut remote, (2, 15), (2, 14), 1, false);
+            save(&mut log, &stock, &remote)?;
             if intervening {
                 let mut page = Writer {
-                    data: log
-                        .read(&log.history().head(&live).unwrap(), &key)?
-                        .unwrap(),
+                    data: log.read("", &key)?.unwrap(),
                     ..Default::default()
                 };
                 stroke(&mut page, (1, 17), (2, 15), 3, false);
                 save(&mut log, &live, &page)?;
             }
             if !first {
-                merge(&mut log, &writer)?;
+                write(&mut log)?;
             }
             drop(log);
             let log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
-            let head = log.history().head(&live).unwrap();
+            let head = log.head(&live).unwrap();
             let bytes = log.read(&head, &key)?.unwrap();
             if mixed {
                 assert!(read(&bytes).text == read(&blank.data).text);
             }
             let lines = live_lines(&bytes).unwrap();
-            assert_eq!(lines.contains_key(&([2; 16], 14)), observed);
+            // Both stock and editor omissions leave an immutable
+            // insertion intact. Only the explicit tombstone removes it.
+            assert_eq!(lines.contains_key(&([2; 16], 14)), !explicit);
             assert!(lines.contains_key(&([2; 16], 15)));
             assert_eq!(lines.contains_key(&([1; 16], 16)), additional);
             assert_eq!(lines.contains_key(&([1; 16], 17)), intervening);
@@ -1475,14 +1438,6 @@ fn offline_photo_erase_with_concurrent_ink() -> std::io::Result<()> {
     let asset = format!("{id}/de000000-0000-4000-a000-000000000001.png");
     let png = photo_png();
     let (live, writer, peer) = ("01".repeat(16), "02".repeat(16), "03".repeat(16));
-    let merge = |log: &mut Journal, branch: &str| -> std::io::Result<()> {
-        let (_, bytes) = log
-            .prepare_merge(&log.history().head(branch).unwrap())?
-            .unwrap();
-        let id = Vault::id(&bytes);
-        log.submission(&id, &bytes)?;
-        log.append(&id, &bytes)
-    };
     let overlay = format!("{id}/overlay");
     let deleted = br#"{"shapes":[],"tombstones":{"shape:a":{"ts":4,"actor":"b"}}}"#;
     let cases = [
@@ -1509,68 +1464,72 @@ fn offline_photo_erase_with_concurrent_ink() -> std::io::Result<()> {
             .chain(with_overlay.then(|| Ok((overlay.clone(), deleted.to_vec())))),
             || Ok(()),
         )?;
-        log.fork_writer(&writer, None)?;
-        log.fork_writer(&peer, None)?;
+        let root = log.initial().unwrap().to_owned();
+        log.attach(&writer, crate::Provenance::Editor, Some(&root))?;
+        log.attach(&peer, crate::Provenance::Editor, Some(&root))?;
         let new = photo();
-        log.capture(
-            &writer,
-            [
-                Ok((key.clone(), new.clone())),
-                Ok((asset.clone(), png.clone())),
-            ],
-            || Ok(()),
-        )?;
-        let table = authors(&new).unwrap();
-        let mut hidden = read(&new);
-        let orig = hidden.items[&(2, 15)];
-        if erased {
-            hidden.items.insert((2, 15), orig.erase(orig.header));
-            let bytes = hidden.write(&table, &table, 0).unwrap();
-            log.capture(&writer, [Ok((key.clone(), bytes))], || Ok(()))?;
-        }
-        let mut local = Writer {
-            data: hidden.write(&table, &table, 0).unwrap(),
-            ..Default::default()
+        let mine = |log: &mut Journal| -> std::io::Result<()> {
+            log.capture(
+                &writer,
+                [
+                    Ok((key.clone(), new.clone())),
+                    Ok((asset.clone(), png.clone())),
+                ],
+                || Ok(()),
+            )?;
+            let table = authors(&new).unwrap();
+            let mut hidden = read(&new);
+            let orig = hidden.items[&(2, 15)];
+            if erased {
+                hidden.items.insert((2, 15), orig.erase(orig.header));
+                let bytes = hidden.write(&table, &table, 0).unwrap();
+                log.capture(&writer, [Ok((key.clone(), bytes))], || Ok(()))?;
+            }
+            let mut local = Writer {
+                data: hidden.write(&table, &table, 0).unwrap(),
+                ..Default::default()
+            };
+            stroke(&mut local, (2, 16), (2, 15), 0, false);
+            log.capture(&writer, [Ok((key.clone(), local.data))], || Ok(()))
         };
-        stroke(&mut local, (2, 16), (2, 15), 0, false);
-        log.capture(&writer, [Ok((key.clone(), local.data))], || Ok(()))?;
-        let mut other = page(0);
-        if collision {
-            // The peer has a live item with the same author and clock.
-            other.data = new.clone();
-        }
-        stroke(
-            &mut other,
-            (1, 16),
-            if collision { (2, 15) } else { END },
-            5,
-            false,
-        );
-        log.capture(
-            &peer,
-            [Ok((key.clone(), other.data))]
-                .into_iter()
-                .chain(collision.then(|| Ok((asset.clone(), png.clone())))),
-            || Ok(()),
-        )?;
-        let order = if peer_first {
-            [&peer, &writer]
+        let theirs = |log: &mut Journal| -> std::io::Result<()> {
+            let mut other = page(0);
+            if collision {
+                // The peer has a live item with the same author and clock.
+                other.data = new.clone();
+            }
+            stroke(
+                &mut other,
+                (1, 16),
+                if collision { (2, 15) } else { END },
+                5,
+                false,
+            );
+            log.capture(
+                &peer,
+                [Ok((key.clone(), other.data))]
+                    .into_iter()
+                    .chain(collision.then(|| Ok((asset.clone(), png.clone())))),
+                || Ok(()),
+            )
+        };
+        if peer_first {
+            theirs(&mut log)?
         } else {
-            [&writer, &peer]
-        };
-        merge(&mut log, order[0])?;
+            mine(&mut log)?
+        }
         drop(log);
         let mut log = open()?;
-        if collision {
-            let before = log.history().head(&live);
-            assert!(merge(&mut log, order[1]).is_err());
-            assert_eq!(log.history().head(&live), before);
-            continue;
+        if peer_first {
+            mine(&mut log)?
+        } else {
+            theirs(&mut log)?
         }
-        merge(&mut log, order[1])?;
+        // A genuine duplicate observation of the original photo does
+        // not defeat its explicit erase or block independent live ink.
         drop(log);
         let log = open()?;
-        let head = log.history().head(&live).unwrap();
+        let head = log.head(&live).unwrap();
         let body = log.read(&head, &key)?.unwrap();
         let lines = live_lines(&body).unwrap();
         assert_eq!(lines.len(), 2);
@@ -1580,8 +1539,15 @@ fn offline_photo_erase_with_concurrent_ink() -> std::io::Result<()> {
         assert_eq!(read(&body).items[&(2, 15)].links.deleted, u32::from(erased));
         assert!(log.matches_entry(&head, &asset, &png));
         if with_overlay {
-            assert!(log.matches_entry(&head, &overlay, deleted));
+            let actual: serde_json::Value =
+                serde_json::from_slice(&log.read(&head, &overlay)?.unwrap())?;
+            assert_eq!(
+                actual,
+                serde_json::from_slice::<serde_json::Value>(deleted)?
+            );
         }
     }
     Ok(())
 }
+
+mod checkpoints;

@@ -5,9 +5,9 @@ mod discover;
 mod folders;
 #[cfg(any(test, target_os = "linux"))]
 mod mirror;
-mod rotation;
 mod status;
 mod templates;
+mod upgrade;
 mod window;
 use super::*;
 use crate::server::AppState;
@@ -45,6 +45,8 @@ struct OpenBook {
     cover: Arc<Mutex<Option<cover::Seen>>>,
     #[cfg(any(test, target_os = "linux"))]
     stock: Files,
+    #[cfg(any(test, target_os = "linux"))]
+    stock_failure: Option<worker::Failure>,
 }
 
 impl OpenBook {
@@ -61,6 +63,8 @@ impl OpenBook {
             cover: Arc::default(),
             #[cfg(any(test, target_os = "linux"))]
             stock: Files::new(),
+            #[cfg(any(test, target_os = "linux"))]
+            stock_failure: None,
         }
     }
 
@@ -68,12 +72,12 @@ impl OpenBook {
         let Ok(log) = self.journal.try_lock() else {
             return Ok(false);
         };
-        let h = log.history();
+        let h = &*log;
         let Some(tip) = h.head(&self.key.library) else {
             return Ok(false);
         };
         let pin = entry.indexed.as_ref().unwrap_or(&self.key.revision);
-        if tip == *pin
+        if h.live_range(&self.key.library, &tip, pin)
             || !h.live_range(&self.key.library, &self.key.revision, pin)
             || !h.is_confirmed(&tip)
         {
@@ -96,21 +100,19 @@ impl OpenBook {
         // Two renames can cancel each other between polls. Pin the second
         // one so an offline peer can't publish the intermediate title.
         // Reading oldest first keeps the file checkpoint moving forward.
-        let revisions = h
-            .file_saves_since(&tip, &from, "metadata")
-            .collect::<Vec<_>>();
+        let revisions = h.file_saves_since(&tip, &from, "metadata");
         let read = |id: &str| -> io::Result<_> {
             // A later save can repair missing or malformed metadata.
             let bytes = log.read(id, "metadata")?.unwrap_or_default();
             let meta: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
             Ok((bytes, meta))
         };
-        for &id in revisions.iter().rev() {
+        for id in revisions.iter().rev() {
             let (mut bytes, mut meta) = read(id)?;
             if Listing::read(&meta) == prior {
                 continue;
             }
-            if id != revisions[0] {
+            if id != &revisions[0] {
                 (bytes, meta) = read(&tip)?;
             }
             let Some(parent) = weft_revisions::catalogue::document_parent(&meta) else {
@@ -124,7 +126,7 @@ impl OpenBook {
                 break;
             }
             entry.metadata = String::from_utf8(bytes).map_err(|_| invalid())?;
-            entry.indexed = Some(tip);
+            entry.indexed = Some(log.latest_save("metadata").ok_or_else(invalid)?);
             return Ok(true);
         }
         self.checked = Some((pin.clone(), tip));
@@ -149,7 +151,7 @@ pub(super) struct Directory {
     retry_after: Option<String>,
     templates_due: std::time::Instant,
     covers: cover::Scan,
-    renewing: BTreeMap<String, relay::Download<io::Result<Option<rotation::Prepared>>>>,
+    renewing: BTreeMap<String, relay::Download<io::Result<Option<Book>>>>,
     dirty: bool,
     trash: [BTreeMap<String, Files>; 2],
     incomplete: [BTreeMap<String, Files>; 2],
@@ -185,7 +187,15 @@ impl Key {
         let mut dir = self.open(sync, &temp.path().canonicalize()?, &live)?;
         dir.relay.bootstrap(&dir.journal, pin).await?;
         let (head, entries) = dir.entries(pin)?;
-        if head != pin {
+        // The command carries a save commitment. The directory returns a
+        // selection tag. Require the same authenticated coverage in both
+        // directions (entries already established pin is covered by head).
+        if !dir
+            .journal
+            .lock()
+            .unwrap()
+            .live_range(&dir.library, &head, pin)
+        {
             return Err(invalid());
         }
         discover::check_import(live, &entries)
@@ -290,18 +300,36 @@ impl Directory {
             // Resume local writers before the first relay check. A book can
             // keep recording edits even while its first upload is pending.
             let mut poll = true;
-            let mut pull = self.journal.lock().unwrap().awaiting_key();
+            let mut upgrading =
+                tokio::task::block_in_place(|| self.start_upgrade(&pin, &sync, &state, &registry));
+            let mut pull = upgrading.is_some() || self.journal.lock().unwrap().awaiting_key();
             let mut last_write = std::time::Instant::now();
             loop {
                 if pull {
                     match self.relay.bootstrap(&self.journal, &pin).await {
                         Ok(()) => {
+                            // Release every provisional handle before opening
+                            // the same journal under the confirmed directory.
+                            if let Some(writers) = upgrading.take() {
+                                for task in writers.values() {
+                                    task.abort();
+                                }
+                                for (doc, task) in writers {
+                                    let _ = task.await;
+                                    registry.lock().unwrap().remove(&doc);
+                                }
+                            }
                             pull = false;
                             self.window.connected(self.relay.window_enabled());
                         }
-                        Err(e) => eprintln!("Encrypted library pull pending: {e}"),
+                        Err(e) => eprintln!("Encrypted library pull pending: {}", e.kind()),
                     }
                     signal.report(&self.journal.lock().unwrap());
+                }
+                if upgrading.is_some() {
+                    self.status.checking();
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
                 }
                 let batch = last_write.elapsed() < Duration::from_secs(1);
                 // Start offline writers before checking for an interrupted
@@ -331,7 +359,7 @@ impl Directory {
                         // A lost answer or competing addition needs a new pull.
                         pull = true;
                         if !poll || self.journal.lock().unwrap().ids().len() != 0 {
-                            eprintln!("Encrypted directory pending: {e}");
+                            eprintln!("Encrypted directory pending: {}", e.kind());
                         }
                     }
                 }
@@ -442,7 +470,7 @@ impl Directory {
                 .await
             {
                 if e.kind() != io::ErrorKind::WouldBlock {
-                    eprintln!("Encrypted paired sync pending: {e}");
+                    eprintln!("Encrypted paired sync pending: {}", e.kind());
                 }
             }
         }
@@ -511,7 +539,7 @@ impl Directory {
         let sealed = self
             .relay
             .prepare_directory(&self.journal, &head, &entries)?;
-        if self.moves.stage(&mut self.local, &Vault::id(&sealed)) {
+        if self.moves.stage(&mut self.local, sealed.id()) {
             self.dirty = true;
             self.persist_enrollment()?;
         }
@@ -524,12 +552,8 @@ impl Directory {
 
     fn entries(&self, pin: &str) -> io::Result<(String, Vec<Entry>)> {
         let journal = self.journal.lock().unwrap();
-        let head = journal.history().directory_head(pin).ok_or_else(invalid)?;
-        let bytes = journal.read(&head, "directory")?.ok_or_else(invalid)?;
-        let entries = decode(&bytes, &self.library).map_err(io::Error::other)?;
-        if let Some(pins) = &self.pins {
-            pins.check(&entries, false).map_err(io::Error::other)?;
-        }
+        let head = journal.directory_head(pin).ok_or_else(invalid)?;
+        let entries = self.decode_entries(&journal, &head)?;
         // A rename may change metadata. It may never substitute the keys of
         // an enrolled writer or reuse a book's scope for another document.
         let mut remaining = self.opened.len() + self.reopening.len();
@@ -555,6 +579,15 @@ impl Directory {
             return Err(invalid());
         }
         Ok((head, entries))
+    }
+
+    fn decode_entries(&self, journal: &Journal, head: &str) -> io::Result<Vec<Entry>> {
+        let bytes = journal.read(head, "directory")?.ok_or_else(invalid)?;
+        let entries = decode(&bytes, &self.library).map_err(io::Error::other)?;
+        if let Some(pins) = &self.pins {
+            pins.check(&entries, false).map_err(io::Error::other)?;
+        }
+        Ok(entries)
     }
 
     // The two native stores must never write each other's private archives.
@@ -584,7 +617,7 @@ impl Directory {
         let Some(history) = self.local_history(kind, writer, doc, changed)? else {
             return Ok(false);
         };
-        archive_files(history, &files, || verify(&files))?;
+        archive_files(history, &store.xochitl_dir, &files, || verify(&files))?;
         let saved = if incomplete {
             &mut self.incomplete
         } else {
@@ -625,7 +658,7 @@ impl Directory {
                     return Err(invalid());
                 }
                 if let Some(book) = &entry.book {
-                    if discover::book_kind(root, doc)? != book.kind {
+                    if discover::book_kind(store, doc)? != book.kind {
                         return Err(invalid());
                     }
                 } else {
@@ -640,7 +673,7 @@ impl Directory {
         }
         let scan = || {
             if !folder {
-                return inventory(root, doc);
+                return inventory(store, doc);
             }
             Self::validate_folder(root, doc)?;
             let mut files = Files::new();
@@ -696,7 +729,7 @@ impl Directory {
             let held = self
                 .keep_editor(&doc, entry, store, &mut changed)
                 .unwrap_or_else(|e| {
-                    eprintln!("Encrypted private capture pending: {e}");
+                    eprintln!("Encrypted private capture pending: {}", e.kind());
                     failed.insert(doc.clone(), std::sync::Weak::new());
                     true
                 });
@@ -772,13 +805,21 @@ impl Directory {
                         self.opened.insert(entry.document.clone(), open);
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
-                    Err(e) => eprintln!("Encrypted library pending: {e}"),
+                    Err(e) => eprintln!("Encrypted library pending: {}", e.kind()),
                 }
             }
             if let Some(Some(book)) = self.opened.get(&entry.document) {
-                book.indexed.lock().unwrap().clone_from(&entry.indexed);
+                let changed = {
+                    let mut indexed = book.indexed.lock().unwrap();
+                    let changed = *indexed != entry.indexed;
+                    indexed.clone_from(&entry.indexed);
+                    changed
+                };
                 if let Some((scope, signal)) = registry.lock().unwrap().get(&entry.document) {
                     if scope == &book.key.library {
+                        if changed {
+                            signal.received.notify_one();
+                        }
                         *writer.ok_or_else(invalid)? = Arc::downgrade(signal);
                     }
                 }
@@ -800,7 +841,7 @@ impl Directory {
                     match book.refresh(entry, &visible) {
                         Ok(false) => live.push(entry.document.clone()),
                         Ok(true) => changed = true,
-                        Err(e) => eprintln!("Encrypted listing pending: {e}"),
+                        Err(e) => eprintln!("Encrypted listing pending: {}", e.kind()),
                     }
                 }
             }
@@ -820,10 +861,48 @@ impl Directory {
         let Some(job) = self.renewing.remove(doc) else {
             return Ok(false);
         };
-        if let Some(change) = job.task.await?? {
-            tokio::task::block_in_place(|| self.install_key(entry, change))?;
+        if let Some(registration) = job.task.await?? {
+            if entry.book.as_ref() != Some(&registration) {
+                return Err(invalid());
+            }
         }
         Ok(true)
+    }
+
+    // A new key generation can re-seal a pending save in the same journal.
+    // Its immutable commitment and both local observations stay put.
+    fn renew_key(
+        &mut self,
+        doc: &str,
+        registration: Book,
+        mut journal: Journal,
+        relay: relay::Relay,
+    ) {
+        let document = doc.to_owned();
+        self.renewing.insert(
+            doc.to_owned(),
+            relay::Download::start(move |slot| async move {
+                let _slot = slot;
+                relay.refresh_key(&mut journal).await?;
+                journal.check_root()?;
+                let head = journal
+                    .live_head(&registration.library)
+                    .ok_or_else(invalid)?;
+                let pin = &registration.revision;
+                if !journal.is_confirmed(pin)
+                    || !journal.live_range(&registration.library, pin, &head)
+                    || journal
+                        .attached(&relay.writer)
+                        .is_some_and(|id| !journal.live_range(&registration.library, pin, id))
+                {
+                    return Err(invalid());
+                }
+                for version in [pin, &head] {
+                    verify_member(&journal, version, &document, Some(&registration.kind))?;
+                }
+                Ok(Some(registration))
+            }),
+        );
     }
 
     fn bootstrap_book(
@@ -928,10 +1007,21 @@ impl Directory {
             let (journal, relay) = tokio::task::block_in_place(|| {
                 enrollment.journal(&self.path, Home::Library(&self.home), Some(sync))
             })?;
-            if deferred && !journal.history().on_branch(&book.library, &book.revision) {
+            if deferred && !journal.live_contains(&book.library, &book.revision) {
                 return Err(io::Error::other("Missing original tablet journal"));
             }
-            if journal.awaiting_key() && journal.history().on_branch(&book.library, &book.revision)
+            // The last authenticated key remains usable for an already
+            // installed v2 editor. Its normal exchange verifies the archive
+            // before any upload. A separate refresh would take the journal
+            // away from the writer for the duration of an outage.
+            let resumed = !transfer
+                && journal.archive_pending()
+                && relay
+                    .as_ref()
+                    .is_some_and(|r| journal.attached(&r.writer).is_some());
+            if journal.awaiting_key()
+                && !resumed
+                && journal.live_contains(&book.library, &book.revision)
             {
                 if self.window.held(&book.library) {
                     return Err(io::ErrorKind::WouldBlock.into());
@@ -944,7 +1034,7 @@ impl Directory {
             if self
                 .pins
                 .as_ref()
-                .is_some_and(|pins| !journal.history().has_pin_packets(pins))
+                .is_some_and(|pins| !journal.has_pin_packets(pins))
             {
                 // A replacement may lack the packets of an archived book.
                 // Wait for the return grant instead of polling a locked scope.
@@ -1071,7 +1161,6 @@ fn registration_retries_rotate_across_editor_and_stock() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io::Result<()> {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     use std::sync::atomic::{AtomicBool, Ordering};
     let tmp = tempfile::tempdir()?;
     let live = tempfile::tempdir()?;
@@ -1119,19 +1208,13 @@ async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io:
         ],
         || Ok(()),
     )?;
-    let revision = log.history().head(&scope).unwrap();
-    log.receive(&revision, &log.packet(&revision)?, &scope, "new")?;
-    let next = log.history().next_key(&key).unwrap();
-    let marker = log
-        .history()
-        .prepare_rotation(&next, weft_revisions::Changes::new())
-        .unwrap();
-    let rows = serde_json::json!([
-        {"id":revision, "branch":scope, "parent":"new", "packet":STANDARD.encode(log.packet(&revision)?)},
-        {"id":Vault::id(&marker), "branch":scope, "parent":revision, "packet":STANDARD.encode(&marker)}
-    ]);
+    let revision = log.initial().unwrap().to_owned();
+    let mut inventory = log.inventory();
+    log.confirm(&inventory)?;
+    let next = format!("{key}.{}{}", inventory.tag, "03".repeat(32));
+    inventory.generation = 1;
     let writer = relay::Relay::book_writer(&dir.relay.writer, &scope, false);
-    log.fork_writer(&writer, None)?;
+    log.attach(&writer, Provenance::Editor, None)?;
     log.capture(
         &writer,
         [Ok((
@@ -1140,7 +1223,8 @@ async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io:
         ))],
         || Ok(()),
     )?;
-    let pending = log.history().head(&writer).unwrap();
+    let pending = log.head(&writer).unwrap();
+    let edit = log.latest_save("metadata").unwrap();
     let prior = Book {
         library: scope.clone(),
         key: key.clone(),
@@ -1164,8 +1248,8 @@ async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io:
     ]))?;
     let root = dir.journal.get_mut().unwrap();
     root.capture(&dir.library, [Ok(("directory".into(), entries))], || Ok(()))?;
-    let pin = root.history().head(&dir.library).unwrap();
-    root.receive(&pin, &root.packet(&pin)?, &dir.library, "new")?;
+    let pin = root.head(&dir.library).unwrap();
+    root.confirm(&root.inventory())?;
     dir.refresh(&pin, &sync, &state, &Registry::default(), false, true)
         .await?;
     assert!(live.path().join(format!("{folder}.metadata")).exists());
@@ -1177,7 +1261,13 @@ async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io:
     dir.reopening.get_mut(doc).unwrap().revision = original;
     let saved = Journal::open(&path, Vault::from_hex(&scope, &next).unwrap())?;
     assert!(saved.awaiting_key());
-    assert!(saved.history().on_branch(&writer, &pending));
+    assert!(saved.observed(&writer, &pending));
+    let (original, objects) = saved.package(&dir.reopening[doc].revision)?;
+    let rotated = saved
+        .log()
+        .reseal(&[9; 32], 1, &original, &objects)
+        .map_err(io::Error::other)?;
+    assert!(rotated.objects.is_empty());
     drop(saved);
     // The old journal is still readable until the verified exchange.
     let saved = Journal::open(&path, Vault::from_hex(&scope, &key).unwrap())?;
@@ -1189,9 +1279,9 @@ async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io:
 
     // Retry a failed rotation proof without losing the local suffix.
     let first = Arc::new(AtomicBool::new(true));
-    let route = axum::routing::post(move || {
+    let route = axum::routing::get(move || {
         let fail = first.swap(false, Ordering::Relaxed);
-        let body = rows.clone();
+        let body = inventory.clone();
         async move {
             if fail {
                 return Err(axum::http::StatusCode::BAD_GATEWAY);
@@ -1199,7 +1289,21 @@ async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io:
             Ok(axum::Json(body))
         }
     });
-    let app = axum::Router::new().route(&format!("/api/encrypted/{scope}"), route);
+    let app = axum::Router::new()
+        .route(&format!("/api/encrypted/v3/{scope}/inventory"), route)
+        .route(
+            &format!("/api/encrypted/v3/{scope}/read"),
+            axum::routing::post(move || {
+                let save = rotated.save.clone();
+                async move { axum::Json(serde_json::json!({"saves":[save], "more":false})) }
+            }),
+        )
+        .route(
+            "/api/encrypted/v3/import",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"rows":[], "next":null}))
+            }),
+        );
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     dir.window.connected(false);
     let registry = Registry::default();
@@ -1219,7 +1323,9 @@ async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io:
     open.task.unwrap().abort();
     let saved = open.journal.lock().unwrap();
     assert!(!saved.awaiting_key());
-    let resumed = saved.history().head(&writer).unwrap();
+    assert!(saved.contains(&edit));
+    assert!(saved.unpublished(&writer));
+    let resumed = saved.head(&writer).unwrap();
     assert_eq!(
         saved.read(&resumed, "metadata")?.unwrap(),
         metadata.replace("Book", "Local").as_bytes()

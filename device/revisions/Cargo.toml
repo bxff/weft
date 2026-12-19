@@ -26,6 +26,8 @@ lz4_flex = { version = "0.11.6", default-features = false, features = ["std", "s
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 serde_bytes = "0.11"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["alloc", "fast", "zeroize"] }
+hmac = "0.12"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
@@ -33,7 +35,7 @@ wasm-bindgen = "0.2.123"
 
 [target.'cfg(unix)'.dependencies]
 tempfile = "3"
-rustix = { version = "1", features = ["fs"] }
+rustix = {version = "1",features=["fs"]}
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls"] }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread"] }
 

@@ -9,11 +9,11 @@ import { StudioController } from './controller'
 const authorUuid = 'c8050a7c-9999-4999-a999-000000000001'
 const vertices = [{ x: 0, y: 0 }, { x: 200, y: 0 }, { x: 200, y: 150 }, { x: 0, y: 150 }]
 
-function project(type: string, props: object, geometry: unknown) {
+function project(type: string, props: object, geometry: unknown, transform = Mat.Translate(0, 0)) {
     const overlay = { shapes: [] }
     const controller = Object.assign(Object.create(StudioController.prototype), {
         editor: {
-            getShapePageTransform: () => Mat.Translate(0, 0),
+            getShapePageTransform: () => transform,
             getShapeGeometry: () => geometry,
             getBindingsFromShape: () => [],
         },
@@ -67,5 +67,26 @@ test('a borderless rectangle exports only its fill strokes', () => {
         const lines = project('geo', props, geometry)
         expect(lines.length > 0).toBe(fill !== 'none')
         expect(lines.every(line => line.every(p => p.y > 0 && p.y * RM_SCALE < 150))).toBe(true)
+    }
+})
+
+test('pattern fill stays clipped, evenly spaced and diagonal in the rotated shape', () => {
+    const transform = Mat.Translate(320, 90).rotate(Math.PI / 3)
+    const inverse = Mat.Inverse(transform)
+    // The writer rounds each endpoint coordinate to 0.01 native units.
+    const tolerance = 0.02 * RM_SCALE
+    for (const scale of [1, 1.5]) {
+        const props = { geo: 'rectangle', dash: 'none', fill: 'pattern', scale, size: 'm', w: 200, h: 150, growY: 0 }
+        const lines = project('geo', props, { vertices, isClosed: true }, transform)
+        const offsets = lines.map(line => {
+            const local = line.map(p => Mat.applyToPoint(inverse, { x: p.x * RM_SCALE, y: p.y * RM_SCALE }))
+            const offset = local[0]!.x + local[0]!.y
+            expect(local.every(p => p.x > 0 && p.x < 200 && p.y > 0 && p.y < 150)).toBe(true)
+            // No connector from the end of one diagonal to the next.
+            expect(local.every(p => Math.abs(p.x + p.y - offset) < tolerance)).toBe(true)
+            return offset
+        }).sort((a, b) => a - b)
+        expect(offsets.length).toBeGreaterThan(25)
+        expect(offsets.every((value, i) => !i || Math.abs(value - offsets[i - 1]! - 8 * scale) < tolerance)).toBe(true)
     }
 })

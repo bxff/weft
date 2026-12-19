@@ -1,10 +1,11 @@
+import { commit } from './v3'
 import { expect, type Browser, type Page, type Route } from '@playwright/test'
 import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 import { colorPagesPdf } from './pdf-fixture'
 
 const tools = (page: Page) => page.getByRole('group', { name: 'Selection tools' })
 const menu = (page: Page, name: string) => page.getByRole('menuitem', { name, exact: true })
-const commit = '**/api/encrypted/commit'
+
 
 async function peer(browser: Browser, code: string) {
     const other = await browser.newPage()
@@ -17,7 +18,7 @@ function trackWrites(page: Page) {
     const writes: string[] = []
     page.on('request', req => {
         const path = new URL(req.url()).pathname
-        if (req.method() === 'PUT' || ['/api/documents', '/api/library/move', '/api/encrypted/commit'].includes(path))
+        if (req.method() === 'PUT' || path.endsWith('/append') || ['/api/documents', '/api/library/move', '/api/encrypted/v3/commit'].includes(path))
             writes.push(path)
     })
     return writes
@@ -43,7 +44,9 @@ const geometry = (page: Page) => page.locator([
     '.wf-library-card-meta', '.wf-library-card-meta > span',
 ].join(',')).evaluateAll(nodes => nodes.map(node => {
     const { x, y, width, height } = node.getBoundingClientRect()
-    return [x + scrollX, y + scrollY, width, height]
+    // Firefox can round the same page position differently on scroll
+    // (e.g. 582.099975 vs 582.100006). Keep subpixel layout changes visible.
+    return [x + scrollX, y + scrollY, width, height].map(value => Math.round(value * 1000) / 1000)
 }))
 
 test('notebook links open the scoped book in a new tab unless selecting', async ({ page, context }) => {
@@ -145,14 +148,15 @@ test('moves a folder, notebook and PDF in one encrypted batch and keeps descenda
     await button(page, 'Move here').click()
     const batch = await response
     expect(batch.ok()).toBe(true)
-    const rows = batch.request().postDataJSON()
+    const { items: rows } = batch.request().postDataJSON()
     expect(JSON.stringify(rows)).not.toMatch(/Fieldwork|Site plan|Field notebook|Archive/)
     expect(rows).toHaveLength(3) // Two notebook histories and their shared directory.
-    expect(new Set(rows.map(([scope]: string[]) => scope)).size).toBe(3)
+    expect(new Set(rows.map(({ stream }: { stream: string }) => stream)).size).toBe(3)
+    for (const row of rows) expect(row.tag).toMatch(/^[0-9a-f]{64}$/)
     const feedback = page.getByRole('status').filter({ hasText: 'Moved 3 items to 2026.' })
     await expect(feedback).toBeVisible()
     await expect(trigger).toBeFocused()
-    expect(writes).toEqual(['/api/encrypted/commit'])
+    expect(writes).toEqual(['/api/encrypted/v3/commit'])
 
     const grid = await geometry(page)
     await button(page, 'Archive').hover()
@@ -193,7 +197,7 @@ test('failed encrypted batch cannot fall back to separate writes', async ({ page
     await page.route(commit, route => route.fulfill({ status: 404 }))
     await button(page, 'Move here').click()
     await expect(page.getByRole('dialog').getByRole('alert')).toContainText('confirm the move')
-    expect(writes).toEqual(['/api/encrypted/commit'])
+    expect(writes).toEqual(['/api/encrypted/v3/commit'])
     const other = await peer(browser, code)
     for (const name of ['Alpha', 'Beta']) await expect(button(other, name)).toBeVisible()
     await button(other, 'Archive').click()
@@ -345,7 +349,8 @@ test('Select all skips notebooks that are still on the tablet', async ({ page })
     // Keep the real encrypted relay. Only the tablet availability changes.
     await page.route('**/api/encrypted/**', async route => {
         const req = route.request()
-        if (new URL(req.url()).searchParams.has('window')) {
+        if (new URL(req.url()).pathname.endsWith('/events')) return route.continue()
+        if (new URL(req.url()).pathname.endsWith('/window')) {
             const { scopes } = req.postDataJSON()
             return route.fulfill({ json: { free: true, limit: 1024 ** 3, paused: false, capacity: false,
                 status: scopes.length ? [[scopes[0], 'tablet']] : [] }, headers: { 'x-weft-window': '1' } })

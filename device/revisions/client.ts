@@ -1,16 +1,21 @@
 // Browser workers and scripts share the same encrypted journal. The caller
 // owns the credential and supplies authorization separately for each request.
 import { temporarilyUnavailable } from './offline'
-import { bytesToUuidLE, RmDocument, readBlocks, buildTree, type Group } from '../../packages/rm-format/src/index'
+import { BrowserStorage, LocalLog, notifyBrowser, type BrowserField } from './browser'
+import { RmDocument, readBlocks, buildTree, type Group } from '../../packages/rm-format/src/index'
 import { checkText, editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
-import { applyOps, hasLayer, sameEditInputs, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
+import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
 import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
-import init, { Action, Changes, DraftReplay, History, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, independent_move, changed_fields, valid_image, merge_conflict } from '../target/revisions/weft_revisions.js'
+import init, { EditSet, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, valid_image } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
+import { Stream, origin, json, post, randomKey, RelayUnavailable, TabletRequired, withBlobs } from './stream'
+import type { Save, Sealed } from './browser'
+import type { ShareKey, BranchKey, BranchLog } from './branches'
+import { convert, alreadyConverted, type OpenOptions } from './convert'
 
-export { init, Action, Changes, IdbStorage, MemoryStorage }
+export { init, EditSet, EditSet as Changes, IdbStorage, MemoryStorage, TabletRequired, RelayUnavailable }
 export type NotebookKey = { relay: string; library: string; key: string }
 export type PageSource = {
     docType: 'pdf' | 'epub'
@@ -19,18 +24,51 @@ export type PageSource = {
     epubId?: string | null
     zoom: { centerX: number; pageWidth: number; pageHeight: number } | null
 }
-export type RevisionInfo = {
-    revision: string; branch: string; parent: string | null; source: string | null; confirmed: boolean
-    action: 'Edit' | 'Fork' | 'Merge' | 'Restore' | 'Adopt' | 'Replica' | 'Part' | 'Rotate' | 'Mirror' | 'Import' | 'Retire'
+export type RevisionInfo = { revision:string; writer:string; sequence:number; time:number; action:string; confirmed:boolean }
+type PageSave = {
+    version: string; writer: string; time: number
+    clock: [number, number]; restored: string | null
 }
-type Header = { id: string; parent: string; branch: string }
-type Upload = [scope: string, branch: string, parent: string, id: string, ciphertext: string]
+type HistoryBatch = { saves: PageSave[]; before: string | null }
+type PageTimeline = {
+    versions: string[]
+    sources: (string | undefined)[]
+    groups: { start: number; time: number; skew: boolean; versions: string[] }[]
+    earlier: (() => PageTimeline) | undefined
+}
+
+function timeline(stream: Stream, page: string, parent: string, prior: PageSave[] = [], before = ''): PageTimeline {
+    const batch: HistoryBatch = JSON.parse(stream.log.page_history(page, parent, before))
+    const saves = prior.concat(batch.saves)
+    const versions = saves.map(row => row.version)
+    // Include changes to other pages and the latest reading position in
+    // the current version, while retaining the time of the last page edit.
+    versions[0] = parent
+    const groups: PageTimeline['groups'] = []
+    for (const [i, row] of saves.entries()) {
+        const previous = saves[i - 1]
+        const skew = Math.abs(row.clock[0] - row.time) > 90_000
+        if (!previous || row.writer !== previous.writer || previous.clock[0] - row.clock[0] > 90_000 ||
+            Math.abs(previous.time - row.time) > 90_000 || previous.restored || row.restored) {
+            groups.push({ start: i, time: row.time, skew, versions: [] })
+        }
+        const group = groups.at(-1)!
+        group.skew ||= skew
+        group.versions.push(versions[i]!)
+    }
+    if (!saves.length) groups.push({ start: 0, time: 0, skew: false, versions })
+    const cursor = batch.before
+    return {
+        versions, sources: saves.map(row => row.restored ?? undefined), groups,
+        earlier: cursor ? () => timeline(stream, page, parent, saves, cursor) : undefined,
+    }
+}
+type Upload = {stream: string; tag: string | null; save: Save}
 
 // A browser can enroll a sealed credential in the same transaction as
 // the directory it opens. Other clients keep their existing key handling.
-export type Enrollment = { root: string; anchor: string; before: string | null; envelope: string }
+export type Enrollment = { root: string; anchor: string; before: string | null; envelope: string; generation: number }
 type Enroll = (profile: string) => Promise<Enrollment>
-type Rotation = [...Upload, tips: string[]]
 // Only the hosted, read-only handoff can reuse previously checked journals.
 // A checkpoint never contains a key, password, ticket or notebook content.
 export type TransferProgress = {
@@ -50,14 +88,12 @@ function profileDirectory(library: string, key: string, relay: string, from: str
         throw Error('Tablet profile too large')
     return directory
 }
-const rotate = Symbol()
 const editListing = Symbol()
 type ListingPatch = { name?: string; parent?: string; pinned?: boolean }
 type Token = () => Promise<string>
 // On reconnect the signed-in owner can confirm an active tablet grant by
 // its digest. Only an explicit null keeps the credential in the local file.
 type PairTablet = (before?: string) => Promise<string | null>
-const INLINE_LIMIT = 4096
 
 // Cancelling one exchange must not cancel a shared credential refresh.
 async function credential(token: Token, signal?: AbortSignal) {
@@ -85,19 +121,10 @@ async function waitForToken(token: Token, signal?: AbortSignal) {
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
 const decode = (value: Uint8Array) => JSON.parse(new TextDecoder().decode(value))
 const bytes = (hex: string) => Uint8Array.from(hex.match(/../g)!, pair => parseInt(pair, 16))
-
-function origin(url: string) {
-    const target = new URL(url)
-    const local = ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname)
-    if (target.protocol !== 'https:' && !(local && target.protocol === 'http:')) throw Error('Use an HTTPS relay')
-    if (target.origin !== url && target.origin + '/' !== url) throw Error('Expected a relay origin')
-    return target.origin
-}
-
 export function newNotebookKey(relay: string): NotebookKey {
     return {
         relay: origin(relay), library: crypto.randomUUID().replaceAll('-', ''),
-        key: Array.from(Vault.generate_key(), b => b.toString(16).padStart(2, '0')).join(''),
+        key: randomKey(),
     }
 }
 
@@ -119,7 +146,7 @@ function firstPage(document: string, name: string, parent: string, page: string,
         name: name.trim(), parent, createdTime: Date.now(), pdfPages: media?.pdfPages, orientation: media?.landscape ? 'landscape' : 'portrait',
         pages,
     })))
-    const changes = new Changes()
+    const changes = new EditSet()
     if (!media) changes.put('document', undefined, new TextEncoder().encode(document))
     changes.put('metadata', undefined, encode(metadata))
     changes.put('content', undefined, encode(content))
@@ -127,13 +154,12 @@ function firstPage(document: string, name: string, parent: string, page: string,
     return { changes, pages, metadata: JSON.stringify(metadata) }
 }
 
-const pieceSize = 16 * 1024 * 1024
 type PdfCopy = { source: string; revision: string; destinations: (number | null)[] }
 type Media = { file: Blob; pdfPages?: number; landscape?: boolean; copy?: PdfCopy }
 const annotations = Symbol()
 const duplicate = Symbol()
 export type ShapeMatch = { source: string; target: string; shapes: number; pages: number }
-type NewBook = { entry: Entry; initial: Upload[]; parts: Uint8Array[] }
+type NewBook = { entry: Entry; initial: Upload[]; sealed: Sealed }
 const transfer = Symbol()
 const cacheImport = Symbol()
 
@@ -141,78 +167,38 @@ async function prepareBook(library: Library, key: NotebookKey, document: string,
     const page = crypto.randomUUID()
     const count = media?.pdfPages
     const { changes, metadata, pages } = firstPage(document, name, parent, page, media)
-    const history = new History(vaultFor(key))
-    const parts: Uint8Array[] = []
-    const branch = key.library
+    const stream = new Stream(key, {store:new MemoryStorage(), token:async () => '', generation:library.generation, signal})
     try {
         if (media) {
             const { file, copy } = media
-            let batch = new Changes(), size = 0
-            const flush = () => {
-                if (parts.length >= 12) throw Error('Too many annotations for one import')
-                parts.push(history.import_part(branch, batch))
-                batch = new Changes()
-                size = 0
+            changes.put('document', undefined, new TextEncoder().encode(document))
+            signal.throwIfAborted()
+            const value = new Uint8Array(await file.arrayBuffer())
+            signal.throwIfAborted()
+            changes.put(count ? 'pdf' : page + '/ink', undefined, value)
+            if (copy) {
+                const { book } = await library.open(copy.source, 'online', signal)
+                try {
+                    for await (const [name, bytes] of book[annotations](copy, pages)) {
+                        signal.throwIfAborted()
+                        changes.put(name, undefined, bytes)
+                    }
+                    changes.put('api/pdf', undefined, encode(copy))
+                } finally { book.close() }
             }
-            const put = (key: string, data: Uint8Array) => {
-                if (size && size + data.length > pieceSize) flush()
-                // A logical file may span two packets. The second is an
-                // append to the same file, just as on the tablet.
-                const before = data.length > pieceSize ? data.subarray(0, pieceSize) : undefined
-                if (before) {
-                    batch.put(key, undefined, before)
-                    flush()
-                }
-                batch.put(key, before, data)
-                size += data.length - (before?.length ?? 0)
-            }
-            try {
-                batch.put('document', undefined, new TextEncoder().encode(document))
-                const field = count ? 'pdf' : page + '/ink'
-                // Sources above the journal's 32 MiB file limit use numbered pieces.
-                const step = file.size > pieceSize * 2 ? pieceSize : file.size
-                for (let offset = 0; offset < file.size; offset += step) {
-                    signal.throwIfAborted()
-                    put(offset ? field + '.' + offset / step : field,
-                        new Uint8Array(await file.slice(offset, offset + step).arrayBuffer()))
-                }
-                if (copy) {
-                    const { book } = await library.open(copy.source, 'online', signal)
-                    try {
-                        for await (const [key, bytes] of book[annotations](copy, pages)) {
-                            signal.throwIfAborted()
-                            put(key, bytes)
-                        }
-                        changes.put('api/pdf', undefined, encode(copy))
-                    } finally { book.close() }
-                }
-                if (size) flush()
-            } finally { batch.free() }
-            parts.push(history.import_part(branch, changes))
         }
-        const packet = media ? history.finish_import(branch) : history.prepare(branch, 'new', Action.Edit, '', changes)
-        const revision = Vault.id(packet)
-        const entry: Entry = { document, metadata, book: { library: branch, key: key.key, revision, kind: count ? 'pdf' : 'notebook' } }
-        const initial: Upload[] = []
-        let previous = 'new'
-        for (const part of parts) {
-            const id = Vault.id(part)
-            initial.push([branch, branch, previous, id, part.length <= 128 * 1024 ? base64(part) : ''])
-            previous = id
-        }
-        initial.push(upload(branch, branch, previous, revision, packet))
-        return { entry, parts, initial }
-    } finally { history.free() }
+        const sealed = stream.prepare(changes, media ? 'import' : 'edit')
+        const entry: Entry = { document, metadata, book: {
+            library:key.library, key:key.key, revision:sealed.save.commitment, kind:count ? 'pdf' : 'notebook',
+        }}
+        return { entry, sealed, initial:[{stream:key.library, tag:null, save:sealed.save}] }
+    } finally { stream.close() }
 }
 
 function base64(bytes: Uint8Array) {
     let raw = ''
     for (let i = 0; i < bytes.length; i += 8192) raw += String.fromCharCode(...bytes.subarray(i, i + 8192))
     return btoa(raw)
-}
-
-function upload(scope: string, branch: string, parent: string, id: string, bytes: Uint8Array): Upload {
-    return [scope, branch, parent, id, base64(bytes)]
 }
 
 function vaultFor({ library, key }: NotebookKey) {
@@ -237,27 +223,6 @@ export function createTabletEnrollment(trustedRelay: string, document: string, t
         profile: { encrypted: [{ document, library, key }], sync: tabletConnection(relay, token) },
         keyFile: JSON.stringify({ version: 1, relay, library, key, document, revision: null }),
     }
-}
-
-function receiptId(header: Uint8Array): string {
-    const { id } = decode(header)
-    if (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id)) throw Error('Invalid local receipt')
-    return id
-}
-
-class EditorConflict extends Error {}
-type EditorTip = { writer: string; tip: string }
-type CanvasSave = { previous: EditorTip[]; writer: string; parent: string; fork?: true }
-
-function encodeTips(tips: EditorTip[]) {
-    return encode(tips.length === 1 ? tips[0]!.tip : tips.map(s => s.tip))
-}
-
-function decodeTips(value: Uint8Array): string[] {
-    const saved = decode(value)
-    const tips = Array.isArray(saved) ? saved : [saved]
-    if (!tips.length || !tips.every(id => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id))) throw Error('Invalid draft tip')
-    return tips
 }
 
 function samePaper(a?: PageSource, b?: PageSource) {
@@ -343,7 +308,8 @@ async function cacheCover(store: KeyValueStorage, path: string, old: Uint8Array 
     next: Uint8Array | null, signal: AbortSignal) {
     for (;;) {
         const [index, packet] = await store.getPair(covers, path)
-        if (signal.aborted || !sameBytes(packet, old)) return
+        if (signal.aborted) return
+        if (!sameBytes(packet, old)) return 'replaced'
         const sizes = new Map<string, number>(index ? decode(index) : [])
         sizes.delete(path)
         if (next) sizes.set(path, next.length)
@@ -365,6 +331,7 @@ async function cacheCover(store: KeyValueStorage, path: string, old: Uint8Array 
 const windowKey = (relay: string) => 'availability/' + origin(relay)
 const holds = (bytes: Uint8Array | null): Holds => bytes ? decode(bytes) : { plans: {}, status: {} }
 const visitKey = (key: NotebookKey) => 'visited/' + key.relay + '/' + key.library + '/'
+const activityKey = (key: NotebookKey) => 'activity/' + key.relay + '/' + key.library + '/'
 const scopeBatch = 8192
 type WindowAction = { request: string } | { open: string[] }
 const windowControl = Symbol()
@@ -381,15 +348,8 @@ function availability(value: unknown): Availability {
     return { free, limit, paused, capacity, status }
 }
 
-export class TabletRequired extends Error {
-    readonly status = 423
-    constructor() { super('Open this item on your tablet to sync it') }
-}
-
 type Access = 'online' | 'local' | 'prefer-online'
 type OpenMode = Access | { preview: Access } | { pdf: Access }
-class RelayUnavailable extends Error {}
-
 // Fetch can resolve at the headers and lose the connection while reading.
 // Keep decoding and verification outside the transport error boundary.
 function interrupted(error: unknown, signal?: AbortSignal) {
@@ -495,7 +455,7 @@ export class Library {
         const { key, token } = session
         const lifetime = AbortSignal.any([this.#children.signal, ...[session.signal, signal].filter(s => !!s)])
         const authorization = 'Bearer ' + await credential(token, lifetime)
-        const response = await fetch(key.relay + '/api/encrypted/' + key.library + '/status', {
+        const response = await fetch(key.relay + '/api/encrypted/v3/' + key.library + '/status', {
             headers: { authorization }, signal: lifetime, credentials: 'omit', cache: 'no-store', redirect: 'error',
         })
         if (!response.ok) throw Error('Tablet status unavailable')
@@ -564,7 +524,7 @@ export class Library {
         const session = this.#current
         const { root, key, store, tip, entries } = session
         const path = windowKey(key.relay)
-        const guard = visit?.[0] ?? key.relay + '/api/encrypted/' + key.library + '/cursor'
+        const guard = visit?.[0] ?? 'v3/' + key.library + '/changed'
         const attempt = ++this.#check
         const active = () => attempt === this.#check && session === this.#session &&
             !signal?.aborted && !session.signal?.aborted
@@ -629,11 +589,72 @@ export class Library {
         const entry = entries.find(item => item.document === document)?.book
         if (!entry || !book.head(entry.library)) throw Error('Wrong notebook')
         this.#guard(document)
-        await book.viewed()
-        if (!this.#availability?.free || this.#current.key !== key || this.#unavailable[entry.library]) return
+        if (this.#unavailable[entry.library]) throw new TabletRequired()
+        const renew = this.#availability?.free
+        await book.viewed(store, time => {
+            const markers: [string, Uint8Array][] = []
+            if (store instanceof IdbStorage) {
+                const vault = vaultFor(key)
+                try {
+                    markers.push([activityKey(key) + entry.library, vault.seal(Kind.Data, encode([entry.library, time]))])
+                } finally { vault.free() }
+            }
+            if (renew) markers.push([visitKey(key) + entry.library, encode(crypto.randomUUID())])
+            return markers
+        })
+        // A failed policy check leaves the marker for any tab to retry. A
+        // background retry must never advance the date of the original visit.
+        if (renew && !offline && this.#session?.key === key && !book.editorUpdate())
+            await this.#renew(entry, book, AbortSignal.timeout(8_000)).catch(() => {})
+    }
+    async markHeldEdit(document: string, book: Notebook) {
+        const { key, store, entries } = this.#current
+        const entry = entries.find(item => item.document === document)?.book
+        if (!entry || !this.#availability?.free || !this.#unavailable[entry.library]) return
+        if (!book.head(entry.library)) throw Error('Wrong notebook')
+        this.#guard(document)
         const marker = visitKey(key) + entry.library
-        await store.set(marker, encode(crypto.randomUUID()))
-        if (!offline && !book.editorUpdate()) await this.#renew(entry, book)
+        await store.update([marker], () => ({ result: undefined, writes: [[marker, encode(crypto.randomUUID())]] }))
+    }
+
+    // Publish just the opened field in the encrypted directory. This does
+    // not revise a page, increment a notebook version or touch lastModified.
+    async #flushActivity(signal: AbortSignal) {
+        const { key, store, entries, tip, trash, excluded } = this.#current
+        if (!(store instanceof IdbStorage)) return
+        const prefix = activityKey(key)
+        const names = new Set(await store.keys(prefix))
+        const selected = entries.filter(({ book, document }) => book && names.has(prefix + book.library) &&
+            !trash.has(document) && !excluded.has(document) && !this.#unavailable[book.library])
+        if (!selected.length) return
+        const paths = selected.map(entry => prefix + entry.book!.library)
+        const sent: (Uint8Array | null)[] = []
+        const changes = new Map<Entry, string>()
+        const vault = vaultFor(key)
+        try {
+            await store.readBatch(paths, (packet, i) => {
+                sent.push(packet)
+                if (!packet) return
+                const entry = selected[i]!
+                const [scope, time] = decode(vault.open(Kind.Data, Vault.id(packet), packet))
+                if (scope !== entry.book!.library || !Number.isSafeInteger(time) || time < 1)
+                    throw Error('Invalid activity record')
+                const meta = JSON.parse(entry.metadata)
+                if (time > (Number(meta.lastOpened) || 0))
+                    changes.set(entry, JSON.stringify({ ...meta, lastOpened: String(time) }))
+            })
+        } finally { vault.free() }
+        signal.throwIfAborted()
+        if (this.#current.tip !== tip) return
+        if (changes.size) {
+            await this.#save(tip, entries.map(entry => changes.has(entry)
+                ? { ...entry, metadata: changes.get(entry)! } : entry), undefined, signal)
+            this.#directoryChanged = true
+        }
+        // A second tab can finish the upload or open the same item again
+        // while this one is waiting for the relay.
+        await store.update(paths, latest => ({ result: undefined, writes: paths.flatMap((name, i) =>
+            sent[i] && sameBytes(latest[i]!, sent[i]!) ? [[name, null] as const] : []) }))
     }
 
     async #renew(entry: NonNullable<Entry['book']>, book: Notebook, signal?: AbortSignal) {
@@ -642,9 +663,11 @@ export class Library {
         const viewed = await store.get(marker)
         const tip = book.head(entry.library)
         if (!viewed || !tip || !book.hasRevision(tip) || this.#unavailable[entry.library]) return
-        if (!this.#availability?.paused && ((await book.pending()).length ||
-            await store.get('outbox/' + key.relay + '/api/encrypted/' + entry.library))) return
-        await this.#checkWindow({ open: [entry.library, entry.revision, tip] }, signal, [marker, viewed])
+        if (!this.#availability?.paused && (await book.pending()).length) return
+        // A paused account can have an unsubmitted local edit. Its
+        // selection includes that edit and cannot prove what was hosted.
+        // Use the exact inventory whose receipts the last pull verified.
+        await this.#checkWindow({ open: [entry.library, book.main.log.canonical(entry.revision), book.main.tag] }, signal, [marker, viewed])
     }
 
     // Run only on quota pressure. Verification and background sync can
@@ -657,7 +680,7 @@ export class Library {
             if (!entry.book) return
             const prefix = key.relay + '/api/encrypted/' + entry.book.library + '/'
             if (only && only !== prefix) return
-            const [view, cursor] = await store.getPair(prefix + 'view', prefix + 'cursor')
+            const [view, cursor] = await store.getPair(prefix + 'view', 'v3/' + entry.book.library + '/changed')
             if (!cursor || only && view) return
             const order = view ? Number(new TextDecoder().decode(view)) : 0
             if (Number.isFinite(order)) return { entry, prefix, view, order }
@@ -695,7 +718,9 @@ export class Library {
         }
     }
 
-    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: Access = 'online') {
+    get generation() { return this.#current.root.generation }
+
+    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: Access = 'online', options: OpenOptions = {}) {
         relay = origin(relay)
         const parsed = parseKey(file, relay)
         let root
@@ -720,7 +745,32 @@ export class Library {
                     } finally { prior.close() }
                 }
             }
-            root = await Notebook.open(key, token, store, signal, mode)
+            root = await Notebook.open(key, token, store, signal, mode, options)
+            const needsUpgrade = options.convert || (!root.hasRevision(revision) && mode !== 'local')
+            if (needsUpgrade && !await root.imported(true)) {
+                options.progress?.({phase:'checking',checked:0,total:0})
+                const pending = await root.upgrade(revision, mode === 'local')
+                const directory = await Library.#read(root, library, revision, proof)
+                const books = directory.entries.flatMap(e => e.book ? [e.book] : [])
+                const total = books.length
+                let checked = 0
+                options.progress?.({phase:'sending',checked,total})
+                for (const entry of books) {
+                    signal?.throwIfAborted()
+                    if (!pending.has(entry.library)) {
+                        const child = await Notebook.open({ ...entry, relay }, token, store, signal, mode,
+                            { generation: root.generation })
+                        try {
+                            if (!await child.imported()) await child.upgrade(entry.revision, mode === 'local')
+                            if (!child.coversProof(proof) || !child.hasRevision(entry.revision))
+                                throw Error('Could not verify the converted notebook')
+                        } finally { child.close() }
+                    }
+                    options.progress?.({phase:'sending',checked:++checked,total})
+                }
+                await root.finishUpgrade()
+                options.progress?.({phase:'complete',checked,total})
+            }
             const snapshot = await Library.#read(root, library, revision, proof)
             const opened = new Library({ root, key, token, store, signal, proof, ...snapshot })
             try { await opened.#checkWindow() }
@@ -780,10 +830,11 @@ export class Library {
     }
 
     get id() { return this.#current.key.library }
+    events(account: string) { return this.#current.root.main.events(account) }
 
     get keyFile() {
-        const { key, tip, proof } = this.#current
-        return proof?.file ?? JSON.stringify({ version: 2, ...key, revision: tip })
+        const { key, proof } = this.#current
+        return proof?.file ?? JSON.stringify({ version: 2, ...key, revision: this.#current.root.anchor })
     }
 
     // A hosted-only export can omit books that have never left the tablet.
@@ -856,18 +907,18 @@ export class Library {
         if (this.#current.tip !== tip || root.directoryHead(tip) !== tip) throw Error('Library changed')
         if (pins.some(([scope]) => this.#unavailable[scope])) throw new TabletRequired()
         pins.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
-        const file = JSON.stringify({ version: 3, ...key, revision: tip, pins })
+        const file = JSON.stringify({ version: 3, ...key, revision: root.anchor, pins })
         readKey(file, key.relay)
         this.#verified = file
         return file
     }
 
     #directory() {
-        const { key: { library, key, relay }, tip, proof } = this.#current
+        const { key: { library, key, relay }, proof } = this.#current
         const file = this.#verified ?? proof?.file
         // Registration proves which revision to fetch. A tablet-only book
         // can have a registration before its first upload ever completes.
-        return profileDirectory(library, key, relay, tip, file && JSON.parse(file).pins)
+        return profileDirectory(library, key, relay, this.#current.root.anchor, file && JSON.parse(file).pins)
     }
 
     tabletProfile(token: string) {
@@ -891,7 +942,13 @@ export class Library {
         for (const [scope, tips] of JSON.stringify(saved) === JSON.stringify(required) ? required : [...saved, ...required]) {
             const book = scopes.get(scope)
             if (!book) throw Error('Missing registered notebook')
-            if (!this.#unavailable[scope]) await Notebook[confirmPins]({ ...book, relay: key.relay }, tips, token, signal)
+            if (!this.#unavailable[scope]) {
+                const s = new Stream({...book, relay:key.relay},{store:this.#current.store,token:s=>credential(token,s),signal})
+                try {
+                    await s.pull()
+                    if (!tips.every(id=>s.confirmed(id))) throw Error('Missing confirmed notebook edits')
+                } finally { s.close() }
+            }
         }
         if (tip !== this.#current.tip || this.#children.signal.aborted) throw Error('Library changed')
         const issued = await pair(prior && Vault.id(new TextEncoder().encode(prior.sync.token)))
@@ -941,18 +998,57 @@ export class Library {
     // Changes to an individual book need not advance the directory head.
     watchBrowserChanges(refresh: (field: BrowserField) => void) {
         const { store } = this.#current
-        if (!(store instanceof BrowserStorage)) return
-        const tabs = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('weft-cards-' + this.id) : undefined
-        if (tabs) tabs.onmessage = event => refresh(event.data)
-        store.changed = field => {
-            // Never broadcast names, dates, sizes, or document identifiers.
-            tabs?.postMessage(field)
-            refresh(field)
+        if (store instanceof BrowserStorage) return store.watch(this.id, refresh)
+    }
+
+    // Search needs the book's own local change token. A directory revision
+    // alone says nothing about a page rename, ink text or an offline save.
+    async browserVersions() {
+        const { store, entries } = this.#current
+        const versions = new Map<string, { revision: string; pending: boolean }>()
+        if (!(store instanceof IdbStorage)) return versions
+        const books = entries.filter(item => item.book)
+        const queued = new Set(await LocalLog.pendingStreams(store))
+        await store.readBatch(books.map(item => 'v3/' + item.book!.library + '/changed'), (bytes, i) => {
+            const entry = books[i]!
+            if (bytes) versions.set(entry.document, { revision: base64(bytes), pending: queued.has(entry.book!.library) })
+        })
+        return versions
+    }
+
+    // The user has already asked to search remote contents. Recheck opaque
+    // tags in batches, without disclosing search terms or reading live pages.
+    async searchChanges(prior: Map<string, string[]>, signal: AbortSignal) {
+        const { key, entries, token, signal: account, excluded, trash } = this.#current
+        const docs = new Map<string, string>()
+        const changes = new Set<string>()
+        const checks: [string, string][] = []
+        for (const { document, book } of entries) {
+            const tips = prior.get(document)
+            if (!tips || !book || excluded.has(document) || trash.has(document) || this.#unavailable[book.library]) continue
+            if (tips.length !== 1 || !/^[0-9a-f]{64}$/.test(tips[0]!)) { changes.add(document); continue }
+            docs.set(book.library, document)
+            checks.push([book.library, tips[0]!])
         }
-        return () => {
-            store.changed = undefined
-            tabs?.close()
+        const stop = AbortSignal.any([signal, this.#children.signal, ...account ? [account] : []])
+        for (let i = 0; i < checks.length; i += 512) {
+            const batch = checks.slice(i, i + 512)
+            const expected = new Set(batch.map(([scope]) => scope))
+            const authorization = 'Bearer ' + await credential(token, stop)
+            const response = await fetch(key.relay + '/api/encrypted/v3/changes', {
+                method: 'POST', signal: stop, credentials: 'omit', redirect: 'error', cache: 'no-store',
+                headers: { authorization, 'content-type': 'application/json' }, body: JSON.stringify(batch),
+            })
+            if (!response.ok) throw Error('Could not refresh the search index')
+            const scopes: unknown = await response.json()
+            stop.throwIfAborted()
+            if (!Array.isArray(scopes) || scopes.length > batch.length) throw Error('Invalid inventory response')
+            for (const scope of scopes) {
+                if (!expected.delete(scope)) throw Error('Invalid inventory response')
+                changes.add(docs.get(scope)!)
+            }
         }
+        return changes
     }
 
     // The browsing cache is local. Sorting must never count as opening a file.
@@ -961,10 +1057,14 @@ export class Library {
         const times = new Map<string, number>()
         if (store instanceof IdbStorage) {
             const books = entries.filter(entry => entry.book)
-            const suffix = mode === 'lastOpened' ? '/view' : '/cache/modified'
-            await store.readBatch(books.map(entry => key.relay + '/api/encrypted/' + entry.book!.library + suffix), (bytes, index) => {
+            const paths = books.flatMap(entry => {
+                const scope = entry.book!.library, prefix = key.relay + '/api/encrypted/' + scope
+                return mode === 'lastOpened' ? [prefix + '/view'] : [prefix + '/cache/modified', 'v3/' + scope + '/modified']
+            })
+            await store.readBatch(paths, (bytes, index) => {
                 const time = bytes && Number(new TextDecoder().decode(bytes))
-                if (time && Number.isFinite(time)) times.set(books[index]!.document, time)
+                const id = books[mode === 'lastOpened' ? index : Math.floor(index / 2)]!.document
+                if (time && Number.isFinite(time) && time > (times.get(id) ?? 0)) times.set(id, time)
             })
         }
         return times
@@ -1010,7 +1110,8 @@ export class Library {
     }
 
     // Use only the unlocked directory. A preview never opens or renews a book.
-    async cover(document: string, mode: Access = 'online', signal?: AbortSignal) {
+    async cover(document: string, mode: Access = 'online', signal?: AbortSignal):
+        Promise<{ id: string; image: Uint8Array } | undefined> {
         const session = this.#current
         const { entries, store, key, token } = session
         const book = entries.find(item => item.document === document)?.book
@@ -1023,7 +1124,7 @@ export class Library {
         }
         if (!eligible()) return
         const lifetime = AbortSignal.any([this.#children.signal, ...[session.signal, signal].filter(s => !!s)])
-        const url = key.relay + '/api/encrypted/' + book.library + '/cover'
+        const url = key.relay + '/api/encrypted/v3/' + book.library + '/cover'
         const path = covers + url
         const old = await store.get(path).catch(() => null)
         lifetime.throwIfAborted()
@@ -1039,7 +1140,8 @@ export class Library {
                 return null
             })
             if (result?.status === 404 || result?.status === 423) {
-                if (old) await cacheCover(store, path, old, null, lifetime).catch(() => {})
+                const stale = !old || await cacheCover(store, path, old, null, lifetime).catch(() => {}) === 'replaced'
+                if (result.status === 404 && stale) return this.cover(document, 'local', lifetime)
                 return
             }
             if (result?.status === 200) {
@@ -1058,8 +1160,11 @@ export class Library {
                 } catch (error) {
                     if (mode !== 'prefer-online' || !interrupted(error, lifetime)) throw error
                 }
-            } else if (result && !(mode === 'prefer-online' && temporarilyUnavailable(result)) &&
-                (result.status !== 204 || result.headers.get('etag') !== '"' + id + '"')) return
+            } else if (result?.status === 204 && result.headers.get('etag') === '"' + id + '"') {
+                // A second tab may have installed or removed a newer image
+                // while the conditional response was in flight.
+                return this.cover(document, 'local', lifetime)
+            } else if (result && !(mode === 'prefer-online' && temporarilyUnavailable(result))) return
         }
         lifetime.throwIfAborted()
         if (!id || !data || data.length > (4 << 20) + 57 || !eligible()) return
@@ -1067,7 +1172,8 @@ export class Library {
         try {
             const image = vault.open(Kind.Cover, id, data)
             if (image.length > (4 << 20) || !valid_image('cover.png', image)) return
-            if (data !== old) await cacheCover(store, path, old, data, lifetime).catch(() => {})
+            if (data !== old && await cacheCover(store, path, old, data, lifetime).catch(() => {}) === 'replaced')
+                return this.cover(document, 'local', lifetime)
             if (!lifetime.aborted && eligible()) return { id, image }
         } finally { vault.free() }
     }
@@ -1130,7 +1236,7 @@ export class Library {
         const { book } = await this.open(document)
         try {
             let first: string | undefined
-            for (const row of book.trace()) if (row.action === 'Edit') { first = row.revision; break }
+            for (const row of book.trace()) if (row.action === 'edit' || row.action === 'import') { first = row.revision; break }
             if (!first || !sameBytes(await book.read(first, 'api/pdf') ?? null, media.copy ? encode(media.copy) : null)) return false
             const content = decode((await book.read(first, 'content'))!)
             if (media.pdfPages && (media.pdfPages !== content.pageCount ||
@@ -1174,7 +1280,7 @@ export class Library {
                         : await prepareBook(this, newNotebookKey(relay), document, name, parent, lifetime, media)
                     if (media) {
                         this.#imports.set(media.file, { identity, prepared })
-                        await Notebook[transfer](prepared, relay, token, lifetime, this.#current.key.library + '/' + tip)
+                        await Notebook[transfer](prepared, relay, token, lifetime)
                     }
                 }
                 // A retry may reuse the encrypted parts, never its earlier
@@ -1190,7 +1296,7 @@ export class Library {
                 await this.#save(tip, [...entries, entry], prepared?.initial)
                 break
             } catch (error) {
-                if (attempt || (error as { status?: number }).status !== 409) throw error
+                if (attempt || (error as { status?: number }).status !== 412) throw error
             }
         }
         if (media && prepared) {
@@ -1261,12 +1367,17 @@ export class Library {
                 if (revision === undefined) continue
                 const child = entry.book && await this.open(entry.document)
                 try {
-                    const { metadata, row } = await (child?.book ?? root)[editListing](entry, child?.tip ?? tip, revision, request, folders, source)
+                    // The atomic listing write compares the notebook and
+                    // directory against the relay. Publish any pending ink
+                    // first so the comparison never includes a local-only save.
+                    if (child && (await child.book.pending()).length) await child.book.main.sync()
+                    const at = child ? child.book.main.version() : tip
+                    const { metadata, row } = await (child?.book ?? root)[editListing](entry, at, revision, request, folders, source)
                     const parent = JSON.parse(metadata).parent
                     if (parent && visible.get(parent)?.kind !== 'folder') throw Error('Missing folder')
                     if (metadata === entry.metadata && !row) continue
                     const changed = { ...entry, metadata }
-                    if (child) changed.indexed = row?.[3] ?? child.tip
+                    if (child) changed.indexed = row?.save.commitment ?? child.book.anchor
                     if (row) rows.push(row)
                     next[i] = changed
                 } finally { child?.book.close() }
@@ -1276,7 +1387,7 @@ export class Library {
                 await this.#save(tip, next, rows.length ? rows : undefined)
                 return
             } catch (e) {
-                if (attempt >= 2 || (e as { status?: number })?.status !== 409) throw e
+                if (attempt >= 2 || (e as { status?: number })?.status !== 412) throw e
             }
         }
     }
@@ -1285,36 +1396,45 @@ export class Library {
     // even after the editor closes, without opening every notebook on the relay.
     async resumeEdits(signal: AbortSignal, active?: { document: string, book: Notebook }, refreshed = false) {
         const { store, key } = this.#current
-        const prefix = 'outbox/' + key.relay + '/api/encrypted/'
-        const pending = new Set(await store.keys(prefix))
+        const { main: pending, branches, damaged } = await LocalLog.outboxes(store)
         const visits = visitKey(key)
         const viewed = new Set(this.#availability?.free ? await store.keys(visits) : [])
         const held = new Set<string>()
-        if (!pending.size && !viewed.size) {
+        if (!pending.size && !branches.size && !viewed.size) {
             this.#heldWrites = held
-            return 0
+            await this.#flushActivity(signal)
+            return damaged
         }
         // Check the directory before uploading. Another device may have paused sync or moved the notebook to Trash.
         if (!refreshed) await this.refresh(signal)
-        let waiting = 0
+        let waiting = damaged
         const { entries, trash, excluded } = this.#current
         for (const { document, book } of entries) {
             if (!book) continue
-            const writing = pending.has(prefix + book.library), reading = viewed.has(visits + book.library)
-            if (!writing && !reading) continue
+            const writing = pending.has(book.library), reading = viewed.has(visits + book.library)
+            const owner = branches.size ? Stream.outboxOwner(book) : undefined
+            const drafts = owner ? branches.get(owner) : undefined
+            if (drafts) branches.delete(owner!)
+            const queued = writing || !!drafts?.size
+            if (!queued && !reading) continue
             signal.throwIfAborted()
             if (trash.has(document) || excluded.has(document)) {
-                if (writing) held.add(document)
+                if (queued) held.add(document)
                 continue
             }
             try {
                 if (this.#unavailable[book.library]) {
                     if (this.#unavailable[book.library] === 'tablet') await this.requestSync(document, signal)
-                    if (writing) waiting++
+                    if (queued) waiting++
                     continue
                 }
-                const needsSpace = writing && reading && this.#availability?.paused
-                if (active?.document === document && (!writing || sameBytes(await store.get(prefix + book.library), encode(active.book.editorTip())))) {
+                // The canvas handles its own stream. A closed sibling can
+                // still owe Main or a different private branch of this book.
+                const foreground = active?.document === document ? active.book.editingScope : undefined
+                if (foreground) drafts?.delete(foreground)
+                if (!writing && !reading && !drafts?.size) continue
+                const needsSpace = queued && reading && this.#availability?.paused
+                if (active?.document === document && foreground === book.library && !drafts?.size) {
                     // A refused upload stops before the usual pull. Verify the
                     // current head without replacing the page under the pen.
                     if (needsSpace) await active.book.pull(true, signal)
@@ -1327,18 +1447,26 @@ export class Library {
                     // accepts a local draft as proof. A stale visit must not block a save.
                     if (needsSpace)
                         await this.#renew(book, opened.book, signal).catch(() => signal.throwIfAborted())
-                    if (writing) await opened.book.exchangeEditor(undefined, signal)
+                    if (writing && foreground !== book.library) await opened.book.exchangeEditor(undefined, signal)
+                    if (drafts?.size) {
+                        // Recheck the encrypted catalogue on a separate
+                        // notebook. Never switch or merge the visible canvas.
+                        const { Branches } = await import('./branches')
+                        const manager = new Branches(await opened.book.branchLog())
+                        waiting += await manager.resumePending(drafts, signal)
+                    }
                     // A closed tab has no canvas to refresh. Its visit can
                     // finish once the verified live version is on disk.
                     if (reading) await this.#renew(book, opened.book, signal)
                 } finally { opened.book.close() }
             } catch {
                 signal.throwIfAborted()
-                if (writing) waiting++
+                if (queued) waiting++
             }
         }
         this.#heldWrites = held
-        return waiting + held.size
+        await this.#flushActivity(signal)
+        return waiting + held.size + branches.size
     }
 
     async open(document: string, mode: Access | { pdf: Access } = 'online', stop?: AbortSignal) {
@@ -1386,17 +1514,16 @@ export class Library {
                 pages.push({ id, name: names[id] ?? '', text })
             }
             this.#guard(document)
-            if (prior?.some(id => !book.hasRevision(id))) throw Error('Incomplete notebook history')
-            return { tags: tags as unknown, pageTags: pageTags as unknown, pages, partial, tips: book.confirmedTips() }
+            return { tags: tags as unknown, pageTags: pageTags as unknown, pages, partial, tips: [tip] }
         } finally { book.close() }
     }
 
     // Open the last saved version for inspection without adopting local
     // drafts, advancing reading position or granting write access.
-    async previewTrash(document: string, mode: Access = 'online') {
+    async previewTrash(document: string, mode: Access = 'online', signal?: AbortSignal) {
         const allowed = () => this.#current.trash.has(document) && !this.#current.excluded.has(document)
         if (!allowed()) throw Error('Not in Trash')
-        const item = await this.#open(document, { preview: mode })
+        const item = await this.#open(document, { preview: mode }, signal)
         if (allowed()) return item
         item.book.close()
         throw Error('Trash changed')
@@ -1413,7 +1540,7 @@ export class Library {
         const file = JSON.stringify({ version: 1, document, relay, library, key, revision })
         const local = this.#children.signal
         const lifetime = AbortSignal.any([local, ...signal ? [signal] : [], ...stop ? [stop] : []])
-        const child = await Notebook.recover(file, relay, token, scratch ?? store, lifetime, mode).catch(async error => {
+        const child = await Notebook.recover(file, relay, token, scratch ?? store, lifetime, mode, { generation: this.generation }).catch(async error => {
             if (error instanceof TabletRequired && !lifetime.aborted) await this.#readWindow()
             throw error
         })
@@ -1465,7 +1592,7 @@ export class Library {
                 const kind = decode(content).fileType || 'notebook'
                 const i = known.get(item.document)
                 if (i === undefined) {
-                    entries.push({ document: item.document, metadata, book: { library: item.library, key, revision: item.tip, kind } })
+                    entries.push({ document: item.document, metadata, book: { library: item.library, key, revision: item.book.anchor, kind } })
                     continue
                 }
                 // A registered notebook can rotate in another library. Keep
@@ -1484,20 +1611,21 @@ export class Library {
         if (entries.some((entry, i) => saved[i] !== entry)) await this.#save(tip, entries)
     }
 
-    async #save(tip: string, entries: Entry[], initial?: Upload[]) {
+    async #save(tip: string, entries: Entry[], initial?: Upload[], signal?: AbortSignal) {
         const { root, key: { library }, bytes } = this.#current
         if (this.#current.tip !== tip || root.directoryHead(tip) !== tip)
-            throw Object.assign(Error('Library changed'), { status: 409 })
+            throw Object.assign(Error('Library changed'), { status: 412 })
         const listing = directory(entries, library)
         const id = await keyLock(this.#current.store, false, () => {
             this.#children.signal.throwIfAborted()
-            return root.commitDirectory(tip, bytes, listing.bytes, initial)
+            return root.commitDirectory(tip, bytes, listing.bytes, initial, undefined, signal)
         })
         if (root.directoryHead(id) !== id || this.#current.tip !== tip) {
-            await this.refresh()
+            await this.refresh(signal)
             return
         }
         Object.assign(this.#current, { tip: id, ...listing })
+        notifyBrowser(this.#current.store, 'directory')
     }
 
     // Reopen each notebook with the new key and verify the exact marker we
@@ -1524,29 +1652,46 @@ export class Library {
         // keep writing with the old key. Check again on each open and commit.
         if (entries.some(e => e.book && this.#unavailable[e.book.library])) throw new TabletRequired()
         const next: Entry[] = []
-        const markers: Rotation[] = []
         const pins: [string, string][] = []
+        if (!enroll) throw Error('Sign in to change the library key')
+        const expected: {stream:string; tag:string}[] = []
+        const additional: {stream:string; save:Save}[] = []
+        const generation = this.generation
         const total = entries.filter(e => e.book).length
         const prior = transfer?.prior
         const checked = prior?.before === tip && prior.total === total ? prior.checked : 0
         const progress = { before: tip, total, checked }
         await transfer?.report(progress)
-        let size = 1
-        const add = (row: Rotation) => {
-            size += JSON.stringify(row).length + 1
-            if (size > 32 * 1024 * 1024) throw Error('Library too large to change keys')
-            markers.push(row)
+        const rotate = async (stream: Stream, previous: string) => {
+            if (stream.tag !== stream.log.tag() || (await stream.cache.pending()).length || stream.log.held())
+                throw Error('Finish syncing before changing keys')
+            return previous + '.' + stream.tag + randomKey()
         }
         for (const entry of entries) {
             if (!entry.book) { next.push(entry); continue }
-            // Rebuild fresh keys in memory. Even cached journals must validate
-            // against this directory and pass the relay's atomic frontier check.
             const { book } = await this.#openForKey(entry, pins.length < checked)
             try {
-                const marker = book[rotate](entry.book.key)
-                add(marker.row)
-                pins.push([entry.document, marker.row[3]])
-                next.push({ ...entry, book: { ...entry.book, key: marker.key } })
+                const stream = book.main
+                if (pins.length < checked) await stream.pull()
+                const fresh = await rotate(stream, entry.book.key)
+                expected.push({stream:stream.scope, tag:stream.tag})
+                const { Branches } = await import('./branches')
+                const plan = await new Branches(await book.branchLog()).rotation(rotate)
+                expected.push(...plan.expected)
+                if (plan.updates.size) {
+                    const main = stream.rotated(fresh, generation+1)
+                    try {
+                        const catalogue = plan.catalogue.rotated(catalogueKey(main, fresh), generation+1, stream.tag)
+                        try {
+                            const edits = await catalogue.edits(plan.updates, plan.version)
+                            const sealed = catalogue.prepare(edits(), 'rotate', plan.version)
+                            await plan.catalogue.stage(sealed)
+                            additional.push({stream:catalogue.scope,save:sealed.save})
+                        } finally { catalogue.close() }
+                    } finally { main.close() }
+                }
+                pins.push([entry.document,book.anchor])
+                next.push({ ...entry, book: { ...entry.book, key:fresh } })
             } finally { book.close() }
             if (pins.length > checked) await transfer?.report({ ...progress, checked: pins.length })
         }
@@ -1554,38 +1699,37 @@ export class Library {
             if (this.#current.tip !== tip || root.directoryHead(tip) !== tip) throw Error('Library changed')
         }
         check()
-        if ((await root.pending()).length) throw Error('Sync this device before changing keys')
-        const marker = root[rotate](key.key, markers.length
-            ? { before: bytes, after: directory(next, key.library).bytes } : undefined)
+        const fresh = await rotate(root.main,key.key)
+        expected.push({stream:key.library, tag:tip})
+        const rotated = root.main.rotated(fresh,generation+1)
+        let marker:Sealed
+        try {
+            const edit = new EditSet()
+            edit.put('directory', bytes, directory(next, key.library).bytes)
+            marker = rotated.prepare(edit, 'rotate', tip)
+        } finally { rotated.close() }
+        await root.main.stage(marker)
         check()
-        add(marker.row)
-        const keyFile = JSON.stringify({ version: 2, ...key, key: marker.key, revision: marker.row[3] })
+        const revision = marker.save.commitment
+        const keyFile = JSON.stringify({ version: 2, ...key, key: fresh, revision })
         readKey(keyFile, key.relay)
-        const access = await enroll?.(keyFile)
-        const prepared = { ...progress, checked: total, receipt: { revision: marker.row[3], pins, verified: 0 } }
+        const access = await enroll(keyFile)
+        if (access.root !== key.library || access.anchor !== revision || access.generation !== generation)
+            throw Error('Unexpected library key')
+        const prepared = { ...progress, checked: total, receipt: { revision, pins, verified: 0 } }
         await transfer?.report(prepared)
         let sent = false, busy = false
         const submit = async () => {
-            // If the last attempt never reached the relay, an old
-            // writer could have saved locally in the meantime.
-            for (const [scope, , , , , tips] of markers) {
-                const prefix = key.relay + '/api/encrypted/' + scope + '/'
-                if ((await store.keys(prefix + 'pending/')).length)
-                    throw Object.assign(Error('Publish staged changes first'), { status: 409 })
-                for (const name of [prefix + 'editor', ...await store.keys(prefix + 'draft/')]) {
-                    const value = await store.get(name)
-                    if (value && !decodeTips(value).every(t => tips.includes(t))) throw Object.assign(Error('Draft changed'), { status: 409 })
-                }
-            }
+            const pending = new Set(await LocalLog.pendingStreams(store))
+            if (expected.some(e => pending.has(e.stream))) throw Error('Sync pending edits before changing keys')
             check()
-            const retry = sent
             sent = true
-            try { await marker.commit(markers, access) } catch (error) {
-                const status = (error as { status?: number })?.status
-                if (status && (status < 500 || status === 507)) {
-                    sent = retry
-                    throw error
-                }
+            try {
+                await enrollLibrary(root.main, { ...access, rotate:true, expected, save:marker.save, additional },signal)
+            } catch (error) {
+                const status = (error as {status?:number})?.status
+                if (status && (status<500 || status===507)) { sent = false; throw error }
+                // Verification below handles loss of the response after commit.
             }
         }
         const activate = async (saved: string, confirm?: (saved: string) => Promise<void>) => {
@@ -1595,7 +1739,7 @@ export class Library {
             busy = true
             let updated: Library | undefined
             try {
-                const recover = () => Library.recover(saved, key.relay, token, store, signal)
+                const recover = () => Library.recover(saved, key.relay, token, store, signal, 'online',{generation:generation+1})
                 // On retry, look for the new directory first. Another tab
                 // may have saved offline after the relay accepted our write.
                 if (sent) updated = await recover().catch(() => undefined)
@@ -1688,306 +1832,224 @@ function readKey(file: string, relay: string) {
     return { relay, library, key, document, revision }
 }
 
-const busyEditors = new WeakSet<KeyValueStorage>()
+
+async function enrollLibrary(stream: Stream, data: Enrollment & { save:Save; rotate?:true; expected?:{stream:string;tag:string}[];additional?:{stream:string;save:Save}[] },signal?: AbortSignal) {
+    const response = await stream.request('/api/account/library', post(data,signal))
+    if (!response.ok) {
+        const { status } = response
+        await response.body?.cancel()
+        throw Object.assign(Error(status===409 ? 'Library changed' : 'Could not save library access'), { status })
+    }
+    await response.body?.cancel()
+}
+
+// Each generation gets a distinct private catalogue key. The address
+// remains stable across a rotation. No branch names leave the client.
+function catalogueKey(stream:Stream,key:string) {
+    return key.split('.').map((item,i)=>
+        (i ? item.slice(0,64) : '') + stream.log.revision_key('branch catalogue',i)).join('.')
+}
+
+const pieceSize = 16 << 20
 
 export class Notebook {
     [guard]?: () => string
-    private readonly history: History
+    private active: Stream
+    private catalogue?: Stream
+    private branches?: BranchLog
+    private opening = new Map<string, Promise<Stream>>()
+    private readonly children = new Map<string,Stream>()
     private readonly library: string
-    private readonly url: string
+    private readonly store: KeyValueStorage
     private readonly prefix: string
-    private windowEnabled?: boolean
     private release?: () => void
-    private onFailure?: (() => Promise<void>)[]
-    private cursor: Uint8Array | null = null
-    private editorId = crypto.randomUUID().replaceAll('-', '')
-    private editors: EditorTip[] = []
-    private readonly tips = new Map<string, string>()
-    private readonly unsent = new Map<string, string>()
-    private count = 0
-    private installing = false
+    private signal: AbortSignal
     private closed = false
-    private pulls = Promise.resolve()
-    private writes = Promise.resolve()
-    private displayed?: string
-    private signal?: AbortSignal
-    private exchanging = false
-    private heldEditor: string | undefined
+    private displayed: string | undefined
+    private displayedRepair = 0
+    private author: string | undefined
+    get editorAuthor(){ return this.author }
+    private writes: Promise<unknown> = Promise.resolve()
 
-    private constructor(credential: NotebookKey, private token: Token, private store: KeyValueStorage, private readonly preview = false) {
-        this.library = credential.library
-        this.url = origin(credential.relay) + '/api/encrypted/' + this.library
-        this.prefix = this.url + '/'
-        this.history = new History(vaultFor(credential))
+    private constructor(private key: NotebookKey, readonly main: Stream, private preview=false) {
+        this.active=main
+        this.library=key.library
+        this.store=main.store
+        this.signal=main.signal
+        this.prefix=key.relay+'/api/encrypted/'+key.library+'/'
     }
 
-    static async [transfer]({ entry, parts, initial }: NewBook, relay: string, token: Token, signal: AbortSignal, directory: string) {
-        const { key, library } = entry.book!
-        const book = new Notebook({ relay, library, key }, token, new MemoryStorage())
-        book[guard] = () => directory
-        try {
-            for (const [i, body] of parts.entries()) {
-                const [, , , id, inline] = initial[i]!
-                if (inline) continue
-                const receipt = await book.request('/' + id + '?stage=1', signal, { body, parent: 'new' })
-                if ((await receipt.json()).id !== id) throw Error('Wrong upload receipt')
-            }
-        } finally { book.close() }
+    static async [transfer](prepared:NewBook, relay:string, token:Token, signal:AbortSignal) {
+        const s = new Stream({ ...prepared.entry.book!, relay }, {token:s=>credential(token,s), store:new MemoryStorage(), signal})
+        try { await s.stage(prepared.sealed) } finally { s.close() }
     }
 
-    // Feed the uploaded bytes through the ordinary receipt transaction.
-    // A quota abort can never leave a large packet without a receipt.
-    static async [cacheImport]({ entry, parts, initial }: NewBook, session: OpenLibrary, signal: AbortSignal) {
-        const { key, library } = entry.book!
-        const book = await Notebook.open({ relay: session.key.relay, library, key }, session.token, session.store, signal)
-        try {
-            await book.receive(true, signal, new Map(parts.map((bytes, i) => [initial[i]![3], bytes])))
-        } finally { book.close() }
+    static async [cacheImport](prepared:NewBook, session:OpenLibrary, signal:AbortSignal) {
+        const s = new Stream({ ...prepared.entry.book!, relay:session.key.relay }, {token:s=>credential(session.token,s), store:session.store, signal})
+        try { await s.cache.receive([prepared.sealed.save],prepared.sealed.objects) } finally { s.close() }
     }
 
-    // At quota during a key change, the browser may still have the
-    // pre-rotation packets. Inspect only that authenticated prefix for
-    // eviction. Opening the book still requires the supplied key and pins.
-    static async [cached](key: NotebookKey, token: Token, store: IdbStorage, signal?: AbortSignal): Promise<Notebook> {
-        const book = new Notebook(key, token, store)
-        if (signal) book.signal = signal
-        try {
-            await book.resumeHistory()
-            if (!book.cursor || book.head(key.library)) return book
-            const changes = Array.from(book.trace()).filter(row => row.action === 'Rotate').length
-            const prior = key.key.split('.').slice(0, changes + 1).join('.')
-            if (prior === key.key) return book
-            book.close()
-            return Notebook[cached]({ ...key, key: prior }, token, store, signal)
-        } catch (error) { book.close(); throw error }
+    static async [confirmPins](key:NotebookKey, ids:string[], token:Token,signal:AbortSignal) {
+        if(ids.length!==1) return false
+        const s=new Stream(key,{store:new MemoryStorage(),token:s=>credential(token,s),signal})
+        try {return (await s.inventory()).tag===ids[0]} finally {s.close()}
     }
 
-    static async [confirmPins](key: NotebookKey, tips: string[], token: Token, signal?: AbortSignal) {
-        const book = new Notebook(key, token, new MemoryStorage())
-        try {
-            const response = await book.request('', signal, { body: encode(tips) })
-            const rows = await response.json()
-            if (!Array.isArray(rows)) throw Error('Incomplete notebook history')
-            return rows.length === 0
-        } finally { book.close() }
+    async [usage](scopes:string[], signal?:AbortSignal) {
+        return json<any>(await this.main.request(this.main.path+'sizes',post(scopes,signal)))
     }
 
-    async [usage](scopes: string[], signal?: AbortSignal) {
-        return (await this.request('?sizes=1', signal, { body: encode(scopes) })).json()
-    }
-
-    async [windowControl](head: string, scopes: string[], action?: WindowAction, signal?: AbortSignal) {
-        if (!action && !this.windowEnabled) return
-        const target = action && ('open' in action ? action.open[0] : action.request)
-        const status: Availability['status'] = []
-        for (let i = 0; ; i += scopeBatch) {
-            const batch = scopes.slice(i, i + scopeBatch)
-            const body = encode({ head, scopes: batch, ...target && batch.includes(target) && action })
-            const response = await this.request('?window=1', signal, { body })
-            const page = availability(await response.json())
+    async [windowControl](head:string,scopes:string[],action?:WindowAction,signal?:AbortSignal) {
+        if(!action && !this.main.policy) return
+        const target=action && ('open' in action ? action.open[0] : action.request)
+        const status:Availability['status']=[]
+        const sorted=scopes.slice().sort()
+        for(let i=0;;i+=scopeBatch) {
+            const batch=sorted.slice(i,i+scopeBatch)
+            const body={ head, scopes:batch, ...target && batch.includes(target) && action }
+            const response=await this.main.request(this.main.path+'window',post(body,signal))
+            const value=await json<unknown>(response)
+            if(value && typeof value==='object' && !Object.keys(value).length) return
+            const page=availability(value)
             status.push(...page.status)
-            if (i + scopeBatch >= scopes.length) return { ...page, status }
+            if(i+scopeBatch>=sorted.length) return {...page,status}
         }
     }
 
-    async viewed() {
-        if (!this.preview && this.store instanceof IdbStorage && !this.closed)
-            await this.store.set(this.prefix + 'view', encode(performance.timeOrigin + performance.now()))
-                .then(() => notifyBrowser(this.store, 'lastOpened')).catch(() => {})
+    async viewed(store = this.store, markers?: (time: number) => [string, Uint8Array][]) {
+        if (this.preview || this.closed || store !== this.store) throw Error('Notebook unavailable')
+        if (!(store instanceof IdbStorage) && !markers) return
+        const key = this.prefix + 'view'
+        const opened = Math.trunc(performance.timeOrigin + performance.now())
+        await store.update([key], ([prior]) => {
+            const cached = prior && Number(new TextDecoder().decode(prior))
+            const time = cached && Number.isFinite(cached) ? Math.max(opened, Math.trunc(cached)) : opened
+            return { result: undefined, writes: [[key, encode(time)], ...markers?.(time) ?? []] }
+        })
+        notifyBrowser(store, 'lastOpened')
     }
-
-    // Work under an exclusive, non-blocking cache lock. Open the confirmed
-    // journal only. In particular, never resume a draft while freeing space.
-    static async [evict](session: OpenLibrary, entry: Entry, store: IdbStorage, view: Uint8Array | null, active: (deadline?: AbortSignal) => boolean, limit: AbortSignal) {
-        const { key, library, revision } = entry.book!
-        const url = session.key.relay + '/api/encrypted/' + library
-        const prefix = url + '/'
-        const [editor, outbox] = await store.getPair(prefix + 'editor', 'outbox/' + url)
-        if (outbox || !sameBytes(await store.get(prefix + 'view'), view)) return false
-        const [cursor, first] = await store.getPair(prefix + 'cursor', prefix + 'entry/0')
-        if (!cursor || !first) return false
-        const { count, last } = decode(cursor)
-        if (!Number.isSafeInteger(count) || count < 1) return false
-        const cold = !await store.has(prefix + receiptId(first))
-        const credential = { relay: session.key.relay, key, library }
-        const book = cold ? new Notebook(credential, session.token, store)
-            : await Notebook[cached](credential, session.token, store, session.signal)
+    static async [evict](session: OpenLibrary, entry: Entry, store: IdbStorage, view: Uint8Array | null,
+        active: (limit?: AbortSignal) => boolean, limit: AbortSignal) {
+        const { token, key, signal } = session
+        const child = entry.book!
+        const prefix = key.relay + '/api/encrypted/' + child.library + '/'
+        const prior = prefix + 'view'
+        const connect = (deadline: AbortSignal) => new Stream({ ...child, relay: key.relay }, {
+            store, token: stop => credential(token, stop), generation: session.root.generation,
+            signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+        })
+        const stream = connect(limit)
         try {
-            const all: string[] = []
-            if (cold) {
-                // A refill writes the last packet first. Its receipts were
-                // retained by an earlier eviction, including all trust pins.
-                if (view || !await store.has(prefix + last)) return false
-                for (let i = 0; i < count; i++) all.push(receiptId(await book.required('entry/' + i)))
-            } else {
-                const rows = [...book.trace()]
-                const partial = !editor && !view && rows.every(row => row.action === 'Part')
-                if (!partial && (!book.coversProof(session.proof) || !book.covers(revision, entry.indexed ?? revision) ||
-                    book.forks().length || book.index.replica_tips().length)) return false
-                for (const row of rows) all.push(row.revision)
-            }
-            const ids = new Set(all)
-            if (ids.size !== count || all.at(-1) !== last || editor && !decodeTips(editor).every(t => ids.has(t))) return false
-            // A relay restored from an older backup may lack earlier packets.
-            for (let i = 0; i < all.length; i += 128) {
-                if (!active()) return false
-                const verify = async () => (await book.request('?verify=1', limit, { body: encode(all.slice(i, i + 128)) })).json()
-                const response = await verify().catch(error => {
-                    if (!(error instanceof RelayUnavailable) || !active()) throw error
-                    return verify()
-                })
-                if (response.verified !== true) return false
-            }
-            const removed = await store.removeIf(prefix, [
-                [prefix + 'cursor', cursor], [prefix + 'editor', editor], [prefix + 'view', view], ['outbox/' + url, null],
-            ], names => {
-                if (!active()) return []
-                const drop = []
-                for (const name of names) {
-                    const k = name.slice(prefix.length)
-                    if (k === 'view' || k.startsWith('cache/') || ids.has(k)) drop.push(name)
-                    else if (k !== 'editor' && k !== 'cursor' && !k.startsWith('entry/')) return []
-                }
-                return drop
-            })
-            if (!removed || !view) return removed
-            // Browser quota estimates can be much higher than the enforced
-            // limit. On failed rotation, refill recent books first, without
-            // recursively evicting another book or replacing a newer visit.
+            if (!active() || !sameBytes(await store.get(prior), view)) return false
+            // The notebook's exclusive idle lock also fences branch writers.
+            // A draft may reference pages or objects owned by Main.
+            const { branches, damaged } = await LocalLog.outboxes(store)
+            if (damaged || branches.has(Stream.outboxOwner(child))) return false
+            await stream.local()
+            if (!stream.log.contains(child.revision)) return false
+            const dropped = await stream.evict(limit, active)
+            if (!dropped || !view) return !!dropped
+            // The actual quota can be far below navigator.storage.estimate().
+            // If the incoming write never fits, restore recent reads first.
             return async () => {
                 await store.whenIdle(prefix, async () => {
                     const refill = AbortSignal.timeout(15_000)
-                    if (!active(refill) || !sameBytes(await store.get(prefix + 'cursor'), cursor) ||
-                        await store.has(prefix + 'view')) return
-                    const prior = new Notebook(credential, session.token, store)
-                    prior.signal = session.signal ? AbortSignal.any([refill, session.signal]) : refill
-                    try {
-                        await prior.refill(store, 'online', false)
-                        if (active(refill)) await store.set(prefix + 'view', view)
-                    } finally { prior.close() }
+                    if (!active(refill) || !sameBytes(await store.get(prior), view)) return
+                    const previous = connect(refill)
+                    try { await previous.refill(dropped, refill) }
+                    finally { previous.close() }
                 })
             }
-        } finally { book.close() }
+        } finally { stream.close() }
     }
 
-    // Keep the receipt list and all trust anchors. Return the first packet
-    // last, so an interrupted download is still recognizable on restart.
-    private async refill(store: IdbStorage, mode: Access, rotate = true) {
-        const first = await store.get(this.prefix + 'entry/0')
-        if (!first) return
-        if (await store.has(this.prefix + receiptId(first))) return
-        if (mode === 'local') throw Error('Reconnect to open this document')
-        const { count } = decode(await this.required('cursor'))
-        if (!Number.isSafeInteger(count) || count < 1) throw Error('Invalid history cursor')
-        for (let i = count - 1; i >= 0; i--) {
-            const receipt = receiptId(await this.required('entry/' + i))
-            if (await store.has(this.prefix + receipt)) continue
-            const packet = await (await this.request('/' + receipt)).bytes()
-            if (Vault.id(packet) !== receipt) throw Error('Missing accepted revision')
-            if (rotate) await store.setStrict(this.prefix + receipt, packet, this.onFailure)
-            else await store.set(this.prefix + receipt, packet)
-        }
+    static async [cached](key:NotebookKey,token:Token,store:KeyValueStorage,signal?:AbortSignal) {
+        const s=new Stream(key,{token:s=>credential(token,s),store,signal})
+        try { await s.local(); return new Notebook(key,s,true) }
+        catch (error) { s.close(); throw error }
     }
 
-    private async resumeHistory() {
-        const cursor = await this.store.get(this.prefix + 'cursor')
-        if (sameBytes(cursor, this.cursor)) return
-        if (!cursor) throw Error('Missing local history')
-        this.installing = true
+    static async open(key:NotebookKey,token:Token,store:KeyValueStorage,signal?:AbortSignal,access:OpenMode='local',options:OpenOptions={}) {
+        const preview=typeof access!=='string' && 'preview' in access
+        const mode=typeof access==='string' ? access : preview ? access.preview : access.pdf
+        const connection={ store,token:(s:AbortSignal)=>credential(token,s),signal,generation:options.generation }
+        const stream=new Stream(key,connection)
+        const book=new Notebook(key,stream,preview)
         try {
-            const { count, last } = decode(cursor)
-            if (!Number.isSafeInteger(count) || count <= this.count) throw Error('Invalid history cursor')
-            // Read small windows of headers and authenticate each packet
-            // in journal order, including history from older clients.
-            let lastSeen
-            while (this.count < count) {
-                const rows: Header[] = []
-                const keys = Array.from({ length: Math.min(32, count - this.count) }, (_, i) => 'entry/' + (this.count + i))
-                await this.readBatch(keys, bytes => rows.push(decode(bytes)))
-                await this.readBatch(rows.map(r => r.id), (sealed, i) => {
-                    const { branch, parent, id } = rows[i]!
-                    this.checkOpen()
-                    this.history.receive(branch, parent, id, sealed)
-                    this.unsent.delete(id)
-                    this.count++
-                    lastSeen = id
-                })
+            if(store instanceof IdbStorage && globalThis.navigator?.locks) {
+                book.release=await store.hold(book.prefix,book.signal)
+                book.signal.addEventListener('abort',book.release,{once:true})
             }
-            if (last !== lastSeen) throw Error('Incomplete history')
-            this.cursor = cursor
-        } catch (error) {
-            this.close()
-            throw error
-        } finally { this.installing = false }
-    }
-
-    static async open(credential: NotebookKey, token: Token, store: KeyValueStorage, signal?: AbortSignal, access: OpenMode = 'local') {
-        const preview = typeof access !== 'string' && 'preview' in access
-        const mode = typeof access === 'string' ? access : preview ? access.preview : access.pdf
-        const book = new Notebook(credential, token, store, preview)
-        if (signal) book.signal = signal
-        try {
-            if (store instanceof IdbStorage) {
-                if (globalThis.navigator?.locks) {
-                    book.release = await store.hold(book.prefix, signal)
-                    signal?.addEventListener('abort', book.release, { once: true })
-                    signal?.throwIfAborted()
-                }
-                book.onFailure = []
-                await book.refill(store, mode)
-            }
-            const pdf = typeof access !== 'string' && 'pdf' in access
-            if (pdf) book.history.opening_pdf(true)
-            await book.resumeHistory()
-            // A lost reply may have left an accepted prefix in the local
-            // queue. Receive those exact IDs and any key change first.
-            const path = windowKey(credential.relay)
-            if (mode !== 'local') {
-                const prior = await store.get(path)
+            await stream.local()
+            if (mode === 'local' && !stream.log.count() && (await stream.cache.receipts()).length)
+                throw Error('Reconnect to open this document')
+            const window=windowKey(key.relay)
+            const prior=await store.get(window)
+            if(mode!=='local') {
                 try {
-                    await book.pull()
-                    if (holds(prior).status[credential.library] && book.head(credential.library)) await book.hold(prior)
-                } catch (error) {
-                    if (mode !== 'prefer-online' || !book.cursor || !(error instanceof RelayUnavailable)) throw error
-                    book.checkOpen()
+                    await stream.pull()
+                    if(holds(prior).status[key.library] && stream.log.count()) {
+                        const next=holds(prior)
+                        delete next.status[key.library]
+                        await store.update([window],([v])=>({result:undefined,writes:sameBytes(v!,prior)?[[window,encode(next)]]:[]}))
+                    }
+                } catch(error) {
+                    if(mode!=='prefer-online' || !(error instanceof RelayUnavailable) || !stream.log.count()) throw error
                 }
             }
-            if (pdf) book.history.opening_pdf(false)
-            if (!preview) await book.resumeWriters()
-            if (holds(await store.get(path)).status[credential.library]) throw new TabletRequired()
+            if(holds(await store.get(window)).status[key.library]) throw new TabletRequired()
+            if(stream.log.held()) throw Error('Missing notebook edits. Reconnect to finish syncing.')
             return book
-        } catch (error) {
-            book.close()
-            // An initial download can span many transactions. Reclaim its
-            // verified, unviewed prefix before restoring recent books.
-            if (book.onFailure?.length && store instanceof IdbStorage) {
-                await store.makeRoom?.(book.prefix).catch(() => {})
-                for (const restore of book.onFailure.reverse()) await restore().catch(() => {})
-            }
-            throw error
-        } finally { delete book.onFailure }
+        } catch(error) {book.close(); throw error}
+    }
+
+    static async shared(relay:string,share:ShareKey,signal:AbortSignal) {
+        const {token,role,stream:library,generation,key}=share
+        if(!/^weft_share_[0-9a-f]{64}$/.test(token) || generation!==1 || !['view','edit'].includes(role) ||
+            !/^[0-9a-f]{32}$/.test(library) || !/^[0-9a-f]{64}$/.test(key)) throw Error('Invalid share link')
+        const info={relay:origin(relay),library,key}
+        const store=role==='edit' && globalThis.indexedDB ? new BrowserStorage('weft-guest/'+library) : new MemoryStorage()
+        const stream=new Stream(info,{store,token:async()=>token,signal,guest:role})
+        try {
+            const rights=await json<{role:string;stream:string;generation:number}>(await stream.request('/api/shares/access'))
+            if(rights.stream!==library || rights.role!==role || rights.generation!==1) throw Error('This link has changed')
+            await stream.pull()
+            if(!stream.log.count()) throw Error('Waiting for the first shared page')
+            await (await import('./public-state')).validateSharedView(stream,stream.version())
+            return new Notebook(info,stream,role==='view')
+        } catch (error) { stream.close(); throw error }
+    }
+
+    async imported(complete = false) {
+        if (!complete) return alreadyConverted(this.main)
+        const check = await this.store.get('v3/'+this.library+'/allConverted')
+        return !!check && this.main.log.contains(new TextDecoder().decode(this.main.log.open_local('allConverted',check)))
+    }
+    async upgrade(anchor:string, offline:boolean) { return convert(this.main,this.key.relay,anchor,offline) }
+    async finishUpgrade() {
+        await this.store.set('v3/'+this.library+'/allConverted', this.main.log.seal_local('allConverted',new TextEncoder().encode(this.anchor)))
     }
 
     // The relay comes from the user's connection settings. A file must never
     // choose the destination for the caller's access token.
-    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: OpenMode = 'online') {
+    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: OpenMode = 'online', options:OpenOptions = {}) {
         const invalid = Error('Invalid notebook key file')
         const { library, key, document, revision } = readKey(file, relay)
         if (!document) throw invalid
-        const book = await Notebook.open({ relay, library, key }, token, store, signal, mode)
+        const book = await Notebook.open({ relay, library, key }, token, store, signal, mode, options)
         try {
             const tip = book.head(library)
-            if (!tip || !book.index.live_contains(library, revision ?? tip)) throw Error('Incomplete notebook history')
+            if (!tip || !book.hasRevision(revision ?? tip)) throw Error('Incomplete notebook history')
             const identity = await book.read(tip, 'document')
             if (!sameBytes(identity ?? null, new TextEncoder().encode(document))) throw invalid
             return {
                 book, library, document, tip,
                 tabletProfile(deviceToken: string) {
                     const { profile } = createTabletEnrollment(relay, document, deviceToken, { relay, library, key })
-                    return { ...profile, sync: { ...profile.sync, from: book.head(library)! } }
+                    return { ...profile, sync: { ...profile.sync, from: book.anchor } }
                 },
                 get keyFile() {
-                    return JSON.stringify({ version: 1, relay: origin(relay), library, key, document, revision: book.head(library) })
+                    return JSON.stringify({ version: 1, relay: origin(relay), library, key, document, revision: book.anchor })
                 },
             }
         } catch (error) {
@@ -1995,36 +2057,140 @@ export class Notebook {
             throw error
         }
     }
-
     close() {
-        if (this.release) {
-            this.release()
-            this.signal?.removeEventListener('abort', this.release)
+        if(this.closed) return
+        this.closed=true
+        for(const child of this.children.values()) child.close()
+        this.children.clear()
+        this.catalogue?.close()
+        this.main.close()
+        this.release?.()
+    }
+
+    get anchor(){
+        const id=this.main.anchor
+        if(!id) throw Error('Missing notebook revision')
+        return id
+    }
+    get generation(){ return this.main.generation }
+    get editingScope(){ return this.active.scope }
+    events(account: string) {
+        const feeds = [this.active.events(account)]
+        // A private branch can be archived without a change to its pages.
+        if (this.active !== this.main && this.catalogue) feeds.push(this.catalogue.events(account))
+        return feeds
+    }
+    private checkOpen(){
+        if(this.closed) throw Error('Notebook closed')
+        this.signal.throwIfAborted()
+    }
+
+    private writable(){
+        this.checkOpen()
+        if(this.preview) throw Error('Read only')
+        this[guard]?.()
+    }
+
+    async branchLog():Promise<BranchLog>{
+        this.writable()
+        if(this.main.connection.guest || this.main.connection.shared) throw Error('Owner access required')
+        if(this.branches) return this.branches
+        const {ownerBranches}=await import('./branch-log')
+        this.writable()
+        const library=this.main.log.revision_key('branch address').slice(0,32)
+        const key=catalogueKey(this.main,this.key.key)
+        const catalogue=this.catalogue??=new Stream({library,key,relay:this.key.relay},{...this.main.connection,signal:this.signal,generation:this.generation})
+        return this.branches??=ownerBranches(this.main,catalogue,()=>this.active,
+            async stream=>{
+                this.writable()
+                await this.writes
+                this.writable()
+                this.displayed=undefined
+                this.active=stream
+            },
+            (stream,version,page)=>this.journal(stream,page,version),
+            (key,shared,local)=>this.openBranch(key,shared,local))
+    }
+
+    private async openBranch({stream:library,key}:BranchKey,shared:boolean,local=false):Promise<Stream>{
+        this.writable()
+        const current=this.children.get(library)
+        if(current){
+            if(!current.matches(key) || !!current.connection.shared!==shared) throw Error('Branch key changed')
+            return current
         }
-        if (!this.closed) this.history.free()
-        this.closed = true
+        if(this.opening.has(library)){
+            await this.opening.get(library)
+            return this.openBranch({stream:library,key},shared,local)
+        }
+        const stream=new Stream({library,key,relay:this.key.relay},{...this.main.connection, signal:this.signal,
+            ...shared ? {shared:true} : {lineage:this.main,generation:this.generation}})
+        const open=async()=>{
+            try {
+                await stream.local()
+                if(local) {
+                    if(!stream.log.count()) throw Error('Open this branch online first')
+                } else {
+                    try { await stream.pull() }
+                    catch(error) { if(!(error instanceof RelayUnavailable) || !stream.log.count()) throw error }
+                }
+                if(!shared && stream.log.count()){
+                    if(!local) await this.main.originals()
+                    try {stream.log.link(this.main.log)}
+                    catch(error) {
+                        if(local) throw Error('Open this branch online first',{cause:error})
+                        await this.main.pull()
+                        stream.log.link(this.main.log)
+                    }
+                }
+                this.children.set(library,stream)
+                return stream
+            } catch(error) {stream.close(); throw error}
+        }
+        this.opening.set(library,open())
+        try {return await this.opening.get(library)!} finally {this.opening.delete(library)}
     }
 
-    // Expose a new head only after its local transaction completes.
-    private get index() {
-        this.checkOpen(this.installing)
-        return this.history
+    head(library:string){
+        if(library!==this.library && library!==this.active.scope) return
+        if(this.active.log.count()) return this.active.version()
+    }
+    covers(first:string,last:string){return this.main.log.contains(last) && this.main.log.includes(first,last)}
+    directoryHead(pin:string){return this.main.log.contains(pin) ? this.main.version() : undefined}
+    hasRevision(id:string){return this.active.log.contains(id)}
+    confirmedTips(){return this.main.log.frontier()}
+    coversProof(proof?:Proof){
+        const pins:TabletPins=proof?JSON.parse(proof.file).pins:[]
+        const pair=pins.find(([scope])=>scope===this.library)
+        return !pair || pair[1].every(id=>this.main.log.contains(id))
     }
 
-    // A reader already pinned to an immutable path can finish during a commit.
-    private checkOpen(busy = false) {
-        if (busy || this.closed || this.signal?.aborted) throw Error('Notebook is busy or closed')
+    async commitDirectory(parent:string,before:Uint8Array|undefined,after:Uint8Array,initial?:Upload[],
+        enroll?:(revision:string)=>Promise<Enrollment>,signal?:AbortSignal) {
+        this.writable()
+        if(parent!=='new' && this.main.log.tag()!==parent && this.directoryHead(parent)!==parent)
+            throw Object.assign(Error('Library changed'),{status:412})
+        const edits=new EditSet()
+        edits.put('directory',before,after)
+        const {save,objects}=this.main.prepare(edits,'directory')
+        if(objects?.size) await this.main.stage({objects},signal)
+        const access=await enroll?.(save.commitment)
+        if(access) {
+            if(parent!=='new'||access.root!==this.library||access.anchor!==save.commitment||access.generation!==save.generation)
+                throw Error('Unexpected library registration')
+            await enrollLibrary(this.main,{...access,save},signal??this.signal)
+        } else {
+            const items:Upload[]=[{stream:this.library,tag:parent==='new'? null:parent,save},...initial??[]]
+            const result=await json<{ok:true}>(await this.main.request('/api/encrypted/v3/commit',post({items},signal)))
+            if(result.ok!==true) throw Error('Missing commit receipt')
+        }
+        await this.main.pull(signal)
+        if(!this.main.confirmed(save.commitment)) throw Error('Unconfirmed library update')
+        const tip=this.main.version()
+        if(!sameBytes((await this.main.read(tip,'directory'))??null,after))
+            return save.commitment
+        return tip
     }
-
-    // A preview stays read-only even if another tab restores the item.
-    // Only a new open can adopt the local journal and publish its saves.
-    private requireWriter() {
-        if (this.preview) throw Error('Read-only notebook')
-    }
-
-    covers(first: string, last: string) { return this.index.live_range(this.library, first, last) }
-
-    directoryHead(pin: string) { return this.index.directory_head(pin) }
 
     async [editListing](entry: Entry, tip: string, base: string, patch: ListingPatch,
         folders: Map<string, Map<string, string>>, source?: string) {
@@ -2045,9 +2211,10 @@ export class Notebook {
             if (!metadata) throw stale
             return metadata
         }
-        let versions
-        try { versions = this.index.file_versions(tip, base, key) }
-        catch { throw stale }
+        if(!this.hasRevision(base)) throw stale
+        const log=this.active.log
+        const versions=base===tip?[]:log.versions().filter(id=>
+            log.includes(id,tip) && !log.includes(id,base) && log.changed(id).includes(key))
         const before = entry.book ? await raw(tip) : entry.metadata
         const current = JSON.parse(before)
         // A second directory may have moved the same child independently.
@@ -2065,830 +2232,168 @@ export class Notebook {
                 pinned !== (current.pinned ?? false) && (old.pinned ?? false) !== (current.pinned ?? false)) throw stale
         }
         if (!entry.book || metadata === before) return { metadata }
-        const changes = new Changes(), encoder = new TextEncoder()
+        const changes = new EditSet(), encoder = new TextEncoder()
         changes.put(key, encoder.encode(before), encoder.encode(metadata))
-        const sealed = this.index.prepare(this.library, tip, Action.Edit, '', changes)
-        return { metadata, row: upload(this.library, this.library, tip, Vault.id(sealed), sealed) }
+        const {save,objects}=this.main.prepare(changes,'listing',tip)
+        if(objects?.size) await this.main.stage({objects})
+        return {metadata,row:{stream:this.library,tag:tip,save}}
     }
 
-    async commitDirectory(parent: string, before: Uint8Array | undefined, after: Uint8Array, initial?: Upload[],
-        enroll?: (revision: string) => Promise<Enrollment>) {
-        const changes = new Changes()
-        changes.put('directory', before, after)
-        return this.commitLive(parent, changes, initial, enroll)
+    trace(){
+        const {log}=this.active
+        return log.versions().map(revision=>{
+            const [writer,sequence,action,time]=JSON.parse(log.info(revision))
+            return {revision,writer,sequence,time,action,confirmed:this.active.confirmed(revision)} as RevisionInfo
+        })
+    }
+    assets(tip:string,page:string){
+        const base=page+'/'
+        return this.active.log.keys_with_prefix(tip,base).filter(key=>key!==base+'ink'&&key!==base+'overlay').map(key=>key.slice(base.length))
     }
 
-    private async commitLive(parent: string, changes: Changes, initial?: Upload[], enroll?: (revision: string) => Promise<Enrollment>) {
-        this.requireWriter()
-        const sealed = this.index.prepare(this.library, parent, Action.Edit, '', changes)
-        const id = Vault.id(sealed)
-        if (enroll) {
-            const access = await enroll(id)
-            await this.commit([upload(this.library, this.library, parent, id, sealed)], undefined, 'commit', access)
-            await this.confirm(id, undefined, true)
-        } else await this.send(id, sealed, [this.library, parent], undefined, true, initial)
-        return id
+    private write<T>(work:()=>Promise<T>){
+        const run=this.writes.then(work)
+        this.writes=run.catch(()=>{})
+        return run
     }
 
-    *trace(): Generator<RevisionInfo> {
-        for (let i = 0; ; i++) {
-            const row = this.index.trace(i)
-            if (!row) return
-            yield JSON.parse(row)
-        }
-    }
-
-    forks() { return this.index.forks() }
-    head(branch: string) { return this.index.head(branch) }
-    hasRevision(id: string) { return this.index.is_confirmed(id) }
-    confirmedTips() { return this.index.frontier().sort() }
-    coversProof(proof?: Proof) { return !proof || this.index.covers_key(proof.key) }
-    assets(tip: string, page: string) { return this.index.assets(tip, page) }
-    versions(tip: string, page: string) { return this.index.page_versions(tip, page) }
-    mergeBase(source: string) { return this.index.merge_base(source) }
-
-    private async readBatch(keys: string[], consume: (bytes: Uint8Array, index: number) => void) {
-        if (this.store instanceof IdbStorage) {
-            return this.store.readBatch(keys.map(key => this.prefix + key), (bytes, i) => {
-                if (!bytes) throw Error('Missing local revision')
-                consume(bytes, i)
-            })
-        }
-        for (const [i, key] of keys.entries()) consume(await this.required(key), i)
-    }
-
-    private async required(name: string) {
-        const value = await this.store.get(this.prefix + name)
-        if (!value) throw Error('Missing local revision')
-        return value
-    }
-
-    // A direct key has no directory to refresh. Only a complete child feed
-    // can release the exact hold known when that download began.
-    private async hold(release?: Uint8Array | null) {
-        const path = windowKey(new URL(this.url).origin)
-        const cursor = this.prefix + 'cursor'
-        for (;;) {
-            const [cached, pointer] = await this.store.getPair(path, cursor)
-            const next = holds(cached)
-            if (release) {
-                if (!sameBytes(release, cached)) return
-                delete next.status[this.library]
-            } else if (next.status[this.library]) return
-            else next.status[this.library] = 'tablet'
-            const result = await this.store.commitSave?.({
-                expected: [cached, pointer], checkpoint: [[path, encode(next)], [cursor, pointer]],
-                writes: [], mayWrite: () => !this.closed,
-            })
-            if (result !== 'conflict') return
-        }
-    }
-
-    private async request(path: string, signal?: AbortSignal, { body, parent }: {
-        body?: Uint8Array; parent?: string | undefined
-    } = {}) {
-        signal = signal && this.signal ? AbortSignal.any([signal, this.signal]) : signal ?? this.signal
-        const token = await credential(this.token, signal)
-        if (this.closed) throw Error('Notebook is locked')
-        const url = path === 'commit' || path === 'rotate' ? new URL('/api/encrypted/' + path, this.url) : this.url + path
-        const transfer = async <T>(read: () => Promise<T>) => {
-            try { return await read() }
-            catch (error) {
-                if (!interrupted(error, signal)) throw error
-                throw new RelayUnavailable('Couldn’t reach the relay', { cause: error })
-            }
-        }
-        const send = () => transfer(() => fetch(url, {
-            method: !body ? 'GET' : parent ? 'PUT' : 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: signal ?? null,
-            headers: { authorization: 'Bearer ' + token, ...(parent && { 'x-base-revision': parent }),
-                ...((parent || path === 'commit') && this[guard] && { 'x-weft-directory': this[guard]() }) },
-            ...(body && { body: new Uint8Array(body) }),
+    private edit<T>(work:()=>Promise<T>){
+        const selected=this.active
+        return this.write(()=>keyLock(this.store,false,()=>{
+            this.writable()
+            if(this.active!==selected) throw Error('Branch changed')
+            return work()
         }))
-        let response = await send()
-        const seconds = Number(response.headers.get('retry-after'))
-        if (response.status === 429 && seconds >= 1 && seconds <= 3) {
-            await response.body?.cancel()
-            await new Promise(resolve => setTimeout(resolve, seconds * 1000))
-            this.checkOpen()
-            signal?.throwIfAborted()
-            response = await send()
-        }
-        if (response.status === 423) {
-            if (path !== 'rotate' && path !== 'commit') await this.hold()
-            throw new TabletRequired()
-        }
-        // Deferred packets use GET /<id>. Uploads use the same path
-        // with a body and must never fall back to a cached receipt.
-        const lookup = !body || path === '' || path.startsWith('?')
-        if (!response.ok) {
-            const capacity = (response.status === 503 || response.status === 507) && (await response.json().catch(() => null))?.reason === 'capacity'
-            signal?.throwIfAborted()
-            const Failure = lookup && temporarilyUnavailable(response) ? RelayUnavailable : Error
-            throw Object.assign(new Failure('Notebook sync failed'), { status: response.status, capacity })
-        }
-        if (!path.startsWith('/')) this.windowEnabled = response.headers.get('x-weft-window') === '1'
-        if (!lookup) return response
-        return {
-            json: async () => JSON.parse(await transfer(() => response.text())),
-            bytes: async () => new Uint8Array(await transfer(() => response.arrayBuffer())),
-        }
     }
 
-    // Walk authenticated parents back to the local journal. Two offline
-    // tabs can share an unpublished prefix, including new pages and photos.
-    private async resumeDraft({ writer, tip }: EditorTip, replay: DraftReplay | undefined, writes: [string, Uint8Array | null][]) {
-        if (typeof tip !== 'string') throw Error('Invalid draft tip')
-        const chain: [string, string, string][] = []
-        for (let id = tip; !this.history.contains(id) && !replay?.replacement(id);) {
-            if (!/^[0-9a-f]{64}$/.test(id)) throw Error('Invalid draft tip')
-            const [branch, parent] = this.history.routing(id, await this.required(id), false)
-            if (!branch || !parent) throw Error('Wrong draft branch')
-            chain.push([id, branch, parent])
-            id = parent
-        }
-        for (const [id, branch, parent] of chain.reverse()) {
-            const sealed = await this.required(id)
-            const replacement = replay?.reseal(this.index, id, sealed)
-            const next = replacement ? Vault.id(replacement) : id
-            this.history.ingest(branch, replay?.replacement(parent) ?? parent, next, replacement ?? sealed)
-            if (replacement) writes.push([this.prefix + id, null], [this.prefix + next, replacement])
-            this.unsent.set(next, branch)
-        }
-        const next = replay?.replacement(tip) ?? tip
-        if (!this.history.on_branch(writer, next) || this.history.live_contains(writer, next)) throw Error('Invalid draft tip')
-        return next
+    // A save and an inventory tag can describe exactly the same page.
+    // A client that just published the save can present its commitment
+    // while one that downloaded it can present the inventory tag.
+    sameVersion(a:string,b:string|undefined){
+        const log=this.active.log
+        return b!==undefined && log.contains(a) && log.contains(b) &&
+            (a===b || log.freeze(a)===log.freeze(b))
     }
 
-    // All tabs publish one set of tips. The first tip selects the version to
-    // reopen. The rest are independent writers still awaiting a receipt.
-    private async resumeWriters(follow = false) {
-        const saved = await this.savedEditors()
-        if (!follow) {
-            const prefix = this.prefix + 'draft/'
-            for (const name of await this.store.keys(prefix)) {
-                const bytes = await this.store.get(name)
-                if (!bytes) continue
-                const writer = name.slice(prefix.length)
-                const [draft] = await this.resumeGroup('draft/' + writer, [{ writer, tip: decode(bytes) }])
-                this.tips.set(writer, draft!.tip)
-            }
-        }
-        if (!saved.length) return saved
-        const tips = await this.resumeGroup('editor', saved, follow)
-        if (!follow) this.useEditor(tips)
-        return tips
+    private requireParent(parent:string, _canvas?:boolean){
+        this.writable()
+        if(!this.sameVersion(parent,this.editorTip())) throw Error('Page changed')
     }
 
-    private async resumeGroup(pointer: string, saved: EditorTip[], follow = false) {
-        const replay = follow ? undefined : new DraftReplay()
-        const writes: [string, Uint8Array | null][] = []
-        const tips: EditorTip[] = []
-        try {
-            for (const entry of saved) {
-                const { writer } = entry
-                let tip = await this.resumeDraft(entry, replay, writes)
-                const head = this.head(writer)
-                if (!head || this.index.is_replica(writer) !== (pointer === 'editor')) throw Error('Invalid draft writer')
-                if (!follow && pointer === 'editor' && this.history.is_confirmed(head)) tip = head
-                tips.push({ writer, tip })
-            }
-            // Replace the packets, their only pointers and the outbox in
-            // one durable transaction, even when two writers share a prefix.
-            if (writes.length || tips.some((entry, i) => entry.tip !== saved[i]!.tip))
-                await this.persist(pointer, encodeTips(saved), encodeTips(tips), writes)
-            return tips
-        } finally { replay?.free() }
+    private recordEdit(parent:string,batch:EditSet,kind='edit'){
+        return this.record(parent,()=>({batch:batch.copy(),modified:Date.now()}),kind).finally(()=>batch.free())
     }
 
-    private async savedEditors() {
-        const bytes = await this.store.get(this.prefix + 'editor')
-        const tips: EditorTip[] = []
-        if (bytes) for (const tip of decodeTips(bytes)) {
-            const [writer] = this.index.routing(tip, await this.required(tip), false)
-            if (!writer || tips.some(s => s.writer === writer)) throw Error('Invalid editor writer')
-            tips.push({ tip, writer })
-        }
-        return tips
+    private async record(parent:string,build:Parameters<Stream['append']>[0],kind='edit'){
+        this.writable()
+        const stream=this.active
+        const id=await stream.append(build,kind,parent,()=>{
+            if(this.closed || this.active!==stream || changing.has(this.store)) return false
+            this[guard]?.()
+            return true
+        })
+        this.displayed=id
+        return id
     }
 
-    private useEditor(tips: EditorTip[]) {
-        const { writer, tip } = tips[0]!
-        this.tips.delete(this.editorId)
-        this.editorId = writer
-        this.editors = tips
-        this.tips.set(writer, tip)
-    }
-
-    editorTip(live = this.library) {
-        const head = this.head(live)
-        if (!head || !this.index.live_contains(live, head)) throw Error('Missing live branch')
-        return this.tips.get(this.editorId) ?? this.displayed ?? head
-    }
-
-    // A restore must see any edit saved by another tab before it sends.
-    private async withEditor<T>(work: () => Promise<T>, ifAvailable = false) {
-        this.requireWriter()
-        if (this.store instanceof IdbStorage && globalThis.navigator?.locks) {
-            return navigator.locks.request(this.prefix + 'editor', { ifAvailable }, lock => {
-                if (!lock) throw Error('Editor is busy')
-                return work()
-            })
-        }
-        if (busyEditors.has(this.store)) throw Error('Editor is busy')
-        busyEditors.add(this.store)
-        try { return await work() } finally { busyEditors.delete(this.store) }
-    }
-
-    // Network I/O stays outside this queue. A save and a received revision
-    // must advance the in-memory index and the durable cursor in the same order.
-    private write<T>(work: () => Promise<T>) {
-        const next = this.writes.then(work)
-        this.writes = next.then(() => {}, () => {})
-        return next
-    }
-
-    private edit<T>(work: () => Promise<T>) {
-        return this.withEditor(() => this.write(work))
-    }
-
-    private requireParent(parent: string, fromCanvas = false) {
-        const expected = fromCanvas ? this.editorTip() : this.head(this.editorId) ?? this.head(this.library)
-        if (!parent || parent !== expected) throw Error('Page changed. Reopen it before editing.')
-    }
-
-    private recordEdit(parent: string, changes: Changes) {
-        const writer = this.editorId
-        return this.append(writer, parent, changes, this.tips.has(writer) ? Action.Edit : Action.Replica, '')
-    }
-
-    saveEdit(parent: string, changes: Changes) {
-        return this.edit(() => {
+    saveEdit(parent:string,changes:EditSet){
+        return this.edit(()=>{
             this.requireParent(parent)
-            return this.recordEdit(parent, changes)
+            return this.recordEdit(parent,changes)
         })
     }
 
-    async exchangeEditor(live = this.library, signal?: AbortSignal) {
-        this.requireWriter()
-        if (this.exchanging) throw Error('Sync in progress')
-        this.exchanging = true
-        try {
-            // The last tab to reconnect may be the one that saved first.
-            // Deliver the journal on disk, including any displaced writers.
-            const batch = await this.write(async () => {
-                if (!await this.store.get('outbox/' + this.url)) return
-                await this.resumeHistory()
-                return this.resumeWriters(true)
-            })
-            if (batch?.length) {
-                const writers = new Set(batch.map(t => t.writer))
-                // Ingestion orders parents before children, even if the
-                // shared prefix belongs to the last tab to save.
-                for (const writer of new Set(this.unsent.values()))
-                    if (writers.has(writer)) await this.flushDraft(writer, signal)
-                if (!batch.every(t => this.index.is_confirmed(t.tip))) throw Error('Missing editor receipt')
-            }
-            const held = await this.sync(live, signal)
-            if (batch?.length) {
-                const cursor = this.cursor!, tip = encode(batch[0]!.tip)
-                const result = await this.store.commitSave?.({
-                    expected: [encodeTips(batch), cursor],
-                    checkpoint: [[this.prefix + 'editor', tip], [this.prefix + 'cursor', cursor]],
-                    writes: [['outbox/' + this.url, null]],
-                    mayWrite: () => !this.closed && !this.signal?.aborted,
-                })
-                if (result === 'committed' && this.editors[0]?.tip === batch[0]!.tip) this.editors = [batch[0]!]
-            }
-            // Keep the writer through an in-flight gesture. Only an idle
-            // editor may switch to live after its exact tip is held.
-            const observed = this.head(this.editorId)
-            this.heldEditor = observed && held.includes(observed) ? observed : undefined
-            return held
-        } finally {
-            this.exchanging = false
-        }
-    }
-
-    get editorAuthor() { return bytesToUuidLE(bytes(this.editorId)) }
-
-    editorUpdate() {
-        const live = this.head(this.library)
-        const observed = this.head(this.editorId)
-        if (observed !== this.tips.get(this.editorId) || observed && observed === this.heldEditor) return live
-        if (observed) return this.index.adoption_target(this.editorId)
-        return this.displayed && this.displayed !== live ? live : undefined
-    }
-
-    // Called when the canvas is idle. The editor may have saved again since
-    // the exchange finished, in which case the old proposal is obsolete.
-    adoptEditor(parent: string, target: string) {
-        return this.withEditor(() => this.write(async () => {
-            if (!target || parent !== this.editorTip() || target !== this.editorUpdate()) throw Error('Page changed')
-            const held = this.heldEditor
-            if (held && this.head(this.editorId) === held && this.index.is_confirmed(held)) {
-                // The confirmed replica remains in History. Release only the
-                // editor pointer, never another tab's more recent save.
-                const cursor = this.cursor!
-                const result = await this.store.commitSave?.({
-                    strict: true, expected: [encode(held), cursor],
-                    checkpoint: [[this.prefix + 'editor', null], [this.prefix + 'cursor', cursor]],
-                    writes: [['outbox/' + this.url, null]],
-                    mayWrite: () => !this.closed && !this.signal?.aborted,
-                })
-                if (result !== 'committed') {
-                    // A sibling tab may already have released this writer.
-                    const [raw, saved] = await this.store.getPair(this.prefix + 'editor', this.prefix + 'cursor')
-                    if (result !== 'conflict' || !sameBytes(saved, cursor)) throw Error('Sync your changes in the other tab')
-                    if (raw) {
-                        // A replacement author may have synced before this tab woke.
-                        const [peer] = await this.savedEditors()
-                        if (!peer || peer.writer === this.editorId || !this.index.is_replica(peer.writer) ||
-                            this.head(peer.writer) !== peer.tip || !this.index.is_confirmed(peer.tip) ||
-                            this.index.needs_merge(peer.tip)) throw Error('Sync your changes in the other tab')
-                        this.useEditor([peer])
-                        return peer.tip
-                    }
-                }
-                this.tips.delete(this.editorId)
-                this.editors = []
-                this.editorId = crypto.randomUUID().replaceAll('-', '')
-                this.displayed = target
-                return target
-            }
-            const writer = await this.checkEditor(true)
-            if (!writer) {
-                this.displayed = target
-                return target
-            }
-            if (!this.index.adoption_target(this.editorId)) return writer
-            return this.append(this.editorId, writer, new Changes(), Action.Adopt, target)
-        }), true)
-    }
-
-    async syncEditor(live = this.library, signal?: AbortSignal) {
-        const held = await this.exchangeEditor(live, signal)
-        const target = this.editorUpdate()
-        if (target) {
-            await this.adoptEditor(this.editorTip(), target)
-            await this.flushDraft(this.editorId, signal)
-        }
-        return held
-    }
-
-    drafts() {
-        return this.forks().flatMap(branch => {
-            const name = this.index.draft_name(branch)
-            return name ? [{ branch, name, revision: this.head(branch)! }] : []
+    async stage(library:string,parent:string,changes:EditSet){
+        if(library!==this.library||this.active!==this.main) throw Error('Use an explicit branch')
+        return this.edit(async()=>{
+            if(parent==='new'){
+                if(this.main.log.count()) throw Error('This notebook already exists')
+                if(this.main.connection.generation===undefined) await this.main.inventory()
+                parent=this.main.version()
+            }else if(!this.hasRevision(parent)) throw Error('Missing start of edit')
+            return this.recordEdit(parent,changes)
         })
     }
 
-    async createDraft(name: string, parent: string) {
-        if (parent !== this.head(this.library)) throw Error('Review the current notebook before branching')
-        name = itemName(name)
-        const branch = crypto.randomUUID().replaceAll('-', '')
-        const revision = await this.write(() => this.append(branch, parent, new Changes(), Action.Fork, name))
-        return { branch, name, revision }
-    }
-
-    retireDraft(branch: string, parent: string) {
-        return this.write(async () => {
-            if (this.tips.get(branch) !== parent || this.head(branch) !== parent ||
-                !this.index.draft_name(branch) || !this.index.is_confirmed(parent))
-                throw Error('Sync and review your own draft before retiring it')
-            return this.append(branch, parent, new Changes(), Action.Retire, '')
-        })
-    }
-
-    async saveDraft(writer: string, parent: string, changes: Changes) {
-        if (writer === this.editorId || this.index.is_replica(writer) ||
-            !this.tips.has(writer) && (await this.savedEditors()).some(t => t.writer === writer)) {
-            throw Error('Reserved editor branch')
-        }
-        return this.write(() => this.append(writer, parent, changes, this.tips.has(writer) ? Action.Edit : Action.Fork, ''))
-    }
-
-    private async prepare(writer: string, parent: string, changes: Changes, action: Action, source: string) {
-        this.requireWriter()
-        if (action === Action.Restore) return this.prepareRestore(writer, parent, source, changes)
-        if (action === Action.Edit || action === Action.Replica) {
-            for (const page of this.index.inherited_shapes(parent, changes)) {
-                const ink = await this.read(parent, page + '/ink'), overlay = await this.read(parent, page + '/overlay')
-                if (!ink || !overlay) throw Error('Incomplete revision')
-                changes.project(page, ink, overlay)
-            }
-        }
-        return this.index.prepare(writer, parent, action, source, changes)
-    }
-
-    private async append(writer: string, parent: string, changes: Changes, action: Action, source: string, join?: EditorTip[]) {
-        const sealed = await this.prepare(writer, parent, changes, action, source)
-        const id = Vault.id(sealed)
-        const editor = join !== undefined || writer === this.editorId
-        const pointer = editor ? 'editor' : 'draft/' + writer
-        const before = join ?? (editor ? this.editors : [])
-        const previous = editor ? (before.length ? encodeTips(before) : null) :
-            this.tips.has(writer) ? encode(this.tips.get(writer)) : null
-        const next = [{ writer, tip: id }, ...before.filter(t => t.writer !== writer && !this.index.is_confirmed(t.tip))]
-        const writes: [string, Uint8Array | null][] = [[this.prefix + id, sealed]]
-        const modified = editor && action !== Action.Adopt && this.store instanceof IdbStorage
-        if (modified)
-            writes.push([this.prefix + 'cache/modified', encode(Date.now())])
-        await this.persist(pointer, previous, encodeTips(next), writes)
-        if (modified) notifyBrowser(this.store, 'lastModified')
-        if (this.closed) throw Error('Notebook is closed')
-        this.history.ingest(writer, parent, id, sealed)
-        if (editor) this.useEditor(next)
-        else this.tips.set(writer, id)
-        this.unsent.set(id, writer)
+    async pending(){return (await this.active.cache.pending()).map(s=>s.commitment)}
+    async publish(id:string,signal?:AbortSignal){
+        this.writable()
+        await this.active.sync(signal)
+        if(!this.active.confirmed(id)) throw Error('Unconfirmed edit')
         return id
     }
+    async sync(_live=this.library,signal?:AbortSignal){return this.syncEditor(_live,signal)}
+    async pull(_inline=true,signal?:AbortSignal){
+        this.checkOpen()
+        await this.active.pull(signal)
+    }
 
-    private persist(pointer: string, previous: Uint8Array | null, value: Uint8Array, writes: [string, Uint8Array | null][] = []) {
-        const cursor = this.cursor
-        if (!cursor) throw Error('Missing draft base')
-        if (pointer === 'editor') writes.push(['outbox/' + this.url, value])
-        return keyLock(this.store, false, async () => {
-            const outcome = await this.store.commitSave?.({
-                expected: [previous, cursor],
-                checkpoint: [[this.prefix + pointer, value], [this.prefix + 'cursor', cursor]],
-                writes, strict: true,
-                mayWrite: () => !this.closed && !this.signal?.aborted && !changing.has(this.store),
-            })
-            if (outcome === 'conflict' && pointer === 'editor') throw new EditorConflict('Cannot advance draft')
-            if (outcome !== 'committed') throw Error('Cannot advance draft')
+    editorTip(){
+        const live=this.head(this.library)
+        if(!live) throw Error('No notebook')
+        return this.displayed??live
+    }
+    editorUpdate(){
+        const live=this.head(this.library)
+        if(!live || !this.displayed) return
+        // Replaying the signed originals can repair the projection while
+        // the inventory tag stays the same. Hand it off at the next idle frame.
+        if(this.displayedRepair !== this.active.repairCount) return live
+        if(this.displayed===live) return
+        const log=this.active.log
+        if(JSON.parse(log.freeze(this.displayed)).tag!==live) return live
+    }
+    get editorRepair(){return this.active.repairCount}
+    async adoptEditor(parent:string,target:string,prepared:number){
+        return this.edit(async()=>{
+            if(prepared!==this.editorRepair || parent!==this.editorTip() || target!==this.editorUpdate()) throw Error('Page changed')
+            this.displayed=target
+            this.displayedRepair=prepared
+            return target
         })
     }
-
-    [rotate](previous: string, directory?: { before: Uint8Array; after: Uint8Array }) {
-        const key = this.index.next_key(previous)
-        const changes = new Changes()
-        if (directory) changes.put('directory', directory.before, directory.after)
-        const sealed = this.index.prepare_rotation(key, changes)
-        const row: Rotation = [this.library, this.library, this.head(this.library)!, Vault.id(sealed),
-            base64(sealed), this.index.frontier()]
-        return { key, row, commit: (rows: Rotation[], access?: Enrollment) => this.commit(rows, undefined, 'rotate', access) }
-    }
-
-    private async commit(rows: Upload[] | Rotation[], signal?: AbortSignal, path = 'commit', access?: Enrollment) {
-        const body = encode(access ? { rows, access } : rows)
-        if (body.length > (path === 'commit' ? 1 << 20 : 32 << 20))
-            throw Object.assign(Error('Encrypted changes too large for one commit'), { status: 413 })
-        const response = await this.request(path, signal, { body })
-        const ids = await response.json()
-        if (!Array.isArray(ids) || ids.length !== rows.length || rows.some((row, i) => row[3] !== ids[i]))
-            throw Error('Wrong revision receipts')
-    }
-
-    private async route(id: string, sealed: Uint8Array) {
-        const route = this.index.routing(id, sealed, true)
-        const [, parent, source, ...pages] = route
-        if (!parent || !source) return route
-        if (!pages.length) {
-            await this.checkPages(parent, source)
-            return route
-        }
-        const current = await this.read(parent, 'content'), earlier = await this.read(source, 'content')
-        await this.checkBindings(parent, source, pages)
-        this.index.check_restore(parent, source, pages, current, earlier)
-        return route.slice(0, 2)
-    }
-
-    async flushDraft(writer: string, signal?: AbortSignal) {
-        this.requireWriter()
-        const rows: Upload[] = []
-        const flush = async () => {
-            if (rows.length > 1) {
-                await this.commit(rows, signal)
-                // One verified pull covers this whole chain of parents.
-                await this.confirm(rows.at(-1)![3], signal, true)
-            } else if (rows.length && this.unsent.has(rows[0]![3])) await this.publish(rows[0]![3], signal)
-            rows.length = 0
-        }
-        for (const id of [...this.unsent.keys()]) {
-            if (this.unsent.get(id) !== writer) continue
-            const sealed = await this.required(id)
-            if (sealed.length > INLINE_LIMIT) {
-                await flush()
-                if (this.unsent.has(id)) await this.publish(id, signal)
-                continue
-            }
-            const [branch, parent, source] = await this.route(id, sealed)
-            if (branch !== writer || !parent || source || this.unsent.has(parent) && rows.at(-1)?.[3] !== parent)
-                throw Error('Invalid draft chain')
-            rows.push(upload(this.library, branch, parent, id, sealed))
-            if (rows.length === 128) await flush()
-        }
-        await flush()
-    }
-
-    private async checkPages(parent: string, source: string) {
-        const [catalogue, base, after] = this.index.check_pages(parent, source)
-        await this.checkBindings(parent, source, this.index.changed_pages(parent, source))
-        if (!catalogue) return
-        const read = async (id: string, key: string) => {
-            const bytes = await this.read(id, key)
-            if (!bytes) throw 'Overlapping edits'
-            return bytes
-        }
-        const bytes = await read(catalogue, 'content'), prior = base ? await read(base, 'content') : undefined
-        if (after && base && prior) independent_move(await read(base, 'metadata'), await read(after, 'metadata'), prior, bytes)
-        this.index.check_pages(parent, source, bytes, prior)
-    }
-
-    async stage(branch: string, parent: string, changes: Changes, action = Action.Edit, source = '') {
-        if (parent === 'new' && branch !== this.library) throw Error('Start the notebook on its live branch')
-        if (!Number.isInteger(action) || action < 0 || action >= Action.Retire ||
-            (action === Action.Fork && source !== '') || this.index.draft_name(branch))
-            throw Error('Use the draft methods for named branches')
-        if (action === Action.Merge) await this.checkPages(parent, source)
-        if (this.tips.has(branch)) {
-            const append = () => this.append(branch, parent, changes, action, source)
-            return branch === this.editorId ? this.edit(append) : this.write(append)
-        }
-        if (!this.index.live_contains(branch, parent) &&
-            (await this.store.get(this.prefix + 'draft/' + branch) || (await this.savedEditors()).some(t => t.writer === branch))) {
-            throw Error('Reopen this draft')
-        }
-        if (this.unsent.has(parent) || this.unsent.has(source)) throw Error('Publish the draft first')
-        const sealed = await this.prepare(branch, parent, changes, action, source)
-        const id = Vault.id(sealed)
-        if (this.cursor) await this.persist('pending/' + id, null, sealed)
+    async exchangeEditor(_live=this.library,signal?:AbortSignal):Promise<string[]>{
+        this.checkOpen()
+        const stream=this.active
+        if(this.preview) await stream.pull(signal)
         else {
-            if (!this.store.setStrict) throw Error('Durable saves unavailable')
-            await this.store.setStrict(this.prefix + 'pending/' + id, sealed)
+            this.writable()
+            await stream.sync(signal)
         }
-        return id
-    }
-
-    private async *pageFiles(parent: string, source: string, page: string) {
-        const [ink, overlay] = await Promise.all([
-            this.read(source, page + '/ink'), this.read(source, page + '/overlay'),
-        ])
-        const images = this.index.check_page(parent, source, page, ink, overlay)
-        if (ink) yield ['ink', ink] as const
-        if (overlay) yield ['overlay', overlay] as const
-        for (const name of images) {
-            const image = await this.read(source, page + '/' + name)
-            if (!image || !valid_image(name, image)) throw 'Missing page image'
-            yield [name, image] as const
+        this.checkOpen()
+        if(stream.connection.guest) {
+            const version=stream.version()
+            await (await import('./public-state')).validateSharedView(stream,version)
+            this.checkOpen()
+            if(stream.version()!==version) throw Error('Page changed')
         }
+        if(stream!==this.active) throw Error('Branch changed')
+        if(!this.preview && !stream.connection.guest) stream.maintain()
+        const separate=stream.log.separate()
+        const pending=new Set(stream.log.pending())
+        if(!pending.size) return separate
+        // A save can change more than one page. Keep unaffected pages
+        // usable and show the relevant inputs only on the affected page.
+        return [...new Set([...separate, ...stream.log.versions().filter(id=>
+            stream.log.changed(id).some(k=>pending.has(k)))])]
     }
-
-    private async checkBindings(parent: string, source: string, pages: string[]) {
-        for (const page of pages) {
-            for await (const _ of this.pageFiles(parent, source, page)) { /* verify each referenced file */ }
-        }
-    }
-
-    private async prepareRestore(branch: string, parent: string, source: string, changes: Changes) {
-        await this.checkBindings(parent, source, changes.restored_pages())
-        const current = await this.read(parent, 'content'), earlier = await this.read(source, 'content')
-        return this.index.prepare_restore(branch, parent, source, changes, current, earlier)
-    }
-
-    async stageRestore(branch: string, parent: string, source: string, page: string) {
-        const changes = this.index.page_restore(parent, source, page)
-        return this.stage(branch, parent, changes, Action.Restore, source)
-    }
-
-    // Integrate this exact draft tip. The caller can retry after a lost reply
-    // without replaying the draft on top of a newer edit or restore.
-    private async merge(parent: string, source: string) {
-        if (this.unsent.has(source)) throw Error('Publish the draft first')
-        if (!this.index.needs_merge(source)) return
-        const changes = new Changes()
-        try {
-            const inputs = this.index.merge_inputs(parent, source, changes)
-            if (!inputs.length) return changes
-            const base = this.mergeBase(source)
-            const triple = (key: string) => Promise.all([
-                this.read(base, key), this.read(source, key), this.read(parent, key),
-            ])
-            for (const key of inputs) {
-                const [prior, incoming, current] = await triple(key)
-                if (!incoming || !current) throw Error('Incomplete revision')
-                if (key === 'content' || key === 'metadata') {
-                    if (!prior) throw Error('Incomplete revision')
-                    if (key === 'content') changes.resolve_catalogue(prior, incoming, current)
-                    else {
-                        let changed = 0
-                        if (changed_fields(prior, incoming)) for (const id of this.index.intervening_listings(parent, source)) {
-                            const before = await this.read(id, key)
-                            if (!before) throw Error('Incomplete revision')
-                            changed |= changed_fields(prior, before)
-                        }
-                        changes.resolve_metadata(prior, incoming, current, changed)
-                    }
-                    continue
-                }
-                const overlay = key.replace(/\/ink$/, '/overlay')
-                const result = this.index.page_merge(parent, source, key, prior, incoming, current)
-                let versions
-                try {
-                    for (let id = result.predecessor(); id; id = result.predecessor()) {
-                        const previous = await this.read(id, key)
-                        if (!previous) throw Error('Incomplete revision')
-                        result.check(previous)
-                    }
-                    versions = await triple(overlay)
-                } catch (error) {
-                    result.free()
-                    throw error
-                }
-                result.finish(changes, ...versions)
-            }
-        } catch (error) {
-            changes.free()
-            throw error
-        }
-        return changes
-    }
-
-    async stageMerge(live: string, parent: string, source: string) {
-        const changes = await this.merge(parent, source)
-        if (changes) return this.stage(live, parent, changes, Action.Merge, source)
-    }
-
-    // Reproducible proposals need no separate outbox. Both inputs are
-    // already durable and a lost reply is resolved by the next pull.
-    async sync(live: string, signal?: AbortSignal) {
-        this.requireWriter()
-        await this.pull(true, signal)
-        const held: string[] = []
-        for (const source of this.index.replica_tips()) {
-            if (this.unsent.has(source)) continue
-            for (let retry = 0; ; retry++) {
-                const parent = this.head(live)
-                if (!parent || !this.index.live_contains(live, parent)) throw Error('Missing live branch')
-                let changes
-                try {
-                    changes = await this.merge(parent, source)
-                    if (!changes) break
-                    await this.checkPages(parent, source)
-                } catch (error) {
-                    changes?.free()
-                    if (typeof error !== 'string' || !merge_conflict(error)) throw error
-                    changes = null
-                }
-                // Another pull can finish while native page bytes are loading.
-                if (this.installing) await this.pulls
-                if (parent !== this.head(live)) {
-                    changes?.free()
-                    if (this.mergeBase(source) === source) break
-                    if (retry) throw Error('Live branch changed')
-                    continue
-                }
-                if (!changes) {
-                    held.push(source)
-                    break
-                }
-                const sealed = this.index.prepare(live, parent, Action.Merge, source, changes)
-                try {
-                    await this.send(Vault.id(sealed), sealed, [live, parent], signal)
-                    break
-                } catch (error) {
-                    if (retry || (error as { status?: number })?.status !== 409) throw error
-                    await this.pull(true, signal)
-                }
-            }
-        }
+    async syncEditor(live=this.library,signal?:AbortSignal){
+        const held=await this.exchangeEditor(live,signal)
+        const next=this.editorUpdate()
+        if(next) await this.adoptEditor(this.editorTip(),next,this.editorRepair)
         return held
     }
 
-    // Call only once the local editor has installed this exact live revision.
-    stageAdoption(writer: string, parent: string, live: string) {
-        return this.stage(writer, parent, new Changes(), Action.Adopt, live)
+    read(tip:string,key:string){return this.active.read(tip,key)}
+    private async commitLive(parent:string,batch:EditSet){
+        const id=await this.saveEdit(parent,batch)
+        await this.publish(id)
+        return id
     }
 
-    async pending() {
-        const path = this.prefix + 'pending/'
-        return [...this.unsent.keys(), ...(await this.store.keys(path)).map(key => key.slice(path.length))]
-    }
 
-    /** Drop a superseded stage() proposal after reviewing the new head.
-     * Editor saves and draft chains never live under pending/. */
-    async discardStaged(id: string) {
-        this.requireWriter()
-        if (!/^[0-9a-f]{64}$/.test(id)) throw Error('Invalid revision')
-        const name = 'pending/' + id
-        const packet = await this.required(name)
-        if (!this.index.superseded(id, packet)) throw Error('No superseded proposal')
-        await this.store.delete(this.prefix + name)
-    }
-
-    async publish(id: string, signal?: AbortSignal) {
-        this.requireWriter()
-        const local = this.unsent.has(id)
-        if (!local && this.index.contains(id)) {
-            // A restored relay can have our latest cursor but lack an earlier fork.
-            if (Vault.id(await (await this.request('/' + id, signal)).bytes()) !== id) throw Error('Missing accepted revision')
-            await this.confirm(id, signal)
-        } else {
-            const sealed = await this.required(local ? id : 'pending/' + id)
-            const route = await this.route(id, sealed)
-            await this.send(id, sealed, route, signal)
-        }
-        if (!local) await this.store.delete(this.prefix + 'pending/' + id)
-    }
-
-    private async send(id: string, sealed: Uint8Array, [branch, parent]: string[], signal?: AbortSignal, verifyLostReply = false, initial?: Upload[]) {
-        if (parent && this.unsent.has(parent)) throw Error('Publish the draft first')
-        try {
-            if (initial) await this.commit([...initial, upload(this.library, branch!, parent!, id, sealed)], signal)
-            else {
-                const response = await this.request('/' + id + '?branch=' + branch, signal, { body: sealed, parent })
-                if ((await response.json()).id !== id) throw Error('Wrong revision receipt')
-            }
-        } catch (error) {
-            // Resolve a lost reply by checking the exact save on the next pull.
-            const status = (error as { status?: number })?.status
-            if (!verifyLostReply || status && (status < 500 || status === 507) || (error as { capacity?: boolean })?.capacity) throw error
-        }
-        await this.confirm(id, signal, !!initial)
-    }
-
-    private async confirm(id: string, signal?: AbortSignal, inline = false) {
-        await this.pull(inline, signal)
-        if (this.unsent.has(id) || !this.index.contains(id) || Vault.id(await this.required(id)) !== id) throw Error('Missing accepted revision')
-    }
-
-    pull(inline = true, signal?: AbortSignal) {
-        const sync = this.pulls.then(() => this.receive(inline, signal))
-        this.pulls = sync.catch(() => {})
-        return sync
-    }
-
-    private async receive(inline: boolean, signal?: AbortSignal, imported?: Map<string, Uint8Array>) {
-        const previous = this.count
-        feedLoop: while (true) {
-            let expected = this.count
-            const feed = await this.request(inline ? '?inline=1&batch=1' : '', signal, { body: encode(this.index.frontier()) })
-            const rows: (Header & { packet?: string })[] = await feed.json()
-            if (!Array.isArray(rows) || rows.length > 128) throw Error('Invalid revision list')
-            for (const { id, branch, parent, packet } of rows) {
-                if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id) ||
-                    typeof parent !== 'string' || typeof branch !== 'string') throw Error('Invalid revision header')
-                const [local, staged] = await this.store.getPair(this.prefix + id, this.prefix + 'pending/' + id)
-                let sealed = local ?? staged ?? imported?.get(id)
-                if (packet !== undefined) {
-                    if (typeof packet !== 'string' || packet.length > 4 * Math.ceil(INLINE_LIMIT / 3)) throw Error('Invalid inline revision')
-                    const decoded = atob(packet)
-                    if (decoded.length > INLINE_LIMIT || btoa(decoded) !== packet) throw Error('Invalid inline revision')
-                    sealed = Uint8Array.from(decoded, c => c.charCodeAt(0))
-                }
-                sealed ??= await (await this.request('/' + id, signal)).bytes()
-                await this.write(async () => {
-                    // A local canvas retry can install this exact receipt while the request is in flight.
-                    if (this.count !== expected) return
-                    this.index.stage_receipt(branch, parent, id, sealed)
-                    this.installing = true
-                    const cursor = encode({ count: this.count + 1, last: id })
-                    try {
-                        const outcome = await this.store.commitSave?.({
-                            // Warming an already uploaded import must not evict a book
-                            // the user actually read. A foreground open can rotate it in.
-                            optional: imported !== undefined, onFailure: this.onFailure,
-                            expected: [this.cursor, local],
-                            checkpoint: [[this.prefix + 'cursor', cursor], [this.prefix + id, sealed]],
-                            writes: [[this.prefix + 'entry/' + this.count, encode({ id, branch, parent })]],
-                            mayWrite: () => !this.closed && !this.signal?.aborted,
-                        })
-                        // A second tab may already have committed the same feed entry.
-                        if (outcome === 'conflict') {
-                            const saved: Header = decode(await this.required('entry/' + this.count))
-                            if (saved.id !== id || saved.branch !== branch || saved.parent !== parent ||
-                                Vault.id(await this.required(id)) !== id) throw Error('Conflicting local history')
-                        } else if (outcome !== 'committed') throw Error('Cannot persist notebook history')
-                        this.checkOpen()
-                        this.history.finish_receipt(true)
-                    } catch (error) {
-                        // Keep the canvas retryable only after an atomic local quota abort
-                        // at the same cursor. Ambiguous writes and divergent receipts close it.
-                        const aborted = this.store instanceof IdbStorage && this.cursor &&
-                            error instanceof DOMException && error.name === 'QuotaExceededError' &&
-                            sameBytes(this.cursor, await this.store.get(this.prefix + 'cursor').catch(() => null))
-                        if (aborted && !this.closed && !this.signal?.aborted) this.history.finish_receipt(false)
-                        else this.close()
-                        throw error
-                    } finally {
-                        this.installing = false
-                    }
-                    this.unsent.delete(id)
-                    this.count++
-                    this.cursor = cursor
-                    expected++
-                })
-                if (this.count !== expected) continue feedLoop
-            }
-            if (rows.length < 128) {
-                if (previous !== this.count) notifyBrowser(this.store, 'size')
-                return
-            }
-        }
-    }
-
-    private async pageInfo(tip: string, page: string): Promise<{ source: PageSource | undefined; template?: string }> {
-        const content = await this.read(tip, 'content')
+    private async pageInfo(tip: string, page: string, stream = this.active): Promise<{ source: PageSource | undefined; template?: string }> {
+        const content = await stream.read(tip, 'content')
         if (!content) throw Error('Missing notebook catalogue')
         const c = decode(content)
         const mapped = page_index(content, page)
@@ -2896,23 +2401,23 @@ export class Notebook {
             const name = c.cPages.pages.find((p: { id: string }) => p.id === page)?.template?.value
             return { source: undefined, template: typeof name === 'string' && name ? name : 'Blank' }
         }
-        const pdfId = this.index.pdf_id(tip) ?? null
+        const pdfId = stream.fingerprint(tip,'pdf') ?? null
         if (!pdfId && (c.fileType === 'pdf' || mapped >= 0)) throw Error('Missing PDF background')
         const { customZoomCenterX: centerX, customZoomPageWidth: pageWidth, customZoomPageHeight: pageHeight } = c
         const zoom = [centerX, pageWidth, pageHeight].every(Number.isFinite) && pageWidth > 0 && pageHeight > 0
             ? { centerX, pageWidth, pageHeight } : null
         const source: PageSource = { docType: c.fileType, fileIndex: mapped < 0 ? null : mapped, pdfId, zoom }
-        if (c.fileType === 'epub') source.epubId = this.index.epub_id(tip) ?? null
+        if (c.fileType === 'epub') source.epubId = stream.fingerprint(tip,'epub') ?? null
         return { source }
     }
 
-    private async nativePage(tip: string, page: string, allowInkOnly = false) {
-        const info = await this.pageInfo(tip, page)
+    private async nativePage(tip: string, page: string, allowInkOnly = false, stream = this.active) {
+        const info = await this.pageInfo(tip, page, stream)
         const key = page + '/ink'
-        const before = await this.read(tip, key)
+        const before = await stream.read(tip, key)
         // Source pages are sparse until their first annotation. A missing
         // file in a notebook or a previously saved page is never a blank.
-        const ink = before ?? (info.source && this.index.blank_annotation(tip, key))
+        const ink = before ?? (info.source && RmDocument.empty(page).serialize())
         if (!ink) throw Error('Missing native page')
         return { key, before, ...info, doc: parseTextPage(ink, allowInkOnly) }
     }
@@ -2921,63 +2426,50 @@ export class Notebook {
         return pageText((await this.nativePage(tip, page)).doc)
     }
 
-    async page(tip: string, page: string, allowInkOnly = false) {
-        const { doc, source, template } = await this.nativePage(tip, page, allowInkOnly)
-        return { doc, source, template, overlay: parseOverlay(await this.read(tip, page + '/overlay')) }
+    async page(tip: string, page: string, allowInkOnly = false, stream = this.active) {
+        const { doc, source, template } = await this.nativePage(tip, page, allowInkOnly, stream)
+        return { doc, source, template, overlay: parseOverlay(await stream.read(tip, page + '/overlay')) }
     }
 
-    // Scripts supply a full draft and the save they read. Allocate text IDs
-    // on the live page and commit the retry receipt alongside the edit.
-    async updateText(revision: string, page: string, text: string) {
-        this.requireWriter()
-        if (typeof text === 'string' && text.length > MAX_TEXT_UNITS) throw new PageTextError(413, 'Text too long')
+    async updateText(revision:string,page:string,text:string){
+        this.writable()
+        if(typeof text==='string' && text.length>MAX_TEXT_UNITS) throw new PageTextError(413,'Text too long')
         checkText(text)
-        const receipt = bytes(Vault.id(encode([revision, page, text])))
-        for (let attempt = 0; ; attempt++) {
-            await this.pull()
-            const parent = this.head(this.library)
-            const stale = new PageTextError(409, 'Page changed. Read the page again')
-            if (!parent) throw stale
-            let check
-            try { check = this.index.text_request(parent, revision, page, receipt) }
-            catch { throw stale }
-            const { doc, before, key, source } = await this.nativePage(parent, page)
-            const current = { revision: parent, text: pageText(doc) }
-            if (!check) return current
-            const base = revision === parent ? { doc, source } : await this.nativePage(revision, page)
-            if (!samePaper(source, base.source)) throw stale
-            for (const at of check) {
-                const { source: prior } = await this.pageInfo(at, page).catch(() => { throw stale })
-                if (!samePaper(source, prior)) throw stale
-            }
-            if (before && !sameBytes(before, doc.serialize())) throw new PageTextError(422, 'Unsupported native page')
-            if (!editPageText(base.doc, doc, text, bytesToUuidLE(bytes(this.library)))) return current
-            const after = doc.serialize()
-            const result = pageText(parseTextPage(after))
-            if (result !== pageText(doc) || revision === parent && result !== text)
-                throw new PageTextError(422, 'Native text did not round-trip')
-            const [previous, overlay] = await Promise.all([
-                this.read(parent, 'api/text'), this.read(parent, page + '/overlay'),
-            ])
-            if (this.head(this.library) !== parent) {
-                if (attempt < 2) continue
-                throw stale
-            }
-            const changes = new Changes()
-            changes.put(key, before, after)
-            if (overlay && before) changes.project(page, before, overlay)
-            changes.put('api/text', previous, receipt)
-            const sealed = this.index.prepare(this.library, parent, Action.Edit, '', changes)
-            const id = Vault.id(sealed)
-            try {
-                await this.send(id, sealed, [this.library, parent], undefined, true)
-                return { revision: id, text: result }
-            } catch (error) {
-                if (attempt >= 2 || (error as { status?: number })?.status !== 409) throw error
-            }
+        await this.pull()
+        const stale = new PageTextError(409,'Page changed. Read the page again')
+        const stream=this.active
+        const live=this.head(this.library)
+        const receipt=Vault.id(encode(['text',revision,page,text]))
+        if(!live) throw stale
+        const previous=stream.log.requested(receipt)
+        if(previous) {
+            if(!stream.confirmed(previous)) await this.publish(previous)
+            const tip=stream.version()
+            return {revision:tip,text:await this.text(tip,page)}
         }
+        if(!this.hasRevision(revision)) throw stale
+        const base=await this.nativePage(revision,page)
+        const current=await this.nativePage(live,page)
+        if(!samePaper(base.source,current.source)) throw stale
+        if(pageText(current.doc)===text)return {revision:live,text}
+        const before=current.doc.serialize()
+        if(current.before && !sameBytes(current.before,before)) throw new PageTextError(422,'Unsupported native page')
+        const id=await this.edit(()=>this.record(live,a=>{
+            const doc=parseTextPage(before)
+            doc.reserveThrough(a.native[page]??0)
+            editPageText(base.doc,doc,text,a.authorUuid)
+            const after=doc.serialize()
+            const result=pageText(parseTextPage(after))
+            if(result!==pageText(doc)||revision===live && result!==text) throw new PageTextError(422,'Native text did not round-trip')
+            const batch=new EditSet()
+            batch.put(current.key,current.before,after)
+            batch.request(receipt)
+            return {batch,native:{[page]:doc.maxClock()},modified:Date.now()}
+        }))
+        await this.publish(id)
+        const tip=this.active.version()
+        return {revision:tip,text:await this.text(tip,page)}
     }
-
     async saveText(parent: string, page: string, draft: string) {
         checkText(draft)
         return (await this.edit(() => this.savePage(parent, page, draft))).revision
@@ -2987,70 +2479,52 @@ export class Notebook {
         return (await this.edit(() => this.savePage(parent, page, ops))).revision
     }
 
-    private async checkEditor(follow = false) {
-        const [raw, cursor] = await this.store.getPair(this.prefix + 'editor', this.prefix + 'cursor')
-        const previous = this.tips.get(this.editorId)
-        const stale = Error('Sync your changes in the other tab')
-        if (!sameBytes(cursor, this.cursor)) throw stale
-        if (this.head(this.editorId) === previous && sameBytes(raw, previous ? encodeTips(this.editors) : null)) return previous
-        // A second tab may already have synced the revision we're about to
-        // display. Join its writer only after the relay accepted that exact tip.
-        const saved = follow && (await this.savedEditors())[0]
-        if (!saved || this.head(saved.writer) !== saved.tip ||
-            !this.index.is_replica(saved.writer) || this.unsent.has(saved.tip) || this.index.needs_merge(saved.tip)) throw stale
-        this.useEditor([saved])
-        return saved.tip
+    private pageMatches(a:string,b:string,page:string){
+        const s=this.active
+        return s.log.already_restored(a,b,page) ||
+            ['ink','overlay'].every(k=>s.fingerprint(a,page+'/'+k)===s.fingerprint(b,page+'/'+k))
     }
 
-    // Pin the live head a reader saw. A preview never follows the writer
-    // when another tab saves a newer version.
-    async editorHistory(page: string, held: readonly string[] = []) {
-        const parent = this.head(this.library)
-        const live = new Set(parent ? await this.pages(parent) : [])
-        if (!parent || !live.has(page)) throw Error('Page is no longer in this notebook')
-        const writer = await this.checkEditor()
-        const pending = writer && this.index.needs_merge(writer)
-        if (parent !== this.head(this.library) || this.editorUpdate() || pending && !held.includes(writer)) {
-            throw Error('Sync your changes before restoring this page')
-        }
-        const versions = this.index.page_saves(parent, page)
-        const original = versions.at(-1), first = versions.at(-2)
-        if (original && first && this.index.blank_annotation(original, page + '/ink')) {
-            // Apply the same membership and background check as Restore.
-            // A page turn is harmless, a new or remapped sheet has no original.
-            const current = await this.read(first, 'content'), earlier = await this.read(original, 'content')
-            try { this.index.check_restore(first, original, [page], current, earlier) }
-            catch (error) {
-                if (error !== 'Page background changed') throw error
-                versions.pop()
-            }
-        }
-        const { source: paper, template } = await this.pageInfo(parent, page)
-        const matchesPaper = (other?: PageSource) => samePaper(paper, other)
-        if (!versions[0] || paper && versions[0] !== parent && !matchesPaper((await this.pageInfo(versions[0], page)).source)) {
-            versions.unshift(parent)
-        }
-        const sources = versions.map(id => this.index.restored_from(id))
-        // A separate writer can be behind on unrelated pages. Compare its
-        // own work to its merge base, never to today's live page.
-        const separate = held.filter(id => !this.index.same_page(this.mergeBase(id), id, page))
-        // A removed page has no live History button. Offer its retained edit
-        // from any page, numbered by the catalogue that the writer saw.
-        const removed: { revision: string; page: string; number: number }[] = []
-        for (const revision of held) {
-            const missing = new Set(this.index.changed_pages(parent, revision).filter(id => !live.has(id)))
-            if (!missing.size) continue
-            const order = await this.pages(revision)
-            order.forEach((id, i) => {
-                if (missing.has(id)) removed.push({ revision, page: id, number: i + 1 })
+    async editorHistory(page:string,held:readonly string[]=[]){
+        const stream=this.active
+        const parent=stream.version()
+        const pages=new Set(await this.pages(parent))
+        if(!pages.has(page)) throw Error('Page is no longer in this notebook')
+        const {source:paper,template}=await this.pageInfo(parent,page)
+        const removed:{revision:string;page:string;number:number}[]=[]
+        const pendingKeys = new Set(held.length ? stream.log.pending() : [])
+        const separate: string[] = []
+        for(const revision of new Set([...held, ...stream.log.separate()])){
+            const order=await this.pages(revision)
+            const changed=stream.log.changed(revision)
+            const affected = (id: string) => changed.some(key => key.startsWith(id + '/') &&
+                (pendingKeys.has(key) || stream.log.separate_page(revision,id)))
+            if (affected(page)) separate.push(revision)
+            order.forEach((id,i)=>{
+                if(!pages.has(id) && affected(id))
+                    removed.push({revision,page:id,number:i+1})
             })
         }
-        return { parent, versions, sources, separate, removed, pending, template, matchesPaper, matchesCurrent: (id: string) => this.index.same_page(parent, id, page) }
+        if(stream!==this.active || stream.version()!==parent) throw Error('Page changed')
+        return {parent,...timeline(stream,page,parent),separate,removed,pending:(await this.pending()).length>0,template,
+            matchesPaper:(other?:PageSource)=>samePaper(paper,other),
+            matchesCurrent:(id:string)=>this.pageMatches(parent,id,page)}
     }
 
     async [duplicate](original: Notebook, approved?: ShapeMatch): Promise<ShapeMatch> {
         const mismatch = Object.assign(Error('Each page must match once, without photos or existing shapes on the copy.'), { status: 422 })
         const stale = Object.assign(Error('Sync both notebooks and check the pages again.'), { status: 409 })
+        // Bind the receipt to both notebooks, both approved inventories and
+        // the exact preview. A retry can arrive after either notebook moved.
+        const request = approved && Vault.id(encode(['recover-shapes', original.library, this.library,
+            approved.source, approved.target, approved.shapes, approved.pages]))
+        if (approved && request) {
+            const prior = this.main.log.requested(request)
+            if (prior) {
+                if (!this.main.confirmed(prior)) await this.publish(prior)
+                return approved
+            }
+        }
         const scan = async (book: Notebook, tip = book.head(book.library)!) => {
             if (!book.covers(tip, book.head(book.library)!)) throw stale
             const pages = await book.pages(tip)
@@ -3066,9 +2540,11 @@ export class Notebook {
                 size += ink.length + (overlay?.length ?? 0)
                 if (size > (16 << 20) ||
                     (await book.pageInfo(tip, id)).template !== 'Blank' || book.assets(tip, id).length ||
-                    book.index.check_page('new', tip, id, ink, overlay).length) throw mismatch
-                const hash = Vault.id(ink)
-                if (files.has(hash)) throw mismatch
+                    !book.active.fingerprint(tip,id+'/ink')) throw mismatch
+                // Native author table slots are local to a file. Compare
+                // canonical records, including author UUIDs and clocks.
+                const hash = book.active.log.page_identity(ink)
+                if (!hash || files.has(hash)) throw mismatch
                 files.set(hash, { id, ...(overlay && { overlay }) })
             }
             return { tip, files }
@@ -3091,193 +2567,134 @@ export class Notebook {
         if (!shapes) throw mismatch
         const match = { source: from.tip, target: to.tip, shapes, pages: to.files.size }
         if (approved && (approved.source !== from.tip || approved.target !== to.tip)) throw stale
-        const head = this.head(this.library)!
-        if (approved && head !== to.tip) {
-            // The first save after approval is the receipt. A later edit or
-            // restore must never make a retry copy those shapes a second time.
-            const [saved] = this.index.revisions_since(head, to.tip)
-            if (!saved || this.index.restored_from(saved)) throw stale
-            const keys = new Set(this.index.changed_keys(saved))
-            if (keys.size !== edits.length) throw stale
-            for (const [key, , bytes] of edits) {
-                if (!keys.has(key) || !sameBytes(await this.read(saved, key) ?? null, bytes)) throw stale
-            }
-            return match
+        if (approved && request){
+            if (from.tip!==original.main.version()||to.tip!==this.main.version()||
+                approved.shapes!==shapes || approved.pages!==match.pages) throw stale
+            const changes=new EditSet()
+            for(const edit of edits) changes.put(...edit)
+            changes.request(request)
+            await this.commitLive(to.tip,changes)
         }
-        if (this.store instanceof IdbStorage && !globalThis.navigator?.locks) throw Error('Recovery requires Web Locks')
-        return this.withEditor(async () => {
-            for (const [book, tip] of [[original, from.tip], [this, to.tip]] as const) {
-                const writer = await book.checkEditor()
-                if (book.head(book.library) !== tip || book.editorUpdate() || writer && book.index.needs_merge(writer)) throw stale
-            }
-            if (approved) {
-                const changes = new Changes()
-                for (const edit of edits) changes.put(...edit)
-                await this.commitLive(to.tip, changes)
-            }
-            return match
-        })
+        return match
     }
 
-    async restorePage(page: string, parent: string, source: string) {
-        if (this.store instanceof IdbStorage && !globalThis.navigator?.locks) throw Error('Restore requires Web Locks')
-        return this.withEditor(async () => {
-            // A lost confirmation can leave this client at the reviewed parent.
-            await this.pull()
-            if (parent !== this.head(this.library)) {
-                const receipt = this.index.restore_receipt(this.library, parent, source, page)
-                if (receipt) return receipt
-                throw Error('Page history changed')
+    async restorePage(page:string,parent:string,source:string){
+        return this.edit(async()=>{
+            const s=this.active
+            await s.originals()
+            if(!this.sameVersion(parent,s.version()) || !s.log.contains(source)) throw Error('Page history changed')
+            const refs=new Set<string>()
+            for(const v of [parent,source]) for(const key of s.keys(v)) {
+                if(!key.startsWith(page+'/')&&key!=='content') continue
+                s.log.read_objects(v,key).forEach(id=>refs.add(id))
             }
-            const history = await this.editorHistory(page)
-            if (parent !== history.parent || history.versions.indexOf(source) <= 0) throw Error('Page history changed')
-            if (history.matchesCurrent(source)) return parent
-            const changes = this.index.page_restore(parent, source, page)
-            const sealed = await this.prepareRestore(this.library, parent, source, changes)
-            const id = Vault.id(sealed)
-            await this.send(id, sealed, [this.library, parent], undefined, true)
+            const objects=await s.objects([...refs])
+            if(!this.sameVersion(parent,s.version())) throw Error('Page history changed')
+            const changes=withBlobs(objects,b=>s.log.restore(source,page,b))
+            if(changes.is_empty()) {changes.free();return parent}
+            const id=await this.recordEdit(parent,changes,'restore')
+            await this.publish(id)
             return id
         })
     }
 
-    async editorPage(page: string, preview?: string): Promise<PageJournal & { source: PageSource | undefined; template: string | undefined }> {
-        const revision = preview ?? this.editorTip()
-        let authorUuid = this.editorAuthor
-        let live = this.head(this.library)!, retry: string | undefined
-        if (!preview && !this.head(this.editorId)) this.displayed = revision
-        // History opens on the current page. Apply the same layout budget
-        // there without offering to restore a page we cannot fully preview.
-        const current = preview === undefined || this.index.same_page(live, revision, page)
-        return {
-            revision, ...await this.page(revision, page, current), get authorUuid() { return authorUuid },
-            commit: async (parent, ops, photo) => {
-                if (preview !== undefined) throw Error('Read-only page')
-                return this.edit(async () => {
-                    if (retry !== parent) this.requireParent(parent, true)
-                    for (let attempt = 0; ; attempt++) {
-                        try {
-                            let peer
-                            if (retry === parent || this.head(this.editorId) !== this.tips.get(this.editorId)) {
-                                peer = await this.followCanvas(parent, live, page, ops)
+    async editorPage(page:string,preview?:string) {
+        return this.journal(this.active,page,preview)
+    }
+
+    private async journal(stream:Stream,page:string,preview?:string):Promise<PageJournal & {source:PageSource|undefined;template:string|undefined}> {
+        const revision=preview??this.editorTip()
+        const current=preview===undefined
+        if(current){
+            this.displayed=revision
+            this.displayedRepair=stream.repairCount
+        }
+        const authorUuid=await (current && !this.preview? stream.cache.author(): Promise.resolve(crypto.randomUUID()))
+        if(current) this.author=authorUuid
+        return {revision,...await this.page(revision,page,true,stream),authorUuid,commit:async(parent,ops,photo)=>{
+            if(!current || this.preview || stream!==this.active) throw Error('Read-only page')
+            return this.edit(()=>this.savePage(parent,page,ops,photo,authorUuid))
+        }}
+    }
+
+    private async savePage(parent:string,page:string,edit:string|LocalOp[],photo?:Uint8Array,author?:string){
+        this.requireParent(parent)
+        const inkOnly=typeof edit!=='string' && !edit.some(op=>op.type==='edit-root-text')
+        const [{key,before,doc:base},prior]=await Promise.all([
+            this.nativePage(parent,page,inkOnly),this.read(parent,page+'/overlay')])
+        const shapes=page+'/overlay'
+        const originalPage=base.serialize()
+        if(before && !sameBytes(before,originalPage)) throw Error('Unsupported native page')
+        let result:ApplyResult & {doc:RmDocument;overlay:OverlayDocument}={doc:base,overlay:parseOverlay(prior)}
+        let revision=parent
+        const noop=Error('No change')
+        try {
+            revision=await this.record(parent,a=>{
+                const authorUuid=a.authorUuid
+                const clockFloor=a.native[page]??0
+                const doc=parseTextPage(originalPage, inkOnly)
+                let next, overlay: OverlayDocument | undefined, asset: string | undefined
+                let bindings: ApplyResult = {}
+                if (typeof edit === 'string') {
+                    doc.reserveThrough(clockFloor)
+                    editPageText(doc, doc, edit, authorUuid)
+                } else {
+                    for (const op of edit) {
+                        if (op.type === 'insert-image') {
+                            if (edit.length !== 1 || !photo || !validPlacement(op) || !valid_image(op.filename, photo) ||
+                                (op.layer && !hasLayer(doc, op.layer)) ||
+                                doc.blocks.some(b => b.type === 'sceneImageInfo' && b.images.some(i => i.uuid === op.assetUuid))) {
+                                throw Error('Invalid image placement')
                             }
-                            const view = await this.savePage(peer?.parent ?? parent, page, ops, photo, authorUuid, peer)
-                            if (peer?.fork) authorUuid = this.editorAuthor
-                            live = this.head(this.library)!
-                            retry = undefined
-                            return { ...view, overlay: view.overlay! }
-                        } catch (error) {
-                            // Only a failed compare-and-swap proves the gesture wasn't saved.
-                            if (!(error instanceof EditorConflict)) throw error
-                            retry = parent
-                            if (attempt) throw error
+                            asset = page + '/' + op.filename
+                        }
+                        if (op.type === 'edit-root-text') for (const run of op.inserts ?? []) {
+                            if (run.text !== undefined) checkText(run.text)
                         }
                     }
-                })
-            },
-        }
-    }
-
-    // Tabs share a journal. After another tab commits first, replay the
-    // gesture against that revision if the inputs still match. Overlapping
-    // gestures use the same independent writers as two offline devices.
-    private async followCanvas(parent: string, live: string, page: string, ops: LocalOp[]): Promise<CanvasSave> {
-        await this.resumeHistory()
-        const previous = await this.resumeWriters(true)
-        const peer = previous[0]
-        const switched = this.tips.has(this.editorId) && this.editorId !== peer?.writer
-        // A displaced tab can keep writing on its own branch.
-        if (switched && this.head(this.editorId) === parent) return { previous, writer: this.editorId, parent }
-        if (peer) {
-            const follows = async (from: string, to: string) => from === to ||
-                this.index.follows_page(from, to, page) && (this.index.same_page(from, to, page) ||
-                    sameEditInputs(await this.page(from, page, true), await this.page(to, page, true), ops))
-            if (!switched && this.head(peer.writer) === peer.tip &&
-                await follows(live, this.head(this.library)!) && await follows(parent, peer.tip))
-                return { previous, writer: peer.writer, parent: peer.tip }
-            // A new object cannot borrow another object's identity.
-            const prior = parseOverlay(await this.read(parent, page + '/overlay'))
-            const next = parseOverlay(await this.read(peer.tip, page + '/overlay'))
-            for (const op of ops) if (op.type === 'upsert-shape' &&
-                !prior.shapes.some(s => s.shapeId === op.shape.shapeId) &&
-                next.shapes.some(s => s.shapeId === op.shape.shapeId)) throw Error('Cannot advance draft')
-        }
-        const writer = this.head(this.editorId) ? crypto.randomUUID().replaceAll('-', '') : this.editorId
-        return { previous, writer, parent, fork: true }
-    }
-
-    private async savePage(parent: string, page: string, edit: string | LocalOp[], photo?: Uint8Array, author?: string, join?: CanvasSave) {
-        const fromCanvas = author !== undefined
-        const inkOnly = typeof edit !== 'string' && !edit.some(op => op.type === 'edit-root-text')
-        const { key, before, doc } = await this.nativePage(parent, page, inkOnly)
-        const shapes = page + '/overlay'
-        const prior = await this.read(parent, shapes)
-        const live = this.head(this.library)!
-        // A gesture can finish after a peer retired the open page. Keep
-        // that edit on its writer without putting the page back in the book.
-        if (!fromCanvas && parent !== live && !(await this.pages(live)).includes(page)) {
-            // A new page can still be private to this writer.
-            const base = this.index.merge_base(parent)
-            if ((await this.pages(base)).includes(page)) throw Error('Page was retired')
-        }
-        if (!join) this.requireParent(parent, fromCanvas)
-        const originalPage = doc.serialize()
-        if (before && !sameBytes(before, originalPage)) throw Error('Unsupported native page')
-        const authorUuid = join?.fork ? bytesToUuidLE(bytes(join.writer)) : author ?? this.editorAuthor
-        let next, overlay: OverlayDocument | undefined, asset: string | undefined
-        let bindings: ApplyResult = {}
-        if (typeof edit === 'string') {
-            editPageText(doc, doc, edit, authorUuid)
-        } else {
-            for (const op of edit) {
-                if (op.type === 'insert-image') {
-                    if (edit.length !== 1 || !photo || !validPlacement(op) || !valid_image(op.filename, photo) ||
-                        (op.layer && !hasLayer(doc, op.layer)) ||
-                        doc.blocks.some(b => b.type === 'sceneImageInfo' && b.images.some(i => i.uuid === op.assetUuid))) {
-                        throw Error('Invalid image placement')
-                    }
-                    asset = page + '/' + op.filename
+                    overlay = parseOverlay(prior)
+                    const original = encode(overlay)
+                    bindings = applyOps(doc, overlay, edit, {
+                        authorUuid, clockFloor, ...(author && author !== authorUuid && { plannedAuthor: author }),
+                    })
+                    const updated = encode(overlay)
+                    if (!sameBytes(original, updated)) next = updated
+                    overlay = parseOverlay(next ?? prior)
                 }
-                if (op.type === 'edit-root-text') for (const run of op.inserts ?? []) {
-                    if (run.text !== undefined) checkText(run.text)
-                }
-            }
-            overlay = parseOverlay(prior)
-            const original = encode(overlay)
-            bindings = applyOps(doc, overlay, edit, {
-                authorUuid, ...(author && author !== authorUuid && { plannedAuthor: author }),
+                const after = doc.serialize()
+                const saved = parseTextPage(after, inkOnly)
+                if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
+                if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
+                const changed=!sameBytes(originalPage,after)
+                if(!next&&!changed) throw noop
+                const batch=new EditSet()
+                if(changed) batch.put(key,before,after)
+                if(next) batch.put(shapes,prior,next)
+                if(asset) batch.put(asset,undefined,photo)
+                result={doc:saved, overlay:overlay??parseOverlay(prior),...bindings}
+                return {batch,native:{[page]:doc.maxClock()},modified:Date.now()}
             })
-            const updated = encode(overlay)
-            if (!sameBytes(original, updated)) next = updated
-            overlay = parseOverlay(next ?? prior)
+        } catch(error) {
+            if(error!==noop) throw error
         }
-        const after = doc.serialize()
-        const saved = parseTextPage(after, inkOnly)
-        if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
-        if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
-        let revision = parent
-        const inkChanged = !sameBytes(originalPage, after)
-        if (next || inkChanged) {
-            const changes = new Changes()
-            changes.put(key, before, after)
-            if (inkChanged && prior && before) {
-                const projected = changes.project(page, before, prior, next)
-                if (overlay) overlay = parseOverlay(projected)
-            } else if (next) changes.put(shapes, prior, next)
-            if (asset) changes.put(asset, undefined, photo)
-            revision = join ? await this.append(join.writer, parent, changes,
-                join.fork ? Action.Replica : Action.Edit, '', join.previous) : await this.recordEdit(parent, changes)
-        } else if (join?.previous[0]?.tip === parent) {
-            // A no-op can still advance the canvas to another tab's save.
-            this.useEditor(join.previous)
+        if(revision!==parent){
+            // Replay may renumber authors when a new one joins. Feed the
+            // next gesture the exact native slots and text origins it will edit.
+            const [{ doc }, overlay]=await Promise.all([
+                this.nativePage(revision,page,inkOnly),this.read(revision,shapes)])
+            result.doc=doc
+            result.overlay=parseOverlay(overlay)
         }
-        return { revision, doc: saved, overlay, ...bindings, ...(join && { rebased: parseOverlay(prior) }) }
+        return {revision,...result}
     }
 
     async pageNames(tip: string, pages?: string[]) {
         const active = new Set(pages ?? await this.pages(tip))
         const names: Record<string, string> = {}
         const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
-        for (const page of this.index.named_pages(tip)) {
+        for (const key of this.active.log.keys_with_prefix(tip,'page-')) {
+            if(!key.endsWith('/name')) continue
+            const page=key.slice(5,-5)
             if (!active.has(page)) continue
             const name = decoder.decode(await this.read(tip, pageNameKey(page)))
             checkPageName(name)
@@ -3291,7 +2708,7 @@ export class Notebook {
         const [key, after] = pageNameFile(page, name.trim())
         const before = await this.read(parent, key)
         if (before && sameBytes(before, after)) return
-        const changes = new Changes()
+        const changes = new EditSet()
         changes.put(key, before, after)
         return changes
     }
@@ -3305,7 +2722,7 @@ export class Notebook {
     }
 
     async updatePageName(parent: string, page: string, name: string) {
-        if (parent !== this.head(this.library)) throw Object.assign(Error('Read the page again'), { status: 409 })
+        if (!this.sameVersion(parent,this.head(this.library))) throw Object.assign(Error('Read the page again'), { status: 409 })
         const changes = await this.pageRename(parent, page, name)
         return changes ? this.commitLive(parent, changes) : parent
     }
@@ -3313,10 +2730,10 @@ export class Notebook {
     setTemplate(parent: string, page: string, name: string) {
         return this.edit(async () => {
             this.requireParent(parent, true)
-            const before = await this.catalogue(parent)
-            const after = set_template(before, page, name, this.editorAuthor)
+            const before = await this.contents(parent)
+            const after = set_template(before, page, name, await this.active.cache.author())
             if (sameBytes(before, after)) return parent
-            const changes = new Changes()
+            const changes = new EditSet()
             changes.put('content', before, after)
             return this.recordEdit(parent, changes)
         })
@@ -3330,24 +2747,27 @@ export class Notebook {
         const before = await this.read(parent, 'content')
         if (!before) throw Error('Reopen the notebook before moving pages')
         this.requireParent(parent)
-        const actor = this.editorAuthor
+        const actor = await this.active.cache.author()
         const add = change && 'add' in change ? change.add : undefined
         const retire = change && 'retire' in change ? change.retire : undefined
         const after = revise_pages(before, pages, actor, add, retire)
         if (sameBytes(before, after)) return parent
-        const changes = new Changes()
+        const changes = new EditSet()
         changes.put('content', before, after)
         if (add) changes.put(add + '/ink', undefined, RmDocument.empty(actor).serialize())
         return this.recordEdit(parent, changes)
     }
 
-    async pdfPages(tip: string) {
-        const writer = await this.checkEditor()
-        if (tip !== this.head(this.library) || writer && this.index.needs_merge(writer) || (await this.pending()).length)
+    async pdfPages(tip:string) {
+        if(!this.sameVersion(tip,this.head(this.library)) || (await this.pending()).length)
             throw Error('Sync the original PDF before copying its notes')
-        const rows: [string, number | null, boolean][] = JSON.parse(this.index.pdf_pages(tip, (await this.read(tip, 'content'))!))
-        const names = await this.pageNames(tip)
-        return rows.map(([id, fileIndex, marked]) => ({ id, fileIndex, name: names[id], marked: marked || !!names[id] }))
+        const content=await this.contents(tip)
+        if(decode(content).fileType!=='pdf' || !this.active.fingerprint(tip,'pdf')) throw Error('Missing PDF')
+        const names=await this.pageNames(tip)
+        return document_pages(content).map(id=>{
+            const fileIndex=page_index(content,id)
+            return {id,fileIndex:fileIndex<0?null:fileIndex,name:names[id],marked:!!names[id]||!!this.active.fingerprint(tip,id+'/ink')}
+        })
     }
 
     // Only read the reviewed revision. Never transplant the old PDF's page
@@ -3361,37 +2781,51 @@ export class Notebook {
             if (target === null || !original[i]!.marked) continue
             const label = original[i]!.name
             if (label) yield pageNameFile(pages[target]!.id, label)
-            for await (const [name, bytes] of this.pageFiles('new', tip, original[i]!.id))
-                yield [pages[target]!.id + '/' + name, bytes] as const
+            const src=original[i]!.id
+            for(const path of this.active.keys(tip)){
+                if(!path.startsWith(src+'/'))continue
+                const value=await this.read(tip,path)
+                if(!value) throw Error('Missing PDF annotation')
+                yield [pages[target]!.id+path.slice(src.length),value] as const
+            }
         }
     }
 
-    private async catalogue(tip: string) {
+    private sealPosition(stream:Stream,hint:string,text:string){
+        return stream.log.seal_local('view/'+Vault.id(encode(hint)),new TextEncoder().encode(text))
+    }
+    private openPosition(stream:Stream,hint:string,bytes:Uint8Array) {
+        try{return new TextDecoder('utf-8',{fatal:true}).decode(stream.log.open_local('view/'+Vault.id(encode(hint)),bytes))}
+        catch{return ''}
+    }
+
+    private async contents(tip: string) {
         const content = await this.read(tip, 'content')
         if (!content) throw Error('Missing notebook catalogue')
         return content
     }
 
     async pages(tip: string) {
-        return document_pages(await this.catalogue(tip))
+        return document_pages(await this.contents(tip))
     }
 
     // Recovery only. Text that could not be committed is never replayed
     // into the journal. Each open page owns a separate encrypted slot.
     localText(page: string) {
-        const prefix = this.prefix + 'unsaved-labels/'
+        const stream=this.active
+        const prefix = 'v3/'+stream.scope+'/unsaved-labels/'
         const slot = prefix + crypto.randomUUID()
         const hint = (key: string) => 'unsaved-labels/' + key.slice(prefix.length) + '/' + page
-        const cursor = this.prefix + 'cursor'
+        const cursor = 'v3/'+stream.scope+'/changed'
         const change = (key: string, text: string, seen?: Uint8Array) => this.write(() => keyLock(this.store, false, async () => {
-            this.requireWriter()
+            this.writable()
             for (;;) {
                 const [previous, head] = await this.store.getPair(key, cursor)
                 this.checkOpen()
                 // Dismiss only the exact copy that was offered for download.
                 if (seen && !sameBytes(previous, seen)) return
-                if (previous ? this.index.open_position(hint(key), previous) === text : !text) return
-                const value = text ? this.index.seal_position(hint(key), text) : null
+                if (previous ? this.openPosition(stream,hint(key), previous) === text : !text) return
+                const value = text ? this.sealPosition(stream,hint(key), text) : null
                 // Compare the cursor without writing it, even if a different
                 // tab advanced the notebook while we were reading this slot.
                 const result = await this.store.commitSave?.({
@@ -3410,7 +2844,7 @@ export class Notebook {
                 for (const key of await this.store.keys(prefix)) {
                     if (key === slot) continue
                     const packet = await this.store.get(key)
-                    const text = packet && this.index.open_position(hint(key), packet)
+                    const text = packet && this.openPosition(stream,hint(key), packet)
                     if (packet && text) drafts.push({ text, remove: () => change(key, '', packet) })
                 }
                 this.checkOpen()
@@ -3422,7 +2856,7 @@ export class Notebook {
     async navigation(tip: string) {
         // A cached editor branch may still predate a newly pulled tablet open.
         const live = this.head(this.library) ?? tip
-        const content = await this.catalogue(live)
+        const content = await this.contents(live)
         const order = document_pages(content)
         const pages = live === tip ? order : await this.pages(tip)
         const names = await this.pageNames(tip, pages)
@@ -3434,17 +2868,18 @@ export class Notebook {
         const fallback = Number.isInteger(last) ? order[last] : last
         const native = pages.includes(opened?.value) ? opened.value : fallback
         const hint = JSON.stringify([opened?.timestamp, opened?.value, meta?.lastOpened, last])
-        const slot = this.prefix + 'cache/position'
-        const cameras = this.prefix + 'cache/cameras'
+        const stream=this.active
+        const slot='v3/'+stream.scope+'/position'
+        const cameras='v3/'+stream.scope+'/cameras'
         let checkpoint = await this.store.getPair(slot, cameras).catch(() => [null, null] as const)
         const [prior, data] = checkpoint
         type Camera = { x: number; y: number; z: number }
         type View = { page: string; centered?: boolean } & (Camera | { z?: never })
         const readViews = (bytes: Uint8Array | null): View[] =>
-            JSON.parse(bytes && this.index.open_position('cameras', bytes) || '[]')
+            JSON.parse(bytes && this.openPosition(stream,'cameras', bytes) || '[]')
         const views = readViews(data)
         const view = (page: string) => views.find(v => v.page === page)
-        const saved = prior && this.index.open_position(hint, prior)
+        const saved = prior && this.openPosition(stream,hint, prior)
         const index = pages.indexOf(saved && pages.includes(saved) ? saved : native)
         return {
             pages, names, title: String(meta?.visibleName ?? ''), index: Math.max(0, index),
@@ -3464,7 +2899,7 @@ export class Notebook {
                         const current = packet === data ? views : readViews(packet)
                         const updated = { page, ...current.find(v => v.page === page), ...camera }
                         const recent = [updated, ...current.filter(v => v.page !== page)].slice(0, 32)
-                        const next = this.index.seal_position('cameras', JSON.stringify(recent))
+                        const next = this.sealPosition(stream,'cameras', JSON.stringify(recent))
                         if (!this.store.commitSave) return this.store.set(cameras, next)
                         const result = await this.store.commitSave({
                             optional: true, expected: [packet, bookmark],
@@ -3480,62 +2915,18 @@ export class Notebook {
             // Never publish it or refresh it when adopting a tablet edit.
             remember: async (page: string) => {
                 if (this.preview || !pages.includes(page)) return
-                const bookmark = this.index.seal_position(hint, page)
+                const bookmark = this.sealPosition(stream,hint, page)
                 await this.store.set(slot, bookmark)
                 checkpoint = [bookmark, checkpoint[1]]
             },
         }
     }
 
-    async read(tip: string, key: string) {
-        // Pin once. A commit that starts later cannot change this revision.
-        if (this.installing) await this.writes
-        const parts = this.index.source_parts(tip, key)
-        const bytes = await this.readEntry(tip, key)
-        if (!parts.length || !bytes) return bytes
-        const read = async (part: string) => {
-            const piece = await this.readEntry(tip, part)
-            if (!piece) throw Error('Incomplete source file')
-            return piece
-        }
-        const tail = await read(parts.pop()!)
-        const full = bytes.length * (parts.length + 1)
-        const result = new Uint8Array(full + tail.length)
-        result.set(bytes)
-        result.set(tail, full)
-        for (const [i, part] of parts.entries()) result.set(await read(part), bytes.length * (i + 1))
-        return result
-    }
+}
 
-    private async readEntry(tip: string, key: string) {
-        this.checkOpen()
-        if (key === 'pdf' || key.startsWith('pdf.')) {
-            const piece = this.history.take_pdf_piece(tip, key)
-            if (piece) return piece
-        }
-        const reader = this.history.reader(tip, key)
-        let finished = false
-        try {
-            const slot = reader.cache_key()
-            const cache = slot && this.prefix + 'cache/' + slot
-            const prior = cache && await this.store.get(cache).catch(() => null)
-            if (prior) {
-                this.checkOpen()
-                reader.resume(this.history, prior)
-            }
-            for (let id; (id = reader.next_id());) {
-                const packet = await this.required(id)
-                this.checkOpen()
-                const checkpoint = reader.step(this.history, packet)
-                if (cache && checkpoint) await this.store.set(cache, checkpoint).catch(() => {})
-            }
-            this.checkOpen()
-            finished = true
-            return reader.finish()
-        } finally {
-            if (!finished) reader.free()
-        }
-    }
+export async function openSharedBranch(relay:string,share:ShareKey,signal:AbortSignal){
+    await init()
+    return Notebook.shared(relay,share,signal)
 }
 
 // One new tablet, one writer. Every notebook starts from its own verified head.
@@ -3550,23 +2941,12 @@ export function restoreTablet(token: string, sessions: Awaited<ReturnType<typeof
     return { encrypted, sync: { relay, replica, token } }
 }
 
-type BrowserField = 'lastOpened' | 'lastModified' | 'size'
-class BrowserStorage extends IdbStorage {
-    changed: ((field: BrowserField) => void) | undefined
-}
-
-function notifyBrowser(store: KeyValueStorage, field: BrowserField) {
-    if (store instanceof BrowserStorage) {
-        try { store.changed?.(field) } catch { /* An optional refresh cannot invalidate a committed edit. */ }
-    }
-}
-
-export async function openBrowser(file: string | undefined, relay: string, token: Token, signal: AbortSignal, account: string, mode: Access = 'online', enroll?: Enroll) {
+export async function openBrowser(file: string | undefined, relay: string, token: Token, signal: AbortSignal, account: string, mode: Access = 'online', enroll?: Enroll, options: OpenOptions = {}) {
     await init()
     signal.throwIfAborted()
     const store = new BrowserStorage('weft-encrypted/' + account, covers)
     if (file === undefined) return Library.create(relay, token, store, signal, enroll)
     return readKey(file, relay).document
-        ? Notebook.recover(file, relay, token, store, signal, mode)
-        : Library.recover(file, relay, token, store, signal, mode)
+        ? Notebook.recover(file, relay, token, store, signal, mode, options)
+        : Library.recover(file, relay, token, store, signal, mode, options)
 }

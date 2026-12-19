@@ -35,10 +35,23 @@ export function previews(library: () => Library, online: () => boolean) {
     // A tablet can replace its cover without changing the directory.
     let refresh = $state(0)
     const timer = setInterval(() => { if (!document.hidden && online()) refresh++ }, 120_000)
-    document.addEventListener('visibilitychange', pump)
+    let wakeTimer: ReturnType<typeof setTimeout>
+    function wake() {
+        clearTimeout(wakeTimer)
+        if (document.hidden) return
+        pump()
+        // Coalesce focus, visibility and pageshow for one conditional read.
+        wakeTimer = setTimeout(() => { if (!document.hidden && online()) refresh++ }, 100)
+    }
+    document.addEventListener('visibilitychange', wake)
+    window.addEventListener('pageshow', wake)
+    window.addEventListener('focus', wake)
     onDestroy(() => {
         clearInterval(timer)
-        document.removeEventListener('visibilitychange', pump)
+        clearTimeout(wakeTimer)
+        document.removeEventListener('visibilitychange', wake)
+        window.removeEventListener('pageshow', wake)
+        window.removeEventListener('focus', wake)
         observer.disconnect()
     })
 

@@ -154,7 +154,7 @@
     </p>
     {#if account && !account.recognized}
         <p><a href="/library" class="wf-link">Open your library</a> in this browser to create an API key.</p>
-        {#if !account.enrolled && !account.upgrading}
+        {#if !account.enrolled}
             <details class="mt-4">
                 <summary class="cursor-pointer">Import an existing library</summary>
                 <label class="mt-2 block">

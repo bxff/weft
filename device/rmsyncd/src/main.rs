@@ -11,6 +11,7 @@ mod server;
 #[cfg(target_os = "linux")]
 mod stock_worker;
 mod store;
+mod timing;
 mod watch;
 
 use futures_util::TryStreamExt;
@@ -81,7 +82,10 @@ async fn main() {
         let flag = arg.as_encoded_bytes();
         flag == b"--check-encrypted-profile" || flag.starts_with(b"--check-encrypted-profile=")
     }) {
-        if encrypted::preflight(&std::env::args_os().skip(1).collect::<Vec<_>>()).await.is_err() {
+        if encrypted::preflight(&std::env::args_os().skip(1).collect::<Vec<_>>())
+            .await
+            .is_err()
+        {
             eprintln!("Invalid encrypted profile or a different tablet pairing");
             std::process::exit(78);
         }
@@ -101,19 +105,30 @@ async fn main() {
         let check = async {
             let profile = arg("--check-paired-profile").ok_or("missing paired profile")?;
             let config = arg("--cloud-config").ok_or("missing editor pairing")?;
-            if flag("--no-dbus") || flag("--stock-sync-binary") || xochitl_dir != live_root
+            if flag("--no-dbus")
+                || flag("--stock-sync-binary")
+                || xochitl_dir != live_root
                 || dbus::Profile::detect(Path::new("/usr/bin/rm-sync"))? != dbus::Profile::Current
             {
-                return Err("paired sync requires the live tablet and current firmware interface".into());
+                return Err(
+                    "paired sync requires the live tablet and current firmware interface".into(),
+                );
             }
             let activation = if flag("--require-paired-seed") {
                 paired::Activation::Install
             } else {
                 paired::Activation::Check
             };
-            paired::Peer::open(Path::new(&profile), Path::new(&config), live_root, activation).await?;
+            paired::Peer::open(
+                Path::new(&profile),
+                Path::new(&config),
+                live_root,
+                activation,
+            )
+            .await?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        }.await;
+        }
+        .await;
         match check {
             Ok(()) => println!("weft-paired-profile=v2"),
             Err(error) => {
@@ -123,9 +138,14 @@ async fn main() {
         }
         return;
     }
-    if flag("--paired-account-sha256") && (!cfg!(target_os = "linux")
-        || !flag("--prepare-paired-migration") || !flag("--stock-working") || xochitl_dir != live_root
-        || !arg("--paired-account-sha256").as_deref().is_some_and(native_capture::is_digest))
+    if flag("--paired-account-sha256")
+        && (!cfg!(target_os = "linux")
+            || !flag("--prepare-paired-migration")
+            || !flag("--stock-working")
+            || xochitl_dir != live_root
+            || !arg("--paired-account-sha256")
+                .as_deref()
+                .is_some_and(native_capture::is_digest))
     {
         eprintln!("The account digest requires a paired migration on the tablet.");
         std::process::exit(2);
@@ -159,13 +179,21 @@ async fn main() {
             Path::new(&stock),
             &xochitl_dir,
             &id,
-        ).and_then(|mut receipt| {
+        )
+        .and_then(|mut receipt| {
             if let Some(working) = stock_working {
-                receipt.stage_stock(Path::new(&working), Path::new(&editor), Path::new(&stock), &xochitl_dir)?;
+                receipt.stage_stock(
+                    Path::new(&working),
+                    Path::new(&editor),
+                    Path::new(&stock),
+                    &xochitl_dir,
+                )?;
             }
             #[cfg(target_os = "linux")]
             if let Some(account) = arg("--paired-account-sha256") {
-                return Ok(serde_json::json!(paired::Profile::prepare(receipt, account)?));
+                return Ok(serde_json::json!(paired::Profile::prepare(
+                    receipt, account
+                )?));
             }
             Ok(serde_json::json!(receipt))
         }) {
@@ -203,14 +231,22 @@ async fn main() {
             }
         };
         match native_capture::stage(
-            Path::new(&inbox), (Path::new(&local), Path::new(&incoming)),
-            &xochitl_dir, &capture, &doc, &page, absent,
+            Path::new(&inbox),
+            (Path::new(&local), Path::new(&incoming)),
+            &xochitl_dir,
+            &capture,
+            &doc,
+            &page,
+            absent,
         ) {
-            Ok(receipt) => println!("{}", serde_json::json!({
-                "status": receipt.status,
-                "directory": receipt.directory.display().to_string(),
-                "manifestSha256": receipt.manifest_sha256,
-            })),
+            Ok(receipt) => println!(
+                "{}",
+                serde_json::json!({
+                    "status": receipt.status,
+                    "directory": receipt.directory.display().to_string(),
+                    "manifestSha256": receipt.manifest_sha256,
+                })
+            ),
             Err(error) => {
                 eprintln!("native capture: could not stage the page versions: {error}");
                 std::process::exit(1);
@@ -237,16 +273,21 @@ async fn main() {
         return;
     }
     if flag("--receive-native-capture") {
-        let (Some(manifest), Some(spool)) = (arg("--receive-native-capture"), arg("--capture-spool")) else {
+        let (Some(manifest), Some(spool)) =
+            (arg("--receive-native-capture"), arg("--capture-spool"))
+        else {
             eprintln!("Usage: rmsyncd --receive-native-capture MANIFEST --capture-spool DIRECTORY --xochitl-dir DIRECTORY");
             std::process::exit(2);
         };
         match native_capture::receive(Path::new(&manifest), Path::new(&spool), &xochitl_dir) {
-            Ok(directory) => println!("{}", serde_json::json!({
-                "status": "held",
-                "reason": "unverified-producer-base",
-                "directory": directory.display().to_string(),
-            })),
+            Ok(directory) => println!(
+                "{}",
+                serde_json::json!({
+                    "status": "held",
+                    "reason": "unverified-producer-base",
+                    "directory": directory.display().to_string(),
+                })
+            ),
             Err(error) => {
                 eprintln!("native capture: could not retain the page versions: {error}");
                 std::process::exit(1);
@@ -302,7 +343,13 @@ async fn main() {
             let path = arg("--paired-profile")
                 .filter(|_| !no_dbus && stock_override.is_none() && xochitl_dir == live_root)
                 .ok_or("paired sync: a profile requires the live tablet service")?;
-            let books = paired::Peer::open(Path::new(&path), &cloud_config_path, live_root, paired::Activation::Start).await?;
+            let books = paired::Peer::open(
+                Path::new(&path),
+                &cloud_config_path,
+                live_root,
+                paired::Activation::Start,
+            )
+            .await?;
             return Ok(Some(books));
         }
         let (file, bytes) = match encrypted::read_config(&cloud_config_path) {
@@ -312,7 +359,9 @@ async fn main() {
         let profile = encrypted::config_object(&bytes)?;
         let books = encrypted::open(&cloud_config_path, &xochitl_dir, &file, profile)?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some(books))
-    }.await.unwrap_or_else(|error| {
+    }
+    .await
+    .unwrap_or_else(|error| {
         eprintln!("rmsyncd: {error}");
         std::process::exit(78);
     });
@@ -331,7 +380,10 @@ async fn main() {
             std::process::exit(78);
         }
         #[cfg(target_os = "linux")]
-        let service = if let Some(encrypted::EnrollmentSet { peer: Some(peer), .. }) = &enrollment {
+        let service = if let Some(encrypted::EnrollmentSet {
+            peer: Some(peer), ..
+        }) = &enrollment
+        {
             if profile != dbus::Profile::Current {
                 eprintln!("paired sync: unsupported editor protocol");
                 std::process::exit(78);
@@ -376,6 +428,9 @@ async fn main() {
         model,
     };
 
+    if flag("--sync-timings") {
+        timing::enable();
+    }
     let watcher = match watch::start(&state) {
         Ok(w) => Some(w),
         Err(e) => {
@@ -384,7 +439,9 @@ async fn main() {
         }
     };
 
-    let offline = enrollment.as_ref().and_then(encrypted::EnrollmentSet::offline_history);
+    let offline = enrollment
+        .as_ref()
+        .and_then(encrypted::EnrollmentSet::offline_history);
     if let Some(books) = enrollment {
         let tablet = state.clone();
         let watching = watcher.is_some();
@@ -453,7 +510,9 @@ mod incompatible_unit_tests {
     fn stock_service_must_be_masked_and_idle() {
         let safe = "MainPID=0\nControlPID=0\nActiveState=inactive\nUnitFileState=masked\n";
         assert!(stock_writer_excluded(safe));
-        assert!(stock_writer_excluded(&safe.replace("masked", "masked-runtime")));
+        assert!(stock_writer_excluded(
+            &safe.replace("masked", "masked-runtime")
+        ));
         for unsafe_state in [
             safe.replace("masked", "disabled"),
             safe.replace("inactive", "deactivating"),

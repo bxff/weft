@@ -17,6 +17,7 @@ export default defineConfig({
         command: '"$HOME/.bun/bin/bun" --no-env-file scripts/e2e-serve.ts',
         url: origin + '/api/health',
         reuseExistingServer: false,
+        gracefulShutdown: { signal: 'SIGTERM', timeout: 10_000 },
         timeout: 60_000,
     },
 })

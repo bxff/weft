@@ -1,0 +1,225 @@
+import { expect, test, type Page } from '@playwright/test'
+import { readFileSync } from 'node:fs'
+import ts from 'typescript'
+import type { BrowserStorage, LocalLog, Save } from '../device/revisions/browser'
+
+declare global {
+    interface Window {
+        localLog: LocalLog
+        localDisk: BrowserStorage
+        changes: string[]
+        appendFixture(): Promise<{ seq: number; author: string; high: number; logical: number }>
+    }
+}
+
+function source(path: string) {
+    const js = ts.transpileModule(readFileSync(path, 'utf8'), {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+    }).outputText
+    return '((exports, require) => { ' + js + '\nreturn exports })'
+}
+
+// Real browser storage and transaction code. The fake sealed packets below
+// contain no notes, and need neither a logged-in account nor a network.
+const storage = source('packages/sync-engine/src/storage.ts')
+const log = source('device/revisions/browser.ts')
+async function setup(page: Page, account = 'fixture', draft = false) {
+    await page.route('**/__log_test', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html>' }))
+    await page.goto('/__log_test')
+    await page.addScriptTag({ content: `{
+        const storage = ${storage}({})
+        const { BrowserStorage, LocalLog } = ${log}({}, () => storage)
+        const main = 'a'.repeat(32)
+        const page = 'aaaabbbb-1111-2222-3333-444455556666'
+        const writer = 'e'.repeat(64)
+        const disk = window.localDisk = new BrowserStorage('weft-encrypted/' + ${JSON.stringify(account)})
+        window.changes = []
+        disk.watch(main, field => window.changes.push(field))
+        const local = window.localLog = new LocalLog(disk, ${draft} ? 'b'.repeat(32) : main, main, {seal:b=>b,open:b=>b})
+        window.appendFixture = async () => (await local.append(at => {
+            const { seq, authorUuid, previous } = at
+            const high = (at.native[page] ?? 100) + 1
+            const commitment = seq.toString(16).padStart(64, '0')
+            return {
+                save: { writer, seq, commitment, signature:commitment.repeat(2), generation:0, sealer:writer,
+                    seal:commitment.repeat(2), header:'eA==', body:'AQ==', objects:[commitment] },
+                objects: new Map([[commitment, Uint8Array.of(seq)]]),
+                native:{ [page]:high }, clock:[100, previous[1]+1],
+                result: { seq, author:authorUuid, high, logical:previous[1]+1 }
+            }
+        })).result
+    }` })
+}
+
+test('two stale tabs and a draft reserve disjoint native clocks and exact, retryable outboxes', async ({ context, page }) => {
+    const other = await context.newPage(), branch = await context.newPage()
+    await Promise.all([setup(page), setup(other), setup(branch, 'fixture', true)])
+    const batch = (p: Page) => p.evaluate(() => Promise.all(Array.from({ length: 18 }, () => window.appendFixture())))
+    const [a, b, d] = await Promise.all([batch(page), batch(other), batch(branch)])
+    const ascending = (n: number) => Array.from({ length: n }, (_, i) => i + 1)
+    const main = [...a, ...b], all = [...main, ...d]
+    expect(main.map(r => r.seq).sort((x, y) => x - y)).toEqual(ascending(36))
+    expect(d.map(r => r.seq)).toEqual(ascending(18))
+    expect(all.every(r => r.seq === r.logical)).toBe(true)
+    expect(new Set(all.map(r => r.author)).size).toBe(1)
+    expect(all.map(r => r.high - 100).sort((x, y) => x - y)).toEqual(ascending(54))
+    const retry = await page.evaluate(() => window.localLog.pending())
+    expect(retry.map(s => s.seq)).toEqual(ascending(36))
+    await other.close()
+    await branch.close()
+
+    const takeover = await context.newPage()
+    await setup(takeover)
+    expect(await takeover.evaluate(() => window.localLog.pending())).toEqual(retry)
+    expect(await takeover.evaluate(async () => {
+        for (const save of await window.localLog.pending())
+            if ((await window.localLog.object(save.objects[0]!))?.[0] !== save.seq) return false
+        return true
+    })).toBe(true)
+    const duplicate = (p: Page, save: Save) => p.evaluate(save => window.localLog.ack(save), save)
+    const [first, second, newer] = await Promise.all([
+        duplicate(page, retry[0]!), duplicate(takeover, retry[0]!), takeover.evaluate(() => window.appendFixture()),
+    ])
+    expect([first, second].sort()).toEqual([false, true])
+    expect(newer).toMatchObject({ seq: 37, logical: 37, high: 155, author: a[0]!.author })
+    await page.close()
+    expect(await takeover.evaluate(async () => (await window.localLog.pending()).map(s => s.seq))).toEqual(ascending(37).slice(1))
+
+    const different = await context.newPage()
+    await setup(different, 'another-account')
+    expect(await different.evaluate(() => window.localLog.pending())).toEqual([])
+    const isolated = await different.evaluate(() => window.appendFixture())
+    expect(isolated.author).not.toBe(a[0]!.author)
+    expect(isolated.high).toBe(101)
+})
+
+test('only committed changes reach matching tabs and eviction needs no quota for replacement writes', async ({ context, page }) => {
+    const peer = await context.newPage(), other = await context.newPage()
+    await Promise.all([setup(page), setup(peer), setup(other, 'unrelated')])
+    await page.evaluate(() => window.appendFixture())
+    await expect.poll(() => peer.evaluate(() => window.changes)).toEqual(['content'])
+    const result = await peer.evaluate(async () => {
+        const log = window.localLog
+        const saves = await log.pending()
+        const first = saves[0]!
+        await log.receive(saves)
+        const firstAttempt = await log.prune(saves)
+        const released = await log.ack(first)
+        const duplicate = await log.ack(first)
+        const put = IDBObjectStore.prototype.put
+        IDBObjectStore.prototype.put = () => { throw new DOMException('Full', 'QuotaExceededError') }
+        try {
+            return { firstAttempt, released, duplicate, evicted: await log.prune(saves), saved: await log.saved(),
+                receipts: (await log.receipts()).length, missing: await log.object(first.objects[0]!) }
+        } finally { IDBObjectStore.prototype.put = put }
+    })
+    expect(result).toEqual({ firstAttempt: false, released: true, duplicate: false, evicted: true,
+        saved: [], receipts: 1, missing: null })
+    await expect.poll(() => page.evaluate(() => window.changes)).toEqual(['content', 'size'])
+    expect(await other.evaluate(() => window.changes)).toEqual([])
+})
+
+test('aborting after the outbox insert leaves no partial data and the next tab takes the same free slot', async ({ context, page }) => {
+    await setup(page)
+    const result = await page.evaluate(async () => {
+        const original = IDBDatabase.prototype.transaction
+        let aborted = false, strict = false
+        IDBDatabase.prototype.transaction = function (this: IDBDatabase, ...args: Parameters<typeof original>) {
+            const tx = original.apply(this, args)
+            tx.addEventListener('success', event => {
+                if (String((event.target as IDBRequest).result).startsWith('v3/send/')) {
+                    strict = tx.durability === 'strict'
+                    aborted = true
+                    tx.abort()
+                }
+            }, { capture: true })
+            return tx
+        } as typeof original
+        try { await window.appendFixture() }
+        catch (cause) { return { error: (cause as DOMException).name, aborted, strict } }
+        finally { IDBDatabase.prototype.transaction = original }
+    })
+    expect(result).toEqual({ error: 'AbortError', aborted: true, strict: true })
+    await page.close()
+    const tab = await context.newPage()
+    await setup(tab)
+    expect(await tab.evaluate(() => window.localDisk.keys('v3/'))).toEqual([])
+    const result2 = await tab.evaluate(() => window.appendFixture())
+    expect(result2).toMatchObject({ seq: 1, high: 101, logical: 1 })
+    expect(await tab.evaluate(async () => {
+        const prior = await window.localLog.pending()
+        try {
+            await window.localDisk.update([], () => ({
+                result: null, writes: [['should-not-exist', Uint8Array.of(1)]], require: ['missing'],
+            }))
+        } catch (cause) {
+            return { error: (cause as Error).message, absent: !await window.localDisk.has('should-not-exist'),
+                unchanged: JSON.stringify(prior) === JSON.stringify(await window.localLog.pending()) }
+        }
+    })).toEqual({ error: 'Missing local object', absent: true, unchanged: true })
+})
+
+test('resume reads only uncovered bodies, including a gap before each batch and a concurrent pending edit',
+    async ({ page, context }) => {
+        const other = await context.newPage()
+        await Promise.all([setup(page), setup(other)])
+        await page.evaluate(async () => {
+            const writer = 'f'.repeat(64)
+            const rows = Array.from({ length: 259 }, (_, i) => {
+                const seq = i + 1
+                const commitment = seq.toString(16).padStart(64, '0')
+                return { writer, seq, commitment, signature: commitment.repeat(2), generation: 0, sealer: writer,
+                    seal: commitment.repeat(2), header: 'eA==', body: 'a'.repeat(32 * 1024), objects: [] }
+            })
+            await window.localLog.receive(rows)
+        })
+        await other.evaluate(() => window.appendFixture())
+        const result = await page.evaluate(async () => {
+            const get = IDBObjectStore.prototype.get
+            let bodies = 0, proofs = 0
+            IDBObjectStore.prototype.get = function (this: IDBObjectStore, ...args: Parameters<typeof get>) {
+                if (String(args[0]).includes('/save/')) bodies++
+                return get.apply(this, args)
+            }
+            try {
+                const rows = await window.localLog.saved(({ writer, seq, commitment, signature }) => {
+                    proofs++
+                    return writer[0] === 'f' && ![1, 129, 257].includes(seq) &&
+                        commitment === seq.toString(16).padStart(64, '0') && signature === commitment.repeat(2)
+                })
+                return { bodies, proofs, missing: rows.map(({ writer, seq }) => writer[0]! + seq) }
+            } finally { IDBObjectStore.prototype.get = get }
+        })
+        expect(result).toEqual({ bodies: 4, proofs: 260, missing: ['e1', 'f1', 'f129', 'f257'] })
+    })
+
+declare global {
+    interface Window { trusted: typeof import('../apps/web/src/lib/trusted-browser') }
+}
+
+test('stale tabs cannot undo verification progress or regrant offline access after rotation or sign-out',
+    async ({ page }) => {
+        await setup(page)
+        await page.addScriptTag({ content: 'window.trusted = ' + source('apps/web/src/lib/trusted-browser.ts') + '({})' })
+        const outcome = await page.evaluate(async () => {
+            const { browserDevice, cacheAccess, saveRotation, clearBrowserAccess } = window.trusted
+            const current = () => true
+            const granted = async (action: Promise<unknown>) => action.then(() => true, () => false)
+            const a = 'fixture', b = 'other', root = 'a'.repeat(32)
+            const initial = (await cacheAccess(a, await browserDevice(a, current), current, root, 0, 'old'))!
+            const progress = (await saveRotation(a, initial, current, 'step one'))!
+            const staleStep = await granted(saveRotation(a, initial, current, 'step zero'))
+            const rotated = (await cacheAccess(a, progress, current, root, 1, 'new'))!
+            const staleKey = await granted(cacheAccess(a, progress, current, root, 0, 'old'))
+            const staleFinish = await granted(saveRotation(a, progress, current))
+            const other = await cacheAccess(b, await browserDevice(b, current), current, root, 0, 'unrelated')
+            await clearBrowserAccess(a)
+            const staleGrant = await granted(cacheAccess(a, rotated, current, root, 1, 'new'))
+            const staleReport = await granted(saveRotation(a, rotated, current, 'step two'))
+            const signedOut = await browserDevice(a, current)
+            return { staleStep, staleKey, staleFinish, staleGrant, staleReport, cleared: !signedOut.cache,
+                resumable: signedOut.rotation === 'step one', unrelated: (await browserDevice(b, current)).cache === other?.cache }
+        })
+        expect(outcome).toEqual({ staleStep: false, staleKey: false, staleFinish: false, staleGrant: false,
+            staleReport: false, cleared: true, resumable: true, unrelated: true })
+    })

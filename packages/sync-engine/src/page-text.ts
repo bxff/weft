@@ -3,8 +3,8 @@ import {
     crdtIdKey, linearizeRootText, RmDocument, rootTextCharPositions, writeBlocks, type CrdtId,
 } from '@weft/rm-format'
 import { sameBytes } from './storage'
+import { SYSTEM_AUTHOR } from './refs'
 
-const SYSTEM_AUTHOR = '00000000-0000-0000-0000-000000000000'
 export const MAX_TEXT_UNITS = 32_768
 const MAX_NATIVE_POSITIONS = 131_072
 
@@ -57,10 +57,13 @@ function characters(doc: RmDocument, text: string) {
     let visible = 0
     const root = doc.rootTextBlock
     const positions = root ? rootTextCharPositions(root.text) : []
+    if (positions.reduce((length, char) => length + Number(!char.deleted), 0) !== points.length) {
+        throw new PageTextError(422, 'Weft couldn’t match the text to the native character positions.')
+    }
     return positions.map(({ id, deleted }) => {
         const actor = id.part1 === 0 ? SYSTEM_AUTHOR : authors.get(id.part1)
         if (!actor) throw new PageTextError(422, 'Unknown native text author')
-        return { key: `${actor}:${id.part2}`, id, value: deleted ? null : points[visible++] }
+        return { key: `${actor.toLowerCase()}:${id.part2}`, id, value: deleted ? null : points[visible++] }
     })
 }
 

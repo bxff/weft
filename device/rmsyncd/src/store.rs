@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 mod page_catalogue;
@@ -30,16 +31,25 @@ pub struct Store {
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// All pages share one editor index. Lock it after the page lock.
     tree_lock: Arc<Mutex<()>>,
+    // Native file events arrive before the coalesced capture wake. A relay
+    // notification during a writing burst must never race a fresh install.
+    recent: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
+    extra_files: Arc<std::sync::Mutex<Option<ExtraFiles>>>,
     pub(crate) stock_owns_index: bool,
     #[cfg(target_os = "linux")]
     editor_page_locks: bool,
+}
+
+struct ExtraFiles {
+    root: FileStamp,
+    by_doc: HashMap<String, Vec<PathBuf>>,
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     device: u64,
     inode: u64,
@@ -49,10 +59,17 @@ pub(crate) struct FileStamp {
 }
 
 /// Read a newly opened native file only if it stays at the expected revision.
-pub(crate) fn read_stable(file: &std::fs::File, limit: u64, expected: Option<&FileStamp>) -> io::Result<Vec<u8>> {
+pub(crate) fn read_stable(
+    file: &std::fs::File,
+    limit: u64,
+    expected: Option<&FileStamp>,
+) -> io::Result<Vec<u8>> {
     let info = file.metadata()?;
     if !info.is_file() || info.len() > limit {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid native file",
+        ));
     }
     let changed = || io::Error::new(io::ErrorKind::WouldBlock, "native file changed during read");
     let before = FileStamp::from_metadata(&info).ok_or_else(changed)?;
@@ -60,8 +77,11 @@ pub(crate) fn read_stable(file: &std::fs::File, limit: u64, expected: Option<&Fi
         return Err(changed());
     }
     let mut bytes = Vec::new();
-    file.take(info.len().saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != info.len() || FileStamp::from_metadata(&file.metadata()?) != Some(before) {
+    file.take(info.len().saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != info.len()
+        || FileStamp::from_metadata(&file.metadata()?) != Some(before)
+    {
         return Err(changed());
     }
     Ok(bytes)
@@ -102,10 +122,109 @@ impl Store {
             excluded: Arc::default(),
             locks: Arc::new(Mutex::new(HashMap::new())),
             tree_lock: Arc::new(Mutex::new(())),
+            recent: Arc::default(),
+            extra_files: Arc::default(),
             stock_owns_index: false,
             #[cfg(target_os = "linux")]
             editor_page_locks: false,
         }
+    }
+
+    pub(crate) fn native_write(&self, doc: &str) {
+        let mut recent = self.recent.lock().unwrap();
+        let now = Instant::now();
+        if let Some(until) = recent.get_mut(doc) {
+            *until = now + Self::QUIET;
+        } else {
+            recent.retain(|_, until| *until > now);
+            recent.insert(doc.to_owned(), now + Self::QUIET);
+        }
+    }
+
+    const QUIET: Duration = Duration::from_millis(600);
+
+    pub(crate) fn quiet_in(&self, doc: &str) -> Option<Duration> {
+        let recent = self.recent.lock().unwrap();
+        recent.get(doc)?.checked_duration_since(Instant::now())
+    }
+
+    pub(crate) fn check_quiet(&self, doc: &str) -> io::Result<()> {
+        if self.quiet_in(doc).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Editor is saving",
+            ));
+        }
+        Ok(())
+    }
+
+    // Unknown top-level siblings belong to their document too. Cache only
+    // their names for one directory generation. A save always re-stats every
+    // file, without listing the entire library for each notebook.
+    pub(crate) fn extra_paths(&self, doc: &str) -> io::Result<Vec<PathBuf>> {
+        let root = &self.xochitl_dir;
+        let stamp = |info: &std::fs::Metadata| {
+            FileStamp::from_metadata(info)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+        };
+        let mut cache = self.extra_files.lock().unwrap();
+        let info = root.symlink_metadata()?;
+        let before = stamp(&info)?;
+        let stable = info
+            .modified()?
+            .elapsed()
+            .is_ok_and(|age| age >= Duration::from_millis(100));
+        if !stable || cache.as_ref().is_none_or(|files| files.root != before) {
+            let mut by_doc: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            for entry in std::fs::read_dir(root)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                // Preserve the native path for the reader. A bad extension
+                // still belongs to its UUID and must fail that book visibly.
+                let display = name.to_string_lossy();
+                let Some((id, ext)) = display.split_once('.') else {
+                    continue;
+                };
+                if !weft_revisions::catalogue::uuid(id)
+                    || matches!(
+                        ext,
+                        "metadata"
+                            | "content"
+                            | "pagedata"
+                            | "pdf"
+                            | "epub"
+                            | "tombstone"
+                            | "cloudarchive"
+                    )
+                    || ext == "thumbnails" && entry.file_type()?.is_dir()
+                    || self.stock_owns_index && matches!(ext, "metadata.remote" | "content.remote")
+                {
+                    continue;
+                }
+                by_doc.entry(id.to_owned()).or_default().push(entry.path());
+            }
+            if stamp(&root.symlink_metadata()?)? != before {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            // On Linux several directory changes in one clock tick can
+            // have exactly the same inode, size, ctime and mtime. Never
+            // cache a listing made inside that timestamp's write window.
+            if !stable {
+                *cache = None;
+                return Ok(by_doc.remove(doc).unwrap_or_default());
+            }
+            *cache = Some(ExtraFiles {
+                root: before,
+                by_doc,
+            });
+        }
+        Ok(cache
+            .as_ref()
+            .unwrap()
+            .by_doc
+            .get(doc)
+            .cloned()
+            .unwrap_or_default())
     }
 
     #[cfg(any(test, target_os = "linux"))]
@@ -121,8 +240,18 @@ impl Store {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn check_editor_lock(&self, doc: &str) -> io::Result<()> {
+        if self.editor_page_locks {
+            qt_lock::NotebookLocks::preflight(doc)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn lock_editor_page(&self, doc: &str) -> io::Result<Option<qt_lock::NotebookLocks>> {
-        self.editor_page_locks.then(|| qt_lock::NotebookLocks::acquire(doc)).transpose()
+        self.editor_page_locks
+            .then(|| qt_lock::NotebookLocks::acquire(doc))
+            .transpose()
     }
 
     pub fn page_path(&self, doc: &str, page: &str) -> PathBuf {
@@ -142,7 +271,11 @@ impl Store {
     }
 
     pub(crate) async fn certify_page_for_refresh(
-        &self, doc: &str, page: &str, previous: Option<&str>, revision: &str,
+        &self,
+        doc: &str,
+        page: &str,
+        previous: Option<&str>,
+        revision: &str,
     ) -> io::Result<()> {
         let lock = self.page_lock(doc, page).await;
         let _guard = lock.lock().await;
@@ -173,16 +306,25 @@ impl Store {
         Ok(())
     }
 
-    fn sync_installed_page(&self, doc: &str, page: &str, revision: &str) -> io::Result<([u8; 32], Option<FileStamp>)> {
+    fn sync_installed_page(
+        &self,
+        doc: &str,
+        page: &str,
+        revision: &str,
+    ) -> io::Result<([u8; 32], Option<FileStamp>)> {
         use std::os::unix::fs::OpenOptionsExt;
 
         let path = self.page_path(doc, page);
-        let mut file = std::fs::OpenOptions::new().read(true)
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid installed page file"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid installed page file",
+            ));
         }
         let stamp = FileStamp::from_metadata(&metadata);
         let mut bytes = Vec::new();
@@ -191,10 +333,14 @@ impl Store {
         let current = hex::encode(new_hash);
         if current != revision {
             verify_installed_page_path(&path, &stamp)?;
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, "page changed during refresh"));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "page changed during refresh",
+            ));
         }
         file.sync_all()?;
-        self.sync_document_directory(doc).map_err(installed_page_disappeared)?;
+        self.sync_document_directory(doc)
+            .map_err(installed_page_disappeared)?;
         verify_installed_page_path(&path, &stamp)?;
         Ok((new_hash, stamp))
     }
@@ -205,18 +351,30 @@ impl Store {
     }
 
     pub(crate) fn write_asset_if(
-        &self, doc: &str, page: &str, file: &str, bytes: &[u8],
+        &self,
+        doc: &str,
+        page: &str,
+        file: &str,
+        bytes: &[u8],
         check: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         if !safe_id(doc) || !safe_id(page) || !valid_asset_filename(file) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsafe asset path"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsafe asset path",
+            ));
         }
         let dir = self.initial_asset_directory(doc, page, true)?;
         atomic_write_checked(&dir.join(file), bytes, check)?;
         self.sync_document_directory(doc)
     }
 
-    fn initial_asset_directory(&self, doc: &str, page: &str, create: bool) -> std::io::Result<PathBuf> {
+    fn initial_asset_directory(
+        &self,
+        doc: &str,
+        page: &str,
+        create: bool,
+    ) -> std::io::Result<PathBuf> {
         let document = self.xochitl_dir.join(doc);
         let directory = document.join(page);
         for path in [&document, &directory] {
@@ -233,16 +391,23 @@ impl Store {
     }
 
     pub(crate) fn certify_initial_asset(
-        &self, doc: &str, page: &str, file: &Path,
+        &self,
+        doc: &str,
+        page: &str,
+        file: &Path,
     ) -> std::io::Result<()> {
         let directory = self.initial_asset_directory(doc, page, false)?;
-        let parent = file.parent().ok_or_else(|| std::io::Error::other("asset has no directory"))?;
+        let parent = file
+            .parent()
+            .ok_or_else(|| std::io::Error::other("asset has no directory"))?;
         let nested = if parent == directory {
             None
         } else {
             let root = directory.canonicalize()?;
             if !parent.starts_with(&root) {
-                return Err(std::io::Error::other("initial asset is outside the page directory"));
+                return Err(std::io::Error::other(
+                    "initial asset is outside the page directory",
+                ));
             }
             Some(root)
         };
@@ -268,7 +433,10 @@ impl Store {
         check: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         if !safe_id(doc) {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsafe document ID"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsafe document ID",
+            ));
         }
         let path = self.xochitl_dir.join(format!("{doc}.metadata"));
         install_new_file(&path, bytes, mode, || {
@@ -295,15 +463,20 @@ impl Store {
     // A missing metadata file may be a fresh download. Invalid or incomplete
     // parent chains cannot authorize a capture or an upload.
     pub(crate) fn hidden(&self, doc: &str) -> io::Result<bool> {
-        if self.excluded(doc) { return Ok(true); }
+        if self.excluded(doc) {
+            return Ok(true);
+        }
         let invalid = || io::Error::other("Incomplete native ancestry");
-        let meta = match read_inventory_metadata(&self.xochitl_dir.join(format!("{doc}.metadata"))) {
+        let meta = match read_inventory_metadata(&self.xochitl_dir.join(format!("{doc}.metadata")))
+        {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e),
         };
         if let Some(v) = meta.get("deleted") {
-            if v.as_bool().ok_or_else(invalid)? { return Ok(true) }
+            if v.as_bool().ok_or_else(invalid)? {
+                return Ok(true);
+            }
         }
         match self.ancestor(doc, meta["parent"].as_str().ok_or_else(invalid)?) {
             Some(Ancestor::Live) => Ok(false),
@@ -328,11 +501,15 @@ impl Store {
     }
 
     pub(crate) fn ancestor(&self, doc: &str, parent: &str) -> Option<Ancestor> {
-        if self.excluded(doc) { return Some(Ancestor::Excluded); }
+        if self.excluded(doc) {
+            return Some(Ancestor::Excluded);
+        }
         let mut ancestor = parent.to_owned();
         let mut visited = std::collections::HashSet::new();
         while !ancestor.is_empty() {
-            if self.excluded(&ancestor) { return Some(Ancestor::Excluded); }
+            if self.excluded(&ancestor) {
+                return Some(Ancestor::Excluded);
+            }
             if ancestor == "trash" {
                 return Some(Ancestor::Trash);
             }
@@ -344,7 +521,9 @@ impl Store {
             }
             if self.stock_owns_index {
                 for ext in ["tombstone", "cloudarchive"] {
-                    match std::fs::symlink_metadata(self.xochitl_dir.join(format!("{ancestor}.{ext}"))) {
+                    match std::fs::symlink_metadata(
+                        self.xochitl_dir.join(format!("{ancestor}.{ext}")),
+                    ) {
                         Ok(file) if file.is_file() => return Some(Ancestor::Trash),
                         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                         _ => return None,
@@ -354,15 +533,21 @@ impl Store {
             let path = self.xochitl_dir.join(format!("{ancestor}.metadata"));
             let metadata = match read_inventory_metadata(&path) {
                 Ok(value) => value,
-                Err(e) if e.kind() == io::ErrorKind::NotFound && weft_revisions::catalogue::uuid(&ancestor) =>
-                    return Some(Ancestor::Missing),
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        && weft_revisions::catalogue::uuid(&ancestor) =>
+                {
+                    return Some(Ancestor::Missing)
+                }
                 Err(_) => return None,
             };
             if metadata["type"] != "CollectionType" {
                 return None;
             }
             if let Some(value) = metadata.get("deleted") {
-                if value.as_bool()? { return Some(Ancestor::Trash) }
+                if value.as_bool()? {
+                    return Some(Ancestor::Trash);
+                }
             }
             ancestor = metadata["parent"].as_str()?.to_owned();
         }
@@ -383,25 +568,40 @@ impl Store {
         let needle = format!("{doc}/{page}.rm");
         let missing = || io::Error::new(io::ErrorKind::NotFound, "page path not in .tree");
         let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
-        let start = tree.windows(needle.len()).position(|w| w == needle.as_bytes()).ok_or_else(missing)?;
+        let start = tree
+            .windows(needle.len())
+            .position(|w| w == needle.as_bytes())
+            .ok_or_else(missing)?;
         let end = start + needle.len();
         // Only the next seven offsets may carry a SHA-256 length marker.
-        let marker = tree[end..].windows(2).enumerate().skip(1).take(7)
+        let marker = tree[end..]
+            .windows(2)
+            .enumerate()
+            .skip(1)
+            .take(7)
             .find(|(_, bytes)| *bytes == [0, 32])
             .ok_or_else(|| invalid("hash marker not found after page path"))?;
         let off = end + marker.0 + 2;
-        let stored = tree.get(off..off + 32).ok_or_else(|| invalid(".tree truncated at hash"))?;
+        let stored = tree
+            .get(off..off + 32)
+            .ok_or_else(|| invalid(".tree truncated at hash"))?;
         if stored == new_hash.as_slice() {
             return Ok(()); // already current (a prior patch or xochitl's own save)
         }
         if !old_hash.is_some_and(|old| stored == old.as_slice()) {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, ".tree does not match this install's predecessor"));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                ".tree does not match this install's predecessor",
+            ));
         }
         let mut next = tree.clone();
         next[off..off + 32].copy_from_slice(new_hash);
         atomic_write_checked(&tree_path, &next, || {
             if std::fs::read(&tree_path).map_err(installed_page_disappeared)? != tree {
-                return Err(io::Error::new(io::ErrorKind::WouldBlock, ".tree changed during refresh"));
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    ".tree changed during refresh",
+                ));
             }
             check_installed_page()
         })
@@ -411,7 +611,10 @@ impl Store {
 fn verify_installed_page_path(path: &Path, stamp: &Option<FileStamp>) -> std::io::Result<()> {
     let named = std::fs::symlink_metadata(path).map_err(installed_page_disappeared)?;
     if !named.is_file() || FileStamp::from_metadata(&named).as_ref() != stamp.as_ref() {
-        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "installed page changed during verification"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "installed page changed during verification",
+        ));
     }
     Ok(())
 }
@@ -425,25 +628,40 @@ fn installed_page_disappeared(error: std::io::Error) -> std::io::Error {
 
 fn read_inventory_metadata(path: &Path) -> io::Result<serde_json::Value> {
     const MAX_METADATA: u64 = 4 << 20;
-    let file = std::fs::OpenOptions::new().read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
     let bytes = read_stable(&file, MAX_METADATA, None)?;
     let value: serde_json::Value = serde_json::from_slice(&bytes)?;
     if !value.is_object() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native catalogue metadata"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid native catalogue metadata",
+        ));
     }
     Ok(value)
 }
 
-pub(crate) fn install_new_file(path: &Path, bytes: &[u8], mode: u32, check: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
-    let directory = path.parent().ok_or_else(|| std::io::Error::other("missing parent"))?;
+pub(crate) fn install_new_file(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    check: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing parent"))?;
     let mut staged = tempfile::Builder::new()
+        .prefix(DURABLE_TEMP_PREFIX)
         .permissions(std::fs::Permissions::from_mode(mode))
         .tempfile_in(directory)?;
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
     check()?;
-    staged.persist_noclobber(path).map_err(|error| error.error)?;
+    staged
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
     sync_directory(directory)
 }
 
@@ -454,7 +672,10 @@ static DIRECTORY_SYNC_FAILURES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mute
 
 #[cfg(test)]
 pub(crate) fn fail_directory_sync_once(dir: &Path) {
-    DIRECTORY_SYNC_FAILURES.lock().unwrap().push(dir.to_path_buf());
+    DIRECTORY_SYNC_FAILURES
+        .lock()
+        .unwrap()
+        .push(dir.to_path_buf());
 }
 
 pub(crate) fn sync_directory(dir: &Path) -> std::io::Result<()> {
@@ -463,10 +684,16 @@ pub(crate) fn sync_directory(dir: &Path) -> std::io::Result<()> {
         let mut failures = DIRECTORY_SYNC_FAILURES.lock().unwrap();
         if let Some(index) = failures.iter().position(|path| path == dir) {
             failures.swap_remove(index);
-            return Err(std::io::Error::other("injected asset directory sync failure"));
+            return Err(std::io::Error::other(
+                "injected asset directory sync failure",
+            ));
         }
     }
-    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     std::fs::File::open(dir)?.sync_all()
 }
 
@@ -475,8 +702,12 @@ pub(crate) fn atomic_write_checked(
     bytes: &[u8],
     check: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let dir = path.parent().ok_or_else(|| io::Error::other("missing parent"))?;
-    let mut temp = tempfile::Builder::new().prefix(DURABLE_TEMP_PREFIX).tempfile_in(dir)?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing parent"))?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(DURABLE_TEMP_PREFIX)
+        .tempfile_in(dir)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     check()?;
@@ -493,7 +724,12 @@ mod tests {
         let f = tempfile::NamedTempFile::new().unwrap();
         let prior = FileStamp::from_metadata(&f.as_file().metadata().unwrap());
         std::fs::write(f.path(), b"ink").unwrap();
-        assert_eq!(read_stable(f.as_file(), 3, prior.as_ref()).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            read_stable(f.as_file(), 3, prior.as_ref())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert!(read_stable(f.as_file(), 2, None).is_err());
         assert_eq!(read_stable(f.as_file(), 3, None).unwrap(), b"ink");
     }
@@ -510,9 +746,19 @@ mod tests {
         std::fs::create_dir(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"old page").unwrap();
         let lock_path = PathBuf::from(format!("/tmp/{doc}.lock"));
-        std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .unwrap();
         let _editor_lock = tempfile::TempPath::try_from_path(lock_path).unwrap();
-        let result = store.certify_page_for_refresh(doc, page, None, &sha256_hex(b"old page")).await;
+        assert_eq!(
+            store.check_editor_lock(doc).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let result = store
+            .certify_page_for_refresh(doc, page, None, &sha256_hex(b"old page"))
+            .await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(std::fs::read(path).unwrap(), b"old page");
     }
@@ -537,7 +783,9 @@ mod tests {
 
     #[test]
     fn asset_filename_allowlist() {
-        assert!(valid_asset_filename("5f80365d-972e-415d-8030-6f4dee13ac92.png"));
+        assert!(valid_asset_filename(
+            "5f80365d-972e-415d-8030-6f4dee13ac92.png"
+        ));
         assert!(valid_asset_filename("photo_1.jpg"));
         assert!(valid_asset_filename("a.jpeg"));
         assert!(!valid_asset_filename("../../etc/passwd.png"));
