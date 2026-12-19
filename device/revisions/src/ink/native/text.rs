@@ -513,6 +513,12 @@ impl<'a> Text<'a> {
         Some(text)
     }
 
+    pub(super) fn live_string(&self, start: Key) -> bool {
+        self.runs.0.get(&start).is_some_and(|run| {
+            run.links.deleted == 0 && !run.value.is_empty() && run.encoding != Encoding::Opaque
+        })
+    }
+
     pub(super) fn spans(&self) -> impl Iterator<Item = (Key, u64)> + '_ {
         self.runs.0.iter().map(|(&id, r)| (id, r.end()))
     }

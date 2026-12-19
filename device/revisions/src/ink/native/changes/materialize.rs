@@ -257,7 +257,7 @@ impl<'a> Context<'a> {
         (authors.data, migration.data)
     }
 
-    fn emit(self, mut page: Page<'a>, table: &Table) -> Option<Vec<u8>> {
+    fn emit(self, mut page: Page<'a>, table: &Table, usage: RangeUse) -> Option<Vec<u8>> {
         let (authors, migration) = self.prefix(table);
         let mut order = vec![Record::Raw(&authors)];
         if !migration.is_empty() {
@@ -322,13 +322,13 @@ impl<'a> Context<'a> {
             order: output,
             ..page
         };
-        scene.valid_ranges()?;
+        scene.valid_ranges(usage)?;
         scene.attached(scene.layers.keys().copied())?;
         scene.write(table, table, 0)
     }
 }
 
-pub(super) fn join(sources: &[Source]) -> Option<Records> {
+pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<Records> {
     let winner = sources
         .iter()
         .map(|s| s.migration)
@@ -385,9 +385,15 @@ pub(super) fn join(sources: &[Source]) -> Option<Records> {
                         .any(|r| matches!(r, Record::Images(_))),
             )?;
         }
+        // Optional records are emitted from Context, separately from
+        // the typed index. Keep their original identity checks.
+        let opaque = page.opaque_bytes();
+        if opaque && mode == Include::All {
+            usage = RangeUse::Identity;
+        }
         // A checkpoint's pinned dictionary names just the original
         // opaque context. Authors of later understood additions can move.
-        if !source.checkpoint && page.opaque_bytes() {
+        if !source.checkpoint && opaque {
             require(source.names.iter().all(|(&slot, &uuid)| {
                 source
                     .records
@@ -451,6 +457,6 @@ pub(super) fn join(sources: &[Source]) -> Option<Records> {
             .is_some_and(|i| i.value != Value::Empty)
     });
     result.verify_placements()?;
-    let bytes = context.emit(result, &table)?;
+    let bytes = context.emit(result, &table, usage)?;
     Some(Records { bytes, evidence })
 }

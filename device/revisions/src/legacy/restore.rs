@@ -190,8 +190,8 @@ fn replay(vault: &Vault, group: &str, live: &[u8], desired: &[u8]) -> Result3<(V
     };
     // Preserve newly allocated IDs, just as a normal edit would. Then
     // explicitly retire any missing records and revive tombstoned ones.
-    let joined = ink::native_apply(None, &[initial, edit]);
-    let target = ink::native_hash(desired).ok_or(INVALID)?;
+    let joined = ink::identity_apply(&[initial, edit]);
+    let target = ink::identity_hash(desired).ok_or(INVALID)?;
     if let Some(page) = &joined {
         if page.normalized_hash() == target {
             return Ok((desired.to_vec(), Aliases::new()));
@@ -203,7 +203,7 @@ fn replay(vault: &Vault, group: &str, live: &[u8], desired: &[u8]) -> Result3<(V
         .chain_update(b"weft/restore/3")
         .chain_update(vault.scope)
         .chain_update(group)
-        .chain_update(ink::native_hash(live).ok_or(INVALID)?)
+        .chain_update(ink::identity_hash(live).ok_or(INVALID)?)
         .chain_update(target)
         .finalize()[..16]
         .try_into()

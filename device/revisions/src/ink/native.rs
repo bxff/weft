@@ -1635,7 +1635,11 @@ impl<'a> Page<'a> {
         Some(spans)
     }
 
-    fn distinct(&self, mut spans: Ranges) -> Option<()> {
+    fn distinct(&self, spans: Ranges) -> Option<()> {
+        self.check_ranges(spans, RangeUse::Identity)
+    }
+
+    fn check_ranges(&self, mut spans: Ranges, usage: RangeUse) -> Option<()> {
         for &id in self.layers.keys().chain(
             self.trees
                 .keys()
@@ -1646,6 +1650,34 @@ impl<'a> Page<'a> {
             }
         }
         if let Some(text) = &self.text {
+            // 3.29 looks up each scene list separately from root text.
+            // First prove the scene is unambiguous on its own. Only omit
+            // live pens and complete layer links inside one live string
+            // from this temporary index. The output keeps every record.
+            if usage == RangeUse::Display && !self.opaque_bytes() {
+                disjoint(&spans)?;
+                let live: Ranges = text
+                    .spans()
+                    .filter(|&(id, _)| id.0 != 0 && text.live_string(id))
+                    .collect();
+                let interior = |id| covering(&live, id).filter(|&start| start != id);
+                for (&id, item) in &self.items {
+                    let Some(start) = interior(id) else { continue };
+                    match item.value {
+                        Value::Line(..) if item.header[3] == 5 => (),
+                        Value::Group(node)
+                            if item.header[3] == 4
+                                && interior(node) == Some(start)
+                                && self.layers.contains_key(&node)
+                                && self.trees.contains_key(&node) =>
+                        {
+                            spans.remove(&node);
+                        }
+                        _ => continue,
+                    }
+                    spans.remove(&id);
+                }
+            }
             for (id, end) in text.spans() {
                 if id.0 != 0 {
                     require(spans.insert(id, end).is_none())?
@@ -1654,6 +1686,12 @@ impl<'a> Page<'a> {
         }
         disjoint(&spans)
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RangeUse {
+    Identity,
+    Display,
 }
 
 #[derive(Clone, Copy, PartialEq)]

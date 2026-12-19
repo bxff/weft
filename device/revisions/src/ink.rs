@@ -75,7 +75,9 @@ mod native;
 pub(crate) use native::changes::rebind_physical;
 #[cfg(test)]
 pub(crate) use native::changes::restore_annotation;
-pub(crate) use native::changes::{import_snapshot, rebind_snapshot, recorded_restore};
+pub(crate) use native::changes::{
+    identity_apply, identity_hash, import_snapshot, rebind_snapshot, recorded_restore,
+};
 pub use native::changes::{
     native_apply, native_changes, native_hash, native_merge, native_restore, NativeChange,
     NativeCheckpoint,
@@ -120,7 +122,7 @@ pub fn merge_scene(
             native_changes(Some(base), incoming)?,
             native_changes(Some(base), live)?,
         ];
-        let view = native_apply(None, &records)?;
+        let view = identity_apply(&records)?;
         require(images_bound(view.page(), verified))?;
         return Some(view.page().to_vec());
     }
