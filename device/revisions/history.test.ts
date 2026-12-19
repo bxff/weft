@@ -55,6 +55,31 @@ test('equivalent restores share native record IDs even when one copy saw an unre
     }
     const marks = async (s: Stream) => (await read(s)).blocks.flatMap(block =>
         block.type === 'sceneLineItem' && block.line ? [block.line.points[0]!.x] : [])
+    // Both browsers edit the same native run. One erases the whole
+    // word, the other keeps part of it. The replacement origins must agree.
+    for (const full of ['ABC', 'X🌱Z', 'A\nB']) {
+        const a = open(), b = open()
+        try {
+            const original = await put(a,[['content',sheet()],[ink,blank(p)],[q+'/ink',blank(q)]])
+            const target = await put(a,[[ink,annotated(p,full)]])
+            for (const save of [original,target]) accept(b,save)
+            const shorten = async (s: Stream, value: string) => {
+                const doc = parseTextPage((await s.read(s.version(),ink))!)
+                editPageText(await read(s),doc,value,crypto.randomUUID())
+                return put(s,[[ink,doc.serialize()]])
+            }
+            const blanked = await shorten(a,''), shortened = await shorten(b,full[0]!)
+            const x = restore(a,target), y = restore(b,target)
+            for (const save of [shortened,y]) accept(a,save)
+            for (const save of [x,blanked,x]) accept(b,save)
+            for (const s of [a,b]) {
+                expect(pageText(await read(s))).toBe(full)
+                expect(s.log.pending()).toHaveLength(0)
+                expect(s.log.separate()).toHaveLength(0)
+            }
+            expect(a.log.state_hash()).toBe(b.log.state_hash())
+        } finally { a.close(); b.close() }
+    }
     for (const [prefix, value] of [['A','AB'], ['X🌱','X🌱Z'], ['Z','Z🌱B']] as const) {
         const a = open(), b = open()
         try {

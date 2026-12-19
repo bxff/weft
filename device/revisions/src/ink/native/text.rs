@@ -886,11 +886,23 @@ impl<'a> Text<'a> {
         } else {
             Runs::default()
         };
-        let cuts = out
+        let mut cuts: BTreeSet<Key> = out
             .spans()
             .chain(desired.0.iter().map(|(&id, r)| (id, r.end())))
             .flat_map(|(start, end)| [start, (start.0, end)])
             .collect();
+        // A peer may have erased only a suffix of a run we erased in full.
+        // Give each replacement the same original neighbors in both cases.
+        // A supplementary character spans two clocks but one record.
+        if restore.anchored {
+            for run in desired.0.values().filter(|r| r.links.deleted == 0) {
+                let (slot, mut clock) = run.links.id;
+                for ch in run.value.chars() {
+                    cuts.insert((slot, clock));
+                    clock += ch.len_utf16() as u64;
+                }
+            }
+        }
         let (mut live, desired, mut replace) = match (
             out.runs.partition(&cuts, false),
             desired.partition(&cuts, false),
