@@ -1639,13 +1639,52 @@ impl<'a> Page<'a> {
         self.check_ranges(spans, RangeUse::Identity)
     }
 
-    fn check_ranges(&self, spans: Ranges, usage: RangeUse) -> Option<()> {
-        let layers = self.layers.keys().chain(
+    fn check_ranges(&self, mut spans: Ranges, usage: RangeUse) -> Option<()> {
+        for &id in self.layers.keys().chain(
             self.trees
                 .keys()
                 .filter(|id| !self.layers.contains_key(*id)),
-        );
-        check_ranges(spans, self.text.as_ref(), layers.copied(), usage)
+        ) {
+            if id.0 != 0 {
+                require(spans.insert(id, id.1 + 1).is_none())?
+            }
+        }
+        if let Some(text) = &self.text {
+            // 3.29 looks up each scene list separately from root text.
+            // First prove the scene is unambiguous on its own. Only omit
+            // live pens and complete layer links inside one live string
+            // from this temporary index. The output keeps every record.
+            if usage == RangeUse::Display && !self.opaque_bytes() {
+                disjoint(&spans)?;
+                let live: Ranges = text
+                    .spans()
+                    .filter(|&(id, _)| id.0 != 0 && text.live_string(id))
+                    .collect();
+                let interior = |id| covering(&live, id).filter(|&start| start != id);
+                for (&id, item) in &self.items {
+                    let Some(start) = interior(id) else { continue };
+                    match item.value {
+                        Value::Line(..) if item.header[3] == 5 => (),
+                        Value::Group(node)
+                            if item.header[3] == 4
+                                && interior(node) == Some(start)
+                                && self.layers.contains_key(&node)
+                                && self.trees.contains_key(&node) =>
+                        {
+                            spans.remove(&node);
+                        }
+                        _ => continue,
+                    }
+                    spans.remove(&id);
+                }
+            }
+            for (id, end) in text.spans() {
+                if id.0 != 0 {
+                    require(spans.insert(id, end).is_none())?
+                }
+            }
+        }
+        disjoint(&spans)
     }
 }
 
@@ -1653,35 +1692,6 @@ impl<'a> Page<'a> {
 enum RangeUse {
     Identity,
     Display,
-}
-
-// The 3.29 reader indexes layer nodes separately from the text sequence.
-// A layer clock inside a live string is unambiguous for display, but not
-// for a restore or publication that puts all IDs in one lookup table.
-fn check_ranges(
-    mut spans: Ranges,
-    text: Option<&Text>,
-    layers: impl Iterator<Item = Key>,
-    usage: RangeUse,
-) -> Option<()> {
-    if let Some(text) = text {
-        for (id, end) in text.spans() {
-            if id.0 != 0 {
-                require(spans.insert(id, end).is_none())?
-            }
-        }
-    }
-    for id in layers.filter(|id| id.0 != 0) {
-        if usage == RangeUse::Display
-            && text.is_some_and(|t| {
-                covering(&spans, id).is_some_and(|start| start != id && t.live_string(start))
-            })
-        {
-            continue;
-        }
-        require(spans.insert(id, id.1 + 1).is_none())?
-    }
-    disjoint(&spans)
 }
 
 #[derive(Clone, Copy, PartialEq)]

@@ -45,35 +45,48 @@ fn old_pages_keep_records_and_stable_hashes() {
 }
 
 #[test]
-fn layer_ids_inside_live_text_are_scoped_to_display() {
-    let page = read(include_bytes!(concat!(
+fn only_live_layer_pairs_and_pens_can_overlap_a_live_text_interior() {
+    let mut page = read(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../fixtures/ferrari-text-sizes-numbered.rm"
     )));
     let text = page.text.as_ref().unwrap();
-    let interior = |live| {
-        text.spans()
-            .find(|&(id, end)| id.0 != 0 && end > id.1 + 1 && text.live_string(id) == live)
-            .unwrap()
-            .0
+    let start = text
+        .spans()
+        .find(|&(id, end)| id.0 != 0 && end > id.1 + 3 && text.live_string(id))
+        .unwrap()
+        .0;
+    let at = |n| (start.0, start.1 + n);
+    let mut group = page.items[&(0, 13)];
+    group.links.id = at(2);
+    group.value = Value::Group(at(1));
+    page.layers.insert(at(1), page.layers[&(0, 11)].clone());
+    page.trees.insert(at(1), page.trees[&(0, 11)]);
+    let valid = |page: &Page, usage| {
+        page.check_ranges(ranges(&page.items).unwrap(), usage)
+            .is_some()
     };
-    let start = interior(true);
-    let at = (start.0, start.1 + 1);
-    let deleted = interior(false);
-    let valid = |layer, usage| {
-        check_ranges(Ranges::new(), Some(text), [layer].into_iter(), usage).is_some()
-    };
-    assert!(valid(at, RangeUse::Display));
-    assert!(!valid(at, RangeUse::Identity));
-    assert!(!valid(start, RangeUse::Display));
-    assert!(!valid((deleted.0, deleted.1 + 1), RangeUse::Display));
-    assert!(check_ranges(
-        Ranges::from([(at, at.1 + 1)]),
-        Some(text),
-        std::iter::empty(),
-        RangeUse::Display
-    )
-    .is_none());
+    assert!(!valid(&page, RangeUse::Display));
+    page.items.insert(at(2), group);
+    assert!(valid(&page, RangeUse::Display));
+    assert!(!valid(&page, RangeUse::Identity));
+    let ink = read(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/ferrari-bridge-real-page.rm"
+    )));
+    let mut pen = *ink
+        .items
+        .values()
+        .find(|i| matches!(i.value, Value::Line(..)))
+        .unwrap();
+    pen.links.id = at(3);
+    page.items.insert(at(3), pen);
+    assert!(valid(&page, RangeUse::Display));
+    page.items.insert(at(3), pen.erase(pen.header));
+    assert!(!valid(&page, RangeUse::Display));
+    page.items.insert(at(3), pen);
+    page.opaque.push(Opaque::Raw(&[]));
+    assert!(!valid(&page, RangeUse::Display));
 }
 
 fn round_trip<T: serde::Serialize + serde::de::DeserializeOwned + Eq + std::fmt::Debug>(
