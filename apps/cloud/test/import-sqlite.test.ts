@@ -270,6 +270,9 @@ test("actual relay and importer require the stopped source, then retire its read
       const result=await fetch(`http://127.0.0.1:${port}/api/encrypted/v3/import`,{headers:{"x-device-token":tablet}});
       expect(result.status).toBe(status);
       if (enabled==="1") expect((await result.json()).rows).toHaveLength(2);
+      const inventory=await fetch(`http://127.0.0.1:${port}/api/encrypted/v3/${directory}/inventory`,{headers:{"x-device-token":tablet}});
+      expect(inventory.status).toBe(200);
+      expect(inventory.headers.get("x-weft-legacy-import")).toBe(enabled==="0" ? "retired" : null);
     } finally {
       server.kill("SIGTERM");
       await server.exited;

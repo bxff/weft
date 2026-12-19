@@ -42,7 +42,7 @@ while IFS= read -r -d '' entry; do
         WEFT_PG_STORAGE_PATH=*) storage=${entry#WEFT_PG_STORAGE_PATH=} ;;
         CLOUD_DB=?*|WEFT_SYNC_WINDOW_RESTORE=?*|WEFT_SYNC_WINDOW_REFRESH=?*|WEFT_LIBRARY_UPGRADE_DIR=?*)
             fail "Resolve obsolete SQLite settings with the offline cutover before deploying." ;;
-        WEFT_BACKUP_DIR=*|WEFT_BACKUP_KEY_FILE=*|WEFT_BACKUP_SCRATCH=*|WEFT_DELETION_LEDGER_PATH=*|WEFT_PREVIOUS_SQLITE_PATH=*|WEFT_PG_DATA=*|PGDATA=*) data+=("$entry") ;;
+        WEFT_BACKUP_DIR=*|WEFT_BACKUP_KEY_FILE=*|WEFT_BACKUP_SCRATCH=*|WEFT_DELETION_LEDGER_PATH=*|WEFT_PENDING_TRANSFER_DIR=*|WEFT_PREVIOUS_SQLITE_PATH=*|WEFT_PG_DATA=*|PGDATA=*) data+=("$entry") ;;
         CLOUD_STATIC_DIR=*) static=${entry#CLOUD_STATIC_DIR=} ;;
     esac
 done < <(cat "/proc/$pid/environ")

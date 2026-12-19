@@ -220,7 +220,7 @@ for script in scripts/deploy-vps-ci.sh scripts/deploy-vps.sh; do
         bash "$script" > "$scratch/unsafe" 2>&1 && exit 1
     grep -Fq 'Move the PostgreSQL socket outside' "$scratch/unsafe"
     if grep -Fq 'never-print-this' "$scratch/unsafe" || grep -E -q '^installed|^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
-    for key in WEFT_BACKUP_DIR WEFT_BACKUP_KEY_FILE WEFT_BACKUP_SCRATCH WEFT_DELETION_LEDGER_PATH WEFT_PREVIOUS_SQLITE_PATH WEFT_PG_DATA WEFT_PG_STORAGE_PATH; do
+    for key in WEFT_BACKUP_DIR WEFT_BACKUP_KEY_FILE WEFT_BACKUP_SCRATCH WEFT_DELETION_LEDGER_PATH WEFT_PENDING_TRANSFER_DIR WEFT_PREVIOUS_SQLITE_PATH WEFT_PG_DATA WEFT_PG_STORAGE_PATH; do
         prepare
         WEFT_TEST_EXTRA="$key=$WEFT_TEST_HOME/weft/src/data" bash "$script" > "$scratch/unsafe" 2>&1 && exit 1
         grep -Fq "Move $key outside" "$scratch/unsafe"

@@ -196,27 +196,6 @@ async function copyHistory(tx: SQL, primary: LegacySnapshot, archive: LegacySnap
   return { packets, bytes, pending };
 }
 
-async function verifyRetiredClaims(tx: SQL, env: NodeJS.ProcessEnv) {
-  const dir=env.WEFT_PENDING_TRANSFER_DIR || env.WEFT_LIBRARY_UPGRADE_DIR;
-  if (!dir) return;
-  // A consumed claim must still have its rotated root (or the owner's fence).
-  // Never import the old transfer secret or silently adopt a stale primary.
-  const issuer = env.WEFT_ACCOUNT_PROVIDER_ISSUER;
-  const seen = new Set<string>();
-  for (const name of readdirSync(dir)) {
-    if (env.WEFT_PENDING_TRANSFER_DIR && /^user_[A-Za-z0-9_-]+\.json$/.test(name)) continue;
-    const match = /^([a-f0-9]{32})\.([a-f0-9]{64})\.used$/.exec(name);
-    if (!issuer || !match || seen.has(match[1]!)) throw Error("Check retired transfer receipts before importing");
-    const root = match[1]!;
-    seen.add(root);
-    const users = await tx<Owner[]>`SELECT user_id FROM account_purge_fences UNION
-      SELECT user_id FROM legacy_ciphertext WHERE library=${root} AND get_byte(bytes,0)=2`;
-    if (!users.some(row => Bun.SHA256.hash(JSON.stringify([issuer,root,row.user_id]),"hex")===match[2])) {
-      throw Error("Missing rotated root or deletion fence for a consumed library claim");
-    }
-  }
-}
-
 export async function importSQLite(address: string, options: Options) {
   const { source, rollback, owners, archive, env = process.env } = options;
   if (env.WEFT_PENDING_TRANSFER_DIR && env.WEFT_LIBRARY_UPGRADE_DIR &&
@@ -267,7 +246,6 @@ export async function importSQLite(address: string, options: Options) {
       // Independent intent receipts always win, including newly recorded
       // deletions that were not present at the primary's last checkpoint.
       await guardDeletionLedgerStartup(tx, env, snapshot ?? undefined);
-      await verifyRetiredClaims(tx,env);
       const claims=await transfers(tx,env,true);
       if ((await tx`SELECT 1 FROM accounts a WHERE a.transfer_digest IS NULL AND left(a.user_id,5)='user_'
         AND EXISTS(SELECT 1 FROM legacy_ciphertext WHERE user_id=a.user_id)

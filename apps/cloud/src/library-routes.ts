@@ -124,7 +124,10 @@ export async function encryptedRoute(req: Request, ctx: PackContext, usage: Usag
   if (!match) {
     const response = await handlePacks(req, ctx);
     if (!response) throw missing();
-    if (url.pathname.endsWith("/inventory") && await window.tracks(ctx.user)) response.headers.set("x-weft-window","1");
+    if (url.pathname.endsWith("/inventory")) {
+      if (await window.tracks(ctx.user)) response.headers.set("x-weft-window","1");
+      if (process.env.WEFT_LEGACY_IMPORT === "0") response.headers.set("x-weft-legacy-import","retired");
+    }
     return response;
   }
   const root = match[1]!, op = match[2];
