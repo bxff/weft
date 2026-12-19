@@ -438,6 +438,9 @@ fn rebind(bytes: &[u8], aliases: &BTreeMap<Portable, Portable>, physical: bool) 
             ids.insert((slot, clock), (by_name[&to], next));
         }
     }
+    if page.text.is_some() {
+        page.valid_ranges(RangeUse::Identity)?;
+    }
     if let Some(text) = &mut page.text {
         text.rebind(&mut ids)?;
     }
@@ -482,7 +485,7 @@ fn rebind(bytes: &[u8], aliases: &BTreeMap<Portable, Portable>, physical: bool) 
         require(items.insert(*key, item).is_none())?;
     }
     page.items = items;
-    page.valid_ranges()?;
+    page.valid_ranges(RangeUse::Identity)?;
     page.write(&original, &table, bytes.len())
 }
 
@@ -521,6 +524,11 @@ fn restore(
     )?;
     page.source_placements()?;
     target.source_placements()?;
+    for source in [&page, &target] {
+        if source.text.is_some() {
+            source.valid_ranges(RangeUse::Identity)?;
+        }
+    }
     if current == desired {
         return Some((current.to_vec(), BTreeMap::new()));
     }
@@ -594,7 +602,7 @@ fn restore(
         }
     }
     state.restore_items(&mut page, &target, &table)?;
-    page.valid_ranges()?;
+    page.valid_ranges(RangeUse::Identity)?;
     page.attached(page.layers.keys().copied())?;
     let bytes = page.write(&live, &table, current.len())?;
     let portable = |(slot, clock): Key| (uuid(table[&slot]), clock);

@@ -125,7 +125,7 @@ impl TextOrder {
             .map(|r| changes::sequence_item(r.links, r.len, table))
             .collect::<Vec<_>>();
         let pinned = self.pinned(&runs, table)?;
-        let sequence = crate::order::sequence_runs(&items, &pinned).ok()?;
+        let sequence = crate::order::native_text_runs(&items, &pinned).ok()?;
         require(sequence.len() <= MAX_RECORDS)?;
         let mut cuts = BTreeSet::new();
         let mut keys = Vec::with_capacity(sequence.len());

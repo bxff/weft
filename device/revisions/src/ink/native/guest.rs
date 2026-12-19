@@ -20,8 +20,7 @@ fn project(bytes: &[u8]) -> Option<Vec<u8>> {
     // A legacy compact erase can overlap a layer membership. The index
     // used to associate overlays is approximate for such pages and must
     // never replace a physical interval in a serialized publication.
-    ranges(&page.items)?;
-    scene::projection_ranges(&mut page)?;
+    page.distinct(ranges(&page.items)?)?;
     let attached = page.attached(
         page.layers
             .keys()
@@ -92,7 +91,7 @@ fn project(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let page = Page { order, ..page };
     let bytes = page.write(&retained, &names, bytes.len())?;
-    let view = changes::native_apply(None, &[changes::native_changes(None, &bytes)?])?;
+    let view = changes::identity_apply(&[changes::native_changes(None, &bytes)?])?;
     images::bindings(view.page())?;
     Some(view.page().to_vec())
 }
@@ -110,9 +109,8 @@ fn aligned<'a>(bytes: Option<&'a [u8]>, table: &Table) -> Option<Page<'a>> {
     let Some(bytes) = bytes else {
         return Some(Page::default());
     };
-    let mut page = Page::read(bytes, &Slots::new(&authors(bytes)?, table)?)?;
-    ranges(&page.items)?;
-    scene::projection_ranges(&mut page)?;
+    let page = Page::read(bytes, &Slots::new(&authors(bytes)?, table)?)?;
+    page.distinct(ranges(&page.items)?)?;
     Some(page)
 }
 

@@ -392,9 +392,9 @@ impl<'a> Page<'a> {
         Some(())
     }
 
-    fn valid_ranges(&self) -> Option<()> {
+    fn valid_ranges(&self, usage: RangeUse) -> Option<()> {
         if let Some(spans) = ranges(&self.items) {
-            return self.distinct(spans);
+            return self.check_ranges(spans, usage);
         }
         // A legacy pen-list erase can span a membership in the root
         // sequence. Validate the projected lists and write the originals.
@@ -576,6 +576,23 @@ pub fn native_apply(
     base: Option<&NativeCheckpoint>,
     changes: &[NativeChange],
 ) -> Option<NativeCheckpoint> {
+    apply(base, changes, RangeUse::Display)
+}
+
+// Legacy proofs and shared projections depend on globally unique IDs.
+pub(crate) fn identity_apply(changes: &[NativeChange]) -> Option<NativeCheckpoint> {
+    apply(None, changes, RangeUse::Identity)
+}
+
+pub(crate) fn identity_hash(page: &[u8]) -> Option<[u8; 32]> {
+    Some(identity_apply(&[native_changes(None, page)?])?.normalized_hash())
+}
+
+fn apply(
+    base: Option<&NativeCheckpoint>,
+    changes: &[NativeChange],
+    usage: RangeUse,
+) -> Option<NativeCheckpoint> {
     let old = if let Some(cp) = base {
         cp.inputs()?
     } else {
@@ -589,6 +606,7 @@ pub fn native_apply(
                 .filter(|c| !c.is_empty())
                 .map(|c| (&c.records, c.initial, false)),
         ),
+        usage,
     )
 }
 
@@ -598,6 +616,7 @@ pub fn native_merge(a: &NativeCheckpoint, b: &NativeCheckpoint) -> Option<Native
             .iter()
             .chain(b.inputs()?)
             .map(|r| (r, true, true)),
+        RangeUse::Display,
     )
 }
 
@@ -609,6 +628,7 @@ pub fn native_hash(page: &[u8]) -> Option<[u8; 32]> {
 
 fn combine<'a>(
     inputs: impl Iterator<Item = (&'a Records, bool, bool)>,
+    usage: RangeUse,
 ) -> Option<NativeCheckpoint> {
     let mut groups = BTreeMap::<Conversion, Vec<Source>>::new();
     let mut budget = MAX_INPUT;
@@ -628,7 +648,7 @@ fn combine<'a>(
     let mut conversions = Vec::new();
     for sources in groups.into_values() {
         require(sources.iter().any(|s| s.initial))?;
-        conversions.push(materialize::join(&sources)?);
+        conversions.push(materialize::join(&sources, usage)?);
     }
     let view = if conversions.len() == 1 {
         conversions.pop()?
@@ -637,7 +657,7 @@ fn combine<'a>(
             .iter()
             .map(|r| Source::read(r, true, true))
             .collect::<Option<Vec<_>>>()?;
-        materialize::join(&sources)?
+        materialize::join(&sources, usage)?
     };
     Some(NativeCheckpoint {
         rules: RULES,
