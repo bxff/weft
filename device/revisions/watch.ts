@@ -1,3 +1,5 @@
+import { pause } from './offline'
+
 // Event streams carry invalidations only. Even on a reconnect, the caller
 // must fetch, verify and adopt changes with the ordinary sync machinery.
 export type EventFeed = {
@@ -54,18 +56,6 @@ async function receive(feed: EventFeed, lifetime: AbortSignal, report: Report) {
         stop.abort()
         signal.removeEventListener('abort', release)
     }
-}
-
-function pause(signal: AbortSignal, ms: number) {
-    return new Promise<void>(resolve => {
-        const finish = () => {
-            clearTimeout(timer)
-            signal.removeEventListener('abort', finish)
-            resolve()
-        }
-        const timer = setTimeout(finish, ms)
-        signal.addEventListener('abort', finish, { once: true })
-    })
 }
 
 // HTTP/1 browsers share a small connection pool between tabs. Leave room

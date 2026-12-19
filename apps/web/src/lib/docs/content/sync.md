@@ -142,6 +142,8 @@ Each save carries a **hybrid logical clock**. It stores a time in milliseconds a
 
 If two clocks match exactly, the stream ID, writer ID and save number break the tie. Each device inserts new entries into a local ordered index. Opening History reads it backwards. A checkpoint includes the index entries up to that point.
 
+The SDK can also list a notebook’s 30 newest saves before opening it. It reads the newest encrypted headers from each writer, verifies them and combines the lists on your device. Older pages use the same set of save numbers, so a late arrival won’t shift the list while you browse. Refresh to see new arrivals. To show just one page’s history, Weft opens the notebook and checks which saves changed that page.
+
 </details>
 
 ## Branches and public links

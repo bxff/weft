@@ -175,6 +175,10 @@ try {
 
 Use a persistent store for offline edits. `MemoryStorage` lasts only for this process. To refresh the directory, call `await library.refresh()` and read `library.list(true)`. Use the item’s `listingRevision` when you rename, pin or move it.
 
+For the newest 30 raw saves the relay lists for a notebook, call `const page = await library.recentSaves(item.document)`. It authenticates encrypted headers without opening the notebook, downloading save bodies or recording a visit. Read `page.saves` in hybrid clock order, newest first. The `time` field gives the device’s recorded time in milliseconds. Call `await page.earlier?.()` for the preceding batch from the same inventory. Start a new query to include late arrivals.
+
+This list can include imports, archived edits and administrative saves. It excludes unsent work. Each header identifies a single save. Page history and restore need the opened notebook to check which saves changed that page. Header reads cannot prove that the relay supplied the whole history or that a backup is complete.
+
 If `availability` is `tablet`, call `await library.requestSync(item.document)`. Wait until a refresh clears the field. For an interactive editor, call `await library.markOpened(item.document, book)` once the page is editable. Background reads leave the [Free window](../../apps/web/src/lib/docs/content/library.md#free-sync) alone.
 
 Call `await library.verifyPins()` to check the saves in a recovery file. Before an export, sync pending edits and save the result of `await library.verifiedKeyFile()` separately.

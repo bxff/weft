@@ -6,7 +6,7 @@ import {
 } from '../target/revisions/weft_revisions.js'
 import { LocalLog, notifyBrowser, type Allocation, type Receipt, type Sealed, type Save } from './browser'
 import { MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
-import { temporarilyUnavailable } from './offline'
+import { pause, temporarilyUnavailable } from './offline'
 import type { Guard } from './branches'
 
 type Have = { writer: string; ranges: [number, number][] }
@@ -210,7 +210,7 @@ export class Stream {
         const wait = Number(response.headers.get('retry-after'))
         if (response.status === 429 && wait > 0 && wait <= 3) {
             await response.body?.cancel()
-            await new Promise(resolve => setTimeout(resolve, wait * 1000))
+            await pause(signal, wait * 1000)
             signal.throwIfAborted()
             response = await send()
         }

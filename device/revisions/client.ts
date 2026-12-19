@@ -15,6 +15,7 @@ import type { Allocation, Save, Sealed } from './browser'
 import type { ShareKey, BranchKey, BranchLog } from './branches'
 import type { OpenOptions } from './convert'
 import { previousEdits, PreviousEdits } from './browser-import'
+import { recent, type Cursor, type RecentSaves } from './recent'
 
 export { init, EditSet, EditSet as Changes, IdbStorage, MemoryStorage, TabletRequired, RelayUnavailable }
 export type NotebookKey = { relay: string; library: string; key: string }
@@ -26,6 +27,7 @@ export type PageSource = {
     zoom: { centerX: number; pageWidth: number; pageHeight: number } | null
 }
 export type RevisionInfo = { revision:string; writer:string; sequence:number; time:number; action:string; confirmed:boolean }
+export type { RecentSaves, SaveHeader } from './recent'
 type PageSave = {
     version: string; writer: string; time: number
     clock: [number, number]; restored: string | null
@@ -1541,6 +1543,34 @@ export class Library {
         try { this.#guard(document) }
         catch (error) { item.book.close(); throw error }
         return item
+    }
+
+    /** Read raw remote save headers without opening the notebook or
+     * renewing activity. Use editorHistory for a particular page. */
+    recentSaves(document: string, signal?: AbortSignal): Promise<RecentSaves> {
+        return this.#recent(document, signal)
+    }
+
+    async #recent(document: string, signal?: AbortSignal, cursor?: Cursor): Promise<RecentSaves> {
+        this.#guard(document)
+        const { entries, token, key, signal: account } = this.#current
+        const entry = entries.find(item => item.document === document)?.book
+        if (!entry) throw Error('Unknown notebook')
+        if (this.#unavailable[entry.library]) throw new TabletRequired()
+        const lifetime = AbortSignal.any([this.#children.signal, ...[account, signal].filter(s => !!s)])
+        lifetime.throwIfAborted()
+        const stream = new Stream({ ...entry, relay: key.relay }, {
+            store: new MemoryStorage(), token: s => credential(token, s), signal: lifetime, generation: this.generation,
+        })
+        try {
+            const { saves, next } = await recent(stream, cursor)
+            lifetime.throwIfAborted()
+            this.#guard(document)
+            const current = this.#current.entries.find(item => item.document === document)?.book
+            if (current?.library !== entry.library || current.key !== entry.key) throw Error('Notebook changed')
+            if (this.#unavailable[entry.library]) throw new TabletRequired()
+            return { saves, ...next && { earlier: stop => this.#recent(document, stop, next) } }
+        } finally { stream.close() }
     }
 
     // Search the verified live revision. Never renew a Free window or
