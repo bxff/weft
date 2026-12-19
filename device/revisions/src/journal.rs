@@ -57,6 +57,9 @@ enum Value {
     Pinned(Selection),
     Exact(Vec<String>),
     Missing,
+    // Only an authenticated v2 import can create this physical spelling.
+    // Drop the mapping when delivery actually installs the v3 page.
+    Legacy(Vec<String>, Vec<String>),
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -378,25 +381,33 @@ impl Journal {
         // Import as a single transaction. Until the final state replacement,
         // a restart will always resume at the last complete notebook.
         let mut error = None;
-        let result = importer.finish(self.state.generation, |p| {
-            if self.rows.contains_key(&p.save.commitment) {
-                // A later converted save can reuse an object created in
-                // this conversion, even if an earlier run published this
-                // particular save under different ciphertext addresses.
-                for (id, data) in p.objects {
-                    self.disk
-                        .stage(&id, &data)
-                        .map_err(|_| "Could not stage imported object")?;
+        let mut installed: crate::legacy::InstalledPages = installs
+            .iter()
+            .map(|i| (i.installed.clone(), BTreeMap::new()))
+            .collect();
+        let result = importer.finish_installed(
+            self.state.generation,
+            |p| {
+                if self.rows.contains_key(&p.save.commitment) {
+                    // A later converted save can reuse an object created in
+                    // this conversion, even if an earlier run published this
+                    // particular save under different ciphertext addresses.
+                    for (id, data) in p.objects {
+                        self.disk
+                            .stage(&id, &data)
+                            .map_err(|_| "Could not stage imported object")?;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            if let Err(e) = self.write(&p.save, &p.objects) {
-                error = Some(e);
-                return Err("Could not save imported notebook");
-            }
-            self.uncertain = false;
-            Ok(())
-        });
+                if let Err(e) = self.write(&p.save, &p.objects) {
+                    error = Some(e);
+                    return Err("Could not save imported notebook");
+                }
+                self.uncertain = false;
+                Ok(())
+            },
+            &mut installed,
+        );
         if let Err(e) = result {
             self.uncertain = true;
             return Err(error.unwrap_or_else(|| io::Error::other(e)));
@@ -409,7 +420,26 @@ impl Journal {
                     files: BTreeMap::new(),
                 })
             };
-            let current = view(&install.installed)?;
+            let mut current = view(&install.installed)?;
+            if let Some(files) = installed
+                .remove(&install.installed)
+                .filter(|m| !m.is_empty())
+            {
+                // Keep public legacy pins independent of local observations.
+                current.id = capture::observation(&install.writer, &install.installed);
+                for (key, (raw, aliases)) in files {
+                    current.files.insert(
+                        key.clone(),
+                        Value::Legacy(
+                            self.physical_chunks(&key, &raw)?,
+                            self.physical_chunks(
+                                &format!("revivals/{key}"),
+                                &postcard::to_allocvec(&aliases).map_err(io::Error::other)?,
+                            )?,
+                        ),
+                    );
+                }
+            }
             let pending = install
                 .pending
                 .map(|p| {
@@ -1094,6 +1124,25 @@ impl Journal {
         Ok(self.copy_file(id, key, &mut bytes)?.then_some(bytes))
     }
 
+    fn visit_chunks(
+        &self,
+        key: &str,
+        chunks: &[String],
+        mut emit: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let binding = format!("physical/3/{key}");
+        for id in chunks {
+            let data = self.disk.object(id)?;
+            let piece = self
+                .log
+                .vault()
+                .decrypt(Kind::Data, &data, &binding)
+                .map_err(io::Error::other)?;
+            emit(&piece)?;
+        }
+        Ok(())
+    }
+
     fn visit_file(
         &self,
         id: &str,
@@ -1105,17 +1154,8 @@ impl Journal {
             Some(Value::Missing) => return Ok(false),
             Some(Value::At(save)) => save,
             Some(Value::Pinned(s)) => &s.tag,
-            Some(Value::Exact(chunks)) => {
-                let binding = format!("physical/3/{key}");
-                for id in chunks {
-                    let data = self.disk.object(id)?;
-                    let piece = self
-                        .log
-                        .vault()
-                        .decrypt(Kind::Data, &data, &binding)
-                        .map_err(io::Error::other)?;
-                    emit(&piece)?;
-                }
+            Some(Value::Exact(chunks) | Value::Legacy(chunks, _)) => {
+                self.visit_chunks(key, chunks, &mut emit)?;
                 return Ok(true);
             }
             None => self.selected(id),

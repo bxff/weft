@@ -15,7 +15,7 @@ pub(super) struct Pages {
 }
 
 impl Pages {
-    fn bindings(&self, old: &History, tip: &str, key: &str) -> Option<Rc<Aliases>> {
+    pub(super) fn bindings(&self, old: &History, tip: &str, key: &str) -> Option<Rc<Aliases>> {
         if self.projected.is_empty() {
             return None;
         }

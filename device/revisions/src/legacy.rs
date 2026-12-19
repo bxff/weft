@@ -1001,6 +1001,9 @@ pub fn writer_seed(vault: &Vault, save: &Save, objects: &Objects) -> Result3<[u8
     Ok(seed)
 }
 
+pub(crate) type Revivals = BTreeMap<ink::Portable, ink::Portable>;
+pub(crate) type InstalledPages = BTreeMap<String, BTreeMap<String, (Vec<u8>, Revivals)>>;
+
 pub struct Importer {
     original: History,
     packets: IndexMap<String, Vec<u8>>,
@@ -1230,10 +1233,15 @@ impl Importer {
         Ok(Some(file))
     }
 
-    pub fn finish(
+    pub fn finish(self, generation: u32, emit: impl FnMut(Package) -> Result3<()>) -> Result3<()> {
+        self.finish_installed(generation, emit, &mut BTreeMap::new())
+    }
+
+    pub(crate) fn finish_installed(
         self,
         generation: u32,
         mut emit: impl FnMut(Package) -> Result3<()>,
+        installed: &mut InstalledPages,
     ) -> Result3<()> {
         let old = &self.original;
         if !old.current_key() || !old.parts.is_empty() {
@@ -1309,6 +1317,22 @@ impl Importer {
             log::observe(&mut seen, &save.writer, save.seq);
             positions.insert(id, (result.clock, seen));
             emit(result)?;
+        }
+        // v2 physically installed the original IDs. v3 can have revived
+        // the same marks under new IDs to avoid recycling tombstones.
+        for (tip, files) in installed {
+            let mut seen = BTreeSet::new();
+            for (_, entry) in old.path(tip) {
+                for key in entry.files.keys() {
+                    if !key.ends_with("/ink") || !seen.insert(key) {
+                        continue;
+                    }
+                    if let Some(ids) = pages.bindings(old, tip, key).filter(|m| !m.is_empty()) {
+                        let raw = self.read(tip, key)?.ok_or(INVALID)?;
+                        files.insert(key.clone(), (raw, (*ids).clone()));
+                    }
+                }
+            }
         }
         Ok(())
     }

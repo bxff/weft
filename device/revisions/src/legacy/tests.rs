@@ -373,3 +373,58 @@ fn v3_rotations_require_proven_cuts_and_recover_under_the_current_key() -> Resul
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn installed_v2_restore_tracks_an_offline_physical_erase_across_restart() -> std::io::Result<()> {
+    use crate::Journal;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let fixtures: BTreeMap<String, Vec<String>> =
+        serde_json::from_str(include_str!("../../tests/fixtures/restore-v2.json"))?;
+    let key = "10000000-1111-4111-8111-111111111111/ink";
+    // The real v2 writer erased and then independently restored the same
+    // mark on Main and Replica. Check both sides of the implicit merge.
+    for n in [5, 6] {
+        let tmp = tempfile::tempdir()?;
+        let mut old = Importer::new(vault());
+        let mut pins = vec![];
+        let mut writer = String::new();
+        for (i, packet) in fixtures["paired"].iter().take(n).enumerate() {
+            let raw = STANDARD.decode(packet).unwrap();
+            let id = Vault::id(&raw);
+            if i == 4 {
+                writer = old.route(&id, &raw).unwrap()[0].clone();
+            }
+            old.ingest(&id, &raw, false).unwrap();
+            std::fs::write(tmp.path().join(format!("{i:016x}.{id}")), raw)?;
+            pins.push(id);
+        }
+        let original = old.read(&pins[4], key).unwrap().unwrap();
+        let erase = old.read(&pins[1], key).unwrap().unwrap();
+        let mut j = Journal::open(tmp.path(), vault())?;
+        assert_eq!(
+            j.read(&j.head(&writer).unwrap(), key)?.as_ref(),
+            Some(&original)
+        );
+        j.capture(&writer, [Ok((key.into(), original))], || Ok(()))?;
+        assert_eq!(j.ids().len(), n);
+        drop(j);
+        let mut j = Journal::open(tmp.path(), vault())?;
+        j.capture(&writer, [Ok((key.into(), erase.clone()))], || Ok(()))?;
+        drop(j);
+        let j = Journal::open(tmp.path(), vault())?;
+        assert_eq!(j.ids().len(), n + 1);
+        assert_eq!(j.read(&j.head(&writer).unwrap(), key)?, Some(erase));
+        assert!(ink::live_lines(&j.read("", key)?.unwrap())
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            ink::live_lines(&j.read(&pins[4], key)?.unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(j.pending_keys().is_empty());
+    }
+    Ok(())
+}
