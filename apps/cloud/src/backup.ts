@@ -200,6 +200,23 @@ async function rehearse(pg:PgAdmin,state:Chain,target:Target,boundary:string|nul
   } finally { rmSync(temp,{recursive:true,force:true}); }
 }
 
+/** Verify a committed prefix while writers continue. Only the offline seal
+ * can certify a final boundary and authorize replacement of the primary. */
+export async function verifyWal(pg:PgAdmin) {
+  return exclusive(pg,async (_sql,state,lock)=>{
+    if (!(await lock`SELECT pg_try_advisory_lock_shared(1877,3) ok`)[0].ok) throw Error("Recovery is in progress");
+    try {
+      if (await config(lock,"recovery_boundary")) throw Error("Sealed deployment");
+      if (!state.images.length || !await verifiedBackup(lock,pg.archive.dir,state.images.map(image))) {
+        throw Error("Missing verified backup for the current chain. Run seed or verify first.");
+      }
+      const target=await archiveTarget(pg,lock,"weft-"+crypto.randomUUID());
+      await rehearse(pg,state,target,null);
+      return { action:"verify-wal", verified:true, timeline:target.timeline, lsn:target.lsn };
+    } finally { await lock`SELECT pg_advisory_unlock_shared(1877,3)`; }
+  });
+}
+
 /** Hold the same exclusive writer gate through rehearsal and sealing. Failures
  * before markBoundary leave the primary writable. After it, only a validated
  * receipt may be published, and an offline replacement seed remains possible. */
@@ -229,10 +246,11 @@ if (import.meta.main) {
     const [action,flag]=process.argv.slice(2);
     const pg=new PgAdmin();
     if (action==="seal" && flag==="--offline") console.log(await sealForRecovery(pg));
+    else if (action==="verify-wal" && flag===undefined) console.log(JSON.stringify(await verifyWal(pg)));
     else if (action==="repair" && flag==="--offline") console.log(JSON.stringify(await runBackup(pg,"repair")));
     else if (action==="scheduled" || action==="seed" || action==="incremental" || action==="combine" || action==="verify") {
       console.log(JSON.stringify(await runBackup(pg,action)));
-    } else throw Error("Use scheduled, seed, incremental, combine, verify, repair --offline, or seal --offline");
+    } else throw Error("Use scheduled, seed, incremental, combine, verify, verify-wal, repair --offline, or seal --offline");
   } catch (error) {
     console.error(error instanceof Error && error.constructor===Error ? error.message : "Backup failed. Check the deployment and independent volume.");
     process.exitCode=1;
