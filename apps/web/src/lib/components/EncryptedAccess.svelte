@@ -1210,6 +1210,9 @@
     function leavePage() {
         return run(async () => {
             clearTimeout(timer)
+            // A wakeup can be due already. Its cancelled handle must not
+            // suppress the Library poll or edits made after reopening.
+            timer = undefined
             if (!library) {
                 canvas = undefined
                 pdf.close()

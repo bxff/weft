@@ -475,6 +475,10 @@ test('cut a native pen dot and paste it into another notebook', async ({ page })
     await page.keyboard.press('ControlOrMeta+a')
     await send('cut')
     await expect(page.locator('body')).toHaveAttribute('data-refused', 'cut')
+    // Regaining focus queues an immediate sync. Close in the same event
+    // turn so the next notebook must schedule its own sync after cancellation.
+    await button(page, 'Close').evaluate(close => close.addEventListener('click',
+        () => window.dispatchEvent(new Event('focus')), { capture: true, once: true }))
     await button(page, 'Close').click()
     await openNotebook(page, 'Dot')
     await expect(ink).toHaveCount(1)
