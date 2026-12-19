@@ -52,16 +52,15 @@ impl Log {
         };
         let mut history = BTreeMap::new();
         let paper = self.paper_scope(None)?;
-        let marker = self.local_marker();
         for (name, path) in &self.paths {
             let mut rank = path.last_key_value().map(|(r, _)| r);
             rank = rank.max(self.prefix.as_ref().and_then(|p| p.last.get(name)));
             let Some(last) = rank else {
                 return Err(INVALID);
             };
-            // Preserve unknown assignments at the exact marker path so
-            // a later local marker cannot erase the pending evidence.
-            let reduce = marker != Some((name.as_str(), false))
+            // A later recognized sidecar cannot vouch for earlier
+            // unknown values. Preserve each assignment as evidence.
+            let reduce = !name.starts_with("native/")
                 && paper.for_key(name).is_none()
                 && !matches!(name.as_str(), "content" | "metadata" | "pdf" | "epub")
                 && !(paper::page_key(name)
@@ -192,6 +191,12 @@ impl Log {
         result.origins = snapshot.origins;
         result.paths = snapshot.history;
         for name in snapshot.prefix.values.keys() {
+            // Older checkpoints could have reduced an unfamiliar
+            // resource to its last value. Replay its signed saves before
+            // deciding whether it is safe to omit from installation.
+            if name.starts_with("native/") {
+                return Err(HISTORY);
+            }
             if !key_ok(name) || result.paths.insert(name.clone(), Path::new()).is_some() {
                 return Err(INVALID);
             }

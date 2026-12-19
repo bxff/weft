@@ -237,7 +237,7 @@ impl Notebook {
                 0o666,
                 || Ok(()),
             )?;
-            local.verify()?;
+            local.verify_document(doc)?;
             rename_new(
                 &File::open(root)?,
                 stage.path().file_name().unwrap(),
@@ -251,6 +251,7 @@ impl Notebook {
         // Reuse the enrollment's single staging name. An interrupted source
         // must not consume space for a second, complete copy on retry.
         let partial = format!("{marker}.part");
+        local.verify_document(doc)?;
         clear_partial(&folder, &partial)?;
         for (&key, path) in &targets {
             let dir = path.parent().ok_or_else(invalid)?;
@@ -266,7 +267,7 @@ impl Notebook {
                     return Err(invalid());
                 }
                 owned(&folder, &marker, pin)?;
-                local.verify()?;
+                local.verify_document(doc)?;
                 staged.persist_noclobber(path).map_err(|err| err.error)?;
             }
             // Also covers a crash after the rename and before the sync.
@@ -278,7 +279,9 @@ impl Notebook {
         // durable first. A crash leaves either the staged name (resume
         // this exact install) or visible metadata (capture new edits).
         if absent(&root.join(&ready))? {
-            install_new_file(&root.join(&ready), &metadata, 0o666, || local.verify())?;
+            install_new_file(&root.join(&ready), &metadata, 0o666, || {
+                local.verify_document(doc)
+            })?;
         }
         let dir = File::open(root)?;
         dir.sync_all()?;
@@ -304,7 +307,7 @@ impl Notebook {
         if !store.can_apply_parent(doc, parent) || files != inventory()? {
             return Err(invalid());
         }
-        local.verify()?;
+        local.verify_document(doc)?;
         rename_new(&dir, ready.as_ref(), meta.file_name().ok_or_else(invalid)?)?;
         // finish_restore syncs this rename after join has pinned this writer.
         Ok(true)
@@ -341,6 +344,7 @@ impl Notebook {
             }
         }
         owned(&folder, &marker, pin)?;
+        state.store.check_local_lock(doc)?;
         fs::remove_file(folder.join(marker))?;
         sync_directory(&folder)
     }

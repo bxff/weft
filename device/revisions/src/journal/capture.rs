@@ -528,37 +528,38 @@ impl Journal {
         )
     }
 
-    // Earlier companions encrypted <document>.local as an unknown file.
-    // Leave the signed key and all its versions readable, but never expect
-    // the tablet to reproduce a different copy's local format marker.
-    pub(super) fn local_metadata_key(&self, id: &str) -> io::Result<Option<&str>> {
+    // Earlier companions may have captured more than one tablet-local
+    // sidecar. Only inspect the exact names from this observation.
+    pub(super) fn local_metadata_keys(&self, id: &str) -> io::Result<BTreeSet<&str>> {
+        let mut result = BTreeSet::new();
         if !self.keys.iter().any(|k| k.starts_with("native/")) {
-            return Ok(None);
+            return Ok(result);
         }
         let Some(raw) = self.read(id, "document")? else {
-            return Ok(None);
+            return Ok(result);
         };
         let Ok(doc) = std::str::from_utf8(&raw) else {
-            return Ok(None);
+            return Ok(result);
         };
         if !catalogue::uuid(doc) {
-            return Ok(None);
+            return Ok(result);
         }
-        // Don't open arbitrary, potentially large native resources to
-        // find this one, precisely named file.
-        let digest = Vault::id(format!("{doc}.local").as_bytes());
-        let Some(key) = self.keys.get(&format!("native/{digest}")) else {
-            return Ok(None);
-        };
-        Ok(self
-            .read(id, key)?
-            .is_some_and(|data| catalogue::local_metadata(key, &data, doc))
-            .then_some(key.as_str()))
+        for name in catalogue::local_keys(doc) {
+            if let Some(key) = self.keys.get(&name) {
+                if self
+                    .read(id, key)?
+                    .is_some_and(|data| catalogue::local_metadata(key, &data, doc))
+                {
+                    result.insert(key.as_str());
+                }
+            }
+        }
+        Ok(result)
     }
 
     fn enrollment_keys(&self, id: &str) -> io::Result<BTreeSet<&str>> {
         let mut keys = self.keys(id);
-        if let Some(local) = self.local_metadata_key(id)? {
+        for local in self.local_metadata_keys(id)? {
             keys.remove(local);
         }
         Ok(keys)
@@ -1058,7 +1059,7 @@ impl Journal {
         for id in prior.ids().skip(1) {
             let mut changes = BTreeSet::new();
             for k in prior.log.changed(id).map_err(io::Error::other)? {
-                if k.starts_with("native/") && prior.local_metadata_key(id)? == Some(k.as_str()) {
+                if k.starts_with("native/") && prior.local_metadata_keys(id)?.contains(k.as_str()) {
                     continue;
                 }
                 let bytes = read(id, &k)?;

@@ -670,10 +670,15 @@ impl Journal {
             .clone();
         // A physical override can outlive its signed predecessor. Do not
         // release an unrecognized file just because the source is local.
-        if let Some((key, true)) = self.log.local_marker() {
+        for (key, valid) in self.log.local_markers() {
+            if !valid {
+                continue;
+            }
             if self.state.copies.values().any(|copy| {
                 matches!(copy.view.files.get(key), Some(value) if !matches!(value, Value::Missing))
-                    && self.local_metadata_key(&copy.view.id).ok().flatten() != Some(key)
+                    && !self
+                        .local_metadata_keys(&copy.view.id)
+                        .is_ok_and(|keys| keys.contains(key))
             }) {
                 keys.insert(key.into());
             }

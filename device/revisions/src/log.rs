@@ -1020,33 +1020,47 @@ impl Log {
     // A newly observed format marker from an older peer must not mask
     // an unknown file at the same path. Inspect the original assignments,
     // leaving the signed file winner and its state hash unchanged.
-    pub(crate) fn local_marker(&self) -> Option<(&str, bool)> {
+    pub(crate) fn local_markers(&self) -> BTreeMap<&str, bool> {
         use delta::{Cached, File};
-        self.paths
+        let mut markers = BTreeMap::new();
+        if !self
+            .paths
             .range("native/".to_owned()..)
             .next()
-            .filter(|(k, _)| k.starts_with("native/"))?;
-        let Cached::File(File::Inline(raw)) = self.view("document", None).ok()? else {
-            return None;
+            .is_some_and(|(k, _)| k.starts_with("native/"))
+        {
+            return markers;
+        }
+        let Ok(Cached::File(File::Inline(raw))) = self.view("document", None) else {
+            return markers;
         };
-        let doc = std::str::from_utf8(&raw).ok()?;
-        let digest = Vault::id(format!("{doc}.local").as_bytes());
-        let (key, path) = self.paths.get_key_value(&format!("native/{digest}"))?;
-        let prefix = self.base(key).map(|value| match value {
-            Cached::File(File::Inline(bytes)) => Some(bytes.as_slice()),
-            _ => None,
-        });
-        let entries = path
-            .values()
-            .filter(|v| v.visible(None))
-            .map(|v| match &v.data {
-                Change::File(File::Inline(bytes)) => Some(bytes.as_slice()),
+        let Ok(doc) = std::str::from_utf8(&raw) else {
+            return markers;
+        };
+        if !crate::catalogue::uuid(doc) {
+            return markers;
+        }
+        for candidate in crate::catalogue::local_keys(doc) {
+            let Some((key, path)) = self.paths.get_key_value(&candidate) else {
+                continue;
+            };
+            let prefix = self.base(key).map(|value| match value {
+                Cached::File(File::Inline(bytes)) => Some(bytes.as_slice()),
                 _ => None,
             });
-        Some((
-            key,
-            crate::catalogue::local_markers(key, doc, prefix.into_iter().chain(entries)),
-        ))
+            let entries = path
+                .values()
+                .filter(|v| v.visible(None))
+                .map(|v| match &v.data {
+                    Change::File(File::Inline(bytes)) => Some(bytes.as_slice()),
+                    _ => None,
+                });
+            markers.insert(
+                key.as_str(),
+                crate::catalogue::local_markers(key, doc, prefix.into_iter().chain(entries)),
+            );
+        }
+        markers
     }
 
     pub fn pending(&self) -> Vec<String> {
@@ -1055,11 +1069,11 @@ impl Log {
         let Ok(keys) = self.keys("") else {
             return vec!["content".into()];
         };
-        let local = self.local_marker();
+        let local = self.local_markers();
         keys.into_iter()
             .filter(|k| {
                 if k.starts_with("native/") {
-                    local != Some((k.as_str(), true))
+                    local.get(k.as_str()) != Some(&true)
                 } else {
                     matches!(self.view(k, None), Err(_) | Ok(delta::Cached::Opaque(_)))
                 }

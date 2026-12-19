@@ -148,7 +148,25 @@ impl Store {
         recent.get(doc)?.checked_duration_since(Instant::now())
     }
 
+    // This sibling belongs to xochitl, independently of our /tmp Qt
+    // guards. Never open it, infer staleness from its contents or remove
+    // it. A dangling link still occupies the lock's name.
+    pub(crate) fn check_local_lock(&self, doc: &str) -> io::Result<()> {
+        match self
+            .xochitl_dir
+            .join(format!("{doc}.lock"))
+            .symlink_metadata()
+        {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            // incomplete() distinguishes OS lock contention from partial
+            // downloads by the presence of a raw OS error.
+            Ok(_) => Err(io::Error::from_raw_os_error(libc::EWOULDBLOCK)),
+        }
+    }
+
     pub(crate) fn check_quiet(&self, doc: &str) -> io::Result<()> {
+        self.check_local_lock(doc)?;
         if self.quiet_in(doc).is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -189,6 +207,7 @@ impl Store {
                     || matches!(
                         ext,
                         "metadata"
+                            | "lock" // Checked directly, never cache or capture a live lock.
                             | "content"
                             | "pagedata"
                             | "pdf"
@@ -279,6 +298,7 @@ impl Store {
     ) -> io::Result<()> {
         let lock = self.page_lock(doc, page).await;
         let _guard = lock.lock().await;
+        self.check_local_lock(doc)?;
         #[cfg(target_os = "linux")]
         let _native_locks = self.lock_editor_page(doc)?;
         let (hash, stamp) = self.sync_installed_page(doc, page, revision)?;
@@ -287,7 +307,10 @@ impl Store {
         }
         let _tree_guard = self.tree_lock.lock().await;
         let path = self.page_path(doc, page);
-        let verify_page = || verify_installed_page_path(&path, &stamp);
+        let verify_page = || {
+            self.check_local_lock(doc)?;
+            verify_installed_page_path(&path, &stamp)
+        };
         verify_page()?;
         let previous = previous.and_then(|value| {
             let mut bytes = [0; 32];

@@ -39,7 +39,7 @@ impl Journal {
                 || held_install(writer, &copy.view)
                     && copy.stale.is_empty()
                     && !self.unverified_v2.contains_key(writer)
-                    && matches!(self.log.local_marker(), Some((_, true)))
+                    && self.log.local_markers().values().any(|&valid| valid)
                     && self.unresolved().is_empty()
         })
     }
@@ -130,8 +130,8 @@ impl Journal {
         let mut keys = self.changes(parent, source)?;
         keys.extend(copy.view.files.keys().cloned());
         let mut blocked = self.unresolved();
-        if let Some((local, true)) = self.log.local_marker() {
-            if !blocked.contains(local) {
+        for (local, valid) in self.log.local_markers() {
+            if valid && !blocked.contains(local) {
                 keys.remove(local);
             }
         }

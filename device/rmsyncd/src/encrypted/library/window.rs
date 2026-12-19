@@ -680,6 +680,7 @@ pub(super) fn settled(store: &crate::store::Store, doc: &str) -> io::Result<File
             }
         }
     }
+    store.check_local_lock(doc)?;
     Ok(files)
 }
 
