@@ -61,6 +61,8 @@ import {
     type Point,
     diffCodePoints,
     planFormatEdits,
+    RootTextIdentityConflict,
+    RootTextWireConflict,
     rootTextCharPositions,
     paragraphStyleShadows,
     END_MARKER,
@@ -2351,10 +2353,15 @@ export class StudioController {
             this.stageDeviceFormatting(requireTextLayout(this.session.document), lines, stage)
             return false
         }).catch((error: unknown) => {
-            // An invalid edit needs a correction. Retrying only helps if
-            // the local write failed, so leave those errors in the queue.
-            if (!(error instanceof PageTextError)) throw error
-            return error
+            // The session already rolled back this draft's staged operations.
+            // Keep the rich text for correction. Only a failed local write
+            // should leave this command queued for another save attempt.
+            if (error instanceof RootTextIdentityConflict) {
+                return new PageTextError(422, 'Weft couldn’t safely match this draft to the text on the page.')
+            }
+            if (error instanceof RootTextWireConflict) return new PageTextError(422, error.message)
+            if (error instanceof PageTextError) return error
+            throw error
         })
         if (result instanceof PageTextError || result.result) {
             const issue = result instanceof PageTextError ? { problem: result.message, editable: 'base' in command } : {}

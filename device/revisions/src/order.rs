@@ -434,13 +434,23 @@ pub struct Run {
 /// operations. The result includes all parts of a split run, including
 /// erased portions, without enumerating its clocks.
 pub fn sequence_runs(source: &[Item], stored: &[usize]) -> Result<Vec<Run>, &'static str> {
-    ordered_runs(source, stored, false, None, None)
+    ordered_runs(source, stored, Replay::Shared, None, None)
 }
 
 /// Chronological native text uses a directional right lookup. A witnessed
 /// snapshot or an unverified combination of repeated roots stays strict.
 pub fn native_text_runs(source: &[Item], stored: &[usize]) -> Result<Vec<Run>, &'static str> {
-    ordered_runs(source, stored, stored.is_empty(), None, None)
+    ordered_runs(
+        source,
+        stored,
+        if stored.is_empty() {
+            Replay::Native
+        } else {
+            Replay::Shared
+        },
+        None,
+        None,
+    )
 }
 
 // Only the page reader can prove the value types of the erased row
@@ -453,8 +463,8 @@ pub fn native_tail_erase(
     // The browser coalesces reciprocal character links before replay.
     // It can place this hidden row on the opposite side of the target.
     // Reject any effect on the order of the remaining positions.
-    let native = ordered_runs(source, &[], true, Some((erased, target)), None)?;
-    let browser = ordered_runs(source, &[], true, None, Some(erased))?;
+    let native = ordered_runs(source, &[], Replay::Native, Some((erased, target)), None)?;
+    let browser = ordered_runs(source, &[], Replay::Native, None, Some(erased))?;
     let visible = |r: &&Run| source[r.index].id != erased;
     if !native
         .iter()
@@ -466,21 +476,20 @@ pub fn native_tail_erase(
     Ok(native)
 }
 
-fn ordered_runs(
-    source: &[Item],
-    stored: &[usize],
-    native_text: bool,
-    tail_erase: Option<(Id, Id)>,
-    browser_erase: Option<Id>,
-) -> Result<Vec<Run>, &'static str> {
-    let mut pinned = vec![false; source.len()];
-    for &i in stored {
-        let slot = pinned.get_mut(i).ok_or("Invalid stored text index")?;
-        if *slot {
-            return Err("Duplicate stored text index");
-        }
-        *slot = true;
-    }
+/// Verify native UTF-16 split positions before editing. Coalesce reciprocal
+/// neighbors first, then hold unresolved forward links.
+pub fn edit_slices(source: &[Item], check_splits: bool) -> Result<Vec<Run>, &'static str> {
+    ordered_runs(source, &[], Replay::Edit { check_splits }, None, None)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Replay {
+    Shared,
+    Native,
+    Edit { check_splits: bool },
+}
+
+fn run_index(source: &[Item]) -> Result<BTreeMap<Id, usize>, &'static str> {
     let by_id: BTreeMap<_, _> = source
         .iter()
         .enumerate()
@@ -502,6 +511,35 @@ fn ordered_runs(
         previous = Some(Id(id.0, last));
     }
 
+    Ok(by_id)
+}
+
+fn ordered_runs(
+    source: &[Item],
+    stored: &[usize],
+    mode: Replay,
+    tail_erase: Option<(Id, Id)>,
+    browser_erase: Option<Id>,
+) -> Result<Vec<Run>, &'static str> {
+    let mut pinned = vec![false; source.len()];
+    for &i in stored {
+        let slot = pinned.get_mut(i).ok_or("Invalid stored text index")?;
+        if *slot {
+            return Err("Duplicate stored text index");
+        }
+        *slot = true;
+    }
+    let by_id = match mode {
+        Replay::Edit { check_splits } => {
+            let index = run_index(source)
+                .map_err(|_| "Overlapping native text IDs require recovery before editing")?;
+            if !check_splits {
+                return Ok(Vec::new());
+            }
+            index
+        }
+        _ => run_index(source)?,
+    };
     let mut items = source.to_vec();
     let mut order = (0..source.len())
         .filter(|&i| !pinned[i])
@@ -509,6 +547,9 @@ fn ordered_runs(
     order.sort_unstable_by_key(|&i| (source[i].id.1, source[i].id.0));
     coalesce(&mut items, &mut order, &by_id, &pinned)?;
     if order.iter().any(|&i| forward(&items[i])) {
+        if matches!(mode, Replay::Edit { .. }) {
+            return Err("Cannot verify native text splits across forward links");
+        }
         // An older projection may explicitly constrain future IDs. Keep
         // that compatibility path, with the witnessed order as a chain.
         let mut projected = source.to_vec();
@@ -527,7 +568,13 @@ fn ordered_runs(
             })
             .collect());
     }
-    let mut list = integrate(items, &mut order, stored, native_text, tail_erase)?;
+    let mut list = integrate(
+        items,
+        &mut order,
+        stored,
+        mode != Replay::Shared,
+        tail_erase,
+    )?;
     let mut out = Vec::with_capacity(source.len());
     let mut cursor = list.head;
     let mut position = 0;

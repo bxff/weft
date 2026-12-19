@@ -21,6 +21,8 @@ interface Native {
     roots(): number
     text_width(legacy: number, registered: number): number
     stored_text_order(): number
+    scalar_view(): number
+    check_text_ids(splits: boolean): number
     image_corners(): number
     image_origin(): number
     scene_stamps(): number

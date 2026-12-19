@@ -360,6 +360,64 @@ pub fn stored_text_order() -> bool {
     })
 }
 
+#[no_mangle]
+pub fn scalar_view() -> bool {
+    run(|input, output| {
+        let rows = input
+            .numbers
+            .chunks_exact(3)
+            .map(|r| (r[0] as u16, r[1] as u64, r[2] as u64));
+        output
+            .numbers
+            .push(f64::from(codec::roots::scalar_view(rows)));
+        Ok(())
+    })
+}
+
+/// Three (author index, clock) pairs and a width per native text run.
+/// The reader returns split positions in the original UTF-16 strings.
+#[no_mangle]
+pub fn check_text_ids(splits: bool) -> bool {
+    use order::{Id, Item};
+    run(|input, output| {
+        let authors = input.bytes.as_chunks::<16>().0;
+        let id = |r: &[f64]| {
+            Ok::<_, &'static str>(Id(
+                *authors.get(r[0] as usize).ok_or("Missing text author")?,
+                r[1] as u64,
+            ))
+        };
+        let mut rows = Vec::with_capacity(input.numbers.len() / 7);
+        for r in input.numbers.chunks_exact(7) {
+            let key = id(r)?;
+            let left = id(&r[2..])?;
+            let right = id(&r[4..])?;
+            let len = (r[6] as u64).max(1);
+            // Erases can split a run without reserving any new clocks.
+            // Match the native reader's bound on the whole existing span.
+            if key.1 == 0
+                || codec::clock_end(key.1, len) > codec::CLOCK_LIMIT
+                || left.1 >= codec::CLOCK_LIMIT
+                || right.1 >= codec::CLOCK_LIMIT
+            {
+                return Err("Invalid native text clock");
+            }
+            rows.push(Item {
+                id: key,
+                left: (left != Id([0; 16], 0)).then_some(left),
+                right: (right != Id([0; 16], 0)).then_some(right),
+                len,
+            })
+        }
+        for run in order::edit_slices(&rows, splits)? {
+            if run.offset != 0 {
+                output.numbers.extend([run.index as f64, run.offset as f64]);
+            }
+        }
+        Ok(())
+    })
+}
+
 /// A single transfer carries the plain text followed by the UUID table.
 /// Dense author index zero is the system UUID. Negative lengths are erasures.
 #[no_mangle]
