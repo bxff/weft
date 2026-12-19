@@ -7,7 +7,7 @@ import type { ImageMesh } from './image-texture'
 export function ImageMeshPreview({ mesh, src, w, h }: { mesh: ImageMesh; src: string; w: number; h: number }) {
     const id = useUniqueSafeId()
     const { vertices: v, indices } = mesh
-    const faces: { matrix: string; polygons: string[] }[] = []
+    const faces: { matrix: string; paths: string[] }[] = []
     for (let i = 0; i < indices.length; i += 3) {
         const a = 4 * indices[i]!, b = 4 * indices[i + 1]!, c = 4 * indices[i + 2]!
         const u = v[a + 2]!, t = v[a + 3]!
@@ -24,20 +24,22 @@ export function ImageMeshPreview({ mesh, src, w, h }: { mesh: ImageMesh; src: st
         const [xx, xy, x] = row(0), [yx, yy, y] = row(1)
         const matrix = [xx, yx, xy, yy, x, y]
         if (!matrix.every(Number.isFinite)) continue
-        const points = [a, b, c].map(j => [v[j], v[j + 1]].join(',')).join(' ')
+        const area = (v[b]! - v[a]!) * (v[c + 1]! - v[a + 1]!) - (v[c]! - v[a]!) * (v[b + 1]! - v[a + 1]!)
+        const order = area < 0 ? [a, c, b] : [a, b, c]
+        const path = 'M' + order.map(j => [v[j], v[j + 1]].join(',')).join('L') + 'Z'
         // Clip adjacent triangles with a shared affine transform together.
         // Separate antialiased edges would leave a seam across an older crop.
         const transform = matrix.map(n => Number(n.toPrecision(14))).join(' ')
         const previous = faces.at(-1)
-        if (previous?.matrix === transform) previous.polygons.push(points)
-        else faces.push({ matrix: transform, polygons: [points] })
+        if (previous?.matrix === transform) previous.paths.push(path)
+        else faces.push({ matrix: transform, paths: [path] })
     }
     return <svg width={w} height={h} viewBox="0 0 1 1" preserveAspectRatio="none">
         <defs><image id={id} href={src} width="1" height="1" preserveAspectRatio="none" /></defs>
-        {faces.map(({ matrix, polygons }, i) => {
+        {faces.map(({ matrix, paths }, i) => {
             const clip = id + '-' + i
             return <g key={i}>
-                <clipPath id={clip}>{polygons.map((points, j) => <polygon key={j} points={points} />)}</clipPath>
+                <clipPath id={clip}><path d={paths.join('')} /></clipPath>
                 <g clipPath={'url(#' + clip + ')'}>
                     <use href={'#' + id} transform={'matrix(' + matrix + ')'} />
                 </g>

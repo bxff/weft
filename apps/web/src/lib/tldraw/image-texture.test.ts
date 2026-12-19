@@ -104,7 +104,8 @@ test('a crop, skewed quad and triangle retain their actual UV triangles as read-
         expect(mesh.indices).toEqual(indices)
         expect(mesh.vertices.filter((_, i) => i % 4 >= 2)).toEqual(vertices.filter((_, i) => i % 4 >= 2))
         const svg = renderToStaticMarkup(createElement(ImageMeshPreview, { mesh, src: 'data:image/png;base64,', w: 80, h: 40 }))
-        expect(svg.match(/<polygon /g)?.length).toBe(indices.length / 3)
+        const paths = [...svg.matchAll(/<path d="([^"]+)"/g)].map(m => m[1]).join('')
+        expect(paths.match(/M/g)?.length).toBe(indices.length / 3)
         const transforms = svg.match(/transform="matrix\(/g)
         expect(transforms?.length).toBe(vertices === cropped ? 1 : indices.length / 3)
     }
