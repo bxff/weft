@@ -43,4 +43,4 @@ For an original combined `.lines` document, `splitLines(bytes)` returns an array
 
 The first codec operation instantiates the bundled module. Browsers with a restrictive content security policy need WebAssembly compilation enabled through `'wasm-unsafe-eval'` in `script-src`.
 
-When developing in the Weft repository, install the `wasm32-unknown-unknown` Rust target and run `node packages/rm-format/build-wasm.mjs` after editing the shared Rust sources. Packaging checks that the generated module is current.
+When developing in the Weft repository, install Cargo and the `wasm32-unknown-unknown` Rust target. Fetch the pinned math dependency once with `cargo fetch --locked --manifest-path packages/rm-format/Cargo.toml`. After editing the shared Rust sources, rebuild offline with `node packages/rm-format/build-wasm.mjs`. Packaging checks that the generated module is current.

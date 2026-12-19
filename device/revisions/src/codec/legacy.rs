@@ -6,6 +6,7 @@ use super::{
     page::{encode_records, scene_defaults},
     page_version, Fields, HEADER,
 };
+use libm::roundf;
 use std::f32::consts::TAU;
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -176,10 +177,10 @@ impl Point {
         Self {
             x,
             y,
-            speed: (speed * 4.).round() as u32 as u16,
-            width: (width * 4.).round() as u32 as u16,
-            direction: (direction * 255. / TAU).round() as u32 as u8,
-            pressure: (pressure * 255.).round() as u32 as u8,
+            speed: roundf(speed * 4.) as u32 as u16,
+            width: roundf(width * 4.) as u32 as u16,
+            direction: roundf(direction * 255. / TAU) as u32 as u8,
+            pressure: roundf(pressure * 255.) as u32 as u8,
         }
     }
 }
@@ -307,7 +308,7 @@ pub fn convert_legacy(
                 } else {
                     (x - half, y)
                 };
-                let width = (p.width as f32 * scale as f32).round() as u32 as u16;
+                let width = roundf(p.width as f32 * scale as f32) as u32 as u16;
                 model.numbers.extend([
                     x,
                     y,

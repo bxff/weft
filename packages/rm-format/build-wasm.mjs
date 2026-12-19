@@ -2,14 +2,14 @@
 // Bundle the bytes so importing never fetches a URL or resolves a file path.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('./', import.meta.url))
 const generated = root + 'src/wasm.generated.ts'
 const rust = '../../device/revisions/src/'
 const sources = [
-    'build-wasm.mjs', 'native.rs', rust + 'order.rs', rust + 'codec.rs',
+    'build-wasm.mjs', 'Cargo.toml', 'Cargo.lock', 'native.rs', rust + 'order.rs', rust + 'codec.rs',
     ...['page', 'roots', 'style', 'legacy', 'tilt'].map(name => rust + 'codec/' + name + '.rs'),
 ]
 
@@ -32,10 +32,10 @@ if (process.argv.includes('--check')) {
         throw new Error('Rebuild the page codec with node packages/rm-format/build-wasm.mjs')
     }
 } else {
-    mkdirSync(root + 'dist', { recursive: true })
-    execFileSync('rustc', [
-        '--edition=2021', '--target=wasm32-unknown-unknown', '--crate-type=cdylib',
-        '-Copt-level=s', '-Clto', '-Cpanic=abort', '-Cstrip=symbols', 'native.rs', '-o', 'dist/codec.wasm',
+    const target = 'wasm32-unknown-unknown'
+    execFileSync('cargo', [
+        'build', '--locked', '--offline', '--release', '--target', target, '--target-dir', 'dist/wasm',
     ], { cwd: root, stdio: 'inherit' })
-    writeFileSync(generated, moduleText(readFileSync(root + 'dist/codec.wasm')))
+    const wasm = readFileSync(root + 'dist/wasm/' + target + '/release/weft_page_codec.wasm')
+    writeFileSync(generated, moduleText(wasm))
 }

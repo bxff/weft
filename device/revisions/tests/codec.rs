@@ -312,9 +312,97 @@ fn combined_raw_tilt_document_recreates_native_brush_samples() {
     }
     let pages = split_lines(&input).unwrap();
     assert_eq!(pages.len(), 1);
+    // 3.29 ARM64 with its external atan2f@GLIBC_2.43. The third sample
+    // moves exactly left. Its unsmoothed heading packs to 128. Using the
+    // emulation host's Apple atan2f instead gave 127 on eight brushes.
     assert_eq!(
         hex::encode(Sha256::digest(&pages[0])),
-        "89f5665e0e6617180fef3da244fc6a7804234e7e180a256e48e9cb3eb4ef79f7"
+        "01d36196153ff755807ab0fea0f41a137b3a7bb3402ed398123b19b363e940a7"
+    );
+}
+
+fn assert_brush_sample(tool: u32, thickness: f32, raw: &[[f32; 5]], packed: [u16; 4]) {
+    let mut input = b"reMarkable lines with selections and layers".to_vec();
+    for n in [1, 1, 1, tool, 0] {
+        input.extend(n.to_le_bytes());
+    }
+    input.extend((thickness as f64).to_le_bytes());
+    input.extend((raw.len() as u32).to_le_bytes());
+    for value in raw.iter().flatten() {
+        input.extend(value.to_le_bytes());
+    }
+    let pages = split_lines(&input).unwrap();
+    // The v5 writer expands each packed sample into six floats. Compare
+    // the four brush values of the final point against the ARM64 reader.
+    let page = &pages[0];
+    let [speed, width, direction, pressure] = packed.map(f32::from);
+    let expected = [
+        speed / 4.,
+        direction * std::f32::consts::TAU / 255.,
+        width / 4.,
+        pressure / 255.,
+    ];
+    let bytes = expected.map(f32::to_le_bytes);
+    assert_eq!(
+        &page[page.len() - 16..],
+        bytes.as_flattened(),
+        "tool={tool}, samples={raw:?}"
+    );
+}
+
+#[test]
+fn leftward_tilt_headings_match_the_arm_half_step_on_both_sides() {
+    // A tiny positive Y step eventually crosses the packing boundary.
+    for (dy, heading) in [
+        (0., 128),
+        (-0., 128),
+        (1e-7, 128),
+        (-1e-7, 128),
+        (1e-6, 127),
+        (-1e-6, 128),
+    ] {
+        assert_brush_sample(
+            13,
+            1.5,
+            &[[11., 0., 0.5, 0., 0.], [0., dy, 0.5, 0., 0.]],
+            [44, 18, heading, 217],
+        );
+    }
+}
+
+#[test]
+fn native_pressure_speed_and_width_rounding_survive_half_steps() {
+    let point = |x, y, p| [x, y, p, 0., 0.];
+    let start = point(0., 0., 0.5);
+    assert_brush_sample(
+        14,
+        1.5,
+        &[point(0., 0., 0.), point(1., 0., 0.5)],
+        [4, 13, 0, 25],
+    );
+    assert_brush_sample(
+        23,
+        1.5,
+        &[start, point(7., 0., 0.5), point(9., 0., 0.5)],
+        [4, 68, 0, 128],
+    );
+    assert_brush_sample(
+        13,
+        1.5,
+        &[start, point(10.8592205, 1.7542337, 0.5)],
+        [44, 18, 6, 217],
+    );
+    assert_brush_sample(
+        0,
+        7.118378,
+        &[[0., 0., 0.8125813, -0.958462, -0.51517415]],
+        [0, 312, 0, 207],
+    );
+    assert_brush_sample(
+        14,
+        2.7545033,
+        &[[0., 0., 0.6187762, -0.713249, 0.33430323]],
+        [0, 74, 0, 158],
     );
 }
 

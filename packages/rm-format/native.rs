@@ -1,6 +1,8 @@
 //! Synchronous WASM entry points for the offline page package. No imports,
 //! JS handles or host pointers. Scratch storage lives for one call. The host
 //! copies every field it retains before invoking another operation.
+#![cfg(target_arch = "wasm32")]
+
 #[path = "../../device/revisions/src/codec.rs"]
 pub mod codec;
 use codec::{Fields, Reader};

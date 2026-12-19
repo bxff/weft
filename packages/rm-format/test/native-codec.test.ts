@@ -415,6 +415,27 @@ test('opening an old page requires a conversion author and retains the first mig
     }
 })
 
+test('the browser reproduces the 3.29 ARM64 raw-tilt brush controls', () => {
+    const input = new DataStream()
+    input.writeBytes(new TextEncoder().encode('reMarkable lines with selections and layers'))
+    const tools = [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23]
+    for (const n of [1, 1, tools.length]) input.writeUint32(n)
+    for (const tool of tools) {
+        input.writeUint32(tool)
+        input.writeUint32(0)
+        input.writeFloat64(1.5)
+        input.writeUint32(4)
+        for (const sample of [
+            [20, 30, 0.3, 0.2, 0.8], [23, 34, 0.75, 0.1, 0.2],
+            [12, 34, 0.87, 0.7, 0.6], [11, 30, 1, 0.5, 0.5],
+        ]) for (const value of sample) input.writeFloat32(value)
+    }
+    const pages = splitLines(input.getBytes())
+    expect(pages).toHaveLength(1)
+    expect(createHash('sha256').update(pages[0]!).digest('hex'))
+        .toBe('01d36196153ff755807ab0fea0f41a137b3a7bb3402ed398123b19b363e940a7')
+})
+
 test('combined v2 pages split in order and never return a partial batch', () => {
     const page = oldPage(4).subarray(HEADER_V6.length)
     const input = Uint8Array.of(...new TextEncoder().encode('reMarkable .lines file, version=2          '),
