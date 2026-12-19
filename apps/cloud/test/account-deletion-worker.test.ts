@@ -164,6 +164,8 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-
         if (response) expect(response.status).toBe(503);
         expect(readDeletionIntents(ledger, deployment, 1)).toEqual([{ seq: 1, user_id: owner, provider_tag: providerTag }]);
         await expect(docs(peerToken)).rejects.toThrow();
+        // Refusing HTTP traffic precedes release of the PostgreSQL lock.
+        await relay.stop();
         await expect(relay!.store.usageTotal(owner)).rejects.toThrow();
         relay = undefined; // the failed primary already closed its listener and DB
         expect(outcomes).toEqual([]);

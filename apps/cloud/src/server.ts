@@ -154,7 +154,7 @@ async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness)
   const accountExport = process.env.WEFT_ACCOUNT_EXPORT === "1" && !!secretKey && !!providerIssuer && !!accountOrigin;
   const counters = { requests: 0, rate429: 0, quota507: 0, capacity: 0 };
   const deletionConfig = accountDeletionConfig(process.env);
-  let stopping = false;
+  let stopping: Promise<void> | undefined;
   const previous = mountedSnapshot(process.env.WEFT_PREVIOUS_SQLITE_PATH);
   const store = await CloudStore.open(address, !witness && !process.env.WEFT_DELETION_DEPLOYMENT);
   const serving = await store.sql.reserve();
@@ -609,14 +609,14 @@ async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness)
     } catch { if (!stopping) console.error("weft-cloud: staging cleanup failed"); }
     finally { cleaning = false; }
   }, 60_000).unref();
-  const stop = async () => {
-    if (stopping) return;
-    stopping = true;
+  // An uncertain deletion starts shutdown inside a request. Other callers
+  // must wait for the same listener, serving lock and database pool to close.
+  const stop = () => stopping ??= (async () => {
     clearInterval(cleanup);
     deletion?.stop();
     await server.stop(true);
     await shutdown();
-  };
+  })();
   return { port, store, stop, fetch: request => server.fetch(request) };
 }
 

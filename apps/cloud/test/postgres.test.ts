@@ -55,3 +55,15 @@ test("the relay can initialize, publish and reopen with only database-owner priv
     } finally { await server.stop(); }
   }
 });
+
+test("concurrent relay stops both wait for database shutdown", async () => {
+  await using db = await testDatabase();
+  const { startCloud } = await import("../src/server");
+  const relay = await startCloud({ db: db.url, port: 0, testLocal: true });
+  const first = relay.stop();
+  const second = relay.stop();
+  expect(second).toBe(first);
+  await second;
+  expect((await db.sql`SELECT pg_try_advisory_xact_lock(1877,3) AS ok`)[0].ok).toBe(true);
+  await expect(relay.store.totalUsageBytes()).rejects.toThrow();
+});
