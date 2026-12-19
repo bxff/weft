@@ -57,6 +57,9 @@ function characters(doc: RmDocument, text: string) {
     let visible = 0
     const root = doc.rootTextBlock
     const positions = root ? rootTextCharPositions(root.text) : []
+    if (positions.some(c => c.displayOnly)) {
+        throw new PageTextError(422, 'The page has a split Unicode character that cannot be edited safely.')
+    }
     if (positions.reduce((length, char) => length + Number(!char.deleted), 0) !== points.length) {
         throw new PageTextError(422, 'Weft couldn’t match the text to the native character positions.')
     }

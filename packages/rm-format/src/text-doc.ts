@@ -186,9 +186,31 @@ export function rootTextFormatState(seq: CrdtSequence<string | number>, order: C
     }
 }
 
-export function linearizeRootText(text: Text): TextParagraph[] {
-    const expanded = expandRootTextSequence(text.items.allItems(), undefined, text.items.authors)
+/** Qt paints an isolated UTF-16 unit as U+FFFD. Determine pairs after
+ * native ordering, ignoring nonprinting rows. Never write a replacement
+ * into the expanded sequence or substitute a different clock. */
+export function rootTextView(text: Text) {
+    const rows = text.items.allItems()
+    const expanded = expandRootTextSequence(rows, undefined, text.items.authors)
     const ids = expanded.orderedIds()
+    const isolated = new Set<CrdtId>()
+    if (rows.some(row => typeof row.value === 'string' && /[\ud800-\udfff]/.test(row.value))) {
+        let high: CrdtId | undefined
+        for (const id of ids) {
+            const { deletedLength, value } = expanded.getItem(id)!
+            if (deletedLength || typeof value !== 'string' || !value) continue
+            const low = isSurrogateTail(value)
+            if (high && !low) isolated.add(high)
+            if (!high && low) isolated.add(id)
+            high = /^[\ud800-\udbff]$/.test(value) ? id : undefined
+        }
+        if (high) isolated.add(high)
+    }
+    return { expanded, ids, isolated }
+}
+
+export function linearizeRootText(text: Text): TextParagraph[] {
+    const { expanded, ids, isolated } = rootTextView(text)
     if (ids.length === 0) return []
 
     const styleEntryOf = (id: CrdtId) => text.styles.get(crdtIdKey(id))
@@ -213,7 +235,7 @@ export function linearizeRootText(text: Text): TextParagraph[] {
                 i++
                 continue
             }
-            const v = item.value
+            const v = isolated.has(ids[i]!) ? '\uFFFD' : item.value
             if (typeof v === 'number') {
                 format.advance(item)
                 i++
@@ -222,7 +244,9 @@ export function linearizeRootText(text: Text): TextParagraph[] {
             if (v === '\n') break // next paragraph's anchor
             const { bold, italic } = format
             const last = spans[spans.length - 1]
-            if (last && last.bold === bold && last.italic === italic) {
+            // A formatting marker has no glyph. Paint a whole pair in
+            // the leading unit's style, then resume the current format.
+            if (last && ((last.bold === bold && last.italic === italic) || isSurrogateTail(v))) {
                 last.text += v
             } else {
                 spans.push({ text: v, bold, italic })
@@ -258,13 +282,14 @@ export interface CharPosition {
     /** tombstone: the id survives for ordering (and anchoring!) but renders
      *  nothing; offset is the position it would occupy. */
     deleted?: boolean
+    /** The displayed U+FFFD occupies this clock, but is not a stored character. */
+    displayOnly?: true
 }
 
 export function rootTextCharPositions(text: Text): CharPosition[]
 export function rootTextCharPositions(text: Text, options?: { includeSurrogateTails?: boolean | undefined }): CharPosition[]
 export function rootTextCharPositions(text: Text, { includeSurrogateTails = false } = {}): CharPosition[] {
-    const expanded = expandRootTextSequence(text.items.allItems(), undefined, text.items.authors)
-    const ids = expanded.orderedIds()
+    const { expanded, ids, isolated } = rootTextView(text)
     if (ids.length === 0) return []
     const out: CharPosition[] = []
     let i = 0
@@ -293,7 +318,9 @@ export function rootTextCharPositions(text: Text, { includeSurrogateTails = fals
             if (v === '\n') break
             // Text edits address one scalar. Native handwriting may instead
             // be attached to either UTF-16 clock belonging to that scalar.
-            if (includeSurrogateTails || !isSurrogateTail(v)) {
+            if (isolated.has(ids[i]!)) {
+                out.push({ id: ids[i]!, paragraphIndex, offset, displayOnly: true })
+            } else if (includeSurrogateTails || !isSurrogateTail(v)) {
                 out.push({ id: ids[i]!, paragraphIndex, offset })
             }
             offset += v.length

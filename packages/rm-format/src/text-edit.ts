@@ -3,7 +3,7 @@ import { type CrdtId, crdtId, crdtIdEquals, crdtIdKey, isEndMarker, lww } from '
 import { transfer } from './codec.js'
 import { CrdtSequence, type CrdtSequenceItem, runLength } from './crdt-sequence.js'
 import type { Text } from './scene-items.js'
-import { expandItem, expandRootTextSequence, isSurrogateTail, paragraphStyleWriteExtra, rootTextFormatState } from './text-doc.js'
+import { expandItem, expandRootTextSequence, isSurrogateTail, paragraphStyleWriteExtra, rootTextFormatState, rootTextView } from './text-doc.js'
 import type { RmDocument } from './document.js'
 import { BlockType, storedTextSequence, textActors, usesStoredTextOrder, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
 
@@ -376,8 +376,7 @@ export function planFormatEdits(
     text: Text,
     target: { bold: boolean; italic: boolean }[],
 ): FormatPlan | null {
-    const seq = expandRootTextSequence(text.items.allItems(), undefined, text.items.authors)
-    const ordered = seq.orderedIds()
+    const { expanded: seq, ids: ordered, isolated } = rootTextView(text)
 
     // pass 1: does the current code stream already produce `target`?
     const format = rootTextFormatState(seq, ordered)
@@ -393,7 +392,7 @@ export function planFormatEdits(
             format.advance(item)
             continue
         }
-        if (v === '\n' || isSurrogateTail(v)) continue
+        if (v === '\n' || (isSurrogateTail(v) && !isolated.has(id))) continue
         const want = target[k]
         if (!want) return null // more live chars than target
         if (format.bold !== want.bold || format.italic !== want.italic) mismatch = true
@@ -401,6 +400,7 @@ export function planFormatEdits(
     }
     if (k !== target.length) return null
     if (!mismatch) return { deleteIds: [], inserts: [] }
+    if (isolated.size) return null
 
     // Emit each complete range before allocating IDs for the next style.
     // Its endpoints must have consecutive clocks even when ranges cross.

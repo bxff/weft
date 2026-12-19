@@ -2143,12 +2143,12 @@ export class StudioController {
     /** Ordered live char id keys of the root text — the positional map the
      *  device-text commit diff aligns against the editor string (one entry
      *  per visible code point). */
-    rootTextPositions(): { key: string }[] {
+    rootTextPositions(): { key: string; displayOnly?: true }[] {
         const text = this.session.visibleText
         if (!text) return []
         return rootTextCharPositions(text)
             .filter((c) => !c.deleted)
-            .map((c) => ({ key: crdtIdKey(c.id) }))
+            .map((c) => ({ key: crdtIdKey(c.id), ...(c.displayOnly && { displayOnly: c.displayOnly }) }))
     }
 
     /** Keep the device-text SHAPE in lockstep with the root text: one shape
@@ -2346,8 +2346,16 @@ export class StudioController {
                 if (base ? base.state !== this.textHistory.observe(before) : !!current) {
                     return !base || !isEqual(lines, richTextToLines(base.richText))
                 }
-                const edit = this.planDeviceTextContent(pageText(before), lines, !!current,
-                    () => this.rootTextPositions().map(p => p.key))
+                const original = pageText(before)
+                // A stored U+FFFD is ordinary text. Only a projected
+                // replacement is read-only, even for a formatting edit.
+                const positions = original.includes('\uFFFD') ? this.rootTextPositions() : undefined
+                if (positions?.some(p => p.displayOnly)) {
+                    if (base && isEqual(lines, richTextToLines(base.richText))) return false
+                    throw new PageTextError(422, 'The page has a split Unicode character that cannot be edited safely.')
+                }
+                const edit = this.planDeviceTextContent(original, lines, !!current,
+                    () => (positions ?? this.rootTextPositions()).map(p => p.key))
                 if (edit) stage({ type: 'edit-root-text', ...edit })
             }
             this.stageDeviceFormatting(requireTextLayout(this.session.document), lines, stage)
