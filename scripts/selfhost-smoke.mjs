@@ -43,33 +43,36 @@ try {
     assert.equal(state.protocol, 3)
     assert.equal((await page.request.post(origin + '/api/encrypted/v3/changes', { data: [] })).status(), 401)
 
-    for (let attempt = 0; ; attempt++) {
-        try {
-            const login = await page.goto(origin + '/login')
-            assert.equal(login?.status(), 200, 'Self-host login page')
-            assert.match(login.headers()['content-type'] ?? '', /^text\/html\b/)
-            await page.getByTestId('selfhost-password').fill(password)
-            break
-        } catch (error) {
-            if (error.code === 'ERR_ASSERTION') throw error
-            const failed = (await page.requests()).filter(r => r.failure() || !r.existingResponse()?.ok())
-            const errors = await page.pageErrors()
-            // Chromium can drop the first imports when Docker adds a network interface.
-            const interrupted = failed.some(r => ['document', 'script'].includes(r.resourceType())) &&
-                failed.every(r => new URL(r.url()).origin === origin && r.failure()?.errorText === 'net::ERR_NETWORK_CHANGED')
-            if (!attempt && interrupted && errors.every(e =>
-                e.message.startsWith('Failed to fetch dynamically imported module: ' + origin + '/_app/'))) {
-                await page.close()
-                page = await context.newPage()
-                continue
+    async function loginForm(context, page) {
+        for (let attempt = 0; ; attempt++) {
+            try {
+                const login = await page.goto(origin + '/login')
+                assert.equal(login?.status(), 200, 'Self-host login page')
+                assert.match(login.headers()['content-type'] ?? '', /^text\/html\b/)
+                await page.getByTestId('selfhost-password').fill(password)
+                return page
+            } catch (error) {
+                if (error.code === 'ERR_ASSERTION') throw error
+                const failed = (await page.requests()).filter(r => r.failure() || !r.existingResponse()?.ok())
+                const errors = await page.pageErrors()
+                // Chromium can drop the first imports when Docker adds a network interface.
+                const interrupted = failed.some(r => ['document', 'script'].includes(r.resourceType())) &&
+                    failed.every(r => new URL(r.url()).origin === origin && r.failure()?.errorText === 'net::ERR_NETWORK_CHANGED')
+                if (!attempt && interrupted && errors.every(e =>
+                    e.message.startsWith('Failed to fetch dynamically imported module: ' + origin + '/_app/'))) {
+                    await page.close()
+                    page = await context.newPage()
+                    continue
+                }
+                console.error('Login form unavailable at', new URL(page.url()).pathname, 'attempt', attempt + 1, 'JS errors', errors.length)
+                for (const r of failed) {
+                    console.error(r.resourceType(), new URL(r.url()).pathname, r.existingResponse()?.status() ?? '-', r.failure()?.errorText ?? '')
+                }
+                throw error
             }
-            console.error('Login form unavailable at', new URL(page.url()).pathname, 'attempt', attempt + 1, 'JS errors', errors.length)
-            for (const r of failed) {
-                console.error(r.resourceType(), new URL(r.url()).pathname, r.existingResponse()?.status() ?? '-', r.failure()?.errorText ?? '')
-            }
-            throw error
         }
     }
+    page = await loginForm(context, page)
     await page.getByTestId('selfhost-login').click()
     await page.waitForURL(origin + '/library')
     const button = name => page.getByRole('button', { name, exact: true })
@@ -173,9 +176,8 @@ try {
     await context.setOffline(false)
     await button('Sync').click()
     await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible({ timeout: 20_000 })
-    const fresh = await (await sessionContext()).newPage()
-    await fresh.goto(origin + '/login')
-    await fresh.getByTestId('selfhost-password').fill(password)
+    const freshContext = await sessionContext()
+    const fresh = await loginForm(freshContext, await freshContext.newPage())
     await fresh.getByTestId('selfhost-login').click()
     await fresh.waitForURL(origin + '/library')
     await fresh.getByRole('button', { name: 'Use a recovery code' }).click()

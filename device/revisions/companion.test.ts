@@ -513,7 +513,10 @@ test('Free keeps a deferred notebook on the tablet and returns it alongside veri
             expect((await query(scope)).get(scope)).toBe('requested')
         }
         tablet.start()
-        await tablet.until('all requested histories restored', async () => !(await query()).size)
+        // The first survey accepts the requests. The next one checks the
+        // proof, which can still be busy during repair. Allow a missed
+        // ten-second survey without restarting the tablet or requesting again.
+        await tablet.until('all requested histories restored', async () => !(await query()).size, 40_000)
         for (const book of [prior, cold]) {
             const versions = await book.pull()
             expect(versions).toContain(listing(book === prior ? document : deferred)!.revision)
