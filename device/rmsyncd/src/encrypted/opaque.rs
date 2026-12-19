@@ -49,24 +49,36 @@ fn name<'a>(root: &Path, path: &'a Path) -> io::Result<&'a str> {
 
 // Keep the name in the directory cache. Its payload can change in place
 // without changing the directory generation.
-pub(super) fn local_metadata(root: &Path, doc: &str, path: &Path) -> io::Result<bool> {
-    use weft_revisions::catalogue::{local_payload, MAX_LOCAL_METADATA_BYTES};
-    if name(root, path)?.strip_suffix(".local") != Some(doc) || !uuid(doc) {
+pub(super) fn local_metadata(
+    root: &Path,
+    doc: &str,
+    path: &Path,
+    has_epub: bool,
+) -> io::Result<bool> {
+    use weft_revisions::catalogue::{
+        epub_index, local_payload, MAX_EPUB_INDEX_BYTES, MAX_LOCAL_METADATA_BYTES,
+    };
+    if !uuid(doc) {
         return Ok(false);
     }
+    let (limit, recognized): (_, fn(&[u8]) -> bool) = match name(root, path)?.strip_prefix(doc) {
+        Some(".local") => (MAX_LOCAL_METADATA_BYTES, local_payload),
+        Some(".epubindex") if has_epub => (MAX_EPUB_INDEX_BYTES, epub_index),
+        _ => return Ok(false),
+    };
     let meta = path.symlink_metadata()?;
-    if !meta.is_file() || meta.len() > MAX_LOCAL_METADATA_BYTES {
+    if !meta.is_file() || meta.len() > limit {
         return Ok(false);
     }
     let stamp = FileStamp::from_metadata(&meta).ok_or_else(invalid)?;
     let file = regular_file(
         &directory(root)?,
         path.file_name().ok_or_else(invalid)?,
-        MAX_LOCAL_METADATA_BYTES,
+        limit,
     )?;
-    Ok(local_payload(&crate::store::read_stable(
+    Ok(recognized(&crate::store::read_stable(
         &file,
-        MAX_LOCAL_METADATA_BYTES,
+        limit,
         Some(&stamp),
     )?))
 }

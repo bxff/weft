@@ -1060,6 +1060,7 @@ impl Log {
         if !crate::catalogue::uuid(doc) {
             return markers;
         }
+        let has_epub = matches!(self.view("epub", None), Ok(Cached::File(_)));
         for candidate in crate::catalogue::local_keys(doc) {
             let Some((key, path)) = self.paths.get_key_value(&candidate) else {
                 continue;
@@ -1077,7 +1078,12 @@ impl Log {
                 });
             markers.insert(
                 key.as_str(),
-                crate::catalogue::local_markers(key, doc, prefix.into_iter().chain(entries)),
+                crate::catalogue::local_markers(
+                    key,
+                    doc,
+                    has_epub,
+                    prefix.into_iter().chain(entries),
+                ),
             );
         }
         markers

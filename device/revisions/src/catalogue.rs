@@ -92,8 +92,64 @@ fn archived_lock(bytes: &[u8]) -> bool {
         && uuid(boot)
 }
 
-pub(crate) fn local_keys(doc: &str) -> [String; 2] {
-    ["local", "lock"].map(|ext| {
+// A derived EPUB layout index, written with QDataStream. Version 2
+// inserts a QSizeF before the three scale values. Check both tables
+// through EOF. A magic string alone cannot identify a disposable index.
+// The entire envelope must fit in an inline file (strictly under 32 KiB).
+pub const MAX_EPUB_INDEX_BYTES: u64 = (32 << 10) - 1 - 37 - 46;
+
+pub fn epub_index(bytes: &[u8]) -> bool {
+    fn word(input: &mut &[u8]) -> Option<u32> {
+        let (head, tail) = input.split_first_chunk()?;
+        *input = tail;
+        Some(u32::from_be_bytes(*head))
+    }
+    fn string(input: &mut &[u8]) -> Option<()> {
+        let size = word(input)?;
+        if size == u32::MAX {
+            return Some(()); // Qt null string
+        }
+        let (text, tail) = input.split_at_checked(size as usize)?;
+        let units = text.chunks_exact(2);
+        if !units.remainder().is_empty()
+            || char::decode_utf16(units.map(|u| u16::from_be_bytes([u[0], u[1]])))
+                .any(|ch| ch.is_err())
+        {
+            return None;
+        }
+        *input = tail;
+        Some(())
+    }
+    fn parse(mut input: &[u8]) -> Option<()> {
+        input = input.strip_prefix(b"\x00\x00\x00\x1a\0r\0M\0 \0e\0p\0u\0b\0 \0i\0n\0d\0e\0x")?;
+        let fields = match word(&mut input)? {
+            1 => 3,
+            2 => 5,
+            _ => return None,
+        };
+        for _ in 0..fields {
+            let (number, rest) = input.split_first_chunk()?;
+            f64::from_be_bytes(*number).is_finite().then_some(())?;
+            input = rest;
+        }
+        i32::try_from(word(&mut input)?).ok()?;
+        string(&mut input)?;
+        for _ in 0..word(&mut input)? {
+            string(&mut input)?;
+            string(&mut input)?;
+            input = input.get(8..)?;
+        }
+        for _ in 0..word(&mut input)? {
+            string(&mut input)?;
+            input = input.get(16..)?;
+        }
+        input.is_empty().then_some(())
+    }
+    bytes.len() as u64 <= MAX_EPUB_INDEX_BYTES && parse(bytes).is_some()
+}
+
+pub(crate) fn local_keys(doc: &str) -> [String; 4] {
+    ["local", "lock", "dirty", "epubindex"].map(|ext| {
         format!(
             "native/{}",
             crate::Vault::id(format!("{doc}.{ext}").as_bytes())
@@ -103,13 +159,13 @@ pub(crate) fn local_keys(doc: &str) -> [String; 2] {
 
 /// Verify the path, document, payload and original envelope. Signed
 /// assignments stay intact even when the marker is local to one tablet.
-pub fn local_metadata(key: &str, bytes: &[u8], doc: &str) -> bool {
+pub fn local_metadata(key: &str, bytes: &[u8], doc: &str, has_epub: bool) -> bool {
     use sha2::{Digest, Sha256};
     let Some((header, rest)) = bytes.split_first_chunk::<37>() else {
         return false;
     };
     let length = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
-    if header[0] != 1 || !matches!(length, 41 | 42) || !uuid(doc) {
+    if header[0] != 1 || !matches!(length, 41 | 42 | 46) || !uuid(doc) {
         return false;
     }
     let Some((path, payload)) = rest.split_at_checked(length) else {
@@ -118,6 +174,8 @@ pub fn local_metadata(key: &str, bytes: &[u8], doc: &str) -> bool {
     let recognized = match path.strip_prefix(doc.as_bytes()) {
         Some(b".local") => local_payload(payload),
         Some(b".lock") => archived_lock(payload),
+        Some(b".dirty") => payload.is_empty(),
+        Some(b".epubindex") => has_epub && epub_index(payload),
         _ => false,
     };
     recognized
@@ -130,11 +188,12 @@ pub fn local_metadata(key: &str, bytes: &[u8], doc: &str) -> bool {
 pub(crate) fn local_markers<'a>(
     key: &str,
     doc: &str,
+    has_epub: bool,
     entries: impl Iterator<Item = Option<&'a [u8]>>,
 ) -> bool {
     let mut entries = entries.peekable();
     entries.peek().is_some()
-        && entries.all(|bytes| bytes.is_some_and(|b| local_metadata(key, b, doc)))
+        && entries.all(|bytes| bytes.is_some_and(|b| local_metadata(key, b, doc, has_epub)))
 }
 
 pub fn uuid(value: &str) -> bool {
@@ -2601,9 +2660,9 @@ fn local_format_marker_must_match_the_original_name_and_payload() {
     envelope.extend(Sha256::digest(payload));
     envelope.extend(path.as_bytes());
     envelope.extend(payload);
-    assert!(local_metadata(&key, &envelope, doc));
+    assert!(local_metadata(&key, &envelope, doc, false));
     let marker = Some(envelope.as_slice());
-    let classify = |rows: &[Option<&[u8]>]| local_markers(&key, doc, rows.iter().copied());
+    let classify = |rows: &[Option<&[u8]>]| local_markers(&key, doc, false, rows.iter().copied());
     assert!(classify(&[marker, marker]));
     assert!(!classify(&[]));
     assert!(!classify(&[None, marker]));
@@ -2617,12 +2676,18 @@ fn local_format_marker_must_match_the_original_name_and_payload() {
     assert!(!local_metadata(
         &key,
         &envelope,
-        "bb5326fc-9649-42c4-91e4-8b54fa1ba135"
+        "bb5326fc-9649-42c4-91e4-8b54fa1ba135",
+        false
     ));
-    assert!(!local_metadata("native/not-the-path", &envelope, doc));
+    assert!(!local_metadata(
+        "native/not-the-path",
+        &envelope,
+        doc,
+        false
+    ));
     for offset in [0, 1, 5, 37, 80] {
         envelope[offset] ^= 1;
-        assert!(!local_metadata(&key, &envelope, doc));
+        assert!(!local_metadata(&key, &envelope, doc, false));
         envelope[offset] ^= 1;
     }
     for bad in [
@@ -2649,8 +2714,13 @@ fn archived_lock_is_scoped_to_the_tablet_process_and_document() {
         envelope.extend(Sha256::digest(payload.as_bytes()));
         envelope.extend(path.as_bytes());
         envelope.extend(payload.as_bytes());
-        local_metadata(&key, &envelope, doc)
+        local_metadata(&key, &envelope, doc, false)
     };
+    let dirty = format!("{doc}.dirty");
+    assert!(classify(&dirty, ""));
+    assert!(!classify(&dirty, "pending"));
+    assert!(!classify(&format!("{doc}/{dirty}"), ""));
+    assert!(!classify(&dirty.replace("ab53", "ab54"), ""));
     let name = format!("{doc}.lock");
     assert!(classify(&name, body));
     for path in [
@@ -2671,5 +2741,40 @@ fn archived_lock_is_scoped_to_the_tablet_process_and_document() {
         body.trim_end().to_string(),
     ] {
         assert!(!classify(&name, &payload));
+    }
+}
+
+#[test]
+fn epub_index_checks_both_qt_layouts_and_the_owning_book() {
+    use sha2::{Digest, Sha256};
+    let doc = "ab5326fc-9649-42c4-91e4-8b54fa1ba135";
+    let name = format!("{doc}.epubindex");
+    let key = format!("native/{}", crate::Vault::id(name.as_bytes()));
+    for version in [1_u32, 2] {
+        let mut body = 26_u32.to_be_bytes().to_vec();
+        body.extend("rM epub index".encode_utf16().flat_map(u16::to_be_bytes));
+        body.extend(version.to_be_bytes());
+        for _ in 0..if version == 1 { 3 } else { 5 } {
+            body.extend(1_f64.to_be_bytes());
+        }
+        // Page count, layout name, one fragment and one outline item.
+        for word in [1u32, u32::MAX, 1, 0, 0, 0, 1, 1, 0, 0, 1, 2, 3] {
+            body.extend(word.to_be_bytes());
+        }
+        let mut raw = vec![1];
+        raw.extend((name.len() as u32).to_le_bytes());
+        raw.extend(Sha256::digest(&body));
+        raw.extend(name.as_bytes());
+        raw.extend(&body);
+        assert!(local_metadata(&key, &raw, doc, true));
+        assert!(!local_metadata(&key, &raw, doc, false));
+        for end in 0..body.len() {
+            assert!(!epub_index(&body[..end]));
+        }
+        body.push(0);
+        assert!(!epub_index(&body));
+        body.pop();
+        body[33] = 3;
+        assert!(!epub_index(&body));
     }
 }
