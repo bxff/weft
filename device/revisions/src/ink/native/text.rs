@@ -941,20 +941,34 @@ impl<'a> Text<'a> {
             .copied()
             .collect::<Vec<_>>();
         let mut next = END;
+        // Bind a replacement to its original deleted run even if a peer
+        // retained the preceding characters. Count UTF-16 positions across
+        // the entire target so a partial restore uses the same identities.
         for run in order.iter_mut().rev() {
-            if retained.contains(&run.links.id) {
-                next = run.links.id;
-            } else {
+            if !retained.contains(&run.links.id) {
+                if restore.anchored {
+                    let erased = live.0.get(&run.links.id)?;
+                    require(erased.links.deleted > 0 && erased.len == run.len)?;
+                }
                 run.links.right = next;
+            }
+            if restore.anchored || retained.contains(&run.links.id) {
+                next = run.links.id;
             }
         }
         let mut prev = END;
         for mut run in order {
             if !retained.contains(&run.links.id) {
                 let id = restore.allocate(run.links.id, run.len)?;
+                run.links.left = if restore.anchored {
+                    (run.links.id.0, run.end() - 1)
+                } else {
+                    prev
+                };
                 run.links.id = id;
-                run.links.left = prev;
                 require(live.0.insert(id, run).is_none())?;
+            } else if restore.anchored {
+                restore.skip_text(run.len)?;
             }
             prev = (run.links.id.0, run.end() - 1);
         }
@@ -983,6 +997,23 @@ impl<'a> Text<'a> {
             }
         }
         out.runs = live;
-        Self::join(vec![out], table, &mut observed)?
+        let joined = Self::join(vec![out], table, &mut observed)??;
+        if restore.anchored {
+            let actual = joined
+                .runs
+                .0
+                .values()
+                .filter(|r| r.links.deleted == 0)
+                .flat_map(|r| r.chars())
+                .map(|(link, ch)| (link.id, ch));
+            let wanted = desired
+                .0
+                .values()
+                .filter(|r| r.links.deleted == 0)
+                .flat_map(|r| r.chars())
+                .map(|(link, ch)| (restore.map(link.id), ch));
+            require(actual.eq(wanted))?;
+        }
+        Some(joined)
     }
 }

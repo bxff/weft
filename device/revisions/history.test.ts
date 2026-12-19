@@ -55,6 +55,28 @@ test('equivalent restores share native record IDs even when one copy saw an unre
     }
     const marks = async (s: Stream) => (await read(s)).blocks.flatMap(block =>
         block.type === 'sceneLineItem' && block.line ? [block.line.points[0]!.x] : [])
+    for (const [prefix, value] of [['A','AB'], ['X🌱','X🌱Z'], ['Z','Z🌱B']] as const) {
+        const a = open(), b = open()
+        try {
+            const original = await put(a,[['content',sheet()],[ink,blank(p)],[q+'/ink',blank(q)]])
+            const first = await put(a,[[ink,annotated(p,prefix)]])
+            const doc = parseTextPage((await a.read(a.version(),ink))!)
+            editPageText(await read(a),doc,value,crypto.randomUUID())
+            const target = await put(a,[[ink,doc.serialize()]])
+            const gone = restore(a,first)
+            for (const save of [original,first,target,gone]) accept(b,save)
+            const blanked = restore(a,original)
+            const x = restore(a,target), y = restore(b,target)
+            accept(a,y)
+            for (const save of [x,blanked,x]) accept(b,save)
+            for (const s of [a,b]) {
+                expect(pageText(await read(s))).toBe(value)
+                expect(s.log.pending()).toHaveLength(0)
+                expect(s.log.separate()).toHaveLength(0)
+            }
+            expect(a.log.state_hash()).toBe(b.log.state_hash())
+        } finally { a.close(); b.close() }
+    }
     for (const textFirst of [false,true]) {
         const a = open(), b = open()
         try {

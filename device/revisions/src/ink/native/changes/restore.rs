@@ -6,7 +6,7 @@ pub(in crate::ink::native) struct Restore {
     author: Slot,
     clock: u64,
     records: Option<Key>,
-    anchored: bool,
+    pub(in crate::ink::native) anchored: bool,
     pub(in crate::ink::native) imported: bool,
     pub(super) remapped: BTreeMap<Key, Key>,
 }
@@ -33,6 +33,12 @@ impl Restore {
             require(self.remapped.insert(prior, new).is_none())?;
         }
         Some(id)
+    }
+
+    pub(in crate::ink::native) fn skip_text(&mut self, len: u64) -> Option<()> {
+        let (_, clock) = self.records.as_mut()?;
+        *clock = clock.checked_add(len)?;
+        require(*clock < LIMIT)
     }
 
     pub(in crate::ink::native) fn map(&self, id: Key) -> Key {
@@ -276,17 +282,10 @@ pub(crate) fn recorded_restore(
         marks.insert((uuid(name), clock));
     }
     drop(target);
-    let mut text = Sha256::new()
-        .chain_update(b"weft/restore-records/3")
+    let text = Sha256::new()
+        .chain_update(b"weft/restore-text/3")
         .chain_update(source);
-    let mut count = 0;
-    for ((writer, clock), _) in &order {
-        if !marks.contains(&(*writer, *clock)) {
-            text.update(writer);
-            text.update(clock.to_be_bytes());
-            count += 1;
-        }
-    }
+    let count = order.iter().filter(|(key, _)| !marks.contains(key)).count();
     let strokes = fresh(&strokes)?;
     let records = if count > 0 {
         fresh(&text.finalize())?
@@ -299,7 +298,7 @@ pub(crate) fn recorded_restore(
         author,
         0,
         mode,
-        Some((records, (count < order.len()).then_some(strokes))),
+        Some((records, Some(strokes))),
     )
     .or_else(|| {
         restore(
