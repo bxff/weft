@@ -159,7 +159,8 @@ export interface Image {
     readonly kind: 'image'
     /** 16-byte asset uuid exactly as stored (LE); see `imageAssetUuid()`. */
     uuid: LwwValue<Uint8Array>
-    /** Wire field 2 (rmscene calls it move_id). */
+    /** Placement stamp (field 2). Use imageMoveOrigin on the block's
+     * extraValueData for the first placement link (field 5). */
     timestamp: CrdtId
     /** (x, y, u, v) per vertex. Use imageCorners for texture order. */
     vertices: number[]

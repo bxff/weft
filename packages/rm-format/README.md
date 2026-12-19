@@ -33,6 +33,12 @@ The default reader follows the Paper Pro 3.29 block version limits. Use `{ reade
 
 The scene tree resolves competing placements of the same moved stroke or image. When several native text records describe one column, `page.rootTextBlock` and `page.tree().rootText` show the assembled column. Use `insertText`, `deleteText`, `insertFormatCode` or `setParagraphStyle` to save a text change. This consolidates the column while keeping its native character IDs. Reading and drawing leave the physical text records in `page.blocks` intact. If their ranges or origins cannot be reconciled, requesting the column throws and the original blocks remain available.
 
+## Image placements
+
+Use `imageCorners(image.vertices, image.indices)` before editing a photo. The four returned indices identify the top left, top right, bottom right and bottom left texture corners, even when the image is rotated or reflected. A `null` result means the placement falls outside the editable Paper Pro 3.29 rectangle format. Preserve the original blocks and asset. Fractional texture coordinates can make a photo disappear on the tablet. Crop the bitmap before adding it.
+
+A drag keeps the first placement ID. Read it with `imageMoveOrigin(block.extraValueData)`, falling back to `block.itemId` for the first drag. Use `withImageMoveOrigin(block.extraValueData, firstId)` on the replacement. A duplicate starts a separate lineage. Pass `null` instead of `firstId` to remove the link and preserve later fields.
+
 ## Older notebooks
 
 Versions 3–5 need a conversion author. Use the source page dimensions when converting handwriting on a PDF. The default canvas measures 1404 × 1872, or 1872 × 1404 with `landscape: true`.

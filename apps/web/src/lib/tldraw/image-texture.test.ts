@@ -133,3 +133,22 @@ test('native display marks reject local unlock, erase and crop while remote reco
     release()
     expect(handlers).toEqual({})
 })
+
+test('the display guard keeps photos with missing stamp or origin authors read-only', () => {
+    const controller = Object.create(StudioController.prototype)
+    const stamp = { part1: 1, part2: 2 }
+    const absent = { part1: 3, part2: 4 }
+    const locked = (timestamp: typeof stamp, extraValueData = new Uint8Array()) => {
+        controller.nativeColors({
+            authorTable: () => new Map([[1, 'author']]),
+            blocks: [{ type: 'sceneImageItem', itemId: stamp, version: { current: 2 },
+                image: { uuid: { timestamp }, timestamp }, extraValueData, extraData: new Uint8Array() }],
+        })
+        return controller.paintColors.opaqueImages.has('1:2')
+    }
+    expect(locked(stamp)).toBe(false)
+    expect(locked(stamp, Uint8Array.of(0x5f, 1, 5))).toBe(false)
+    expect(locked(absent, Uint8Array.of(0x5f, 1, 5))).toBe(true)
+    expect(locked(stamp, Uint8Array.of(0x5f, 3, 4))).toBe(true)
+    expect(locked(stamp, Uint8Array.of(0x5f, 1, 5, 0x61, 1))).toBe(true)
+})

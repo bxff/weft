@@ -71,6 +71,7 @@ import {
     type GlyphRange,
     type SceneItem,
     type Image,
+    imageMoveOrigin,
     withImageMoveOrigin,
     type Text,
 } from '@weft/rm-format'
@@ -1085,12 +1086,17 @@ export class StudioController {
             const opaqueImages = new Set<string>()
             const resolver = new RefResolver(document)
             for (const b of document.blocks) {
-                // Undo cannot recover unknown inner fields from a tombstone.
-                // Keep these placements visible without allowing a local edit.
-                if (b.type === 'sceneImageItem' && b.image &&
-                    (b.headerExtension?.length || b.extraData.length || b.version.current > 2 ||
-                        b.extraValueData.length && withImageMoveOrigin(b.extraValueData, null).length)) {
-                    opaqueImages.add(crdtIdKey(b.itemId))
+                if (b.type === 'sceneImageItem' && b.image) {
+                    // Undo cannot recover unknown inner fields from a tombstone.
+                    // Some older photos also have two unbound stamps. A new
+                    // placement stamp would leave just one of them unbound.
+                    const origin = imageMoveOrigin(b.extraValueData)
+                    const missing = [b.image.uuid.timestamp, b.image.timestamp, origin].some(id =>
+                        id && id.part1 !== 0 && !resolver.toRef(id))
+                    if (missing || b.headerExtension?.length || b.extraData.length || b.version.current > 2 ||
+                        b.extraValueData.length && withImageMoveOrigin(b.extraValueData, null).length) {
+                        opaqueImages.add(crdtIdKey(b.itemId))
+                    }
                 }
                 if (!(b.type === 'sceneLineItem' && b.line || b.type === 'sceneGlyphItem' && b.glyph)) continue
                 if (!b.extraValueData.length) continue

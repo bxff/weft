@@ -26,6 +26,7 @@ import {
     type SceneImageItemBlock,
     type SceneLineItemBlock,
     type SceneGroupItemBlock,
+    type SceneGlyphItemBlock,
     type RmBlock,
     tombstoneItem,
 } from '@weft/rm-format'
@@ -299,7 +300,8 @@ class EditItems {
 // Adjacent strokes can then move independently, even if a tablet rewrites
 // the file in author order. Only use a scene edge with direct origin proof.
 function paintOrder(doc: RmDocument) {
-    type Origin = PaintItem | SceneGroupItemBlock
+    // PDF text highlights are fixed neighbors for moves and Undo.
+    type Origin = PaintItem | SceneGroupItemBlock | SceneGlyphItemBlock
     const ends = new Map<string, CrdtId>()
     const slots = new Map<string, Origin | null>()
     const after = new Set<string>()
@@ -318,7 +320,8 @@ function paintOrder(doc: RmDocument) {
                 rank.set(id, prior)
                 if (!block.deletedLength) counts.set(parent, prior + 1)
                 if (block.type === 'sceneTombstoneItem' && block.deletedLength) continue
-                const paint = block.type === 'sceneLineItem' || block.type === 'sceneImageItem'
+                const paint = block.type === 'sceneLineItem' || block.type === 'sceneImageItem' ||
+                    block.type === 'sceneGlyphItem'
                 const group = block.type === 'sceneGroupItem' && block.nodeId !== null && !block.deletedLength
                 items.set(id, (paint || group) && !items.has(id) ? block : null)
             }
