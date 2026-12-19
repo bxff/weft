@@ -44,6 +44,38 @@ fn old_pages_keep_records_and_stable_hashes() {
     }
 }
 
+#[test]
+fn layer_ids_inside_live_text_are_scoped_to_display() {
+    let page = read(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/ferrari-text-sizes-numbered.rm"
+    )));
+    let text = page.text.as_ref().unwrap();
+    let interior = |live| {
+        text.spans()
+            .find(|&(id, end)| id.0 != 0 && end > id.1 + 1 && text.live_string(id) == live)
+            .unwrap()
+            .0
+    };
+    let start = interior(true);
+    let at = (start.0, start.1 + 1);
+    let deleted = interior(false);
+    let valid = |layer, usage| {
+        check_ranges(Ranges::new(), Some(text), [layer].into_iter(), usage).is_some()
+    };
+    assert!(valid(at, RangeUse::Display));
+    assert!(!valid(at, RangeUse::Identity));
+    assert!(!valid(start, RangeUse::Display));
+    assert!(!valid((deleted.0, deleted.1 + 1), RangeUse::Display));
+    assert!(check_ranges(
+        Ranges::from([(at, at.1 + 1)]),
+        Some(text),
+        std::iter::empty(),
+        RangeUse::Display
+    )
+    .is_none());
+}
+
 fn round_trip<T: serde::Serialize + serde::de::DeserializeOwned + Eq + std::fmt::Debug>(
     value: &T,
 ) -> T {

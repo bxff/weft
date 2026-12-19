@@ -1635,25 +1635,53 @@ impl<'a> Page<'a> {
         Some(spans)
     }
 
-    fn distinct(&self, mut spans: Ranges) -> Option<()> {
-        for &id in self.layers.keys().chain(
+    fn distinct(&self, spans: Ranges) -> Option<()> {
+        self.check_ranges(spans, RangeUse::Identity)
+    }
+
+    fn check_ranges(&self, spans: Ranges, usage: RangeUse) -> Option<()> {
+        let layers = self.layers.keys().chain(
             self.trees
                 .keys()
                 .filter(|id| !self.layers.contains_key(*id)),
-        ) {
-            if id.0 != 0 {
-                require(spans.insert(id, id.1 + 1).is_none())?
-            }
-        }
-        if let Some(text) = &self.text {
-            for (id, end) in text.spans() {
-                if id.0 != 0 {
-                    require(spans.insert(id, end).is_none())?
-                }
-            }
-        }
-        disjoint(&spans)
+        );
+        check_ranges(spans, self.text.as_ref(), layers.copied(), usage)
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RangeUse {
+    Identity,
+    Display,
+}
+
+// The 3.29 reader indexes layer nodes separately from the text sequence.
+// A layer clock inside a live string is unambiguous for display, but not
+// for a restore or publication that puts all IDs in one lookup table.
+fn check_ranges(
+    mut spans: Ranges,
+    text: Option<&Text>,
+    layers: impl Iterator<Item = Key>,
+    usage: RangeUse,
+) -> Option<()> {
+    if let Some(text) = text {
+        for (id, end) in text.spans() {
+            if id.0 != 0 {
+                require(spans.insert(id, end).is_none())?
+            }
+        }
+    }
+    for id in layers.filter(|id| id.0 != 0) {
+        if usage == RangeUse::Display
+            && text.is_some_and(|t| {
+                covering(&spans, id).is_some_and(|start| start != id && t.live_string(start))
+            })
+        {
+            continue;
+        }
+        require(spans.insert(id, id.1 + 1).is_none())?
+    }
+    disjoint(&spans)
 }
 
 #[derive(Clone, Copy, PartialEq)]

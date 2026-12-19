@@ -257,7 +257,7 @@ impl<'a> Context<'a> {
         (authors.data, migration.data)
     }
 
-    fn emit(self, mut page: Page<'a>, table: &Table) -> Option<Vec<u8>> {
+    fn emit(self, mut page: Page<'a>, table: &Table, usage: RangeUse) -> Option<Vec<u8>> {
         let (authors, migration) = self.prefix(table);
         let mut order = vec![Record::Raw(&authors)];
         if !migration.is_empty() {
@@ -322,13 +322,13 @@ impl<'a> Context<'a> {
             order: output,
             ..page
         };
-        scene.valid_ranges()?;
+        scene.valid_ranges(usage)?;
         scene.attached(scene.layers.keys().copied())?;
         scene.write(table, table, 0)
     }
 }
 
-pub(super) fn join(sources: &[Source]) -> Option<Records> {
+pub(super) fn join(sources: &[Source], usage: RangeUse) -> Option<Records> {
     let winner = sources
         .iter()
         .map(|s| s.migration)
@@ -451,6 +451,6 @@ pub(super) fn join(sources: &[Source]) -> Option<Records> {
             .is_some_and(|i| i.value != Value::Empty)
     });
     result.verify_placements()?;
-    let bytes = context.emit(result, &table)?;
+    let bytes = context.emit(result, &table, usage)?;
     Some(Records { bytes, evidence })
 }

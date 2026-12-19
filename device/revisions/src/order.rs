@@ -36,6 +36,7 @@ struct Node {
     item: Item,
     next: usize,
     seen: usize,
+    right_before_left: bool,
 }
 
 struct List {
@@ -97,6 +98,7 @@ impl List {
             item,
             next: END,
             seen: END,
+            right_before_left: self.nodes[i].right_before_left,
         });
         self.link(i, suffix)?;
         Ok(suffix)
@@ -115,7 +117,12 @@ impl List {
         false
     }
 
-    fn integrate(&mut self, i: usize, previous: usize) -> Result<(), &'static str> {
+    fn integrate(
+        &mut self,
+        i: usize,
+        previous: usize,
+        native_text: bool,
+    ) -> Result<(), &'static str> {
         let item = self.nodes[i].item;
         let left = self.find(item.left);
         let mut right = self.find(item.right);
@@ -142,6 +149,21 @@ impl List {
             {
                 return self.link(previous, i);
             }
+        }
+
+        // The 3.29 text reader looks for the right origin only FORWARD
+        // from the resolved left (C9F1C8 -> C9B1D0). A distinct older
+        // run before that left is out of range. Keep the original edge
+        // for later sibling comparisons and serialization.
+        if native_text
+            && left != END
+            && right != END
+            && item.left.is_some_and(|id| id.1 > 0 && id.1 < item.id.1)
+            && item.right.is_some_and(|id| id.1 > 0 && id.1 < item.id.1)
+            && !self.before(cursor, right)
+        {
+            self.nodes[i].right_before_left = true;
+            right = END;
         }
 
         // At the start the first item also acts as the comparison anchor.
@@ -190,7 +212,7 @@ impl List {
             let left = self.find(node.item.left);
             let right = self.find(node.item.right);
             if (left != END && self.nodes[left].seen >= node.seen)
-                || (right != END && self.nodes[right].seen <= node.seen)
+                || (right != END && !node.right_before_left && self.nodes[right].seen <= node.seen)
             {
                 return Err("Cyclic CRDT sequence origins");
             }
@@ -203,6 +225,7 @@ fn integrate(
     items: Vec<Item>,
     order: &mut [usize],
     stored: &[usize],
+    native_text: bool,
 ) -> Result<List, &'static str> {
     let mut list = List {
         head: END,
@@ -212,6 +235,7 @@ fn integrate(
                 item,
                 next: END,
                 seen: END,
+                right_before_left: false,
             })
             .collect(),
         starts: BTreeMap::new(),
@@ -244,7 +268,7 @@ fn integrate(
         }
         let mut previous = END;
         for &i in group.iter() {
-            list.integrate(i, previous)?;
+            list.integrate(i, previous, native_text)?;
             previous = i;
         }
     }
@@ -256,9 +280,10 @@ fn replay(
     order: &mut [usize],
     expanded: Option<&BTreeMap<Id, usize>>,
     strict: bool,
+    native_text: bool,
 ) -> Result<Vec<usize>, &'static str> {
     let count = items.len();
-    let mut list = integrate(items, order, &[])?;
+    let mut list = integrate(items, order, &[], native_text)?;
     let mut out = Vec::with_capacity(count);
     let mut cursor = list.head;
     let mut position = 0;
@@ -289,6 +314,14 @@ fn replay(
 /// strictly older origins. Replay by clock then mapped UUID so a divergent
 /// native arrival order cannot change the result after sync or reopening.
 pub fn sequence(source: &[Item], reject_cycles: bool) -> Result<Vec<usize>, &'static str> {
+    sequence_with_bounds(source, reject_cycles, false)
+}
+
+fn sequence_with_bounds(
+    source: &[Item],
+    reject_cycles: bool,
+    native_text: bool,
+) -> Result<Vec<usize>, &'static str> {
     let mut items = source.to_vec();
     let mut chronological: Vec<_> = (0..items.len()).collect();
     chronological.sort_unstable_by_key(|&i| (items[i].id.1, items[i].id.0));
@@ -311,9 +344,15 @@ pub fn sequence(source: &[Item], reject_cycles: bool) -> Result<Vec<usize>, &'st
         if chronological.iter().any(|&i| forward(&items[i])) {
             return projected_order(source, &by_id, reject_cycles);
         }
-        return replay(items, &mut chronological, Some(&by_id), reject_cycles);
+        return replay(
+            items,
+            &mut chronological,
+            Some(&by_id),
+            reject_cycles,
+            native_text,
+        );
     }
-    replay(items, &mut chronological, None, reject_cycles)
+    replay(items, &mut chronological, None, reject_cycles, native_text)
 }
 
 fn forward(item: &Item) -> bool {
@@ -369,6 +408,20 @@ pub struct Run {
 /// operations. The result includes all parts of a split run, including
 /// erased portions, without enumerating its clocks.
 pub fn sequence_runs(source: &[Item], stored: &[usize]) -> Result<Vec<Run>, &'static str> {
+    ordered_runs(source, stored, false)
+}
+
+/// Chronological native text uses a directional right lookup. A witnessed
+/// snapshot or an unverified combination of repeated roots stays strict.
+pub fn native_text_runs(source: &[Item], stored: &[usize]) -> Result<Vec<Run>, &'static str> {
+    ordered_runs(source, stored, stored.is_empty())
+}
+
+fn ordered_runs(
+    source: &[Item],
+    stored: &[usize],
+    native_text: bool,
+) -> Result<Vec<Run>, &'static str> {
     let mut pinned = vec![false; source.len()];
     for &i in stored {
         let slot = pinned.get_mut(i).ok_or("Invalid stored text index")?;
@@ -423,7 +476,7 @@ pub fn sequence_runs(source: &[Item], stored: &[usize]) -> Result<Vec<Run>, &'st
             })
             .collect());
     }
-    let mut list = integrate(items, &mut order, stored)?;
+    let mut list = integrate(items, &mut order, stored, native_text)?;
     let mut out = Vec::with_capacity(source.len());
     let mut cursor = list.head;
     let mut position = 0;
@@ -625,7 +678,7 @@ pub fn sequence_order(
     } else if scene {
         scene_sequence(&rows, reject_cycles)?
     } else {
-        sequence(&rows, reject_cycles)?
+        sequence_with_bounds(&rows, reject_cycles, !reject_cycles)?
     };
     Ok(order.into_iter().map(|i| i as u32).collect())
 }
@@ -670,11 +723,11 @@ mod tests {
         // The 3.26 and 3.29 insertion routines give ABDC for ABCD delivery,
         // but ABCD for BCDA. Weft always replays the same chronological set.
         assert_eq!(
-            replay(items.clone(), &mut [0, 1, 2, 3], None, true).unwrap(),
+            replay(items.clone(), &mut [0, 1, 2, 3], None, true, false).unwrap(),
             [0, 1, 3, 2]
         );
         assert_eq!(
-            replay(items.clone(), &mut [1, 2, 3, 0], None, true).unwrap(),
+            replay(items.clone(), &mut [1, 2, 3, 0], None, true, false).unwrap(),
             [0, 1, 2, 3]
         );
         assert_eq!(sequence(&items, true).unwrap(), [0, 1, 3, 2]);
@@ -763,6 +816,33 @@ mod tests {
         assert!(sequence_runs(&[ab], &[1]).is_err());
         assert!(sequence_runs(&[ab], &[0, 0]).is_err());
         assert!(sequence_runs(&[ab, item(id(2, 45), None, None)], &[]).is_err());
+    }
+
+    #[test]
+    fn native_text_right_lookup_cannot_reach_an_earlier_run() {
+        // Existing extra-middle-1 IDs and lengths. Check only the lookup
+        // after chronological integration. The two-root file itself has
+        // an unresolved later origin and still fails consolidation.
+        let rows = [
+            item(id(3, 47), Some(id(2, 43)), Some(id(2, 40))),
+            Item {
+                len: 2,
+                ..item(id(2, 42), None, None)
+            },
+            Item {
+                len: 2,
+                ..item(id(2, 40), None, None)
+            },
+        ];
+        let runs = native_text_runs(&rows, &[]).unwrap();
+        assert_eq!(
+            runs.iter()
+                .map(|r| (r.index, r.offset, r.len))
+                .collect::<Vec<_>>(),
+            [(2, 0, 2), (1, 0, 2), (0, 0, 1)]
+        );
+        assert!(sequence_runs(&rows, &[]).is_err());
+        assert!(scene_sequence(&rows, true).is_err());
     }
 
     #[test]

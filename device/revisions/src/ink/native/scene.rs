@@ -95,7 +95,7 @@ fn collapse(page: &mut Page, spans: &Ranges, count: usize) {
 // as the merger without interpreting a crossed erase as a missing pen.
 pub(super) fn projection_ranges(page: &mut Page) -> Option<()> {
     if let Some(spans) = ranges(&page.items) {
-        return page.distinct(spans);
+        return page.check_ranges(spans, RangeUse::Display);
     }
     let spans = layer_crossings(page, true)?;
     require(!spans.is_empty())?;
