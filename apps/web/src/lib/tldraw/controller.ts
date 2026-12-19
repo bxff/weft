@@ -271,6 +271,7 @@ export class StudioController {
     private pending = new Map<TLShapeId, ShapeEdit>()
     private readonly orderedInk = new Set<TLShapeId>()
     private browserOrderNeedsRefresh = false
+    private detachedErasePending = false
     private erased = new Map<TLShapeId, { placement: NativePlacement; interrupted?: Gesture | undefined }>()
     private issuedShapeVersions = new Map<string, number>()
     /** Shapes this session flushed into the overlay. The reconcile delete rule
@@ -515,6 +516,8 @@ export class StudioController {
     /** Preview the exact strokes to be applied. Merely opening or cancelling
      * this dialog must not allocate a native ID or modify the page. */
     async previewReattachment(shapeId: string): Promise<DetachedPreview | undefined> {
+        this.refreshDetachedErase()
+        if (this.detachedErasePending) return
         const source = this.detachedSource(shapeId)
         const shape = this.editor.getShape(shapeId as TLShapeId)
         if (!source || !shape?.meta.detached) return
@@ -526,7 +529,9 @@ export class StudioController {
         for (const part of source.rendered) for (const ref of part.items) {
             const key = itemRefKey(ref)
             const line = this.inkLineSources.get(key)
-            if (!line) return
+            const id = this.inkShapes.get(key)
+            // A local erase can still be waiting for the debounce or save.
+            if (!line || !id || !this.editor.getShape(id)) return
             const { dx, dy } = this.inkShapeOff.get(key) ?? NO_ANCHOR
             before.push({
                 pen: line.tool, color: penColorName(line.color), nativeColor: line.color,
@@ -910,18 +915,27 @@ export class StudioController {
         //    A shape with an un-flushed local edit is SKIPPED: the rebuild
         //    preserved it in the editor, and overwriting it with session state
         //    would clobber the pending edit before the debounce projects it.
+        const label = (type: TLShape['type']) => type === 'text' || type === 'geo' || type === 'note'
         const defs = readable
             .filter(shape => !this.deferOpacityWhilePending(shape.shapeId) &&
                 (shape.kind !== 'group' || groups.has(shape.shapeId)))
-            .map((shape) => ({
-                id: shape.shapeId as TLShapeId,
-                type: overlayShapeType(shape),
-                ...this.displayOverlayPose(shape, groups),
-                index: validIndex(shape.browserIndex) ? shape.browserIndex : undefined,
-                props: browserOverlayProps(shape) as never,
-                opacity: displayOpacity(shape),
-                meta: { weft: true, detached: shape.state === 'detached', weftHistory: this.canvasHistory.stamps(shape.shapeId) },
-            }))
+            .map((shape) => {
+                const type = overlayShapeType(shape)
+                const props = browserOverlayProps(shape)
+                // Use SDK defaults for omitted fields in older labels. The
+                // previous record and the viewer's tool styles can differ.
+                const visible = label(type)
+                    ? { ...this.editor.getShapeUtil(type).getDefaultProps(), ...(props as object) }
+                    : props
+                return {
+                    id: shape.shapeId as TLShapeId, type,
+                    ...this.displayOverlayPose(shape, groups),
+                    index: validIndex(shape.browserIndex) ? shape.browserIndex : undefined,
+                    props: visible as never,
+                    opacity: displayOpacity(shape),
+                    meta: { weft: true, detached: shape.state === 'detached', weftHistory: this.canvasHistory.stamps(shape.shapeId) },
+                }
+            })
         const toCreate = defs.filter((d) => !this.editor.getShape(d.id))
         // Skip no-op updates: every device echo re-renders the scene, and
         // updateShapes with identical values still mints new records (fresh
@@ -941,10 +955,30 @@ export class StudioController {
             // Native erases and moves clear the projection hash. Compare the
             // visible props directly so a replay keeps the derived sibling index.
             const revision = revByShape.get(d.id)
-            return revision === '' ? !isEqual(live.props, d.props) : hashOf(live, this.editor) !== revision
+            return label(d.type) || revision === ''
+                ? !isEqual(live.props, d.props)
+                : hashOf(live, this.editor) !== revision
         })
         if (toCreate.length) this.editor.createShapes(toCreate as never[])
-        if (toUpdate.length) this.editor.updateShapes(toUpdate as never[])
+        // The accepted page already contains the author's final text pose and
+        // label dimensions. updateShapes would run the SDK's local edit hooks
+        // again, moving auto-sized text a second time, changing geo growth or
+        // attributing a received note to this viewer. Retain SDK defaults and
+        // sibling indices while restoring the accepted fields directly.
+        const other = toUpdate.filter(d => !label(d.type))
+        if (other.length) this.editor.updateShapes(other as never[])
+        const accepted: TLShape[] = []
+        for (const d of [...toCreate, ...toUpdate]) {
+            if (!label(d.type)) continue
+            const live = this.editor.getShape(d.id)
+            if (!live || live.type !== d.type) continue
+            const restored = {
+                ...live, ...d, index: live.index, meta: { ...live.meta, ...d.meta },
+            } as TLShape
+            // Initial creation can also measure a note or geo in a fallback font.
+            if (!isEqual(live, restored)) accepted.push(restored)
+        }
+        if (accepted.length) this.editor.store.put(accepted)
         const reparent: TLShapePartial[] = []
         for (const [id, { parentId, pose }] of poses) {
             const live = this.editor.getShape(id)
@@ -1756,11 +1790,14 @@ export class StudioController {
             }
             throw error
         }
-        // The journal writes the whole queue, including any previous failure.
-        if (!this.disposed && failure) this.clearSaveFailure(failure)
+        this.finishLocalSave(failure)
     }
 
-    private clearSaveFailure(failure: symbol | null): void {
+    // Each successful write drains the queue, including any erase that
+    // failed before a later shape, layer or text command retried it.
+    private finishLocalSave(failure: symbol | null): void {
+        if (this.disposed) return
+        this.refreshDetachedErase()
         if (this.saveFailure !== failure) return
         this.saveFailure = null
         if (this.drawSaveFailed) {
@@ -1842,7 +1879,7 @@ export class StudioController {
                 const failure = this.saveFailure
                 await this.session.savePending()
                 if (this.disposed) return
-                this.clearSaveFailure(failure)
+                this.finishLocalSave(failure)
                 this.rebuildSceneWhenIdle()
                 this.finishDrawStageIfDrained()
                 // Input can arrive while the IndexedDB transaction commits.
@@ -1936,7 +1973,7 @@ export class StudioController {
         if (moving) this.schedule() // pointer release may emit no store change
         const transforms = this.projectInkTransforms(ops, inkMoves, replacements)
         for (const id of this.projectionOrder(replacements)) ops.push(replacements.get(id)!)
-        if (deleting && this.inkShapes.size) this.eraseNative(batch, ops)
+        const detachedErase = deleting && this.inkShapes.size > 0 && this.eraseNative(batch, ops)
         const projected: string[] = []
         let orders: Map<string, OverlayShape> | undefined
         for (const shapeId of this.projectionOrder(overlay)) {
@@ -1977,6 +2014,9 @@ export class StudioController {
         if (ops.length && !this.disposed) {
             await this.applyLocal(ops, () => {
                 if (this.disposed) return
+                // The session now owns this batch, including on a failed
+                // commit. A preview during planning cannot consume the flag.
+                if (detachedErase) this.detachedErasePending = true
                 if (transforms.length) this.rebindTransformedInk(transforms)
                 if (replacements.size) this.rebindNative(replacements)
                 for (const id of projected) this.projectedShapeIds.add(id)
@@ -2018,9 +2058,20 @@ export class StudioController {
         }
     }
 
+    // Erasing surviving native lines can shorten or retire a detached label
+    // without changing its browser version. Read the accepted projection on
+    // success, including after a retry, before offering another replacement.
+    private refreshDetachedErase(): void {
+        if (!this.detachedErasePending || this.disposed || this.session.pendingCount) return
+        this.editor.store._flushHistory()
+        this.reconcileToSessionState()
+        this.detachedErasePending = false
+    }
+
     /** A tombstone no longer carries a value. Keep the original samples
      * or placement for Undo on this canvas. */
-    private eraseNative(batch: ReadonlyMap<TLShapeId, ShapeEdit>, ops: LocalOp[]): void {
+    private eraseNative(batch: ReadonlyMap<TLShapeId, ShapeEdit>, ops: LocalOp[]): boolean {
+        let detached = false
         const doc = this.session.document
         const resolver = new RefResolver(doc)
         for (const [id, source] of doc.tree().walk()) {
@@ -2031,6 +2082,7 @@ export class StudioController {
             const shape = this.inkShapes.get(key)
             const edit = shape && batch.get(shape)
             if (!shape || edit?.kind !== 'delete' || this.detachedShapes.has(shape)) continue
+            detached ||= this.detachedInk.has(shape)
             this.erased.set(shape, {
                 placement: { type: 'restore-ink', source, item, argb: this.nativeColors(doc).get(key) },
                 interrupted: edit.interrupted,
@@ -2038,6 +2090,7 @@ export class StudioController {
             this.dropInkBinding(key)
             ops.push({ type: 'remove-ink', items: [item] })
         }
+        return detached
     }
 
     private applyDeferredOpacity(batch: ReadonlyMap<TLShapeId, OverlayEdit>): void {
@@ -2190,6 +2243,14 @@ export class StudioController {
             !this.textCommands.length && !this.deviceTextWork && !this.deviceTextConflict
     }
 
+    // Match the mounted Copy draft panel exactly, never a stored page or a
+    // queued text command. A revoked guest cannot interact with that panel.
+    get guestTextDraft() {
+        const { notebook } = this.opts
+        if (!this.disposed && notebook.sharedEditor && !notebook.preview && notebook.current())
+            return this.deviceTextConflict?.text
+    }
+
     private setDeviceTextConflict(conflict: StudioController['deviceTextConflict']): void {
         this.deviceTextConflict = conflict
         if (!this.disposed) this.opts.onDeviceTextConflict?.(conflict)
@@ -2266,6 +2327,7 @@ export class StudioController {
         const lines = richTextToLines(richText)
         const previous = 'from' in command ? command.from : command.base?.richText
         const formatted = !lines.every(plainParagraph) || (!!previous && !richTextToLines(previous).every(plainParagraph))
+        const failure = this.saveFailure
         const result = await this.session.applyStableLocalBatch(stage => {
             if (this.disposed) return false
             const before = this.session.document
@@ -2301,7 +2363,10 @@ export class StudioController {
                 this.editor.store._flushHistory()
                 if (this.textMark) this.editor.bailToMark(this.textMark)
             }
-        } else if (result.saved && previous) this.textHistory.remember(richText, previous, result.saved, formatted)
+        } else if (result.saved) {
+            if (previous) this.textHistory.remember(richText, previous, result.saved, formatted)
+            this.finishLocalSave(failure)
+        }
         this.textMark = undefined
     }
 

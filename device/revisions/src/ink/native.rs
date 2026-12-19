@@ -203,41 +203,23 @@ impl Writer {
 pub fn empty_page(page: &str) -> Option<Vec<u8>> {
     let mut id = [0; 16];
     hex::decode_to_slice(page.replace('-', ""), &mut id).ok()?;
-    Some(blank(&[uuid(id)]).data)
+    new_page(&[uuid(id)], None)
 }
 
+fn new_page(names: &[Uuid], migration: Option<(Header, &[u8])>) -> Option<Vec<u8>> {
+    let mut fields = crate::codec::Fields::default();
+    fields.blank(names, migration);
+    let mut encoded = crate::codec::Fields::default();
+    crate::codec::encode_page(&fields, &mut encoded).ok()?;
+    Some(encoded.bytes)
+}
+
+#[cfg(test)]
 fn blank(names: &[Uuid]) -> Writer {
-    blank_with_migration(names, [0, 1, 1, 0], &[0x21, 1, 0x31, 0])
-}
-
-fn blank_with_migration(names: &[Uuid], header: Header, flags: &[u8]) -> Writer {
-    let mut w = Writer::default();
-    w.data.extend(HEADER);
-    w.frame(&[0, 0, 0, 9], |w| {
-        w.var(names.len() as u64);
-        for (i, name) in names.iter().enumerate() {
-            w.sub(12, |w| {
-                w.data.push(16);
-                w.data.extend(name);
-                w.data.extend(((i + 1) as Slot).to_le_bytes());
-            })
-        }
-    });
-    w.frame(&header, |w| {
-        w.key(0x1f, (1, 1));
-        w.data.extend(flags);
-    });
-    w.data.extend(
-        hex::decode(concat!(
-        "190000000000010a14010000002400000000340000000044000000005400000000",
-        "10000000000101011f000b2f000031014c030000001f0001",
-        "1c000000000102021f00012c0a0000001f00002c0200000000013c050000001f00002101",
-        "23000000000102021f000b2c110000001f000c2c0900000007014c6179657220313c050000001f00002101",
-        "1a000000000101041f00012f000d3f00004f000054000000006c04000000022f000b"
-    ))
-        .unwrap(),
-    );
-    w
+    Writer {
+        data: new_page(names, None).unwrap(),
+        used: IndexSet::from([1]), // migration ID
+    }
 }
 
 // The desktop reader can drop ink or reject the page if a new author

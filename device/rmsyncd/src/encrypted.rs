@@ -882,13 +882,14 @@ fn native_keys<'a>(
     keys: impl IntoIterator<Item = &'a str>,
 ) -> io::Result<BTreeSet<&'a str>> {
     let mut native = BTreeSet::new();
+    let has_epub = std::cell::LazyCell::new(|| log.keys(tip).contains("epub"));
     for key in keys {
         if opaque::opaque(key) {
             let document = log.read(tip, "document")?.ok_or_else(invalid)?;
             let doc = std::str::from_utf8(&document).map_err(|_| invalid())?;
             let data = log.read(tip, key)?.ok_or_else(invalid)?;
             opaque::validate(key, doc, &data)?;
-            if weft_revisions::catalogue::local_metadata(key, &data, doc) {
+            if weft_revisions::catalogue::local_metadata(key, &data, doc, *has_epub) {
                 continue;
             }
         }
@@ -938,7 +939,7 @@ fn scan_pages(mut files: Files, store: &crate::store::Store, doc: &str) -> io::R
     let root = &store.xochitl_dir;
     store.check_local_lock(doc)?;
     for path in store.extra_paths(doc)? {
-        if opaque::local_metadata(root, doc, &path)? {
+        if opaque::local_metadata(root, doc, &path, files.contains_key("epub"))? {
             continue;
         }
         opaque::include(&mut files, root, doc, path)?;

@@ -14,7 +14,9 @@ import {
     type SceneLineItemBlock,
     type SceneImageItemBlock,
     type AuthorIdsBlock,
+    blankPage,
     canonicalAuthor,
+    layerBlocks,
     toSequenceItem,
     readBlocks,
     writeBlocks,
@@ -46,51 +48,7 @@ export class RmDocument {
 
     /** Create the minimal valid empty page (mirrors xochitl's structure). */
     static empty(authorUuid: string): RmDocument {
-        const layer = crdtId(0, 11)
-        const blocks: RmBlock[] = [
-            {
-                type: 'authorIds', version: { min: 0, current: 0 },
-                extraData: EMPTY, authors: new Map([[1, canonicalAuthor(authorUuid)]]),
-            },
-            {
-                // migrationId is the schema vintage marker: real device
-                // files carry (1,1); older stamps can make xochitl treat the
-                // file as pre-current-schema (breaks layer parsing).
-                type: 'migrationInfo', version: { min: 1, current: 1 },
-                extraData: EMPTY, migrationId: crdtId(1, 1), isDevice: true, unknown: false,
-            },
-            {
-                type: 'pageInfo', version: { min: 0, current: 1 },
-                extraData: EMPTY, loadsCount: 1, mergesCount: 0,
-                textCharsCount: 0, textLinesCount: 0, typeFolioUseCount: 0,
-            },
-            {
-                type: 'sceneTree', version: { min: 1, current: 1 },
-                extraData: EMPTY, treeId: layer, nodeId: crdtId(0, 0),
-                isUpdate: true, parentId: crdtId(0, 1),
-            },
-            {
-                type: 'treeNode', version: { min: 1, current: 2 },
-                extraData: EMPTY, nodeId: crdtId(0, 1),
-                label: { timestamp: crdtId(0, 0), value: '' },
-                visible: { timestamp: crdtId(0, 0), value: true },
-                anchorId: null, anchorType: null, anchorThreshold: null, anchorOriginX: null,
-            },
-            {
-                type: 'treeNode', version: { min: 1, current: 2 },
-                extraData: EMPTY, nodeId: layer,
-                label: { timestamp: crdtId(0, 12), value: 'Layer 1' },
-                visible: { timestamp: crdtId(0, 0), value: true },
-                anchorId: null, anchorType: null, anchorThreshold: null, anchorOriginX: null,
-            },
-            {
-                type: 'sceneGroupItem', version: { min: 1, current: 1 },
-                extraData: EMPTY, parentId: crdtId(0, 1), itemId: crdtId(0, 13),
-                leftId: END_MARKER, rightId: END_MARKER, deletedLength: 0,
-                nodeId: layer, extraValueData: EMPTY,
-            },
-        ]
-        return new RmDocument(blocks)
+        return new RmDocument(blankPage(authorUuid))
     }
 
     serialize(): Uint8Array {
@@ -336,60 +294,24 @@ export class RmDocument {
      * applies to the root sequence too).
      */
     createLayer(label: string, opts: { authorUuid: string }): CrdtId {
-        const root = crdtId(0, 1)
         const nodeId = this.nextId(opts.authorUuid, 4)
-        const author = nodeId.part1
-        const labelTs = crdtId(author, nodeId.part2 + 1)
-        const itemId = crdtId(author, nodeId.part2 + 2)
-        const currentTs = crdtId(author, nodeId.part2 + 3)
-
-        // device-mirrored structure: versions sceneTree(1,1)/treeNode(1,2)/
-        // groupItem(1,1), blocks grouped BY TYPE next to their kin, and
-        // sceneInfo.currentLayer pointing at the new layer (xochitl switches
-        // to it on create)
-        const insertAfterLast = (type: RmBlock['type'], block: RmBlock) => {
-            let at = -1
-            for (let i = 0; i < this.blocks.length; i++) {
-                if (this.blocks[i]!.type === type) at = i
+        for (const row of layerBlocks(nodeId, this.appendFrontier(ROOT_ID))) {
+            if (row.type === 'sceneInfo') {
+                // Keep the existing camera, paper size and extension bytes.
+                const info = this.blocks.find(block => block.type === 'sceneInfo')
+                if (info) info.currentLayer = row.currentLayer
+                else {
+                    const at = this.blocks.findIndex(block => block.type === 'sceneTree')
+                    this.blocks.splice(at < 0 ? this.blocks.length : at, 0, row)
+                }
+                continue
             }
-            if (at >= 0) this.blocks.splice(at + 1, 0, block)
-            else this.blocks.push(block)
-        }
-        insertAfterLast('sceneTree', {
-            type: 'sceneTree', version: { min: 1, current: 1 },
-            extraData: EMPTY, treeId: nodeId, nodeId: crdtId(0, 0),
-            isUpdate: true, parentId: root,
-        })
-        insertAfterLast('treeNode', {
-            type: 'treeNode', version: { min: 1, current: 2 },
-            extraData: EMPTY, nodeId,
-            label: lww(labelTs, label),
-            visible: lww(crdtId(0, 0), true),
-            anchorId: null, anchorType: null, anchorThreshold: null, anchorOriginX: null,
-        })
-        insertAfterLast('sceneGroupItem', {
-            type: 'sceneGroupItem', version: { min: 1, current: 1 },
-            extraData: EMPTY, parentId: root, itemId,
-            leftId: this.appendFrontier(root),
-            rightId: END_MARKER, deletedLength: 0,
-            nodeId, extraValueData: EMPTY,
-        })
-
-        // sceneInfo.currentLayer -> the new layer
-        let info = this.blocks.find((b) => b.type === 'sceneInfo')
-        if (info && info.type === 'sceneInfo') {
-            info.currentLayer = lww(currentTs, nodeId)
-        } else {
-            // after authorIds/migrationInfo, before tree blocks (real layout)
-            const at = this.blocks.findIndex((b) => b.type === 'sceneTree')
-            const block: RmBlock = {
-                type: 'sceneInfo', version: { min: 0, current: 1 },
-                extraData: EMPTY,
-                currentLayer: lww(currentTs, nodeId),
-                backgroundVisible: null, rootDocumentVisible: null, paperSize: null,
-            }
-            if (at >= 0) this.blocks.splice(at, 0, block)
-            else this.blocks.push(block)
+            if (row.type === 'treeNode') row.label = lww(row.label.timestamp, label)
+            // The native writer groups records by type. Preserve existing
+            // records and their object identities in the mutable SDK view.
+            let at = this.blocks.length
+            while (at && this.blocks[at - 1]!.type !== row.type) at--
+            this.blocks.splice(at || this.blocks.length, 0, row)
         }
         return nodeId
     }

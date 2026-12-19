@@ -5,6 +5,8 @@
     import type { Notebook } from '../../../../../device/revisions/client'
     import type { ShareKey } from '../../../../../device/revisions/branches'
     import type SharedNotebook from '$lib/branches/SharedNotebook.svelte'
+    import type { GuestRecovery } from '../../../../../device/revisions/guest-recovery'
+    import GuestDownloads from '$lib/branches/GuestDownloads.svelte'
 
     type Session = { book: Notebook; share: ShareKey; signal: AbortSignal; Editor: typeof SharedNotebook }
     let session = $state.raw<Session>()
@@ -14,16 +16,24 @@
     let relay = ''
     let message = $state('')
     let retry = $state(false)
+    let recovery = $state.raw<GuestRecovery>([])
+
+    function forgetCopies() {
+        recovery = []
+        editor?.forgetCopies()
+    }
 
     function stop() {
+        forgetCopies()
         active?.abort()
         active = undefined
         session?.book.close()
         session = undefined
     }
 
-    function failed(reason: 'denied' | 'open' | 'invalid') {
+    function failed(reason: 'denied' | 'open' | 'invalid', copies?: GuestRecovery) {
         stop()
+        if (reason === 'denied' && copies) recovery = copies
         retry = reason === 'open'
         if (!retry) invitation = undefined
         message = reason === 'denied' ? 'This link no longer gives access. Ask the owner for a new link.'
@@ -61,6 +71,7 @@
         let live = true
         let navigation = 0
         async function takeLink() {
+            forgetCopies()
             // A shallow route change retains the original URL in the
             // history state. Replace the entire location before requesting
             // access, including when the fragment is invalid.
@@ -85,9 +96,12 @@
         }
         // The router installs its root after this first mount callback.
         queueMicrotask(() => { if (live) void takeLink() })
+        // Back/forward cache can keep the route mounted after leaving.
+        window.addEventListener('pagehide', forgetCopies)
         window.addEventListener('hashchange', takeLink)
         return () => {
             live = false
+            window.removeEventListener('pagehide', forgetCopies)
             window.removeEventListener('hashchange', takeLink)
             stop()
             invitation = undefined
@@ -111,6 +125,7 @@
             <h1 class="mb-3 text-lg font-semibold text-gray-f">Shared branch</h1>
             {#if message}
                 <p role="alert">{message}</p>
+                <GuestDownloads {recovery} />
                 {#if retry}<button class="wf-dialog-button mt-4" onclick={open}>Try again</button>{/if}
             {:else}
                 <p role="status">Opening this branch…</p>

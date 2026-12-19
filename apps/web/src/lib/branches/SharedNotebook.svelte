@@ -8,12 +8,15 @@
     import { NotebookPdf } from '../pdf-render'
     import NotebookHeader from '../components/NotebookHeader.svelte'
     import { pageView } from './page'
+    import GuestDownloads from './GuestDownloads.svelte'
+    import { downloadBytes } from '../download'
+    import { recoverOnDenial, type GuestRecovery, type GuestEdit } from '../../../../../device/revisions/guest-recovery'
 
     let props: {
         book: Notebook
         share: ShareKey
         signal: AbortSignal
-        failed: (reason: 'denied' | 'open') => void
+        failed: (reason: 'denied' | 'open', copies?: GuestRecovery) => void
     } = $props()
 
     // The parent keys this component by session. A sync finishing after
@@ -22,6 +25,7 @@
     const viewer = $derived(share.role === 'view')
     const pdf = new NotebookPdf()
     const tools: NonNullable<NotebookPage['tools']> = {}
+    const edited = new Map<string, GuestEdit>()
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let canvas = $state.raw<NotebookPage>()
     let menuTarget = $state<HTMLSpanElement>()
@@ -30,6 +34,9 @@
     let index = $state(0)
     let busy = $state(false)
     let blocked = $state(false)
+    let closing = $state.raw<AbortController>()
+    let recovery = $state.raw<GuestRecovery>([])
+    let draftText = $state<string>()
     let ready = $state(false)
     let status = $state('')
     let warning = $state('')
@@ -88,6 +95,7 @@
             }
             view.committed = revision => {
                 if (active.aborted) return
+                edited.set(selected, { revision, number: index + 1 })
                 displayed = version = revision
                 status = 'Saved in this browser.'
                 schedule(500)
@@ -123,15 +131,27 @@
         } finally { busy = false }
     }
 
+    export function forgetCopies() {
+        closing?.abort()
+        closing = undefined
+        draftText = undefined
+        recovery = []
+    }
+
     async function retire() {
+        if (closing || signal.aborted) return
         blocked = true
+        forgetCopies()
+        const attempt = closing = new AbortController()
         clearTimeout(timer)
-        try {
-            await save()
-            failed('denied')
-        } catch {
-            status = 'Access ended before this browser could save your last edit.'
-        }
+        clearTimeout(opening)
+        const active = AbortSignal.any([signal, attempt.signal])
+        const result = await recoverOnDenial(book, edited, active, save)
+        if (!result || active.aborted) return
+        if (result.saved) return failed('denied', result.copies)
+        if (!viewer) draftText = editor?.guestTextDraft()
+        recovery = result.copies
+        closing = undefined
     }
 
     async function sync() {
@@ -169,6 +189,7 @@
 
     onMount(() => {
         const events = new AbortController()
+        signal.addEventListener('abort', forgetCopies, { signal: events.signal })
         const wake = () => schedule(0)
         const offline = () => {
             status = viewer ? 'Offline.' : 'Offline. Changes stay in this browser until you reconnect.'
@@ -180,6 +201,7 @@
         opening = setTimeout(() => failed('open'), 30_000)
         void read().catch(() => { if (!signal.aborted) failed('open') })
         return () => {
+            forgetCopies()
             clearTimeout(opening)
             clearTimeout(timer)
             events.abort()
@@ -191,13 +213,28 @@
 
 <div class="wf-notebook fixed inset-0 bg-gray-0" style:--wf-dock-width={viewer ? '0px' : '48px'}>
     {#if blocked}
-        <div class="fixed inset-0 z-[12000] grid place-items-center bg-gray-0 p-6">
-            <div><p role="alert">{status || 'Closing this branch…'}</p>
-                <button class="wf-dialog-button mt-4" onclick={retire}>Retry local save</button>
+        <div class="fixed inset-0 z-[12000] grid place-items-center overflow-y-auto bg-gray-0 p-6">
+            <div class="max-w-sm">
+                {#if closing}
+                    <p role="status">Closing this branch…</p>
+                {:else}
+                    {#if draftText}
+                        <p role="alert">Access ended with an unresolved text draft. Page downloads exclude it. Copy the full draft or save it as plain text before leaving.</p>
+                        <textarea class="wf-dialog-input mt-3 w-full" rows="4" readonly spellcheck="false" autocomplete="off"
+                            aria-label="Unsaved text draft" value={draftText} onfocus={event => event.currentTarget.select()}></textarea>
+                        <button class="wf-dialog-button mt-2" onclick={() => {
+                            if (draftText && !signal.aborted) downloadBytes(new TextEncoder().encode(draftText), 'unsaved-text.txt', 'text/plain;charset=utf-8')
+                        }}>Download unsaved text (.txt)</button>
+                    {:else}
+                        <p role="alert">Access ended before this browser could save your last edit. Downloads exclude that edit. Keep this tab open and retry.</p>
+                    {/if}
+                    <button class="wf-dialog-button mt-4" onclick={retire}>Retry local save</button>
+                    <GuestDownloads {recovery} />
+                {/if}
             </div>
         </div>
     {/if}
-    <header class="wf-notebook-header" aria-label="Shared branch">
+    <header class="wf-notebook-header" aria-label="Shared branch" inert={blocked}>
         <span bind:this={menuTarget} class="wf-header-menu"></span>
         <span class="flex shrink-0 items-center gap-1.5 px-2 text-xs">
             {#if viewer}<Eye size={15} />View only{:else}<Pencil size={15} />Can edit{/if}

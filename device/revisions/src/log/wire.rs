@@ -431,11 +431,7 @@ impl Save {
         }
         Ok(h)
     }
-    pub(super) fn open(
-        &self,
-        vault: &Vault,
-        objects: &Objects,
-    ) -> R<(Header, Vec<u8>, Vec<String>)> {
+    pub(super) fn open(&self, vault: &Vault, objects: &Objects) -> R<(Header, Body, Vec<String>)> {
         self.open_with(vault, |id| objects.get(id).cloned().ok_or(MISSING))
     }
 
@@ -443,7 +439,7 @@ impl Save {
         &self,
         vault: &Vault,
         fetch: impl FnMut(&str) -> R<Vec<u8>>,
-    ) -> R<(Header, Vec<u8>, Vec<String>)> {
+    ) -> R<(Header, Body, Vec<String>)> {
         let sealed = unbase(&self.body, 4 << 20)?;
         let h = self.open_header(vault, &Vault::id(&sealed))?;
         let (bytes, refs) = unframe_with(
@@ -452,10 +448,13 @@ impl Save {
             &sealed,
             fetch,
         )?;
-        if h.digest != decode::<Body>(&bytes)?.digest(&bytes)? {
+        // Authenticate the decoded body once. digest restores every
+        // external object reference before the caller validates it.
+        let mut body: Body = decode(&bytes)?;
+        if h.digest != body.digest(&bytes)? {
             return Err(INVALID);
         }
-        Ok((h, bytes, refs))
+        Ok((h, body, refs))
     }
 }
 

@@ -544,11 +544,12 @@ impl Journal {
         if !catalogue::uuid(doc) {
             return Ok(result);
         }
+        let has_epub = self.keys.contains("epub") && self.keys(id).contains("epub");
         for name in catalogue::local_keys(doc) {
             if let Some(key) = self.keys.get(&name) {
                 if self
                     .read(id, key)?
-                    .is_some_and(|data| catalogue::local_metadata(key, &data, doc))
+                    .is_some_and(|data| catalogue::local_metadata(key, &data, doc, has_epub))
                 {
                     result.insert(key.as_str());
                 }

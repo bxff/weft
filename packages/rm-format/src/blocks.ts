@@ -545,17 +545,29 @@ export interface ReadOptions {
     reader?: '3.26' | '3.29'
 }
 
+function unpack(model: Model): RmBlock[] {
+    const view = new View(model)
+    const blocks: RmBlock[] = []
+    // Copy before yielding to user code, which can recursively parse another page.
+    while (!view.done()) blocks.push(view.block())
+    return blocks
+}
+
+export function blankPage(author: string): RmBlock[] {
+    return unpack(transfer(uuidToBytesLE(canonicalAuthor(author)), [], api => api.blank()))
+}
+
+export function layerBlocks(node: CrdtId, left: CrdtId): RmBlock[] {
+    return unpack(transfer(EMPTY, [node.part1, node.part2, left.part1, left.part2], api => api.layer()))
+}
+
 export function* readBlocks(data: ArrayBuffer | Uint8Array, { strictFraming = false, reader = '3.29', legacy }: ReadOptions = {}): Generator<RmBlock> {
     let input = data instanceof Uint8Array ? data : new Uint8Array(data)
     if (legacy) {
         const version = transfer(input.subarray(0, HEADER_V6.length), [], api => api.version()).numbers[0]!
         if (version >= 3 && version <= 5) input = convertLegacyPage(input, legacy)
     }
-    const view = new View(transfer(input, [], api => api.decode(strictFraming, reader === '3.26')))
-    const blocks: RmBlock[] = []
-    // The WASM buffers are reusable scratch. Finish copying the model before
-    // yielding to arbitrary user code (which can recursively parse a page).
-    while (!view.done()) blocks.push(view.block())
+    const blocks = unpack(transfer(input, [], api => api.decode(strictFraming, reader === '3.26')))
     const authors = sequenceAuthors(blocks)
     for (const block of blocks) {
         if (block.type === 'rootText') {

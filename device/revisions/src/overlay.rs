@@ -82,6 +82,14 @@ impl Overlay {
     }
 }
 
+// A previously written edit can legitimately carry a live shortened
+// label. Folding or verifying its exact claims must not change its state.
+#[derive(Clone, Copy)]
+enum BindingMode {
+    NewEdit,
+    Replay,
+}
+
 impl Shape {
     pub(crate) fn layer(&self) -> Option<Portable> {
         let layer = self.data.get("layer")?;
@@ -322,6 +330,10 @@ impl Shape {
     // Detachment prevents automatic positioning. A detached label still
     // owns its remaining glyphs, including across separate tablet saves.
     pub(crate) fn rebind(&mut self, changes: &crate::ink::LineChanges) -> Option<()> {
+        self.bind_lines(changes, BindingMode::Replay)
+    }
+
+    fn bind_lines(&mut self, changes: &crate::ink::LineChanges, mode: BindingMode) -> Option<()> {
         let detached = self.data["state"] == "detached";
         let mut uniform = !detached;
         let mut shift = None;
@@ -406,8 +418,15 @@ impl Shape {
         if !suffix.is_empty() {
             let mut props: Value = serde_json::from_str(self.props.get()).ok()?;
             if erase_glyphs(&mut props, &suffix) {
+                // The tablet erased ink without moving any surviving letters.
+                // Shortening a centered or wrapped label can move those same
+                // letters in the editor. Keep showing the actual ink until the
+                // owner previews the newly laid-out, shortened label.
+                let reflows = matches!(mode, BindingMode::NewEdit)
+                    && last != 0
+                    && suffix_can_reflow(text, &props, self.data["rendered"].as_array()?);
                 self.props = serde_json::value::to_raw_value(&props).ok()?;
-                if shift.is_none_or(|shift| shift.delta == [0., 0.]) && !partial {
+                if !reflows && !partial && shift.is_none_or(|shift| shift.delta == [0., 0.]) {
                     return Some(());
                 }
             } else {
@@ -546,6 +565,21 @@ fn rebind_placements(page: &mut Overlay, sources: &[&[u8]], ink: &[u8]) -> Optio
     Some(changed)
 }
 
+// An auto-sized text shape with a fixed start edge keeps its prefix in
+// place. A fixed width can wrap the last word differently. Geometry, note
+// and arrow labels also have a constrained box or follow a centered handle.
+// A highlight or list marker can also outlive its covered letters.
+fn suffix_can_reflow(text: bool, props: &Value, parts: &[Value]) -> bool {
+    !text
+        || props["autoSize"] == false
+        || !matches!(props["textAlign"].as_str(), None | Some("start"))
+        || parts.iter().any(|part| {
+            part["partKey"]
+                .as_str()
+                .is_some_and(|key| key.starts_with("marker:") || key.starts_with("highlight:"))
+        })
+}
+
 // Match the code point offsets in rm-ink. Both a hard break and the
 // separator between paragraphs occupy one position without a glyph.
 fn erase_glyphs(props: &mut Value, cut: &BTreeMap<usize, (usize, Value)>) -> bool {
@@ -652,7 +686,13 @@ pub(super) fn reconcile_edit(
     edited: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
     let input = edited.unwrap_or(prior);
-    let (page, changed) = project(before, after, input, edited.map(|_| prior))?;
+    let (page, changed) = project(
+        before,
+        after,
+        input,
+        edited.map(|_| prior),
+        BindingMode::NewEdit,
+    )?;
     if changed {
         serde_json::to_vec(&page).ok()
     } else {
@@ -668,6 +708,7 @@ fn project(
     merged_ink: &[u8],
     overlay: &[u8],
     prior: Option<&[u8]>,
+    mode: BindingMode,
 ) -> Option<(Overlay, bool)> {
     let mut page = Overlay::read(Some(overlay))?;
     let mut changed = rebind_placements(&mut page, &[current_ink], merged_ink)?;
@@ -716,7 +757,8 @@ fn project(
                         return None;
                     }
                     if projected.is_none() {
-                        let derived = project(current_ink, merged_ink, prior?, None)?.0;
+                        let derived =
+                            project(current_ink, merged_ink, prior?, None, BindingMode::Replay)?.0;
                         projected = Some(
                             derived
                                 .shapes
@@ -763,7 +805,7 @@ fn project(
                             && !before.contains_key(to)
                     }))
         });
-        if proven && shape.rebind(changes).is_some() {
+        if proven && shape.bind_lines(changes, mode).is_some() {
             page.shapes.push(shape)
         } else {
             page.retire(shape.id, shape.data["version"].take())
@@ -811,6 +853,34 @@ fn restoring_relinks_just_the_recreated_marks() {
     assert_eq!(reference(&items[0]), Some(new));
     assert_eq!(reference(&items[1]), Some(second));
     assert_eq!(page.shapes[0].props.get(), "{}");
+}
+
+#[test]
+fn shortening_only_reuses_a_prefix_with_a_stable_text_origin() {
+    use serde_json::json;
+    let start = json!({"textAlign":"start","autoSize":true});
+    assert!(!suffix_can_reflow(true, &json!({}), &[]));
+    assert!(!suffix_can_reflow(
+        true,
+        &start,
+        &[json!({"partKey":"glyph:0"})]
+    ));
+    for align in ["middle", "end"] {
+        assert!(suffix_can_reflow(
+            true,
+            &json!({"textAlign":align,"autoSize":true}),
+            &[]
+        ));
+    }
+    for key in ["marker:0", "highlight:0"] {
+        assert!(suffix_can_reflow(true, &start, &[json!({"partKey":key})]));
+    }
+    assert!(suffix_can_reflow(
+        true,
+        &json!({"textAlign":"start","autoSize":false}),
+        &[]
+    ));
+    assert!(suffix_can_reflow(false, &json!({"align":"middle"}), &[]));
 }
 
 #[test]

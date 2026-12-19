@@ -228,6 +228,9 @@
                 <h4>{access === 'view' ? 'View only' : 'Can edit'}</h4>
                 <p>{access === 'view' ? 'Readers can view and copy the shared pages.'
                     : 'Editors can draw, erase and change existing pages. Edits use up to 64 MiB of your storage.'}</p>
+                {#if revoking === 'edit' && access === 'edit'}
+                    <p class="mt-2" role="alert">Editors who are offline won’t be able to send their unsynced edits after you revoke this link.</p>
+                {/if}
                 <div class="actions">
                     <button class="wf-dialog-button" disabled={working || local} onclick={() => disclose(access, !enabled)}>
                         {enabled ? 'Show' : 'Create'} {access} link

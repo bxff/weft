@@ -821,7 +821,7 @@ fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
             continue;
         }
         let path = root.join(format!("{doc}.local"));
-        match opaque::local_metadata(root, &doc, &path) {
+        match opaque::local_metadata(root, &doc, &path, false) {
             Ok(true) => (),
             other => local.entry(doc).or_default().blocked = other.is_err(),
         }
@@ -2698,6 +2698,36 @@ fn local_format_marker_is_not_a_document_or_an_importable_resource() -> io::Resu
 }
 
 #[test]
+fn epub_index_requires_a_matching_book_and_a_recognized_layout() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let doc = "10000000-1111-2222-3333-444444444444";
+    let name = format!("{doc}.epubindex");
+    let path = root.join(&name);
+    let key = opaque::key(&name);
+    let editor = crate::store::Store::new(root.clone());
+    let scan = || scan_pages(available_files(&root, doc, &["epub"])?, &editor, doc);
+    let mut index = 26u32.to_be_bytes().to_vec();
+    index.extend("rM epub index".encode_utf16().flat_map(u16::to_be_bytes));
+    index.extend(1u32.to_be_bytes());
+    index.extend([0u8; 40]); // three doubles, page count, empty name and two empty tables
+    fs::write(&path, &index)?;
+    assert!(scan()?.contains_key(&key));
+    fs::write(root.join(format!("{doc}.epub")), b"book")?;
+    assert!(!scan()?.contains_key(&key));
+    index[33] = 3;
+    fs::write(&path, &index)?;
+    assert!(scan()?.contains_key(&key));
+    // A well-framed but oversized UTF-16 layout name with two empty tables.
+    index[33] = 1;
+    index.resize(32 << 10, 0);
+    index[62..66].copy_from_slice(&((32u32 << 10) - 74).to_be_bytes());
+    fs::write(&path, &index)?;
+    assert!(scan()?.contains_key(&key));
+    Ok(())
+}
+
+#[test]
 fn live_document_lock_stays_busy_and_is_never_captured() -> io::Result<()> {
     use std::os::unix::fs::symlink;
     let tmp = tempfile::tempdir()?;
@@ -2723,6 +2753,13 @@ fn live_document_lock_stays_busy_and_is_never_captured() -> io::Result<()> {
         Ok(())
     };
     assert!(scan(&editor, doc)?.is_empty());
+    let dirty = root.join(format!("{doc}.dirty"));
+    fs::write(&dirty, [])?;
+    busy()?;
+    assert!(stock.extra_paths(doc)?.is_empty());
+    assert!(editor.extra_paths(doc)?.is_empty());
+    assert_eq!(fs::metadata(&dirty)?.len(), 0);
+    fs::remove_file(&dirty)?;
     for bytes in [b"123\nxochitl\n".as_slice(), b"unknown"] {
         fs::write(&path, bytes)?;
         busy()?;

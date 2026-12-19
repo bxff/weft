@@ -188,11 +188,6 @@ impl Point {
 // Build the same records as a native first save via the shared v6 writer.
 // A stroke and its points can be flushed immediately once IDs are assigned.
 impl Fields {
-    fn record(&mut self, kind: u8, min: u8, current: u8) {
-        self.numbers
-            .extend([kind as f64, min as f64, current as f64, 0., 0.]);
-    }
-
     fn local(&mut self, clock: u32) {
         self.numbers.extend([0., clock as f64]);
     }

@@ -576,21 +576,30 @@ pub fn native_apply(
     base: Option<&NativeCheckpoint>,
     changes: &[NativeChange],
 ) -> Option<NativeCheckpoint> {
-    apply(base, changes, RangeUse::Display)
+    apply(base, changes.iter(), RangeUse::Display)
 }
 
 // Legacy proofs and shared projections depend on globally unique IDs.
 pub(crate) fn identity_apply(changes: &[NativeChange]) -> Option<NativeCheckpoint> {
-    apply(None, changes, RangeUse::Identity)
+    apply(None, changes.iter(), RangeUse::Identity)
 }
 
 pub(crate) fn identity_hash(page: &[u8]) -> Option<[u8; 32]> {
     Some(identity_apply(&[native_changes(None, page)?])?.normalized_hash())
 }
 
-fn apply(
+// A journal path owns all of its source bytes and witnesses already.
+// Avoid copying an entire page's history each time a pin is materialized.
+pub(crate) fn apply_borrowed(
     base: Option<&NativeCheckpoint>,
-    changes: &[NativeChange],
+    changes: &[&NativeChange],
+) -> Option<NativeCheckpoint> {
+    apply(base, changes.iter().copied(), RangeUse::Display)
+}
+
+fn apply<'a>(
+    base: Option<&'a NativeCheckpoint>,
+    changes: impl Iterator<Item = &'a NativeChange> + Clone,
     usage: RangeUse,
 ) -> Option<NativeCheckpoint> {
     let old = if let Some(cp) = base {
@@ -598,11 +607,10 @@ fn apply(
     } else {
         &[]
     };
-    require(changes.iter().all(|c| c.rules == RULES))?;
+    require(changes.clone().all(|c| c.rules == RULES))?;
     combine(
         old.iter().map(|r| (r, true, true)).chain(
             changes
-                .iter()
                 .filter(|c| !c.is_empty())
                 .map(|c| (&c.records, c.initial, false)),
         ),

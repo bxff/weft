@@ -5,7 +5,7 @@ import {
 import { Pen } from '@weft/rm-format'
 import {
     applyDashPattern, dottedDots, drawShapeToInk, fillContours, flattenSvgD, mapToRmSpace,
-    pathBuilderCommands, polylineToPoints, RM_SCALE, textToGlyphParts, tldrawWidthToRmMarkerWidth,
+    pathBuilderCommands, polylineToPoints, RM_SCALE, textToGlyphParts, tldrawColorToPenColor, tldrawWidthToRmMarkerWidth,
     walkPathCommands, type GlyphPart, type InkStroke, type ShapeTransform,
 } from '@weft/rm-ink'
 import type { ProjectionFontLoader, ProjectionFamily, ProjectionFontKey } from './projection-fonts'
@@ -120,7 +120,7 @@ export class ShapeInkProjector {
         const props = shape.props as { size?: string; scale?: number; dash?: string }
         const sw = (STROKE_SIZES[props.size ?? 'm'] ?? 3.5) * (props.scale ?? 1)
         const width = tldrawWidthToRmMarkerWidth(sw)
-        const color = shape.type === 'note' ? tintColor(shape) : colorOf(shape)
+        const color = shape.type === 'note' ? tintColor(shape.type, colorOf(shape)) : colorOf(shape)
         const toRm = this.pageMapper()
         // dash:'draw' shapes render through PathBuilder.toDrawD (rounded
         // corners + seeded wobble) — projecting the raw skeleton shipped
@@ -165,7 +165,10 @@ export class ShapeInkProjector {
         }
         const width = tldrawWidthToRmMarkerWidth(sw)
         const pitch = Math.max(sw / RM_SCALE * 0.9, 1)
-        const color = fill === 'semi' ? 'white' : fill === 'tint' || fill === 'solid' ? tintColor(shape) : colorOf(shape)
+        const color = fill === 'semi' ? 'white'
+            : fill === 'tint' || fill === 'solid'
+              ? labelBacking(shape.type, shape.props) ?? tintColor(shape.type, colorOf(shape))
+              : colorOf(shape)
         return fillContours(body.map(s => s.points), pitch).map((line, i) => ({
             partKey: `fill:${i}`,
             strokes: [{ points: polylineToPoints(line, { width }), color }],
@@ -443,27 +446,29 @@ function colorOf(shape: TLShape): string {
 
 // Native pages have a fixed palette. Keep the SDK's translucent backgrounds
 // distinct from their outlines and the ink that labels them.
-function tintColor(shape: TLShape) {
-    const color = colorOf(shape)
-    if (color === 'black') return shape.type === 'note' ? 'yellow' : 'grey'
+function tintColor(type: TLShape['type'], color: string) {
+    if (color === 'black') return type === 'note' ? 'yellow' : 'grey'
     if (color === 'red' || color === 'orange') return 'light-red'
     if (color === 'green' || color === 'blue') return 'light-' + color
     return color
 }
 
-/** Bump a KIND's entry when the projection pipeline changes what it draws
- *  for that kind (baseline math, font, wrap, wobble, dots): it invalidates
- *  those shapes' stored renderRevision, so each re-projects ONCE on its
- *  next open instead of keeping stale device ink forever (owner: the heart
- *  label's old wrap survived the fix). PER KIND, not global — a global bump
- *  mass-re-projected every shape on every seeded page at once, which raced
- *  the device-text flows. History: text 2 = Informal font + spans layout;
- *  label kinds 3 = LABEL_FONT_SIZES/padding fix.
- */
+// SDK notes and translucent solid fills can share a native pen with a
+// visibly distinct label. Use a neutral backing only for these collisions.
+// Keep the outline, label, and explicit opaque fills in their authored colors.
+function labelBacking(type: TLShape['type'], saved: object) {
+    const props = saved as { color?: string; labelColor?: string; fill?: string; richText?: unknown; text?: string }
+    if (type !== 'note' && !(type === 'geo' && props.fill === 'solid')) return
+    const label = props.labelColor
+    if (!label || (type === 'note' && label === 'white')) return
+    const tint = tintColor(type, props.color ?? 'black')
+    if (tldrawColorToPenColor(label) !== tldrawColorToPenColor(tint) || !extractPlainText(props).trim()) return
+    return label === 'white' || label === 'yellow' ? 'grey' : 'white'
+}
+
+// A new version prevents reuse of old geometry on the next content edit.
+// Opening or replaying a page only restores its accepted projection.
 const PROJECTION_VERSION: Record<string, number> = {
-    // the RM_SCALE 72->144 unit change re-projects EVERY kind once: old
-    // web-authored ink was written at the huge ratio and shrinks to its
-    // device-natural size on the next open of its page
     text: 4,
     geo: 6,
     arrow: 6,
@@ -482,6 +487,8 @@ export function projectionRevision(type: TLShape['type'], t: Mat, saved: object)
             : saved
     const json = JSON.stringify({
         v: PROJECTION_VERSION[type] ?? 1,
+        // Keep unrelated projection revisions byte-for-byte compatible.
+        backing: labelBacking(type, saved),
         p,
         m: [t.a, t.b, t.c, t.d, Math.round(t.e * 100), Math.round(t.f * 100)],
     })

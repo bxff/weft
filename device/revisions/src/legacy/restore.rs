@@ -54,21 +54,20 @@ impl Pages {
                 // A verified append on an unchanged ancestry cannot have
                 // dropped a record. Avoid replaying the preceding notebook
                 // for every ordinary pen append.
-                let append = clean
-                    && file.appended
-                    && h.action == Action::Edit
-                    && before
-                        .as_deref()
-                        .zip(after.as_deref())
-                        .is_some_and(|(old, next)| {
-                            next.starts_with(old) && ink::native_changes(Some(old), next).is_some()
-                        });
+                let mut verified = None;
+                if clean && file.appended && h.action == Action::Edit {
+                    if let (Some(old), Some(next)) = (&before, &after) {
+                        if next.starts_with(old) {
+                            verified = ink::native_changes(Some(old), next);
+                        }
+                    }
+                }
                 // An inherited checkpoint may itself contain replacements.
                 // Reuse those identities, including the source's erasures,
                 // so publishing a writer cannot draw each stroke twice.
                 let inherited = matches!(h.action, Action::Merge | Action::Adopt)
                     && file.value == old.version(&h.source, &key);
-                if inherited || before.is_some() && !append {
+                if inherited || before.is_some() && verified.is_none() {
                     before = selected(log, previous, &key, before)?;
                     if inherited {
                         ids = self.bindings(old, &h.source, &key).unwrap_or_default();
@@ -89,9 +88,14 @@ impl Pages {
                     if let Some(target) = &mut after {
                         if let Some(live) = &before {
                             if live != target {
-                                let (page, remap) = replay(&old.vault, group, live, target)?;
-                                compose(&mut ids, remap);
-                                *target = page;
+                                match replay(&old.vault, group, live, target)? {
+                                    Replay::Direct(edit) => verified = Some(edit),
+                                    Replay::Opaque => (),
+                                    Replay::Restore(page, remap) => {
+                                        compose(&mut ids, remap);
+                                        *target = page;
+                                    }
+                                }
                             }
                         }
                         self.projected
@@ -100,7 +104,11 @@ impl Pages {
                             .insert(key.clone(), ids.clone());
                     }
                 }
-                batch.put(key, before, after)?;
+                if let Some(edit) = verified.filter(|_| before != after) {
+                    batch.import_ink(key, edit)?;
+                } else {
+                    batch.put(key, before, after)?;
+                }
             }
             let overlay = format!("{group}/overlay");
             if entry.files.contains_key(&overlay) || ids != prior {
@@ -179,24 +187,44 @@ fn selected(log: &Log, tip: &str, key: &str, raw: Option<Vec<u8>>) -> Result3<Op
     })
 }
 
-fn replay(vault: &Vault, group: &str, live: &[u8], desired: &[u8]) -> Result3<(Vec<u8>, Aliases)> {
+enum Replay {
+    Direct(ink::NativeChange),
+    Restore(Vec<u8>, Aliases),
+    Opaque,
+}
+
+fn replay(vault: &Vault, group: &str, live: &[u8], desired: &[u8]) -> Result3<Replay> {
     let (Some(initial), Some(edit)) = (
         ink::native_changes(None, live),
         ink::native_changes(Some(live), desired),
     ) else {
         // Carry unrecognized bytes verbatim. The ordinary v3 opaque-file
         // guard holds them and authenticates any subsequent conversion.
-        return Ok((desired.to_vec(), Aliases::new()));
+        return Ok(Replay::Opaque);
     };
     // Preserve newly allocated IDs, just as a normal edit would. Then
     // explicitly retire any missing records and revive tombstoned ones.
-    let joined = ink::identity_apply(&[initial, edit]);
-    let target = ink::identity_hash(desired).ok_or(INVALID)?;
+    let inputs = [initial, edit];
+    let joined = ink::identity_apply(&inputs);
+    let [initial, edit] = inputs;
+    drop(initial);
+    let desired_view = ink::native_changes(None, desired)
+        .and_then(|page| ink::identity_apply(&[page]))
+        .ok_or(INVALID)?;
+    // Structural equality includes the movement, retirement and text
+    // evidence. Equal checkpoints have identical signed hash inputs.
+    // Avoid serializing and hashing both large pages on direct replay.
+    if joined.as_ref() == Some(&desired_view) {
+        return Ok(Replay::Direct(edit));
+    }
+    let target = desired_view.normalized_hash();
+    drop(desired_view);
     if let Some(page) = &joined {
         if page.normalized_hash() == target {
-            return Ok((desired.to_vec(), Aliases::new()));
+            return Ok(Replay::Direct(edit));
         }
     }
+    drop(edit);
     // Match Log::restore. Equivalent choices by two writers must revive
     // each deleted stroke only once, including before publication.
     let author = Sha256::new()
@@ -211,5 +239,6 @@ fn replay(vault: &Vault, group: &str, live: &[u8], desired: &[u8]) -> Result3<(V
     joined
         .and_then(|page| ink::import_snapshot(page.page(), desired, author))
         .or_else(|| ink::import_snapshot(live, desired, author))
+        .map(|(page, remap)| Replay::Restore(page, remap))
         .ok_or(INVALID)
 }

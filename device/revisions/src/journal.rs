@@ -419,7 +419,16 @@ impl Journal {
             self.uncertain = true;
             return Err(error.unwrap_or_else(|| io::Error::other(e)));
         }
+        // This conversion already authenticated each physical installation.
+        // Keep its negative result so a reboot need not convert it again.
+        let mut unchanged = BTreeMap::new();
         for install in installs {
+            if installed
+                .get(&install.installed)
+                .is_some_and(BTreeMap::is_empty)
+            {
+                unchanged.insert(install.writer.clone(), install.installed.clone());
+            }
             let view = |id: &str| {
                 Ok::<_, io::Error>(View {
                     id: id.to_owned(),
@@ -482,7 +491,9 @@ impl Journal {
                 },
             );
         }
-        self.commit()
+        self.commit()?;
+        self.cache_unchanged_v2(&unchanged);
+        Ok(())
     }
 
     pub fn originating_writer(&self) -> Option<&str> {

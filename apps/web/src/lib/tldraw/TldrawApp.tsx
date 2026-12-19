@@ -1,3 +1,4 @@
+import { downloadBytes } from '../download'
 import { PaperProInk } from './PaperProInk'
 import { DetachedActions } from './DetachedActions'
 
@@ -270,19 +271,6 @@ function WeftKeyboardShortcutsDialog(props: TLUiKeyboardShortcutsDialogProps) {
             </TldrawUiMenuGroup>
         </DefaultKeyboardShortcutsDialog>
     )
-}
-
-/** Trigger a browser download of `bytes` as `filename`. */
-function downloadBytes(bytes: Uint8Array, filename: string, mime: string): void {
-    const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mime }))
-    const a = document.createElement('a')
-    a.href = url
-    a.download = filename
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
-    // revoke after the click has had a tick to start the download
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 /** The default main menu plus a "Download .rm" item: the native reMarkable v6

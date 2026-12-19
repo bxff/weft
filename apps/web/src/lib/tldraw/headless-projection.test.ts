@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { toRichText } from 'tldraw'
-import { RM_SCALE } from '@weft/rm-ink'
+import { GeoShapeUtil, NoteShapeUtil, toRichText } from 'tldraw'
+import { RM_SCALE, tldrawColorToPenColor } from '@weft/rm-ink'
 import { createHeadlessProjector } from './headless-projection'
 
 const origin = { id: 'shape:example', x: 15, y: -6, rotation: Math.PI / 2 }
@@ -41,4 +41,33 @@ test('plain text uses the regular face once, with stable glyph keys across TipTa
     const richText = { ...props.richText, attrs: { dir: 'auto' } }
     expect(project({ ...shape, props: { ...props, richText } })).toEqual(result)
     expect(reads).toEqual(['sans'])
+})
+
+test('a label remains legible when its SDK tint and glyphs would use the same native pen', () => {
+    const project = createHeadlessProjector(() => {
+        const path = new URL('../../../static/fonts/projection/WeftOverlaySans.woff', import.meta.url)
+        return Uint8Array.from(readFileSync(path)).buffer
+    })
+    const pens = (type: 'geo' | 'note', color: string, labelColor: string, fill = 'solid', text = 'Hi') => {
+        const defaults = type === 'geo'
+            ? { ...GeoShapeUtil.prototype.getDefaultProps(), fill }
+            : NoteShapeUtil.prototype.getDefaultProps()
+        const props = { ...defaults, font: 'sans', richText: toRichText(text), color, labelColor }
+        const { parts } = project({ ...origin, type, props })
+        const pen = (key: string) => parts.find(p => p.partKey.startsWith(key))?.strokes[0]?.color
+        return [pen('fill:'), pen('contour:'), pen('label:glyph:')]
+    }
+    for (const [type, color, label] of [
+        ['geo', 'black', 'grey'], ['geo', 'violet', 'light-violet'], ['geo', 'blue', 'light-blue'],
+        ['note', 'black', 'yellow'], ['note', 'light-red', 'light-red'],
+    ] as const) {
+        const [background, , glyph] = pens(type, color, label)
+        expect(glyph).toBe(label)
+        expect(background).toBeDefined()
+        expect(tldrawColorToPenColor(background!)).not.toBe(tldrawColorToPenColor(label))
+    }
+    expect(pens('geo', 'violet', 'violet')).toEqual(['white', 'violet', 'violet'])
+    expect(pens('geo', 'violet', 'violet', 'fill')).toEqual(['violet', 'violet', 'violet'])
+    expect(pens('geo', 'violet', 'violet', 'solid', '')).toEqual(['violet', 'violet', undefined])
+    expect(pens('geo', 'red', 'black')).toEqual(['light-red', 'red', 'black'])
 })

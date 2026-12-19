@@ -152,17 +152,22 @@ impl Store {
     // guards. Never open it, infer staleness from its contents or remove
     // it. A dangling link still occupies the lock's name.
     pub(crate) fn check_local_lock(&self, doc: &str) -> io::Result<()> {
-        match self
-            .xochitl_dir
-            .join(format!("{doc}.lock"))
-            .symlink_metadata()
-        {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-            // incomplete() distinguishes OS lock contention from partial
-            // downloads by the presence of a raw OS error.
-            Ok(_) => Err(io::Error::from_raw_os_error(libc::EWOULDBLOCK)),
+        // xochitl also checks .dirty before clearing pending changes.
+        // Leave the live document to xochitl until both paths disappear.
+        for suffix in ["lock", "dirty"] {
+            match self
+                .xochitl_dir
+                .join(format!("{doc}.{suffix}"))
+                .symlink_metadata()
+            {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+                // incomplete() distinguishes OS lock contention from partial
+                // downloads by the presence of a raw OS error.
+                Ok(_) => return Err(io::Error::from_raw_os_error(libc::EWOULDBLOCK)),
+            }
         }
+        Ok(())
     }
 
     pub(crate) fn check_quiet(&self, doc: &str) -> io::Result<()> {
@@ -207,7 +212,7 @@ impl Store {
                     || matches!(
                         ext,
                         "metadata"
-                            | "lock" // Checked directly, never cache or capture a live lock.
+                            | "lock" | "dirty" // Checked directly. Never capture a live marker.
                             | "content"
                             | "pagedata"
                             | "pdf"
