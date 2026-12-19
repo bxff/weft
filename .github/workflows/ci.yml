@@ -218,3 +218,6 @@ jobs:
       - name: Exercise the encrypted library and editor
         if: matrix.suite == 'browser'
         run: node node_modules/@playwright/test/cli.js test --workers=1
+      - name: Verify an encrypted notebook opens with visible ink in a fresh browser
+        if: matrix.suite == 'browser'
+        run: WEFT_BENCH_RUNS=1 bun --no-env-file apps/web/bench/cold.ts
