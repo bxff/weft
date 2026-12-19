@@ -40,6 +40,9 @@ test('move encrypted CLI shapes in the web editor and read them back', async ({ 
             await expect(page.locator(`.tl-shape[data-shape-type=${kind}]:not(.tl-shape-background)`)).toBeVisible()
         }
         await page.locator('.tl-shape[data-shape-type=text]').filter({ hasText: 'Title' }).click()
+        // A selected label alone is insufficient. Keyboard nudges are
+        // handled by the editor container, even on the first click.
+        await expect(page.locator('.tl-container:focus-within')).toBeVisible()
         await page.keyboard.press('ControlOrMeta+a')
         const directory = directoryId(page)
         await Promise.all([

@@ -2,6 +2,9 @@ import { readFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 import { startTestRelay } from './test-relay'
 
+// The quota and incomplete profile replies come from Playwright routes.
+test.use({ serviceWorkers: 'block' })
+
 test('self-hosted setup uses the signed-in library and rejects an incomplete profile', async ({ page }) => {
     const password = 'setup-test-password'
     const relay = await startTestRelay({ WEFT_PASSWORD: password },

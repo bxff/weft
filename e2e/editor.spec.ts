@@ -5,6 +5,10 @@ import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { colorPagesPdf } from './pdf-fixture'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
+// WebKit can route requests through the worker before Playwright's
+// page routes. Only these network fault tests must bypass it.
+const networkTest = test.extend({ serviceWorkers: 'block' })
+
 test('import pages in a folder and recover the original PDF', async ({ page, context }) => {
     await createLibrary(page)
     await createItem(page, 'Inbox', 'folder')
@@ -254,7 +258,8 @@ test('Undo follows a restored character even after an offline tab changes writer
     await page.bringToFront()
     await typeColumn(page, 'ABC')
     await peer.bringToFront()
-    await typeColumn(peer, 'AB', 'Home')
+    // On macOS Home scrolls the document in Firefox and WebKit.
+    await typeColumn(peer, 'AB', process.platform === 'darwin' ? 'Meta+ArrowLeft' : 'Home')
     const column = peer.locator('[data-shape-type=device-text]')
     await expect(column).toHaveText('ABStart')
     await typeColumn(peer, 'BStart', 'ControlOrMeta+a')
@@ -528,7 +533,7 @@ test('duplicate grouped ink in the original paint order', async ({ page }) => {
     expect([...scene.walk()].flatMap(([, line]) => line.kind === 'line' ? [line.color] : [])).toEqual([...colors, ...colors])
 })
 
-test('recover editable shapes on a tablet duplicate without redrawing the page', async ({ page }) => {
+networkTest('recover editable shapes on a tablet duplicate without redrawing the page', async ({ page }) => {
     await createLibrary(page)
     await createItem(page, 'Original')
     await openNotebook(page, 'Original')
@@ -880,7 +885,7 @@ test('retries text after a background sync runs out of browser storage', async (
     await expect(page.locator(text)).toHaveText('Keep me')
 })
 
-test('a notebook held while editing sends its pending changes when the tablet returns it', async ({ page }) => {
+networkTest('a notebook held while editing sends its pending changes when the tablet returns it', async ({ page }) => {
     let book = '', held = '', requested = 0, uploaded = false, renewed = false, opened = false
     await page.route('**/api/encrypted/**', async route => {
         const req = route.request(), url = new URL(req.url())

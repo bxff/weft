@@ -169,8 +169,11 @@ test('a second profile wakes the editor while an older verified read is stalled'
         await expect.poll(() => count(page, 'changed'), { timeout: 4000 }).toBeGreaterThan(before)
         const text = page.locator('.tl-shape[data-shape-type=text]')
         await expect(text).toHaveCount(0)
+        const title = page.getByTitle('Rename notebook')
+        await title.focus()
         await page.evaluate(() => window.weftWatch.release?.())
         await expect(text).toHaveText('Arrived remotely', { timeout: 4200 })
+        await expect(title).toBeFocused()
     } finally { await peer.close() }
 })
 

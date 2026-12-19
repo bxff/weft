@@ -192,7 +192,10 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                 await expect(panel).toBeVisible()
                 const trigger = page.getByRole('button', { name: /Tablet offline/ })
                 await trigger.press('Enter')
-                await page.keyboard.press('Tab')
+                // With macOS's default keyboard navigation, WebKit uses
+                // Option-Tab to visit links as well as form fields.
+                const links = process.platform === 'darwin' && browser.browserType().name() === 'webkit'
+                await page.keyboard.press(links ? 'Alt+Tab' : 'Tab')
                 await expect(upgrade).toBeFocused()
                 await page.keyboard.press('Escape')
                 await expect(panel).toBeHidden()
@@ -225,7 +228,15 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                 await expect(button('New notebook')).toHaveCount(0)
                 return profile
             } finally {
-                await context.close()
+                // Back navigation can still have asset reads in flight. Stop
+                // the pages before removing the loopback routes, then let
+                // route.fulfill finish using the context's response bodies.
+                try {
+                    for (const tab of context.pages()) await tab.close()
+                    await context.unrouteAll({ behavior: 'wait' })
+                } finally {
+                    await context.close()
+                }
                 expect(unexpected).toBe(0)
             }
         }

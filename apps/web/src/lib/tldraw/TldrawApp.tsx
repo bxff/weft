@@ -717,6 +717,17 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
             <div
                 style={{ position: 'absolute', inset: 0 }}
                 inert={pageBlocked}
+                onPointerUpCapture={event => {
+                    // WebKit can leave focus on the body after selecting a label.
+                    // tldraw handles arrow keys on its container. Leave inputs,
+                    // dialogs and active text editors in control of their focus.
+                    if (!editor || preview || suspended || pageBlocked || !event.isPrimary || event.button !== 0 ||
+                        !(event.target instanceof Element) || !event.target.closest('.tl-canvas') ||
+                        editor.getEditingShapeId()) return
+                    const container = editor.getContainer()
+                    const doc = container.ownerDocument
+                    if (doc.activeElement === doc.body) container.focus({ preventScroll: true })
+                }}
             >
             {/* acceptedImage/VideoMimeTypes are TOP-LEVEL <Tldraw> props in
                 tldraw 5 (NOT `options` — that's silently ignored and the picker

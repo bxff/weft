@@ -27,7 +27,8 @@
     let field = $state<HTMLInputElement>()
     let value = $state('')
 
-    export function focusTitle() { titleButton?.focus() }
+    export function focusTitle() { titleButton?.focus({ preventScroll: true }) }
+    export function titleFocused() { return document.activeElement === titleButton }
     export function picking() { return picker || !!editing }
 
     function go(to: number | 'add' | 'remove') {

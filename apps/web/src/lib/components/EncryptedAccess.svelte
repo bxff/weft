@@ -475,6 +475,9 @@
             const idle = editor?.idleNotebook()
             if (!current() || header?.picking() || idle?.localRevision !== parent || repair !== book.editorRepair) return
             const foreground = busy
+            // A background handoff also replaces the header. Keep keyboard
+            // focus after a rename unless the user moved to another control.
+            const titleFocused = header?.titleFocused()
             const focus = editor?.captureFocus()
             busy = true
             try {
@@ -506,9 +509,12 @@
                 throw Error()
             } finally {
                 busy = foreground
-                if (focus) {
+                if (focus || titleFocused) {
                     await tick()
-                    if (access.current() && canvas === view) focus.restore()
+                    if (access.current() && canvas === view && document.activeElement === document.body) {
+                        if (titleFocused) header?.focusTitle()
+                        else focus?.restore()
+                    }
                 }
                 address()
             }

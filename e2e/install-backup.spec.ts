@@ -58,6 +58,8 @@ test('reset instructions require a confirmed restore check', async ({ page }) =>
     await expect(back).toHaveAttribute('aria-disabled', 'true')
     const fullSlide = developerMode.getByRole('img', { name: /with the menu button visible/ })
     await expect(fullSlide).toBeVisible()
+    await fullSlide.scrollIntoViewIfNeeded()
+    await expect.poll(() => fullSlide.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true)
     const scene = await fullSlide.evaluate(async (img: HTMLImageElement) => {
         await img.decode()
         const canvas = document.createElement('canvas')
