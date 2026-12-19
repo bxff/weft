@@ -183,6 +183,7 @@
                 </p>
             {:else}
                 <p>Setup verifies the tablet release with GitHub CLI. After a firmware update, you may need to run setup again.</p>
+                <p>Prefer a local build? <a class="wf-link" href="/docs/self-hosting#build-the-tablet-companion">Build the tablet companion</a> from source.</p>
             {/if}
             <label class="flex flex-wrap items-center gap-2.5">
                 <span style="color: var(--gray-b)">Tablet → web delay</span>

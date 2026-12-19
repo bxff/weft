@@ -84,7 +84,7 @@ test('equivalent restores share native record IDs even when one copy saw an unre
     }
     // Both browsers edit the same native run. One erases the whole
     // word, the other keeps part of it. The replacement origins must agree.
-    for (const full of ['ABC', 'X🌱Z', 'A\nB']) {
+    for (const [full, retained] of [['ABC','A'], ['X🌱Z','X'], ['A\nB','A'], ['A\uFEFFB','A\uFEFF'], ['A\uFEFFB','B']] as const) {
         const a = open(), b = open()
         try {
             const original = await put(a,[['content',sheet()],[ink,blank(p)],[q+'/ink',blank(q)]])
@@ -95,7 +95,7 @@ test('equivalent restores share native record IDs even when one copy saw an unre
                 editPageText(await read(s),doc,value,crypto.randomUUID())
                 return put(s,[[ink,doc.serialize()]])
             }
-            const blanked = await shorten(a,''), shortened = await shorten(b,full[0]!)
+            const blanked = await shorten(a,''), shortened = await shorten(b,retained)
             const x = restore(a,target), y = restore(b,target)
             for (const save of [shortened,y]) accept(a,save)
             for (const save of [x,blanked,x]) accept(b,save)

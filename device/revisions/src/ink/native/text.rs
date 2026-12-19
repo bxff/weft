@@ -898,8 +898,12 @@ impl<'a> Text<'a> {
             for run in desired.0.values().filter(|r| r.links.deleted == 0) {
                 let (slot, mut clock) = run.links.id;
                 for ch in run.value.chars() {
-                    cuts.insert((slot, clock));
-                    require(cuts.len() <= MAX_RECORDS)?;
+                    // A leading FEFF is a byte-order marker on the wire.
+                    // Keep an interior character attached to its predecessor.
+                    if ch != '\u{feff}' {
+                        cuts.insert((slot, clock));
+                        require(cuts.len() <= MAX_RECORDS)?;
+                    }
                     clock += ch.len_utf16() as u64;
                 }
             }
