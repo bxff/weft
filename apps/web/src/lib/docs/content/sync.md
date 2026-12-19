@@ -3,11 +3,15 @@ title: How sync works
 description: Follow two offline edits through the encrypted relay, from a missing save to a restored page.
 ---
 
-You draw on a PDF while your tablet is offline. A minute later, you add a label to the same page in a browser. When the tablet reconnects, each device needs one edit. Both already have the PDF.
+You draw on a PDF offline. Your tablet numbers that save **T8**. In the browser, you add a label to the same page. That’s **B6**.
+
+The boxes under each device show what it has before sync. The browser has tablet saves through T7. The tablet has browser saves through B5.
 
 ![The tablet sends a stroke and the browser sends a label through the encrypted relay.](./figures/relay.svg)
 
-Each device compresses its edits when that saves space, then encrypts them. The relay stores the sealed saves in PostgreSQL. Devices with the key open them and combine the changes. The relay can see request times, sizes and which ranges an account asks for. File names, drawings and edit times stay encrypted.
+The tablet sends T8 and receives B6. The browser does the reverse. Both now have **T8 and B6**. The PDF stays where it is.
+
+Each device encrypts its edits, compressing them first when that reduces their size. The relay stores the sealed bytes in PostgreSQL. Devices with the key open them and combine the changes. The relay can see request times, sizes and which ranges an account asks for. File names, drawings and edit times stay encrypted.
 
 ## Which saves are missing?
 
