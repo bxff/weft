@@ -15,6 +15,9 @@
     import { DropdownMenu } from 'bits-ui'
     import LibraryDialog, { folderPath } from './LibraryDialog.svelte'
     import NotebookHeader from './NotebookHeader.svelte'
+    import BranchPanel from '../branches/BranchPanel.svelte'
+    import type { Branches, BranchSummary } from '../../../../../device/revisions/branches'
+    import { watchChanges } from '../../../../../device/revisions/watch'
     import TabletSync from './TabletSync.svelte'
     import LibrarySearch from './LibrarySearch.svelte'
     import { SvelteMap } from 'svelte/reactivity'
@@ -29,12 +32,20 @@
     import { onDestroy, onMount, tick, untrack } from 'svelte'
     import { pushState, replaceState } from '$app/navigation'
     import { place } from '$lib/library-link'
+    import { openWithDeadline } from '$lib/open-deadline'
 
     type Client = typeof import('../../../../../device/revisions/client')
     type Library = Awaited<ReturnType<Client['Library']['recover']>>
     type Session = Awaited<ReturnType<Client['Notebook']['recover']>>
     type PageHistory = Awaited<ReturnType<Session['book']['editorHistory']>>
     type RemovedPage = PageHistory['removed'][number]
+    const historyTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' })
+    function historyLabel(group: PageHistory['groups'][number]) {
+        if (!group.time || group.time > 8.64e15) return 'Saved on this page'
+        const count = group.versions.length
+        return historyTime.format(group.time) + (count > 1 ? ' · ' + count + ' saves' : '') +
+            (group.skew ? ' · Device clock differs' : '')
+    }
     type Item = ReturnType<Library['list']>[number]
 
     let { access, settings, deleted }: { access: Access; settings: boolean; deleted: (key: string, message: Promise<string>) => void } = $props()
@@ -139,20 +150,30 @@
     // Visits, local edits and upload receipts do not change the directory.
     // Share only an invalidation, then read values from our own library.
     let captions = $state(0)
+    let searchRevision = $state(0)
     $effect(() => library?.watchBrowserChanges(field => {
-        if (!document.hidden && !canvas && field === sortMode) captions++
+        // A hidden sibling can deliver the last edit of a tab that closed.
+        if (field === 'content' || field === 'lastModified' || field === 'lastOpened') schedule(650, true)
+        if (document.hidden) return
+        if (field === 'directory') schedule(0)
+        if (canvas) return
+        if (field === sortMode || field === 'content') captions++
+        if (field === 'content' || field === 'lastModified' || field === 'size') searchRevision++
     }))
-    let dates = $state.raw<Map<string, number>>()
+    const dateList = $derived([...entries.keys(), ...trash.keys()].sort().join())
+    let dates = $state.raw<{ mode: Sort; values: Map<string, number> }>()
     $effect(() => {
         void captions
-        dates = undefined
         if (!library || settings || canvas || (sortMode !== 'lastOpened' && sortMode !== 'lastModified')) return
+        void dateList
+        const mode = sortMode
         let active = true
-        void library.browserDates(sortMode).then(times => { if (active) dates = times }).catch(() => {})
+        void library.browserDates(mode).then(values => { if (active) dates = { mode, values } }).catch(() => {})
         return () => { active = false }
     })
     const date = (item: Item) => sortMode === 'created' ? Number(item.metadata.createdTime) || 0 :
-        Math.max(dates?.get(item.document) ?? 0, Number(sortMode === 'lastOpened' ? item.metadata.lastOpened : item.metadata.lastModified) || 0)
+        Math.max(dates?.mode === sortMode ? dates.values.get(item.document) ?? 0 : 0,
+            Number(sortMode === 'lastOpened' ? item.metadata.lastOpened : item.metadata.lastModified) || 0)
     let sizes = $state.raw<Map<string, number>>()
     const sizeList = $derived(sortMode === 'size' && [...entries.values()]
         .filter(item => item.kind !== 'folder' && !item.availability).map(item => item.document).join())
@@ -183,7 +204,7 @@
     const folders = $derived(visible.filter(item => item.kind === 'folder').sort(byName))
     const notebooks = $derived(visible.filter(item => item.kind !== 'folder').sort((a, b) =>
         Number(!!b.metadata.pinned) - Number(!!a.metadata.pinned) || order(b) - order(a) || byName(a, b)))
-    const tabletOnly = $derived([...entries.values()].filter(item => item.availability === 'tablet').length)
+    const tabletHolders = $derived([...entries.values()].filter(item => item.availability === 'tablet').map(item => item.tabletDevice))
     const syncLabel = (item: Item) => item.availability === 'tablet' ? 'Not syncing'
         : item.availability === 'requested' ? 'Waiting for tablet' : 'Syncing'
 
@@ -196,27 +217,35 @@
         for (const item of items) if (!item.excluded) (item.trashed ? removed : live).set(item.document, item)
         entries = live
         trash = removed
-        if (active?.availability) visited = false
+        // A later policy refresh cannot turn a held view into a new visit.
+        if (active?.availability) visited = true
         if (active) folder = here(active)
         if (!entries.has(folder) && !inTrash) folder = ''
         if (!busy) address()
     }
     let busy = $state(false)
-    let opening = $state<string>()
+    let opening = $state.raw<{ name: string; signal: AbortSignal; ready(): void; stop: AbortController }>()
+    const cancelledOpen = Symbol('Cancelled opening')
+    let retryOpen = $state.raw<{ document: string; page?: string | undefined; branch?: string | undefined }>()
     let saving = $state(false)
     let error = $state('')
     let pageFiles = $state.raw<{ page: string; ink: Blob | null; shapes: Blob | null }>()
 
     let session = $state.raw<Session>()
     let inspecting = $state(false)
+    let branches: Branches | undefined
+    let branch = $state.raw<BranchSummary>()
+    let branchDialog = $state(false)
+    const branchPath = $derived(branch ? 'branch/' + branch.id + '/' : '')
+    const archivedBranch = $derived(!!branch && branch.state !== 'active')
     const active = $derived(session && (inspecting ? trash : entries).get(session.document))
     const excluded = $derived(!!(library && session && !active))
     const pageBase = $derived(library && session && !excluded && !active?.availability
-        ? '/library#' + library.id + '/app/' + session.document + '/' : undefined)
+        ? '/library#' + library.id + '/app/' + session.document + '/' + branchPath : undefined)
     const renameTitle = $derived.by(() => {
         // Pin the listing revision when editing starts, including across a peer rename.
         const item = active
-        if (!item || item.trashed || item.availability || access.localOnly || !connected) return
+        if (branch || !item || item.trashed || item.availability || access.localOnly || !connected) return
         return async (name: string, keyboard: boolean) => {
             await update(item, { name })
             // The working indicator temporarily replaces the header.
@@ -243,13 +272,48 @@
     let recovered = $state.raw<{ text: string, remove(): Promise<void> }[]>([])
     let typing = $state(false)
 
-    const pdf = new NotebookPdf()
+    let pdf = new NotebookPdf()
     let background: { stop: AbortController; task: Promise<void> } | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
+    let due = 0
+    let visiblePage = $state(!document.hidden)
+    let directoryLive = false, notebookLive = false, pendingHint = false, deferred = false
+    // Tabs without a shared listener can consume every HTTP/1 connection
+    // with idle watches. Keep a connection for edits by polling instead.
+    const listen = $derived(!!navigator.locks?.request && visiblePage && connected && !settings && !managing && !access.localOnly)
+    const watchedBook = $derived(!excluded && !active?.availability && canvas && !canvas.preview && session?.book)
+    const watchedBranch = $derived(branch?.id)
+
+    // One possible refresh per burst, not one per connection. Hints received
+    // during a poll must still get a turn after its older reads finish.
+    function hint() {
+        if (pendingHint || !access.current() || document.hidden) return
+        pendingHint = true
+        schedule(180)
+    }
+
+    $effect(() => {
+        if (!listen || !library) return
+        const close = watchChanges([library.events(access.scope.key)], access.signal, hint, live => {
+            directoryLive = live
+            if (!live) schedule()
+        })
+        return () => { directoryLive = false; close() }
+    })
+    $effect(() => {
+        void watchedBranch
+        if (!listen || !watchedBook) return
+        const close = watchChanges(watchedBook.events(access.scope.key), access.signal, hint, live => {
+            notebookLive = live
+            if (!live) schedule()
+        })
+        return () => { notebookLive = false; close() }
+    })
 
     $effect(() => {
         if (access.localOnly) {
             clearTimeout(timer)
+            timer = undefined
             background?.stop.abort()
             terms?.close()
             syncDialog?.close()
@@ -280,6 +344,9 @@
     })
 
     async function poll(signal: AbortSignal) {
+        // Firefox can recover connectivity after an offline reload without
+        // dispatching an online event to the new document.
+        connected = navigator.onLine
         const open = library
         const current = () => !signal.aborted && access.current() && open === library
         try {
@@ -293,8 +360,10 @@
                 const parent = displayed
                 try {
                     await exchange(signal)
+                    if (current()) deferred = !!session?.book.editorUpdate()
                 } catch (cause) {
                     if (!current() || access.localOnly || !canvas || displayed !== parent) return
+                    deferred = true
                     const code = (cause as { status?: number })?.status
                     if (code === 409 || code === 423) {
                         if (status === 'synced') status = ''
@@ -315,20 +384,51 @@
         }
     }
 
-    function schedule(delay = 5000) {
-        clearTimeout(timer)
+    let outgoing = false
+    function interval() {
+        // Sharing, a deferred canvas handoff and unconfirmed uploads can
+        // all require work even when the watched streams have not advanced.
+        if (paused || waiting || outgoing || library && !directoryLive ||
+            session && (!notebookLive || deferred || branch?.links.length)) return 5000
+        return 30_000
+    }
+    function schedule(delay = interval(), send = false) {
+        outgoing ||= send
         if (access.localOnly || (!canvas && !library) || managing || !access.current()) return
+        // A retry or a second edit cannot postpone an earlier wakeup.
+        const next = performance.now() + delay
+        if (timer && due <= next) return
+        clearTimeout(timer)
+        due = next
         timer = setTimeout(() => {
             timer = undefined
-            if (background || busy || editing?.kind === 'revise' || !access.current() || document.hidden || !navigator.onLine) return schedule()
+            if (background) return // Its completion schedules the next pass.
+            if (busy || branchDialog || editing?.kind === 'revise') return schedule(pendingHint ? 1000 : 5000)
+            if (!access.current() || document.hidden && !outgoing || !navigator.onLine) return schedule(5000)
+            const sending = outgoing
+            pendingHint = false
+            outgoing = false
             const stop = new AbortController()
-            const task = poll(stop.signal).finally(() => {
+            const task = poll(AbortSignal.any([stop.signal, AbortSignal.timeout(20_000)])).finally(() => {
                 if (background?.stop !== stop) return
                 background = undefined
-                if (!timer) schedule()
+                const changed = outgoing
+                outgoing ||= waiting || sending && paused
+                schedule(pendingHint ? 180 : changed ? 650 : interval())
             })
             background = { stop, task }
         }, delay)
+    }
+
+    function wake() {
+        visiblePage = !document.hidden
+        if (!visiblePage || !access.current()) return
+        connected = navigator.onLine
+        captions++
+        searchRevision++
+        viewed()
+        pendingHint = true
+        schedule(0)
     }
 
     function syncStatus(held: string[]) {
@@ -341,10 +441,32 @@
         const view = canvas!
         const parent = displayed
         const current = () => !access.localOnly && !signal.aborted && access.current() && canvas === view && displayed === parent
+        let sharingIssue: string | undefined
+        if (branch && branches) {
+            const remote = await branches.exchange(signal).catch(cause => {
+                const issue = (cause as { sharing?: string })?.sharing
+                if (!issue) throw cause
+                // Keep the owner's editable copy in sync even when a guest
+                // change or a new audience projection cannot be accepted.
+                sharingIssue = (cause as { paper?: boolean })?.paper
+                    ? 'A guest edited an earlier page or PDF. Revoke the edit link in Branches → Share to keep those edits separate.'
+                    : issue === 'edit'
+                    ? 'A public edit failed verification. Revoke the edit link in Branches → Share to keep it separate.'
+                    : 'Sharing paused. Check this branch for unsupported pages or hidden layers.'
+                return branch
+            })
+            if (!current() || !remote) return
+            branch = remote
+            if (archivedBranch) {
+                status = 'Branch archived. Restore it to continue editing.'
+                return
+            }
+        }
         const held = await book.exchangeEditor(undefined, signal)
         if (!current() || !editor?.idleNotebook()) return
         const target = book.editorUpdate()
         if (target) {
+            const repair = book.editorRepair
             // Keep accepting input throughout the download. A pen stroke
             // or an unfinished text edit defers only the local handoff.
             const page = pages[index]!
@@ -353,12 +475,15 @@
             const next = order.indexOf(page)
             const data = next < 0 ? undefined : await book.page(target, page, true)
             const idle = editor?.idleNotebook()
-            if (!current() || header?.picking() || idle?.localRevision !== parent) return
+            if (!current() || header?.picking() || idle?.localRevision !== parent || repair !== book.editorRepair) return
             const foreground = busy
+            // A background handoff also replaces the header. Keep keyboard
+            // focus after a rename unless the user moved to another control.
+            const titleFocused = header?.titleFocused()
             const focus = editor?.captureFocus()
             busy = true
             try {
-                const revision = await book.adoptEditor(parent, target)
+                const revision = await book.adoptEditor(parent, target, repair)
                 if (!access.current() || canvas !== view) return
                 if (!data || book.editorAuthor !== view.journal.authorUuid ||
                     JSON.stringify(data.source) !== JSON.stringify(view.journal.source)) await readPage()
@@ -386,25 +511,37 @@
                 throw Error()
             } finally {
                 busy = foreground
-                if (focus) {
+                if (focus || titleFocused) {
                     await tick()
-                    if (access.current() && canvas === view) focus.restore()
+                    if (access.current() && canvas === view && document.activeElement === document.body) {
+                        if (titleFocused) header?.focusTitle()
+                        else focus?.restore()
+                    }
                 }
                 address()
             }
         }
-        status = syncStatus(held)
+        status = book.main.disagreement
+            ? 'These saves produced different pages on two devices. Weft kept both sets of edits and will check again.'
+            : held.length ? syncStatus(held) : sharingIssue ?? syncStatus(held)
         if (!visited && !held.length && !book.editorUpdate()) viewed()
     }
 
     // Reading the encrypted page can succeed even if the editor fails to load.
     // Count one foreground visit once the user can edit the notebook.
     let visited = false
+    let readyPage: NotebookPage | undefined
     function viewed() {
-        if (!canvas || canvas.preview || !session || excluded || active?.availability || document.hidden || !access.current()) return
-        if (!library || visited) return void session.book.viewed()
+        if (branch || !canvas || canvas !== readyPage || canvas.preview || !session || excluded || active?.availability ||
+            document.hidden || pendingLink || !access.current() || visited) return
+        const current = session
         visited = true
-        void library.markOpened(session.document, session.book, mode() === 'local').catch(() => {})
+        const saved = library ? library.markOpened(current.document, current.book, mode() === 'local') : current.book.viewed()
+        void saved.catch(() => {
+            if (session !== current || !access.current()) return
+            visited = false
+            status = 'Couldn’t save the last opened date. Weft will retry.'
+        })
     }
 
     // A shallow history traversal does not run SvelteKit's navigation hooks.
@@ -459,7 +596,7 @@
 
     function address(push = false) {
         if (!library || settings || pendingLink || following || !access.current()) return
-        const target = canvas && session && pages[index] ? 'app/' + session.document + '/' + pages[index]
+        const target = canvas && session && pages[index] ? 'app/' + session.document + '/' + branchPath + pages[index]
             : folder ? 'folder/' + folder : ''
         const hash = target ? '#' + library.id + '/' + target : ''
         if (location.hash !== hash) (push ? pushState : replaceState)('/library' + hash, {})
@@ -493,7 +630,7 @@
                 if (item && !find()) return
             }
             const target = find()
-            if (target) await visit(target, link?.page)
+            if (target) await visit(target, link?.page, link?.branch)
             else enter(id === 'trash' ? 'trash' : '')
         } finally {
             following = false
@@ -503,10 +640,13 @@
 
     function closeBook() {
         visited = false
+        readyPage = undefined
         pdf.close()
+        pdf = new NotebookPdf()
         if (session) search?.index.delete(session.document)
         session?.book.close()
-        inspecting = false
+        inspecting = branchDialog = false
+        branches = branch = undefined
         session = canvas = preview = retained = undefined
         tools = {}
         recovered = []
@@ -518,14 +658,36 @@
         index = 0
     }
 
-    async function readPage(requested?: number | string, history?: PageHistory, choice?: string | RemovedPage) {
+    async function keepPageFiles(book: Session['book'], revision: string, page: string, signal?: AbortSignal) {
+        const file = async (name: string) => {
+            const bytes = await book.read(revision, page + '/' + name).catch(() => undefined)
+            return bytes ? new Blob([bytes as BlobPart]) : null
+        }
+        const [ink, shapes] = await Promise.all([file('ink'), file('overlay')])
+        if ((ink || shapes) && !signal?.aborted && access.current() && session?.book === book)
+            pageFiles = { page, ink, shapes }
+    }
+
+    async function failedEditor(live: NotebookPage, message: string) {
+        const attempt = opening
+        if (canvas !== live || !attempt || !session) return
+        if (message !== 'Could not load the editor.')
+            await keepPageFiles(session.book, displayed, pages[index]!, attempt.signal)
+        if (opening === attempt) attempt.stop.abort(Error(message))
+    }
+
+    async function readPage(requested?: number | string, history?: PageHistory, choice?: string | RemovedPage): Promise<void> {
         const book = session!.book
+        const repair = book.editorRepair
+        const attempt = opening, sheet = pdf
         const parent = inspecting ? session!.tip : history?.parent ?? book.editorTip()
         const selected = typeof choice === 'object' ? choice : undefined
         const version = inspecting ? parent : typeof choice === 'string' ? choice : selected?.revision ?? history?.versions[0]
         // Validate the exact target against a pulled update before replacing the canvas.
         const update = !inspecting && typeof requested === 'string' ? book.editorUpdate() : undefined
         const nav = await book.navigation(update ?? parent)
+        attempt?.signal.throwIfAborted()
+        if (repair !== book.editorRepair) return readPage(requested, history, choice)
         const order = nav.pages
         const next = typeof requested === 'string' ? order.indexOf(requested)
             : requested ?? (pages.length ? Math.max(0, order.indexOf(pages[index]!)) : nav.index)
@@ -533,27 +695,22 @@
         // journal and its assets use the removed page's identity.
         const page = selected?.page ?? order[next]
         if (!page) throw Error('Page link unavailable')
-        if (update) await book.adoptEditor(parent, update)
+        if (update) await book.adoptEditor(parent, update, repair)
         const saved = version ?? book.editorTip()
         const journal = await book.editorPage(page, version).catch(async cause => {
             // Keep both original files available even if the saved page
             // cannot be parsed far enough to render a read-only preview.
-            if (cause?.message === 'Invalid page overlay' || cause?.status === 422 || cause?.status === 413) {
-                const file = async (name: string) => {
-                    const bytes = await book.read(saved, page + '/' + name).catch(() => undefined)
-                    return bytes ? new Blob([bytes as BlobPart]) : null
-                }
-                const [ink, shapes] = await Promise.all([file('ink'), file('overlay')])
-                if ((ink || shapes) && access.current() && session?.book === book)
-                    pageFiles = { page, ink, shapes }
-            }
+            if (cause?.message === 'Invalid page overlay' || cause?.status === 422 || cause?.status === 413)
+                await keepPageFiles(book, saved, page, attempt?.signal)
             throw cause
         })
         const { source, revision } = journal
+        attempt?.signal.throwIfAborted()
         const paper = source && source.fileIndex !== null
-            ? await pdf.render(source.pdfId!, source.fileIndex, () => book.read(revision, 'pdf'), access.signal)
+            ? await sheet.render(source.pdfId!, source.fileIndex, () => book.read(revision, 'pdf'), attempt?.signal ?? access.signal)
             : undefined
-        if (!access.current() || session?.book !== book) return pdf.close()
+        if (!access.current() || session?.book !== book || attempt?.signal.aborted) return sheet.close()
+        if (repair !== book.editorRepair) return readPage(requested, history, choice)
         // Only keep a fully saved editor if syncing for History did not
         // replace its journal. Restore and page switches open a fresh one.
         if (!history) retained = undefined
@@ -578,9 +735,11 @@
                 load: () => owner.templates(),
                 pick: template => { if (!view.preview && canvas === view) void changePage({ template }) },
             } : undefined,
-            current: access.current,
+            current: () => access.current() && !attempt?.signal.aborted && session?.book === book,
             ready: () => {
-                if (canvas !== view || !access.current()) return
+                if (canvas !== view || !view.current()) return
+                if (!view.preview) readyPage = view
+                attempt?.ready()
                 void labels?.prior().then(copies => {
                     if (canvas === view && access.current()) recovered = copies
                 }).catch(() => {
@@ -619,7 +778,12 @@
                 displayed = revision
                 if (notice !== 'saving') notice = undefined
                 status = 'saved'
-                schedule(650)
+                if (owner && active?.availability && !document.hidden && !view.preview) {
+                    void owner.markHeldEdit(active.document, book).catch(() => {
+                        if (canvas === view) status = 'Saved in this browser. Reopen the notebook when your tablet is online.'
+                    })
+                }
+                schedule(650, true)
             },
         }
         notice = undefined
@@ -685,14 +849,16 @@
         }
     }
 
-    // Every foreground action drains the previous editor and poll before changing state.
+    // Preserve the editor save barrier. An initial grid click has no live
+    // canvas and never needs to wait for an aborted background refresh.
     type Failure = string | ((code?: number) => string)
     async function run(work: () => Promise<true | void>, fallback: Failure = 'Couldn’t open this page.',
-        options: { exit?: boolean; replace?: boolean; resume?: boolean; item?: Item; page?: string | undefined } = {}) {
+        options: { exit?: boolean; replace?: boolean; resume?: boolean; item?: Item; page?: string | undefined; branch?: string | undefined } = {}) {
         const { current, signal } = access
         if (!current() || busy || (excluded && !options.exit)) return
         busy = true
-        opening = options.item?.metadata.visibleName
+        const initial = options.item && !session
+        retryOpen = undefined
         error = ''
         pageFiles = undefined
         saving = !!canvas && !canvas.preview
@@ -700,14 +866,17 @@
             background?.stop.abort()
             if (editor && saving) await editor.save()
             saving = false
-            await background?.task
+            if (initial) background = undefined
+            else await background?.task
             if (current()) return await work()
         } catch (cause) {
+            if (!current()) return
             if (session && canvas && !canvas.preview && !saving && displayed !== session.book.editorTip()) closeBook()
             else if (library && !canvas) closeBook()
+            if (initial && cause === cancelledOpen) return
             const code = (cause as { status?: number })?.status
             if (code === 423 && library && current() && !editing) {
-                await library.refresh(signal).catch(() => {})
+                await library.refresh(AbortSignal.any([signal, AbortSignal.timeout(4_000)])).catch(() => {})
                 if (!current()) return
                 list()
                 if (active?.availability) return void showSync(active)
@@ -715,8 +884,11 @@
                     return void showSync(options.item, options.page)
             }
             const reason = cause instanceof Error ? cause.message : undefined
+            if (initial && options.item) retryOpen = { document: options.item.document, page: options.page, branch: options.branch }
             error = pageFiles ? 'Weft can’t open this page. You can download its files.'
                 : code === 423 ? 'Open this item on your tablet while it’s online to sync it.'
+                : initial && (cause as Error)?.name === 'TimeoutError' ? 'Opening this notebook took too long. Check your connection and try again.'
+                : initial && reason === 'Could not load the editor.' ? reason
                 : reason === 'Page link unavailable' ? 'This page is no longer available.'
                 : saving ? 'Couldn’t save this page. Try again before leaving.'
                 : (cause as { name?: string })?.name === 'QuotaExceededError' ? 'This browser is out of space. Free some space and try again.'
@@ -726,9 +898,8 @@
                 : cause === 'Unsupported notebook catalogue' ? 'The browser editor needs a v2 notebook. Open this document on your tablet.'
                 : typeof fallback === 'string' ? fallback : fallback(code)
         } finally {
-            opening = undefined
             busy = saving = false
-            if (options.resume && current()) {
+            if ((options.resume || initial && canvas) && current()) {
                 await tick()
                 editor?.resumeInput()
             }
@@ -928,28 +1099,103 @@
         }, 'template' in action ? 'Couldn’t change this page template.' : 'Couldn’t save this page name. Check the page and try again.', { resume: true })
     }
 
-    function visit(item: Item, page?: string) {
+    async function branchManager() {
+        if (branches) return branches
+        const book = session!.book
+        const [{ Branches }, log] = await Promise.all([import('../../../../../device/revisions/branches'), book.branchLog()])
+        if (!access.current() || session?.book !== book) throw Error('Page closed')
+        return branches ??= new Branches(log)
+    }
+
+    async function openBranch(id?: string) {
+        if (id === branch?.id) return
+        if (inspecting) throw Error('Page link unavailable')
+        const manager = await branchManager()
+        const book = session!.book
+        await manager.switch(id, mode() === 'local')
+        const selected = id && (await manager.list(true)).find(row => row.id === id)
+        if (book !== session?.book || !access.current()) throw Error('Page closed')
+        branch = selected || undefined
+        pdf.close()
+    }
+
+    // The same foreground barrier saves canvas input and waits for any
+    // in-flight exchange before a selection is pinned or a writer changes.
+    async function performBranch(work: (manager: Branches) => Promise<void>) {
+        connected = navigator.onLine
+        let complete = false, failure: unknown
+        await run(async () => {
+            const book = session!.book
+            const manager = await branchManager()
+            try { await work(manager) } catch (cause) { failure = cause }
+            if (!access.current() || session?.book !== book) return
+            const switched = manager.current !== branch?.id
+            try {
+                branch = manager.current ? (await manager.list(true)).find(row => row.id === manager.current) : undefined
+                if (manager.current && !branch) throw Error('Page link unavailable')
+                if (switched || !preview && book.editorTip() !== displayed) {
+                    if (switched) pdf.close()
+                    status = ''
+                    await readPage()
+                }
+            } catch (cause) {
+                if (switched) closeBook()
+                throw cause
+            }
+            complete = true
+        })
+        if (failure) throw failure
+        if (!complete) throw Error('Could not change branches')
+    }
+
+    function visit(item: Item, page?: string, branchId?: string) {
         if (item.kind === 'folder') return enter(item.document)
         folder = here(item)
         if (item.availability) return showSync(item, page)
         if (!warmed) warmEditor()
         return run(async () => {
-            if (!session) {
-                // A warm click uses the same authenticated journal as offline
-                // editing. The normal editor poll reconciles newer revisions.
-                // Deep links and Trash need the requested live view first.
-                const open = (access: ReturnType<typeof mode>) =>
-                    library!.open(item.document, item.kind === 'pdf' ? { pdf: access } : access)
-                const opened = item.trashed ? await library!.previewTrash(item.document, mode())
-                    : page || mode() === 'local' ? await open(mode())
-                    : await open('local').catch(() => open(mode()))
-                if (!access.current()) return opened.book.close()
+            if (session) {
+                await openBranch(branchId)
+                return readPage(page)
+            }
+            const stop = new AbortController()
+            const signal = AbortSignal.any([stop.signal, journal.signal, access.signal])
+            let ready!: () => void
+            const painted = new Promise<void>(resolve => { ready = resolve })
+            opening = { name: item.metadata.visibleName, signal, ready, stop }
+            const load = async () => {
+                const open = (source: ReturnType<typeof mode>) =>
+                    library!.open(item.document, item.kind === 'pdf' ? { pdf: source } : source, stop.signal)
+                const local = async () => {
+                    const saved = await open('local')
+                    if (!page) return saved
+                    try {
+                        const pages = await saved.book.pages(saved.book.editorTip())
+                        if (!pages.includes(page)) throw Error('Page needs a refresh')
+                        return saved
+                    } catch (cause) { saved.book.close(); throw cause }
+                }
+                const opened = item.trashed ? await library!.previewTrash(item.document, mode(), stop.signal)
+                    : mode() === 'local' ? await open('local')
+                    : await local().catch(() => {
+                        signal.throwIfAborted()
+                        return open(mode())
+                    })
+                if (signal.aborted || !access.current()) return opened.book.close()
                 inspecting = !!item.trashed
                 session = opened
+                await openBranch(branchId)
+                signal.throwIfAborted()
+                await readPage(page)
+                await painted
             }
-            await readPage(page)
+            try { await openWithDeadline(stop, signal, load) }
+            catch (cause) {
+                closeBook()
+                throw cause
+            } finally { opening = undefined }
         }, () => mode() === 'local' ? 'Reconnect to open notes that aren’t on this device.'
-            : 'Couldn’t open this notebook. Check your connection and the notebook format.', { item, page })
+            : 'Couldn’t open this notebook. Check your connection and the notebook format.', { item, page, branch: branchId })
     }
 
     function jump(to: 'add' | 'remove' | number) {
@@ -971,24 +1217,20 @@
 
     function leavePage() {
         return run(async () => {
-            canvas = undefined
-            address(true)
-            pdf.close()
             clearTimeout(timer)
-            if (!library) return
-            status = ''
-            const { book } = session!
-            try {
-                if (inspecting) return closeBook()
-                if (excluded) status = 'Sync is off for this notebook.'
-                else if (mode() === 'local') waiting = (await book.pending()).length > 0
-                else if ((await book.pending()).length) {
-                    const held = await book.exchangeEditor(undefined, AbortSignal.timeout(4000))
-                    if (held.length) status = syncStatus(held)
-                }
-            } catch {
-                waiting = true
+            // A wakeup can be due already. Its cancelled handle must not
+            // suppress the Library poll or edits made after reopening.
+            timer = undefined
+            if (!library) {
+                canvas = undefined
+                pdf.close()
+                return
             }
+            status = ''
+            if (excluded) status = 'Sync is off for this notebook.'
+            else if (!inspecting && mode() === 'local') waiting = await session!.book.pending().then(rows => rows.length > 0, () => true)
+            // editor.save() already committed the exact outbox. Let the
+            // Library poll deliver it without showing an inert grid first.
             closeBook()
             if (access.current()) list()
         }, undefined, { exit: true })
@@ -1120,13 +1362,11 @@
     {/if}
 {/snippet}
 
-<svelte:window onhashchange={() => pendingLink = true} ononline={() => { connected = true; schedule(0) }} onoffline={() => connected = false} ondragover={drop} ondrop={drop} ondragleave={e => { if (!e.relatedTarget) fileTarget = '' }} />
-<svelte:document onvisibilitychange={() => {
-    if (document.hidden) return
-    captions++
-    if (editor?.idleNotebook()) viewed()
-    schedule(0)
-}} />
+<svelte:window onhashchange={() => { pendingLink = true; opening?.stop.abort(cancelledOpen) }}
+    onfocus={wake} onpageshow={wake} onpagehide={() => visiblePage = false}
+    ononline={wake} onoffline={() => connected = false}
+    ondragover={drop} ondrop={drop} ondragleave={e => { if (!e.relatedTarget) fileTarget = '' }} />
+<svelte:document onvisibilitychange={wake} />
 
 {#if !canvas}
     <SiteHeader account={access.localOnly ? { offline: true } : { identity: settings ? null : identity, leave, offline: !connected }} />
@@ -1199,10 +1439,23 @@
     {/if}
 </dialog>
 
+{#if opening}
+    <p class="open-status z-[1000]! text-sm" role="status">Opening {opening.name}…
+        <button class="wf-link ml-2" onclick={() => opening?.stop.abort(cancelledOpen)}>Cancel</button>
+    </p>
+{/if}
+
 {#if canvas && session}
     <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0 max-sm:[--wf-dock-width:48px]!" style:--wf-dock-width={canvas.templates ? '90px' : '48px'}>
         <header class="wf-notebook-header max-sm:gap-0!" aria-label="Encrypted notebook">
-            <span bind:this={menuTarget} inert={excluded} class="wf-header-menu"></span>
+            <span bind:this={menuTarget} inert={excluded || archivedBranch} class="wf-header-menu"></span>
+            {#if library && !inspecting && !excluded && !active?.availability &&
+                (branchDialog || !preview || !branch && !preview.pending && !preview.selected && !preview.separate.includes(displayed))}
+                <BranchPanel current={branch} disabled={busy} local={access.localOnly || !connected}
+                    version={preview ? displayed : undefined} relay={access.scope.relay}
+                    templates={() => library!.templates()} perform={performBranch}
+                    changed={open => { branchDialog = open; if (!open) schedule(0) }} />
+            {/if}
             {#if busy && !saving}
                 <span class="text-xs text-gray-7" role="status">Working…</span>
             {:else if inspecting}
@@ -1217,17 +1470,34 @@
                 <select class="min-w-0 bg-transparent" aria-label="Page version" disabled={busy || excluded} value={choice}
                     onchange={event => {
                         const next = event.currentTarget.selectedIndex
+                        const earlier = event.currentTarget.value === 'earlier'
                         event.currentTarget.value = choice
                         const history = preview!
+                        if (earlier && history.earlier) {
+                            try {
+                                const older = { ...history, ...history.earlier() }
+                                const first = older.versions[history.versions.length]
+                                if (first) void run(() => readPage(index, older, first))
+                                else preview = older
+                            }
+                            catch { error = 'Couldn’t load earlier versions. Reopen History to try again.' }
+                            return
+                        }
                         const version = [...history.versions, ...history.separate, ...history.removed][next]
                         void run(() => readPage(index, history, version))
                     }}>
-                    {#each preview.versions as id, i}
-                        {@const source = preview.sources[i]}
-                        {@const from = source ? preview.versions.indexOf(source) : -1}
-                        <option value={id}>
-                            {i === 0 ? 'Current version' : 'Version ' + (preview.versions.length - i)}{source ? ' · Restored' : ''}{from < 0 ? '' : ' from version ' + (preview.versions.length - from)}
-                        </option>
+                    {#each preview.groups as group}
+                        <optgroup label={historyLabel(group)}>
+                            {#each group.versions as id, offset}
+                                {@const i = group.start + offset}
+                                {@const source = preview.sources[i]}
+                                {@const from = source ? preview.versions.indexOf(source) : -1}
+                                {@const label = preview.earlier ? i + (i === 1 ? ' save earlier' : ' saves earlier') : 'Version ' + (preview.versions.length - i)}
+                                <option value={id}>
+                                    {i === 0 ? 'Current version' : label}{source ? ' · Restored' : ''}{from < 0 || preview.earlier ? '' : ' from version ' + (preview.versions.length - from)}
+                                </option>
+                            {/each}
+                        </optgroup>
                     {/each}
                     {#each preview.separate as id, i}
                         <option value={id}>Saved separately{preview.separate.length > 1 ? ' ' + (i + 1) : ''}</option>
@@ -1235,6 +1505,7 @@
                     {#each preview.removed as copy}
                         <option value={copy.revision + '/' + copy.page}>Saved separately · Removed page {copy.number}</option>
                     {/each}
+                    {#if preview.earlier}<option value="earlier">Show earlier versions…</option>{/if}
                 </select>
                 {#if excluded}
                     <span class="text-xs">Sync is off in Settings.</span>
@@ -1255,9 +1526,9 @@
                 <button class="wf-editor-icon" disabled={busy} onclick={() => leavePage()} aria-label="Close" data-tooltip="Back to Library">
                     <ArrowLeft size={18} aria-hidden="true" />
                 </button>
-                <NotebookHeader bind:this={header} {pageBase} {renameTitle} {pages} {names} {index} title={active?.metadata.visibleName ?? title} busy={busy || excluded} notebook={!canvas.journal.source}
+                <NotebookHeader bind:this={header} {pageBase} {renameTitle} {pages} {names} {index} title={active?.metadata.visibleName ?? title} busy={busy || excluded || archivedBranch} notebook={!canvas.journal.source}
                     {jump} rename={(page, name, previous) => changePage({ page, name, previous })} />
-                <button class="wf-path-button compact" disabled={busy || excluded} onclick={() => history('preview')} aria-label="History">
+                <button class="wf-path-button compact" disabled={busy || excluded || archivedBranch} onclick={() => history('preview')} aria-label="History">
                     <History size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">History</span>
                 </button>
                 {#if active?.availability}
@@ -1294,13 +1565,14 @@
                 </span>
             {/if}
         </header>
-        <div inert={busy || excluded} translate="no" spellcheck="false" {...{ autocorrect: 'off', writingsuggestions: 'false' }} autocapitalize="off">
+        <div inert={busy || excluded || archivedBranch || branchDialog} translate="no" spellcheck="false" {...{ autocorrect: 'off', writingsuggestions: 'false' }} autocapitalize="off">
             {#if retained || !preview}
                 {@const live = retained?.canvas ?? canvas}
                 <div hidden={!!retained} inert={!!retained}>
                     {#key live}
                         <Editor bind:this={editor} docId={session.document} pageId={retained?.page ?? pages[index]!}
-                            notebook={live} suspended={!!retained} menuTarget={retained ? undefined : menuTarget} />
+                            failed={message => void failedEditor(live, message)}
+                            notebook={live} suspended={!!retained || branchDialog || archivedBranch} menuTarget={retained ? undefined : menuTarget} />
                     {/key}
                 </div>
             {/if}
@@ -1333,9 +1605,6 @@
 {:else if !canvas}
     <section class="wf-library text-sm" class:wf-content-column={settings || !library || !!profile}
         class:entry={!library && !session}>
-        {#if opening}
-            <p class="open-status" role="status">Opening {opening}…</p>
-        {/if}
         <dialog bind:this={terms} class="wf-dialog wf-library-dialog" aria-labelledby="terms-title"
             onclose={() => { requested = undefined; schedule() }}>
             <h3 id="terms-title">Hosted Weft</h3>
@@ -1379,7 +1648,7 @@
             </nav>
             {#if library && !settings && !session && !profile && !folder && !access.localOnly}
                 {#key library}
-                    <TabletSync {library} {access} {connected} {tabletOnly} free={!!policy?.free} empty={!visible.length && !imports.length} />
+                    <TabletSync {library} {access} {connected} {tabletHolders} free={!!policy?.free} empty={!visible.length && !imports.length} />
                 {/key}
             {/if}
             {#if library || session}
@@ -1533,7 +1802,8 @@
                     </p>
                 {/if}
                 {#if search && !inTrash && !imports.length}
-                    <LibrarySearch {library} {entries} {cards} {search} {busy} {visit} online={connected && !access.localOnly} close={toggleSearch} />
+                    <LibrarySearch {library} {entries} {cards} {search} {busy} {visit} revision={searchRevision}
+                        online={connected && !access.localOnly} close={toggleSearch} />
                 {:else if visible.length}
                     {#key folder}
                         <LibraryGrid bind:this={grid} {library} online={!access.localOnly && connected} {folders} {notebooks} docs={cards} {busy} {fileTarget}
@@ -1560,7 +1830,15 @@
                 match={editing.match} {recover}
                 close={dismiss} rename={name => update(item, { name })} move={parent => move([item], parent)} />
         {:else if error && !grid?.inDialog()}
-            <p role="alert" class="mt-3 text-red" class:open-status={!!library && !settings}>{@render pageError()}</p>
+            <p role="alert" class="mt-3 text-red" class:open-status={!!library && !settings}>
+                {@render pageError()}
+                {#if retryOpen}
+                    {@const target = entries.get(retryOpen.document) ?? trash.get(retryOpen.document)}
+                    {#if target}
+                        <button class="wf-link ml-2" disabled={busy} onclick={() => visit(target, retryOpen?.page, retryOpen?.branch)}>Retry opening</button>
+                    {/if}
+                {/if}
+            </p>
         {/if}
         {#if settings && access.scope.clerkAccount && !access.localOnly && !profile && !session}
             <AccountDataControls {deleted} />

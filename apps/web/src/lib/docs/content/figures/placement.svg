@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="115" viewBox="0 0 480 115" role="img" aria-labelledby="placement-title" aria-describedby="placement-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<title id="placement-title">Competing moves</title>
+<desc id="placement-desc">The photo moved to A and B. A won. Erasing the placement at A leaves the page empty even when B arrives later.</desc>
+<g transform="translate(58 41)" ><path d="M-23 -18H23V18H-23Z" stroke="#252c33" fill="none"/><path d="M-15 10l11 -17l11 17l6 -8l4 8" stroke="#252c33" fill="none"/><circle cx="10" cy="-8" r="3" fill="#252c33"/><text x="0" y="48" fill="#252c33" text-anchor="middle">A wins</text></g>
+<g transform="translate(237 41)" ><path d="M-23 -18H23V18H-23Z" stroke="#b6bfc7" fill="none" stroke-dasharray="3 5"/><text x="0" y="48" fill="#566270" text-anchor="middle">B hidden</text></g>
+<g transform="translate(419 41)" ><path d="M-23 -18H23V18H-23Z" stroke="#b6bfc7" fill="none" stroke-dasharray="3 5"/><text x="0" y="48" fill="#566270" text-anchor="middle">A erased</text></g>
+<path d="M408 30l22 22M430 30l-22 22" stroke="#1858d3" fill="none"/>
+<path d="M96 41H196m-6 -5L196 41l-6 5" stroke="#b6bfc7" fill="none"/>
+<path d="M279 41H377m-6 -5L377 41l-6 5" stroke="#b6bfc7" fill="none"/>
+</svg>

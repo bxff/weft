@@ -1,24 +1,31 @@
 //! Align the three author tables before comparing operations. A record keeps
-//! its clock and origins even if the file-local author byte has changed.
+//! its clock and origins even if the file-local author slot has changed.
+pub(super) mod changes;
+#[cfg(test)]
 mod clones;
+mod guest;
+pub(crate) use guest::guest_delta;
+pub use guest::{guest_assets, guest_ink};
 pub(super) mod images;
+#[cfg(test)]
 mod observation;
-pub(crate) use observation::{observe_from, Observation};
 mod scene;
 #[cfg(unix)]
 pub(crate) use scene::{appended_to, extended_parent};
 mod text;
 
 use super::{block, field, number, pen_payload, require, tag, HEADER};
+use crate::codec::{prelude_frame, read_id, read_var as var, write_var};
 use images::{Placement, Registry};
 use indexmap::{IndexMap, IndexSet};
 use scene::acyclic;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use text::Text;
 
-type Key = (u8, u64);
+type Slot = u16;
+type Key = (Slot, u64);
 type Uuid = [u8; 16];
-type Table = BTreeMap<u8, Uuid>;
+type Table = BTreeMap<Slot, Uuid>;
 const END: Key = (0, 0);
 const ROOT: Key = (0, 1);
 const LIMIT: u64 = (1 << 48) - 2;
@@ -53,18 +60,6 @@ pub(crate) fn uuid_string(id: Uuid) -> String {
     )
 }
 
-fn var(data: &mut &[u8]) -> Option<u64> {
-    let mut value = 0;
-    for shift in (0..49).step_by(7) {
-        let byte = *data.split_off_first()?;
-        value |= u64::from(byte & 127) << shift;
-        if byte < 128 {
-            return (value < (1 << 48) && (shift == 0 || byte != 0)).then_some(value);
-        }
-    }
-    None
-}
-
 fn sub<'a>(data: &mut &'a [u8], key: u8) -> Option<&'a [u8]> {
     tag(data, key)?;
     field(data)
@@ -75,23 +70,29 @@ fn authors(bytes: &[u8]) -> Option<Table> {
     require(!data.is_empty() && bytes.len() <= MAX_BYTES)?;
     let mut slots = Table::new();
     let mut names = BTreeMap::new();
+    let mut leading = true;
     while !data.is_empty() {
-        let (kind, version, mut body) = block(&mut data)?;
-        require(version != u8::MAX)?;
+        let header = data;
+        let (kind, _, mut body) = block(&mut data)?;
+        require(kind != 0 || leading || header[5] == 0)?;
+        // A late table can supply an otherwise unbound legacy slot.
+        // It cannot relabel earlier records by overwriting the dictionary.
+        leading &= prelude_frame(kind, header[5]);
         if kind != 9 {
             continue;
         }
-        require(version <= 1)?;
         let n = var(&mut body)?;
-        require(n <= 255)?;
-        let mut declared = [false; 256];
+        require(n <= u64::from(Slot::MAX))?;
+        let mut declared = BTreeSet::new();
         for _ in 0..n {
             let mut entry = sub(&mut body, 12)?;
             tag(&mut entry, 16)?;
             let name: Uuid = entry.split_off(..16)?.try_into().ok()?;
-            let slot = *entry.split_off_first()?;
-            require(slot > 0 && !declared[slot as usize] && name != [0; 16] && entry == [0])?;
-            declared[slot as usize] = true;
+            let slot = Slot::from_le_bytes(entry.try_into().ok()?);
+            require(slot > 0 && declared.insert(slot) && name != [0; 16])?;
+            if !leading && slots.contains_key(&slot) {
+                continue;
+            }
             require(slots.insert(slot, name).is_none_or(|old| old == name))?;
             require(names.insert(name, slot).is_none_or(|old| old == slot))?;
         }
@@ -102,11 +103,21 @@ fn authors(bytes: &[u8]) -> Option<Table> {
 
 // A missing author can be a real addition or a pen removed by Undo.
 // Allocate in source slot order so the same journal yields identical bytes.
-fn extend_authors(table: &mut Table, source: &Table) -> Option<Vec<(u8, Uuid)>> {
+fn extend_authors(table: &mut Table, source: &Table) -> Option<Vec<(Slot, Uuid)>> {
+    assign(table, source.values().copied(), &BTreeSet::new())
+}
+
+fn assign(
+    table: &mut Table,
+    names: impl IntoIterator<Item = Uuid>,
+    reserved: &BTreeSet<Slot>,
+) -> Option<Vec<(Slot, Uuid)>> {
+    let mut present: BTreeSet<_> = table.values().copied().collect();
+    let mut available = 1..=Slot::MAX;
     let mut extra = Vec::new();
-    for &name in source.values() {
-        if !table.values().any(|v| *v == name) {
-            let slot = (1..=255).find(|k| !table.contains_key(k))?;
+    for name in names {
+        if present.insert(name) {
+            let slot = available.find(|k| !table.contains_key(k) && !reserved.contains(k))?;
             table.insert(slot, name);
             extra.push((slot, name));
         }
@@ -114,16 +125,20 @@ fn extend_authors(table: &mut Table, source: &Table) -> Option<Vec<(u8, Uuid)>> 
     Some(extra)
 }
 
-struct Slots([u8; 256]);
+struct Slots(Vec<Slot>, std::cell::Cell<u64>);
 
 impl Slots {
     fn new(local: &Table, target: &Table) -> Option<Self> {
-        let by_uuid: BTreeMap<_, _> = target.iter().map(|(&slot, name)| (name, slot)).collect();
-        let mut slots = [0; 256];
+        let by_uuid = target.iter().map(|(&slot, &name)| (name, slot)).collect();
+        Self::aligned(local, &by_uuid)
+    }
+
+    fn aligned(local: &Table, by_uuid: &BTreeMap<Uuid, Slot>) -> Option<Self> {
+        let mut slots = vec![0; usize::from(local.keys().next_back().copied().unwrap_or(0)) + 1];
         for (&slot, name) in local {
             slots[slot as usize] = *by_uuid.get(name)?;
         }
-        Some(Self(slots))
+        Some(Self(slots, std::cell::Cell::new(0)))
     }
 
     fn key(&self, data: &mut &[u8], code: u8) -> Option<Key> {
@@ -133,30 +148,31 @@ impl Slots {
 
     // An older tablet could drop the author of a stroke or image timestamp.
     // Keep the original slot, never applying this exception to a real link.
-    fn stamp(&self, data: &mut &[u8], code: u8) -> Option<(Key, Option<u8>)> {
+    fn stamp(&self, data: &mut &[u8], code: u8) -> Option<(Key, Option<Slot>)> {
         if code != 0 {
             tag(data, code)?;
         }
-        let slot = *data.split_off_first()?;
-        let mapped = self.0[slot as usize];
+        self.resolve(read_id(data)?)
+    }
+
+    fn resolve(&self, (slot, clock): Key) -> Option<(Key, Option<Slot>)> {
+        let mapped = self.0.get(usize::from(slot)).copied().unwrap_or_default();
         let missing = (slot != 0 && mapped == 0).then_some(slot);
-        Some(((missing.unwrap_or(mapped), var(data)?), missing))
+        require(clock < LIMIT)?;
+        self.1.set(self.1.get().max(clock));
+        Some(((missing.unwrap_or(mapped), clock), missing))
     }
 }
 
 #[derive(Default)]
 struct Writer {
     data: Vec<u8>,
-    used: IndexSet<u8>,
+    used: IndexSet<Slot>,
 }
 
 impl Writer {
-    fn var(&mut self, mut n: u64) {
-        while n >= 128 {
-            self.data.push(n as u8 | 128);
-            n >>= 7;
-        }
-        self.data.push(n as u8);
+    fn var(&mut self, n: u64) {
+        write_var(&mut self.data, n);
     }
     fn key(&mut self, code: u8, (author, clock): Key) {
         if code != 0 {
@@ -165,7 +181,7 @@ impl Writer {
         if author != 0 {
             self.used.insert(author);
         }
-        self.data.push(author);
+        self.var(u64::from(author));
         self.var(clock);
     }
     fn frame(&mut self, header: &[u8], write: impl FnOnce(&mut Self)) {
@@ -191,6 +207,10 @@ pub fn empty_page(page: &str) -> Option<Vec<u8>> {
 }
 
 fn blank(names: &[Uuid]) -> Writer {
+    blank_with_migration(names, [0, 1, 1, 0], &[0x21, 1, 0x31, 0])
+}
+
+fn blank_with_migration(names: &[Uuid], header: Header, flags: &[u8]) -> Writer {
     let mut w = Writer::default();
     w.data.extend(HEADER);
     w.frame(&[0, 0, 0, 9], |w| {
@@ -199,13 +219,16 @@ fn blank(names: &[Uuid]) -> Writer {
             w.sub(12, |w| {
                 w.data.push(16);
                 w.data.extend(name);
-                w.data.extend([i as u8 + 1, 0]);
+                w.data.extend(((i + 1) as Slot).to_le_bytes());
             })
         }
     });
+    w.frame(&header, |w| {
+        w.key(0x1f, (1, 1));
+        w.data.extend(flags);
+    });
     w.data.extend(
         hex::decode(concat!(
-        "07000000000101001f010121013100",
         "190000000000010a14010000002400000000340000000044000000005400000000",
         "10000000000101011f000b2f000031014c030000001f0001",
         "1c000000000102021f00012c0a0000001f00002c0200000000013c050000001f00002101",
@@ -219,7 +242,7 @@ fn blank(names: &[Uuid]) -> Writer {
 
 // The desktop reader can drop ink or reject the page if a new author
 // table precedes the original one. Extend the first table in place.
-fn add_authors(page: &mut Vec<u8>, extra: Vec<(u8, Uuid)>) -> Option<()> {
+fn add_authors(page: &mut Vec<u8>, extra: Vec<(Slot, Uuid)>) -> Option<()> {
     if extra.is_empty() {
         return Some(());
     }
@@ -234,7 +257,7 @@ fn add_authors(page: &mut Vec<u8>, extra: Vec<(u8, Uuid)>) -> Option<()> {
             break (
                 page.len() - raw.len(),
                 page.len() - data.len(),
-                &raw[4..8],
+                &raw[4..8 + usize::from(raw[4])],
                 var(&mut body)?,
                 body,
             );
@@ -247,7 +270,7 @@ fn add_authors(page: &mut Vec<u8>, extra: Vec<(u8, Uuid)>) -> Option<()> {
         for (slot, name) in extra {
             w.data.extend([12, 19, 0, 0, 0, 16]);
             w.data.extend(name);
-            w.data.extend([slot, 0]);
+            w.data.extend(slot.to_le_bytes());
         }
     });
     page.splice(start..end, w.data);
@@ -292,13 +315,91 @@ impl Links {
 // Keep it in projection equality even when the editor doesn't render it.
 type Pen<'a> = (&'a [u8], Option<u32>);
 
+// Native PDF highlights carry their original text span, UTF-8 text and
+// rectangles. On save, 3.29 fills omitted offsets with -1 and an omitted
+// field 10 with opaque black. Keep omission for byte-sensitive older proofs.
+#[derive(Clone, Copy, PartialEq)]
+struct Glyph<'a> {
+    start: Option<u32>,
+    length: Option<u32>,
+    body: &'a [u8],
+    argb: Option<u32>,
+}
+
+impl<'a> Glyph<'a> {
+    fn read(data: &mut &'a [u8]) -> Option<Self> {
+        tag(data, 1)?;
+        let mut optional = |code| {
+            if data.first() == Some(&code) {
+                tag(data, code)?;
+                Some(Some(number(data)?))
+            } else {
+                Some(None)
+            }
+        };
+        let start = optional(0x24)?;
+        let length = optional(0x34)?;
+        let before = *data;
+        tag(data, 0x44)?;
+        number(data)?;
+        let mut text = sub(data, 0x5c)?;
+        string(&mut text)?;
+        let mut rects = sub(data, 0x6c)?;
+        let count = usize::try_from(var(&mut rects)?).ok()?;
+        require(
+            text.is_empty()
+                && rects.len() == count.checked_mul(32)?
+                && rects
+                    .chunks_exact(8)
+                    .all(|v| f64::from_le_bytes(v.try_into().unwrap()).is_finite()),
+        )?;
+        let body = &before[..before.len() - data.len()];
+        let argb = if data.starts_with(&[0xa4, 1]) {
+            require(var(data)? == 0xa4)?;
+            Some(number(data)?)
+        } else {
+            None
+        };
+        Some(Self {
+            start,
+            length,
+            body,
+            argb,
+        })
+    }
+
+    fn canonicalize(&mut self) {
+        self.start.get_or_insert(u32::MAX);
+        self.length.get_or_insert(u32::MAX);
+        self.argb.get_or_insert(0xff00_0000);
+    }
+
+    fn write(self, w: &mut Writer) {
+        w.sub(0x6c, |w| {
+            w.data.push(1);
+            for (code, value) in [(0x24, self.start), (0x34, self.length)] {
+                if let Some(v) = value {
+                    w.data.push(code);
+                    w.data.extend(v.to_le_bytes());
+                }
+            }
+            w.data.extend(self.body);
+            if let Some(v) = self.argb {
+                w.var(0xa4);
+                w.data.extend(v.to_le_bytes());
+            }
+        });
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Value<'a> {
     Empty,
     Group(Key),
     Line(Pen<'a>, Key, Option<Key>),
     Image(Placement<'a>),
-    Opaque(&'a [u8]),
+    Glyph(Glyph<'a>),
+    Opaque(&'a [u8], Option<Uuid>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -310,18 +411,25 @@ struct Item<'a> {
 }
 
 impl<'a> Item<'a> {
-    fn read(header: Header, mut b: &'a [u8], s: &Slots) -> Option<(Self, Option<u8>)> {
+    fn read(header: Header, mut b: &'a [u8], s: &Slots) -> Option<(Self, Option<Slot>)> {
         let mut unbound = None;
         let parent = s.key(&mut b, 0x1f)?;
         let links = Links::read(&mut b, s)?;
         let kind = header[3];
-        let value = if b.is_empty() && matches!(kind, 4 | 5 | 8 | 15) {
+        let value = if b.is_empty() && matches!(kind, 3..=6 | 8 | 15) {
             require(links.deleted > 0)?;
-            Value::Empty
-        } else if matches!(kind, 4 | 5 | 15) && !b.is_empty() {
+            if kind == 6 {
+                Value::Opaque(b, None)
+            } else {
+                Value::Empty
+            }
+        } else if matches!(kind, 3..=5 | 15) && !b.is_empty() {
             require(links.deleted == 0)?;
+            let raw = b;
             let mut val = sub(&mut b, 0x6c)?;
-            let value = if kind == 4 {
+            let value = if kind == 3 {
+                Value::Glyph(Glyph::read(&mut val)?)
+            } else if kind == 4 {
                 tag(&mut val, 2)?;
                 let node = s.key(&mut val, 0x2f)?;
                 require(node != END && node != ROOT && node != parent)?;
@@ -335,22 +443,40 @@ impl<'a> Item<'a> {
                 let (time, missing) = s.stamp(&mut val, 0x6f)?;
                 unbound = missing;
                 let moved = if val.first() == Some(&0x7f) {
-                    Some(s.key(&mut val, 0x7f)?)
+                    let key = s.key(&mut val, 0x7f)?;
+                    (key != END).then_some(key)
                 } else {
                     None
                 };
-                let attribute = if val.is_empty() {
-                    None
-                } else {
+                let attribute = if val.starts_with(&[0x84, 1]) {
                     require(var(&mut val)? == 0x84)?;
                     Some(number(&mut val)?)
+                } else {
+                    None
                 };
                 Value::Line((pen, attribute), time, moved)
             };
-            require(val.is_empty() && b.is_empty())?;
-            value
+            if val.is_empty() && b.is_empty() {
+                value
+            } else {
+                // Unknown value fields may cite additional IDs. Preserve
+                // the entire value in its original author context.
+                require(unbound.is_none())?;
+                let asset = if let Value::Image(p) = value {
+                    Some(p.asset())
+                } else {
+                    None
+                };
+                Value::Opaque(raw, asset)
+            }
         } else {
-            Value::Opaque(b)
+            // SceneTextItem and SceneTombstoneItem share the scene ID
+            // envelope. Their value, including its discriminator, is opaque.
+            require(matches!(kind, 6 | 8) && !b.is_empty())?;
+            if b.first() == Some(&0x6c) {
+                require(!sub(&mut &*b, 0x6c)?.is_empty())?;
+            }
+            Value::Opaque(b, None)
         };
         let item = Self {
             header,
@@ -382,7 +508,8 @@ impl<'a> Item<'a> {
                     }
                 }),
                 Value::Image(img) => w.sub(0x6c, |w| img.write(w)),
-                Value::Opaque(raw) => w.data.extend(raw),
+                Value::Glyph(glyph) => glyph.write(w),
+                Value::Opaque(raw, _) => w.data.extend(raw),
             }
         });
     }
@@ -440,12 +567,13 @@ pub(crate) fn erased_new(parent: &[u8], target: &[u8], after: &[u8]) -> Option<(
     require(seen && after.is_empty())
 }
 
-pub(crate) type Portable = (Uuid, u64);
+pub type Portable = (Uuid, u64);
 // A native Undo may remove an entire author slot. Include tombstones
 // and erased ranges when checking whether an alias was used before.
-pub(crate) fn unused_aliases(ink: &[u8], aliases: &[Portable]) -> Option<()> {
+#[cfg(unix)]
+fn unused_aliases(ink: &[u8], aliases: &[Portable]) -> Option<()> {
     let table = authors(ink)?;
-    let page = Page::read(ink, &Slots::new(&table, &table)?)?;
+    let page = Page::view(ink, &Slots::new(&table, &table)?, &table)?;
     let spans = ranges(&page.items)?;
     let slots: BTreeMap<_, _> = table.iter().map(|(&s, &a)| (uuid(a), s)).collect();
     require(aliases.iter().all(|(name, time)| {
@@ -455,61 +583,11 @@ pub(crate) fn unused_aliases(ink: &[u8], aliases: &[Portable]) -> Option<()> {
     }))
 }
 
-// A stock copy can publish a pen between a tablet's offline save and
-// Undo. A later unrelated save may have reordered the page. Compare the
-// actual records, including their authors and origins, not their positions.
-pub(crate) fn offline_undo(
-    base: &[u8],
-    draft: &[u8],
-    previous: &[u8],
-    merged: &mut Vec<u8>,
-) -> Option<()> {
-    let table = authors(merged)?;
-    let mut page = Page::read(merged, &Slots::new(&table, &table)?)?;
-    let aligned = |bytes: &[u8]| {
-        // Undo can remove an author from the table entirely. Extra slots
-        // are local to this comparison and never written to the page.
-        let names = authors(bytes)?;
-        let mut target = table.clone();
-        extend_authors(&mut target, &names)?;
-        Slots::new(&names, &target)
-    };
-    let base = ranges(&Page::read(base, &aligned(base)?)?.items)?;
-    let local = Page::read(draft, &aligned(draft)?)?;
-    let draft = ranges(&local.items)?;
-    let saved = Page::read(previous, &aligned(previous)?)?;
-    let mut changed = false;
-    for (&id, line) in &mut page.items {
-        if matches!(line.value, Value::Line(..))
-            && id.0 != 0
-            && covering(&base, id).is_none()
-            && saved.items.get(&id) == Some(line)
-        {
-            require(!page.unbound.contains_key(&id) && !saved.unbound.contains_key(&id))?;
-            *line = match covering(&draft, id) {
-                None => line.erase(line.header),
-                Some(key) => {
-                    let item = local.items.get(&key)?;
-                    if !matches!(item.header[3], 5 | 8) || *item != line.erase(item.header) {
-                        continue;
-                    }
-                    *item
-                }
-            };
-            changed = true;
-        }
-    }
-    if changed {
-        *merged = page.write(&table, &table, merged.len())?;
-    }
-    Some(())
-}
-
 // Retire proven obsolete lines while keeping their original links for
 // later strokes. The caller supplies either Undo or projection evidence.
 pub(crate) fn retire_lines(ink: &mut Vec<u8>, mut obsolete: HashSet<Portable>) -> Option<()> {
     let table = authors(ink)?;
-    let mut page = Page::read(ink, &Slots::new(&table, &table)?)?;
+    let mut page = Page::view(ink, &Slots::new(&table, &table)?, &table)?;
     for (&id, line) in &mut page.items {
         if id.0 != 0 && obsolete.remove(&(uuid(*table.get(&id.0)?), id.1)) {
             require(matches!(line.value, Value::Line(..)) && !page.unbound.contains_key(&id))?;
@@ -548,8 +626,8 @@ pub(crate) struct LineChanges {
 // partial selection, a competing successor or a changed pen stays native.
 pub(crate) fn line_changes(before: &[u8], after: &[u8]) -> Option<LineChanges> {
     let names = authors(after)?;
-    let old = Page::read(before, &Slots::new(&authors(before)?, &names)?)?;
-    let new = Page::read(after, &Slots::new(&names, &names)?)?;
+    let old = Page::view(before, &Slots::new(&authors(before)?, &names)?, &names)?;
+    let new = Page::view(after, &Slots::new(&names, &names)?, &names)?;
     let portable = |(slot, clock): Key| (uuid(names[&slot]), clock);
     let mut changes = LineChanges::default();
     let translations = new.translations(&old)?;
@@ -722,13 +800,156 @@ fn translation(a: &[u8], b: &[u8]) -> Option<Shift> {
     delta
 }
 
+// A non-owning overlay (a group or an arrow endpoint) can follow a native
+// placement across changes in geometry or layer. Its identity comes from
+// the native original-ID field, never from near-equal points or an asset
+// being used twice. This is deliberately separate from line_changes, which
+// proves translations for shapes owning the actual stroke geometry.
+type PlacementFamily = (Key, Option<Uuid>);
+
+fn placements(page: &mut Page) -> Option<Vec<(Key, PlacementFamily)>> {
+    scene::projection_ranges(page)?;
+    let members = page.items.iter().filter_map(|(&id, item)| {
+        let family = match item.value {
+            Value::Line(_, _, origin) => (origin.unwrap_or(id), None),
+            Value::Image(p) => (p.origin().unwrap_or(id), Some(p.asset())),
+            _ => return None,
+        };
+        Some((id, family, item.parent))
+    });
+    let attached = page.attached(members.clone().map(|(_, _, parent)| parent))?;
+    Some(
+        members
+            .filter_map(|(id, family, parent)| attached[&parent].then_some((id, family)))
+            .collect(),
+    )
+}
+
+/// The surviving stroke's declared first placement. This is evidence of
+/// identity only. A translation also needs the prior geometry.
+pub(crate) fn live_line_origins(ink: &[u8]) -> Option<HashMap<Portable, Portable>> {
+    let table = authors(ink)?;
+    let mut page = Page::view(ink, &Slots::new(&table, &table)?, &table)?;
+    let mut result = HashMap::new();
+    for ((slot, clock), ((first, start), asset)) in placements(&mut page)? {
+        if asset.is_none() && slot != 0 && first != 0 && (slot, clock) != (first, start) {
+            result.insert((uuid(table[&slot]), clock), (uuid(table[&first]), start));
+        }
+    }
+    Some(result)
+}
+
+pub(crate) fn live_placements(ink: &[u8]) -> Option<HashSet<Portable>> {
+    let mut table = authors(ink)?;
+    let mut page = Page::view(ink, &Slots::new(&table, &table)?, &table)?;
+    table.insert(0, [0; 16]);
+    Some(
+        placements(&mut page)?
+            .into_iter()
+            .map(|((slot, clock), _)| (uuid(table[&slot]), clock))
+            .collect(),
+    )
+}
+
+// A missing placement may still be in transit. Only an actual native
+// tombstone (including one that covers an implicit clock) retires a claim.
+// Query each requested ID, never enumerate a potentially enormous range.
+pub(crate) fn retired(ink: &[u8], ids: &HashSet<Portable>) -> Option<HashSet<Portable>> {
+    let table = authors(ink)?;
+    let page = Page::view(ink, &Slots::new(&table, &table)?, &table)?;
+    let mut slots = table
+        .iter()
+        .map(|(&s, &name)| (uuid(name), s))
+        .collect::<BTreeMap<_, _>>();
+    slots.insert([0; 16], 0);
+    let spans = if let Some(spans) = ranges(&page.items) {
+        spans
+    } else {
+        scene::projection_ranges(&mut page.clone())?;
+        let tombstones = page
+            .items
+            .iter()
+            .filter(|(_, item)| item.value == Value::Empty)
+            .map(|(&key, &item)| (key, item))
+            .collect();
+        ranges(&tombstones)?
+    };
+    let mut gone = HashSet::new();
+    for &(name, clock) in ids {
+        let Some(&slot) = slots.get(&name) else {
+            continue;
+        };
+        let target = (slot, clock);
+        if page.layers.contains_key(&target)
+            || page
+                .items
+                .get(&target)
+                .is_some_and(|i| matches!(i.value, Value::Group(_)))
+        {
+            continue;
+        }
+        if let Some(key) = covering(&spans, target) {
+            let item = &page.items[&key];
+            if item.value == Value::Empty && matches!(item.header[3], 5 | 8 | 15) {
+                gone.insert((name, clock));
+            }
+        }
+    }
+    Some(gone)
+}
+
+pub(crate) fn placement_changes(
+    before: &[u8],
+    after: &[u8],
+) -> Option<HashMap<Portable, Portable>> {
+    fn unique(page: &mut Page) -> Option<BTreeMap<PlacementFamily, Option<Key>>> {
+        let mut single = BTreeMap::new();
+        for (id, family) in placements(page)? {
+            single
+                .entry(family)
+                .and_modify(|key| *key = None)
+                .or_insert(Some(id));
+        }
+        Some(single)
+    }
+    let mut names = authors(after)?;
+    let previous = authors(before)?;
+    let new_slots = Slots::new(&names, &names)?;
+    extend_authors(&mut names, &previous)?;
+    let mut old = Page::view(before, &Slots::new(&previous, &names)?, &names)?;
+    let mut new = Page::view(after, &new_slots, &names)?;
+    names.insert(0, [0; 16]);
+    let portable = |(slot, clock): Key| (uuid(names[&slot]), clock);
+    let current = unique(&mut new)?;
+    let erases = ranges(&new.items)?;
+    let prior = unique(&mut old)?;
+    let occupied = ranges(&old.items)?;
+    let mut moved = HashMap::new();
+    for (family, from) in prior {
+        let (Some(from), Some(&Some(to))) = (from, current.get(&family)) else {
+            continue;
+        };
+        if from == to || to == family.0 || covering(&occupied, to).is_some() {
+            continue;
+        }
+        let Some(id) = covering(&erases, from) else {
+            continue;
+        };
+        let erase = &new.items[&id];
+        if erase.links.deleted > 0 && erase.parent == old.items[&from].parent {
+            moved.insert(portable(from), portable(to));
+        }
+    }
+    Some(moved)
+}
+
 type Projection<'a> = (Pen<'a>, Portable, Option<[u8; 32]>);
 
 /// Compare native ownership by pen data and parent identity, independent of
 /// author slots. Hidden layers still own their ink, erased links do not.
 pub(crate) fn live_lines(ink: &[u8]) -> Option<HashMap<Portable, Projection<'_>>> {
     let mut table = authors(ink)?;
-    let mut page = Page::read(ink, &Slots::new(&table, &table)?)?;
+    let mut page = Page::view(ink, &Slots::new(&table, &table)?, &table)?;
     scene::projection_ranges(&mut page)?;
     table.insert(0, [0; 16]);
     let portable = |(slot, clock): Key| (uuid(table[&slot]), clock);
@@ -809,6 +1030,19 @@ impl<'a> Register<'a> {
         let stamp = s.key(b, 0x1f)?;
         let orig = *b;
         let value = if kind == 0x2f {
+            // Only the two system text anchors may use reserved clocks.
+            let mut probe = *b;
+            tag(&mut probe, kind)?;
+            if var(&mut probe)? == 0 {
+                let clock = var(&mut probe)?;
+                if clock >= LIMIT {
+                    *b = probe;
+                    return Some(Self {
+                        stamp,
+                        value: Field::Ref((0, clock)),
+                    });
+                }
+            }
             Field::Ref(s.key(b, kind)?)
         } else {
             tag(b, kind)?;
@@ -844,12 +1078,7 @@ impl<'a> Register<'a> {
             return Some(true);
         };
         require(self.stamp != current.stamp)?;
-        // Equal clocks prefer the smaller UUID in native byte order.
-        Some(if self.stamp.1 == current.stamp.1 {
-            table[&self.stamp.0] < table[&current.stamp.0]
-        } else {
-            self.stamp.1 > current.stamp.1
-        })
+        Some(changes::prefer(self.stamp, current.stamp, table))
     }
 }
 
@@ -861,35 +1090,6 @@ struct Node<'a> {
 }
 
 impl<'a> Node<'a> {
-    // New scene info may include page bounds and orientation. Only copy
-    // these fields verbatim when their stamps need no author remapping.
-    fn check_layout(&self) -> Option<()> {
-        let mut b = self.extra;
-        for (code, size) in [(0x5c, 8), (0x6c, 32), (0x7c, 16), (0x8c, 16), (0x9c, 1)] {
-            if b.first() != Some(&(code as u8)) {
-                continue;
-            }
-            require(var(&mut b)? == code)?;
-            let mut data = field(&mut b)?;
-            if !matches!(code, 0x5c | 0x7c) {
-                tag(&mut data, 0x1f)?;
-                tag(&mut data, 0)?;
-                var(&mut data)?;
-                let value = sub(&mut data, 0x2c)?;
-                require(data.is_empty())?;
-                data = value;
-            }
-            require(
-                data.len() == size
-                    && (size <= 8
-                        || data
-                            .chunks_exact(8)
-                            .all(|v| f64::from_le_bytes(v.try_into().unwrap()).is_finite())),
-            )?;
-        }
-        require(b.is_empty())
-    }
-
     fn read(header: Header, mut b: &'a [u8], s: &Slots) -> Option<Self> {
         let mut fields = BTreeMap::new();
         let mut read = |code: u8, kind: u8, optional: bool| -> Option<()> {
@@ -916,6 +1116,47 @@ impl<'a> Node<'a> {
             read(0x1c, 0x2f, false)?;
             read(0x2c, 0x21, true)?;
             read(0x3c, 0x21, true)?;
+            // Camera, sheet size and orientation. Only fields 6, 8 and 9
+            // are stamped. They can carry a nonzero, remappable author.
+            for (code, size) in [(0x5c, 8), (0x6c, 32), (0x7c, 16), (0x8c, 16), (0x9c, 1)] {
+                if b.first() != Some(&code) {
+                    continue;
+                }
+                require(var(&mut b)? == u64::from(code))?;
+                let mut body = field(&mut b)?;
+                let register = if matches!(code, 0x5c | 0x7c) {
+                    Register {
+                        stamp: END,
+                        value: Field::Raw(body),
+                    }
+                } else {
+                    let reg = Register::read(&mut body, s, 0x2c)?;
+                    require(body.is_empty())?;
+                    reg
+                };
+                let Field::Raw(raw) = register.value else {
+                    return None;
+                };
+                let data = if matches!(code, 0x5c | 0x7c) {
+                    raw
+                } else {
+                    &raw[5..]
+                };
+                if code == 0x9c {
+                    let mut orientation = data;
+                    u32::try_from(var(&mut orientation)?).ok()?;
+                    require(orientation.is_empty())?;
+                } else {
+                    require(
+                        data.len() == size
+                            && (size <= 8
+                                || data.chunks_exact(8).all(|v| {
+                                    f64::from_le_bytes(v.try_into().unwrap()).is_finite()
+                                })),
+                    )?;
+                }
+                fields.insert(code, register);
+            }
         } else {
             read(0x2c, 0x2c, false)?;
             read(0x3c, 0x21, false)?;
@@ -931,13 +1172,83 @@ impl<'a> Node<'a> {
             extra: b,
         })
     }
+    // xochitl 3.29 writes the same sheet dimensions three times. Field 8
+    // carries the stamp, 7 carries its two doubles and 5 carries the rounded
+    // integers for older readers. Only a proven matching fallback may
+    // follow that stamp across a resize. Never invent a size or a stamp.
+    fn bind_size(&mut self) -> Option<()> {
+        let (stamp, dimensions) = if let Some(reg) = self.fields.get(&0x8c) {
+            let Field::Raw(raw) = reg.value else {
+                return None;
+            };
+            (reg.stamp, raw.get(5..)?)
+        } else if let Some(reg) = self.fields.get(&0x7c) {
+            let Field::Raw(raw) = reg.value else {
+                return None;
+            };
+            (END, raw)
+        } else {
+            return Some(());
+        };
+        if let Some(reg) = self.fields.get_mut(&0x7c) {
+            require(reg.value == Field::Raw(dimensions))?;
+            reg.stamp = stamp;
+        }
+        if let Some(reg) = self.fields.get_mut(&0x5c) {
+            let Field::Raw(raw) = reg.value else {
+                return None;
+            };
+            for (d, i) in dimensions.chunks_exact(8).zip(raw.chunks_exact(4)) {
+                require(
+                    f64::from_le_bytes(d.try_into().ok()?).round()
+                        == f64::from(i32::from_le_bytes(i.try_into().ok()?)),
+                )?;
+            }
+            reg.stamp = stamp;
+        }
+        Some(())
+    }
+
+    fn observe(&mut self, node: Self, table: &Table) -> Option<()> {
+        // The native reader gives an exact stamp tie to the later physical
+        // row within a file. Refuse to collapse unfamiliar per-row data.
+        require(
+            self.header[0] == 0
+                && node.header[0] == 0
+                && self.extra.is_empty()
+                && node.extra.is_empty(),
+        )?;
+        if self.header[3] == 13 {
+            // Missing optional fields can reset an older zero-clock value.
+            // A different layout needs its original frames and a new reader.
+            require(self.fields.keys().eq(node.fields.keys()))?;
+        }
+        self.header[1] = self.header[1].max(node.header[1]);
+        self.header[2] = self.header[2].max(node.header[2]);
+        for (code, field) in node.fields {
+            if self
+                .fields
+                .get(&code)
+                .is_none_or(|old| !changes::prefer(old.stamp, field.stamp, table))
+            {
+                self.fields.insert(code, field);
+            }
+        }
+        Some(())
+    }
+
     fn write(&self, w: &mut Writer, id: Option<Key>) {
         w.frame(&self.header, |w| {
             if let Some(id) = id {
                 w.key(0x1f, id)
             }
             for (&code, reg) in &self.fields {
-                w.sub(code, |w| reg.write(w));
+                w.sub(code, |w| match reg.value {
+                    Field::Raw(bytes) if self.header[3] == 13 && matches!(code, 0x5c | 0x7c) => {
+                        w.data.extend(bytes)
+                    }
+                    _ => reg.write(w),
+                });
             }
             w.data.extend(self.extra);
         });
@@ -999,9 +1310,10 @@ struct Tree {
     parent: Key,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Record<'a> {
     Raw(&'a [u8]),
+    Unknown(&'a [u8]),
     Tree(Key),
     Layer(Key),
     Info,
@@ -1078,6 +1390,7 @@ enum Opaque<'a> {
 #[derive(Default, Clone)]
 struct Page<'a> {
     order: Vec<Record<'a>>,
+    extensions: BTreeMap<Record<'a>, &'a [u8]>,
     opaque: Vec<Opaque<'a>>,
     format: Option<(Header, bool, &'a [u8])>,
     trees: IndexMap<Key, Tree>,
@@ -1086,7 +1399,7 @@ struct Page<'a> {
     text: Option<Text<'a>>,
     images: Vec<Registry<'a>>,
     items: Items<'a>,
-    unbound: BTreeMap<Key, u8>,
+    unbound: BTreeMap<Key, Slot>,
 }
 
 impl<'a> Page<'a> {
@@ -1099,17 +1412,36 @@ impl<'a> Page<'a> {
     }
 
     fn read(bytes: &'a [u8], s: &Slots) -> Option<Self> {
+        Self::parse(bytes, s, None)
+    }
+
+    // Keep byte-sensitive historical proofs conservative on duplicate
+    // records. A fresh native observation can instead integrate repeated
+    // register frames in the physical order the reader saw them.
+    fn view(bytes: &'a [u8], s: &Slots, table: &Table) -> Option<Self> {
+        let page = Self::parse(bytes, s, Some(table))?;
+        if page.opaque.iter().any(|o| matches!(o, Opaque::Raw(_))) {
+            page.check_anchors()?;
+        }
+        Some(page)
+    }
+
+    fn parse(bytes: &'a [u8], s: &Slots, table: Option<&Table>) -> Option<Self> {
         let mut page = Self::default();
+        let mut roots = Vec::new();
         let mut remaining = MAX_RECORDS;
         let mut data = bytes.strip_prefix(HEADER)?;
+        let mut leading = true;
         while !data.is_empty() {
             let start = data;
             let (kind, _, mut b) = block(&mut data)?;
             remaining = remaining.checked_sub(if kind == 2 { 4 } else { 1 })?;
             let raw = &start[..start.len() - data.len()];
             let header: Header = raw[4..8].try_into().ok()?;
+            let migration = leading && kind == 0;
+            leading &= prelude_frame(kind, header[1]);
             let record = match kind {
-                9 => Record::Raw(raw),
+                9 if leading => Record::Raw(raw),
                 10 => {
                     for code in [0x14, 0x24, 0x34, 0x44] {
                         tag(&mut b, code)?;
@@ -1148,19 +1480,32 @@ impl<'a> Page<'a> {
                 }
                 2 => {
                     let id = s.key(&mut b, 0x1f)?;
-                    require(page.layers.insert(id, Node::read(header, b, s)?).is_none())?;
+                    let node = Node::read(header, b, s)?;
+                    if let Some(current) = page.layers.get_mut(&id) {
+                        current.observe(node, table?)?;
+                    } else {
+                        page.layers.insert(id, node);
+                    }
                     Record::Layer(id)
                 }
                 13 => {
-                    require(page.info.replace(Node::read(header, b, s)?).is_none())?;
+                    let mut info = Node::read(header, b, s)?;
+                    if table.is_some() {
+                        info.bind_size()?;
+                    }
+                    if let Some(current) = &mut page.info {
+                        current.observe(info, table?)?;
+                    } else {
+                        page.info = Some(info);
+                    }
                     Record::Info
                 }
                 7 => {
-                    require(
-                        page.text
-                            .replace(Text::read(header, b, s, &mut remaining)?)
-                            .is_none(),
-                    )?;
+                    let mut text = Text::read(header, b, s, &mut remaining)?;
+                    if table.is_some() {
+                        text.canonicalize_width();
+                    }
+                    roots.push(text);
                     Record::Text
                 }
                 14 => {
@@ -1169,20 +1514,35 @@ impl<'a> Page<'a> {
                     Record::Images(page.images.len() - 1)
                 }
                 3..=6 | 8 | 15 => {
-                    let (item, missing) = Item::read(header, b, s)?;
+                    let (mut item, missing) = Item::read(header, b, s)?;
+                    if table.is_some() {
+                        if let Value::Glyph(glyph) = &mut item.value {
+                            glyph.canonicalize()
+                        }
+                    }
                     let id = item.links.id;
                     require(page.items.insert(id, item).is_none())?;
                     if kind == 3 {
                         page.opaque.push(Opaque::Glyph(item));
                     }
-                    if let Some(stamp) = missing {
+                    if kind == 6 {
+                        // The 3.29 reader retains SceneTextItem as an
+                        // unknown block. Reserve the SDK-visible IDs above,
+                        // but keep the complete frame and original slots.
+                        page.opaque.push(Opaque::Raw(raw));
+                        Record::Unknown(raw)
+                    } else if let Some(stamp) = missing {
                         page.unbound.insert(id, stamp);
-                        Record::Raw(raw)
+                        if table.is_some() {
+                            Record::Item(id)
+                        } else {
+                            Record::Raw(raw)
+                        }
                     } else {
                         Record::Item(id)
                     }
                 }
-                0 => {
+                0 if migration => {
                     let key = s.key(&mut b, 0x1f)?;
                     let tail = b;
                     tag(&mut b, 0x21)?;
@@ -1192,11 +1552,20 @@ impl<'a> Page<'a> {
                 }
                 _ => {
                     page.opaque.push(Opaque::Raw(raw));
-                    Record::Raw(raw)
+                    Record::Unknown(raw)
                 }
             };
+            if header[0] != 0 && !matches!(record, Record::Raw(_) | Record::Unknown(_)) {
+                page.extensions
+                    .insert(record, &raw[8..8 + usize::from(header[0])]);
+            }
             page.order.push(record);
         }
+        page.text = if roots.len() > 1 {
+            Some(Text::repeated(roots, table?)?)
+        } else {
+            roots.pop()
+        };
         Some(page)
     }
 
@@ -1209,7 +1578,15 @@ impl<'a> Page<'a> {
         require(records <= MAX_RECORDS)?;
         w.data.reserve(size);
         w.data.extend(HEADER);
+        let mut emitted_text = false;
+        let mut emitted_info = false;
         for &record in &self.order {
+            if record == Record::Text && std::mem::replace(&mut emitted_text, true)
+                || record == Record::Info && std::mem::replace(&mut emitted_info, true)
+            {
+                continue;
+            }
+            let at = w.data.len();
             match record {
                 Record::Tree(id) => {
                     let t = self.trees[&id];
@@ -1225,15 +1602,27 @@ impl<'a> Page<'a> {
                 Record::Info => self.info.as_ref().unwrap().write(&mut w, None),
                 Record::Text => self.text.as_ref().unwrap().write(&mut w),
                 Record::Item(id) => self.items[&id].write(&mut w),
-                Record::Raw(raw) => w.data.extend(raw),
+                Record::Raw(raw) | Record::Unknown(raw) => w.data.extend(raw),
+            }
+            require(w.data.len() <= MAX_BYTES)?;
+            if !matches!(record, Record::Raw(_) | Record::Unknown(_)) {
+                let extension = self.extensions.get(&record).copied().unwrap_or_default();
+                require(extension.len() == usize::from(w.data[at + 4]))?;
+                if !extension.is_empty() {
+                    w.data.splice(at + 8..at + 8, extension.iter().copied());
+                }
             }
         }
+        // An unassigned legacy timestamp may not acquire an author as a
+        // side effect of extending a different author's table.
+        let reserved = self.unbound.values().copied().collect::<BTreeSet<_>>();
+        require(reserved.iter().all(|s| !target.contains_key(s)))?;
         let extra = w
             .used
             .into_iter()
-            .filter(|k| !live.contains_key(k))
-            .map(|k| (k, target[&k]))
-            .collect();
+            .filter(|k| !live.contains_key(k) && !reserved.contains(k))
+            .map(|k| Some((k, *target.get(&k)?)))
+            .collect::<Option<Vec<_>>>()?;
         add_authors(&mut w.data, extra)?;
         (w.data.len() <= MAX_BYTES).then_some(w.data)
     }
@@ -1268,20 +1657,20 @@ impl<'a> Page<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Origin<'a> {
+pub(super) enum Origin {
     Writer,
+    #[cfg(test)]
     Replica {
         scope: [u8; 32],
         raw: bool,
         bare: bool,
-        previous: Option<&'a [u8]>,
     },
     Mirror,
     Recheck,
     UndoWitness,
 }
 
-pub(crate) fn merge(
+pub(super) fn merge(
     base: &[u8],
     incoming: &[u8],
     live: &[u8],
@@ -1299,7 +1688,7 @@ pub(crate) fn merge(
     )
 }
 
-pub(crate) fn merge_recording(
+fn merge_recording(
     base: &[u8],
     incoming: &[u8],
     live: &[u8],
@@ -1323,15 +1712,11 @@ pub(crate) fn merge_recording(
         .copied()
         .map(uuid)
         .collect();
-    for name in names.into_iter().map(uuid) {
-        if !table.values().any(|v| *v == name) {
-            let free = (1..=255).find(|k| !table.contains_key(k) && !reserved.contains(k))?;
-            table.insert(free, name);
-        }
-    }
+    assign(&mut table, names.into_iter().map(uuid), &reserved)?;
     let mut base = Page::read(base, &Slots::new(&previous, &table)?)?;
     let mut local = Page::read(incoming, &Slots::new(&local_authors, &table)?)?;
     require(live.same_unbound(&base) && live.same_unbound(&local))?;
+    require(local.extensions == base.extensions || local.extensions == live.extensions)?;
     scene::isolate_erasures(
         (&mut base, old, &previous),
         (&mut local, incoming, &local_authors),
@@ -1363,6 +1748,7 @@ pub(crate) fn merge_recording(
             .retain(|r| !matches!(r, Record::Item(key) if !base.items.contains_key(key)));
         Origin::Recheck
     } else {
+        #[cfg(test)]
         clones::align(&mut base, &mut local, &live, &mut table, origin, recorded)?;
         origin
     };

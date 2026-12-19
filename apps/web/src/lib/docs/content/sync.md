@@ -1,0 +1,159 @@
+---
+title: How sync works
+description: Follow two offline edits through the encrypted relay, from a missing save to a restored page.
+---
+
+You draw on a PDF while your tablet is offline. A minute later, you add a label to the same page in a browser. When the tablet reconnects, each device needs one edit. Both already have the PDF.
+
+![The tablet sends a stroke and the browser sends a label through the encrypted relay.](./figures/relay.svg)
+
+Each device compresses its edits when that saves space, then encrypts them. The relay stores the sealed saves in PostgreSQL. Devices with the key open them and combine the changes. The relay can see request times, sizes and which ranges an account asks for. File names, drawings and edit times stay encrypted.
+
+## Which saves are missing?
+
+Each notebook has an address called a **stream**. A directory, a draft or a shared copy can have its own stream too. Within a stream, each writer numbers its saves from 1. Tabs in one browser profile share a counter. Another browser has its own. A retry keeps the same number.
+
+The relay can route a save by its stream, writer, sequence number and key generation. The writer signs the save. Its header and edits are encrypted separately. A device can verify a header and see when a save was made without downloading the drawing.
+
+![A save has routing fields and two separately encrypted parts.](./figures/envelope.svg)
+
+Now open the PDF on a third device. It already has browser saves 1–4 and 6, plus tablet saves 1–7. The dashed boxes show what it still needs.
+
+![Browser save 5 and tablet save 8 are missing.](./figures/ranges.svg)
+
+A **version vector** usually gives one number per writer. Here the browser has a gap, so Weft lists two ranges for it, 1–4 and 6. Reporting just 6 would make the device skip save 5 forever.
+
+The device gets the relay’s list of ranges and subtracts what it already has, one writer at a time.
+
+![Browser 1–6 minus 1–4 and 6 leaves 5. Tablet 1–8 minus 1–7 leaves 8.](./figures/vectors.svg)
+
+It requests just those two saves, verifies the signatures and checks the attachments. A retry can use the same calculation.
+
+<details>
+<summary>What goes over the wire?</summary>
+
+The inventory lists each writer’s inclusive ranges. The browser sends these missing ranges to `/read`. Here B and T stand for the writers’ public keys.
+
+```json
+{
+  "want": [
+    { "writer": "B", "ranges": [[5, 5]] },
+    { "writer": "T", "ranges": [[8, 8]] }
+  ]
+}
+```
+
+PostgreSQL keeps each writer’s coverage in an `int8multirange` scoped to the account and stream. The relay can find matching packs even if the saves arrived out of order. The device checks its signed receipts against the inventory digest when the download finishes.
+
+</details>
+
+## How a page fits together
+
+A save can contain several edits. The same pen stroke can reach two tablets via reMarkable Cloud. Both tablets might then send it to Weft. Each tablet numbers its own save. Weft recognizes the same stroke by its page, author and native clock. Weft draws it once.
+
+Now draw a 40 × 24 rectangle with a patterned fill in tldraw. In the tablet’s `.rm` file, one stroke outlines the rectangle and eight short diagonal strokes fill it. A larger rectangle needs more diagonals.
+
+![The overlay links one editable rectangle to its outline and eight diagonal strokes.](./figures/overlay.svg)
+
+The **overlay** links the shape ID to all nine strokes. It uses a stable author ID because two files can give the same author different numbers. You can still select and resize the rectangle in the browser. The tablet displays ordinary ink.
+
+A label can have dozens of strokes. Erasing whole letters from the end can shorten the text. If only part of a letter survives, Weft keeps the remaining ink so you can decide whether to reconnect the text.
+
+## When both devices edit
+
+Suppose two people move the same photo while offline. In this example, placement A wins. Someone then erases A. Even if B arrives last, the photo must stay gone.
+
+![After the winning placement is erased, the other placement stays hidden.](./figures/placement.svg)
+
+Weft keeps the link between the competing moves and the erase. A picture of the final page alone would lose that information.
+
+Folder moves have a different rule. If A goes inside B, moving B inside A would create a loop. Devices replay the moves in the same order and skip the move that creates the loop. If an earlier move arrives late, they can reconsider the skipped move.
+
+![After A moves inside B, B cannot move inside A.](./figures/folders.svg)
+
+To check the result, devices compare encrypted fingerprints for the same saves, key generation and merge rules. One covers the reconstructed notebook, including erasures. Another covers the native page bytes. A different author table can change the bytes while leaving the drawing intact. Rendering fonts and colors needs a separate visual test.
+
+## How the relay packs saves
+
+Imagine browser save 5 had reached the relay late, too. Until it arrived, the relay had two runs, 1–4 and 6. With the gap filled, it can fit all six into one **pack**. Each save stays sealed.
+
+![Two runs become one pack after save 5 fills the gap.](./figures/pack.svg)
+
+All readers use that same pack. To send save 5 to our third device, the relay looks up two numbers in the pack’s list of byte offsets.
+
+![The fifth encrypted body starts at 480 and ends just before 560.](./figures/offsets.svg)
+
+In this example, save 5 starts at byte 480. Save 6 starts at 560. The relay sends those 80 bytes with the matching header and signatures. The other five bodies stay put.
+
+<details>
+<summary>What changes when a pack is rebuilt?</summary>
+
+A pack belongs to one account, stream, writer and key generation. The relay combines neighbors within a block of 500 save numbers, up to 256 KiB. A larger save gets its own row. Large attachments use separate chunks.
+
+The row has three parts. Fixed-size records identify the signed saves. Two byte arrays hold the sealed headers and bodies, each with its own list of offsets. For the six bodies above, the offsets are `[0, 120, 220, 360, 480, 560, 720]`.
+
+Repacking changes the rows and offsets. The signatures, range coverage and encrypted contents stay the same.
+
+</details>
+
+<details>
+<summary>What can a device with the key do?</summary>
+
+Before upload, the device tries LZ4 on an edit larger than 96 bytes and keeps the smaller result. Each save has its own seal so another device can still download just one.
+
+Changing keys requires opening each save and sealing it again. Here B5 means browser save 5. The short code stands for the fingerprint the writer signed.
+
+![The same save and signed fingerprint survive a change of encryption key.](./figures/reseal.svg)
+
+The writer signs the original save. The device that encrypts it signs the new header, body fingerprint and attachment references together. The relay checks that the original signature and fingerprint still match. A reader with the key checks the contents.
+
+</details>
+
+## How a checkpoint works
+
+Opening a long notebook would be slow if you had to start at the first stroke. An unlocked device can build a **checkpoint** from the edits so far. It includes the page, overlay, erasures and exact ranges used to build it. The device encrypts it before uploading.
+
+![The browser builds a checkpoint from tablet saves 1–7 and browser saves 1–6.](./figures/checkpoint.svg)
+
+After 256 saves or 1 MiB of sealed changes, an idle device can make another checkpoint. Attachments don’t count towards that threshold. A new browser can start there and ask for what came later. If the checkpoint is missing or fails verification, it can rebuild from the original saves.
+
+![All original edits remain. The relay keeps more recent checkpoints than old ones.](./figures/snapshots.svg)
+
+Each dot on top represents another batch of saves. Below, the blue dots show which of 24 checkpoints survive using [Evan Wallace’s spacing algorithm](https://madebyevan.com/algos/log-spaced-snapshots/). Recent checkpoints sit close together. Gaps grow as they age. Restoring an older page can take longer, but you can still choose the same version.
+
+## What happens to a late edit?
+
+At 11:00, the browser knows about seven tablet saves. It makes a checkpoint. The tablet’s eighth save, the drawing, doesn’t reach the browser until 11:30.
+
+![The tablet draws at 10:45, the browser labels at 10:46, and save 8 arrives after the 11:00 checkpoint.](./figures/late.svg)
+
+History puts the drawing before the label. The checkpoint’s ranges tell the browser to apply the drawing even though its time is earlier.
+
+Restoring a page adds a new save. Earlier versions remain available.
+
+<details>
+<summary>How does History sort two writers’ saves?</summary>
+
+The relay groups saves by writer and number. The device opens their headers to sort by time. B5 and B6 came from the browser. T8 came from the tablet.
+
+![History shows B6, T8 and B5, newest first. The relay can still store B5 and B6 together.](./figures/order.svg)
+
+Each save carries a **hybrid logical clock**. It stores a time in milliseconds and a counter. If the device clock is ahead of every time it has seen, the counter starts at zero. Otherwise the device keeps the latest time and increments the counter. That keeps a reply after the change it responds to, even if a device clock runs slow.
+
+If two clocks match exactly, the stream ID, writer ID and save number break the tie. Each device inserts new entries into a local ordered index. Opening History reads it backwards. A checkpoint includes the index entries up to that point.
+
+</details>
+
+## Branches and public links
+
+A draft starts from the exact saves you were looking at on Main. It refers to them by their ranges. It can start between checkpoints. If a missing save turns up later, you decide when to bring it into the draft.
+
+![Create a draft, update it from Main, review the combined changes and publish back to Main.](./figures/branch.svg)
+
+Updating from Main brings in later changes. Publishing sends the reviewed work back. The edits keep their original identities so another update can recognize them.
+
+![View and edit links use a separate encrypted stream for the shared notebook.](./figures/access.svg)
+
+A public link uses a separate key and stream. Anyone with a view link can read the shared copy. Anyone with an edit link can contribute to it. Revoking a link stops future access through the relay. A reader may already have saved a copy.
+
+If a guest marks up a PDF while you replace it, Weft keeps their ink with the version they saw. Revoke the edit link to keep working. To bring the ink back, restore the original pages and backgrounds, then choose **Retry saved edits** in Share.

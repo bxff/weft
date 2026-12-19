@@ -1,185 +1,174 @@
-import { expect, spyOn, test } from "bun:test";
-import * as fs from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { CloudStore } from "../src/store";
-import { SyncWindow } from "../src/sync-window";
-import { startCloud } from "../src/server";
-import { HOSTED_STORAGE_RESERVE } from "../src/storage-headroom";
-import { feed, libraryId, revision } from "./revision-fixture";
+import { expect, test } from "bun:test";
+import { verifyStorageUsage } from "../src/storage-usage";
+import { Usage } from "../src/usage";
+import { handlePacks } from "../src/packs";
+import { jwt, origin, owner, peer, relayFixture } from "./hosted-fixture";
+import { directory, entryBytes, feed, libraryId, seed, sizedSave } from "./relay-fixture";
+import { digest, identity, save, tag, type Save } from "./pack-fixture";
 
-function fixture(capacity: number, quota?: number) {
-  const root = fs.mkdtempSync(join(tmpdir(), "weft-capacity-"));
-  const old = { ...process.env };
-  process.env.WEFT_CAPACITY_BYTES = String(capacity);
-  if (quota === undefined) delete process.env.WEFT_QUOTA_CREATED_BYTES;
-  else process.env.WEFT_QUOTA_CREATED_BYTES = String(quota);
-  const db = join(root, "relay.db");
-  const cloud = startCloud({ port: 0, db, testLocal: true });
-  const base = "http://127.0.0.1:" + cloud.port;
-  const keys = new Map(["owner", "other"].map(user => [user, cloud.store.mintApiKey(user, "writer").key]));
-  const headers = (user: string) => ({ "x-api-key": keys.get(user)! });
-  return {
-    store: cloud.store, db, base, headers,
-    write({ id, bytes, parent }: ReturnType<typeof revision>, user = "owner") {
-      return fetch(base + feed + "/" + id + "?branch=" + libraryId, {
-        method: "PUT", headers: { ...headers(user), "x-base-revision": parent }, body: bytes,
-      });
-    },
-    read(id: string) {
-      return fetch(base + feed + "/" + id, { headers: headers("owner") });
-    },
-    close() {
-      cloud.stop();
-      cloud.store.close();
-      fs.rmSync(root, { recursive: true, force: true });
-      for (const key of ["WEFT_CAPACITY_BYTES", "WEFT_QUOTA_CREATED_BYTES"]) {
-        if (old[key] === undefined) delete process.env[key];
-        else process.env[key] = old[key];
-      }
-    },
-  };
-}
-
-test("80% blocks new owners, 85% blocks growth, retries and reads still work", async () => {
-  const { write, read, store, close } = fixture(20_000);
-  try {
-    const root = revision(1, "new", 16_000 - 512);
-    expect((await write(root)).status).toBe(200);
-    expect((await write(revision(2), "other")).status).toBe(503);
-    const next = revision(3, root.id, 1000 - 512);
-    expect((await write(next)).status).toBe(200);
-    expect((await write(next)).status).toBe(200);
-    for (const [user, parent] of [["owner", next.id], ["other", "new"]] as const) {
-      const full = await write(revision(4, parent), user);
-      expect(full.status).toBe(507);
-      expect((await full.json()).reason).toBe("capacity");
-    }
-    expect(store.totalUsageBytes()).toBe(17_000);
-    expect(await (await read(root.id)).bytes()).toEqual(root.bytes);
-    store.stageAccountPurge("owner");
-    expect((await write(revision(2), "other")).status).toBe(200);
-  } finally { close(); }
+type Fixture = Awaited<ReturnType<typeof relayFixture>>;
+const headers = (user = owner) => ({ authorization: "Bearer " + jwt(user), origin });
+const write = (f: Fixture, saves: Save[], user = owner) => fetch(f.base + feed + "/append", {
+  method: "POST", headers: headers(user), body: JSON.stringify({ saves }),
 });
 
-test("large uploads leave room for small saves inside the account quota", async () => {
-  const limit = 1 << 20, spare = Math.floor(limit / 100);
-  const { write, store, close } = fixture(0, limit);
-  try {
-    const bulk = revision(1, "new", limit - spare - 512);
-    const full = await write(revision(2, "new", bulk.bytes.length + 1));
+test("80% blocks new owners, 85% blocks growth, and reads and retries still work", async () => {
+  await using f = await relayFixture(false, true, { WEFT_CAPACITY_BYTES: "20000" });
+  const root = sizedSave(libraryId, 1, 16_000);
+  const next = sizedSave(libraryId, 1, 1_000);
+  expect((await write(f, [root])).status).toBe(200);
+  expect((await write(f, [next], peer)).status).toBe(503);
+  expect((await write(f, [next])).status).toBe(200);
+  expect((await write(f, [next])).status).toBe(200);
+  for (const user of [owner, peer]) {
+    const full = await write(f, [save(identity(), libraryId, 1)], user);
     expect(full.status).toBe(507);
-    expect(await full.json()).toMatchObject({ reason: "quota", usage: 0, limit, reserved: spare });
-    expect((await write(bulk)).status).toBe(200);
-    const edit = revision(3, bulk.id, spare - 512);
-    expect((await write(edit)).status).toBe(200);
-    expect((await write(revision(4, edit.id))).status).toBe(507);
-    expect(store.usageTotal("owner")).toBe(limit);
-    expect((await write(bulk)).status).toBe(200);
-  } finally { close(); }
+    expect(await full.json()).toMatchObject({ reason: "capacity" });
+  }
+  expect(await f.cloud.store.usageTotal(owner)).toBe(17_000);
+  expect(await f.cloud.store.usageTotal(peer)).toBe(0);
+  expect((await fetch(f.base + feed + "/inventory", { headers: headers() })).status).toBe(200);
+  await f.cloud.store.stageAccountPurge(owner);
+  expect((await write(f, [next], peer)).status).toBe(200);
+});
+
+test("two racing tenants cannot overfill the last available space", async () => {
+  await using f = await relayFixture(false, true, { WEFT_CAPACITY_BYTES: "10000" });
+  const row = sizedSave(libraryId, 1, 5_000);
+  const results = await Promise.all([write(f, [row]), write(f, [row], peer)]);
+  expect(results.map(r => r.status).sort()).toEqual([200, 507]);
+  expect(await f.cloud.store.usageTotal(owner) + await f.cloud.store.usageTotal(peer)).toBe(5_000);
+});
+
+test("large uploads leave room for ordinary edits within the quota", async () => {
+  const limit = 1 << 20, spare = Math.floor(limit / 100);
+  await using f = await relayFixture(false, true, { WEFT_QUOTA_CREATED_BYTES: String(limit) });
+  const bulk = sizedSave(libraryId, 1, limit - spare);
+  const full = await write(f, [sizedSave(libraryId, 1, limit - spare + 1)]);
+  expect(full.status).toBe(507);
+  expect(await full.json()).toMatchObject({ reason: "quota", usage: 0, limit, reserved: spare });
+  expect((await write(f, [bulk])).status).toBe(200);
+  expect((await write(f, [sizedSave(libraryId, 1, spare)])).status).toBe(200);
+  expect((await write(f, [save(identity(), libraryId, 1)])).status).toBe(507);
+  expect(await f.cloud.store.usageTotal(owner)).toBe(limit);
+  expect((await write(f, [bulk])).status).toBe(200);
 });
 
 for (const writers of [1, 2]) test(`batching small edits from ${writers} writer(s) costs the same as separate saves`, async () => {
   const limit = 1 << 20;
-  const { base, headers, write, store, close } = fixture(0, limit);
-  try {
-    const root = revision(1, "new", limit - 128 * (2048 + 512) - 512);
-    expect((await write(root)).status).toBe(200);
-    const heads = [root.id, root.id];
-    const body = JSON.stringify(Array.from({ length: 128 }, (_, i) => {
-      const writer = i % writers;
-      const row = revision(i + 2, heads[writer]!, 2048);
-      heads[writer] = row.id;
-      return [libraryId, writer ? "ab".repeat(16) : libraryId, row.parent, row.id, row.bytes.toString("base64")];
-    }));
-    const commit = () => fetch(base + "/api/encrypted/commit", { method: "POST", headers: headers("owner"), body });
-    expect((await commit()).status).toBe(200);
-    expect((await commit()).status).toBe(200);
-    expect(store.usageTotal("owner")).toBe(limit);
-    expect((await write(revision(130, heads[0]))).status).toBe(507);
-  } finally { close(); }
+  await using f = await relayFixture(false, true, { WEFT_QUOTA_CREATED_BYTES: String(limit) });
+  const root = sizedSave(libraryId, 1, limit - 128 * 2560);
+  expect((await write(f, [root])).status).toBe(200);
+  const keys = Array.from({ length: writers }, identity);
+  const body = Array.from({ length: 128 }, (_, i) =>
+    sizedSave(libraryId, 1 + Math.floor(i / writers), 2560, keys[i % writers]));
+  expect((await write(f, body)).status).toBe(200);
+  expect((await write(f, body)).status).toBe(200);
+  expect(await f.cloud.store.usageTotal(owner)).toBe(limit);
+  expect((await write(f, [save(identity(), libraryId, 1)])).status).toBe(507);
 });
 
-test("a frozen notebook can return at its original charge up to the account quota", async () => {
-  const copy = new CloudStore();
-  const mount = spyOn(CloudStore.prototype, "syncWindow").mockImplementation(function (this: CloudStore) {
-    return new SyncWindow(this["db"], this.encrypted, { log: copy.encrypted, path: "", verify() {}, close() {} },
-      { WEFT_FREE_SYNC_WINDOW_ACCOUNTS: "owner" }, true);
-  });
-  try {
-    const { store, base, close } = fixture(0);
-    try {
-      const dir = revision(1), scope = "ab".repeat(16);
-      const book = { ...revision(2, "new", 512 << 10), library: scope, branch: scope };
-      for (const db of [store, copy]) for (const row of [dir, book])
-        db.encrypted.append("owner", row, () => null);
-      const total = store.usageTotal("owner");
-      const token = store.mintDeviceToken("owner", "tablet");
-      const send = async (body: object) => {
-        const res = await fetch(base + feed + "?window", {
-          method: "POST", headers: { "x-device-token": token }, body: JSON.stringify({ head: dir.id, ...body }),
-        });
-        expect(res.status).toBe(200);
-        return res.json();
-      };
-      const items = [[scope, book.id, "cc".repeat(16), Date.now() - 51 * 86_400_000, "seen"]];
-      const prove = async () => {
-        const nonce = (await send({ items })).checks[0][1];
-        const proof = new Bun.CryptoHasher("sha256").update(nonce).update(Buffer.from(book.id, "hex")).update(book.bytes);
-        return send({ confirm: [nonce, proof.digest("hex")] });
-      };
-      expect((await prove()).status).toEqual([[scope, "tablet"]]);
-      await send({ request: scope });
-      store.setUserQuota("owner", total - 1);
-      expect(await send({ items })).toMatchObject({ status: [[scope, "requested"]], paused: true });
-      expect(store.encrypted.read("owner", scope, book.id)).toBeNull();
-      store.setUserQuota("owner", total);
-      const disk = spyOn(store, "hasDatabaseHeadroom").mockReturnValue(false);
-      try {
-        expect(await send({ items })).toMatchObject({ status: [[scope, "requested"]], capacity: true });
-      } finally { disk.mockRestore(); }
-      expect((await send({ items })).status).toEqual([[scope, "upload"]]);
-      expect((await prove()).status).toEqual([]);
-      expect(store.usageTotal("owner")).toBe(total);
-      expect(store.encrypted.read("owner", scope, book.id)?.id).toBe(book.id);
-    } finally { close(); }
-  } finally { mount.mockRestore(); copy.close(); }
+test("an atomic multi-stream rejection reports committed bytes and the whole failed growth", async () => {
+  await using f = await relayFixture(false, true, { WEFT_QUOTA_CREATED_BYTES: "500" });
+  const store = f.cloud.store;
+  const usage = await Usage.open(store, undefined, { capacity: 0, quota507: 0 }, true);
+  const ctx = usage.context({ via: "selfhost", userId: owner }, true);
+  const items = [directory, libraryId].map(stream => ({ stream, tag: null, save: save(identity(), stream, 1) }));
+  const write = () => handlePacks(new Request(f.base + "/api/encrypted/v3/commit", {
+    method: "POST", body: JSON.stringify({ items }),
+  }), ctx);
+  const failure = await write().catch(error => error as Response);
+  expect(failure?.status).toBe(507);
+  expect(await failure!.json()).toMatchObject({ reason: "quota", usage: 0, limit: 500 });
+  expect(await store.usageTotal(owner)).toBe(0);
+  expect((await usage.need(store.sql, owner, 500))?.growth).toBe(items.reduce((n, i) => n + entryBytes(i.save), 0));
+  expect(await store.sql`SELECT stream FROM pack_streams`).toHaveLength(0);
+  await store.setUserQuota(owner, 1000);
+  expect((await write())?.status).toBe(200);
+  expect(await usage.need(store.sql, owner, 1000)).toBeUndefined();
 });
 
-test("physical capacity guard checks the DB and WAL directory, leaving prior revisions available", async () => {
-  const { write, read, db, store, close } = fixture(1_000_000);
-  const raw = fs.statfsSync(db, { bigint: true });
-  const root = revision(1);
-  let pressure = "";
-  const stat = spyOn(fs, "statfsSync").mockImplementation((path => ({
-    ...raw, bsize: 1n, bavail: BigInt(HOSTED_STORAGE_RESERVE + (String(path) === pressure ? 50 : 1024)),
-  })) as typeof fs.statfsSync);
-  try {
-    expect((await write(root)).status).toBe(200);
-    for (pressure of [db, join(db, "..")]) {
-      const full = await write(revision(2, root.id));
-      expect(full.status).toBe(507);
-      expect((await full.json()).reason).toBe("capacity");
-      expect((await read(root.id)).status).toBe(200);
-    }
-    expect(store.usageTotal("owner")).toBe(577);
-  } finally { stat.mockRestore(); close(); }
+test("a missing PostgreSQL volume blocks new data without blocking existing reads", async () => {
+  await using f = await relayFixture(false, true, { WEFT_PG_STORAGE_PATH: "/weft-missing-" + crypto.randomUUID() });
+  const full = await write(f, [save(identity(), libraryId, 1)]);
+  expect(full.status).toBe(507);
+  expect(await full.json()).toMatchObject({ reason: "capacity" });
+  expect((await fetch(f.base + feed + "/inventory", { headers: headers() })).status).toBe(200);
+  expect(await f.cloud.store.usageTotal(owner)).toBe(0);
 });
 
 test("zero removes quota and capacity limits and clearing an override restores the default", async () => {
-  const { store, write, close } = fixture(0, 500);
-  try {
-    const root = revision(1);
-    const full = await write(root);
-    expect(full.status).toBe(507);
-    expect(await full.json()).toMatchObject({ reason: "quota", class: "created", usage: 0, limit: 500 });
-    store.setUserQuota("owner", 0);
-    expect((await write(root)).status).toBe(200);
-    store.setUserQuota("owner", null);
-    expect((await write(revision(2, root.id))).status).toBe(507);
-    expect((await write(root)).status).toBe(200);
-  } finally { close(); }
-  const unlimited = fixture(0, 0);
-  try { expect((await unlimited.write(revision(1))).status).toBe(200); }
-  finally { unlimited.close(); }
+  await using f = await relayFixture(false, true, { WEFT_QUOTA_CREATED_BYTES: "500", WEFT_CAPACITY_BYTES: "0" });
+  const root = sizedSave(libraryId, 1, 600);
+  const full = await write(f, [root]);
+  expect(full.status).toBe(507);
+  expect(await full.json()).toMatchObject({ reason: "quota", class: "created", usage: 0, limit: 500 });
+  await f.cloud.store.setUserQuota(owner, 0);
+  expect((await write(f, [root])).status).toBe(200);
+  await f.cloud.store.setUserQuota(owner, null);
+  expect((await write(f, [save(identity(), libraryId, 1)])).status).toBe(507);
+  expect((await write(f, [root])).status).toBe(200);
+});
+
+test("a full preview cache affects only that owner, even beyond 512 MiB across unrelated users", async () => {
+  await using f = await relayFixture();
+  const { db, cloud, base } = f;
+  const sql = db.sql;
+  const usage = await Usage.open(cloud.store, undefined, { capacity: 0, quota507: 0 }, true);
+  const writer = async (user: string) => {
+    const root = await seed(cloud.store, user, directory);
+    const book = await seed(cloud.store, user);
+    const token = await cloud.store.mintDeviceToken(user, "tablet");
+    const headers = {
+      "x-device-token": token, "x-weft-generation":"0",
+      "x-base-revision": tag(libraryId, [book]),
+      "x-weft-directory": directory + "/" + tag(directory, [root]),
+    };
+    return (body: Buffer) => fetch(base + feed + "/cover", {method:"PUT",headers,body});
+  };
+  const full = await writer(owner), free = await writer(peer);
+  const baseBytes = await usage.physical(sql);
+  // Repeating the same compressible synthetic bytes keeps this disk fixture
+  // small while exercising actual row lengths and isolated owner accounting.
+  const cover = Buffer.alloc(512 << 10, 1), id = digest(cover);
+  await sql`INSERT INTO accounts(user_id) SELECT 'unrelated_'||i FROM generate_series(1,1025) i`;
+  await sql`INSERT INTO encrypted_covers SELECT user_id,${libraryId},${id},${id},${cover}::bytea
+    FROM accounts WHERE user_id LIKE 'unrelated_%'`;
+  await sql`INSERT INTO encrypted_covers SELECT ${owner},lpad(to_hex(i),32,'0'),${id},${id},${cover}::bytea
+    FROM generate_series(1,127) i`;
+  expect(await usage.physical(sql)).toBe(baseBytes + 1152 * (cover.length + 512));
+  expect((await full(cover)).status).toBe(507);
+  expect((await free(cover)).status).toBe(204);
+  expect((await free(cover)).status).toBe(204);
+  expect((await free(Buffer.alloc(301, 1))).status).toBe(204);
+  const [stored] = await sql`SELECT cover_bytes::float8 n FROM accounts WHERE user_id=${peer}`;
+  expect(stored.n).toBe(301 + 512);
+  await verifyStorageUsage(sql);
+  await cloud.store.stageAccountPurge(owner);
+  expect(await usage.physical(sql)).toBe(await cloud.store.usageTotal(peer) + 1025 * (cover.length + 512) + stored.n);
+  await verifyStorageUsage(sql);
+}, 120_000);
+
+test("staged objects occupy space only once through promotion, rollback and cascading deletion", async () => {
+  await using f = await relayFixture();
+  const { db, cloud, base } = f;
+  const usage = await Usage.open(cloud.store, undefined, {capacity:0, quota507:0}, true);
+  const data = Buffer.alloc(4096, 3), id = digest(data);
+  const put = () => fetch(base + feed + "/objects/" + id, { method: "PUT", headers: headers(), body: data });
+  expect((await put()).status).toBe(200);
+  expect((await put()).status).toBe(200);
+  expect(await usage.physical(db.sql)).toBe(data.length + 64);
+  await verifyStorageUsage(db.sql);
+  const packet = save(identity(), libraryId, 1, 0, [id]);
+  await cloud.store.setUserQuota(owner, data.length + 64);
+  expect((await write(f, [packet])).status).toBe(507);
+  expect(await usage.physical(db.sql)).toBe(data.length + 64);
+  await cloud.store.setUserQuota(owner, null);
+  expect((await write(f, [packet])).status).toBe(200);
+  expect(await usage.physical(db.sql)).toBe(entryBytes(packet) + data.length + 64);
+  await verifyStorageUsage(db.sql);
+  await cloud.store.stageAccountPurge(owner);
+  expect(await usage.physical(db.sql)).toBe(0);
+  await db.sql`UPDATE storage_buckets SET bytes=bytes+1 WHERE bucket=20`;
+  await expect(verifyStorageUsage(db.sql)).rejects.toThrow("physical usage");
 });

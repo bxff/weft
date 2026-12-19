@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="126" viewBox="0 0 480 126" role="img" aria-labelledby="vectors-title" aria-describedby="vectors-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<title id="vectors-title">Comparing writer ranges</title>
+<desc id="vectors-desc">For the browser, the relay has 1–6 and this device has 1–4 plus 6, leaving 5. For the tablet, the relay has 1–8 and this device has 1–7, leaving 8.</desc>
+<text x="4" y="21" fill="#566270" text-anchor="start">Writer</text>
+<text x="150" y="21" fill="#566270" text-anchor="middle">Relay</text>
+<text x="297" y="21" fill="#566270" text-anchor="middle">Here</text>
+<text x="435" y="21" fill="#566270" text-anchor="middle">Fetch</text>
+<text x="4" y="59" fill="#252c33" text-anchor="start">Browser</text>
+<rect x="108" y="36" width="84" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
+<text x="150" y="59" fill="#252c33" text-anchor="middle">1–6</text>
+<text x="211" y="59" fill="#566270" text-anchor="middle">−</text>
+<rect x="231" y="36" width="78" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
+<text x="270" y="59" fill="#252c33" text-anchor="middle">1–4</text>
+<rect x="318" y="36" width="45" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
+<text x="340.5" y="59" fill="#252c33" text-anchor="middle">6</text>
+<text x="383" y="59" fill="#566270" text-anchor="middle">=</text>
+<rect x="404" y="36" width="62" height="35" rx="3" fill="none" stroke="#1858d3" class="need"/>
+<text x="435" y="59" fill="#1858d3" text-anchor="middle">5</text>
+<text x="4" y="106" fill="#252c33" text-anchor="start">Tablet</text>
+<rect x="108" y="83" width="84" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
+<text x="150" y="106" fill="#252c33" text-anchor="middle">1–8</text>
+<text x="211" y="106" fill="#566270" text-anchor="middle">−</text>
+<rect x="231" y="83" width="132" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
+<text x="297" y="106" fill="#252c33" text-anchor="middle">1–7</text>
+<text x="383" y="106" fill="#566270" text-anchor="middle">=</text>
+<rect x="404" y="83" width="62" height="35" rx="3" fill="none" stroke="#1858d3" class="need"/>
+<text x="435" y="106" fill="#1858d3" text-anchor="middle">8</text>
+</svg>

@@ -3,6 +3,7 @@ import type { MeasuredSpan } from '@weft/rm-ink'
 import type { JSONContent } from '@tiptap/core'
 import { textBlocksFromNode } from './richtext-plain'
 import { projectionFontKey, type ProjectionFamily, type ProjectionFontKey, type ProjectionFontLoader } from './projection-fonts'
+import { measureFallbackInk } from './fallback-glyph'
 
 /** Keep unformatted paragraphs on the established projection path. Heading
  * and list nodes need rich layout even when there are no inline marks. */
@@ -96,6 +97,8 @@ export function measureRichProjection(editor: Editor, fonts: ProjectionFontLoade
                 context.font = `${css.fontStyle} ${css.fontWeight} ${css.fontSize} ${css.fontFamily}`
                 const ascent = context.measureText('Hg').fontBoundingBoxAscent
                 let offset = 0
+                const from = spans.length
+                const sourceStart = firstSourceIndex + charIndex
                 for (const char of node.textContent ?? '') {
                     if (chars[charIndex] !== char) return null
                     const index = firstSourceIndex + charIndex++
@@ -119,6 +122,7 @@ export function measureRichProjection(editor: Editor, fonts: ProjectionFontLoade
                         else highlight.push({ x, y, w, h })
                     }
                 }
+                measureFallbackInk(context, spans.slice(from), node.textContent ?? '', sourceStart, spanScale)
             }
             const item = block.parentElement
             const list = item?.parentElement

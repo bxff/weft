@@ -5,12 +5,13 @@
     import type { NotebookPage, StudioController } from './tldraw/controller'
     import { loadNotebookEditor } from './loadNotebookEditor'
 
-    let { docId, pageId, notebook, menuTarget, suspended = false }: {
+    let { docId, pageId, notebook, menuTarget, suspended = false, inline = false, failed }: {
         docId: string; pageId: string; notebook: NotebookPage; menuTarget?: HTMLElement | undefined; suspended?: boolean
+        inline?: boolean; failed?: (message: string) => void
     } = $props()
 
     let loadingEditor = $state(true)
-    let downloadFailed = $state(false)
+    let loadError = $state('')
     let container: HTMLDivElement
 
     let root: import('react-dom/client').Root | null = null
@@ -97,6 +98,7 @@
     })
 
     beforeNavigate((nav) => {
+        if (inline) return
         if (!nav.willUnload) controller?.completeNavigationGesture()
         if (!controller?.hasUnsavedEdits && !saving) {
             if (nav.willUnload || !nav.to || frozen) return
@@ -157,25 +159,33 @@
         // outside the SDK canvas. Their pinch must not zoom the entire tab.
         const gestures = new AbortController()
         const gestureOptions = { capture: true, passive: false, signal: gestures.signal }
-        window.addEventListener('wheel', event => {
+        const target = inline ? container : window
+        target.addEventListener('wheel', event => {
+            if (!(event instanceof WheelEvent)) return
             if (event.ctrlKey || event.metaKey) event.preventDefault()
         }, gestureOptions)
         for (const type of ['gesturestart', 'gesturechange', 'gestureend']) {
-            window.addEventListener(type, event => event.preventDefault(), gestureOptions)
+            target.addEventListener(type, event => event.preventDefault(), gestureOptions)
         }
+        const report = (message: string) => { if (!cancelled) failed?.(message) }
         void (async () => {
-            const modules = await loadNotebookEditor().catch(() => {
-                if (!cancelled) downloadFailed = true
-                return null
-            })
-            if (cancelled || !modules) return
+            const modules = await loadNotebookEditor()
+            if (cancelled) return
             const [react, { createRoot }, mod] = modules
-            root = createRoot(container)
+            root = createRoot(container, { onUncaughtError: () => {
+                if (cancelled) return
+                loadError = 'Couldn’t display this page.'
+                report(loadError)
+            } })
             render = (target, suspended) => root?.render(react.createElement(mod.TldrawApp, {
-                notebook, pageId, menuTarget: target, onController, suspended,
+                notebook, pageId, menuTarget: target, onController, suspended, inline, failed: report,
             }))
             render(menuTarget, suspended)
-        })()
+        })().catch(() => {
+            if (cancelled) return
+            loadError = 'Could not load the editor.'
+            report(loadError)
+        })
         return () => {
             cancelled = true
             gestures.abort()
@@ -187,26 +197,28 @@
         }
     })
 
-    // The header menu target may unmount during a save.
+    // Read both props even when React is still loading. A dialog can open
+    // or close between this effect's first run and the editor mounting.
     $effect(() => {
         const target = menuTarget
-        render?.(target, suspended)
+        const paused = suspended
+        render?.(target, paused)
     })
 </script>
 
-<div bind:this={container} class="fixed inset-0"></div>
+<div bind:this={container} class="inset-0" class:absolute={inline} class:fixed={!inline}></div>
 
-{#if loadingEditor && !downloadFailed}
-    <div role="status" class="wf-editor-opening wf-editor-surface z-10">
+{#if loadingEditor && !loadError}
+    <div role="status" class="wf-editor-opening wf-editor-surface z-10" style:position={inline ? 'absolute' : undefined}>
         <span>Opening this page</span>
     </div>
-{:else if downloadFailed}
-    <div role="alert" class="fixed bottom-4 left-1/2 z-[500] -translate-x-1/2 rounded bg-white px-3 py-2 text-black">
-        Could not load the editor.
-        <button type="button" class="underline" onclick={() => window.location.reload()}>Reload page</button>
+{:else if loadError}
+    <div role="alert" class:absolute={inline} class:fixed={!inline} class="bottom-4 left-1/2 z-[500] -translate-x-1/2 rounded bg-white px-3 py-2 text-black">
+        {loadError}
+        {#if !inline}<button type="button" class="underline" onclick={() => window.location.reload()}>Reload page</button>{/if}
     </div>
 {:else if saving || saveError}
-    <div role="alert" class="fixed bottom-4 left-1/2 z-[500] -translate-x-1/2 bg-white p-3 text-black">
+    <div role="alert" class:absolute={inline} class:fixed={!inline} class="bottom-4 left-1/2 z-[500] -translate-x-1/2 bg-white p-3 text-black">
         {saving ? 'Saving your latest edits…' : saveError}
     </div>
 {/if}

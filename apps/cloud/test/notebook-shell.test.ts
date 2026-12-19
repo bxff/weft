@@ -1,3 +1,4 @@
+import { testDatabase } from "./postgres";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +8,8 @@ import { startCloud } from "../src/server";
 
 test("the library serves its prerendered shell, with a fallback for generic builds", async () => {
   const dir = mkdtempSync(join(tmpdir(), "weft-notebook-shell-"));
-  const server = startCloud({ port: 0, testLocal: true, staticDir: dir });
+  await using db = await testDatabase();
+    const server = await startCloud({ db:db.url, port: 0, testLocal: true, staticDir: dir });
   try {
     const get = (path: string) => fetch(`http://127.0.0.1:${server.port}${path}`, {
       headers: { accept: "text/html", "accept-encoding": "gzip" }, redirect: "manual",
@@ -37,8 +39,7 @@ test("the library serves its prerendered shell, with a fallback for generic buil
     expect(await (await get("/docs/setup")).text()).toBe("setup");
     expect((await get("/docs/missing")).status).toBe(404);
   } finally {
-    server.stop();
-    server.store.close();
+    await server.stop();
     rmSync(dir, { recursive: true, force: true });
   }
 });

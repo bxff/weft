@@ -1,0 +1,42 @@
+name: PostgreSQL 18.7 tools
+description: Make the PostgreSQL server, client and physical backup tools available for private test clusters
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        bin=/usr/lib/postgresql/18/bin
+        tools=(postgres initdb pg_ctl pg_basebackup pg_combinebackup pg_verifybackup pg_waldump pg_dump pg_restore psql)
+        verify_tools() {
+          for program in "${tools[@]}"; do
+            [[ -x "$bin/$program" ]] && "$bin/$program" --version | grep -E ' 18[.]7( |$)' || return 1
+          done
+        }
+        if ! verify_tools >/dev/null; then
+          # Use the signed PGDG archive so a newer minor version on the runner
+          # cannot change the binaries between backup and independent replay.
+          source /etc/os-release
+          [[ "$ID" == ubuntu && "$VERSION_CODENAME" == noble ]] || {
+            echo "Use an Ubuntu 24.04 runner for PostgreSQL 18.7" >&2
+            exit 1
+          }
+          repo=$(mktemp -d)
+          mkdir "$repo/sources"
+          chmod 755 "$repo" "$repo/sources"
+          curl --fail --silent --show-error --retry 3 -o "$repo/pgdg.asc" https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          gpg --batch --show-keys --with-colons "$repo/pgdg.asc" | grep '^fpr:::::::::B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8:'
+          echo "deb [signed-by=$repo/pgdg.asc] https://apt-archive.postgresql.org/pub/repos/apt noble-pgdg-archive main" > "$repo/sources/pgdg.list"
+          # Include the runner's Ubuntu libraries, omitting unrelated vendor feeds.
+          if [[ -r /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            cp /etc/apt/sources.list.d/ubuntu.sources "$repo/sources/"
+          fi
+          apt=(sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Etc::sourceparts="$repo/sources" -o APT::Get::List-Cleanup=false)
+          "${apt[@]}" update -qq
+          version=18.7-1.pgdg24.04+5
+          "${apt[@]}" install -y --no-install-recommends --allow-downgrades postgresql-18="$version" postgresql-client-18="$version"
+        fi
+        verify_tools
+        echo "$bin" >> "$GITHUB_PATH"
+        echo "WEFT_TEST_PG_BIN=$bin" >> "$GITHUB_ENV"
+        echo "WEFT_TEST_PG_CLIENT_BIN=$bin" >> "$GITHUB_ENV"

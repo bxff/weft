@@ -1,6 +1,10 @@
-//! A run owns one clock per Unicode scalar, deletion or formatting command.
+//! A run owns one clock per UTF-16 unit, deletion or formatting command.
 //! Compare at character granularity, but keep intact native runs on disk.
 use super::*;
+use std::borrow::Cow;
+mod order;
+mod repeated;
+pub(super) use order::TextOrder;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Run<'a> {
@@ -8,13 +12,22 @@ struct Run<'a> {
     wire: &'a [u8],
     value: &'a str,
     format: Option<u32>,
-    opaque: bool,
+    encoding: Encoding,
     len: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum Encoding {
+    Plain,
+    // QString::fromUtf8 consumes one initial marker. It occupies no
+    // character ID and belongs to the first piece of a split string.
+    Utf8Bom,
+    Opaque,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Character {
-    Text(char),
+    Text(u16),
     Other(Option<u32>),
     Deleted,
 }
@@ -25,17 +38,23 @@ impl<'a> Run<'a> {
         let wire = b;
         let mut value = "";
         let mut format = None;
-        let mut opaque = false;
+        let mut encoding = Encoding::Plain;
         if !b.is_empty() {
             let mut raw = sub(&mut b, 0x6c)?;
             require(b.is_empty())?;
             value = string(&mut raw)?;
             if let Some(decoded) = value.strip_prefix('\u{feff}') {
-                opaque = true;
+                encoding = if decoded.is_empty() || decoded.starts_with('\u{feff}') {
+                    Encoding::Opaque
+                } else {
+                    Encoding::Utf8Bom
+                };
                 value = decoded;
             }
             if !raw.is_empty() {
-                opaque |= !value.is_empty();
+                if !value.is_empty() {
+                    encoding = Encoding::Opaque;
+                }
                 value = "";
                 tag(&mut raw, 0x24)?;
                 format = Some(number(&mut raw)?);
@@ -46,7 +65,7 @@ impl<'a> Run<'a> {
             require(value.is_empty() && format.is_none())?;
             u64::from(links.deleted)
         } else {
-            value.chars().count().max(1) as u64
+            value.encode_utf16().count().max(1) as u64
         };
         require(links.id.1 + len <= LIMIT)?;
         Some(Self {
@@ -54,7 +73,7 @@ impl<'a> Run<'a> {
             wire,
             value,
             format,
-            opaque,
+            encoding,
             len,
         })
     }
@@ -62,7 +81,7 @@ impl<'a> Run<'a> {
         self.links.id.1 + self.len
     }
     fn chars(&self) -> impl Iterator<Item = (Links, Character)> + '_ {
-        let mut chars = self.value.chars();
+        let mut chars = self.value.encode_utf16();
         let (slot, start) = self.links.id;
         (start..self.end()).map(move |clock| {
             let mut l = self.links;
@@ -90,9 +109,9 @@ impl<'a> Run<'a> {
 struct Shell<'a> {
     header: Header,
     id: Key,
-    before: &'a [u8],
+    before: Cow<'a, [u8]>,
     stamp: Option<Key>,
-    after: &'a [u8],
+    after: Cow<'a, [u8]>,
     clean: bool,
 }
 
@@ -109,9 +128,9 @@ impl<'a> Shell<'a> {
         let mut shell = Self {
             header,
             id,
-            before: bytes,
+            before: Cow::Borrowed(bytes),
             stamp: None,
-            after: &[],
+            after: Cow::Borrowed(&[]),
             clean: true,
         };
         if b.first() == Some(&0x5c) {
@@ -120,9 +139,9 @@ impl<'a> Shell<'a> {
                 let mut reg = sub(&mut width, 0x1c)?;
                 if reg.first() == Some(&0x1f) {
                     let end = b.len() + width.len();
-                    shell.before = &bytes[..bytes.len() - reg.len() - end];
+                    shell.before = Cow::Borrowed(&bytes[..bytes.len() - reg.len() - end]);
                     shell.stamp = Some(s.key(&mut reg, 0x1f)?);
-                    shell.after = &bytes[bytes.len() - reg.len() - end..];
+                    shell.after = Cow::Borrowed(&bytes[bytes.len() - reg.len() - end..]);
                 }
                 if reg.first() == Some(&0x24) {
                     tag(&mut reg, 0x24)?;
@@ -133,6 +152,11 @@ impl<'a> Shell<'a> {
             shell.clean &= width.is_empty();
         }
         shell.clean &= b.is_empty();
+        if shell.clean && shell.stamp.is_some() {
+            // Field 5 contains field 1. Rebuild both lengths when a
+            // remapped author varint changes width.
+            shell.before = Cow::Borrowed(&bytes[..shell.before.len().checked_sub(10)?]);
+        }
         Some(shell)
     }
 }
@@ -163,7 +187,7 @@ impl Runs<'_> {
 
     fn validate(&self, old: &Self) -> Option<()> {
         for (id, run) in &old.0 {
-            if run.opaque {
+            if run.encoding != Encoding::Plain {
                 require(self.0.get(id) == Some(run))?
             }
         }
@@ -231,14 +255,59 @@ impl Runs<'_> {
         Some(())
     }
 
+    // Native left-only splits can repeat the external right boundary
+    // of the original run on every piece. A full run or reciprocal
+    // link has to prove the cut. The following pieces must still chain
+    // to that very boundary. Never accept an unrelated new origin.
+    fn split_origins(&self, changed: &BTreeMap<Key, BTreeSet<Key>>) -> Option<()> {
+        if changed.is_empty() {
+            return Some(());
+        }
+        let mut next: Option<(Links, Key)> = None;
+        for run in self.sorted().into_iter().rev() {
+            let links = run.links;
+            let end = (links.id.0, run.end());
+            let inherited = next.and_then(|(continuation, right)| {
+                (continuation.id == end && continuation.left == (end.0, end.1 - 1)).then_some(right)
+            });
+            if let Some(origins) = changed.get(&links.id) {
+                let right = inherited?;
+                require(
+                    origins.contains(&end)
+                        && origins.iter().all(|&r| r == END || r == end || r == right),
+                )?;
+            }
+            let right = if links.right == end {
+                inherited.unwrap_or(end)
+            } else {
+                links.right
+            };
+            next = Some((links, right));
+        }
+        Some(())
+    }
+
     // A deletion cuts a native string into runs. The two editors need
     // not cut at the same clocks. Keep the wire bytes for every intact run.
     fn partition(&self, cuts: &BTreeSet<Key>, stored: bool) -> Option<Self> {
+        self.align(cuts, stored)?.checked_boundaries()
+    }
+
+    // An interior U+FEFF is a real character. It can begin an aligned
+    // piece temporarily during an erase, never a new live wire record.
+    fn checked_boundaries(self) -> Option<Self> {
+        self.0
+            .values()
+            .all(|run| !run.wire.is_empty() || !run.value.starts_with('\u{feff}'))
+            .then_some(self)
+    }
+
+    fn align(&self, cuts: &BTreeSet<Key>, stored: bool) -> Option<Self> {
         let mut result = Self::default();
         for mut run in self.0.values().copied() {
             let start = run.links.id;
             for &id in cuts.range((start.0, start.1 + 1)..(start.0, run.end())) {
-                require(!run.opaque && run.format.is_none())?;
+                require(run.encoding != Encoding::Opaque && run.format.is_none())?;
                 let len = id.1 - run.links.id.1;
                 let mut front = run;
                 front.len = len;
@@ -251,9 +320,14 @@ impl Runs<'_> {
                     front.links.deleted = len.try_into().ok()?;
                     run.links.deleted -= front.links.deleted;
                 } else {
-                    let at = run.value.char_indices().nth(len as usize)?.0;
+                    let mut units = 0;
+                    let at = run.value.char_indices().find_map(|(i, ch)| {
+                        let boundary = units == len;
+                        units += ch.len_utf16() as u64;
+                        boundary.then_some(i)
+                    })?;
                     (front.value, run.value) = run.value.split_at(at);
-                    require(!run.value.starts_with('\u{feff}'))?;
+                    run.encoding = Encoding::Plain;
                     front.wire = &[];
                     run.wire = &[];
                 }
@@ -334,7 +408,7 @@ impl Runs<'_> {
                     run.links.left == (tail.links.id.0, tail.end() - 1)
                         && run.links.right == END
                         && !run.value.is_empty()
-                        && !run.opaque,
+                        && run.encoding == Encoding::Plain,
                 )?;
             }
             result.0.insert(id, run);
@@ -371,9 +445,9 @@ impl<'a> Text<'a> {
                     && shell.clean
                     && shell.header == prior.header
                     && shell.id == prior.id
-                    && shell.before.starts_with(prior.before)
+                    && shell.before.starts_with(&prior.before)
                     && shell.stamp == Some(END)
-                    && shell.after == [0x24, 0, 0, 0, 0])
+                    && shell.after.as_ref() == [0x24, 0, 0, 0, 0])
         {
             return false;
         }
@@ -434,12 +508,20 @@ impl<'a> Text<'a> {
     pub(super) fn spans(&self) -> impl Iterator<Item = (Key, u64)> + '_ {
         self.runs.0.iter().map(|(&id, r)| (id, r.end()))
     }
+    pub(super) fn deleted_spans(&self) -> impl Iterator<Item = (Key, u64)> + '_ {
+        self.runs
+            .0
+            .iter()
+            .filter(|(_, r)| r.links.deleted != 0)
+            .map(|(&id, r)| (id, r.end()))
+    }
+
     pub(super) fn targets(&self, mut ids: HashSet<Key>, paragraph: bool) -> Option<()> {
         if ids.is_empty() {
             return Some(());
         }
         for (l, c) in self.runs.0.values().flat_map(Run::chars) {
-            if c != Character::Deleted && (!paragraph || c == Character::Text('\n')) {
+            if c != Character::Deleted && (!paragraph || c == Character::Text(u16::from(b'\n'))) {
                 ids.remove(&l.id);
                 if ids.is_empty() {
                     return Some(());
@@ -509,8 +591,14 @@ impl<'a> Text<'a> {
                                 run.links.write(w);
                                 if run.wire.is_empty() && !run.value.is_empty() {
                                     w.sub(0x6c, |w| {
-                                        w.var(run.value.len() as u64);
+                                        let prefix = if run.encoding == Encoding::Utf8Bom {
+                                            "\u{feff}"
+                                        } else {
+                                            ""
+                                        };
+                                        w.var((prefix.len() + run.value.len()) as u64);
                                         w.data.push(1);
+                                        w.data.extend(prefix.as_bytes());
                                         w.data.extend(run.value.as_bytes());
                                     });
                                 } else {
@@ -530,11 +618,419 @@ impl<'a> Text<'a> {
                     })
                 });
             });
-            w.data.extend(shell.before);
-            if let Some(stamp) = shell.stamp {
-                w.key(0x1f, stamp);
+            w.data.extend(shell.before.as_ref());
+            match shell.stamp {
+                Some(stamp) if shell.clean => w.sub(0x5c, |w| {
+                    w.sub(0x1c, |w| {
+                        w.key(0x1f, stamp);
+                        w.data.extend(shell.after.as_ref());
+                    })
+                }),
+                Some(stamp) => {
+                    w.key(0x1f, stamp);
+                    w.data.extend(shell.after.as_ref());
+                }
+                None => w.data.extend(shell.after.as_ref()),
             }
-            w.data.extend(shell.after);
         });
+    }
+}
+
+impl<'a> Text<'a> {
+    // A projection with no width register may still have its empty
+    // field-5 wrapper. It carries no stamp, value or unknown fields.
+    pub(super) fn canonicalize_width(&mut self) {
+        if self.shell.clean
+            && self.shell.stamp.is_none()
+            && self.shell.before.get(26..) == Some(&[0x5c, 0, 0, 0, 0][..])
+        {
+            self.shell.before.to_mut().truncate(26);
+        }
+    }
+
+    pub(super) fn has_extra(&self) -> bool {
+        !self.shell.clean
+            || self.runs.0.values().any(|r| r.encoding != Encoding::Plain)
+            || self.styles.values().any(|s| {
+                let Field::Raw(raw) = s.value else {
+                    return true;
+                };
+                !crate::codec::style::known(&raw[7..])
+            })
+    }
+
+    pub(super) fn difference(&self, old: &Self) -> Self {
+        let mut output = self.clone();
+        output
+            .runs
+            .0
+            .retain(|key, r| old.runs.0.get(key) != Some(r));
+        output
+            .styles
+            .retain(|key, style| old.styles.get(key) != Some(style));
+        output
+    }
+
+    // Split at observed run boundaries, not at every character. Surrogate
+    // pairs remain intact. A prior scalar-count encoding that collides with
+    // a UTF-16 continuation is ambiguous and stays pending.
+    pub(super) fn join(
+        mut texts: Vec<Self>,
+        table: &Table,
+        order: &mut TextOrder,
+    ) -> Option<Option<Self>> {
+        let Some(best) = texts.iter().map(|t| &t.shell).max_by_key(|s| {
+            s.stamp
+                .map(|(slot, clock)| crate::order::register_rank((table[&slot], clock)))
+        }) else {
+            return Some(None);
+        };
+        let mut shell = best.clone();
+        let mut styles = IndexMap::new();
+        let mut conflicts = changes::Conflicts::default();
+        let mut cuts = BTreeSet::new();
+        for page in &texts {
+            let s = &page.shell;
+            require(s.id == shell.id && s.clean == shell.clean)?;
+            // The native editor writes a new fallback width and position
+            // together with a stamped width. Follow that register's frame.
+            // Differing unstamped layouts have no comparable native edit.
+            if s.before != shell.before {
+                require(
+                    s.clean
+                        && s.before.len() == 26
+                        && shell.before.len() == 26
+                        && s.stamp.unwrap_or(END) != shell.stamp.unwrap_or(END),
+                )?;
+            }
+            if s.stamp == shell.stamp || !s.clean {
+                require(shell.after == s.after)?;
+            }
+            shell.header = s.header.max(shell.header);
+            for (&key, &style) in &page.styles {
+                if let Some(old) = styles.get_mut(&key) {
+                    conflicts.update(key, old, style, table);
+                } else {
+                    styles.insert(key, style);
+                }
+            }
+            for (id, end) in page.spans() {
+                cuts.insert(id);
+                cuts.insert((id.0, end));
+            }
+        }
+        conflicts.resolved()?;
+        let mut total = 0;
+        let mut runs = Runs::default();
+        let mut disputed = BTreeSet::new();
+        let mut splits = BTreeMap::<Key, BTreeSet<Key>>::new();
+        for page in texts.drain(..) {
+            // A sparse edit may carry only the changed suffix of a run
+            // previously split by another insertion. Keep that boundary
+            // even when the unchanged prefix is absent from this delta.
+            for (&(slot, start), original) in &page.runs.0 {
+                for &cut in cuts.range((slot, start + 1)..(slot, original.end())) {
+                    order.link_split(cut, table);
+                }
+            }
+            for (id, mut run) in page.runs.align(&cuts, false)?.0 {
+                if run.encoding != Encoding::Opaque
+                    && (!run.value.is_empty() || run.links.deleted != 0)
+                {
+                    run.wire = &[];
+                }
+                if let Some(prior) = runs.0.get_mut(&id) {
+                    require(prior.len == run.len && prior.links.left == run.links.left)?;
+                    if prior.links.right != run.links.right {
+                        let adjacent = (id.0, run.end());
+                        let origins = splits.entry(id).or_default();
+                        if origins.is_empty() {
+                            origins.insert(prior.links.right);
+                        }
+                        origins.insert(run.links.right);
+                        // Compare payloads against one reciprocal link.
+                        // Validate every observed origin after seeing all
+                        // the remaining suffixes and their final boundary.
+                        order.link_split(adjacent, table);
+                        prior.links.right = adjacent;
+                        run.links.right = adjacent;
+                    } else if let Some(origins) = splits.get_mut(&id) {
+                        // An actual reciprocal link can arrive after both
+                        // encodings of the materialized front fragment.
+                        origins.insert(run.links.right);
+                    }
+                    if prior.encoding == Encoding::Opaque || run.encoding == Encoding::Opaque {
+                        require(*prior == run)?;
+                    } else if run.links.deleted != 0 {
+                        disputed.remove(&id);
+                        *prior = run;
+                    } else if prior.links.deleted == 0 {
+                        // A tablet save can drop the initial signature.
+                        // Retain it on the original live prefix if either
+                        // side still has it, independent of delivery order.
+                        if run.encoding == Encoding::Utf8Bom {
+                            prior.encoding = Encoding::Utf8Bom;
+                        }
+                        run.encoding = prior.encoding;
+                        if *prior != run {
+                            // A later explicit deletion covers both values.
+                            // Until it arrives, neither live payload is safe.
+                            disputed.insert(id);
+                        }
+                    }
+                } else {
+                    total += run.len;
+                    require(total <= 500_000 && runs.0.len() < MAX_RECORDS)?;
+                    runs.0.insert(id, run);
+                }
+            }
+        }
+        require(disputed.is_empty())?;
+        runs.split_origins(&splits)?;
+        let runs = order.arrange(runs.checked_boundaries()?, table)?;
+        styles.sort_unstable_keys();
+        Some(Some(Self {
+            shell,
+            runs,
+            styles,
+        }))
+    }
+}
+
+impl<'a> Text<'a> {
+    /// A writer can reflow an old restored selection into a single run.
+    /// Split only where the new author/clock range ceases to be contiguous.
+    pub(super) fn rebind(&mut self, ids: &mut BTreeMap<Key, Key>) -> Option<()> {
+        // A replacement can move a supplementary scalar across an old
+        // author boundary. Never bind only half of its UTF-16 pair.
+        for run in self.runs.0.values() {
+            let mut key = run.links.id;
+            for ch in run.value.chars() {
+                if ch.len_utf16() == 2 {
+                    let second = (key.0, key.1 + 1);
+                    if ids.get(&key).map(|p| (p.0, p.1 + 1)) != ids.get(&second).copied() {
+                        ids.remove(&key);
+                        ids.remove(&second);
+                    }
+                }
+                key.1 += ch.len_utf16() as u64;
+            }
+        }
+        let mut cuts = BTreeSet::new();
+        let mut next = None;
+        for (&from, &to) in ids.iter() {
+            if next != Some((from, to)) {
+                if let Some((previous, _)) = next {
+                    cuts.insert(previous);
+                }
+                cuts.insert(from);
+            }
+            next = Some(((from.0, from.1 + 1), (to.0, to.1 + 1)));
+        }
+        if let Some((end, _)) = next {
+            cuts.insert(end);
+        }
+        let map = |key| ids.get(&key).copied().unwrap_or(key);
+        let mut runs = Runs::default();
+        for mut run in self.runs.partition(&cuts, false)?.0.into_values() {
+            run.links.id = map(run.links.id);
+            run.links.left = map(run.links.left);
+            run.links.right = map(run.links.right);
+            require(runs.0.insert(run.links.id, run).is_none())?;
+        }
+        self.runs = runs;
+        for (key, style) in std::mem::take(&mut self.styles) {
+            require(self.styles.insert(map(key), style).is_none())?;
+        }
+        Some(())
+    }
+
+    pub(super) fn restore(
+        current: Option<Self>,
+        target: Option<&Self>,
+        table: &Table,
+        restore: &mut changes::Restore,
+    ) -> Option<Self> {
+        let mut out = if let Some(current) = current {
+            current
+        } else {
+            Self {
+                shell: target?.shell.clone(),
+                runs: Runs::default(),
+                styles: IndexMap::new(),
+            }
+        };
+        require(!out.has_extra() && target.is_none_or(|t| !t.has_extra()))?;
+        if let Some(t) = target {
+            require(t.shell.id == out.shell.id)?;
+            if t.shell.after != out.shell.after || t.shell.before != out.shell.before {
+                require(t.shell.before.len() == 26 && out.shell.before.len() == 26)?;
+                out.shell.before = t.shell.before.clone();
+                out.shell.after = if t.shell.stamp.is_some() {
+                    t.shell.after.clone()
+                } else {
+                    // An old file may only have the field-4 fallback.
+                    let mut width = t.shell.before[21..].to_vec();
+                    width[0] = 0x24;
+                    Cow::Owned(width)
+                };
+                out.shell.stamp = Some(restore.next()?);
+            }
+        }
+        let mut observed = TextOrder::default();
+        observed.observe(&out, table);
+        let desired = if let Some(t) = target {
+            let mut layout = TextOrder::default();
+            layout.observe(t, table);
+            layout.arrange(t.runs.clone(), table)?
+        } else {
+            Runs::default()
+        };
+        let mut cuts: BTreeSet<Key> = out
+            .spans()
+            .chain(desired.0.iter().map(|(&id, r)| (id, r.end())))
+            .flat_map(|(start, end)| [start, (start.0, end)])
+            .collect();
+        // A peer may have erased only a suffix of a run we erased in full.
+        // Give each replacement the same original neighbors in both cases.
+        // A supplementary character spans two clocks but one record.
+        if restore.anchored {
+            for run in desired.0.values().filter(|r| r.links.deleted == 0) {
+                let (slot, mut clock) = run.links.id;
+                for ch in run.value.chars() {
+                    // A leading FEFF is a byte-order marker on the wire.
+                    // Keep an interior character attached to its predecessor.
+                    if ch != '\u{feff}' {
+                        cuts.insert((slot, clock));
+                        require(cuts.len() <= MAX_RECORDS)?;
+                    }
+                    clock += ch.len_utf16() as u64;
+                }
+            }
+        }
+        let (mut live, desired, mut replace) = match (
+            out.runs.partition(&cuts, false),
+            desired.partition(&cuts, false),
+        ) {
+            (Some(live), Some(wanted)) => (live, wanted, false),
+            // A past run boundary falls inside a new Unicode scalar.
+            // Retire the old whole runs and write the desired ones afresh.
+            _ if restore.imported => (out.runs.clone(), desired, true),
+            _ => return None,
+        };
+        if restore.imported {
+            // Independently retained runs cannot change their relative order.
+            let shared = |id: &&Key| {
+                live.0.get(*id).is_some_and(|r| r.links.deleted == 0)
+                    && desired.0.get(*id).is_some_and(|r| r.links.deleted == 0)
+            };
+            replace |= live
+                .0
+                .keys()
+                .filter(shared)
+                .ne(desired.0.keys().filter(shared));
+        }
+        let mut retained = BTreeSet::new();
+        for (&id, run) in &mut live.0 {
+            if run.links.deleted != 0 {
+                continue;
+            }
+            if let Some(same) = desired
+                .0
+                .get(&id)
+                .filter(|r| !replace && r.links.deleted == 0)
+            {
+                if run.len == same.len && run.value == same.value && run.format == same.format {
+                    retained.insert(id);
+                    continue;
+                }
+                require(restore.imported)?;
+            }
+            run.links.deleted = u32::try_from(run.len).ok()?;
+            run.wire = &[];
+            run.value = "";
+            run.format = None;
+        }
+        let mut order = desired
+            .0
+            .values()
+            .filter(|r| r.links.deleted == 0)
+            .copied()
+            .collect::<Vec<_>>();
+        let mut next = END;
+        // Bind a replacement to its original deleted run even if a peer
+        // retained the preceding characters. Count UTF-16 positions across
+        // the entire target so a partial restore uses the same identities.
+        for run in order.iter_mut().rev() {
+            if !retained.contains(&run.links.id) {
+                if restore.anchored {
+                    let erased = live.0.get(&run.links.id)?;
+                    require(erased.links.deleted > 0 && erased.len == run.len)?;
+                }
+                run.links.right = next;
+            }
+            if restore.anchored || retained.contains(&run.links.id) {
+                next = run.links.id;
+            }
+        }
+        let mut prev = END;
+        for mut run in order {
+            if !retained.contains(&run.links.id) {
+                let id = restore.allocate(run.links.id, run.len)?;
+                run.links.left = if restore.anchored {
+                    (run.links.id.0, run.end() - 1)
+                } else {
+                    prev
+                };
+                run.links.id = id;
+                require(live.0.insert(id, run).is_none())?;
+            } else if restore.anchored {
+                restore.skip_text(run.len)?;
+            }
+            prev = (run.links.id.0, run.end() - 1);
+        }
+        let mut wanted = BTreeMap::new();
+        if let Some(t) = target {
+            for (&key, style) in &t.styles {
+                wanted.insert(restore.map(key), style.value);
+            }
+        }
+        for &key in out.styles.keys() {
+            if key == END || retained.contains(&key) {
+                wanted
+                    .entry(key)
+                    .or_insert(Field::Raw(&[0x2c, 2, 0, 0, 0, 0x11, 1]));
+            }
+        }
+        for (key, value) in wanted {
+            if out.styles.get(&key).is_none_or(|r| r.value != value) {
+                out.styles.insert(
+                    key,
+                    Register {
+                        stamp: restore.next()?,
+                        value,
+                    },
+                );
+            }
+        }
+        out.runs = live;
+        let joined = Self::join(vec![out], table, &mut observed)??;
+        if restore.anchored {
+            let actual = joined
+                .runs
+                .0
+                .values()
+                .filter(|r| r.links.deleted == 0)
+                .flat_map(|r| r.chars())
+                .map(|(link, ch)| (link.id, ch));
+            let wanted = desired
+                .0
+                .values()
+                .filter(|r| r.links.deleted == 0)
+                .flat_map(|r| r.chars())
+                .map(|(link, ch)| (restore.map(link.id), ch));
+            require(actual.eq(wanted))?;
+        }
+        Some(joined)
     }
 }

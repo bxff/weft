@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="159" viewBox="0 0 480 159" role="img" aria-labelledby="pack-title" aria-describedby="pack-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<title id="pack-title">Packing a gap after save 5 arrives</title>
+<desc id="pack-desc">A late save 5 from the same writer and key generation fills the gap. The relay combines runs [1–4] and [6] with save 5 into a contiguous pack. Separate seals survive.</desc>
+<text x="4" y="29" fill="#252c33" text-anchor="start">Before</text>
+<text x="4" y="139" fill="#252c33" text-anchor="start">After</text>
+<rect x="107" y="6" width="236" height="36" rx="3" fill="none" stroke="#b6bfc7"/>
+<text x="225" y="30" fill="#252c33" text-anchor="middle">1–4</text>
+<rect x="350" y="6" width="56" height="36" rx="3" fill="none" stroke="#1858d3" stroke-dasharray="3 4"/>
+<text x="378" y="30" fill="#1858d3" text-anchor="middle">5</text>
+<rect x="414" y="6" width="58" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
+<text x="443" y="29" fill="#252c33" text-anchor="middle">6</text>
+<path d="M225 47V99m-5 -6l5 6l5 -6M443 47V99m-5 -6l5 6l5 -6" stroke="#b6bfc7" fill="none"/>
+<path d="M378 47V99m-5 -6l5 6l5 -6" stroke="#1858d3" fill="none"/>
+<circle cx="378" cy="58" r="3.8" fill="#1858d3" class="insert"/>
+<rect x="107" y="109" width="366" height="43" rx="3" fill="none" stroke="#b6bfc7"/>
+<path d="M168 109v43" stroke="#b6bfc7" fill="none"/>
+<path d="M229 109v43" stroke="#b6bfc7" fill="none"/>
+<path d="M290 109v43" stroke="#b6bfc7" fill="none"/>
+<path d="M351 109v43" stroke="#b6bfc7" fill="none"/>
+<path d="M412 109v43" stroke="#b6bfc7" fill="none"/>
+<rect x="351" y="109" width="61" height="43" rx="3" fill="none" stroke="#1858d3"/>
+<g transform="translate(127 131)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#566270" fill="none"/></g>
+<text x="151" y="137" fill="#252c33" text-anchor="middle">1</text>
+<g transform="translate(188 131)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#566270" fill="none"/></g>
+<text x="212" y="137" fill="#252c33" text-anchor="middle">2</text>
+<g transform="translate(249 131)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#566270" fill="none"/></g>
+<text x="273" y="137" fill="#252c33" text-anchor="middle">3</text>
+<g transform="translate(310 131)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#566270" fill="none"/></g>
+<text x="334" y="137" fill="#252c33" text-anchor="middle">4</text>
+<g transform="translate(371 131)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#1858d3" fill="none"/></g>
+<text x="395" y="137" fill="#1858d3" text-anchor="middle">5</text>
+<g transform="translate(432 131)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#566270" fill="none"/></g>
+<text x="456" y="137" fill="#252c33" text-anchor="middle">6</text>
+</svg>

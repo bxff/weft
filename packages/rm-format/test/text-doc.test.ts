@@ -7,7 +7,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { CrdtSequence, crdtId, crdtIdKey, lww, ParagraphStyle, RmDocument, createRootText, insertText, insertFormatCode, deleteText, mergeRootTextInto, setParagraphStyle, writeBlocks, linearizeRootText, rootTextCharPositions, firstParagraphStyleShadows, paragraphStyleShadows } from '../src/index'
+import { CrdtSequence, crdtId, crdtIdKey, lww, ParagraphStyle, RmDocument, createRootText, insertText, insertFormatCode, deleteText, setParagraphStyle, writeBlocks, linearizeRootText, rootTextCharPositions, firstParagraphStyleShadows, paragraphStyleShadows } from '../src/index'
 import type { Text } from '../src/index'
 
 const E = crdtId(0, 0)
@@ -158,20 +158,21 @@ describe('rootTextCharPositions', () => {
     })
 })
 
-test('direct text edits affect the displayed column and preserve earlier native text bytes', () => {
+test('direct text edits consolidate repeated roots while retaining the first record’s fields', () => {
     const authorUuid = '13370000-0000-4000-8000-000000000001'
     const doc = RmDocument.empty(authorUuid)
     createRootText(doc, { width: 100 })
-    insertText(doc, null, 'hidden', { authorUuid })
+    insertText(doc, null, 'native', { authorUuid })
     const earlier = doc.blocks.find((block) => block.type === 'rootText')!
-    earlier.extraData = Uint8Array.of(0xca, 0xfe)
+    earlier.blockId = crdtId(1, 37)
     const original = writeBlocks([earlier])
     const visible = RmDocument.empty(authorUuid)
     createRootText(visible, { width: 200 })
     doc.blocks.push(visible.blocks.find((block) => block.type === 'rootText')!)
 
     const draft = RmDocument.parse(doc.serialize())
-    expect(draft.tree().rootText?.width).toBe(200)
+    expect(draft.tree().rootText?.width).toBe(100)
+    expect(writeBlocks([draft.blocks.find(block => block.type === 'rootText')!])).toEqual(original)
     const first = insertText(draft, null, 'AB', { authorUuid })
     deleteText(draft, [first])
     insertFormatCode(draft, first, 1, { authorUuid })
@@ -179,35 +180,10 @@ test('direct text edits affect the displayed column and preserve earlier native 
 
     const loaded = RmDocument.parse(draft.serialize())
     const text = loaded.tree().rootText!
-    expect(linearizeRootText(text)[0]?.spans.map((span) => span.text).join('')).toBe('B')
+    expect(linearizeRootText(text)[0]?.spans.map((span) => span.text).join('')).toBe('Bnative')
     expect(loaded.rootTextBlock?.text.styles.get('0:0')?.value).toBe(ParagraphStyle.HEADING)
-    expect(writeBlocks([loaded.blocks.find((block) => block.type === 'rootText')!])).toEqual(original)
-})
-
-test('concurrent edits merge the visible column without changing earlier records', () => {
-    const tablet = '13370000-0000-4000-8000-000000000001'
-    const browser = '13370000-0000-4000-8000-000000000002'
-    const base = RmDocument.empty(tablet)
-    createRootText(base, { width: 100 })
-    insertText(base, null, 'hidden', { authorUuid: tablet })
-    const earlier = base.rootTextBlock!
-    earlier.extraData = Uint8Array.of(0xca, 0xfe)
-    const earlierBytes = writeBlocks([earlier])
-    const displayed = RmDocument.empty(tablet)
-    createRootText(displayed, { width: 200 })
-    base.blocks.push(displayed.rootTextBlock!)
-    const shared = insertText(base, null, 'Visible', { authorUuid: tablet })
-    const local = RmDocument.parse(base.serialize())
-    const remote = RmDocument.parse(base.serialize())
-
-    insertText(local, shared, ' browser', { authorUuid: browser })
-    insertText(remote, shared, ' tablet', { authorUuid: tablet })
-    mergeRootTextInto(local, remote)
-    const merged = RmDocument.parse(local.serialize())
-    const text = linearizeRootText(merged.tree().rootText!).flatMap(p => p.spans.map(s => s.text)).join('')
-    expect(text).toContain('browser')
-    expect(text).toContain('tablet')
-    expect(writeBlocks([merged.blocks.find(block => block.type === 'rootText')!])).toEqual(earlierBytes)
+    expect(loaded.blocks.filter(block => block.type === 'rootText')).toHaveLength(1)
+    expect(loaded.rootTextBlock?.blockId).toEqual(earlier.blockId)
 })
 
 test('DEVICE FIXTURE: firmware-2026 rootText (sizes + numbered lists) parses and round-trips', () => {

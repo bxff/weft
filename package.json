@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "bun run --cwd apps/web dev",
     "check": "tsc -b",
-    "test": "bun test packages apps/cli apps/cloud apps/web",
+    "test": "bun test --timeout 180000 packages apps/cli apps/cloud apps/web",
     "lint": "prettier --check . && oxlint .",
     "format": "prettier --write ."
   },

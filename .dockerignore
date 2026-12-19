@@ -3,8 +3,11 @@
 !package.json
 !bun.lock
 !patches/*.patch
+!apps/cli/package.json
+!apps/web/package.json
 !apps/cloud/package.json
 !apps/cloud/src/**
+!apps/cloud/postgres/**
 !packages/rm-format/package.json
 !packages/rm-format/src/**
 !packages/rm-ink/package.json

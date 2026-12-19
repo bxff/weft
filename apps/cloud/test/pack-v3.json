@@ -1,0 +1,69 @@
+{
+  "have": [
+    {
+      "ranges": [[1, 1]],
+      "writer": "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1"
+    },
+    {
+      "ranges": [[1, 3]],
+      "writer": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c"
+    }
+  ],
+  "saves": [
+    {
+      "body": "Ac7UxHTtucLXCSyvz6vr+Di94sTOhyZeYOQcOvCqd6ZhX+MFwXXzZL1ypQAS80ZayqdhbpdX+8aHv6yHGBgENRXEZ19y3Vg0MVVMAMlRtF+4AEM6DCN5F7ueIzWhB9X0qp8wpt3oy633JaCrqaIbAORJ8bYUsjUXex9Mf+dz4GiuccJ2I6c3nSkPvYwXL7d9hsOp2vSm5UI0sh3nB54kt5HD3NLYY+zpg+h+PEBVfBqrCuJiP5fnaqBGEfY5RzDPuL6yeGXzGgTZIHyzg6RRnHPKr5yAObY6aFQNkm6fDbfCNqUifIBnSvwIJCZYuyTyTN0trU+zVHa3BLTTVbeWmzZ5cIZYkTt9xBwqDn+C4bK58Z+Zcnjb7bz2DXc2iv8iqP7XWyhvsqI=",
+      "commitment": "22f0d9f0c0a4aca80e1095c82e7b548e32429ccf77a759711492279668277a5f",
+      "generation": 0,
+      "header": "ARC5q3iTjAErIKuj7s8rr/6kh9o6DlQBY65ObxQeopkHOTpgObCAqDCY4KKVuTHmo3dfanieLDtApCWDK5hXChmRk92nVvjv/113EY5JGuigaxWbpr+pZ2BWT4ijxXQI0eqNV5iNNZPm0cL7kxCR5WqyNQ==",
+      "objects": [],
+      "seal": "80fa0ba15e9b317ba4d9b09aec467c3ea04859912689208960afe1cbc7d18700652609a72cb6dbc1b03f33ef59537a876e806b408f2b576a9bf9fcebdb00e105",
+      "sealer": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+      "seq": 1,
+      "signature": "3a1233464e3678cf894074d56dec8f63b36e13a3b3063cd31924bf1d04beb43305d0cf7e2995e916b17fced8c0daa76aa6aedfe1d96ba248cdc09cd455af6c0f",
+      "writer": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c"
+    },
+    {
+      "body": "AUQKonhkDZ+uH/iULLhLAQzUZM9SZ67MiBS723xmpFMLIGxMW+K3j1vU+DPfC436lgGR5TQL0qTf+Ubf2g5KoZTk8snAvmpCCZxpYmSP1WCENflnLe3rfJFzMl1r9LWqwvJLkE7mexU/JRlEIvx6o6qu73Hb5iGoDgF/pz0m7d/2ol8Dct4ETY5Fe0HjYoUb9icMSFRE5X0DJyFStIYYTjWsuq2SWDs+pQyqYiNU5vS824R8/j1FaSHssgB8xz+iZKwzpzl+GuiZ3jGq37YnpZYVqEjjXcW8+4K7JCDFAWqloNiVPXTLlvODurhHCvB+kq8uZksoG18ABvTPhmXaParhKb73kuz8pZ06OsCecWfEFzIYMogB0wbyLwG4YEoonsZQCu52ZPE=",
+      "commitment": "86ece77585cadf00525f15615dea055744f61f0d94ddeebf92e25767c13c7069",
+      "generation": 0,
+      "header": "AZrIZbp/GS/nFyJk4B52yrq15tusuuRloSKrzNtbkPS+Ch+RwkfqGr852PMslyABFl+Qp+gIl0XBUbSZpEq2Fz1NTkqXu04XP+3lFiNbROiPzNuQ3CTbBmWqY8kduRyzZic+blNoUDcqHYSrxHDFHTazQw==",
+      "objects": [],
+      "seal": "99de30a180f98d069c8f5719d10dad996a0d1f110396fd212e8543c0d2aa57a7f71df348786ea757f81849968f64b783aa49543da6052accc9fe80d52e3fe601",
+      "sealer": "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1",
+      "seq": 1,
+      "signature": "6a5d7bef29248ceeaf5fd9f37aaba7ded46903814750d15ed0aa1443b4a6edae42c47878b9ddbe7960621bfbfbad932e5fec87b51b32383f347337bf0807750e",
+      "writer": "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1"
+    },
+    {
+      "body": "AWYLkg+gLTELNugsqM6O1Q80tfY51/Fy+PSWi/DTYoxOyWj88vKPi96bVXvgPSDEzYyBinHnjJyFBi9tDpe5ZoAxEs8jwAc3q/EX8m1j7HPUvJCFRv2RT6QNFJSwV8+XG8yrBSy3B2jykjDQ7LzY+sWrAQZ/PTHaTKxvBZiiIgiQl+Oa2mQ5D/s+Ts2qWAYXidIp44U6P+lXDLL82LocLyorrdda1naUXaGcNeMdaIlXaXEb2kYybbo1z1BEskhFq2j4G2joJasD4pN9uteZ2M4FbRG4odhSw9RiThZ+IJY8Wt6mIP9+cVJBmxg0TaGKGY4+HbVl6wgtB4DKwoJghfINHE7n6p5TKGfZK3Lj3TA6ZOstqpd9nPLh/sCICtlvedUyM1uJK4g=",
+      "commitment": "4c6a8aa20b0b4d43b6c7b04b90f779deff1a9ec484b9874d37546be228760082",
+      "generation": 0,
+      "header": "AaeCAihv5I5zwpWt8IcqKESTchcJTVPtMf4K3JOrXQRDlFhDjavgcK3Zi+lJfmZjyZArs2rRx9oKU6OE2J8sl0ezvKp66w0cNAKOikIko59gJ07S4me/lVxfhbWLFffBSC5b5+cmpkqRm1YiYTSlWhNeT2t1",
+      "objects": [],
+      "seal": "a1791958c4315f68b0a540b6a7f839b58243e5e6ae1e545677810c266ab56f9dc7f9b108c7d4dd3e2b470c14749586310d06ac3c0180adc374fec1412d6b3707",
+      "sealer": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+      "seq": 3,
+      "signature": "0c7abdc242e4e018cbcfa44ab77b876a81be4dd6f6f0580f1009ac94b1da4350da41c537d20a7de65e82cccbabd00be498547fd046333c550fb197e934638902",
+      "writer": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c"
+    },
+    {
+      "body": "ARMP4khanX4kSep1QwMVqEgeuSss8CV75b76tlQba2wspRAcssb9z2Lsiv0Mq+Eid9Z98kdV30VxCwuWGKJ90GtKPCN3sjY/5tGDM/HSGn+BSvxvnRs/AjqbpjYAVwAb3DHXZpcaP1jC3IwvrZ8ELAM2nOMKMrt02z3wFSe9ZqducbHQxJjVtJsMp8eg0jBFJeavtM3jCnDFTPMtAXa9DEBJ7aZ9jNc3vl1HV1h0dj1ZEnbW0aPQMaYmVZpGv5cfq1eEXHBlA9vvEwY07lGcaxWSoCT2fyHQ3yey+AaFVYoP+t+uZCA8axFffDSy2fj3zpQOGyysHL8puNv5KlGavMTvQydiLg1nzaZHPyda3+gXD6/T/sMkLE3K0xU666posirIDQ7hAVA=",
+      "commitment": "9b03c21620d4f36934233a2af007a37b40af07abcf96e4c1529a7a85d961a765",
+      "generation": 0,
+      "header": "AdFhHehIjQQifm3I8Ge1QBdcaUaEp6JMhDaSJexqmswCpP8ohrJGMuLE2DxM6BuWOx866q1vJ5w67NVqqBlIeDa3PKpWt7jaB729LLKXBY8cKX3zhS3wzHqUYDV9/a30SGp0pEfH6kOCifiF8qpE6nOqnmls",
+      "objects": [],
+      "seal": "bf2e20a8499d861385692eb0fe0610ac0f685ea31b1d5edf35e79f3b266db55c9c0cde1dca69aa99e81d10a982ac853b8b46707ff9957715b6e98da95f83e600",
+      "sealer": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+      "seq": 2,
+      "signature": "b8e2fcec2865295538d730b4af638d3be445aafe428e5be2bc73e51dba7d74315199743f75803830d2002f8ac25e82bf8d94c190f47326ed9fd380955f42de03",
+      "writer": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c"
+    }
+  ],
+  "scope": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+  "tags": [
+    "b306a9335d434757cc264f390cefcffb512ad0e7f8ff061b2daaa0a2f653de24",
+    "9c6f423b564df65cbf0e9f17f635b6fb67a4cd6e56c7b1c5c6db58b8aafda1ea",
+    "dafd4a316f05d79ac1eef81048724d301f00b1d8f435827c47d71634470c1b4e",
+    "da453ffff720ba066c945b4fd5cde881175c2c7f3ead4d22a3a52b151b9404ac"
+  ]
+}

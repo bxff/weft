@@ -3,9 +3,9 @@ import { startTestRelay } from './test-relay'
 
 // Each self-hosted instance has a single account and one library.
 export const test = base.extend({
-    baseURL: async ({}, use, info) => {
+    baseURL: async ({}, use) => {
         const relay = await startTestRelay({ WEFT_PASSWORD: 'browser-fixture' },
-            { db: info.outputPath('library.db'), staticDir: 'apps/web/build' })
+            { staticDir: 'apps/web/build' })
         try { await use(relay.origin) } finally { await relay.stopAndWait() }
     },
 })
@@ -51,6 +51,9 @@ export async function openNotebook(page: Page, name: string) {
 }
 
 export async function addText(page: Page, text: string) {
+    // The page number can change before the new canvas has mounted.
+    await expect(canvas(page)).toBeVisible()
+    await expect(page.locator('.wf-editor-opening').first()).toBeHidden()
     const box = (await canvas(page).boundingBox())!
     await page.keyboard.press('t')
     await page.mouse.click(box.x + box.width / 2, box.y + 260)

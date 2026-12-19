@@ -57,7 +57,7 @@ To move several items together, choose **Select items** from the same menu. Sele
 
 A notebook keeps its ID when you move it, even offline. Its history and editable shapes follow it. Moving a single page to another notebook on the tablet transfers the handwriting. The original notebook keeps that page’s Weft history and editable shapes.
 
-A rename and a move can sync together. If two devices move the same item, check where it landed. The first move the library accepts wins.
+A rename and a move can sync together. Devices replay moves in the same order. Weft skips a move that would put a folder inside itself.
 
 ## Search
 

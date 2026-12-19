@@ -17,17 +17,38 @@ pub(crate) struct NotebookLocks {
 }
 
 impl NotebookLocks {
-    pub(crate) fn acquire(doc: &str) -> io::Result<Self> {
+    fn names(doc: &str) -> io::Result<[PathBuf; 2]> {
         if !crate::native_capture::uuid(doc) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid native notebook ID",
             ));
         }
+        Ok([
+            Path::new("/tmp").join(format!("{doc}.lock")),
+            PathBuf::from("/tmp/library-enumeration.lock"),
+        ])
+    }
+
+    // This is only a cheap early-out for a busy editor. A positive result
+    // still needs normal lock acquisition to distinguish an abandoned lock.
+    // Neither outcome replaces the real check around the physical operation.
+    pub(crate) fn preflight(doc: &str) -> io::Result<()> {
+        for path in Self::names(doc)? {
+            if path.try_exists()? || path.with_extension("lock.rmlock").try_exists()? {
+                drop(Self::acquire(doc)?);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn acquire(doc: &str) -> io::Result<Self> {
+        let [entry, library] = Self::names(doc)?;
         let identity = lock_record()?;
         // Xochitl takes the entry lock before the enumeration lock.
-        let entry = QtLock::acquire(Path::new("/tmp").join(format!("{doc}.lock")), &identity)?;
-        let library = QtLock::acquire(PathBuf::from("/tmp/library-enumeration.lock"), &identity)?;
+        let entry = QtLock::acquire(entry, &identity)?;
+        let library = QtLock::acquire(library, &identity)?;
         Ok(Self { library, entry })
     }
 

@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import type { Font } from 'opentype.js'
 import { RM_SCALE } from '../src/pen'
-import { textToGlyphParts, type GlyphPart, type MeasuredSpan } from '../src/text'
+import { glyphClusters, textToGlyphParts, type GlyphPart, type MeasuredSpan } from '../src/text'
 
 function font(advance: number, top: number, paths: { text: string; x: number; y: number }[] = []): Font {
     return {
@@ -77,4 +77,50 @@ test('empty decorations and the default face do not change projected ink', () =>
     const f = font(575, 800)
     const span = { text: 'x y', x: 0.125, y: 1, w: 25.75, h: 27.125, offsets: [0, 10.5, 14.25] }
     expect(make(f, 'x y', [{ ...span, font: f, decorations: {} }])).toEqual(make(f, 'x y', [span]))
+})
+
+test('a composed accent, a joined family and an astral code point keep stable code-point intervals', () => {
+    const paths: { text: string; x: number; y: number }[] = []
+    const face = font(650, 800, paths)
+    face.charToGlyphIndex = s => s === 'é' ? 1 : 0
+    const text = 'e\u0301 👨‍👩‍👧 🦆!'
+    const spans = [...text].map((text, i) => ({ text, x: i * 12, y: 2, w: 11, h: 24 }))
+    const records = make(face, text, spans)
+    expect(records.map(p => [p.partKey, p.sourceLength ?? 1])).toEqual([
+        ['glyph:0', 2], ['glyph:3', 5], ['glyph:9', 1], ['glyph:10', 1],
+    ])
+    expect(paths[0]!.text).toBe('é')
+    expect(paths.some(p => p.text === '\u0301')).toBe(false)
+})
+
+test('browser fallback samples honor rotation and color without drawing the bundled missing-glyph box', () => {
+    const drawn: { text: string; x: number; y: number }[] = []
+    const face = font(650, 800, drawn)
+    const [record] = make(face, '好', [{
+        text: '好', x: 1, y: 1, w: 30, h: 32, color: 'blue',
+        fallback: { width: 0.75, paths: [[{ x: 2, y: 4 }, { x: 12, y: 4 }]] },
+    }], { x: 75, y: 80, rotation: Math.PI / 2 })
+    expect(drawn).toEqual([])
+    expect(record!.strokes[0]!.color).toBe('blue')
+    expect(approx(record!)).toEqual([[71, 82], [71, 92]])
+})
+
+test('an underline cannot stand in for a failed glyph, but can span an intentional space', () => {
+    const face = font(600, 800)
+    const painted = make(face, '好 x', [
+        { text: '好', x: 0, y: 0, w: 12, h: 24, decorations: { underline: true }, fallback: { width: 0, paths: [] } },
+        { text: ' x', x: 12, y: 0, w: 18, h: 24, decorations: { underline: true } },
+    ])
+    expect(painted.map(part => part.partKey)).toEqual(['glyph:1', 'glyph:2'])
+    expect(painted[0]!.strokes).toHaveLength(1)
+})
+
+test('a WebView without Segmenter can project accent, joined emoji and flag clusters', () => {
+    const descriptor = Object.getOwnPropertyDescriptor(Intl, 'Segmenter')!
+    try {
+        Object.defineProperty(Intl, 'Segmenter', { value: undefined, configurable: true })
+        expect([...glyphClusters('a\u0301🧑🏾‍💻🇬🇧')]).toEqual(['a\u0301', '🧑🏾‍💻', '🇬🇧'])
+    } finally {
+        Object.defineProperty(Intl, 'Segmenter', descriptor)
+    }
 })

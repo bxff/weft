@@ -51,6 +51,9 @@ struct Change<'a> {
     path: PathBuf,
     prior: Option<String>,
     target: String,
+    // Reuse the projection already authenticated during preparation. The
+    // replay budget bounds retained bytes across the whole install.
+    prepared: Option<Vec<u8>>,
     // On restart a later tablet save can extend the bytes we installed.
     continued: Option<String>,
 }
@@ -223,20 +226,77 @@ fn references_photo(log: &Journal, pin: &str, key: &str) -> io::Result<bool> {
 }
 
 impl Notebook {
+    // An interrupted install can meet genuinely different bytes after a pen
+    // save. Preserve the whole observed package privately before retrying.
+    // It is neither an acknowledgement nor a new edit based on a guessed
+    // predecessor. Reopening keeps both the original receipt and the copy.
+    fn retain_divergence(&self, local: Local<'_>, parent: &str, source: &str) -> io::Result<()> {
+        let _timing = crate::timing::CAPTURE.start();
+        local.verify()?;
+        let doc = &self.document;
+        let files = inventory(&local.state.store, doc)?;
+        let log = self.journal.lock().unwrap();
+        self.archive_unresolved(local, &log, &files, (parent, source), || {
+            if inventory(&local.state.store, doc)? != files {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            Ok(())
+        })
+    }
+
     // Resume the sealed receipt before scanning. Otherwise a restart between
     // rename and acknowledgement could turn our own install into a pen edit.
+    #[cfg(any(test, target_os = "linux"))]
     pub(super) async fn update(&mut self, local: Local<'_>) -> io::Result<bool> {
+        self.update_observed(local, None).await
+    }
+
+    pub(super) async fn update_observed(
+        &mut self,
+        local: Local<'_>,
+        mut observed: Option<Files>,
+    ) -> io::Result<bool> {
         let mut installed = false;
         local.verify()?;
-        if let Some(branch) = local.writer {
-            let pending = self.journal.lock().unwrap().delivery(branch, true)?;
+        // The provisional editor may only *record* a local save while
+        // upgrading. In particular it may not resume an old installation.
+        if let Some(branch) = local
+            .writer
+            .filter(|_| local.deliver || local.stock.is_some())
+        {
+            // A disagreement or unverified replacement key can block
+            // projections without blocking a new observation.
+            // Journal capture independently refuses an interrupted install.
+            let pending = {
+                let log = self.journal.lock().unwrap();
+                if log.install_blocked() {
+                    None
+                } else {
+                    log.delivery(branch, true)?
+                }
+            };
             if let Some(delivery) = pending {
-                installed |= self.install(local, delivery, true).await?;
+                let (parent, source) = (delivery.parent.clone(), delivery.source.clone());
+                match self.install(local, delivery, true).await {
+                    Ok(updated) => installed |= updated,
+                    Err(error) => {
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::Other | io::ErrorKind::InvalidData
+                        ) {
+                            tokio::task::block_in_place(|| {
+                                self.retain_divergence(local, &parent, &source)
+                            })?;
+                        }
+                        return Err(error);
+                    }
+                }
+                observed = None;
                 local.wake.notify_one();
             }
         }
         let slot = relay::SCANS.acquire().await.unwrap();
-        if tokio::task::block_in_place(|| self.capture(local, None))? {
+        if tokio::task::block_in_place(|| self.capture_observed(local, None, observed))? {
             local.wake.notify_one();
         }
         drop(slot);
@@ -251,12 +311,22 @@ impl Notebook {
         if let Some(branch) = local.writer.filter(|_| local.deliver) {
             let next = {
                 let log = self.journal.lock().unwrap();
+                if log.install_blocked() {
+                    return Ok(false);
+                }
+                // Avoid reconstructing a confirmed projection during a
+                // burst of pen saves. The local capture above is durable.
+                if log.fully_confirmed() && log.needs_install(branch) {
+                    local.state.store.check_quiet(&self.document)?;
+                }
                 let next = log.delivery(branch, false)?;
                 if local.stock.is_some()
-                    && next.as_ref().is_some_and(|d| {
-                        !log.history().is_confirmed(&d.source)
-                            || expected.is_some_and(|id| id != d.source)
-                    })
+                    && (next.as_ref().is_some_and(|d| {
+                        !log.is_confirmed(&d.source) || expected.is_some_and(|id| id != d.source)
+                    }) || next.is_none()
+                        && log.needs_install(branch)
+                        && !log.fully_confirmed()
+                        && !log.unpublished(branch))
                 {
                     // No install has started. Preserve the observed files locally
                     // while this particular delivery waits for the relay.
@@ -282,6 +352,10 @@ impl Notebook {
         let state = local.state;
         let store = &state.store;
         let doc = &self.document;
+        store.check_quiet(doc)?;
+        #[cfg(target_os = "linux")]
+        store.check_editor_lock(doc)?;
+        let replay = crate::timing::REPLAY.start();
         let (mut changes, pages) =
             tokio::task::block_in_place(|| self.prepare(store, &delivery, resume))?;
         local.verify()?;
@@ -299,6 +373,8 @@ impl Notebook {
         }
         let cancel =
             resume && local.stock.is_none() && self.resume_edits(&delivery, &mut changes)?;
+        drop(replay);
+        let install = crate::timing::INSTALL.start();
         let check = |ack_only| {
             if self.kind.is_some() && store.hidden(doc)? {
                 return Err(invalid());
@@ -306,7 +382,7 @@ impl Notebook {
             self.check(store, &changes, &delivery, &pages, ack_only)
         };
         if changes.is_empty() {
-            if !resume && inventory(&store.xochitl_dir, doc)? != self.stamps {
+            if !resume && inventory(store, doc)? != self.stamps {
                 return Err(io::Error::other("Notebook changed before acknowledgement"));
             }
             let mut log = self.journal.lock().unwrap();
@@ -331,6 +407,7 @@ impl Notebook {
             for key in log.keys(&delivery.parent).into_iter().filter(|&key| {
                 key != "document"
                     && !private_file(key)
+                    && !opaque::opaque(key)
                     && !self.stamps.contains_key(key)
                     && key
                         .split_once('/')
@@ -340,7 +417,7 @@ impl Notebook {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 // Changed assets already have their own delivery.
-                if !delivery.keys.iter().any(|k| k == key)
+                if !changes.iter().any(|change| change.key == key)
                     && references_photo(&log, &delivery.source, key)?
                 {
                     photos.push(key.to_owned());
@@ -354,6 +431,7 @@ impl Notebook {
         let (catalogue, complete) = tokio::task::block_in_place(|| {
             #[cfg(target_os = "linux")]
             let locks = store.lock_editor_page(doc)?;
+            store.check_quiet(doc)?;
             let verify_session = || {
                 local.verify()?;
                 #[cfg(target_os = "linux")]
@@ -384,7 +462,7 @@ impl Notebook {
             let mut links = BTreeMap::new();
             if !images.is_empty() {
                 let root = &store.xochitl_dir;
-                for (key, (path, stamp)) in inventory(root, doc)? {
+                for (key, (path, stamp)) in inventory(&local.state.store, doc)? {
                     if !key
                         .split_once('/')
                         .is_some_and(|(_, name)| valid_asset_filename(name))
@@ -447,7 +525,7 @@ impl Notebook {
                 // need not appear in the delta. Complete the verified parent
                 // before staging. A restart then sees a normal full copy.
                 if !photos.is_empty() {
-                    let mut expected = inventory(&store.xochitl_dir, doc)?;
+                    let mut expected = inventory(store, doc)?;
                     if expected != self.stamps {
                         return Err(invalid());
                     }
@@ -466,7 +544,7 @@ impl Notebook {
                         }
                         install_new_file(&path, &bytes, 0o666, || {
                             verify_session()?;
-                            if inventory(&store.xochitl_dir, doc)? != expected {
+                            if inventory(store, doc)? != expected {
                                 return Err(invalid());
                             }
                             Ok(())
@@ -529,12 +607,16 @@ impl Notebook {
                     }
                     continue;
                 }
-                let bytes = self
-                    .journal
-                    .lock()
-                    .unwrap()
-                    .read(&delivery.source, c.key)?
-                    .ok_or_else(invalid)?;
+                let bytes = match &c.prepared {
+                    Some(bytes) => std::borrow::Cow::Borrowed(bytes.as_slice()),
+                    None => std::borrow::Cow::Owned(
+                        self.journal
+                            .lock()
+                            .unwrap()
+                            .read(&delivery.source, c.key)?
+                            .ok_or_else(invalid)?,
+                    ),
+                };
                 if matches!(c.target_file, Target::Ink(_) | Target::PageData) && c.prior.is_none() {
                     install_new_file(&c.path, &bytes, 0o666, verify)?;
                 } else if let Target::Asset(page, file) = c.target_file {
@@ -585,9 +667,16 @@ impl Notebook {
         if document_files(&store.xochitl_dir, doc)? != catalogue {
             return Err(invalid());
         }
+        drop(install);
         if let Some(bus) = state.dbus.as_ref().filter(|_| !paths.is_empty()) {
+            // A pen save after the guarded rename must also prevent a
+            // reload. Retain the receipt and re-check every file on resume.
+            store.check_quiet(doc)?;
             if !crate::dbus::trigger_reload(bus, doc, &paths).await {
-                return Err(io::Error::other("Editor reload pending"));
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Editor reload pending",
+                ));
             }
         }
         #[cfg(target_os = "linux")]
@@ -692,7 +781,7 @@ impl Notebook {
                 return document_files(&store.xochitl_dir, &self.document);
             }
         }
-        let mut files = inventory(&store.xochitl_dir, &self.document)?;
+        let mut files = inventory(store, &self.document)?;
         let (path, stamp) = files.get("content").ok_or_else(invalid)?;
         let bytes = read_stamped(path, stamp)?;
         let content: serde_json::Value = serde_json::from_slice(&bytes)?;
@@ -700,7 +789,7 @@ impl Notebook {
         let source = weft_revisions::catalogue::document_kind(&content).ok_or_else(invalid)?;
         // A pending receipt can outlive the process. A matching page ID
         // alone doesn't prove the annotation belongs on this background.
-        if !delivery.keys.iter().any(|k| k == "content")
+        if !changes.iter().any(|change| change.key == "content")
             && self
                 .stamps
                 .get("content")
@@ -729,7 +818,7 @@ impl Notebook {
                     return Err(invalid());
                 }
                 if let Some((path, stamp)) = current.filter(|_| current != self.stamps.get(key)) {
-                    verify_capture(&log, &delivery.parent, capture_file(key, path, stamp)?)?;
+                    verify_capture(&log, &delivery.parent, &store.xochitl_dir, key, path, stamp)?;
                 }
             }
         }
@@ -737,7 +826,7 @@ impl Notebook {
         // Changed files in this delivery have their own before/after checks.
         if !pages.retired.is_empty() || !pages.added.is_empty() {
             let log = self.journal.lock().unwrap();
-            let changed: BTreeSet<_> = delivery.keys.iter().map(String::as_str).collect();
+            let changed: BTreeSet<_> = changes.iter().map(|change| change.key).collect();
             let affected = |key: &&str| {
                 key.split_once('/').is_some_and(|(page, name)| {
                     name != "overlay"
@@ -801,6 +890,9 @@ impl Notebook {
     ) -> io::Result<(Vec<Change<'a>>, PageChanges)> {
         let mut pages = PageChanges::default();
         let mut changes = Vec::new();
+        // Keep common ink deliveries out of a second encrypted replay
+        // under Qt's editor locks. Larger files are read one at a time.
+        let mut remaining = 2 << 20;
         let log = self.journal.lock().unwrap();
         // A stock writer's authenticated parent can retain an unused photo
         // absent from its native files. Derive the physical predecessor from
@@ -812,7 +904,7 @@ impl Notebook {
                 k.split_once('/')
                     .is_some_and(|(_, name)| valid_asset_filename(name))
             }))
-        .then(|| inventory(&store.xochitl_dir, &self.document))
+        .then(|| inventory(store, &self.document))
         .transpose()?;
         let files = scanned.as_ref().unwrap_or(&self.stamps);
         let omitted = |key: &str, path: &Path| -> io::Result<bool> {
@@ -847,6 +939,7 @@ impl Notebook {
                 if prior.as_ref() != Some(&target) {
                     changes.push(Change {
                         continued: None,
+                        prepared: None,
                         key,
                         target_file: Target::Source,
                         path: store.xochitl_dir.join(format!("{}.{key}", self.document)),
@@ -862,6 +955,9 @@ impl Notebook {
                 previous = None;
             }
             let Some(bytes) = log.read(&delivery.source, key)? else {
+                if prior.is_none() {
+                    continue;
+                }
                 let (Target::Asset(page, name), path) = native_file(
                     store,
                     &self.document,
@@ -896,6 +992,7 @@ impl Notebook {
                 }
                 changes.push(Change {
                     continued: None,
+                    prepared: None,
                     key,
                     path,
                     prior,
@@ -904,6 +1001,17 @@ impl Notebook {
                 });
                 continue;
             };
+            // The full confirmed selection includes echoes of local saves.
+            // Acknowledge their exact installed bytes without a rewrite or
+            // reload, even when an unrelated peer page needs installation.
+            // Stock may omit an unused photo, so check that case first.
+            let target = sha256_hex(&bytes);
+            let photo = key
+                .split_once('/')
+                .is_some_and(|(_, file)| valid_asset_filename(file));
+            if prior.as_ref() == Some(&target) && !(store.stock_owns_index && photo) {
+                continue;
+            }
             let (target_file, path) = if key == "content" {
                 let old = previous.as_deref().ok_or_else(invalid)?;
                 pages = log
@@ -938,13 +1046,21 @@ impl Notebook {
                 }
                 prior = None;
             }
+            if prior.as_ref() == Some(&target) {
+                continue;
+            }
+            let prepared = (bytes.capacity() <= remaining).then(|| {
+                remaining -= bytes.capacity();
+                bytes
+            });
             changes.push(Change {
                 continued: None,
+                prepared,
                 key,
                 target_file,
                 path,
                 prior,
-                target: sha256_hex(&bytes),
+                target,
             });
         }
         changes.sort_by_key(|c| match c.target_file {

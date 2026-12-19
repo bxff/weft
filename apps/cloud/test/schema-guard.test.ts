@@ -5,9 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CloudStore } from "../src/store";
 import { startCloud } from "../src/server";
-import { enrollDeletionWitness } from "../src/offline-restore-ledger";
+import { LegacySnapshot } from "../src/legacy-snapshot";
+import { testDatabase } from "./postgres";
 
-test.each(["closed", "open WAL", "dual preview"])("v1 storage remains byte-identical on refusal (%s)", mode => {
+test.each(["closed", "open WAL", "dual preview"])("v1 storage remains byte-identical on refusal (%s)", async mode => {
   const dir = mkdtempSync(join(tmpdir(), "weft-unmarked-"));
   const file = join(dir, "old library#1.db");
   const original = new Database(file);
@@ -25,13 +26,13 @@ test.each(["closed", "open WAL", "dual preview"])("v1 storage remains byte-ident
     } else original.close();
     const contents = () => readdirSync(dir).sort().map(name => [name, readFileSync(join(dir, name))]);
     const before = contents();
-    expect(() => new CloudStore(file)).toThrow("offline migration");
-    expect(() => startCloud({ port: 0, db: file, testLocal: true })).toThrow("offline migration");
+    expect(() => LegacySnapshot.open(file)).toThrow();
+    await expect(startCloud({ port: 0, db: file, testLocal: true })).rejects.toThrow("PostgreSQL");
     expect(contents()).toEqual(before);
     mkdirSync(file + "-files");
     const blob = join(file + "-files", "source");
     writeFileSync(blob, "v1");
-    expect(() => enrollDeletionWitness(file, {}, { binding: "test", rows: [] })).toThrow("offline migration");
+    expect(() => LegacySnapshot.open(file)).toThrow(mode === "open WAL" ? "journal" : "external files");
     expect(readFileSync(blob, "utf8")).toBe("v1");
   } finally {
     original.close();
@@ -39,19 +40,20 @@ test.each(["closed", "open WAL", "dual preview"])("v1 storage remains byte-ident
   }
 });
 
-test("missing database and populated page tables are never adopted as a fresh encrypted relay", () => {
-  const root = mkdtempSync(join(tmpdir(), "weft-mixed-"));
-  const file = join(root, "relay.db");
+test("a lost ledger or unreviewed schema cannot be initialized or purged as a fresh deployment", async () => {
+  await using db = await testDatabase();
+  await expect(CloudStore.open(db.url,false)).rejects.toThrow("Relay schema changed");
+  const store = await CloudStore.open(db.url);
   try {
-    mkdirSync(file + "-files");
-    expect(() => new CloudStore(file)).toThrow("Missing relay database");
-    rmSync(file + "-files", { recursive: true });
-    const store = new CloudStore(file);
-    store["db"].exec("CREATE TABLE pages (bytes); INSERT INTO pages VALUES ('unexpected')");
-    expect(() => store.backup(join(root, "backup"))).toThrow("offline migration");
-    store.close();
-    expect(() => new CloudStore(file)).toThrow("offline migration");
-  } finally { rmSync(root, { recursive: true, force: true }); }
+    await store.mintDeviceToken("owner","device");
+    await db.sql`CREATE TABLE unknown_owner_data(user_id text)`;
+    await expect(store.stageAccountPurge("owner")).rejects.toThrow("Relay schema changed");
+    expect((await store.list("owner","device")).length).toBe(1);
+    await expect(CloudStore.open(db.url)).rejects.toThrow("Relay schema changed");
+    await db.sql`DROP TABLE unknown_owner_data`;
+    await db.sql`DROP TABLE creem_invoice_reversals`;
+    await expect(CloudStore.open(db.url)).rejects.toThrow("Relay schema changed");
+  } finally { await store.close(); }
 });
 
 test("unconfigured startup cannot fall back to development impersonation", async () => {
@@ -60,13 +62,14 @@ test("unconfigured startup cannot fall back to development impersonation", async
     delete process.env.CLERK_SECRET_KEY;
     delete process.env.WEFT_PASSWORD;
     process.env.CLOUD_DEV_USER = "1";
-    expect(() => startCloud({ port: 0 })).toThrow("Set WEFT_PASSWORD");
-    expect(() => startCloud({ testLocal: true })).toThrow("random port");
-    const relay = startCloud({ testLocal: true, port: 0 });
+    await expect(startCloud({ port: 0 })).rejects.toThrow("Set WEFT_PASSWORD");
+    await expect(startCloud({ testLocal: true })).rejects.toThrow("random port");
+    await using db = await testDatabase();
+    const relay = await startCloud({ db: db.url, testLocal: true, port: 0 });
     try {
       const r = await fetch(`http://127.0.0.1:${relay.port}/api/keys`, { headers: { authorization: "Bearer dev:owner" } });
       expect(r.status).toBe(401);
-    } finally { relay.stop(); relay.store.close(); }
+    } finally { await relay.stop(); }
   } finally {
     for (const name of ["CLERK_SECRET_KEY", "WEFT_PASSWORD", "CLOUD_DEV_USER"]) {
       if (previous[name] === undefined) delete process.env[name];

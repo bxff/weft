@@ -42,19 +42,18 @@ jobs:
           echo "required=$required" >> "$GITHUB_OUTPUT"
 
   web-and-cloud:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/postgres
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
           node-version: "22.22.3"
       - run: bun install --frozen-lockfile
-      - name: Smoke test the packed npm installer
-        run: npm run test:package --workspace @bxff/weft
       - run: node --test scripts/pages-smoke.test.mjs scripts/selfhost-update-channel.test.mjs scripts/selfhost-upgrade.test.mjs
       - name: Install and use the packed page codec
         run: npm run test:package --workspace @weft/rm-format
@@ -78,15 +77,18 @@ jobs:
         env:
           PUBLIC_CLOUD_URL: ""
           PUBLIC_CLERK_PUBLISHABLE_KEY: ""
-      - run: bun test packages apps/cli apps/cloud apps/web infra/deletion-witness
+      - name: Smoke test the packed npm installer
+        run: npm run test:package --workspace @bxff/weft
+      - run: bun test --timeout 180000 packages apps/cli apps/cloud apps/web infra/deletion-witness
 
   daemon:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/postgres
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-musl,wasm32-unknown-unknown
@@ -108,9 +110,9 @@ jobs:
       - name: Build and test the encrypted notebook client
         run: |
           sh device/revisions/build.sh
-          bunx tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes --typeRoots apps/cloud/node_modules/@types --types bun device/revisions/*.ts device/revisions/examples/http.ts tools/migrate/*.ts
+          bunx tsc --noEmit --target es2022 --lib esnext,dom,dom.iterable --module esnext --moduleResolution bundler --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes --typeRoots apps/cloud/node_modules/@types --types bun device/revisions/*.ts device/revisions/examples/*.ts tools/migrate/*.ts apps/cli/src/mcp.ts apps/cli/test/{mcp,planner,scene,shapes}.test.ts
           cargo build --manifest-path device/Cargo.toml --locked -p weft-revisions --example bridge
-          bun test device/revisions/*.test.ts
+          bun test --timeout 180000 device/revisions/*.test.ts
       - uses: actions/checkout@v4
         with:
           ref: 7c2d9ea9f4714e1befe1afede3132214aac8bebc
@@ -127,7 +129,7 @@ jobs:
         run: |
           (cd "$WEFT_LEGACY_ROOT" && bun install --frozen-lockfile --ignore-scripts --filter @weft/cloud)
           cargo build --manifest-path device/Cargo.toml --locked --release -p weft-revisions --example bridge
-          bun --no-env-file test tools/migrate/import.test.ts
+          bun --no-env-file test --timeout 180000 tools/migrate/import.test.ts
       - run: bun test tools/weft-tablet/notebook.test.ts
       - run: bun test apps/cli/test/native-capture.test.ts apps/cli/test/manual-rollback.test.ts
         env:
@@ -187,6 +189,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: ${{ matrix.suite != 'self-host' && 1 || 0 }}
+      - uses: ./.github/actions/postgres
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: e2e-inputs
@@ -215,3 +218,6 @@ jobs:
       - name: Exercise the encrypted library and editor
         if: matrix.suite == 'browser'
         run: node node_modules/@playwright/test/cli.js test --workers=1
+      - name: Verify an encrypted notebook opens with visible ink in a fresh browser
+        if: matrix.suite == 'browser'
+        run: WEFT_BENCH_RUNS=1 bun --no-env-file apps/web/bench/cold.ts

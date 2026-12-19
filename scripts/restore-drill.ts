@@ -1,128 +1,171 @@
-/** Synthetic input only. Each mode runs on a different clean CI runner. */
-import assert from 'node:assert/strict'
-import { Database } from 'bun:sqlite'
-import { mkdirSync, readdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { crdtId, Pen, PenColor, RmDocument } from '../packages/rm-format/src'
-import { Action, Changes, init, MemoryStorage, newNotebookKey, Notebook } from '../device/revisions/client'
-import { History, Vault, new_catalogue } from '../device/target/revisions/weft_revisions.js'
-import { provisionLedger, recordDeletion, RESTORE_LEDGER_KEY } from '../apps/cloud/src/offline-restore-ledger'
-import { startCloud } from '../apps/cloud/src/server'
-import { CloudStore } from '../apps/cloud/src/store'
+/** Synthetic input only. Capture and verify can run on separate clean hosts. */
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { crdtId, Pen, PenColor, RmDocument } from "../packages/rm-format/src";
+import { MemoryStorage } from "../packages/sync-engine/src/storage";
+import { Stream, randomKey } from "../device/revisions/stream";
+import init, { new_catalogue } from "../device/target/revisions/weft_revisions.js";
+import { provisionLedger, recordDeletion, RESTORE_LEDGER_KEY } from "../apps/cloud/src/offline-restore-ledger";
+import { startCloud } from "../apps/cloud/src/server";
+import { CloudStore } from "../apps/cloud/src/store";
+import { PgAdmin } from "../apps/cloud/src/pg-admin";
+import { walFixture } from "../apps/cloud/test/wal-fixture";
 
-const [phase, root] = process.argv.slice(2)
-assert.ok(root, 'Pass an empty scratch directory')
-const doc = 'aaaaaaaa-0000-4000-a000-000000000001', page = 'aaaaaaaa-0000-4000-a000-000000000002'
-const target = 'synthetic-deleted', peer = 'synthetic-retained'
-const deployment = 'restore-drill'
-const ledger = join(root, 'external', 'ledger.sqlite')
-type Account = { library: string; key: string; token: string; api: string; original: string; latest: string }
-const tokens = join(root, 'external', 'synthetic-tokens.json')
-const source = await Bun.file('fixtures/encrypted-blank-page.pdf').bytes()
-const json = (v: unknown) => new TextEncoder().encode(JSON.stringify(v))
-const photo = page + '/photo.png'
-const asset = await Bun.file('fixtures/test-photo.png').bytes()
-await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
+const [phase, path] = process.argv.slice(2);
+assert.ok(path && (phase==="capture" || phase==="verify"),"Pass capture or verify and a fresh drill directory");
+const root=resolve(path);
+const external=join(root,"external");
+const archive=join(root,"archive");
+const ledger=join(external,"ledger.sqlite");
+const tokens=join(external,"synthetic-tokens.json");
+const doc="aaaaaaaa-0000-4000-a000-000000000001", page="aaaaaaaa-0000-4000-a000-000000000002";
+const target="synthetic-deleted", peer="synthetic-retained";
+const deployment="restore-drill";
+const source=await Bun.file("fixtures/encrypted-blank-page.pdf").bytes();
+const asset=await Bun.file("fixtures/test-photo.png").bytes();
+const json=(v:unknown)=>new TextEncoder().encode(JSON.stringify(v));
+const photo=page+"/photo.png";
+const scope="a1".repeat(16); // Equal opaque names deliberately exercise owner isolation.
 
-if (phase === 'capture') {
-    mkdirSync(join(root, 'external'))
-    const store = new CloudStore(join(root, 'source.db'))
-    try {
-        provisionLedger(ledger, deployment)
-        store['db'].run('INSERT INTO config (key,value) VALUES (?,?)', [RESTORE_LEDGER_KEY, deployment])
-        const accounts = [target, peer].map((user): Account => {
-            const { library, key } = newNotebookKey('http://localhost')
-            const history = new History(Vault.from_hex(library, key))
-            const save = (parent: string, edits: Changes) => {
-                const bytes = history.prepare(library, parent, Action.Edit, '', edits)
-                const id = Vault.id(bytes)
-                const revision = { library, branch: library, id, parent, bytes }
-                assert.deepEqual(store.encrypted.append(user, revision, () => null), { id, head: id })
-                history.ingest(library, parent, id, bytes)
-                return id
-            }
-            const [metadata, content] = JSON.parse(new TextDecoder().decode(new_catalogue(json({
-                name: user, parent: '', pages: [{ id: page, fileIndex: 0 }], pdfPages: 1, createdTime: 1,
-            }))))
-            const ink = RmDocument.empty(crypto.randomUUID())
-            const blank = ink.serialize()
-            const first = new Changes()
-            first.put('document', undefined, new TextEncoder().encode(doc))
-            first.put('metadata', undefined, json(metadata))
-            first.put('content', undefined, json(content))
-            first.put('pdf', undefined, source)
-            first.put(page + '/ink', undefined, blank)
-            const original = save('new', first)
-            ink.appendLine({
-                kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK, timestamp: crdtId(0, 0),
-                moveId: null, thicknessScale: 2, startingLength: 0,
-                points: [20, 120].map(x => ({ x, y: 80, speed: 0, width: 20, direction: 0, pressure: 128 })),
-            }, { authorUuid: crypto.randomUUID() })
-            const edit = new Changes()
-            edit.put(page + '/ink', blank, ink.serialize())
-            edit.put(photo, undefined, asset)
-            const latest = save(original, edit)
-            history.free()
-            return { library, key, original, latest, token: store.mintDeviceToken(user, 'test'),
-                api: store.mintApiKey(user, 'test').key }
-        })
-        writeFileSync(tokens, JSON.stringify(accounts), { mode: 0o600 })
-        store.backup(join(root, 'archive'))
-        // This intent is newer than the archive. Transport the trusted floor outside it.
-        console.log(recordDeletion(ledger, deployment, target))
-    } finally { store.close() }
-} else if (phase === 'verify') {
-    // Observe the CLI output before startup gets a chance to replay missed fences.
-    const captures = readdirSync(join(root, 'archive'))
-    assert.equal(captures.length, 1)
-    const before = new Database(join(root, 'archive', captures[0]!, 'weft.db'), { readonly: true })
-    const restored = join(root, 'restored', 'relay.db')
-    const after = new Database(restored, { readonly: true })
-    try {
-        assert.equal(before.query('SELECT 1 FROM account_purge_fences WHERE user_id=?').get(target), null)
-        assert.ok(after.query('SELECT 1 FROM account_purge_fences WHERE user_id=?').get(target))
-        assert.equal(after.query('SELECT 1 FROM account_purge_files WHERE user_id=?').get(target), null)
-        for (const table of ['device_tokens', 'api_keys', 'user_usage', 'encrypted_revisions']) {
-            const count = (db: Database, user: string) => db.query<{ n: number }, [string]>(
-                `SELECT count(*) AS n FROM ${table} WHERE user_id=?`).get(user)!.n
-            const n = table === 'encrypted_revisions' ? 2 : table === 'user_usage' ? 1 : 0
-            assert.equal(count(before, target), n)
-            assert.equal(count(after, target), 0)
-            assert.equal(count(after, peer), n)
-        }
-    } finally { before.close(); after.close() }
-    process.env.HOST = '127.0.0.1'
-    process.env.WEFT_PASSWORD = crypto.randomUUID()
-    const relay = startCloud({ port: 0, db: restored })
-    try {
-        const [revoked, retained] = await Bun.file(tokens).json() as [Account, Account]
-        const origin = 'http://127.0.0.1:' + relay.port
-        const packet = ({ library, token, original }: Account) =>
-            fetch(origin + '/api/encrypted/' + library + '/' + original, { headers: { 'x-device-token': token } })
-        assert.equal((await packet(revoked)).status, 401)
-        assert.equal((await packet(retained)).status, 401)
-        assert.equal(relay.store.userForApiKey(retained.api), null)
-        const response = await packet({ ...retained, token: relay.store.mintDeviceToken(peer, 'reconnected') })
-        assert.equal(response.status, 200)
-        assert.equal(Vault.id(await response.bytes()), retained.original)
-        assert.ok(relay.store.isAccountFenced(target))
-        const { library, key, original, latest } = retained
-        const api = relay.store.mintApiKey(peer, 'reconnected').key
-        const book = await Notebook.open({ library, key, relay: origin }, async () => api, new MemoryStorage())
-        try {
-            await book.pull()
-            assert.equal(book.head(library), latest)
-            assert.equal(JSON.parse(new TextDecoder().decode(await book.read(latest, 'metadata'))).visibleName, peer)
-            for (const [id, count] of [[original, 0], [latest, 1]] as const) {
-                const ink = RmDocument.parse((await book.read(id, page + '/ink'))!)
-                assert.equal(ink.blocks.filter(block => block.type === 'sceneLineItem').length, count)
-                assert.deepEqual(await book.read(id, 'pdf'), source)
-            }
-            assert.equal(await book.read(original, photo), undefined)
-            assert.deepEqual(await book.read(latest, photo), asset)
-        } finally { book.close() }
-        console.log('Decrypted both revisions, source and attachment. Deleted account remains fenced.')
-    } finally { relay.stop(); relay.store.close() }
+type Account={user:string;key:string;token:string;api:string;original:string;ink:string;latest:string};
+const client=(key:string,api:string,port:number)=>new Stream(
+  {library:scope,key,relay:"http://127.0.0.1:"+port},
+  {token:async()=>api,store:new MemoryStorage()},
+);
+await init({module_or_path:await Bun.file("device/target/revisions/weft_revisions_bg.wasm").arrayBuffer()});
+
+for (const name of Object.keys(process.env)) {
+  if ((name.startsWith("WEFT_") && !name.startsWith("WEFT_TEST_")) || name.startsWith("CLERK_") || name.startsWith("CLOUD_")) delete process.env[name];
+}
+const env:NodeJS.ProcessEnv={
+  PATH:process.env.PATH, WEFT_DELETION_LEDGER_PATH:ledger, WEFT_DELETION_DEPLOYMENT:deployment,
+  WEFT_DELETION_MIN_GENERATION:phase==="capture"?"0":"1",
+};
+Object.assign(process.env,env);
+
+async function command(name:string,args:string[],settings:NodeJS.ProcessEnv,success=true) {
+  const proc=Bun.spawn([process.execPath,"--no-env-file","apps/cloud/src/"+name+".ts",...args],
+    {env:settings,stdout:"pipe",stderr:"pipe",stdin:"ignore"});
+  const [status,out,err]=await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()]);
+  if (!success) {
+    assert.notEqual(status,0);
+    assert.match(err,/Ledger is stale/);
+    return "";
+  }
+  assert.equal(status,0,err);
+  return out.trim();
+}
+
+if (phase==="capture") {
+  assert.equal(readdirSync(root).length,0,"Use an empty scratch directory");
+  mkdirSync(external,{mode:0o700});
+  await using f=await walFixture();
+  provisionLedger(ledger,deployment);
+  const store=await CloudStore.open(f.db);
+  try { await store.sql`INSERT INTO config VALUES (${RESTORE_LEDGER_KEY},${deployment})`; }
+  finally { await store.close(); }
+  const relay=await startCloud({db:f.db,port:0,testLocal:true});
+  const books:Stream[]=[];
+  const rows:Account[]=[];
+  const ink=RmDocument.empty(crypto.randomUUID());
+  try {
+    for (const user of [target,peer]) {
+      const key=randomKey();
+      const api=(await relay.store.mintApiKey(user,"test")).key;
+      const token=await relay.store.mintDeviceToken(user,"test");
+      const book=client(key,api,relay.port);
+      books.push(book);
+      await book.pull();
+      const [metadata, content]=JSON.parse(new TextDecoder().decode(new_catalogue(json({
+        name:user,parent:"",pages:[{id:page,fileIndex:0}],pdfPages:1,createdTime:1,
+      }))));
+      const original=await book.commit(new Map<string,Uint8Array>([
+        ["document",new TextEncoder().encode(doc)],["metadata",json(metadata)],["content",json(content)],
+        ["pdf",source],[page+"/ink",ink.serialize()],
+      ]));
+      rows.push({user,key,api,token,original,ink:"",latest:""});
+    }
+    const seed=JSON.parse(await command("backup",["seed"],f.env));
+    assert.equal(seed.images,1);
+    ink.appendLine({
+      kind:"line",tool:Pen.FINELINER_2,color:PenColor.BLACK,timestamp:crdtId(0,0),moveId:null,
+      thicknessScale:2,startingLength:0,
+      points:[20,120].map(x=>({x,y:80,speed:0,width:20,direction:0,pressure:128})),
+    },{authorUuid:crypto.randomUUID()});
+    for (const [i,book] of books.entries()) rows[i]!.ink=await book.commit(new Map([[page+"/ink",ink.serialize()]]));
+    const incremental=JSON.parse(await command("backup",["incremental"],f.env));
+    assert.equal(incremental.images,2);
+    assert.ok(incremental.stored<seed.stored);
+    // These saves and their encrypted objects exist only in later WAL.
+    const large=randomBytes(768<<10);
+    writeFileSync(join(external,"object.sha256"),Bun.SHA256.hash(large,"hex"),{mode:0o600,flag:"wx"});
+    for (const [i,book] of books.entries()) rows[i]!.latest=await book.commit(new Map<string,Uint8Array>(
+      [[photo,asset],["opaque/source.bin",large]]));
+    assert.equal((await relay.store.sql`SELECT count(*)::int n FROM pack_objects WHERE expires_at IS NULL`)[0].n>0,true);
+    console.log("Verified seed and incremental bytes",seed.stored,incremental.stored);
+  } finally {
+    for(const book of books) book.close();
+    await relay.stop();
+  }
+  const receipt=await command("backup",["seal","--offline"],f.env);
+  writeFileSync(tokens,JSON.stringify({rows,receipt}),{mode:0o600,flag:"wx"});
+  cpSync(f.archive,archive,{recursive:true,errorOnExist:true,force:false});
+  copyFileSync(f.key,join(external,"key"));
+  // This intent is newer than the archive. Transport the trusted floor separately.
+  assert.equal(recordDeletion(ledger,deployment,target),1);
+  console.log("Captured two synthetic owners and one external deletion receipt.");
 } else {
-    throw new Error('Expected capture or verify')
+  const {rows,receipt}=JSON.parse(readFileSync(tokens,"utf8")) as {rows:[Account,Account];receipt:string};
+  const [revoked,retained]=rows;
+  const secret=join(external,"key");
+  chmodSync(secret,0o600);
+  chmodSync(archive,0o700);
+  const settings:NodeJS.ProcessEnv={
+    ...env, WEFT_BACKUP_DIR:archive, WEFT_BACKUP_KEY_FILE:secret,
+    WEFT_BACKUP_DATABASE_URL:"postgres://weft_trial@localhost/postgres",
+    WEFT_PG_SERVER_BIN:process.env.WEFT_TEST_PG_BIN, WEFT_PG_CLIENT_BIN:process.env.WEFT_TEST_PG_CLIENT_BIN,
+  };
+  const dest=join(root,"restored");
+  const args=["--offline","--receipt",receipt,"--destination",dest];
+  await command("restore-backup",args,{...settings,WEFT_DELETION_MIN_GENERATION:"2"},false);
+  assert.equal(existsSync(dest),false);
+  const restored=await command("restore-backup",args,settings);
+  const pg=new PgAdmin(settings);
+  await pg.isolated(restored,async (sql,address)=>{
+    // Inspect before a relay startup can replay missed fences.
+    assert.equal((await sql`SELECT 1 FROM account_purge_fences WHERE user_id=${target}`).length,1);
+    for (const table of ["accounts","credentials","pack_runs","pack_objects","pack_streams"]) {
+      assert.equal((await sql`SELECT 1 FROM ${sql(table)} WHERE user_id=${target}`).length,0);
+    }
+    assert.equal((await sql`SELECT 1 FROM credentials WHERE user_id=${peer}`).length,0);
+    assert.equal((await sql`SELECT sum(n)::int n FROM pack_runs WHERE user_id=${peer} AND prior=0`)[0].n,3);
+    const relay=await startCloud({port:0,testLocal:true,db:address});
+    try {
+      const inventory=(token:string)=>fetch("http://127.0.0.1:"+relay.port+"/api/encrypted/v3/"+scope+"/inventory",
+        {headers:{"x-device-token":token}});
+      assert.equal((await inventory(revoked.token)).status,401);
+      assert.equal((await inventory(retained.token)).status,401);
+      assert.equal(await relay.store.lookup("apikey",retained.api),null);
+      assert.equal((await inventory(await relay.store.mintDeviceToken(peer,"fresh"))).status,200);
+      const api=(await relay.store.mintApiKey(peer,"fresh")).key;
+      const book=client(retained.key,api,relay.port);
+      try {
+        await book.pull();
+        assert.equal(book.anchor,retained.latest);
+        for (const [id,count] of [[retained.original,0],[retained.ink,1],[retained.latest,1]] as const) {
+          const native=RmDocument.parse((await book.read(id,page+"/ink"))!);
+          assert.equal(native.blocks.filter(block=>block.type==="sceneLineItem").length,count);
+          assert.deepEqual(await book.read(id,"pdf"),source);
+          assert.equal(JSON.parse(new TextDecoder().decode(await book.read(id,"metadata"))).visibleName,peer);
+        }
+        assert.equal(await book.read(retained.ink,photo),undefined);
+        assert.deepEqual(await book.read(retained.latest,photo),asset);
+        assert.equal(Bun.SHA256.hash((await book.read(retained.latest,"opaque/source.bin"))!,"hex"),
+          readFileSync(join(external,"object.sha256"),"utf8"));
+      } finally { book.close(); }
+      console.log("Decrypted original PDF, incremental ink and WAL-only photo. Deleted owner remains fenced.");
+    } finally { await relay.stop(); }
+  });
 }

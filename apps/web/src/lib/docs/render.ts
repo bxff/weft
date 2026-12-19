@@ -4,7 +4,8 @@ import { Marked } from 'marked'
 import matter from 'gray-matter'
 import { createHighlighter, type Highlighter } from 'shiki'
 
-const ORDER = ['index', 'library', 'editing', 'paired-sync', 'self-hosting', 'self-hosting-operations', 'api', 'tools']
+const ORDER = ['index', 'library', 'editing', 'paired-sync', 'sync', 'self-hosting', 'self-hosting-operations', 'api', 'tools']
+const figures = import.meta.glob<string>('./content/figures/*.svg', { query: '?raw', import: 'default', eager: true })
 const raw = import.meta.glob('./content/*.md', { query: '?raw', import: 'default', eager: true }) as Record<
     string,
     string
@@ -110,6 +111,11 @@ export async function renderMarkdownDoc(slug: string, src: string): Promise<Rend
     const md = new Marked({ gfm: true })
     md.use({
         renderer: {
+            image({ href }) {
+                // Only authored figures bundled at build time can become inline SVG.
+                const drawing = figures['./content/' + href.replace(/^\.\//, '')]
+                return drawing ? '<span class="wf-figure">' + drawing + '</span>' : false
+            },
             code({ text, lang }: { text: string; lang?: string }) {
                 const language = LANG_ALIAS[(lang ?? '').toLowerCase()] ?? (lang ?? 'text').toLowerCase()
                 try {

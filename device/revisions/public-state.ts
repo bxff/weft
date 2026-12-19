@@ -1,0 +1,270 @@
+import { document_pages, guest_assets, guest_ink, new_catalogue, valid_asset_filename, valid_image } from '../target/revisions/weft_revisions.js'
+import { isPageOverlay } from '../../packages/sync-engine/src/types'
+import type { Frozen } from './branches'
+import type { Stream } from './stream'
+
+const decoder = new TextDecoder('utf-8', { fatal: true })
+const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
+const decode = (value: Uint8Array) => JSON.parse(decoder.decode(value))
+const read = (source: Frozen, key: string) => source.stream.read(source.version, key)
+const files = (source: Frozen) => source.stream.keys(source.version)
+const hash = (source: Frozen, key: string) => source.stream.fingerprint(source.version, key)
+type Snapshot = Map<string, Uint8Array>
+type Sheet = { id: string; template?: { value: string }; redir?: { value: number } }
+
+function reject(reason: 'source' | 'ink' | 'edit' | 'image' | 'shape' | 'catalogue'): never {
+    throw Object.assign(Error('Cannot share this notebook'), { sharing: reason })
+}
+
+async function pdfBackground(output: Snapshot, source: Frozen, indexes: number[], counts: unknown[]) {
+    const used = new Set(indexes.filter(i => i >= 0))
+    if (!used.size || used.size > 650 || Math.max(...used) !== used.size - 1 ||
+        counts.some(count => count != null && count !== -1 && count !== used.size)) reject('source')
+    const bytes = await read(source, 'pdf')
+    if (!bytes) reject('source')
+    const lifetime = new AbortController()
+    try {
+        const { inspectPdf } = await import('../../apps/web/src/lib/pdf-render')
+        // PDF.js transfers its buffer to the worker. Preserve the copy that
+        // was read under this exact version and never fetch an external URL.
+        const inspected = await inspectPdf(async () => bytes.slice(), lifetime.signal, true)
+        if (!inspected || inspected.count !== used.size || inspected.pdf.isPureXfa) reject('source')
+        const { pdf } = inspected
+        const [attachments, scripts, layers] = await Promise.all([
+            pdf.getAttachments(), pdf.hasJSActions(), pdf.getOptionalContentConfig(),
+        ])
+        if (scripts || attachments && Object.keys(attachments).length || Array.from(layers).length) reject('source')
+    } catch { reject('source') }
+    finally { lifetime.abort() }
+    output.set('pdf', bytes)
+    return used.size
+}
+
+async function templates(source: Frozen, output: Snapshot, names: Set<string>) {
+    const selected = new Map<string, string>()
+    if (!names.size || !files(source).includes('templates')) return selected
+    const bytes = await read(source, 'templates')
+    if (!bytes || bytes.length > 4 << 20) return selected
+    const { templateImage } = await import('../../apps/web/src/lib/branches/template-image')
+    const filesByName = decode(bytes)
+    const sheets: Record<string, string[]> = {}
+    let total = 0
+    for (const name of names) {
+        if (!Object.hasOwn(filesByName, name)) continue
+        const image = await templateImage(filesByName[name])
+        if (!image || total + image[2].length + 64 > 4 << 20) continue
+        // Neither the device that published this stock template nor a
+        // custom filename belongs in the audience's document.
+        const alias = 'Paper ' + (selected.size + 1)
+        selected.set(name, alias)
+        sheets[alias] = image
+        total += image[2].length + 64
+    }
+    if (selected.size) output.set('templates', encode(sheets))
+    return selected
+}
+
+async function catalogue(source: Frozen, output: Snapshot, inspect = false, audience?: Frozen) {
+    const bytes = await read(source, 'content')
+    if (!bytes) reject('catalogue')
+    const ids = document_pages(bytes)
+    const content = decode(bytes)
+    const pdf = content.fileType === 'pdf'
+    if (!pdf && (content.fileType && content.fileType !== 'notebook' || content.formatVersion !== 2 ||
+        files(source).some(name => name === 'epub' || name === 'pdf'))) reject('source')
+    const sheets = new Map<string, Sheet>((content.cPages?.pages ?? []).map((p: Sheet) => [p.id, p]))
+    const indexes = ids.map((id, i) => sheets.get(id)?.redir?.value ??
+        (content.formatVersion === 2 ? -1 : content.redirectionPageMap?.[i] ?? i))
+    const pdfPages = pdf ? await pdfBackground(output, source, indexes,
+        [content.originalPageCount, content.cPages?.original?.value]) : undefined
+    if (inspect) return ids
+    const names = ids.map(id => sheets.get(id)?.template?.value ?? 'Blank')
+    const paper = await templates(source, output, new Set(names.filter(name => name !== 'Blank')))
+    const pages = ids.map((id, i) => ({
+        id, fileIndex: pdf && indexes[i]! >= 0 ? indexes[i] : undefined,
+        template: paper.get(names[i]!) ?? 'Blank',
+    }))
+    const orientation = content.orientation === 'landscape' ? 'landscape' : 'portrait'
+    const [, visible] = decode(new_catalogue(encode({ name: 'Shared', parent: '', createdTime: 0, pages, pdfPages, orientation })))
+    if (audience) {
+        // new_catalogue ordinarily uses the first page as an initial author.
+        // The audience needs a stable, independent author even after that
+        // page is moved or removed. No private registry enters this file.
+        const previous = await read(audience, 'content')
+        visible.cPages.uuids[0].first = previous ? decode(previous).cPages.uuids[0].first : crypto.randomUUID()
+    }
+    for (const key of ['customZoomCenterX', 'customZoomCenterY', 'customZoomPageWidth', 'customZoomPageHeight', 'customZoomScale']) {
+        if (pdf && Number.isFinite(content[key])) visible[key] = content[key]
+    }
+    output.set('content', encode(visible))
+    return ids
+}
+
+async function image(source: Frozen, page: string, name: string) {
+    if (!valid_asset_filename(name)) reject('image')
+    const bytes = await read(source, page + '/' + name)
+    if (!bytes || !valid_image(name, bytes)) reject('image')
+    if (typeof createImageBitmap !== 'undefined') {
+        try {
+            const bitmap = await createImageBitmap(new Blob([bytes.slice()]))
+            bitmap.close()
+        } catch { reject('image') }
+    }
+    return bytes
+}
+
+async function page(source: Frozen, id: string, output?: Snapshot, sparse = false, privateMerge = false) {
+    const raw = await read(source, id + '/ink')
+    let ink: Uint8Array | undefined
+    try {
+        if (raw?.length) ink = guest_ink(raw)
+        else if (raw || !sparse) reject('ink')
+    } catch { reject('ink') }
+    if (ink) output?.set(id + '/ink', ink)
+    const assets = new Set(ink ? guest_assets(ink) : [])
+    const overlay = await read(source, id + '/overlay')
+    if (overlay) {
+        try {
+            if (overlay.length > 16 << 20) reject('shape')
+            const value: unknown = decode(overlay)
+            if (!isPageOverlay(value)) reject('shape')
+            // Private tombstones and detached browser objects are history.
+            // Their remaining visible strokes already live in the .rm.
+            const view = output || privateMerge ? { shapes: value.shapes.filter(shape => shape.state === 'live') } : value
+            if (view.shapes.length || !output) {
+                const { safeOverlay } = await import('../../apps/web/src/lib/branches/shape-guard')
+                if (!ink || !safeOverlay(view, ink)) reject('shape')
+                output?.set(id + '/overlay', encode(view))
+            }
+        } catch { reject('shape') }
+    }
+    return assets
+}
+
+/** Construct only a new visible notebook, never a filtered private history.
+ * Read every resource from the same immutable source. */
+export async function publicState(source: Frozen, audience?: Frozen): Promise<Snapshot> {
+    if (audience && (!audience.stream.connection.shared || audience.stream.connection.guest)) reject('source')
+    const output: Snapshot = new Map()
+    for (const id of await catalogue(source, output, false, audience)) {
+        const assets = await page(source, id, output, output.has('pdf'))
+        for (const name of assets) output.set(id + '/' + name, await image(source, id, name))
+        // Retain only tombstones the audience has already seen. A guest's
+        // undo may restore one of those IDs after an owner round trip. The
+        // owner's private deletion history stays outside the publication.
+        const key = id + '/overlay'
+        const before = audience && await read(audience, key)
+        if (before) {
+            const previous: unknown = decode(before)
+            if (!isPageOverlay(previous)) reject('shape')
+            if (previous.tombstones && Object.keys(previous.tombstones).length) {
+                const visible = output.get(key)
+                output.set(key, encode({ shapes: visible ? decode(visible).shapes : [], tombstones: previous.tombstones }))
+            }
+        }
+    }
+    return output
+}
+
+type Verified = {
+    source: Frozen
+    pages: Map<string, Set<string>>
+}
+const verified = new WeakMap<Stream, Verified>()
+
+/** Check the current materialization before a public reader mounts it.
+ * Two editors can see one another's saves before the owner is online.
+ * Reuse validation for identical content only, including linked images. */
+export async function validateSharedView(stream: Stream, version: string) {
+    const previous = verified.get(stream)
+    if (previous?.source.version === version) return
+    const source: Frozen = { stream, version, pin: stream.pin(version), tag: stream.tag }
+    const keys = new Set(files(source))
+    const known = previous && new Set(files(previous.source))
+    const unchanged = (key: string) => {
+        if (!previous || !known) return false
+        if (!keys.has(key)) return !known.has(key)
+        const before = known.has(key) && hash(previous.source, key)
+        return !!before && before === hash(source, key)
+    }
+    const ids = previous && unchanged('content') && unchanged('pdf') ? [...previous.pages.keys()]
+        : await catalogue(source, new Map(), true)
+    const content = await read(source, 'content')
+    if (!content) reject('catalogue')
+    const pdf = decode(content).fileType === 'pdf'
+    if (keys.has('pdf') !== pdf) reject('source')
+    if (keys.has('templates') && !unchanged('templates')) {
+        const bytes = await read(source, 'templates')
+        if (!bytes || bytes.length > 4 << 20) reject('source')
+        const { templateImage } = await import('../../apps/web/src/lib/branches/template-image')
+        for (const [name, value] of Object.entries(decode(bytes))) {
+            if (!/^Paper [1-9]\d*$/.test(name) || !Array.isArray(value) || value.length !== 3 ||
+                value[0] !== '' || value[1] !== 'png' && value[1] !== 'svg' || !await templateImage(value)) reject('source')
+        }
+    }
+    const pages = new Map<string, Set<string>>()
+    for (const id of ids) {
+        const prior = previous?.pages.get(id)
+        const assets = prior && unchanged(id + '/ink') && unchanged(id + '/overlay') ? prior
+            : await page(source, id, undefined, pdf)
+        for (const name of assets) {
+            const key = id + '/' + name
+            if (!keys.has(key)) reject('image')
+            if (!unchanged(key) || !prior?.has(name)) await image(source, id, name)
+        }
+        pages.set(id, assets)
+    }
+    for (const key of keys) {
+        if (key === 'content' || key === 'pdf' || key === 'templates') continue
+        const [id, field, extra] = key.split('/')
+        if (!id || !field || extra !== undefined || !pages.has(id)) reject('edit')
+        if (field !== 'ink' && field !== 'overlay' && !pages.get(id)!.has(field)) {
+            // An erase can leave the original file in this audience's
+            // history until the owner sends a fresh projection.
+            if (!valid_asset_filename(field)) reject('edit')
+            if (!unchanged(key)) await image(source, id, field)
+        }
+    }
+    verified.set(stream, { source, pages })
+}
+
+/** A guest may annotate existing sheets. Account files, page order, names,
+ * templates, paper and existing photo bytes stay under owner control. */
+export async function validateIncoming(result: Frozen, shared: Frozen,
+    verified?: { assets: ReadonlyMap<string, string>; local: Frozen; privateMerge?: boolean }) {
+    const content = await read(shared, 'content')
+    if (!content) reject('edit')
+    const ids = new Set(document_pages(content))
+    const edits = new Map<string, Set<string>>()
+    const before = new Set(files(shared)), after = new Set(files(result))
+    for (const key of new Set([...before, ...after])) {
+        if (before.has(key) && after.has(key) && hash(shared, key) && hash(result, key) === hash(shared, key)) continue
+        const [id, field, extra] = key.split('/')
+        if (!id || !ids.has(id) || !field || extra !== undefined || !after.has(key)) reject('edit')
+        const additions = edits.get(id) ?? new Set<string>()
+        if (field !== 'ink' && field !== 'overlay') {
+            if (before.has(key) || !valid_asset_filename(field)) reject('edit')
+            additions.add(field)
+        }
+        edits.set(id, additions)
+    }
+    const checked = new Map<string, string>()
+    for (const [id, additions] of edits) {
+        const assets = await page(result, id, undefined, false, verified?.privateMerge)
+        for (const name of additions) {
+            const key = id + '/' + name
+            const fingerprint = hash(result, key)
+            // Only the aggregate view may retain an erased placement's
+            // immutable bytes. Its introducing save must have passed the
+            // live-binding check, here or in an earlier accepted batch.
+            if (!assets.has(name) && !(verified && fingerprint &&
+                (verified.assets.get(key) === fingerprint || hash(verified.local, key) === fingerprint))) reject('edit')
+            if (fingerprint && assets.has(name)) checked.set(key, fingerprint)
+        }
+        for (const name of assets) {
+            if (!valid_asset_filename(name) || !after.has(id + '/' + name)) reject('image')
+            if (additions.has(name)) await image(result, id, name)
+        }
+    }
+    return checked
+}

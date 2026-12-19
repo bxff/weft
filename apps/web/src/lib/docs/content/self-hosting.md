@@ -3,7 +3,9 @@ title: Self-hosting
 description: Run the encrypted Weft editor and relay on one server, set up sign-in and connect a tablet.
 ---
 
-Run the editor and the sync server (the relay) on the same domain. Your browser and tablet encrypt each save before sending it. The relay stores the revisions and sends other devices the ones they’re missing. It can see when and how much you sync, but it can’t read your pages.
+You can run Weft on one server. Docker Compose starts the editor and sync server (the relay), PostgreSQL 18 and a backup service. The database uses a private socket. Your browser and tablet encrypt each save and sync only the parts they’re missing. The relay can see when and how much you sync, but it can’t read your pages.
+
+**Already running Weft with SQLite?** [Move your existing library](/docs/self-hosting-operations#move-an-existing-sqlite-library) before you start this release.
 
 You’ll use two passwords.
 
@@ -34,11 +36,17 @@ docker compose -f docker-compose.yml \
   up --build -d cloud
 ```
 
-On the server, open [the health check](http://localhost:8080/api/health). You should see `"encryptedOnly": true` and `"authMode": "password"`. Only the server itself can reach port 8080.
+On the server, open [the health check](http://localhost:8080/api/health). Look for `"encryptedOnly": true`, `"protocol": 3` and `"authMode": "password"`. Only the server itself can reach port 8080.
+
+Check the backup logs for `verified` set to `true`. Follow the [storage instructions](/docs/self-hosting-operations#back-up-and-restore-the-relay) to keep the archive and its key safe if the server fails.
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.selfhost.yml logs backup
+```
 
 ## Pair a tablet
 
-If you already run a reverse proxy, serve your domain over HTTPS and forward requests to `127.0.0.1:8080`.
+If you already run a reverse proxy, serve your domain over HTTPS and forward requests to `127.0.0.1:8080` with the original `Host` header.
 
 To use the included Caddy proxy instead, point your domain at this server, set `WEFT_DOMAIN` to the hostname in `.env`, and open ports 80 and 443. Then run
 
@@ -48,9 +56,9 @@ docker compose -f docker-compose.yml \
   --profile tls up -d cloud caddy
 ```
 
-1. Open `/login` on your domain. Sign in with the server password, then set your Weft password. Save a recovery code in Settings.
+1. Open `/login` on your domain. Sign in with the server password, then set your Weft password. Choose **Settings → Get recovery code** and store the code privately.
 2. For a new or reset tablet, sign in on the computer connected to it. You can use your Weft password without your previous tablet or browser.
-3. **Enabling Developer Mode erases a Paper Pro.** Follow `/install` on your server to [back up your files](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) and check that you can restore them before you reset. The guide also covers USB and SSH.
+3. **Enabling Developer Mode erases a Paper Pro.** Follow `/install` on your server to [back up your files](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) and run the USB restore check. **Stop if the backup or the pre-reset check fails.** The guide also covers USB and SSH.
 4. [Build the tablet companion](#build-the-tablet-companion) on the computer you’ll connect over USB.
 
 ## Build the tablet companion
@@ -87,7 +95,10 @@ Run `setup --connect` with your site address for a new tablet or if you erased W
 
 ## Update or back up Weft
 
-Keep a backup of the relay and store the key separately. Sync your devices first, then choose **Settings → Advanced recovery → Save recovery key**. You’ll need the matching key if you lose the server and its current sign-in settings.
+Keep two kinds of keys safe.
+
+- The server creates `/keys/recovery.key` for the PostgreSQL backup. Store a copy separately from the encrypted archive.
+- Each library owner should sync every device, then choose **Settings → Advanced recovery → Save recovery key**. The `.weft-key` file lets you open a matching account export offline. Keep it separate from the export.
 
 Set up [backups and restore](/docs/self-hosting-operations#back-up-and-restore-the-relay) before your first [manual upgrade](/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation). You can then [enable automatic updates](/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates).
 
@@ -117,7 +128,9 @@ A key change needs every notebook online at once. Resume paused files under **Se
 2. Choose **Settings → Advanced recovery → Change library key**. Save the new recovery code.
 3. Choose **Save new key**, then **Choose key and switch**. Select the new file. Keep both keys until Weft confirms the change.
 
-Use the new recovery code on your other browsers. Set up your password or passkey again. For each tablet, choose **Settings → Advanced recovery → Update tablet profile**, select its last installed profile and choose **Save updated profile**.
+The change closes public links and disables old tablet credentials and API keys. Use the new recovery code on your other browsers. Set up your password or passkey again and replace any API keys or links you still need.
+
+For each tablet, choose **Settings → Advanced recovery → Update tablet profile**, select its last installed profile and choose **Save updated profile**.
 
 ## Install an updated profile
 

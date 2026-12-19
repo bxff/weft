@@ -31,10 +31,8 @@ describe('toposort', () => {
         expect(toposortItems(items).map(crdtIdKey)).toEqual(['1:1', '1:2', '1:3'])
     })
 
-    test('DEVICE-PINNED (E27): concurrent tie-break is author-DESC, runs stay contiguous', () => {
-        // Two authors insert at the head concurrently. The device emits
-        // higher author ids first for concurrent same-origin items, and a
-        // just-unlocked successor chain continues before other branches.
+    test('an isolated sequence without an author table retains its historical slot fallback', () => {
+        // A complete page resolves each slot to its persistent author UUID.
         const items = [
             item([2, 9], [0, 0], [0, 0], 'x'),
             item([2, 10], [2, 9], [0, 0], 'y'),
@@ -60,6 +58,19 @@ describe('toposort', () => {
             item([2, 7], [1, 1], [1, 3], 'b'), // inserted between a and c
         ]
         expect(toposortItems(items).map(crdtIdKey)).toEqual(['1:1', '2:7', '1:3'])
+    })
+
+    test('the SDK custom priority still applies only to dependency-ready items', () => {
+        const rows = [
+            item([1, 1], [0, 0], [0, 0], 'a'),
+            item([1, 9], [1, 1], [0, 0], 'b'),
+            item([1, 5], [0, 0], [0, 0], 'c'),
+        ]
+        expect(toposortItems(rows, (a, b) => a.part2 > b.part2).map(crdtIdKey))
+            .toEqual(['1:5', '1:1', '1:9'])
+        rows[0]!.leftId = rows[1]!.itemId
+        expect(() => toposortItems(rows, (a, b) => a.part2 > b.part2, { rejectCycles: true }))
+            .toThrow(/cyclic/i)
     })
 
     test('missing neighbors degrade to start/end anchors', () => {

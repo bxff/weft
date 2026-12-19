@@ -1,5 +1,5 @@
 /**
- * Block model + readers + writers for the .rm v6 format.
+ * TypeScript model and Rust bindings for the .rm v6 format.
  *
  * Round-trip guarantee: every block either parses fully (writer reproduces it
  * byte-exact) or is preserved as a RawBlock (verbatim bytes), so
@@ -11,10 +11,11 @@
  * bytes inside the value subblock).
  */
 
-import { type CrdtId, type LwwValue, crdtId, crdtIdKey, END_MARKER } from './crdt-id.js'
-import { TagType } from './bytes.js'
-import { TaggedBlockReader, TaggedBlockWriter } from './tagged-block.js'
-import { type CrdtSequenceItem, CrdtSequence } from './crdt-sequence.js'
+import { type CrdtId, type LwwValue, crdtId, crdtIdKey, END_MARKER, isEndMarker } from './crdt-id.js'
+import { HEADER_V6 } from './bytes.js'
+import { EMPTY, transfer } from './codec.js'
+import type { TaggedBlockWriter } from './tagged-block.js'
+import { type CrdtSequenceItem, CrdtSequence, sequenceAuthors } from './crdt-sequence.js'
 import {
     type Line,
     type Text,
@@ -22,9 +23,6 @@ import {
     type Image,
     type Point,
     type Rectangle,
-    type ParagraphStyle,
-    type PenColor,
-    type Pen,
 } from './scene-items.js'
 
 export const BlockType = {
@@ -51,11 +49,12 @@ export interface BlockVersion {
 
 interface BlockBase {
     version: BlockVersion
+    /** Opaque extension after the fixed record header, if present. */
+    headerExtension?: Uint8Array
     /** Unparsed trailing bytes at block level (round-tripped verbatim). */
     extraData: Uint8Array
 }
 
-const EMPTY: Uint8Array = new Uint8Array(0)
 
 export interface AuthorIdsBlock extends BlockBase {
     type: 'authorIds'
@@ -67,7 +66,7 @@ export interface MigrationInfoBlock extends BlockBase {
     type: 'migrationInfo'
     migrationId: CrdtId
     isDevice: boolean
-    /** Optional third bool on newer firmware; null = absent on the wire. */
+    /** Legacy conversion flag. Older pages omit it entirely. */
     unknown: boolean | null
 }
 
@@ -122,6 +121,8 @@ export interface SceneLineItemBlock extends SceneItemBlockBase {
     type: 'sceneLineItem'
     /** null = tombstoned item with no value subblock. */
     line: Line | null
+    /** Explicit end marker on an unlinked line, retained on byte-exact saves. */
+    emptyMoveId?: true
 }
 
 export interface SceneGroupItemBlock extends SceneItemBlockBase {
@@ -132,10 +133,13 @@ export interface SceneGroupItemBlock extends SceneItemBlockBase {
 export interface SceneGlyphItemBlock extends SceneItemBlockBase {
     type: 'sceneGlyphItem'
     glyph: GlyphRange | null
+    /** Explicit zero or missing length when the displayed run uses its text length. */
+    wireLength?: number | null
 }
 
 export interface SceneTombstoneItemBlock extends SceneItemBlockBase {
     type: 'sceneTombstoneItem'
+    __wireType?: typeof BlockType.SceneTextItem
 }
 
 /** One asset registered in a SceneImageInfo block (firmware 3.27+). */
@@ -143,7 +147,7 @@ export interface ImageInfoEntry {
     /** Canonical uuid string; pixel bytes live in `<filename>` in the doc dir. */
     uuid: string
     filename: LwwValue<string>
-    /** Opaque flag bytes; observed [17, 0]. */
+    /** Native optional crop rectangle, preserved as its exact value bytes. */
     flags: LwwValue<Uint8Array>
 }
 
@@ -224,6 +228,29 @@ export type RmBlock =
 // Reading
 // ============================================================
 
+const SYSTEM_UUID = '00000000-0000-0000-0000-000000000000'
+
+/** The device compares the UUIDs on disk. Missing author slots display
+ * as the system UUID, without changing the slots in the saved records. */
+export function compareAuthors(authors: ReadonlyMap<number, string>, a: number, b: number): number {
+    if (a === b) return 0
+    const wire = (slot: number) => uuidToBytesLE(slot === 0 ? SYSTEM_UUID : authors.get(slot) ?? SYSTEM_UUID)
+    const left = wire(a), right = wire(b)
+    const i = left.findIndex((byte, index) => byte !== right[index])
+    return i < 0 ? 0 : left[i]! - right[i]!
+}
+
+/** Author zero is reserved for the native system. All spelling variants
+ * of a UUID must reuse the same registration. */
+export function canonicalAuthor(uuid: string): string {
+    if (!/^(?:[0-9a-f]{32}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i.test(uuid)) {
+        throw new Error('Invalid author UUID')
+    }
+    const value = uuid.length === 36 ? uuid.toLowerCase() : bytesToUuidLE(uuidToBytesLE(uuid))
+    if (value === SYSTEM_UUID) throw new Error('Invalid author UUID')
+    return value
+}
+
 /** A fresh native reader integrates chronological operations. A clock inversion
  * identifies a materialized snapshot whose list already carries display order. */
 export function usesStoredTextOrder(items: readonly TextItem[], authors: ReadonlyMap<number, string>): boolean {
@@ -232,157 +259,23 @@ export function usesStoredTextOrder(items: readonly TextItem[], authors: Readonl
         const next = items[i]!.itemId
         if (next.part2 !== prev.part2) {
             if (next.part2 < prev.part2) return true
-        } else if (next.part1 !== prev.part1) {
-            const zero = '00000000-0000-0000-0000-000000000000'
-            const a = uuidToBytesLE(authors.get(next.part1) ?? zero)
-            const b = uuidToBytesLE(authors.get(prev.part1) ?? zero)
-            const offset = a.findIndex((byte, index) => byte !== b[index])
-            if (offset >= 0 && a[offset]! < b[offset]!) return true
-        }
+        } else if (compareAuthors(authors, next.part1, prev.part1) < 0) return true
     }
     return false
 }
 
 /** Construct the display sequence without rewriting saved origins or payloads. */
-export function storedTextSequence(items: readonly TextItem[]): CrdtSequence<string | number> {
+export function storedTextSequence(items: readonly TextItem[], authors?: ReadonlyMap<number, string>): CrdtSequence<string | number> {
     let tail = END_MARKER
-    const sequence = new CrdtSequence<string | number>()
+    const sequence = new CrdtSequence<string | number>(undefined, authors)
     for (const item of items) {
         const count = item.deletedLength || (typeof item.value === 'string'
-            ? [...item.value].length : Number(typeof item.value === 'number'))
+            ? item.value.length : Number(typeof item.value === 'number'))
         if (!count) continue
         sequence.merge({ ...item, leftId: tail, rightId: END_MARKER, value: item.value ?? '' })
         tail = crdtId(item.itemId.part1, item.itemId.part2 + count - 1)
     }
     return sequence
-}
-
-export function* readBlocks(data: ArrayBuffer | Uint8Array, { strictFraming = false } = {}): Generator<RmBlock> {
-    const reader = new TaggedBlockReader(data)
-    reader.readHeader()
-    const authors = new Map<number, string>()
-    for (;;) {
-        const trailingBytes = strictFraming && reader.data.remaining() > 0
-        const header = reader.readBlockHeader()
-        if (!header) {
-            // The editor recovers prior blocks when a final header is cut off.
-            // An archive completeness check needs EOF on a block boundary.
-            if (trailingBytes) throw new Error('Incomplete native block header')
-            return
-        }
-        const version: BlockVersion = { min: header.minVersion, current: header.currentVersion }
-        let block: RmBlock
-        try {
-            block = readBlockBody(reader, header.blockType, version)
-            block.extraData = reader.endBlock()
-        } catch (e) {
-            reader.data.seek(header.offset)
-            const raw = reader.readRawBlockBody()
-            reader.endBlock()
-            block = {
-                type: 'raw',
-                blockType: header.blockType,
-                version,
-                extraData: EMPTY,
-                data: raw,
-                parseError: String(e),
-            }
-        }
-        if (block.type === 'authorIds') {
-            for (const [slot, uuid] of block.authors) authors.set(slot, uuid)
-        } else if (block.type === 'rootText' && usesStoredTextOrder(block.textItems, authors)) {
-            block.storedTextOrder = true
-            block.text.items = storedTextSequence(block.textItems)
-        }
-        yield block
-    }
-}
-
-function readBlockBody(reader: TaggedBlockReader, blockType: number, version: BlockVersion): RmBlock {
-    switch (blockType) {
-        case BlockType.AuthorIds:
-            return readAuthorIds(reader, version)
-        case BlockType.MigrationInfo:
-            return readMigrationInfo(reader, version)
-        case BlockType.PageInfo:
-            return readPageInfo(reader, version)
-        case BlockType.SceneTree:
-            return readSceneTree(reader, version)
-        case BlockType.TreeNode:
-            return readTreeNode(reader, version)
-        case BlockType.SceneInfo:
-            return readSceneInfo(reader, version)
-        case BlockType.SceneLineItem:
-            return readSceneLineItem(reader, version)
-        case BlockType.SceneGroupItem:
-            return readSceneGroupItem(reader, version)
-        case BlockType.SceneGlyphItem:
-            return readSceneGlyphItem(reader, version)
-        case BlockType.SceneTombstoneItem:
-        case BlockType.SceneTextItem:
-            return readTombstoneLike(reader, version, blockType)
-        case BlockType.RootText:
-            return readRootText(reader, version)
-        case BlockType.SceneImageInfo:
-            return readSceneImageInfo(reader, version)
-        case BlockType.SceneImageItem:
-            return readSceneImageItem(reader, version)
-        default:
-            throw new Error(`unknown block type ${blockType}`)
-    }
-}
-
-function readSceneImageInfo(reader: TaggedBlockReader, version: BlockVersion): SceneImageInfoBlock {
-    const images: ImageInfoEntry[] = []
-    reader.beginSubblock(1)
-    const count = reader.data.readVaruint()
-    for (let i = 0; i < count; i++) {
-        reader.beginSubblock(0)
-        const uuid = bytesToUuidLE(reader.data.readBytes(16))
-        const filename = reader.readLwwString(1)
-        const flags = reader.readLwwBytes(2)
-        const extra = reader.endSubblock()
-        if (extra.length > 0) throw new Error(`imageInfo entry leftover ${extra.length}B`)
-        images.push({ uuid, filename, flags })
-    }
-    const extra = reader.endSubblock()
-    if (extra.length > 0) throw new Error(`imageInfo leftover ${extra.length}B`)
-    return { type: 'sceneImageInfo', version, extraData: EMPTY, images }
-}
-
-function readSceneImageItem(reader: TaggedBlockReader, version: BlockVersion): SceneImageItemBlock {
-    const common = readItemCommon(reader)
-    let image: Image | null = null
-    let extraValueData = EMPTY
-
-    if (reader.hasSubblock(6)) {
-        reader.beginSubblock(6)
-        const itemType = reader.data.readUint8()
-        if (itemType !== 7) throw new Error(`expected image item type 7, got ${itemType}`)
-        const uuid = reader.readLwwBytes(1)
-        const timestamp = reader.readId(2)
-
-        const vertices: number[] = []
-        reader.beginSubblock(3)
-        const vertexCount = reader.data.readVaruint()
-        for (let i = 0; i < vertexCount; i++) vertices.push(reader.data.readFloat32())
-        const vExtra = reader.endSubblock()
-        if (vExtra.length > 0) throw new Error(`image vertices leftover ${vExtra.length}B`)
-
-        // quad triangulation indices (observed [0,1,2,2,3,0]); round-tripped
-        // as read rather than asserted, so future variants stay parseable
-        const indices: number[] = []
-        reader.beginSubblock(4)
-        const indexCount = reader.data.readVaruint()
-        for (let i = 0; i < indexCount; i++) indices.push(reader.data.readUint32())
-        const iExtra = reader.endSubblock()
-        if (iExtra.length > 0) throw new Error(`image indices leftover ${iExtra.length}B`)
-
-        extraValueData = reader.endSubblock()
-        image = { kind: 'image', uuid, timestamp, vertices, indices, filename: null }
-    }
-
-    return { type: 'sceneImageItem', version, extraData: EMPTY, ...common, image, extraValueData }
 }
 
 export function bytesToUuidLE(bytes: Uint8Array): string {
@@ -398,7 +291,7 @@ export function bytesToUuidLE(bytes: Uint8Array): string {
 
 export function uuidToBytesLE(uuid: string): Uint8Array {
     const hex = uuid.replace(/-/g, '')
-    if (hex.length !== 32) throw new Error(`bad uuid: ${uuid}`)
+    if (!/^[0-9a-f]{32}$/i.test(hex)) throw new Error(`bad uuid: ${uuid}`)
     const b = (i: number) => parseInt(hex.slice(i * 2, i * 2 + 2), 16)
     // Inverse of bytesToUuidLE: first three groups little-endian.
     return new Uint8Array([
@@ -410,637 +303,511 @@ export function uuidToBytesLE(uuid: string): Uint8Array {
     ])
 }
 
-function readAuthorIds(reader: TaggedBlockReader, version: BlockVersion): AuthorIdsBlock {
-    const count = reader.data.readVaruint()
-    const authors = new Map<number, string>()
-    for (let i = 0; i < count; i++) {
-        reader.beginSubblock(0)
-        const uuidLength = reader.data.readVaruint()
-        const uuidBytes = reader.data.readBytes(uuidLength)
-        const authorIndex = reader.data.readUint16()
-        const extra = reader.endSubblock()
-        if (extra.length > 0) throw new Error('authorIds subblock leftover')
-        if (authors.has(authorIndex)) throw new Error('Duplicate author slot')
-        authors.set(authorIndex, bytesToUuidLE(uuidBytes))
-    }
-    return { type: 'authorIds', version, extraData: EMPTY, authors }
-}
+const utf8 = new TextDecoder('utf-8', { ignoreBOM: true })
+const textUtf8 = new TextDecoder()
+const encoder = new TextEncoder()
+type Model = { data: Uint8Array; numbers: Float64Array }
 
-function readMigrationInfo(reader: TaggedBlockReader, version: BlockVersion): MigrationInfoBlock {
-    const migrationId = reader.readId(1)
-    const isDevice = reader.readBool(2)
-    const unknown = reader.bytesRemainingInBlock() > 0 ? reader.readBoolOptional(3) : null
-    return { type: 'migrationInfo', version, extraData: EMPTY, migrationId, isDevice, unknown }
-}
+/** Bind native fields to the mutable SDK model. Only Rust sees the page bytes. */
+class View {
+    private scalar = 0
+    private offset = 0
+    constructor(private readonly model: Model) {}
 
-function readPageInfo(reader: TaggedBlockReader, version: BlockVersion): PageInfoBlock {
-    const loadsCount = reader.readInt(1)
-    const mergesCount = reader.readInt(2)
-    const textCharsCount = reader.readInt(3)
-    const textLinesCount = reader.readInt(4)
-    const typeFolioUseCount = reader.bytesRemainingInBlock() > 0 ? reader.readIntOptional(5) : null
-    return {
-        type: 'pageInfo', version, extraData: EMPTY,
-        loadsCount, mergesCount, textCharsCount, textLinesCount, typeFolioUseCount,
-    }
-}
-
-function readSceneTree(reader: TaggedBlockReader, version: BlockVersion): SceneTreeBlock {
-    const treeId = reader.readId(1)
-    const nodeId = reader.readId(2)
-    const isUpdate = reader.readBool(3)
-    const parentId = reader.subblock(4, () => reader.readId(1))
-    return { type: 'sceneTree', version, extraData: EMPTY, treeId, nodeId, isUpdate, parentId }
-}
-
-function readTreeNode(reader: TaggedBlockReader, version: BlockVersion): TreeNodeBlock {
-    const nodeId = reader.readId(1)
-    const label = reader.readLwwString(2)
-    const visible = reader.readLwwBool(3)
-    let anchorId: LwwValue<CrdtId> | null = null
-    let anchorType: LwwValue<number> | null = null
-    let anchorThreshold: LwwValue<number> | null = null
-    let anchorOriginX: LwwValue<number> | null = null
-    if (reader.bytesRemainingInBlock() > 0) {
-        anchorId = reader.readLwwId(7)
-        anchorType = reader.readLwwByte(8)
-        anchorThreshold = reader.readLwwFloat(9)
-        anchorOriginX = reader.readLwwFloat(10)
-    }
-    return {
-        type: 'treeNode', version, extraData: EMPTY,
-        nodeId, label, visible, anchorId, anchorType, anchorThreshold, anchorOriginX,
-    }
-}
-
-function readSceneInfo(reader: TaggedBlockReader, version: BlockVersion): SceneInfoBlock {
-    const currentLayer = reader.readLwwId(1)
-    const backgroundVisible = reader.bytesRemainingInBlock() > 0 ? reader.readLwwBool(2) : null
-    const rootDocumentVisible = reader.bytesRemainingInBlock() > 0 ? reader.readLwwBool(3) : null
-    const paperSize = reader.bytesRemainingInBlock() > 0 && reader.hasSubblock(5)
-        ? reader.readIntPair(5)
-        : null
-    // Unknown tag-6 subblock on some firmware lands in block extraData.
-    return {
-        type: 'sceneInfo', version, extraData: EMPTY,
-        currentLayer, backgroundVisible, rootDocumentVisible, paperSize,
-    }
-}
-
-interface ItemCommon {
-    parentId: CrdtId
-    itemId: CrdtId
-    leftId: CrdtId
-    rightId: CrdtId
-    deletedLength: number
-}
-
-function readItemCommon(reader: TaggedBlockReader): ItemCommon {
-    const parentId = reader.readId(1)
-    const itemId = reader.readId(2)
-    const leftId = reader.readId(3)
-    const rightId = reader.readId(4)
-    const deletedLength = reader.readInt(5)
-    return { parentId, itemId, leftId, rightId, deletedLength }
-}
-
-function pointSize(version: number): number {
-    return version === 1 ? 0x18 : 0x0e
-}
-
-function readPoint(reader: TaggedBlockReader, version: number): Point {
-    const x = reader.data.readFloat32()
-    const y = reader.data.readFloat32()
-    if (version === 1) {
-        const speed = reader.data.readFloat32() * 4
-        const direction = (255 * reader.data.readFloat32()) / (Math.PI * 2)
-        const width = reader.data.readFloat32() * 4
-        const pressure = reader.data.readFloat32() * 255
-        return { x, y, speed, direction, width, pressure }
-    }
-    const speed = reader.data.readUint16()
-    const width = reader.data.readUint16()
-    const direction = reader.data.readUint8()
-    const pressure = reader.data.readUint8()
-    return { x, y, speed, direction, width, pressure }
-}
-
-function writePoint(writer: TaggedBlockWriter, point: Point, version: number): void {
-    writer.data.writeFloat32(point.x)
-    writer.data.writeFloat32(point.y)
-    if (version === 1) {
-        writer.data.writeFloat32(point.speed / 4)
-        writer.data.writeFloat32((point.direction * (Math.PI * 2)) / 255)
-        writer.data.writeFloat32(point.width / 4)
-        writer.data.writeFloat32(point.pressure / 255)
-    } else {
-        writer.data.writeUint16(point.speed)
-        writer.data.writeUint16(point.width)
-        writer.data.writeUint8(point.direction)
-        writer.data.writeUint8(point.pressure)
-    }
-}
-
-function readSceneLineItem(reader: TaggedBlockReader, version: BlockVersion): SceneLineItemBlock {
-    const common = readItemCommon(reader)
-    let line: Line | null = null
-    let extraValueData = EMPTY
-
-    if (reader.hasSubblock(6)) {
-        reader.beginSubblock(6)
-        const itemType = reader.data.readUint8()
-        if (itemType !== 3) throw new Error(`expected line item type 3, got ${itemType}`)
-        const tool = reader.readInt(1) as Pen
-        const color = reader.readInt(2) as PenColor
-        const thicknessScale = reader.readDouble(3)
-        const startingLength = reader.readFloat(4)
-
-        reader.beginSubblock(5)
-        const points: Point[] = []
-        // Points fill the whole subblock; a non-multiple size is a parse error
-        // (falls back to RawBlock, preserving bytes verbatim).
-        const size = pointSize(version.current)
-        while (reader.subblockBytesRemaining() >= size) {
-            points.push(readPoint(reader, version.current))
+    done() {
+        if (this.scalar < this.model.numbers.length) return false
+        if (this.scalar !== this.model.numbers.length || this.offset !== this.model.data.length) {
+            throw new Error('Incompatible native codec binding')
         }
-        const pointsExtra = reader.endSubblock()
-        if (pointsExtra.length > 0) throw new Error(`points subblock leftover ${pointsExtra.length}B`)
+        return true
+    }
+    n() { return this.model.numbers[this.scalar++]! }
+    id() { return crdtId(this.n(), this.n()) }
+    bytes(length = this.n()) {
+        if (!length) return EMPTY
+        const start = this.offset
+        this.offset += length
+        return this.model.data.slice(start, this.offset)
+    }
+    string() { return utf8.decode(this.bytes()) }
+    stamp<T>(value: () => T): LwwValue<T> { return { timestamp: this.id(), value: value() } }
 
-        const timestamp = reader.readId(6)
-        let moveId: CrdtId | null = null
-        if (reader.subblockBytesRemaining() >= 3) {
-            moveId = reader.readIdOptional(7)
+    block(): RmBlock {
+        const kind = this.n()
+        const version = { min: this.n(), current: this.n() }
+        const extension = this.bytes()
+        const raw = this.n()
+        const base: BlockBase = { version, extraData: EMPTY }
+        if (extension.length) base.headerExtension = extension
+        let block: RmBlock
+        if (raw) {
+            block = {
+                ...base, type: 'raw', blockType: kind, data: this.bytes(),
+                parseError: raw === 2 ? 'Native subblock leftover' : 'Unknown or invalid native block ' + kind,
+            }
+        } else {
+            block = this.body(kind, base)
         }
-        extraValueData = reader.endSubblock()
-        line = { kind: 'line', tool, color, thicknessScale, startingLength, points, timestamp, moveId }
+        block.extraData = this.bytes()
+        return block
     }
 
-    return { type: 'sceneLineItem', version, extraData: EMPTY, ...common, line, extraValueData }
-}
-
-function readSceneGroupItem(reader: TaggedBlockReader, version: BlockVersion): SceneGroupItemBlock {
-    const common = readItemCommon(reader)
-    let nodeId: CrdtId | null = null
-    let extraValueData = EMPTY
-    if (reader.hasSubblock(6)) {
-        reader.beginSubblock(6)
-        const itemType = reader.data.readUint8()
-        if (itemType !== 2) throw new Error(`expected group item type 2, got ${itemType}`)
-        nodeId = reader.readId(2)
-        extraValueData = reader.endSubblock()
-    }
-    return { type: 'sceneGroupItem', version, extraData: EMPTY, ...common, nodeId, extraValueData }
-}
-
-function readSceneGlyphItem(reader: TaggedBlockReader, version: BlockVersion): SceneGlyphItemBlock {
-    const common = readItemCommon(reader)
-    let glyph: GlyphRange | null = null
-    let extraValueData = EMPTY
-    if (reader.hasSubblock(6)) {
-        reader.beginSubblock(6)
-        const itemType = reader.data.readUint8()
-        if (itemType !== 1) throw new Error(`expected glyph item type 1, got ${itemType}`)
-        const start = reader.readIntOptional(2)
-        const length = reader.readIntOptional(3) ?? 0
-        const color = reader.readInt(4) as PenColor
-        const text = reader.readString(5)
-        const rectangles = reader.subblock(6, () => {
-            const n = reader.data.readVaruint()
-            const rects: Rectangle[] = []
-            for (let i = 0; i < n; i++) {
-                rects.push({
-                    x: reader.data.readFloat64(),
-                    y: reader.data.readFloat64(),
-                    w: reader.data.readFloat64(),
-                    h: reader.data.readFloat64(),
+    private body(kind: number, base: BlockBase): RmBlock {
+        switch (kind) {
+            case BlockType.AuthorIds: {
+                const authors = new Map<number, string>()
+                for (let i = this.n(); i > 0; i--) authors.set(this.n(), bytesToUuidLE(this.bytes(16)))
+                return { ...base, type: 'authorIds', authors }
+            }
+            case BlockType.MigrationInfo:
+                return { ...base, type: 'migrationInfo', migrationId: this.id(), isDevice: !!this.n(),
+                    unknown: this.n() ? !!this.n() : null }
+            case BlockType.PageInfo:
+                return { ...base, type: 'pageInfo', loadsCount: this.n(), mergesCount: this.n(),
+                    textCharsCount: this.n(), textLinesCount: this.n(), typeFolioUseCount: this.n() ? this.n() : null }
+            case BlockType.SceneTree:
+                return { ...base, type: 'sceneTree', treeId: this.id(), nodeId: this.id(), isUpdate: !!this.n(), parentId: this.id() }
+            case BlockType.TreeNode: {
+                const nodeId = this.id()
+                const label = this.stamp(() => this.string())
+                const visible = this.stamp(() => !!this.n())
+                const anchor = this.n()
+                return { ...base, type: 'treeNode', nodeId, label, visible,
+                    anchorId: anchor ? this.stamp(() => this.id()) : null,
+                    anchorType: anchor ? this.stamp(() => this.n()) : null,
+                    anchorThreshold: anchor ? this.stamp(() => this.n()) : null,
+                    anchorOriginX: anchor ? this.stamp(() => this.n()) : null }
+            }
+            case BlockType.SceneInfo:
+                return { ...base, type: 'sceneInfo', currentLayer: this.stamp(() => this.id()),
+                    backgroundVisible: this.n() ? this.stamp(() => !!this.n()) : null,
+                    rootDocumentVisible: this.n() ? this.stamp(() => !!this.n()) : null,
+                    paperSize: this.n() ? [this.n(), this.n()] : null }
+            case BlockType.SceneImageInfo: {
+                const images: ImageInfoEntry[] = []
+                for (let i = this.n(); i > 0; i--) images.push({
+                    uuid: bytesToUuidLE(this.bytes(16)),
+                    filename: this.stamp(() => this.string()),
+                    flags: this.stamp(() => this.bytes()),
                 })
+                return { ...base, type: 'sceneImageInfo', images }
             }
-            return rects
-        })
-        extraValueData = reader.endSubblock()
-        glyph = { kind: 'glyphRange', start, length: length || text.length, text, color, rectangles }
-    }
-    return { type: 'sceneGlyphItem', version, extraData: EMPTY, ...common, glyph, extraValueData }
-}
-
-function readTombstoneLike(
-    reader: TaggedBlockReader,
-    version: BlockVersion,
-    blockType: number,
-): SceneTombstoneItemBlock {
-    const common = readItemCommon(reader)
-    let extraValueData = EMPTY
-    if (reader.hasSubblock(6)) {
-        reader.beginSubblock(6)
-        // This value is opaque: preserve its discriminator along with the
-        // payload. Empty values retain the existing raw-block fallback.
-        if (reader.subblockBytesRemaining() === 0) throw new Error('empty scene item value')
-        extraValueData = reader.endSubblock()
-    }
-    if (blockType === BlockType.SceneTextItem) {
-        // Model SceneTextItem as a tombstone-like block, but tag its wire
-        // type so the writer re-serializes it as SceneTextItem, not tombstone.
-        return {
-            type: 'sceneTombstoneItem', version, extraData: EMPTY, ...common, extraValueData,
-            ...( { __wireType: blockType } as object ),
-        } as SceneTombstoneItemBlock
-    }
-    return { type: 'sceneTombstoneItem', version, extraData: EMPTY, ...common, extraValueData }
-}
-
-function readRootText(reader: TaggedBlockReader, version: BlockVersion): RootTextBlock {
-    const blockId = reader.readId(1)
-
-    const textItems: TextItem[] = []
-    const styles = new Map<string, LwwValue<ParagraphStyle>>()
-
-    reader.beginSubblock(2)
-    reader.beginSubblock(1)
-    reader.beginSubblock(1)
-    const numItems = reader.data.readVaruint()
-    for (let i = 0; i < numItems; i++) {
-        reader.beginSubblock(0)
-        const itemId = reader.readId(2)
-        const leftId = reader.readId(3)
-        const rightId = reader.readId(4)
-        const deletedLength = reader.readInt(5)
-        const item: TextItem = { itemId, leftId, rightId, deletedLength, value: null }
-        if (reader.hasSubblock(6)) {
-            const [text, fmt, original] = reader.readStringWithFormat(6)
-            item.value = fmt ?? text
-            if (original) item.valueWire = { decoded: item.value, bytes: original }
+            case BlockType.RootText:
+                return this.text(base)
+            default:
+                return this.item(kind, base)
         }
-        const itemExtra = reader.endSubblock()
-        if (itemExtra.length > 0) throw new Error('text item leftover')
-        textItems.push(item)
     }
-    assertEmpty(reader.endSubblock(), 'rootText 2.1.1')
-    assertEmpty(reader.endSubblock(), 'rootText 2.1')
 
-    reader.beginSubblock(2)
-    reader.beginSubblock(1)
-    const numFormats = reader.data.readVaruint()
-    for (let i = 0; i < numFormats; i++) {
-        const charId = reader.data.readCrdtId()
-        const timestamp = reader.readId(1)
-        // style subblock: marker byte 17 + style value, then OPTIONAL extra
-        // tagged fields (newer firmware appends text-size fields: Byte1@2 +
-        // Byte4@3). Preserve them verbatim.
-        reader.beginSubblock(2)
-        const marker = reader.data.readUint8()
-        if (marker !== 17) throw new Error(`format marker ${marker} != 17`)
-        const code = reader.data.readUint8()
-        const styleExtra = reader.endSubblock()
-        styles.set(crdtIdKey(charId), {
-            timestamp,
-            value: code,
-            ...(styleExtra.length > 0 ? { extra: styleExtra } : {}),
-        })
-    }
-    assertEmpty(reader.endSubblock(), 'rootText 2.2.1')
-    assertEmpty(reader.endSubblock(), 'rootText 2.2')
-    assertEmpty(reader.endSubblock(), 'rootText 2')
-
-    const [posX, posY] = reader.subblock(3, () => [reader.data.readFloat64(), reader.data.readFloat64()])
-    const legacyWidth = reader.readFloat(4)
-    let widthData: RootTextBlock['widthData']
-    if (reader.hasSubblock(5)) {
-        reader.beginSubblock(5)
-        let register: NonNullable<RootTextBlock['widthData']>['register']
-        if (reader.hasSubblock(1)) {
-            reader.beginSubblock(1)
-            const timestamp = reader.subblockBytesRemaining() > 0 ? reader.readIdOptional(1) : null
-            const hasValue = reader.subblockBytesRemaining() > 0 && reader.data.checkTag(2, TagType.Byte4)
-            register = {
-                timestamp: timestamp ?? crdtId(0, 0),
-                value: hasValue ? reader.readFloat(2) : 0,
-                ...(timestamp === null ? { timestampMissing: true } : {}),
-                ...(!hasValue ? { valueMissing: true } : {}),
-                extraData: reader.endSubblock(),
+    private item(kind: number, base: BlockBase): RmBlock {
+        const parentId = this.id(), itemId = this.id(), leftId = this.id(), rightId = this.id()
+        const deletedLength = this.n(), present = this.n()
+        const fields = { ...base, parentId, itemId, leftId, rightId, deletedLength }
+        switch (kind) {
+            case BlockType.SceneLineItem: {
+                let line: Line | null = null
+                if (present) {
+                    const tool = this.n(), color = this.n(), thicknessScale = this.n(), startingLength = this.n()
+                    const count = this.n()
+                    const points: Point[] = []
+                    const v = this.model.numbers
+                    let p = this.scalar
+                    for (let i = 0; i < count; i++) {
+                        const x = v[p++]!, y = v[p++]!, speed = v[p++]!
+                        const width = v[p++]!, direction = v[p++]!, pressure = v[p++]!
+                        points.push({ x, y, speed, direction, width, pressure })
+                    }
+                    this.scalar = p
+                    line = { kind: 'line', tool, color, thicknessScale, startingLength, points,
+                        timestamp: this.id(), moveId: this.n() ? this.id() : null }
+                }
+                const block: SceneLineItemBlock = { ...fields, type: 'sceneLineItem', line,
+                    extraValueData: present ? this.bytes() : EMPTY }
+                if (line?.moveId && isEndMarker(line.moveId)) {
+                    line.moveId = null
+                    block.emptyMoveId = true
+                }
+                return block
+            }
+            case BlockType.SceneGroupItem:
+                return { ...fields, type: 'sceneGroupItem', nodeId: present ? this.id() : null,
+                    extraValueData: present ? this.bytes() : EMPTY }
+            case BlockType.SceneGlyphItem: {
+                if (!present) return { ...fields, type: 'sceneGlyphItem', glyph: null, extraValueData: EMPTY }
+                const start = this.n() ? this.n() : null
+                const length = this.n() ? this.n() : null
+                const color = this.n(), text = this.string()
+                const rectangles: Rectangle[] = []
+                for (let i = this.n(); i > 0; i--) rectangles.push({ x: this.n(), y: this.n(), w: this.n(), h: this.n() })
+                const glyph: GlyphRange = { kind: 'glyphRange', start, length: length || text.length, text, color, rectangles }
+                const block: SceneGlyphItemBlock = { ...fields, type: 'sceneGlyphItem', glyph, extraValueData: this.bytes() }
+                if (length !== (start === null ? null : glyph.length)) block.wireLength = length
+                return block
+            }
+            case BlockType.SceneImageItem: {
+                let image: Image | null = null
+                if (present) {
+                    const uuid = this.stamp(() => this.bytes()), timestamp = this.id()
+                    const vertices: number[] = [], indices: number[] = []
+                    for (let i = this.n(); i > 0; i--) vertices.push(this.n())
+                    for (let i = this.n(); i > 0; i--) indices.push(this.n())
+                    image = { kind: 'image', uuid, timestamp, vertices, indices, filename: null }
+                }
+                return { ...fields, type: 'sceneImageItem', image, extraValueData: present ? this.bytes() : EMPTY }
+            }
+            default: {
+                const item: SceneTombstoneItemBlock = { ...fields, type: 'sceneTombstoneItem',
+                    extraValueData: present ? this.bytes() : EMPTY }
+                if (kind === BlockType.SceneTextItem) item.__wireType = kind
+                return item
             }
         }
-        widthData = {
-            legacy: legacyWidth,
-            ...(register ? { register } : {}),
-            extraData: reader.endSubblock(),
+    }
+
+    private text(base: BlockBase): RootTextBlock {
+        const blockId = this.id(), textItems: TextItem[] = []
+        for (let i = this.n(); i > 0; i--) {
+            const item: TextItem = { itemId: this.id(), leftId: this.id(), rightId: this.id(), deletedLength: this.n(), value: null }
+            if (this.n()) {
+                const value = textUtf8.decode(this.bytes())
+                item.value = this.n() ? this.n() : value
+                const bytes = this.bytes()
+                if (bytes.length) item.valueWire = { decoded: item.value, bytes }
+            }
+            textItems.push(item)
         }
-    }
-    const width = widthData ? effectiveRootTextWidth(legacyWidth, widthData.register?.value) : legacyWidth
-
-    const items = new CrdtSequence<string | number>(
-        textItems.map((t) => ({
-            itemId: t.itemId,
-            leftId: t.leftId,
-            rightId: t.rightId,
-            deletedLength: t.deletedLength,
-            value: t.value ?? '',
-        })),
-    )
-
-    return {
-        type: 'rootText', version, extraData: EMPTY, blockId,
-        text: { kind: 'text', items, styles, posX, posY, width },
-        textItems,
-        ...(widthData ? { widthData } : {}),
+        const styles: Text['styles'] = new Map()
+        for (let i = this.n(); i > 0; i--) {
+            const key = crdtIdKey(this.id()), timestamp = this.id(), value = this.n(), extra = this.bytes()
+            styles.set(key, extra.length ? { timestamp, value, extra } : { timestamp, value })
+        }
+        const posX = this.n(), posY = this.n(), legacy = this.n()
+        let widthData: RootTextBlock['widthData']
+        if (this.n()) {
+            widthData = { legacy, extraData: EMPTY }
+            if (this.n()) {
+                const timestamp = this.n() ? this.id() : null
+                const value = this.n() ? this.n() : null
+                widthData.register = {
+                    timestamp: timestamp ?? END_MARKER, value: value ?? 0,
+                    ...(timestamp === null ? { timestampMissing: true } : {}),
+                    ...(value === null ? { valueMissing: true } : {}),
+                    extraData: this.bytes(),
+                }
+            }
+            widthData.extraData = this.bytes()
+        }
+        const width = widthData ? effectiveRootTextWidth(legacy, widthData.register?.value) : legacy
+        const items = new CrdtSequence<string | number>(textItems.map(t => ({
+            itemId: t.itemId, leftId: t.leftId, rightId: t.rightId,
+            deletedLength: t.deletedLength, value: t.value ?? '',
+        })))
+        return { ...base, type: 'rootText', blockId, textItems, text: { kind: 'text', posX, posY, width, styles, items },
+            ...(widthData ? { widthData } : {}) }
     }
 }
 
-function assertEmpty(extra: Uint8Array, where: string): void {
-    if (extra.length > 0) throw new Error(`${where}: ${extra.length} unread bytes`)
+export interface LegacyPageOptions {
+    /** Stable author of this conversion. Save and reuse the converted page. */
+    authorUuid: string
+    /** Mapped source page dimensions, e.g. for PDF annotations. */
+    width?: number
+    height?: number
+    landscape?: boolean
 }
 
-// ============================================================
-// Writing
-// ============================================================
+/** Convert an untagged v3–5 page. The original data is never modified. */
+export function convertLegacyPage(data: ArrayBuffer | Uint8Array, options: LegacyPageOptions): Uint8Array {
+    const { authorUuid, landscape = false, width = landscape ? 1872 : 1404, height = landscape ? 1404 : 1872 } = options
+    const input = data instanceof Uint8Array ? data : new Uint8Array(data)
+    const uuid = canonicalAuthor(authorUuid).replace(/-/g, '')
+    const bytes = uuid.match(/../g)!.map(value => Number.parseInt(value, 16))
+    return transfer(input, bytes, api => api.convert(width, height, landscape)).data.slice()
+}
+
+export interface ReadOptions {
+    /** Required only when opening v3–5. An existing v6 migration is retained. */
+    legacy?: LegacyPageOptions
+    /** Reject an incomplete final frame, including a short header. */
+    strictFraming?: boolean | undefined
+    reader?: '3.26' | '3.29'
+}
+
+export function* readBlocks(data: ArrayBuffer | Uint8Array, { strictFraming = false, reader = '3.29', legacy }: ReadOptions = {}): Generator<RmBlock> {
+    let input = data instanceof Uint8Array ? data : new Uint8Array(data)
+    if (legacy) {
+        const version = transfer(input.subarray(0, HEADER_V6.length), [], api => api.version()).numbers[0]!
+        if (version >= 3 && version <= 5) input = convertLegacyPage(input, legacy)
+    }
+    const view = new View(transfer(input, [], api => api.decode(strictFraming, reader === '3.26')))
+    const blocks: RmBlock[] = []
+    // The WASM buffers are reusable scratch. Finish copying the model before
+    // yielding to arbitrary user code (which can recursively parse a page).
+    while (!view.done()) blocks.push(view.block())
+    const authors = sequenceAuthors(blocks)
+    for (const block of blocks) {
+        if (block.type === 'rootText') {
+            if (usesStoredTextOrder(block.textItems, authors)) {
+                block.storedTextOrder = true
+                block.text.items = storedTextSequence(block.textItems, authors)
+            } else {
+                block.text.items.authors = authors
+            }
+        }
+        yield block
+    }
+}
+
+const tags = {
+    migrationInfo: 0, sceneTree: 1, treeNode: 2, sceneGlyphItem: 3, sceneGroupItem: 4,
+    sceneLineItem: 5, rootText: 7, sceneTombstoneItem: 8, authorIds: 9, pageInfo: 10,
+    sceneInfo: 13, sceneImageInfo: 14, sceneImageItem: 15,
+} as const
+
+/** Collect object fields for one bulk call. No wire tags or sizes cross JS. */
+class Projection {
+    private values = new Float64Array(256)
+    private data = new Uint8Array(256)
+    private offset = 0
+    private count = 0
+
+    private reserve(n: number) {
+        if (this.count + n <= this.values.length) return
+        const next = new Float64Array(Math.max(this.values.length * 2, this.count + n))
+        next.set(this.values)
+        this.values = next
+    }
+    n(value: number | boolean) {
+        this.reserve(1)
+        this.values[this.count++] = +value
+    }
+    id({ part1, part2 }: CrdtId) { this.n(part1); this.n(part2) }
+    present(value: unknown) {
+        const yes = value != null
+        this.n(yes)
+        return yes
+    }
+    bytes(bytes: Uint8Array, fixed = false) {
+        if (!fixed) this.n(bytes.length)
+        if (!bytes.length) return
+        if (this.offset + bytes.length > this.data.length) {
+            const next = new Uint8Array(Math.max(this.data.length * 2, this.offset + bytes.length))
+            next.set(this.data)
+            this.data = next
+        }
+        this.data.set(bytes, this.offset)
+        this.offset += bytes.length
+    }
+    stamp<T>(field: LwwValue<T>, value: (v: T) => void) { this.id(field.timestamp); value(field.value) }
+    scalar(field: LwwValue<number | boolean>) { this.id(field.timestamp); this.n(field.value) }
+
+    block(block: RmBlock) {
+        const tag = block.type === 'raw' ? block.blockType
+            : block.type === 'sceneTombstoneItem' && block.__wireType != null ? block.__wireType : tags[block.type]
+        this.n(tag)
+        this.n(block.version.min)
+        this.n(block.version.current)
+        this.bytes(block.headerExtension ?? EMPTY)
+        this.n(block.type === 'raw')
+        this.body(block)
+        this.bytes(block.extraData)
+    }
+
+    private body(block: RmBlock) {
+        if ('itemId' in block) {
+            this.id(block.parentId)
+            this.id(block.itemId)
+            this.id(block.leftId)
+            this.id(block.rightId)
+            this.n(block.deletedLength)
+        }
+        switch (block.type) {
+            case 'raw':
+                this.bytes(block.data)
+                return
+            case 'authorIds':
+                this.n(block.authors.size)
+                for (const [slot, name] of block.authors) {
+                    this.bytes(uuidToBytesLE(name), true)
+                    this.n(slot)
+                }
+                return
+            case 'migrationInfo':
+                this.id(block.migrationId)
+                this.n(block.isDevice)
+                if (this.present(block.unknown)) this.n(block.unknown!)
+                return
+            case 'pageInfo':
+                this.n(block.loadsCount)
+                this.n(block.mergesCount)
+                this.n(block.textCharsCount)
+                this.n(block.textLinesCount)
+                if (this.present(block.typeFolioUseCount)) this.n(block.typeFolioUseCount!)
+                return
+            case 'sceneTree':
+                this.id(block.treeId)
+                this.id(block.nodeId)
+                this.n(block.isUpdate)
+                this.id(block.parentId)
+                return
+            case 'treeNode':
+                this.id(block.nodeId)
+                this.stamp(block.label, name => this.bytes(encoder.encode(name)))
+                this.scalar(block.visible)
+                if (this.present(block.anchorId)) {
+                    this.stamp(block.anchorId!, value => this.id(value))
+                    this.scalar(block.anchorType!)
+                    this.scalar(block.anchorThreshold!)
+                    this.scalar(block.anchorOriginX!)
+                }
+                return
+            case 'sceneInfo':
+                this.stamp(block.currentLayer, value => this.id(value))
+                if (this.present(block.backgroundVisible)) this.scalar(block.backgroundVisible!)
+                if (this.present(block.rootDocumentVisible)) this.scalar(block.rootDocumentVisible!)
+                if (this.present(block.paperSize)) {
+                    this.n(block.paperSize![0])
+                    this.n(block.paperSize![1])
+                }
+                return
+            case 'sceneImageInfo':
+                this.n(block.images.length)
+                for (const entry of block.images) {
+                    this.bytes(uuidToBytesLE(entry.uuid), true)
+                    this.stamp(entry.filename, name => this.bytes(encoder.encode(name)))
+                    this.stamp(entry.flags, flags => this.bytes(flags))
+                }
+                return
+            case 'sceneLineItem': {
+                const { line } = block
+                this.n(line !== null)
+                if (!line) return
+                this.n(line.tool)
+                this.n(line.color)
+                this.n(line.thicknessScale)
+                this.n(line.startingLength)
+                this.n(line.points.length)
+                this.reserve(line.points.length * 6)
+                const v = this.values
+                let i = this.count
+                for (const p of line.points) {
+                    v[i++] = p.x
+                    v[i++] = p.y
+                    v[i++] = p.speed
+                    v[i++] = p.width
+                    v[i++] = p.direction
+                    v[i++] = p.pressure
+                }
+                this.count = i
+                this.id(line.timestamp)
+                const moveId = line.moveId ?? (block.emptyMoveId ? END_MARKER : null)
+                if (this.present(moveId)) this.id(moveId!)
+                break
+            }
+            case 'sceneGroupItem':
+                if (!this.present(block.nodeId)) return
+                this.id(block.nodeId!)
+                break
+            case 'sceneGlyphItem': {
+                const { glyph } = block
+                this.n(glyph !== null)
+                if (!glyph) return
+                if (this.present(glyph.start)) this.n(glyph.start!)
+                const length = block.wireLength === undefined ? (glyph.start === null ? null : glyph.length) : block.wireLength
+                if (this.present(length)) this.n(length!)
+                this.n(glyph.color)
+                this.bytes(encoder.encode(glyph.text))
+                this.n(glyph.rectangles.length)
+                for (const r of glyph.rectangles) {
+                    this.n(r.x)
+                    this.n(r.y)
+                    this.n(r.w)
+                    this.n(r.h)
+                }
+                break
+            }
+            case 'sceneTombstoneItem':
+                this.n(block.extraValueData.length > 0)
+                if (!block.extraValueData.length) return
+                break
+            case 'sceneImageItem': {
+                const { image } = block
+                this.n(image !== null)
+                if (!image) return
+                this.stamp(image.uuid, uuid => this.bytes(uuid))
+                this.id(image.timestamp)
+                this.n(image.vertices.length)
+                for (const value of image.vertices) this.n(value)
+                this.n(image.indices.length)
+                for (const value of image.indices) this.n(value)
+                break
+            }
+            case 'rootText':
+                this.text(block)
+                return
+        }
+        this.bytes(block.extraValueData)
+    }
+
+    private text(block: RootTextBlock) {
+        this.id(block.blockId)
+        this.n(block.textItems.length)
+        for (const item of block.textItems) {
+            this.id(item.itemId)
+            this.id(item.leftId)
+            this.id(item.rightId)
+            this.n(item.deletedLength)
+            const { value, valueWire } = item
+            this.n(value !== null)
+            if (value === null) continue
+            this.bytes(typeof value === 'string' ? encoder.encode(value) : EMPTY)
+            this.n(typeof value === 'number')
+            if (typeof value === 'number') this.n(value)
+            this.bytes(valueWire?.decoded === value ? valueWire.bytes : EMPTY)
+        }
+        this.n(block.text.styles.size)
+        for (const [key, style] of block.text.styles) {
+            const [slot, clock] = key.split(':').map(Number)
+            this.n(slot!)
+            this.n(clock!)
+            this.scalar(style)
+            this.bytes(style.extra ?? EMPTY)
+        }
+        this.n(block.text.posX)
+        this.n(block.text.posY)
+        const data = block.widthData, register = data?.register
+        const width = data ? effectiveRootTextWidth(data.legacy, register?.value) : block.text.width
+        const edited = !Object.is(width, block.text.width)
+        this.n(edited || !data ? block.text.width : data.legacy)
+        this.n(!!data)
+        if (!data) return
+        this.n(!!register)
+        if (register) {
+            this.n(!register.timestampMissing)
+            if (!register.timestampMissing) this.id(register.timestamp)
+            this.n(!register.valueMissing)
+            if (!register.valueMissing) this.n(edited && register.value > 0 ? block.text.width : register.value)
+            this.bytes(register.extraData)
+        }
+        this.bytes(data.extraData)
+    }
+
+    finish() {
+        const values = this.values.subarray(0, this.count)
+        return transfer(this.data.subarray(0, this.offset), values, api => api.encode()).data.slice()
+    }
+}
 
 export function writeBlocks(blocks: Iterable<RmBlock>): Uint8Array {
-    const writer = new TaggedBlockWriter()
-    writer.writeHeader()
-    for (const block of blocks) writeBlock(writer, block)
-    return writer.getBytes()
+    const projection = new Projection()
+    for (const block of blocks) projection.block(block)
+    return projection.finish()
 }
 
 export function writeBlock(writer: TaggedBlockWriter, block: RmBlock): void {
-    const wireType = blockWireType(block)
-    writer.block(wireType, block.version.min, block.version.current, () => {
-        writeBlockBody(writer, block)
-        if (block.extraData.length > 0) writer.data.writeBytes(block.extraData)
-    })
+    writer.data.writeBytes(writeBlocks([block]).subarray(HEADER_V6.length))
 }
 
-function blockWireType(block: RmBlock): number {
-    switch (block.type) {
-        case 'authorIds':
-            return BlockType.AuthorIds
-        case 'migrationInfo':
-            return BlockType.MigrationInfo
-        case 'pageInfo':
-            return BlockType.PageInfo
-        case 'sceneTree':
-            return BlockType.SceneTree
-        case 'treeNode':
-            return BlockType.TreeNode
-        case 'sceneInfo':
-            return BlockType.SceneInfo
-        case 'sceneLineItem':
-            return BlockType.SceneLineItem
-        case 'sceneGroupItem':
-            return BlockType.SceneGroupItem
-        case 'sceneGlyphItem':
-            return BlockType.SceneGlyphItem
-        case 'sceneTombstoneItem':
-            return (block as unknown as { __wireType?: number }).__wireType ?? BlockType.SceneTombstoneItem
-        case 'rootText':
-            return BlockType.RootText
-        case 'sceneImageInfo':
-            return BlockType.SceneImageInfo
-        case 'sceneImageItem':
-            return BlockType.SceneImageItem
-        case 'raw':
-            return block.blockType
-    }
-}
-
-function writeBlockBody(writer: TaggedBlockWriter, block: RmBlock): void {
-    switch (block.type) {
-        case 'raw':
-            writer.data.writeBytes(block.data)
-            return
-        case 'authorIds': {
-            writer.data.writeVaruint(block.authors.size)
-            for (const [index, uuid] of block.authors) {
-                writer.subblock(0, () => {
-                    const bytes = uuidToBytesLE(uuid)
-                    writer.data.writeVaruint(bytes.length)
-                    writer.data.writeBytes(bytes)
-                    writer.data.writeUint16(index)
-                })
-            }
-            return
-        }
-        case 'migrationInfo': {
-            writer.writeId(1, block.migrationId)
-            writer.writeBool(2, block.isDevice)
-            if (block.unknown !== null) writer.writeBool(3, block.unknown)
-            return
-        }
-        case 'pageInfo': {
-            writer.writeInt(1, block.loadsCount)
-            writer.writeInt(2, block.mergesCount)
-            writer.writeInt(3, block.textCharsCount)
-            writer.writeInt(4, block.textLinesCount)
-            if (block.typeFolioUseCount !== null) writer.writeInt(5, block.typeFolioUseCount)
-            return
-        }
-        case 'sceneTree': {
-            writer.writeId(1, block.treeId)
-            writer.writeId(2, block.nodeId)
-            writer.writeBool(3, block.isUpdate)
-            writer.subblock(4, () => writer.writeId(1, block.parentId))
-            return
-        }
-        case 'treeNode': {
-            writer.writeId(1, block.nodeId)
-            writer.writeLwwString(2, block.label)
-            writer.writeLwwBool(3, block.visible)
-            if (block.anchorId) {
-                writer.writeLwwId(7, block.anchorId)
-                writer.writeLwwByte(8, block.anchorType!)
-                writer.writeLwwFloat(9, block.anchorThreshold!)
-                writer.writeLwwFloat(10, block.anchorOriginX!)
-            }
-            return
-        }
-        case 'sceneInfo': {
-            writer.writeLwwId(1, block.currentLayer)
-            if (block.backgroundVisible) writer.writeLwwBool(2, block.backgroundVisible)
-            if (block.rootDocumentVisible) writer.writeLwwBool(3, block.rootDocumentVisible)
-            if (block.paperSize) writer.writeIntPair(5, block.paperSize)
-            return
-        }
-        case 'sceneLineItem': {
-            writeItemCommon(writer, block)
-            if (block.line) {
-                const line = block.line
-                writer.subblock(6, () => {
-                    writer.data.writeUint8(3)
-                    writer.writeInt(1, line.tool)
-                    writer.writeInt(2, line.color)
-                    writer.writeDouble(3, line.thicknessScale)
-                    writer.writeFloat(4, line.startingLength)
-                    writer.subblock(5, () => {
-                        for (const p of line.points) writePoint(writer, p, block.version.current)
-                    })
-                    writer.writeId(6, line.timestamp)
-                    if (line.moveId !== null) writer.writeId(7, line.moveId)
-                    if (block.extraValueData.length > 0) writer.data.writeBytes(block.extraValueData)
-                })
-            }
-            return
-        }
-        case 'sceneGroupItem': {
-            writeItemCommon(writer, block)
-            if (block.nodeId !== null) {
-                const nodeId = block.nodeId
-                writer.subblock(6, () => {
-                    writer.data.writeUint8(2)
-                    writer.writeId(2, nodeId)
-                    if (block.extraValueData.length > 0) writer.data.writeBytes(block.extraValueData)
-                })
-            }
-            return
-        }
-        case 'sceneGlyphItem': {
-            writeItemCommon(writer, block)
-            if (block.glyph !== null) {
-                const glyph = block.glyph
-                writer.subblock(6, () => {
-                    writer.data.writeUint8(1)
-                    if (glyph.start !== null) {
-                        writer.writeInt(2, glyph.start)
-                        writer.writeInt(3, glyph.length)
-                    }
-                    writer.writeInt(4, glyph.color)
-                    writer.writeString(5, glyph.text)
-                    writer.subblock(6, () => {
-                        writer.data.writeVaruint(glyph.rectangles.length)
-                        for (const r of glyph.rectangles) {
-                            writer.data.writeFloat64(r.x)
-                            writer.data.writeFloat64(r.y)
-                            writer.data.writeFloat64(r.w)
-                            writer.data.writeFloat64(r.h)
-                        }
-                    })
-                    if (block.extraValueData.length > 0) writer.data.writeBytes(block.extraValueData)
-                })
-            }
-            return
-        }
-        case 'sceneTombstoneItem': {
-            writeItemCommon(writer, block)
-            if (block.extraValueData.length > 0) {
-                writer.subblock(6, () => {
-                    writer.data.writeBytes(block.extraValueData)
-                })
-            }
-            return
-        }
-        case 'sceneImageInfo': {
-            writer.subblock(1, () => {
-                writer.data.writeVaruint(block.images.length)
-                for (const img of block.images) {
-                    writer.subblock(0, () => {
-                        writer.data.writeBytes(uuidToBytesLE(img.uuid))
-                        writer.writeLwwString(1, img.filename)
-                        writer.writeLwwBytes(2, img.flags)
-                    })
-                }
-            })
-            return
-        }
-        case 'sceneImageItem': {
-            writeItemCommon(writer, block)
-            if (block.image) {
-                const image = block.image
-                writer.subblock(6, () => {
-                    writer.data.writeUint8(7)
-                    writer.writeLwwBytes(1, image.uuid)
-                    writer.writeId(2, image.timestamp)
-                    writer.subblock(3, () => {
-                        writer.data.writeVaruint(image.vertices.length)
-                        for (const v of image.vertices) writer.data.writeFloat32(v)
-                    })
-                    writer.subblock(4, () => {
-                        writer.data.writeVaruint(image.indices.length)
-                        for (const v of image.indices) writer.data.writeUint32(v)
-                    })
-                    if (block.extraValueData.length > 0) writer.data.writeBytes(block.extraValueData)
-                })
-            }
-            return
-        }
-        case 'rootText': {
-            writer.writeId(1, block.blockId)
-            writer.subblock(2, () => {
-                writer.subblock(1, () => {
-                    writer.subblock(1, () => {
-                        writer.data.writeVaruint(block.textItems.length)
-                        for (const item of block.textItems) {
-                            writer.subblock(0, () => {
-                                writer.writeId(2, item.itemId)
-                                writer.writeId(3, item.leftId)
-                                writer.writeId(4, item.rightId)
-                                writer.writeInt(5, item.deletedLength)
-                                if (item.valueWire && item.value === item.valueWire.decoded) {
-                                    writer.writeBytesSubblock(6, item.valueWire.bytes)
-                                } else if (item.value !== null) {
-                                    if (typeof item.value === 'number') {
-                                        writer.writeStringWithFormat(6, '', item.value)
-                                    } else {
-                                        writer.writeString(6, item.value)
-                                    }
-                                }
-                            })
-                        }
-                    })
-                })
-                writer.subblock(2, () => {
-                    writer.subblock(1, () => {
-                        const entries = [...block.text.styles.entries()]
-                        writer.data.writeVaruint(entries.length)
-                        for (const [key, style] of entries) {
-                            const [part1, part2] = key.split(':').map(Number)
-                            writer.data.writeCrdtId(crdtId(part1!, part2!))
-                            writer.writeId(1, style.timestamp)
-                            writer.subblock(2, () => {
-                                writer.data.writeUint8(17)
-                                writer.data.writeUint8(style.value)
-                                const extra = (style as { extra?: Uint8Array }).extra
-                                if (extra && extra.length > 0) writer.data.writeBytes(extra)
-                            })
-                        }
-                    })
-                })
-            })
-            writer.subblock(3, () => {
-                writer.data.writeFloat64(block.text.posX)
-                writer.data.writeFloat64(block.text.posY)
-            })
-            const widthData = block.widthData
-            const register = widthData?.register
-            const registeredWidth = register?.value ?? 0
-            const legacyWidth = widthData?.legacy ?? block.text.width
-            const decodedWidth = widthData ? effectiveRootTextWidth(legacyWidth, registeredWidth) : legacyWidth
-            const edited = !Object.is(block.text.width, decodedWidth)
-            writer.writeFloat(4, edited ? block.text.width : legacyWidth)
-            if (widthData) {
-                writer.subblock(5, () => {
-                    if (register) {
-                        writer.subblock(1, () => {
-                            if (!register.timestampMissing) writer.writeId(1, register.timestamp)
-                            if (!register.valueMissing) {
-                                writer.writeFloat(2, edited && registeredWidth > 0 ? block.text.width : register.value)
-                            }
-                            writer.data.writeBytes(register.extraData)
-                        })
-                    }
-                    writer.data.writeBytes(widthData.extraData)
-                })
-            }
-            return
-        }
-    }
-}
-
-function writeItemCommon(writer: TaggedBlockWriter, block: SceneItemBlockBase): void {
-    writer.writeId(1, block.parentId)
-    writer.writeId(2, block.itemId)
-    writer.writeId(3, block.leftId)
-    writer.writeId(4, block.rightId)
-    writer.writeInt(5, block.deletedLength)
-}
-
-// ============================================================
 // Convenience constructors / item adapters
 // ============================================================
 

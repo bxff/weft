@@ -5,6 +5,29 @@
 
 type Mutation = readonly [key: string, bytes: Uint8Array | null]
 export type StoragePair = readonly [Uint8Array | null, Uint8Array | null]
+type Visit = (suffix: string, record: Uint8Array, linked: Uint8Array | null) => void
+type Known = { prefix: string; includes(suffix: string, proof: Uint8Array): boolean }
+type VisitOptions = { known?: Known; compact?: boolean }
+type WriteOptions = { evict?: boolean }
+
+// The callback runs synchronously in a single read/write transaction. An
+// aborted transaction may be retried, so publish results only on resolution.
+type Change<T> = (values: readonly (Uint8Array | null)[]) => {
+    result: T
+    writes?: readonly Mutation[]
+    insert?: readonly (readonly [string, Uint8Array])[]
+    require?: readonly string[]
+}
+
+function plan<T>(change: Change<T>, values: (Uint8Array | null)[]) {
+    const { result, writes = [], insert = [], require = [] } = change(values)
+    const names = new Set<string>()
+    for (const [key] of [...writes, ...insert]) {
+        if (!key || names.has(key)) throw Error('Duplicate atomic write')
+        names.add(key)
+    }
+    return { result, writes, insert, require }
+}
 
 type Restore = () => Promise<void>
 type SaveCommit = {
@@ -34,6 +57,10 @@ export interface KeyValueStorage {
     set(key: string, value: Uint8Array): Promise<void>
     /** Read the matching values from one committed checkpoint. */
     getPair(first: string, second: string): Promise<StoragePair>
+    /** Scan one prefix and its corresponding records in a single snapshot.
+     * Optional compact proofs let the caller skip records it already holds. */
+    visit(prefix: string, linked: string | null, receive: Visit, options?: VisitOptions): Promise<void>
+    update<T>(keys: readonly string[], change: Change<T>, options?: WriteOptions): Promise<T>
     /** Compare both pointers before committing the new values and any related records. */
     commitSave?(commit: SaveCommit): Promise<SaveResult>
     setStrict?(key: string, value: Uint8Array): Promise<void>
@@ -43,6 +70,12 @@ export interface KeyValueStorage {
 
 export class MemoryStorage implements KeyValueStorage {
     private map = new Map<string, Uint8Array>()
+
+    /** Remove transient data between short-lived requests in a single turn. */
+    retain(keep: (key: string) => boolean, unless: (key: string) => boolean): void {
+        for (const key of this.map.keys()) if (unless(key)) return
+        for (const key of this.map.keys()) if (!keep(key)) this.map.delete(key)
+    }
 
     async get(key: string): Promise<Uint8Array | null> {
         const v = this.map.get(key)
@@ -56,6 +89,25 @@ export class MemoryStorage implements KeyValueStorage {
     }
     async getPair(first: string, second: string): Promise<StoragePair> {
         return [this.map.get(first)?.slice() ?? null, this.map.get(second)?.slice() ?? null]
+    }
+    async visit(prefix: string, linked: string | null, receive: Visit, { known }: VisitOptions = {}) {
+        for (const name of [...this.map.keys()].filter(key => key.startsWith(prefix)).sort()) {
+            const suffix = name.slice(prefix.length)
+            const proof = known && this.map.get(known.prefix + suffix)
+            if (proof && known!.includes(suffix, proof.slice())) continue
+            receive(suffix, this.map.get(name)!.slice(), linked ? this.map.get(linked + suffix)?.slice() ?? null : null)
+        }
+    }
+    async update<T>(keys: readonly string[], change: Change<T>): Promise<T> {
+        const { result, writes, insert, require } = plan(change, keys.map(key => this.map.get(key)?.slice() ?? null))
+        if (insert.some(([key]) => this.map.has(key))) throw new DOMException('Duplicate key', 'ConstraintError')
+        if (require.some(key => !this.map.has(key))) throw Error('Missing local object')
+        const copies = [...writes, ...insert].map(([key, value]) => [key, value?.slice()] as const)
+        for (const [key, value] of copies) {
+            if (value) this.map.set(key, value)
+            else this.map.delete(key)
+        }
+        return result
     }
     async commitSave(commit: SaveCommit): Promise<SaveResult> {
         validateSave(commit)
@@ -100,7 +152,7 @@ function keyRange(prefix: string) {
 }
 
 export class IdbStorage implements KeyValueStorage {
-    private opening?: Promise<IDBDatabase>
+    private opening: Promise<IDBDatabase> | undefined
 
     constructor(private readonly databaseName: string, private readonly disposable?: string) {}
 
@@ -148,12 +200,24 @@ export class IdbStorage implements KeyValueStorage {
     }
 
     private get db() {
-        return this.opening ??= new Promise<IDBDatabase>((resolve, reject) => {
+        if (this.opening) return this.opening
+        const opened = new Promise<IDBDatabase>((resolve, reject) => {
             const req = indexedDB.open(this.databaseName, 1)
             req.onupgradeneeded = () => req.result.createObjectStore(STORE)
-            req.onsuccess = () => resolve(req.result)
+            req.onblocked = () => reject(Error('Close other tabs and try again'))
+            req.onsuccess = () => {
+                const db = req.result
+                if (this.opening !== opened) return db.close()
+                db.onclose = db.onversionchange = () => {
+                    db.close()
+                    if (this.opening === opened) this.opening = undefined
+                }
+                resolve(db)
+            }
             req.onerror = () => reject(req.error)
         })
+        void opened.catch(() => { if (this.opening === opened) this.opening = undefined })
+        return this.opening = opened
     }
 
     private async transaction<T>(
@@ -249,6 +313,103 @@ export class IdbStorage implements KeyValueStorage {
             const secondRequest = store.get(second)
             return () => [this.readBytes(firstRequest.result), this.readBytes(secondRequest.result)]
         })
+    }
+    // Discovering an outbox and fetching its records in separate transactions
+    // lets an intervening acknowledgement and eviction remove their contents.
+    visit(prefix: string, linked: string | null, receive: Visit, { known, compact }: VisitOptions = {}) {
+        return this.transaction('readonly', (store, abort) => {
+            const request = store.getAllKeys(keyRange(prefix))
+            let names: string[]
+            const load = (index: number) => {
+                if (index >= names.length) return
+                const key = names[index]!
+                const suffix = key.slice(prefix.length)
+                const record = store.get(key)
+                const paired = linked ? store.get(linked + suffix) : null
+                const last = paired ?? record
+                last.onsuccess = () => {
+                    try {
+                        const bytes = this.readBytes(record.result)
+                        if (!bytes) throw Error('Invalid local record')
+                        receive(suffix, bytes, this.readBytes(paired?.result))
+                        load(index + 2)
+                    } catch (error) { abort(error) }
+                }
+            }
+            request.onsuccess = () => {
+                try {
+                    names = request.result.map(String).filter(key => key.startsWith(prefix))
+                    const start = () => { load(0); load(1) }
+                    if (!(known || compact && !linked) || !names.length) return start()
+                    // Check small proofs in batches. A checkpoint can cover
+                    // thousands of large records, with a hole at any position.
+                    const needed: string[] = []
+                    const check = (from: number) => {
+                        const batch = names.slice(from, from + 128)
+                        const suffixes = batch.map(key => key.slice(prefix.length))
+                        const base = known?.prefix ?? prefix
+                        const range = IDBKeyRange.bound(base + suffixes[0], base + suffixes.at(-1))
+                        const ids = known && store.getAllKeys(range, batch.length)
+                        const values = store.getAll(range, batch.length)
+                        values.onsuccess = () => {
+                            try {
+                                if (known && ids) {
+                                    // Compaction can leave extra proofs in the
+                                    // range. Read any unpaired body in full.
+                                    const proofs = new Map(ids.result.map((id, i) => [id, this.readBytes(values.result[i])]))
+                                    for (const [i, suffix] of suffixes.entries()) {
+                                        const proof = proofs.get(base + suffix)
+                                        if (!proof || !known.includes(suffix, proof)) needed.push(batch[i]!)
+                                    }
+                                } else {
+                                    for (const [i, suffix] of suffixes.entries()) {
+                                        const record = this.readBytes(values.result[i])
+                                        if (!record) throw Error('Invalid local record')
+                                        receive(suffix, record, null)
+                                    }
+                                }
+                                if (from + batch.length < names.length) return check(from + batch.length)
+                                names = needed
+                                start()
+                            } catch (error) { abort(error) }
+                        }
+                    }
+                    check(0)
+                } catch (error) { abort(error) }
+            }
+            return () => {}
+        })
+    }
+    update<T>(keys: readonly string[], change: Change<T>, { evict = true }: WriteOptions = {}): Promise<T> {
+        return this.transaction('readwrite', (store, abort) => {
+            const reads = keys.map(key => store.get(key))
+            let value: T
+            const apply = () => {
+                try {
+                    const { result, writes, insert, require } = plan(change, reads.map(read => {
+                        if (read.result === undefined) return null
+                        const bytes = this.readBytes(read.result)
+                        if (!bytes) throw Error('Invalid local record')
+                        return bytes
+                    }))
+                    for (const key of require) {
+                        const exists = store.getKey(key)
+                        exists.onsuccess = () => {
+                            if (exists.result === undefined) abort(Error('Missing local object'))
+                        }
+                    }
+                    for (const [key, bytes] of insert) store.add(storageValue(bytes), key)
+                    for (const [key, bytes] of writes) {
+                        if (bytes) store.put(storageValue(bytes), key)
+                        else store.delete(key)
+                    }
+                    value = result
+                } catch (cause) { abort(cause) }
+            }
+            if (reads.length) reads.at(-1)!.onsuccess = apply
+            else apply()
+            return () => value
+        }, true, evict)
     }
     async commitSave(commit: SaveCommit): Promise<SaveResult> {
         validateSave(commit)

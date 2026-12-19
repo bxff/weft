@@ -20,25 +20,26 @@ import {
     type Line,
     type Image,
     bytesToUuidLE,
+    imageMoveOrigin,
+    withImageMoveOrigin,
     type SceneImageItemBlock,
     type SceneLineItemBlock,
     type SceneGroupItemBlock,
+    type RmBlock,
+    tombstoneItem,
 } from '@weft/rm-format'
 import { tldrawColorToPenColor, type InkStroke } from '@weft/rm-ink/pure'
 import { RefResolver } from './refs'
+import { PaintEdit } from './paint-order'
 import { sameBytes } from './storage'
 import { compareVersion, currentObjectVersion, mergeBrowserOrder, mergeShapeOpacity } from './ops'
-import { itemRefKey, type ItemRef, type OpVersion, type OverlayDocument, type OverlayShape, type RenderedPart } from './types'
+import { itemRefKey, type ItemRef, type LayerRef, type OpVersion, type OverlayDocument, type OverlayShape, type PaintPosition, type RenderedPart } from './types'
+export type { LayerRef } from './types'
 
 export interface ProjectedPart {
     partKey: string
+    sourceLength?: number
     strokes: InkStroke[]
-}
-
-/** Stable cross-file layer address: author 0 (system) has no uuid. */
-export interface LayerRef {
-    authorUuid: string | null
-    clock: number
 }
 
 export function layerRefToId(doc: RmDocument, ref: LayerRef): CrdtId | null {
@@ -59,32 +60,50 @@ export function layerIdToRef(doc: RmDocument, id: CrdtId): LayerRef {
     return { authorUuid: uuid?.toLowerCase() ?? null, clock: id.part2 }
 }
 
+type CanvasPlacement = {
+    /** A transient browser ID joins a new pasted mark to its group in the same edit. */
+    editorId?: string
+    paint?: PaintPosition
+}
+
 export type LocalOp =
     | {
           type: 'upsert-shape'
           shape: Omit<OverlayShape, 'rendered' | 'state'>
+          /** The precise detached source approved in the preview. */
+          expectedDetached?: OverlayShape
           parts: ProjectedPart[]
+          paint?: PaintPosition
+          inkChildren?: { shapeId: string; index: string; item?: ItemRef }[]
+          inkTargets?: { shapeId: string; item?: ItemRef }[]
           /** Target layer; omitted = the document's default (first) layer. */
           layer?: LayerRef
+          /** Most recently created layer in this batch. Mutually exclusive with layer. */
+          onNewLayer?: true
+          /** Check packed samples in addition to the part hash. */
+          exactProjection?: true
       }
     | { type: 'set-opacity'; shapeId: string; opacity: number; version: OpVersion }
-    | { type: 'set-browser-index'; shapeId: string; from?: string; index: string; version: OpVersion }
+    | { type: 'set-browser-index'; shapeId: string; from?: string; index: string; version: OpVersion; paint?: PaintPosition }
     | { type: 'remove-shape'; shapeId: string; version: OpVersion }
     | {
           /** Detached resolution: forget the overlay shape but KEEP its
            *  surviving strokes on the page as plain ink. */
           type: 'release-shape'
           shapeId: string
+          expectedDetached?: OverlayShape
           version: OpVersion
       }
-    | { type: 'paste-ink'; source: Line; layer?: LayerRef; argb?: number | undefined }
-    | { type: 'restore-ink' | 'copy-ink'; item: ItemRef; source: Line | Image; argb?: number | undefined }
+    | ({ type: 'paste-ink'; source: Line; onNewLayer?: true; layer?: LayerRef; argb?: number | undefined } & CanvasPlacement)
+    | ({ type: 'restore-ink' | 'copy-ink'; item: ItemRef; source: Line | Image; argb?: number | undefined } & CanvasPlacement)
+    | ({ type: 'set-ink-index'; item: ItemRef; paint: PaintPosition } & CanvasPlacement)
     | { type: 'remove-ink'; items: ItemRef[] }
     | {
           /** Native move: offset original samples for a translation, or use
            * baked points for a general transform. Both use native page units. */
           type: 'transform-ink'
-          items: { ref: ItemRef; points: Point[]; translation?: { x: number; y: number } }[]
+          exactTranslation?: true
+          items: ({ ref: ItemRef; points: Point[]; translation?: { x: number; y: number } } & CanvasPlacement)[]
       }
     | { type: 'create-layer'; label: string }
     | { type: 'set-layer-visible'; layer: LayerRef; visible: boolean }
@@ -100,7 +119,7 @@ export type LocalOp =
           /** Target layer; omitted = the document's default (first) layer. */
           layer?: LayerRef
       }
-    | {
+    | (CanvasPlacement & {
           /** Move/resize an embedded image: tombstone + re-append with new
            *  placement — the device-native move pattern (xochitl does the
            *  same; in-place value mutation of a CRDT item is not). */
@@ -108,7 +127,7 @@ export type LocalOp =
           item: ItemRef
           /** 4 corners x (x, y, u, v), ink units. */
           vertices: number[]
-      }
+      })
     | {
           type: 'edit-root-text'
           /** Create the column first (pages with no text; device defaults). */
@@ -125,12 +144,14 @@ export type LocalOp =
 
 export type ImageMoveOp = Extract<LocalOp, { type: 'move-image' }>
 export type NativePlacement = Extract<LocalOp, { type: 'restore-ink' | 'copy-ink' }>
-export type NativeReplacement = ImageMoveOp | NativePlacement | Extract<LocalOp, { type: 'paste-ink' }>
+export type NativeReplacement = ImageMoveOp | NativePlacement | Extract<LocalOp, { type: 'paste-ink' | 'set-ink-index' }>
 
 export interface ApplyOptions {
     authorUuid: string
     /** On a fork the canvas planned new IDs for its previous writer. */
     plannedAuthor?: string
+    /** Highest native clock already reserved for this writer and page lifetime. */
+    clockFloor?: number
     pen?: Pen | undefined
 }
 
@@ -156,9 +177,12 @@ export function sameEditInputs(before: Inputs, after: Inputs, ops: LocalOp[]) {
         if ('shapeId' in op) ids.add(op.shapeId)
         if (op.type === 'upsert-shape') {
             ids.add(op.shape.shapeId)
+            if (op.shape.parentId || op.inkChildren?.length || op.inkTargets?.length) return false
             const links = (op.shape.props as { weftArrowLinks?: { toId: string }[] })?.weftArrowLinks
             if (op.shape.kind === 'arrow' && Array.isArray(links)) for (const link of links) ids.add(link.toId)
         }
+        if ('item' in op) items.add(itemRefKey(op.item))
+        if ('paint' in op && op.paint?.before) items.add(itemRefKey(op.paint.before))
         if (op.type === 'remove-ink') for (const item of op.items) items.add(itemRefKey(item))
         if (op.type === 'transform-ink') for (const item of op.items) items.add(itemRefKey(item.ref))
     }
@@ -222,7 +246,48 @@ function writeInkColor(block: SceneLineItemBlock, argb?: number) {
     block.extraValueData = data.getBytes()
 }
 
+function requireImageQuad(vertices: number[]) {
+    if (vertices.length !== 16 || vertices.some(n => !Number.isFinite(Math.fround(n)))) {
+        throw Error('Invalid image placement')
+    }
+}
+
 type PaintItem = SceneLineItemBlock | SceneImageItemBlock
+
+/** Build the lookup only for gestures that touch existing items. Native
+ * drags and glyph edits can each operate on thousands of line records. */
+class EditItems {
+    private byId?: Map<string, Extract<RmBlock, { itemId: CrdtId }>[]>
+    constructor(private readonly doc: RmDocument) {}
+
+    added(block: RmBlock) {
+        if (!this.byId || !('itemId' in block)) return
+        const key = crdtIdKey(block.itemId)
+        const matches = this.byId.get(key)
+        if (matches) matches.push(block)
+        else this.byId.set(key, [block])
+    }
+
+    get(id: CrdtId) {
+        if (!this.byId) {
+            this.byId = new Map()
+            for (const block of this.doc.blocks) this.added(block)
+        }
+        return this.byId.get(crdtIdKey(id)) ?? []
+    }
+
+    line(id: CrdtId) {
+        return this.get(id).find(block => block.type === 'sceneLineItem')
+    }
+
+    erase(id: CrdtId) {
+        for (const block of this.get(id)) {
+            if (block.type === 'sceneLineItem' || block.type === 'sceneImageItem' || block.type === 'sceneGlyphItem') {
+                tombstoneItem(block)
+            }
+        }
+    }
+}
 
 // Give each placement its own gap next to its tombstone.
 // Adjacent strokes can then move independently, even if a tablet rewrites
@@ -258,12 +323,38 @@ function paintOrder(doc: RmDocument) {
         if (order.length < 2) return
         const linked = (a: Origin, b: Origin) => crdtIdEquals(b.leftId, a.itemId) || crdtIdEquals(a.rightId, b.itemId)
         const run = order.filter(b => !b || b.deletedLength <= 1)
-        const chain = run.every((b, i) => b && b.type !== 'sceneGroupItem' && (!i || linked(run[i - 1]!, b)))
+        // Concurrent copies in the same gap name its two bounds, not one
+        // another. Require all named bounds around this pair in this
+        // layer, a known start and no compact erasures.
+        const first = order[0]
+        const anchored = run.length === order.length && first && isEndMarker(first.leftId)
+        let bounds: Map<string, number> | undefined
+        let writers: Map<number, string> | undefined
+        const siblings = (a: Origin, b: Origin, i: number) => {
+            if (!anchored || !crdtIdEquals(a.leftId, b.leftId) || !crdtIdEquals(a.rightId, b.rightId)) return false
+            // On an empty layer both origins are zero. Only accept a
+            // tied initial clock from two distinct registered writers.
+            if (isEndMarker(a.leftId) && isEndMarker(a.rightId)) {
+                if (a.itemId.part2 !== b.itemId.part2) return false
+                writers ??= doc.authorTable()
+                const x = writers.get(a.itemId.part1)
+                const y = writers.get(b.itemId.part1)
+                return x !== undefined && y !== undefined && x !== y
+            }
+            if (!bounds) {
+                bounds = new Map()
+                for (const [j, item] of run.entries()) if (item) bounds.set(crdtIdKey(item.itemId), j)
+            }
+            const left = isEndMarker(a.leftId) ? -1 : bounds.get(crdtIdKey(a.leftId))
+            const right = isEndMarker(a.rightId) ? run.length : bounds.get(crdtIdKey(a.rightId))
+            return left !== undefined && right !== undefined && left < i - 1 && right > i
+        }
+        const chain = run.every((b, i) => b && b.type !== 'sceneGroupItem' &&
+            (!i || linked(run[i - 1]!, b) || siblings(run[i - 1]!, b, i)))
         // An unknown first gap (for example a compact erase) cannot
         // prove a predecessor. Use the successor for the entire layer
         // so two adjacent moves never claim the same gap.
-        const first = order[0]
-        const forced = chain && run.length === order.length && first && isEndMarker(first.leftId)
+        const forced = chain && anchored
         if (forced) slots.set(crdtIdKey(first.itemId), null)
         else {
             after.add(crdtIdKey(parentId))
@@ -277,8 +368,10 @@ function paintOrder(doc: RmDocument) {
             const left = positions[i - 1]
             let right = positions[i]
             if (!right?.deletedLength) next = right
-            if (left && next && linked(left, next)) right = next
-            if (!left || !right || left.type === 'sceneGroupItem' || left.deletedLength > 1 || !linked(left, right)) continue
+            // When inserting before each tombstone, keep its immediate predecessor.
+            // A new copy can sit between two records that still link to each other.
+            if (!forced && left && next && linked(left, next)) right = next
+            if (!left || !right || left.type === 'sceneGroupItem' || left.deletedLength > 1 || (!forced && !linked(left, right))) continue
             const to = crdtIdKey(right.itemId)
             const from = crdtIdKey(left.itemId)
             // Writer sorting can move a bounded placement away from the
@@ -326,14 +419,41 @@ function applyLocalOps(
     appendFresh?: (lines: Line[]) => SceneLineItemBlock[],
 ): ApplyResult {
     const result: ApplyResult = {}
+    let newLayer: CrdtId | undefined
+    const paint = new PaintEdit()
+    const items = new EditItems(doc)
+    const children = new Map<string, NonNullable<Extract<LocalOp, { type: 'upsert-shape' }>['inkChildren']>>()
+    const targets = new Map<string, NonNullable<Extract<LocalOp, { type: 'upsert-shape' }>['inkTargets']>>()
+    // A pending edit can reach a different page after the journal rebases.
+    // Only explicit approval of this exact source may replace detached ink.
+    const approved = (existing: OverlayShape | undefined, expected?: OverlayShape) => expected
+        ? expected.state === 'detached' && JSON.stringify(expected) === JSON.stringify(existing)
+        : existing?.state !== 'detached'
     let groups: Set<string> | undefined
-    // The fork starts on the same page, so clocks are unchanged. Rebind
-    // only references minted within this batch. Keep all older authors.
-    const high = opts.plannedAuthor ? doc.maxClock() : Infinity
-    const planned = opts.plannedAuthor && [...doc.authorTable()].find(([, name]) => name === opts.plannedAuthor)?.[0]
-    const resolve = <T extends LayerRef>(ref: T) =>
-        ref.clock > high && ref.authorUuid === opts.plannedAuthor ? { ...ref, authorUuid: opts.authorUuid } : ref
-    const upsert = (shape: OverlayShape, existing: OverlayShape | undefined) => {
+    // A provisional edit can reference IDs minted earlier in this batch.
+    // Concurrent reservations move the entire allocation, including implicit
+    // character clocks. Older references keep their original identities.
+    const plannedAuthor = (opts.plannedAuthor ?? opts.authorUuid).toLowerCase()
+    const high = opts.plannedAuthor || opts.clockFloor ? doc.maxClock() : Infinity
+    const offset = Math.max(0, (opts.clockFloor ?? 0) - high)
+    if (opts.clockFloor !== undefined) doc.reserveThrough(opts.clockFloor)
+    // A new author has no slot on the starting page. Determine the slot
+    // used by the provisional layout without adding that author to the file.
+    const plannedSlot = Number.isFinite(high) && ops.some(op => op.type === 'edit-root-text')
+        ? doc.forkForInkEdits().resolveAuthor(plannedAuthor) : undefined
+    const resolve = <T extends LayerRef>(ref: T) => ref.clock > high && ref.authorUuid?.toLowerCase() === plannedAuthor
+        ? { ...ref, authorUuid: opts.authorUuid, clock: ref.clock + offset } : ref
+    const position = (value: PaintPosition | undefined) =>
+        value?.before ? { ...value, before: resolve(value.before) } : value
+    const bind = (op: InkTransform | NativeReplacement, block: PaintItem) => {
+        result.nativeIds ??= new Map()
+        const ref = { authorUuid: opts.authorUuid.toLowerCase(), clock: block.itemId.part2 }
+        result.nativeIds.set(op, ref)
+        items.added(block)
+        if (op.paint) paint.arranged(block, position(op.paint)!, true)
+    }
+    const upsert = (shape: OverlayShape, existing: OverlayShape | undefined, blocks: SceneLineItemBlock[] = [], at?: PaintPosition) => {
+        paint.projected(shape, existing, blocks, position(at))
         if (existing) overlay.shapes = overlay.shapes.map(current => current === existing ? shape : current)
         else overlay.shapes.push(shape)
     }
@@ -347,32 +467,48 @@ function applyLocalOps(
                 const deleted = overlay.tombstones?.[op.shapeId]
                 const next = op.type === 'set-opacity'
                     ? mergeShapeOpacity(existing, { kind: existing.kind, opacity: op.opacity, version: op.version }, deleted)
-                    : mergeBrowserOrder(existing, { browserIndex: op.index, version: op.version }, deleted)
-                if (next !== existing) upsert(next, existing)
+                    : mergeBrowserOrder(existing, { ...existing, browserIndex: op.index, browserIndexVersion: op.version }, deleted)
+                if (next !== existing) upsert(next, existing, [], op.type === 'set-browser-index' ? op.paint : undefined)
                 break
             }
             case 'upsert-shape': {
                 const currentVersion = currentObjectVersion(overlay, op.shape.shapeId)
                 const existing = overlay.shapes.find((s) => s.shapeId === op.shape.shapeId)
+                if (!approved(existing, op.expectedDetached)) break
                 const deletedAt = overlay.tombstones?.[op.shape.shapeId]
                 if (currentVersion !== null && compareVersion(op.shape.version, currentVersion) <= 0) {
                     if (existing) {
                         const ordered = op.shape.browserIndexVersion ? mergeBrowserOrder(existing, op.shape, deletedAt) : existing
                         const next = mergeShapeOpacity(ordered, op.shape, deletedAt)
-                        if (next !== existing) upsert(next, existing)
+                        if (next !== existing) upsert(next, existing, [], ordered !== existing ? op.paint : undefined)
                     }
                     break
                 }
+                if (op.onNewLayer && (!newLayer || op.layer)) throw Error('Expected a layer created in this batch')
+                const layer = op.onNewLayer ? layerIdToRef(doc, newLayer!) : op.layer ? resolve(op.layer) : existing?.layer
+                // A peer can retire the selected layer before a *new* pen
+                // mark lands. Keep it reachable on the current default and
+                // persist that placement. Never relocate an existing object.
+                const target = layer && (layerRefToId(doc, layer) ?? (!existing ? doc.defaultLayerId() : null))
+                const parentId = target ?? undefined
+                if (layer && !parentId) throw Error('The selected layer is no longer available')
+                const placed = target ? { ...op.shape, layer: layerIdToRef(doc, target) } : op.shape
+                const projection = (next: OverlayShape, blocks: SceneLineItemBlock[] = []) =>
+                    upsert(next, existing, blocks, op.shape.browserIndexVersion && op.shape.browserIndex !== next.browserIndex
+                        ? undefined : op.paint)
+                if (op.inkChildren && op.shape.kind === 'group') children.set(op.shape.shapeId, op.inkChildren)
+                if (op.inkTargets && op.shape.kind === 'arrow') targets.set(op.shape.shapeId, op.inkTargets)
                 // A second projection would duplicate the ink. A detached
                 // shape is being reattached and needs new native lines.
                 if (
                     existing &&
+                    (!op.layer || (existing.layer?.authorUuid === layer?.authorUuid && existing.layer?.clock === layer?.clock)) &&
                     existing.state !== 'detached' &&
-                    op.shape.renderRevision !== '' &&
+                    !op.exactProjection && !op.onNewLayer && op.shape.renderRevision !== '' &&
                     existing.renderRevision === op.shape.renderRevision
                 ) {
                     // Opacity affects the browser only. Keep the accepted native refs.
-                    const edited = mergeShapeOpacity({ ...op.shape, rendered: existing.rendered, state: 'live' }, existing, deletedAt)
+                    const edited = mergeShapeOpacity({ ...placed, rendered: existing.rendered, state: 'live' }, existing, deletedAt)
                     const opacityWritten = edited.opacity !== undefined && (existing.opacity === undefined ||
                         compareVersion(edited.opacityVersion ?? edited.version, existing.opacityVersion ?? existing.version) > 0)
                     // A later edit can return to this projection on another branch.
@@ -380,14 +516,13 @@ function applyLocalOps(
                     // from the same writer can remain a no-op.
                     if (edited.propsVersion || edited.poseVersion || opacityWritten ||
                         edited.coordinateSpace !== existing.coordinateSpace || edited.version.actor !== existing.version.actor) {
-                        upsert(mergeBrowserOrder(edited, existing, deletedAt), existing)
+                        projection(mergeBrowserOrder(edited, existing, deletedAt))
                     } else {
                         const next = mergeBrowserOrder(existing, op.shape, deletedAt)
-                        if (next !== existing && next.browserIndex !== existing.browserIndex) upsert(next, existing)
+                        if (next !== existing && next.browserIndex !== existing.browserIndex) projection(next)
                     }
                     break
                 }
-                const parentId = op.layer ? (layerRefToId(doc, resolve(op.layer)) ?? undefined) : undefined
                 // PER-PART incremental re-mint: a part
                 // whose contentHash is unchanged REUSES its already-minted
                 // strokes — no tombstone, no re-add — so a one-character text
@@ -402,19 +537,20 @@ function applyLocalOps(
                 const reused = new Map<string, RenderedPart>()
                 if (existing && existing.state !== 'detached') {
                     const resolver = new RefResolver(doc)
-                    const incomingHash = new Map(
-                        op.parts.map((p) => [p.partKey, hashStrokes(p.strokes)]),
-                    )
+                    const incoming = new Map(op.parts.map(p => [p.partKey, p]))
                     const targetParent = parentId ?? doc.defaultLayerId()
                     for (const part of existing.rendered) {
                         if (part.contentHash === undefined) continue
-                        if (incomingHash.get(part.partKey) !== part.contentHash) continue
+                        const next = incoming.get(part.partKey)
+                        if (!next || next.sourceLength !== part.sourceLength || next.strokes.length !== part.items.length) continue
+                        if (hashStrokes(next.strokes, opts.pen) !== part.contentHash) continue
                         let allLive = part.items.length > 0
                         let sameLayer = true
-                        for (const ref of part.items) {
+                        for (const [i, ref] of part.items.entries()) {
                             const id = resolver.toId(ref)
-                            const block = id ? doc.findLineItem(id) : null
-                            if (!block || block.deletedLength > 0) {
+                            const block = id ? items.line(id) : null
+                            if (!block || !block.line || block.deletedLength > 0 ||
+                                (op.exactProjection && !matchesProjectedStroke(block.line, next.strokes[i]!, opts.pen))) {
                                 allLive = false
                                 break
                             }
@@ -449,8 +585,8 @@ function applyLocalOps(
                 const freshParts = op.parts.filter((p) => !reused.has(p.partKey))
                 // 2dp coords at the MINT: the float64 repr of projected
                 // points carries ~17 digits of noise per axis (~100B/point on
-                // the wire). 0.01 ink units is ~3µm on device; hashStrokes
-                // quantizes at 0.1, so part-reuse hashes are unaffected.
+                // the wire). 0.01 ink units is ~3µm on device. hashStrokes
+                // uses exactly the same rounding before the float32 store.
                 // Rounding is safe ONLY here, where the rounded value becomes
                 // the item's canonical origin everywhere (2dp survives the
                 // float32 store round-trip bit-exactly).
@@ -479,6 +615,7 @@ function applyLocalOps(
                 const blocks = appendFresh ? appendFresh(lines) : doc.appendLines(lines, {
                     authorUuid: opts.authorUuid, ...(parentId ? { parentId } : {}),
                 })
+                for (const block of blocks) items.added(block)
                 const resolver = new RefResolver(doc) // author table stable post-append
                 if (existing) {
                     // Native Undo can free a clock still named by the old overlay.
@@ -487,7 +624,7 @@ function applyLocalOps(
                         if (reused.has(part.partKey)) continue
                         for (const ref of part.items) {
                             const id = resolver.toId(ref)
-                            if (id && id.part2 < firstNew) doc.tombstone(id)
+                            if (id && id.part2 < firstNew) items.erase(id)
                         }
                     }
                 }
@@ -501,26 +638,28 @@ function applyLocalOps(
                     }
                     freshRendered.set(part.partKey, {
                         partKey: part.partKey,
+                        ...(part.sourceLength !== undefined && { sourceLength: part.sourceLength }),
                         items,
-                        contentHash: hashStrokes(part.strokes),
+                        contentHash: hashStrokes(part.strokes, opts.pen),
                     })
                 }
                 // rendered follows op.parts order; reused parts carry their refs
                 const rendered: RenderedPart[] = op.parts.map(
                     (p) => reused.get(p.partKey) ?? freshRendered.get(p.partKey)!,
                 )
-                const next = mergeBrowserOrder(mergeShapeOpacity({ ...op.shape, rendered, state: 'live' }, existing, deletedAt), existing, deletedAt)
-                upsert(next, existing)
+                const next = mergeBrowserOrder(mergeShapeOpacity({ ...placed, rendered, state: 'live' }, existing, deletedAt), existing, deletedAt)
+                projection(next, blocks)
                 break
             }
             case 'remove-shape':
             case 'release-shape': {
                 const { shapeId, version } = op
+                const existing = overlay.shapes.find(s => s.shapeId === shapeId)
+                if (!approved(existing, op.type === 'release-shape' ? op.expectedDetached : undefined)) break
                 const previous = overlay.tombstones?.[shapeId]
                 if (previous && compareVersion(version, previous) <= 0) break
                 overlay.tombstones ??= {}
                 overlay.tombstones[shapeId] = version
-                const existing = overlay.shapes.find(s => s.shapeId === shapeId)
                 if (!existing) break
                 if (compareVersion(version, existing.version) < 0) {
                     // A late deletion ends the previous lifetime. Keep a
@@ -534,7 +673,7 @@ function applyLocalOps(
                     for (const part of existing.rendered) {
                         for (const ref of part.items) {
                             const id = resolver.toId(ref)
-                            if (id) doc.tombstone(id)
+                            if (id) items.erase(id)
                         }
                     }
                 }
@@ -542,6 +681,9 @@ function applyLocalOps(
                 break
             }
             case 'insert-image': {
+                requireImageQuad(op.vertices)
+                const parentId = op.layer && layerRefToId(doc, resolve(op.layer))
+                if (op.layer && !parentId) throw Error('The selected layer is no longer available')
                 let info = doc.blocks.find(b => b.type === 'sceneImageInfo')
                 const registered = info?.images.some(img => img.uuid === op.assetUuid)
                 const first = doc.nextId(opts.authorUuid, registered ? 1 : 2)
@@ -560,7 +702,7 @@ function applyLocalOps(
                     })
                 }
                 const placement = registered ? first : crdtId(first.part1, first.part2 + 1)
-                doc.appendImage(
+                items.added(doc.appendImage(
                     {
                         kind: 'image',
                         uuid: lww(placement, uuidToBytesLE(op.assetUuid)),
@@ -569,32 +711,39 @@ function applyLocalOps(
                         indices: [0, 1, 2, 2, 3, 0],
                         filename: op.filename,
                     },
-                    (() => {
-                        const parentId = op.layer ? layerRefToId(doc, resolve(op.layer)) : null
-                        return { authorUuid: opts.authorUuid, ...(parentId ? { parentId } : {}) }
-                    })(),
-                )
+                    { authorUuid: opts.authorUuid, ...(parentId && { parentId }) },
+                ))
                 break
             }
             case 'paste-ink': {
-                const parentId = op.layer && layerRefToId(doc, resolve(op.layer))
-                if (op.layer && !parentId) break
-                const line = doc.appendLine(op.source, { authorUuid: opts.authorUuid, ...(parentId && { parentId }) })
+                if (op.onNewLayer && (!newLayer || op.layer)) throw Error('Expected a layer created in this batch')
+                const parentId = op.onNewLayer ? newLayer : op.layer && layerRefToId(doc, resolve(op.layer))
+                if (op.layer && !parentId) throw Error('The selected layer is no longer available')
+                const line = doc.appendLine({ ...op.source, moveId: null }, { authorUuid: opts.authorUuid, ...(parentId && { parentId }) })
                 writeInkColor(line, op.argb)
-                result.nativeIds ??= new Map()
-                result.nativeIds.set(op, { authorUuid: opts.authorUuid, clock: line.itemId.part2 })
+                bind(op, line)
                 break
             }
+            case 'set-ink-index':
             case 'copy-ink':
             case 'restore-ink':
             case 'move-image': {
                 const resolver = new RefResolver(doc)
-                const authorUuid = resolve(op.item).authorUuid.toLowerCase()
-                const matches = doc.blocks.filter(block =>
-                    'itemId' in block && block.itemId?.part2 === op.item.clock &&
-                    resolver.toRef(block.itemId)?.authorUuid === authorUuid,
-                )
+                const item = resolve(op.item)
+                const id = resolver.toId(item)
+                const matches = id ? items.get(id) : []
                 const [block] = matches
+                if (op.type === 'set-ink-index') {
+                    if (matches.length !== 1 || !block || !('deletedLength' in block) || block.deletedLength ||
+                        !(block.type === 'sceneImageItem' && block.image || block.type === 'sceneLineItem' && block.line) ||
+                        overlay.shapes.some(shape => shape.rendered.some(part =>
+                            part.items.some(ref => itemRefKey(ref) === itemRefKey(item))))) break
+                    paint.arranged(block, position(op.paint)!, false, ref => {
+                        result.nativeIds ??= new Map()
+                        result.nativeIds.set(op, ref)
+                    })
+                    break
+                }
                 if (op.type !== 'move-image') {
                     // Duplicate and Undo create independent placements in the
                     // original layer. Neither changes the previous item.
@@ -611,27 +760,35 @@ function applyLocalOps(
                     const restored = source.kind === 'line' ? doc.appendLine({ ...source, moveId: null }, owner)
                         : doc.appendImage(source, owner)
                     if (restored.type === 'sceneLineItem') writeInkColor(restored, op.argb)
-                    if (op.type === 'restore-ink') paintOrder(doc)(block, restored)
-                    result.nativeIds ??= new Map()
-                    result.nativeIds.set(op, { authorUuid: opts.authorUuid, clock: restored.itemId.part2 })
+                    if (op.type === 'restore-ink' && !op.paint) paintOrder(doc)(block, restored)
+                    bind(op, restored)
                     break
                 }
                 if (matches.length !== 1 || block?.type !== 'sceneImageItem' || block.deletedLength || !block.image) break
+                requireImageQuad(op.vertices)
                 const image = block.image
+                // A move competes with all other drags of the first placement.
+                // A copy of the same photo has its own placement and no link.
+                const origin = imageMoveOrigin(block.extraValueData) ?? block.itemId
+                const extra = withImageMoveOrigin(block.extraValueData, origin)
                 const moved = doc.appendImage(
                     { ...image, vertices: [...op.vertices] },
                     { authorUuid: opts.authorUuid, parentId: block.parentId },
                 )
-                doc.tombstone(block.itemId)
-                paintOrder(doc)(block, moved)
-                result.nativeIds ??= new Map()
-                result.nativeIds.set(op, { authorUuid: opts.authorUuid, clock: moved.itemId.part2 })
+                moved.version = block.version
+                moved.extraData = block.extraData
+                moved.extraValueData = extra
+                tombstoneItem(block)
+                if (!op.paint) paintOrder(doc)(block, moved)
+                bind(op, moved)
                 break
             }
             case 'edit-root-text': {
                 const parseKey = (key: string): CrdtId => {
                     const [a, b] = key.split(':').map(Number)
-                    return crdtId(b! > high && a === planned ? doc.resolveAuthor(opts.authorUuid) : a!, b!)
+                    return b! > high && a === plannedSlot
+                        ? crdtId(doc.resolveAuthor(opts.authorUuid), b! + offset)
+                        : crdtId(a!, b!)
                 }
                 // Resolve every input against the starting view, before any
                 // writes. Internally chained format codes mint their own ids.
@@ -665,7 +822,7 @@ function applyLocalOps(
                 break
             }
             case 'create-layer': {
-                doc.createLayer(op.label, { authorUuid: opts.authorUuid })
+                newLayer = doc.createLayer(op.label, { authorUuid: opts.authorUuid })
                 break
             }
             case 'set-layer-visible': {
@@ -677,7 +834,7 @@ function applyLocalOps(
                 const resolver = new RefResolver(doc)
                 for (const ref of op.items) {
                     const id = resolver.toId(resolve(ref))
-                    if (id) doc.tombstone(id)
+                    if (id) items.erase(id)
                 }
                 break
             }
@@ -696,10 +853,10 @@ function applyLocalOps(
                         for (const it of move.items) {
                             const id = sourceRefs.toId(resolve(it.ref))
                             if (!id) continue
-                            const block = doc.findLineItem(id)
+                            const block = items.line(id)
                             if (!block || block.deletedLength > 0 || !block.line) continue
-                            const translation = block.version.min === 0 && block.version.current === 2 &&
-                                block.extraData.length === 0 && block.extraValueData.length === 0 ? it.translation : undefined
+                            const translation = block.version.current === 2 && !block.extraData.length &&
+                                (move.exactTranslation || block.version.min === 0 && !block.extraValueData.length) ? it.translation : undefined
                             const points = translation
                                 ? block.line.points.map((point) => ({
                                     ...point,
@@ -711,13 +868,14 @@ function applyLocalOps(
                                     x: Math.round(point.x * 100) / 100,
                                     y: Math.round(point.y * 100) / 100,
                                 }))
-                            const line = { ...block.line, points, moveId: id }
+                            const line = { ...block.line, points, moveId: block.line.moveId ?? id }
                             const moved = append(line, block.parentId)
+                            moved.version = block.version
+                            moved.extraData = block.extraData
                             moved.extraValueData = block.extraValueData
-                            doc.tombstone(id)
-                            place(block, moved)
-                            result.nativeIds ??= new Map()
-                            result.nativeIds.set(it, { authorUuid: opts.authorUuid, clock: moved.itemId.part2 })
+                            items.erase(id)
+                            if (!it.paint) place(block, moved)
+                            bind(it, moved)
                             if (!registered) {
                                 registered = true
                                 resolver = new RefResolver(doc)
@@ -733,27 +891,73 @@ function applyLocalOps(
             }
         }
     }
+    paint.apply(doc, overlay, opts.authorUuid)
+    if (children.size || targets.size || result.nativeIds?.size) {
+        const byId = new Map<string, ItemRef>()
+        for (const [op, ref] of result.nativeIds ?? []) if (op.editorId) byId.set(op.editorId, ref)
+        for (const group of overlay.shapes) {
+            if (group.kind === 'arrow') {
+                const requested = targets.get(group.shapeId)
+                const links = requested ?? group.inkTargets
+                if (links) {
+                    group.inkTargets = links.flatMap(({ shapeId, item }) => {
+                        const ref = byId.get(shapeId) ?? (item && (requested ? resolve(item) : item))
+                        return ref ? [{ shapeId, item: ref }] : []
+                    })
+                }
+            }
+            if (group.kind !== 'group') continue
+            const requested = children.get(group.shapeId)
+            const members = requested ?? group.inkChildren
+            if (!members) continue
+            group.inkChildren = members.flatMap(({ shapeId, index, item }) => {
+                const ref = byId.get(shapeId) ?? (item && (requested ? resolve(item) : item))
+                return ref ? [{ shapeId, index, item: ref }] : []
+            })
+        }
+    }
     return result
 }
 
-export function hashStrokes(strokes: InkStroke[]): string {
+// Compare the native representation after coordinate rounding and v2 sample
+// packing. A matching part hash alone cannot establish ownership or exactness.
+export function matchesProjectedStroke(line: Line, stroke: InkStroke, pen = Pen.MARKER_2) {
+    const stored = (n: number) => Math.fround(Math.round(n * 100) / 100)
+    return line.tool === (stroke.pen ?? pen) && line.thicknessScale === 2 && line.startingLength === 0 &&
+        line.color === tldrawColorToPenColor(stroke.color) && line.points.length === stroke.points.length &&
+        stroke.points.every((p, k) => {
+            const q = line.points[k]!
+            return Math.fround(q.x) === stored(p.x) && Math.fround(q.y) === stored(p.y) &&
+                Math.trunc(q.width) === Math.trunc(p.width) && q.speed === p.speed &&
+                q.direction === p.direction && q.pressure === p.pressure
+        })
+}
+
+/** Hash the values actually minted, including stroke boundaries, pen and
+ * all six sample fields. Keep old hashes recognizable on saved pages, but
+ * don't reuse a prefix from the earlier lower-precision format. */
+export function hashStrokes(strokes: InkStroke[], pen: Pen = Pen.MARKER_2): string {
+    const f32 = new Float32Array(1)
+    const bits = new Uint32Array(f32.buffer)
     let hash = 0x811c9dc5
-    const mix = (n: number) => {
-        hash ^= n & 0xff
-        hash = Math.imul(hash, 0x01000193)
-        hash ^= (n >> 8) & 0xff
-        hash = Math.imul(hash, 0x01000193)
+    const mix = (n: number) => { hash = Math.imul(hash ^ n, 0x01000193) }
+    const coord = (n: number) => {
+        f32[0] = Math.round(n * 100) / 100
+        mix(bits[0]!)
     }
+    mix(strokes.length)
     for (const stroke of strokes) {
-        // style is content: a color/pen change with identical geometry must
-        // produce a different hash, or per-part reuse would keep stale ink
-        for (let i = 0; i < stroke.color.length; i++) mix(stroke.color.charCodeAt(i))
-        mix(stroke.pen ?? -1)
+        mix(tldrawColorToPenColor(stroke.color))
+        mix(stroke.pen ?? pen)
+        mix(stroke.points.length)
         for (const p of stroke.points) {
-            mix(Math.round(p.x * 10))
-            mix(Math.round(p.y * 10))
+            coord(p.x)
+            coord(p.y)
             mix(p.width)
+            mix(p.speed)
+            mix(p.direction)
+            mix(p.pressure)
         }
     }
-    return (hash >>> 0).toString(16)
+    return '2:' + (hash >>> 0).toString(16)
 }

@@ -1,6 +1,7 @@
+import { nativePage, widthPage } from '../../packages/rm-format/test/column-fixtures'
 import { beforeAll, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import init, { Changes, merge_scene } from '../target/revisions/weft_revisions.js'
+import init, { Blobs, ClientLog, EditSet, merge_scene, Vault } from '../target/revisions/weft_revisions.js'
 import {
     createRootText, crdtId, deleteText, insertFormatCode, insertText, linearizeRootText, lww, Pen, PenColor, RmDocument, rootTextCharPositions,
     setParagraphStyle, ParagraphStyle, uuidToBytesLE, type Line, type SceneLineItemBlock,
@@ -25,6 +26,41 @@ const live = (doc: RmDocument) => doc.blocks.filter((block): block is SceneLineI
 function branches(initial = RmDocument.empty(owner)) {
     const base = initial.serialize()
     return { base, local: RmDocument.parse(base), head: RmDocument.parse(base) }
+}
+
+const inkKey = owner + '/ink'
+const overlayKey = owner + '/overlay'
+
+// Each edit starts from the same observed page. Prepare both saves before
+// receiving either one so they cannot accidentally observe one another.
+function replay(base: Uint8Array, edits: RmDocument[], overlay?: Uint8Array) {
+    using vault = new Vault(uuidToBytesLE(owner), Vault.generate_key())
+    using log = new ClientLog(vault)
+    using blobs = new Blobs()
+    const prepare = (before: Uint8Array | undefined, after: Uint8Array) => {
+        const batch = new EditSet()
+        batch.put(inkKey, before, after)
+        if (!before && overlay) batch.put(overlayKey, undefined, overlay)
+        const seed = Buffer.from(Vault.generate_key()).toString('hex')
+        const reservation = { seed, seq: 1, previous: [0, 0], now: 1, generation: 0, kind: 'edit' }
+        const outgoing = log.prepare(JSON.stringify(reservation), batch, '')
+        const save = outgoing.save()
+        using data = outgoing.blobs()
+        for (const id of data.ids()) blobs.add(id, data.take(id))
+        return save
+    }
+    expect(log.receive(prepare(undefined, base), blobs)).toBe(true)
+    const saves = edits.map(edit => prepare(base, edit.serialize()))
+    using reverse = log.copy()
+    for (const save of saves) expect(log.receive(save, blobs)).toBe(true)
+    for (const save of saves.reverse()) expect(reverse.receive(save, blobs)).toBe(true)
+    const pending = log.pending()
+    expect(reverse.pending()).toEqual(pending)
+    if (pending.length) return { pending }
+    expect(reverse.state_hash()).toBe(log.state_hash())
+    const page = RmDocument.parse(log.read('', inkKey, blobs)!)
+    const shapes = log.read('', overlayKey, blobs)
+    return { pending, page, shapes: shapes && JSON.parse(new TextDecoder().decode(shapes)) }
 }
 
 function resolve(base: Uint8Array, local: RmDocument, head: RmDocument, observed = true, assets: string[] = []) {
@@ -60,6 +96,13 @@ test('a stale omission never erases relay ink and a stale copy cannot resurrect 
     const merged = merge(base, local, head)
     expect(live(merged).map(block => block.line!.points[0]!.x)).toEqual([11, 20, 30])
     expect(merged.findLineItem(erased.itemId)?.deletedLength).toBe(1)
+    const saved = replay(base, [local, head]).page!
+    // The stale writer saw only the first stroke. Its new pen still
+    // follows that tombstone, alongside the omitted second stroke.
+    const marks = (doc: RmDocument) => [...doc.tree().walk()]
+        .flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : [])
+    expect(marks(saved)).toEqual([30, 11, 20])
+    expect(marks(saved)).toEqual(marks(merged))
 })
 
 test('an appended stroke keeps its origin when either writer undoes the preceding stroke', () => {
@@ -164,12 +207,16 @@ test('two offline deletions can split the same native text at different characte
     const { base, local, head } = branches(doc)
     deleteText(local, [ids[1]!])
     deleteText(head, [ids[4]!])
-    for (const [a, b] of [[local, head], [head, local]] as const) {
-        const saved = merge(base, a, b)
+    const check = (saved: RmDocument) => {
         const text = saved.rootTextBlock!.text
         expect(linearizeRootText(text)[0]!.spans.map(s => s.text).join('')).toBe('a🖋df')
         expect(rootTextCharPositions(text).map(c => c.id)).toEqual(ids)
         expect(rootTextCharPositions(text).filter(c => c.deleted).map(c => c.id)).toEqual([ids[1]!, ids[4]!])
+    }
+    check(replay(base, [local, head]).page!)
+    for (const [a, b] of [[local, head], [head, local]] as const) {
+        const saved = merge(base, a, b)
+        check(saved)
         expect(merge(base, a, saved).serialize()).toEqual(saved.serialize())
     }
 })
@@ -183,26 +230,30 @@ test('editing one of two concurrent text runs keeps the other in place after reo
     const a = RmDocument.parse(base)
     insertText(x, anchor, 'XY', { authorUuid: relay })
     insertText(a, anchor, 'ab', { authorUuid: tablet })
+    // Both runs follow the same clock. The native UUID tie-break puts
+    // the tablet's pair first regardless of the incoming author's slot.
     const merged = merge(base, x, a)
     const text = (page: RmDocument) => linearizeRootText(page.rootTextBlock!.text)[0]!.spans.map(span => span.text).join('')
-    expect(text(merged)).toBe('BXYab')
+    expect(text(merged)).toBe('BabXY')
+    expect(text(merge(base, a, x))).toBe('BabXY')
+    expect(text(replay(base, [a, x]).page!)).toBe('BabXY')
     const ids = rootTextCharPositions(merged.rootTextBlock!.text).map(c => c.id)
     const bold = RmDocument.parse(merged.serialize())
     insertFormatCode(bold, null, 1, { authorUuid: relay })
     insertFormatCode(bold, ids[4]!, 2, { authorUuid: relay })
     expect(linearizeRootText(RmDocument.parse(bold.serialize()).rootTextBlock!.text)[0]!.spans)
-        .toEqual([{ text: 'BXYab', bold: true, italic: false }])
+        .toEqual([{ text: 'BabXY', bold: true, italic: false }])
 
     const front = RmDocument.parse(merged.serialize())
     const trimmed = RmDocument.parse(merged.serialize())
     deleteText(trimmed, [ids[4]!])
-    expect(text(RmDocument.parse(trimmed.serialize()))).toBe('BXYa')
+    expect(text(RmDocument.parse(trimmed.serialize()))).toBe('BabX')
     insertText(merged, ids[1]!, '+', { authorUuid: tablet })
-    expect(text(merged)).toBe('BX+Yab')
-    expect(text(RmDocument.parse(merged.serialize()))).toBe('BX+Yab')
+    expect(text(merged)).toBe('Ba+bXY')
+    expect(text(RmDocument.parse(merged.serialize()))).toBe('Ba+bXY')
     const prefix = insertText(front, null, 'QR', { authorUuid: tablet })
     deleteText(front, [crdtId(prefix.part1, prefix.part2 + 1)])
-    expect(text(RmDocument.parse(front.serialize()))).toBe('QBXYab')
+    expect(text(RmDocument.parse(front.serialize()))).toBe('QBabXY')
 })
 
 test('a real tablet page retains opaque metadata and old tombstone ranges under concurrent adds', () => {
@@ -210,13 +261,16 @@ test('a real tablet page retains opaque metadata and old tombstone ranges under 
     const local = RmDocument.parse(base)
     const head = RmDocument.parse(base)
     const oldBlocks = head.blocks.length
-    local.appendLine(line(30), { authorUuid: tablet })
-    head.appendLine(line(20), { authorUuid: relay })
+    // Choose two UUIDs after this page's original author in native byte
+    // order to keep the existing slot intact for exact metadata comparison.
+    local.appendLine(line(30), { authorUuid: 'a00000fe-0000-4000-a000-000000000001' })
+    head.appendLine(line(20), { authorUuid: 'b00000fd-0000-4000-a000-000000000002' })
     const merged = merge(base, local, head)
     expect(merged.blocks.filter(block => block.type === 'authorIds')).toHaveLength(1)
     expect(merged.blocks.filter(block => block.type !== 'authorIds').slice(0, oldBlocks - 1))
         .toEqual(head.blocks.filter(block => block.type !== 'authorIds').slice(0, oldBlocks - 1))
     expect(live(merged).slice(-2).map(block => block.line!.points[0]!.x)).toEqual([20, 30])
+    expect(replay(base, [local, head]).page!.serialize()).toEqual(merged.serialize())
 })
 
 test('reused operation IDs, changed opaque bytes, and truncated pages fail closed', () => {
@@ -224,12 +278,14 @@ test('reused operation IDs, changed opaque bytes, and truncated pages fail close
     local.appendLine(line(10), { authorUuid: tablet })
     head.appendLine(line(20), { authorUuid: tablet })
     expect(resolve(base, local, head)).toBeUndefined()
+    expect(replay(base, [local, head]).pending).toContain(inkKey)
     expect(merge_scene(base, local.serialize().subarray(0, -1), head.serialize(), true, [])).toBeUndefined()
     local.blocks.splice(-1, 1, {
         type: 'raw', blockType: 255, version: { min: 1, current: 1 },
         extraData: new Uint8Array(), data: Uint8Array.of(42), parseError: null,
     })
     expect(resolve(base, local, head)).toBeUndefined()
+    expect(replay(base, [local, head]).pending).toContain(inkKey)
 })
 
 test('a carried-through checkpoint tombstone does not erase a later head restoration', () => {
@@ -326,23 +382,39 @@ test('new pens preserve an older erase spanning a root layer membership', () => 
         expect(resolve(base, a, merged, false)).toEqual(merged.serialize())
     }
     // A second append must preserve browser ownership of the first pen.
-    const overlay = new TextEncoder().encode(JSON.stringify({ shapes: [{
-        shapeId: 'shape:pen', kind: 'draw-native', props: {}, state: 'live', x: 0, y: 0, rotation: 0,
-        renderRevision: 'rev', version: { ts: 1, actor: tablet },
-        rendered: [{ partKey: 'whole', contentHash: 'hash', items: [{ authorUuid: tablet, clock: pen.itemId.part2 }] }],
-    }] }))
-    const project = () => {
-        const check = new Changes()
-        const after = RmDocument.parse(local.serialize())
+    const project = (source: RmDocument, authorUuid: string, clock: number) => {
+        const overlay = { shapes: [{
+            shapeId: 'shape:pen', kind: 'draw-native', props: {}, state: 'live', x: 0, y: 0, rotation: 0,
+            renderRevision: 'rev', version: { ts: 1, actor: tablet },
+            rendered: [{ partKey: 'whole', contentHash: 'hash', items: [{ authorUuid, clock }] }],
+        }] }
+        const before = source.serialize()
+        const after = RmDocument.parse(before)
         after.appendLine(line(40), { authorUuid: relay, parentId })
-        check.put(owner + '/ink', local.serialize(), after.serialize())
-        return check.project(owner, local.serialize(), overlay)
+        const result = replay(before, [after], new TextEncoder().encode(JSON.stringify(overlay)))
+        return { ...result, overlay }
     }
-    expect(project()).toEqual(overlay)
-    // A range covering a live pen remains ambiguous.
-    local.findLineItem(erase.itemId)!.deletedLength += 2
-    expect(project).toThrow('Conflicting shape projections')
-    local.findLineItem(erase.itemId)!.deletedLength -= 2
+    const bound = project(local, tablet, pen.itemId.part2)
+    expect(bound.pending).toEqual([])
+    expect(bound.shapes).toEqual(bound.overlay)
+    expect(live(bound.page!).map(row => row.line!.points[0]!.x)).toEqual([20, 40])
+    // An erase only covers clocks from the same author in that layer.
+    const covered = RmDocument.parse(local.serialize())
+    const sameAuthor = covered.appendLine(line(50), { authorUuid: owner, parentId })
+    covered.findLineItem(erase.itemId)!.deletedLength = sameAuthor.itemId.part2 - erase.itemId.part2 + 1
+    expect(() => project(covered, owner, sameAuthor.itemId.part2)).toThrow('Page needs an earlier edit or an updated reader')
+    const nearby = RmDocument.parse(local.serialize())
+    nearby.findLineItem(erase.itemId)!.deletedLength += 2
+    // The old interior tombstone carries the same implicit predecessor.
+    // Keeping or omitting it cannot detach a different author's pen.
+    const nested = project(nearby, tablet, pen.itemId.part2)
+    expect(nested.pending).toEqual([])
+    expect(nested.shapes).toEqual(bound.overlay)
+    nearby.blocks.splice(nearby.blocks.indexOf(nearby.findLineItem(anchor.itemId)!), 1)
+    nearby.findLineItem(pen.itemId)!.leftId = crdtId(erase.itemId.part1, pen.itemId.part2)
+    const unrelated = project(nearby, tablet, pen.itemId.part2)
+    expect(unrelated.pending).toEqual([])
+    expect(unrelated.shapes).toEqual(unrelated.overlay)
     pen.line!.tool = Pen.ERASER
     expect(resolve(base, local, head)).toBeUndefined()
     pen.line!.tool = Pen.FINELINER_2
@@ -357,6 +429,7 @@ test('simultaneous ink and text cannot claim the same author clock', () => {
     const stroke = head.appendLine(line(20), { authorUuid: owner })
     expect(typed).toEqual(stroke.itemId)
     expect(resolve(base, local, head)).toBeUndefined()
+    expect(replay(base, [local, head]).pending).toContain(inkKey)
 })
 
 for (const nested of [false, true]) {
@@ -436,11 +509,23 @@ test('ink follows a moved group without restoring its deleted parent', () => {
         later.deletedLength = 1
         later.nodeId = null
         expect(RmDocument.parse(merge_scene(result, doc.serialize(), result, observed, [])!).layers()).toHaveLength(0)
-        for (const detached of [link.parentId, crdtId(1, 998)]) {
-            const selected = RmDocument.parse(moved.serialize())
-            selected.blocks.find(b => b.type === 'sceneInfo')!.currentLayer = lww(crdtId(1, 1000), detached)
-            expect(resolve(base, draft === moved ? selected : peer, head === moved ? selected : peer, observed)).toBeUndefined()
+    }
+    for (const detached of [link.parentId, crdtId(1, 998)]) {
+        const selected = RmDocument.parse(moved.serialize())
+        selected.blocks.find(b => b.type === 'sceneInfo')!.currentLayer = lww(crdtId(1, 1000), detached)
+        for (const observed of [false, true]) {
+            expect(resolve(base, selected, peer, observed)).toBeUndefined()
+            expect(resolve(base, peer, selected, observed)).toBeUndefined()
         }
+        // The three-way import defers this case. 3.29 saves the register
+        // unchanged without reviving the retired group.
+        const saved = replay(base, [selected, peer]).page!
+        const selectedLayer = saved.blocks.find(b => b.type === 'sceneInfo')!.currentLayer
+        const slot = selectedLayer.timestamp.part1
+        expect(saved.authorTable().get(slot)).toBe(owner)
+        expect(selectedLayer.timestamp.part2).toBe(1000)
+        expect(selectedLayer.value).toEqual(crdtId(detached.part1 ? slot : 0, detached.part2))
+        expect(saved.layers().map(l => l.label)).toEqual(['Moved'])
     }
 })
 
@@ -454,6 +539,7 @@ for (const hasRootText of [false, true]) {
         local.rootTextBlock!.textItems[0]!.leftId = id
         head.appendLine(line(20), { authorUuid: relay })
         expect(resolve(base, local, head)).toBeUndefined()
+        expect(replay(base, [local, head]).pending).toContain(inkKey)
     })
 }
 
@@ -491,11 +577,13 @@ test('unassigned timestamps stay on the original strokes and photos', () => {
     const result = resolve(base, local, head, true, assets)!
     const merged = RmDocument.parse(result)
     expect(live(merged)).toHaveLength(3)
+    expect(replay(base, [local, head]).page!.serialize()).toEqual(result)
     expect(live(merged)[0]).toEqual(pen)
     expect(merged.blocks.find(b => b.type === 'sceneImageItem')).toEqual(photo)
     expect(merged.blocks.some(b => b.type === 'authorIds' && b.authors.has(2))).toBe(false)
     live(local)[0]!.line!.timestamp = crdtId(2, 100)
     expect(resolve(base, local, head, true, assets)).toBeUndefined()
+    expect(replay(base, [local, head]).pending).toContain(inkKey)
 })
 
 test('independently verified new native image retains both branches and is repeatable', () => {
@@ -503,16 +591,19 @@ test('independently verified new native image retains both branches and is repea
     addImage(local, tablet, localImage)
     addImage(head, relay, headImage)
     expect(resolve(base, local, head)).toBeUndefined()
-    const assets = [`${localImage}.png`]
+    expect(resolve(base, local, head, true, [`${localImage}.png`])).toBeUndefined()
+    expect(resolve(base, local, head, true, [`${headImage}.png`])).toBeUndefined()
+    const assets = [`${localImage}.png`, `${headImage}.png`]
     const result = resolve(base, local, head, true, assets)!
     const merged = RmDocument.parse(result)
     expect([...merged.tree().walk()].flatMap(([, item]) => item.kind === 'image' ? [item.filename] : []).sort())
         .toEqual([`${localImage}.png`, `${headImage}.png`].sort())
     expect(merge_scene(base, local.serialize(), result, true, assets)).toEqual(result)
+    expect(replay(base, [local, head]).page!.serialize()).toEqual(result)
 })
 
 for (const removed of [false, true]) {
-    test(`native image registration cannot replace an asset ${removed ? 'removed after the checkpoint' : 'already at head'}`, () => {
+    test(`verified native image registration update ${removed ? 'defers when the head omitted the placement' : 'preserves concurrent ink'}`, () => {
         const initial = RmDocument.empty(owner)
         addImage(initial, owner, localImage)
         const { base, local, head } = branches(initial)
@@ -525,7 +616,16 @@ for (const removed of [false, true]) {
         } else {
             head.appendLine(line(20), { authorUuid: relay })
         }
-        expect(resolve(base, local, head, true, [`${localImage}.jpg`])).toBeUndefined()
+        expect(resolve(base, local, head, true, [`${localImage}.png`])).toBeUndefined()
+        const result = resolve(base, local, head, true, [`${localImage}.jpg`])
+        if (removed) {
+            expect(result).toBeUndefined()
+        } else {
+            const merged = RmDocument.parse(result!)
+            expect([...merged.tree().walk()].flatMap(([, item]) => item.kind === 'image' ? [item.filename] : []))
+                .toEqual([`${localImage}.jpg`])
+            expect(live(merged).map(block => block.line!.points[0]!.x)).toEqual([20])
+        }
     })
 }
 
@@ -534,6 +634,7 @@ test('an image placement cannot acquire its registration from another branch', (
     addImage(local, tablet, localImage, false)
     addImage(head, relay, localImage)
     expect(resolve(base, local, head, true, [`${localImage}.png`])).toBeUndefined()
+    expect(replay(base, [local, head]).pending).toContain(inkKey)
 })
 
 test('an image registration alone cannot be grafted onto a head placement', () => {
@@ -542,6 +643,7 @@ test('an image registration alone cannot be grafted onto a head placement', () =
     local.blocks.pop()
     addImage(head, relay, localImage, false)
     expect(resolve(base, local, head, true, [`${localImage}.png`])).toBeUndefined()
+    expect(replay(base, [local, head]).pending).toContain(inkKey)
 })
 
 test('native glyph changes defer without PDF source identity', () => {
@@ -585,4 +687,117 @@ test('a new item colliding with a head-only tombstone defers instead of silently
     const erased = head.appendLine(line(20), { authorUuid: tablet })
     head.tombstone(erased.itemId)
     expect(resolve(base, local, head)).toBeUndefined()
+})
+
+test('simultaneous edits keep both copies of a repeated column in one text sequence', () => {
+    const initial = RmDocument.empty(owner)
+    createRootText(initial)
+    const shared = insertText(initial, null, 'A', { authorUuid: owner })
+    initial.rootTextBlock!.blockId = crdtId(1, 37)
+    const next = RmDocument.empty(owner)
+    createRootText(next, { width: 200 })
+    next.reserveThrough(initial.maxClock())
+    insertText(next, null, 'Z', { authorUuid: owner })
+    initial.blocks.push(next.rootTextBlock!)
+    const { base, local, head } = branches(initial)
+    insertText(local, shared, ' browser', { authorUuid: tablet })
+    insertText(head, shared, ' tablet', { authorUuid: owner })
+    const result = replay(base, [local, head]).page!
+    const display = (doc: RmDocument) => linearizeRootText(doc.rootTextBlock!.text)
+        .flatMap(p => p.spans.map(s => s.text)).join('')
+    expect(display(result)).toBe('A browser tabletZ')
+    const id = result.rootTextBlock!.blockId
+    expect([result.authorTable().get(id.part1), id.part2]).toEqual([owner, 37])
+    expect(display(merge(base, local, result))).toBe(display(result))
+})
+
+test('the journal splits protected native text only for an observed edit', () => {
+    const base = nativePage('\uFEFFNotebook')
+    const original = RmDocument.parse(base)
+    const local = RmDocument.parse(base)
+    deleteText(local, [crdtId(1, 20)])
+    const erased = replay(base, [local, original]).page!
+    expect(erased.rootTextBlock!.textItems.some(i => i.valueWire)).toBe(false)
+    const display = (doc: RmDocument) => linearizeRootText(doc.rootTextBlock!.text)
+        .flatMap(p => p.spans.map(s => s.text)).join('')
+    expect(display(erased)).toBe('otebook')
+
+    const left = RmDocument.parse(base), right = RmDocument.parse(base)
+    insertText(left, crdtId(1, 27), '[WEB]', { authorUuid: tablet })
+    insertText(right, crdtId(1, 27), '[PEER]', { authorUuid: relay })
+    const saved = replay(base, [left, right]).page!
+    expect(display(saved)).toBe('Notebook[WEB][PEER]')
+    expect(saved.rootTextBlock!.textItems[0]!.valueWire?.bytes)
+        .toEqual(original.rootTextBlock!.textItems[0]!.valueWire!.bytes)
+    const unrelated = RmDocument.empty(owner).serialize()
+    const different = RmDocument.parse(nativePage('Notebook'))
+    expect(replay(unrelated, [original, different]).pending.length).toBeGreaterThan(0)
+    expect(original.serialize()).toEqual(base)
+})
+
+test('paragraph styles compare wire UUIDs and refuse an ambiguous stamp', () => {
+    const initial = RmDocument.empty(owner)
+    createRootText(initial)
+    insertText(initial, null, 'Title', { authorUuid: owner })
+    const base = initial.serialize()
+    const style = (author: string, value: ParagraphStyle, clock: number, slot?: number) => {
+        const page = RmDocument.parse(base)
+        page.rootTextBlock!.text.styles.set('0:0', { timestamp: crdtId(slot ?? page.resolveAuthor(author), clock), value })
+        return page
+    }
+    const wire = '00000100-0000-4000-a000-000000000001'
+    const other = '00000001-0000-4000-a000-000000000001'
+    const winner = style(wire, ParagraphStyle.HEADING, 100)
+    const saved = replay(base, [winner, style(other, ParagraphStyle.BOLD, 100)]).page!
+    const stamp = saved.rootTextBlock!.text.styles.get('0:0')!
+    expect(stamp.value).toBe(ParagraphStyle.HEADING)
+    expect(saved.authorTable().get(stamp.timestamp.part1)).toBe(wire)
+    expect(replay(base, [winner, style(other, ParagraphStyle.BOLD, 101)]).page!
+        .rootTextBlock!.text.styles.get('0:0')!.value).toBe(ParagraphStyle.BOLD)
+    for (const collision of [style(wire, ParagraphStyle.BOLD, 100), style(other, ParagraphStyle.BOLD, 100, 40)]) {
+        expect(replay(base, [winner, collision]).pending.length).toBeGreaterThan(0)
+        expect(resolve(base, winner, collision)).toBeUndefined()
+        expect(resolve(base, collision, winner)).toBeUndefined()
+    }
+})
+
+test('a foreign author cannot take over the missing origin of another text run', () => {
+    const { base, local, head } = branches()
+    createRootText(local)
+    insertText(local, null, 'Text', { authorUuid: owner })
+    local.rootTextBlock!.textItems[0]!.leftId = crdtId(2, 27)
+    createRootText(head)
+    insertText(head, null, 'Other', { authorUuid: tablet })
+    const before = local.serialize()
+    expect(replay(base, [local, head]).pending.length).toBeGreaterThan(0)
+    expect(local.serialize()).toEqual(before)
+})
+
+test('typed width registers agree across writers and preserve incompatible extensions', () => {
+    const a = '00000001-0000-4000-a000-000000000001'
+    const b = '00000100-0000-4000-a000-000000000001'
+    const base = RmDocument.empty(a).serialize()
+    const width = (writer: string, value: number, clock: number, extended = false, slot = 1) => {
+        const doc = RmDocument.parse(widthPage(writer, value, clock, slot))
+        if (!extended) {
+            const block = doc.rootTextBlock!
+            block.extraData = block.widthData!.extraData = block.widthData!.register!.extraData = new Uint8Array()
+        }
+        return doc
+    }
+    for (const [clock, effective, author] of [[99, 936, a], [100, 700, b], [101, 700, b]] as const) {
+        const merged = replay(base, [width(a, 936, 100), width(b, 700, clock)]).page!
+        const column = merged.rootTextBlock!
+        expect(column.text.width).toBe(effective)
+        const stamp = column.widthData!.register!.timestamp
+        expect(merged.authorTable().get(stamp.part1)).toBe(author)
+        expect(stamp.part2).toBe(Math.max(clock, 100))
+    }
+    // Unresolved stamps or differing opaque fields cannot be replaced silently.
+    for (const other of [width(b, 700, 101, true), width(b, 700, 101, false, 2), width(a, 750, 100)]) {
+        const first = width(a, 936, 100)
+        const before = other.serialize()
+        expect(replay(base, [first, other]).pending.length).toBeGreaterThan(0)
+        expect(other.serialize()).toEqual(before)
+    }
 })

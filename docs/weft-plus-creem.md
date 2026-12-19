@@ -24,7 +24,7 @@ Set these values in the relay environment. Keep the API key and webhook secret o
 | `WEFT_CREEM_PLUS_CREATED_BYTES` | Paid allowance in bytes, above the Free limit |
 | `WEFT_CREEM_CHECKOUT_ENABLED` | `1` to accept new subscriptions |
 
-Use a disk-backed relay with `CLERK_SECRET_KEY`, `WEFT_ACCOUNT_PROVIDER_ISSUER` and the exact HTTPS site origin in `WEFT_ACCOUNT_AUTHORIZED_ORIGIN`. Mount an [independent verified restore](account-deletion-recovery.md) at `WEFT_SYNC_WINDOW_RESTORE`. Set `WEFT_SYNC_WINDOW_REFRESH=1` to [refresh the recovery copy](account-deletion-recovery.md#refresh-the-free-recovery-copy) after scheduled backups.
+Use a PostgreSQL 18 relay with `CLERK_SECRET_KEY`, `WEFT_ACCOUNT_PROVIDER_ISSUER` and the exact HTTPS site origin in `WEFT_ACCOUNT_AUTHORIZED_ORIGIN`. Complete [an independent restore verification](relay-recovery.md#backups) before enabling Free or Creem. Give the relay traversal access to `WEFT_BACKUP_DIR` to check verification receipts. Keep the recovery key with the backup worker and PostgreSQL archiver.
 
 Billing applies the Free window to every account without a subscription. The default Free allowance is 1 GiB. Set `WEFT_FREE_SYNC_CAP_BYTES` to change it. An explicit per-account allowance takes precedence on both plans. Weft hides checkout while a library transfer is pending or a subscription would leave the allowance unchanged.
 

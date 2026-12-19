@@ -1,0 +1,369 @@
+//! One owner, one committed append boundary. Nothing past it was published.
+//! Each object is verified before use. The encrypted state authenticates the
+//! committed frame order as well as the exact installed views and receipts.
+use super::*;
+use std::{
+    fs::OpenOptions,
+    io::Read,
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    path::PathBuf,
+};
+
+const STATE: &str = "journal.v3";
+const DATA: &str = "saves.v3";
+const FILE_LIMIT: usize = 32 << 20;
+const RECORD_LIMIT: usize = 8 << 20;
+pub(super) const CHUNK: usize = 4 << 20;
+
+#[derive(Clone, Copy)]
+pub(super) struct Slot {
+    at: u64,
+    size: u32,
+    hash: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+pub(super) struct Boundary {
+    end: u64,
+    hash: [u8; 32],
+}
+
+impl Boundary {
+    fn extend(&mut self, bytes: &[u8]) -> io::Result<Slot> {
+        let slot = Slot {
+            at: self.end.checked_add(4).ok_or_else(invalid)?,
+            size: bytes.len().try_into().map_err(|_| invalid())?,
+            hash: Sha256::digest(bytes).into(),
+        };
+        self.end = slot
+            .at
+            .checked_add(u64::from(slot.size))
+            .ok_or_else(invalid)?;
+        self.hash = Sha256::new()
+            .chain_update(self.hash)
+            .chain_update(slot.hash)
+            .finalize()
+            .into();
+        Ok(slot)
+    }
+}
+
+pub(crate) fn bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let stat = path.symlink_metadata()?;
+    if !stat.is_file() || stat.len() > limit as u64 {
+        return Err(invalid());
+    }
+    let file = File::open(path)?;
+    if (stat.dev(), stat.ino()) != identity(&file)? {
+        return Err(invalid());
+    }
+    same_file(&file, path)?;
+    let mut bytes = Vec::with_capacity(stat.len() as usize);
+    file.take(stat.len() + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != stat.len() {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
+fn identity(file: &File) -> io::Result<(u64, u64)> {
+    let m = file.metadata()?;
+    Ok((m.dev(), m.ino()))
+}
+
+fn same_file(file: &File, path: &Path) -> io::Result<()> {
+    let m = path.symlink_metadata()?;
+    if (m.dev(), m.ino()) != identity(file)? {
+        return Err(io::Error::other("Journal directory or file changed"));
+    }
+    Ok(())
+}
+
+fn stamp(data: &File) -> io::Result<(u64, i64, i64)> {
+    let stat = data.metadata()?;
+    Ok((stat.len(), stat.ctime(), stat.ctime_nsec()))
+}
+
+pub(super) struct Disk {
+    root: PathBuf,
+    lock: File,
+    data: File,
+    data_version: (u64, i64, i64),
+    dirty: bool,
+    stamp: Option<[u8; 32]>,
+}
+
+impl Disk {
+    pub(super) fn open(dir: &Path) -> io::Result<Self> {
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(invalid());
+        }
+        let root = dir.canonicalize()?;
+        let lock = File::open(&root)?;
+        lock.try_lock()?;
+        same_file(&lock, dir)?;
+        let path = root.join(DATA);
+        let data = match path.symlink_metadata() {
+            Ok(m) if m.is_file() && m.nlink() == 1 => {
+                OpenOptions::new().read(true).write(true).open(&path)?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !root.join(STATE).try_exists()? => {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)?
+            }
+            _ => return Err(invalid()),
+        };
+        let disk = Self {
+            root,
+            lock,
+            data_version: stamp(&data)?,
+            dirty: false,
+            data,
+            stamp: None,
+        };
+        disk.check()?;
+        Ok(disk)
+    }
+
+    pub(super) fn check(&self) -> io::Result<()> {
+        same_file(&self.lock, &self.root)?;
+        same_file(&self.data, &self.root.join(DATA))?;
+        if self.data.metadata()?.nlink() != 1 || stamp(&self.data)? != self.data_version {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(super) fn identity(&self) -> io::Result<(u64, u64)> {
+        identity(&self.lock)
+    }
+
+    fn write(&self, name: &str, bytes: &[u8], replace: bool) -> io::Result<()> {
+        self.check()?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".pending-")
+            .tempfile_in(&self.root)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        let dest = self.root.join(name);
+        if replace {
+            tmp.persist(dest)
+        } else {
+            tmp.persist_noclobber(dest)
+        }
+        .map_err(|e| e.error)?;
+        self.lock.sync_all()?;
+        self.check()
+    }
+
+    pub(super) fn secret(
+        &self,
+        vault: &Vault,
+        name: &str,
+        purpose: &str,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.check()?;
+        match bounded(&self.root.join(name), FILE_LIMIT) {
+            Ok(bytes) => vault
+                .decrypt(Kind::Data, &bytes, purpose)
+                .map(Some)
+                .map_err(io::Error::other),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn store_secret(
+        &self,
+        vault: &Vault,
+        name: &str,
+        purpose: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let sealed = vault
+            .encrypt(Kind::Data, bytes, purpose)
+            .map_err(io::Error::other)?;
+        if sealed.len() > FILE_LIMIT {
+            return Err(invalid());
+        }
+        self.write(name, &sealed, true)
+    }
+
+    pub(super) fn load(&mut self, vault: &Vault) -> io::Result<(Option<State>, usize)> {
+        let bytes = match bounded(&self.root.join(STATE), FILE_LIMIT) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.data.metadata()?.len() == 0 => {
+                return Ok((None, vault.keys.len()))
+            }
+            Err(e) => return Err(e),
+        };
+        self.stamp = Some(Sha256::digest(&bytes).into());
+        let plain = vault
+            .decrypt(Kind::Data, &bytes, "journal/3")
+            .map_err(io::Error::other)?;
+        let state = postcard::from_bytes(&plain).map_err(|_| invalid())?;
+        let prefix = vault.generation(&bytes).map_err(io::Error::other)? + 1;
+        self.lock.sync_all()?;
+        Ok((Some(state), prefix))
+    }
+
+    pub(super) fn commit(&mut self, vault: &Vault, state: &State) -> io::Result<()> {
+        let plain = postcard::to_allocvec(state).map_err(io::Error::other)?;
+        let bytes = vault
+            .encrypt(Kind::Data, &plain, "journal/3")
+            .map_err(io::Error::other)?;
+        if bytes.len() > FILE_LIMIT {
+            return Err(invalid());
+        }
+        if let Some(old) = self.stamp {
+            if <[u8; 32]>::from(Sha256::digest(bounded(&self.root.join(STATE), FILE_LIMIT)?)) != old
+            {
+                return Err(stale());
+            }
+        }
+        if self.dirty {
+            self.data.sync_data()?;
+            self.dirty = false;
+        }
+        self.write(STATE, &bytes, self.stamp.is_some())?;
+        self.stamp = Some(Sha256::digest(bytes).into());
+        Ok(())
+    }
+
+    pub(super) fn append(&mut self, end: &mut Boundary, save: &Save) -> io::Result<Slot> {
+        self.check()?;
+        let bytes = postcard::to_allocvec(save).map_err(io::Error::other)?;
+        if bytes.len() > RECORD_LIMIT || self.data.metadata()?.len() < end.end {
+            return Err(invalid());
+        }
+        let slot = end.extend(&bytes)?;
+        self.data
+            .write_all_at(&slot.size.to_be_bytes(), slot.at - 4)?;
+        self.data.write_all_at(&bytes, slot.at)?;
+        if self.data_version.0 > end.end {
+            self.data.set_len(end.end)?
+        }
+        self.data_version = stamp(&self.data)?;
+        self.dirty = true;
+        Ok(slot)
+    }
+
+    #[cfg(feature = "relay")]
+    pub(super) fn recheck(
+        &self,
+        vault: Vault,
+        boundary: Boundary,
+    ) -> io::Result<impl FnOnce() -> io::Result<Log> + Send + 'static> {
+        let disk = Self {
+            root: self.root.clone(),
+            lock: self.lock.try_clone()?,
+            data: self.data.try_clone()?,
+            data_version: self.data_version,
+            dirty: false,
+            stamp: self.stamp,
+        };
+        Ok(move || {
+            let mut log = Log::new(vault);
+            disk.replay(&boundary, |_, save| {
+                log.receive_with(&save, |id| disk.fetch(id))
+                    .map_err(io::Error::other)?;
+                Ok(())
+            })?;
+            disk.check()?;
+            Ok(log)
+        })
+    }
+
+    pub(super) fn replay(
+        &self,
+        expected: &Boundary,
+        mut receive: impl FnMut(Slot, Save) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.data.metadata()?.len() < expected.end {
+            return Err(invalid());
+        }
+        let mut cursor = Boundary::default();
+        while cursor.end < expected.end {
+            let mut len = [0; 4];
+            self.data.read_exact_at(&mut len, cursor.end)?;
+            let size = u32::from_be_bytes(len) as usize;
+            if size == 0 || size > RECORD_LIMIT || (size + 4) as u64 > expected.end - cursor.end {
+                return Err(invalid());
+            }
+            let mut bytes = vec![0; size];
+            self.data.read_exact_at(&mut bytes, cursor.end + 4)?;
+            let save = postcard::from_bytes(&bytes).map_err(|_| invalid())?;
+            receive(cursor.extend(&bytes)?, save)?;
+        }
+        if cursor.hash != expected.hash {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub(super) fn save(&self, slot: Slot) -> io::Result<Save> {
+        self.check()?;
+        let mut len = [0; 4];
+        self.data.read_exact_at(&mut len, slot.at - 4)?;
+        if u32::from_be_bytes(len) != slot.size {
+            return Err(invalid());
+        }
+        let mut bytes = vec![0; slot.size as usize];
+        self.data.read_exact_at(&mut bytes, slot.at)?;
+        if <[u8; 32]>::from(Sha256::digest(&bytes)) != slot.hash {
+            return Err(invalid());
+        }
+        postcard::from_bytes(&bytes).map_err(|_| invalid())
+    }
+
+    pub(super) fn object(&self, id: &str) -> io::Result<Vec<u8>> {
+        if !identifier(id, 64) {
+            return Err(invalid());
+        }
+        let bytes = bounded(&self.root.join(format!("object-{id}")), CHUNK)?;
+        if Vault::id(&bytes) != id {
+            return Err(invalid());
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn fetch(&self, id: &str) -> Result<Vec<u8>, &'static str> {
+        self.object(id).map_err(|_| "Journal object unavailable")
+    }
+
+    pub(super) fn stage(&self, id: &str, bytes: &[u8]) -> io::Result<()> {
+        if bytes.is_empty() || bytes.len() > CHUNK || Vault::id(bytes) != id {
+            return Err(invalid());
+        }
+        match self.object(id) {
+            Ok(old) if old == bytes => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.write(&format!("object-{id}"), bytes, false)
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(super) fn objects(&self, save: &Save) -> io::Result<Objects> {
+        if save.objects.len() > 4096 {
+            return Err(invalid());
+        }
+        let mut remaining = log::MAX_OBJECT_BYTES;
+        save.objects
+            .iter()
+            .map(|id| {
+                let bytes = self.object(id)?;
+                remaining = remaining.checked_sub(bytes.len()).ok_or_else(invalid)?;
+                Ok((id.clone(), bytes))
+            })
+            .collect()
+    }
+}

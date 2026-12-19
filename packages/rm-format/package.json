@@ -1,6 +1,6 @@
 {
   "name": "@weft/rm-format",
-  "version": "0.0.4",
+  "version": "0.1.0",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
@@ -15,6 +15,7 @@
     "directory": "packages/rm-format"
   },
   "scripts": {
+    "build:wasm": "node build-wasm.mjs",
     "build:package": "node build-package.mjs",
     "test:package": "node test/package-smoke.mjs"
   }

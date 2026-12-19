@@ -1,6 +1,6 @@
 /** Color + pen mappings between tldraw and reMarkable: single copy. */
 
-import { Pen, PenColor } from '@weft/rm-format'
+import { PaperProPen, Pen, PenColor } from '@weft/rm-format'
 import type { Rgb, RmBrush } from './pen'
 
 /** RM palette as rendered by rmrl/xochitl. */
@@ -67,17 +67,19 @@ export function tldrawColorToPenColor(color: string): PenColor {
     return TLDRAW_TO_PENCOLOR[color] ?? PenColor.BLACK
 }
 
-/** RM pen tool -> brush family used by the renderer. */
+/** RM pen tool -> fallback style family. The original rmrl-style formulas and
+ * stored rmBrush metadata are keyed by wire ID. Preserve those assignments
+ * when the corresponding brush names differ (13, 14 and 15). */
 export function penToBrush(pen: Pen): RmBrush | null {
     switch (pen) {
         case Pen.PAINTBRUSH_1:
         case Pen.PAINTBRUSH_2:
             return 'brush'
         case Pen.PENCIL_1:
-        case Pen.PENCIL_2:
+        case PaperProPen.MECHANICAL_PENCIL_2:
             return 'pencil'
         case Pen.BALLPOINT_1:
-        case Pen.BALLPOINT_2:
+        case PaperProPen.PENCIL_2:
             return 'ballpoint'
         case Pen.MARKER_1:
         case Pen.MARKER_2:
@@ -89,7 +91,7 @@ export function penToBrush(pen: Pen): RmBrush | null {
         case Pen.HIGHLIGHTER_2:
             return 'highlighter'
         case Pen.MECHANICAL_PENCIL_1:
-        case Pen.MECHANICAL_PENCIL_2:
+        case PaperProPen.BALLPOINT_2:
             return 'mechanicalPencil'
         case Pen.CALLIGRAPHY:
             return 'calligraphy'

@@ -72,12 +72,58 @@ fn reading_time(log: &Journal, revision: &str) -> Option<u64> {
     Some(opened(&serde_json::from_slice(&bytes).ok()?))
 }
 
-fn pending_visit(log: &Journal, writer: &str, unmerged: &[String], prior: u64) -> Option<u64> {
-    let id = log.history().head(writer)?;
-    if !unmerged.contains(&id) {
+fn pending_visit(log: &Journal, writer: &str, prior: u64) -> Option<u64> {
+    if !log.unpublished(writer) {
         return None;
     }
+    let id = log.head(writer)?;
     reading_time(log, &id).filter(|&time| time > prior)
+}
+
+// A v2 tablet wrote an empty replica marker immediately after the first
+// capture. Importing that marker alone is not an edit or a new open.
+fn changed_since_capture(log: &Journal) -> bool {
+    log.ids()
+        .skip(1)
+        .any(|id| !log.log().changed(id).is_ok_and(|keys| keys.is_empty()))
+}
+
+#[test]
+fn an_old_free_reservation_waits_for_real_work_and_keeps_its_pin() -> io::Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    // cfc14857, synthetic first save followed by fork_writer. There is no
+    // further v2 writer in the app. Reopen the actual on-disk format.
+    let home = tempfile::tempdir()?;
+    let mut pin = String::new();
+    for (i, packet) in [
+        "AX0oDED/Rd7A8y//dBrhsTWu0ETlAAozhXmMXcWv7qRH+ybaheS9321BUAnIomNfB2N6stjOwqPSTfiShTKi0Dx9ySn2Iqvm7seJs0/lBfMWCxTZvWdvpzrzAOtqb7ZHLsD1TfKz9fXdlZyCvhpVCZHLC6HJ1H5R/iGjKWDejY8I",
+        "ATjlmkFtpII36W9Zg9vYqiYN61pR4v0uQ9OnyayNikwyBn7j5RKCNDpm+uzxov5VlAsFOcrtln3a33QTplGn+5PLIKi/J4zLKP/3LPAWL6dUVscmL2A2n4rhxHGAUOlLFNTYZB0EmSO4SVJ72dkdlPLs7eShxKKhT7HRuwUmucm7JPWnEa2yDu/+vxuA7w==",
+    ].iter().enumerate() {
+        let bytes = STANDARD.decode(packet).unwrap();
+        let id = Vault::id(&bytes);
+        fs::write(home.path().join(format!("{i:016x}.{id}")), bytes)?;
+        if i == 0 {
+            pin = id;
+        }
+    }
+    let open = || Journal::open(home.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+    let mut log = open()?;
+    assert_eq!(log.ids().len(), 2);
+    assert!(!changed_since_capture(&log));
+    let anchor = log.commitment(&pin).unwrap();
+    assert!(anchor != pin);
+    assert!(log.initial() == Some(anchor));
+    assert!(log.log().legacy_pin(anchor) == Some(pin.as_str()));
+    log.capture(
+        &"02".repeat(16),
+        [Ok(("title".into(), b"updated".to_vec()))],
+        || Ok(()),
+    )?;
+    drop(log);
+    let reopened = open()?;
+    assert!(changed_since_capture(&reopened));
+    assert_eq!(reopened.ids().len(), 3);
+    Ok(())
 }
 
 #[test]
@@ -92,13 +138,13 @@ fn only_a_newer_editor_open_can_promote_a_refused_upload() -> io::Result<()> {
         Ok(())
     };
     save(&mut log, &scope, 1)?;
-    log.fork_writer(&writer, None)?;
+    log.attach(&writer, Provenance::Editor, None)?;
     save(&mut log, &writer, 2)?;
-    let pending = log.history().replica_tips().map_err(io::Error::other)?;
-    assert_eq!(pending_visit(&log, &writer, &pending, 1), Some(2));
-    assert_eq!(pending_visit(&log, &writer, &pending, 2), None);
-    assert_eq!(pending_visit(&log, &writer, &[], 1), None);
-    assert_eq!(pending_visit(&log, &"03".repeat(16), &pending, 1), None);
+    assert_eq!(pending_visit(&log, &writer, 1), Some(2));
+    assert_eq!(pending_visit(&log, &writer, 2), None);
+    assert_eq!(pending_visit(&log, &"03".repeat(16), 1), None);
+    log.confirm(&log.inventory())?;
+    assert_eq!(pending_visit(&log, &writer, 1), None);
     Ok(())
 }
 
@@ -133,34 +179,34 @@ impl Directory {
                 waiting.insert(scope.clone());
                 continue;
             };
-            let Some((first, tip)) = pending.initial(&log)? else {
+            let Some((first, _)) = pending.initial(&log)? else {
                 continue;
             };
-            let changed = log.history().needs_merge(&tip).map_err(io::Error::other)?;
+            let changed = changed_since_capture(&log);
             if !changed && !additions.iter().any(|e| &e.document == doc) {
                 continue;
             }
-            let parts = if changed {
-                vec![]
-            } else {
-                log.ids().take_while(|id| **id != first).cloned().collect()
-            };
-            rows.push((scope.clone(), first.to_owned(), time, changed, parts));
+            let legacy = log
+                .log()
+                .legacy_pin(first)
+                .filter(|_| changed)
+                .map(str::to_owned);
+            rows.push((scope.clone(), first.to_owned(), time, changed, legacy));
         }
         for batch in rows.chunks(48) {
             if self.relay.window_enabled() {
                 let items = batch
                     .iter()
-                    .map(|(scope, anchor, time, changed, parts)| Item {
+                    .map(|(scope, anchor, time, changed, legacy)| Item {
                         scope,
                         anchor,
+                        legacy: legacy.as_deref(),
                         opened: *time,
                         action: if *changed {
                             Action::Resume
                         } else {
                             Action::Defer
                         },
-                        parts,
                     })
                     .collect::<Vec<_>>();
                 let reply = self.relay.window(head, Query::Survey(&items)).await?;
@@ -173,7 +219,7 @@ impl Directory {
                     waiting.insert(scope.clone());
                 } else if *changed {
                     // A reservation covers only the original capture. Never
-                    // index an unpublished merge while Resume awaits a slot.
+                    // index an unpublished change while Resume awaits a slot.
                     waiting.insert(scope.clone());
                 }
             }
@@ -224,7 +270,7 @@ impl Directory {
         listed: bool,
     ) -> io::Result<()> {
         let mut missing = vec![];
-        let mut survey = vec![];
+        let mut reports = vec![];
         let mut books = BTreeMap::new();
         let mut archived = BTreeSet::new();
         for entry in entries {
@@ -232,9 +278,9 @@ impl Directory {
             let seen = Item {
                 scope: &key.library,
                 anchor: &key.revision,
+                legacy: None,
                 opened: 0,
                 action: Action::Seen,
-                parts: &[],
             };
             if self.hidden.contains(&entry.document) {
                 // Only a listed Trash item may recall its last synced copy.
@@ -266,7 +312,7 @@ impl Directory {
                 missing.push(seen);
                 continue;
             };
-            let h = log.history();
+            let h = &*log;
             let Some(tip) = h
                 .live_head(&key.library)
                 .filter(|_| h.live_contains(&key.library, &key.revision))
@@ -274,41 +320,50 @@ impl Directory {
                 missing.push(seen);
                 continue;
             };
+            let Some(anchor) = h.commitment(&key.revision) else {
+                missing.push(seen);
+                continue;
+            };
             if h.is_confirmed(&key.revision) && self.local.deferred.remove(&key.library).is_some() {
                 self.dirty = true;
             }
-            let Ok(unmerged) = h.replica_tips() else {
-                continue;
+            let deferred = self.local.deferred.contains_key(&key.library);
+            let pending = if deferred {
+                h.initial() != Some(anchor) || changed_since_capture(h)
+            } else {
+                !h.fully_confirmed() || !h.pending_keys().is_empty()
             };
+            let known = h.confirmed_head();
+            let prior = known.as_ref().unwrap_or(&tip);
             let time = match &book.last_open {
-                Some((prior, time)) if prior == &tip => *time,
+                Some((id, time)) if id == prior => *time,
                 _ => {
-                    let Some(time) = reading_time(&log, &tip) else {
+                    let Some(time) = reading_time(&log, prior) else {
                         continue;
                     };
-                    book.last_open = Some((tip.clone(), time));
+                    book.last_open = Some((prior.clone(), time));
                     time
                 }
             };
             // A quota refusal can prevent a real tablet open from reaching
             // the merged head. Report only a newer editor timestamp, never
             // a stock refresh or the time of an upload attempt.
-            let visit = if !unmerged.is_empty()
+            let visit = if pending
                 && matches!(
                     *signal.refused.lock().unwrap(),
                     Some(relay::StorageLimit::Quota)
                 )
-                && h.is_confirmed(&tip)
+                && known.is_some()
                 && self.window.available(&key.library)
             {
                 let writer = relay::Relay::book_writer(&self.relay.writer, &key.library, false);
-                pending_visit(&log, &writer, &unmerged, time)
+                pending_visit(&log, &writer, time)
             } else {
                 None
             };
             let action = if visit.is_some() {
                 Action::Open
-            } else if book.stock_state == StockState::Unresolved || !unmerged.is_empty() {
+            } else if book.stock_state == StockState::Unresolved || pending {
                 Action::Resume
             } else if h.is_confirmed(&tip) && time != 0 {
                 Action::Open
@@ -316,11 +371,51 @@ impl Directory {
                 Action::Seen
             };
             books.insert(key.library.as_str(), entry);
-            survey.push(Item {
-                action,
-                opened: visit.unwrap_or(time),
-                ..seen
-            });
+            let legacy = h.log().legacy_pin(anchor).filter(|_| deferred);
+            reports.push((
+                Item {
+                    action,
+                    opened: visit.unwrap_or(time),
+                    ..seen
+                },
+                anchor.to_owned(),
+                legacy.map(str::to_owned),
+            ));
+        }
+        let mut survey = Vec::new();
+        let mut deferred = Vec::new();
+        for (report, anchor, legacy) in &reports {
+            // The directory can still contain an old pin after migration.
+            // The relay recognizes only the matching save commitment.
+            let mut item = Item {
+                anchor,
+                legacy: legacy.as_deref(),
+                ..*report
+            };
+            if legacy.is_some() {
+                item.action = Action::Resume;
+                if report.action == Action::Seen {
+                    deferred.push(item);
+                    continue;
+                }
+            }
+            survey.push(item);
+        }
+        // A cold reservation must stay on the tablet until requested. If
+        // the account has requested a return or upgraded, bind its old pin
+        // before granting the first upload, including after a lost reply.
+        for batch in deferred.chunks(SCOPE_BATCH) {
+            let scopes: Vec<_> = batch.iter().map(|i| i.scope.to_owned()).collect();
+            let reply = self.relay.window(head, Query::Status(&scopes)).await?;
+            let free = reply.free;
+            self.window.record(scopes.iter().map(String::as_str), reply);
+            survey.extend(batch.iter().copied().filter(|i| {
+                !free
+                    || matches!(
+                        self.window.status.get(i.scope),
+                        Some(Some(State::Requested | State::Returning | State::Upload))
+                    )
+            }));
         }
         for batch in missing.chunks(SCOPE_BATCH) {
             let scopes: Vec<_> = batch.iter().map(|i| i.scope.to_owned()).collect();
@@ -436,7 +531,7 @@ impl Directory {
 
     fn verified_tip(&self, entry: &Entry, log: &mut Journal) -> io::Result<String> {
         let key = entry.book.as_ref().ok_or_else(invalid)?;
-        let h = log.history();
+        let h = &*log;
         let tip = h.live_head(&key.library).ok_or_else(invalid)?;
         if !h.live_range(
             &key.library,
@@ -484,12 +579,7 @@ impl Directory {
             .journal
             .try_lock()
             .map_err(|_| io::ErrorKind::WouldBlock)?;
-        if !log
-            .history()
-            .replica_tips()
-            .map_err(io::Error::other)?
-            .is_empty()
-        {
+        if !log.fully_confirmed() || !log.pending_keys().is_empty() {
             return Err(invalid());
         }
         let tip = self.verified_tip(entry, &mut log)?;
@@ -504,13 +594,11 @@ impl Directory {
         }
         let verify = |store: &crate::store::Store, stock: bool| -> io::Result<Files> {
             let writer = relay::Relay::book_writer(&self.relay.writer, &key.library, stock);
-            if log.history().head(&writer).is_none()
-                || log.history().adoption_target(&writer).is_some()
-            {
+            if log.head(&writer).is_none() || log.needs_install(&writer) {
                 return Err(invalid());
             }
             let root = &store.xochitl_dir;
-            let files = settled(root, doc)?;
+            let files = settled(store, doc)?;
             let mut expected = native_keys(&log, &tip, log.keys(&tip))?;
             if !expected.remove("document")
                 || files.keys().any(|key| !expected.remove(key.as_str()))
@@ -524,7 +612,7 @@ impl Directory {
                     return Err(invalid());
                 }
             }
-            for next in changed_files(&files, &Files::new()) {
+            for next in changed_files(root, &files, &Files::new()) {
                 let (path, bytes) = next?;
                 if !log.matches_entry(&tip, &path, &bytes) {
                     return Err(invalid());
@@ -540,13 +628,13 @@ impl Directory {
                 return Err(invalid());
             }
             let copy = verify(&stock.store, true)?;
-            if copy != settled(&stock.store.xochitl_dir, doc)? || !guard.admission.current() {
+            if copy != settled(&stock.store, doc)? || !guard.admission.current() {
                 return Err(invalid());
             }
         }
         #[cfg(target_os = "linux")]
         let locks = state.store.lock_editor_page(doc)?;
-        if settled(&state.store.xochitl_dir, doc)? != files {
+        if settled(&state.store, doc)? != files {
             return Err(invalid());
         }
         #[cfg(target_os = "linux")]
@@ -559,8 +647,9 @@ impl Directory {
 
 // Inventory deliberately ignores work in progress. For offload there must be
 // no outstanding installation, stock sidecar or deletion in either copy.
-pub(super) fn settled(root: &Path, doc: &str) -> io::Result<Files> {
-    let files = inventory(root, doc)?;
+pub(super) fn settled(store: &crate::store::Store, doc: &str) -> io::Result<Files> {
+    let root = &store.xochitl_dir;
+    let files = inventory(store, doc)?;
     for entry in fs::read_dir(root)? {
         let file = entry?;
         let name = file.file_name();

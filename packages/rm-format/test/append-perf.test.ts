@@ -4,7 +4,7 @@
  * P-stroke page O(P^2). appendLines computes both once per batch.
  */
 import { describe, expect, test } from 'bun:test'
-import { RmDocument, crdtId, crdtIdKey, Pen, PenColor, isLine, createRootText, insertText, lww, mergeRootTextInto, mergeLegacyRootTextInto } from '../src/index'
+import { RmDocument, crdtId, crdtIdKey, END_MARKER, Pen, PenColor, isLine, createRootText, insertText, lww } from '../src/index'
 import { RESERVED_CLOCK_FLOOR } from '../src/crdt-id'
 import { polylineToPoints } from '../../rm-ink/src/points'
 
@@ -16,6 +16,52 @@ const mkLine = (x: number) => ({
 })
 
 describe('appendLines', () => {
+    test.each([true, false])('layer, stroke and default-layer order use mapped author bytes (reversed=%s)', reversed => {
+        // A starts with 7c on the wire. B starts with 01 despite its higher
+        // printable UUID. Their slot numbers depend on who opened the page.
+        const B = 'ff000001-0000-4000-8000-000000000001'
+        const doc = RmDocument.empty(reversed ? B : A)
+        const original = doc.layers()[0]!
+        doc.createLayer('A', { authorUuid: A })
+        const layer = doc.createLayer('B', { authorUuid: B })
+        for (const block of doc.blocks) {
+            if (block.type === 'sceneGroupItem' && block.itemId.part1 !== 0) {
+                block.leftId = END_MARKER
+                block.rightId = original.itemId
+            }
+        }
+        const a = doc.appendLine(mkLine(1), { authorUuid: A })
+        const b = doc.appendLine(mkLine(2), { authorUuid: B })
+        b.leftId = END_MARKER
+        const bytes = doc.serialize()
+        const parsed = RmDocument.parse(bytes)
+        expect(parsed.layers().map(row => row.label)).toEqual(['B', 'A', 'Layer 1'])
+        expect(parsed.defaultLayerId()).toEqual(layer)
+        expect(a.parentId).toEqual(layer)
+        expect([...parsed.tree().walk()].filter(([, item]) => isLine(item)).map(([id]) => id))
+            .toEqual([b.itemId, a.itemId])
+        expect(parsed.serialize()).toEqual(bytes)
+    })
+
+    test('an insertion beside compact erased ink uses the final erased clock', () => {
+        const doc = RmDocument.empty(A)
+        const parentId = doc.defaultLayerId()!
+        const itemId = crdtId(1, 40)
+        doc.blocks.push({
+            type: 'sceneTombstoneItem', version: { min: 1, current: 1 },
+            extraData: new Uint8Array(), extraValueData: new Uint8Array(),
+            parentId, itemId, leftId: END_MARKER, rightId: END_MARKER, deletedLength: 10,
+        })
+        expect(doc.appendFrontier(parentId)).toEqual(crdtId(1, 49))
+        expect(doc.forkForInkEdits().appendLine(mkLine(1), { authorUuid: A }).leftId).toEqual(crdtId(1, 49))
+        const inserted = doc.insertLineAt(mkLine(1), { authorUuid: A, beforeIndex: 0 })
+        expect(inserted.leftId).toEqual(crdtId(1, 49))
+        expect(inserted.rightId).toEqual(END_MARKER)
+        expect(RmDocument.parse(doc.serialize()).originsAt(parentId, 0)).toEqual({
+            leftId: crdtId(1, 49), rightId: inserted.itemId,
+        })
+    })
+
     test('sequential global-Lamport ids, each chained onto the previous (E10)', () => {
         const doc = RmDocument.empty(A)
         const before = doc.maxClock()
@@ -57,23 +103,11 @@ describe('appendLines', () => {
         expect(() => doc.createLayer('New', { authorUuid })).toThrow(/clock/)
         expect(() => insertText(doc, null, 'AB', { authorUuid })).toThrow(/clock/)
         expect(doc.serialize()).toEqual(before)
-        expect(insertText(doc, null, '🌱', { authorUuid }).part2).toBe(RESERVED_CLOCK_FLOOR - 1)
+        // An astral character occupies two native clocks, like QString.
+        expect(() => insertText(doc, null, '🌱', { authorUuid })).toThrow(/clock/)
+        expect(doc.serialize()).toEqual(before)
+        expect(insertText(doc, null, 'A', { authorUuid }).part2).toBe(RESERVED_CLOCK_FLOOR - 1)
         expect(() => doc.appendLine(mkLine(4), { authorUuid })).toThrow(/clock/)
-    })
-
-    test('a failed text merge leaves earlier runs and authors untouched', () => {
-        const other = RmDocument.empty(A)
-        createRootText(other)
-        const first = insertText(other, null, 'a', { authorUuid: A })
-        insertText(other, first, 'b', { authorUuid: A })
-        const doc = RmDocument.empty('b0000000-0000-4000-a000-000000000002')
-        createRootText(doc)
-        doc.rootTextBlock!.text.styles.set('0:0', lww(crdtId(1, RESERVED_CLOCK_FLOOR - 2), 1))
-        const before = doc.serialize()
-        for (const merge of [mergeRootTextInto, mergeLegacyRootTextInto]) {
-            expect(() => merge(doc, other)).toThrow(/clock/)
-            expect(doc.serialize()).toEqual(before)
-        }
     })
 
     test('a new author cannot take an undeclared ink or image timestamp slot', () => {

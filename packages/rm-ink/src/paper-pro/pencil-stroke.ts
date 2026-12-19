@@ -1,4 +1,4 @@
-import { Pen, type Line } from "@weft/rm-format";
+import { PaperProPen, type Line } from "@weft/rm-format";
 import { nominalStrokeBounds } from "./stroke-bounds";
 import {
   multiplyAdd,
@@ -29,7 +29,7 @@ export function pencilStrokeSpans(
   const originY = Math.round(camera.y);
   // Pencil and Ballpoint share this fill. The scene culls their tiles using
   // different nominal widths before it reads the recorded mesh widths.
-  const nominalWidth = line.tool === Pen.BALLPOINT_2 ? 18 : 4;
+  const nominalWidth = line.tool === PaperProPen.PENCIL_2 ? 18 : 4;
   const { left, top, right, bottom } = nominalStrokeBounds(
     line,
     camera,

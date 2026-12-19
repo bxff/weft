@@ -19,11 +19,24 @@ In a notebook, open **Page templates** to choose a background from your tablet.
 
 **Synced with Weft** means Weft has your edit. Your tablet may still need to download it. Open the page there to check.
 
+## Branches and links
+
+Open **Main → Create branch** to try a change without sending it to your tablet. To start from an earlier save, open **History**, preview the save and choose **Create branch**.
+
+Open the branch menu to compare pages.
+
+- **Update from Main** brings recent edits into the branch. Check the preview, choose **Use Main** or **Use branch** where the edits overlap, then choose **Update branch**.
+- **Review changes** shows what will reach your tablet. Confirm any page or background changes, then choose **Merge into Main**. Weft archives the branch and closes its public links.
+
+To invite someone, open **Share** on the branch. **Create view link** lets anyone with the link read and copy all pages, including future edits. **Create edit link** also lets them draw, erase and change existing pages. Guest edits can use up to 64 MiB of your storage.
+
+Both links include original PDFs and photos with their embedded information. Page names, Main and earlier private history stay private. Open the branch to pass edits between links. Revoking a link stops future access. People keep any copies they saved.
+
 ## When edits overlap
 
 Circle a word offline and underline it on your tablet. When you reconnect, Weft can keep both marks. Incoming edits appear after you finish drawing or typing.
 
-Each save records which version you edited. Both devices use that information to combine handwriting, text, layers, images and shapes. Earlier saves remain in **History**.
+Each save lists the edits the device had already seen. That lets both devices combine handwriting, text, layers, images and shapes. Earlier saves remain in **History**.
 
 Retrying a save won’t duplicate a stroke. If two tablets reuse a stroke ID, Weft checks the ink and layer position. You can erase the marks independently when Weft can tell them apart.
 

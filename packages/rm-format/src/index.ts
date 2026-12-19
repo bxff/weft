@@ -1,9 +1,10 @@
 /**
  * reMarkable .rm v6 codec.
  *
- * Pure, isomorphic TypeScript. Round-trip safe: unknown fields and unparsable
- * blocks are preserved byte-exact (see blocks.ts).
+ * Synchronous Rust/WASM page codec with mutable TypeScript views.
  */
+
+export { imageMoveOrigin, withImageMoveOrigin, splitLines } from './codec.js'
 
 export {
     type CrdtId,
@@ -29,6 +30,7 @@ export {
 
 export {
     Pen,
+    PaperProPen,
     PenColor,
     ParagraphStyle,
     type Point,
@@ -52,6 +54,9 @@ export { TaggedBlockReader, TaggedBlockWriter, BlockOverflowError } from './tagg
 export {
     BlockType,
     type RmBlock,
+    type ReadOptions,
+    type LegacyPageOptions,
+    convertLegacyPage,
     type BlockVersion,
     type AuthorIdsBlock,
     type MigrationInfoBlock,
@@ -90,7 +95,7 @@ export {
     type TextParagraph,
     type TextSpan,
 } from './text-doc.js'
-export { RmDocument } from './document.js'
+export { RmDocument, tombstoneItem } from './document.js'
 export {
     assertNoOpaqueRootText,
     createRootText,
@@ -99,17 +104,10 @@ export {
     deleteText,
     setParagraphStyle,
     planFormatEdits,
-    mergeRootTextInto,
-    mergeLegacyRootTextInto,
     RootTextAuthorConflict,
     RootTextIdentityConflict,
     RootTextWireConflict,
-    rootTextUnresolvedMergeSlots,
-    verifyOpaqueRootText,
-    rootTextStateKey,
     diffCodePoints,
     type FormatPlan,
     type CodePointDiff,
-    type RootTextLineage,
-    type RootTextMergeLineage,
 } from './text-edit.js'

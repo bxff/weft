@@ -1,0 +1,334 @@
+//! Synchronous WASM entry points for the offline page package. No imports,
+//! JS handles or host pointers. Scratch storage lives for one call. The host
+//! copies every field it retains before invoking another operation.
+#![cfg(target_arch = "wasm32")]
+
+#[path = "../../device/revisions/src/codec.rs"]
+pub mod codec;
+use codec::{Fields, Reader};
+use std::cell::RefCell;
+
+thread_local! {
+    static IO: RefCell<[Fields; 2]> = RefCell::default();
+}
+
+#[no_mangle]
+pub fn prepare(numbers: usize, bytes: usize) {
+    IO.with_borrow_mut(|[input, _]| {
+        input.numbers.resize(numbers, 0.);
+        input.bytes.resize(bytes, 0);
+    });
+}
+
+#[no_mangle]
+pub fn values(i: usize) -> *const f64 {
+    IO.with_borrow(|io| io[i].numbers.as_ptr())
+}
+
+#[no_mangle]
+pub fn data(i: usize) -> *const u8 {
+    IO.with_borrow(|io| io[i].bytes.as_ptr())
+}
+
+#[no_mangle]
+pub fn value_count() -> usize {
+    IO.with_borrow(|io| io[1].numbers.len())
+}
+
+#[no_mangle]
+pub fn byte_count() -> usize {
+    IO.with_borrow(|io| io[1].bytes.len())
+}
+
+fn run(f: impl FnOnce(&Fields, &mut Fields) -> Result<(), &'static str>) -> bool {
+    IO.with_borrow_mut(|[input, output]| {
+        output.clear();
+        match f(input, output) {
+            Ok(()) => true,
+            Err(message) => {
+                output.clear();
+                output.bytes.extend(message.as_bytes());
+                false
+            }
+        }
+    })
+}
+
+#[no_mangle]
+pub fn decode(strict: bool, previous: bool) -> bool {
+    run(|input, output| {
+        let reader = if previous {
+            Reader::PaperPro326
+        } else {
+            Reader::PaperPro329
+        };
+        codec::decode_page(&input.bytes, reader, strict, output)
+    })
+}
+
+#[no_mangle]
+pub fn encode() -> bool {
+    run(codec::encode_page)
+}
+
+#[no_mangle]
+pub fn image_origin() -> bool {
+    run(|input, output| {
+        let mut extra = &input.bytes[..];
+        let origin = codec::image_origin(&mut extra)?;
+        match input.numbers[..] {
+            [] => {
+                if let Some((slot, clock)) = origin {
+                    output.numbers.extend([slot as f64, clock as f64]);
+                }
+            }
+            [slot, clock] => {
+                if slot != slot as u16 as f64
+                    || clock != clock as u64 as f64
+                    || clock >= ((1_u64 << 48) - 2) as f64
+                    || clock == 0.
+                {
+                    return Err("Invalid image move origin");
+                }
+                output.bytes.push(0x5f);
+                codec::write_var(&mut output.bytes, slot as u64);
+                codec::write_var(&mut output.bytes, clock as u64);
+                output.bytes.extend(extra);
+            }
+            _ => return Err("Invalid image move origin"),
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub fn varuint() -> bool {
+    run(|input, output| {
+        if let Some(value) = input.numbers.first() {
+            if *value != *value as u64 as f64 || *value >= (1_u64 << 53) as f64 {
+                return Err("varuint out of range");
+            }
+            codec::write_var(&mut output.bytes, *value as u64);
+        } else {
+            let mut bytes = &input.bytes[..];
+            let value = codec::read_unsigned::<53>(&mut bytes).ok_or("Invalid varuint")?;
+            output
+                .numbers
+                .extend([value as f64, (input.bytes.len() - bytes.len()) as f64]);
+        }
+        Ok(())
+    })
+}
+
+#[path = "../../device/revisions/src/order.rs"]
+pub mod order;
+
+/// Compare two physical records without transferring a page or allocating
+/// a second author table. The SDK supplies the incoming wire UUID's ordering
+/// relative to the current one. All native clocks fit exactly in a JS number.
+#[no_mangle]
+pub fn stamp_wins(next: f64, current: f64, author_order: i32) -> bool {
+    order::register_rank((author_order, next as u64)) >= order::register_rank((0, current as u64))
+}
+
+#[no_mangle]
+pub fn membership_wins(next: f64, current: f64, author_order: i32) -> bool {
+    order::membership_rank((author_order, next as u64))
+        > order::membership_rank((0, current as u64))
+}
+
+#[no_mangle]
+pub fn sequence_order(reject_cycles: bool, ranked: bool, scene: bool) -> bool {
+    run(|input, output| {
+        let rows = input.numbers.iter().map(|x| *x as u32).collect::<Vec<_>>();
+        let order = order::sequence_order(&rows, &input.bytes, reject_cycles, ranked, scene)?;
+        output.numbers.extend(order.into_iter().map(f64::from));
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub fn frame() -> bool {
+    run(|input, output| {
+        if input.numbers.is_empty() {
+            let (size, header) = codec::frame_header(&mut &input.bytes[..])
+                .ok_or("Incomplete native block header")?;
+            output.numbers.push(size as f64);
+            output.numbers.extend(header.into_iter().map(f64::from));
+        } else {
+            let [size, extra, min, current, tag] = input.numbers[..] else {
+                return Err("Invalid block header");
+            };
+            if [extra, min, current, tag]
+                .iter()
+                .any(|v| *v as u8 as f64 != *v)
+            {
+                return Err("Invalid block header");
+            }
+            output.bytes.extend((size as u32).to_le_bytes());
+            output
+                .bytes
+                .extend([extra as u8, min as u8, current as u8, tag as u8]);
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub fn text_value(read: bool) -> bool {
+    run(|input, output| {
+        if read {
+            codec::decode_text_value(&input.bytes, output)
+        } else {
+            let code = input.numbers.first().map(|v| *v as u32);
+            codec::encode_text_value(&input.bytes, code, output)
+        }
+    })
+}
+
+#[no_mangle]
+pub fn style(require_known: bool) -> bool {
+    run(|input, output| {
+        if require_known && !codec::style::known(&input.bytes) {
+            return Err("Unsupported native paragraph properties");
+        }
+        match input.numbers[..] {
+            [] => {
+                for (key, value) in codec::style::properties(&input.bytes) {
+                    output.numbers.extend([key as f64, value as f64]);
+                }
+            }
+            [size, depth] => {
+                output.bytes =
+                    codec::style::encode(size as u32, (depth >= 0.).then_some(depth as u32));
+            }
+            [at, mode, depth] => {
+                let (previous, changes) = input
+                    .bytes
+                    .split_at_checked(at as usize)
+                    .ok_or("Invalid paragraph style")?;
+                let indent = (mode != 0.).then_some((mode == 2.).then_some(depth as u32));
+                output.bytes = codec::style::update(previous, changes, indent);
+            }
+            _ => return Err("Invalid paragraph style"),
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub fn version() -> bool {
+    run(|input, output| {
+        output
+            .numbers
+            .push(codec::page_version(&input.bytes).unwrap_or(0) as f64);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub fn convert(width: f64, height: f64, landscape: bool) -> bool {
+    run(|input, output| {
+        let fields: &[f64; 16] = input
+            .numbers
+            .as_slice()
+            .try_into()
+            .map_err(|_| "Missing conversion author")?;
+        let uuid = fields.map(|n| n as u8);
+        let geometry = codec::PageGeometry {
+            width,
+            height,
+            landscape,
+        };
+        output.bytes = codec::convert_legacy(&input.bytes, uuid, geometry)?;
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub fn split_lines() -> bool {
+    run(|input, output| {
+        for page in codec::split_lines(&input.bytes)? {
+            output.numbers.push(page.len() as f64);
+            output.bytes.extend(page);
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub fn scene_stamps() -> bool {
+    run(|input, output| {
+        for (slot, clock) in codec::scene_stamps(&input.bytes)? {
+            output.numbers.extend([slot as f64, clock as f64]);
+        }
+        Ok(())
+    })
+}
+
+/// One transfer for every physical root. The UUID table uses dense indices,
+/// including the system UUID at zero. Negative lengths denote erasures.
+#[no_mangle]
+pub fn roots() -> bool {
+    use codec::roots::{assemble, Frame};
+    use order::{Id, Item};
+    run(|input, output| {
+        let authors = input.bytes.as_chunks::<16>().0;
+        let mut numbers = input.numbers.iter();
+        let next = |it: &mut std::slice::Iter<'_, f64>| {
+            it.next().copied().ok_or("Invalid native root layout")
+        };
+        let id = |it: &mut std::slice::Iter<'_, f64>| {
+            let actor = authors
+                .get(next(it)? as usize)
+                .ok_or("Missing text author")?;
+            Ok::<_, &'static str>(Id(*actor, next(it)? as u64))
+        };
+        let mut frames = Vec::new();
+        while let Some(&runs) = numbers.next() {
+            let styles = next(&mut numbers)? as usize;
+            let mut frame = Frame::default();
+            if next(&mut numbers)? != 0. {
+                frame.width = Some((id(&mut numbers)?, next(&mut numbers)? as f32));
+            }
+            for _ in 0..runs as usize {
+                let key = id(&mut numbers)?;
+                let left = id(&mut numbers)?;
+                let right = id(&mut numbers)?;
+                let len = next(&mut numbers)?;
+                frame.runs.push((
+                    Item {
+                        id: key,
+                        left: (left != Id([0; 16], 0)).then_some(left),
+                        right: (right != Id([0; 16], 0)).then_some(right),
+                        len: len.abs() as u64,
+                    },
+                    len < 0.,
+                ));
+            }
+            for _ in 0..styles {
+                frame.styles.push((id(&mut numbers)?, id(&mut numbers)?));
+            }
+            frames.push(frame);
+        }
+        let view = assemble(&frames)?;
+        let out = &mut output.numbers;
+        out.extend([
+            view.width.map_or(-1., |i| i as f64),
+            view.center as u8 as f64,
+            view.styles.len() as f64,
+        ]);
+        for (frame, style) in view.styles {
+            out.extend([frame as f64, style as f64]);
+        }
+        for (frame, run) in view.runs {
+            out.extend([
+                frame as f64,
+                run.index as f64,
+                run.offset as f64,
+                run.len as f64,
+            ]);
+        }
+        Ok(())
+    })
+}

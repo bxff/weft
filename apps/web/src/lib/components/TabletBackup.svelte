@@ -1,5 +1,6 @@
 <script lang="ts">
-    import ShellCommand from "./ShellCommand.svelte"
+    import { weftCli } from '$lib/installer'
+    import ShellCommand from './ShellCommand.svelte'
     import PaperProSetupTour from './PaperProSetupTour.svelte'
 
     let { acknowledged = $bindable(false) }: { acknowledged: boolean } = $props()
@@ -55,9 +56,9 @@
                 class="wf-link" target="_blank" rel="noreferrer">50-day sync window</a> may exist only on the tablet.
         </p>
         <p class="my-2">
-            From the Weft folder you used in step 1, run this command in Terminal. Choose a new folder for the backup.
+            Run this command in Terminal. Choose a new folder for the backup.
         </p>
-        <ShellCommand command={'bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"'} />
+        <ShellCommand command={weftCli + ' backup --output "$HOME/reMarkable backup"'} />
         <h3 class="backup-subhead">2.3. Check the backup before resetting.</h3>
         <p class="my-2">
             You can back up large PDFs. To restore one, the whole <code class="wf-icode">.rmdoc</code> upload
@@ -70,7 +71,7 @@
         <p class="my-2">
             Leave the tablet connected and close the USB library tab. This check reads the files again without uploading anything.
         </p>
-        <ShellCommand command={'bun apps/cli/src/cli.ts restore --before-reset --input "$HOME/reMarkable backup"'} />
+        <ShellCommand command={weftCli + ' restore --before-reset --input "$HOME/reMarkable backup"'} />
         <p class="my-2">
             <strong>Do not reset</strong> unless the check verifies every file and folder.
             If it fails, keep the originals on your tablet. If you edit a file after the check, back up again.

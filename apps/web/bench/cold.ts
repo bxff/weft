@@ -1,18 +1,15 @@
 // Run against the production build. Each sample opens the same encrypted
 // notebook in a clean profile, with no HTTP cache or local revision log.
 import { chromium } from '@playwright/test'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { join } from 'node:path'
-import { tmpdir } from 'node:os'
+import { directoryId, notebookAppend } from '../../../e2e/v3'
 import { button, canvas, createItem, createLibrary, login, openNotebook, unlock } from '../../../e2e/notebook'
 import { startTestRelay } from '../../../e2e/test-relay'
 import { installVisibleInkProbe } from './visible-ink'
 
 const runs = Number(process.env.WEFT_BENCH_RUNS ?? 5)
 if (!Number.isSafeInteger(runs) || runs < 1) throw Error('Choose at least one run')
-const dir = await mkdtemp(join(tmpdir(), 'weft-cold-'))
 const relay = await startTestRelay({ WEFT_PASSWORD: 'browser-fixture' }, {
-    db: join(dir, 'relay.db'), staticDir: process.env.WEFT_BENCH_BUILD_DIR ?? 'apps/web/build',
+    staticDir: process.env.WEFT_BENCH_BUILD_DIR ?? 'apps/web/build',
 })
 try {
     const browser = await chromium.launch({ channel: process.env.WEFT_BENCH_CHANNEL ?? 'chromium' })
@@ -27,7 +24,13 @@ try {
         await seed.mouse.move(x + width / 2, y + 200)
         await seed.mouse.down()
         await seed.mouse.move(x + width / 2 + 150, y + 300, { steps: 48 })
-        await seed.mouse.up()
+        // A local save can appear in Library before a new profile can
+        // download it. Wait for the ink, ignoring directory and cover writes.
+        const directory = directoryId(seed)
+        await Promise.all([
+            seed.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok()),
+            seed.mouse.up(),
+        ])
         await button(seed, 'Close').click()
         await button(seed, 'Sketch').click({ trial: true })
         await seed.close()
@@ -54,5 +57,4 @@ try {
     }
 } finally {
     await relay.stopAndWait()
-    await rm(dir, { recursive: true, force: true })
 }

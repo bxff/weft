@@ -1,18 +1,17 @@
 //! Browser shapes own native lines by author UUID and clock, never by file-local slot.
 use crate::ink::Portable;
-use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-#[derive(Deserialize, Serialize)]
-struct Shape {
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Shape {
     #[serde(rename = "shapeId")]
-    id: String,
+    pub(crate) id: String,
     // The browser hashes JSON.stringify(props), including object key order.
-    props: Box<RawValue>,
+    pub(crate) props: Box<RawValue>,
     #[serde(flatten)]
-    data: Value,
+    pub(crate) data: Value,
     // Only a verified whole-object move supplies these bounds.
     #[serde(skip)]
     translated: Option<[(f64, f64); 2]>,
@@ -20,13 +19,13 @@ struct Shape {
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Overlay {
-    shapes: Vec<Shape>,
+pub(crate) struct Overlay {
+    pub(crate) shapes: Vec<Shape>,
     #[serde(default)]
-    tombstones: BTreeMap<String, Value>,
+    pub(crate) tombstones: BTreeMap<String, Value>,
 }
 
-fn version(v: &Value) -> bool {
+pub(crate) fn version(v: &Value) -> bool {
     v["ts"].is_number() && v["actor"].is_string()
 }
 
@@ -50,7 +49,7 @@ fn coordinate(n: f64) -> Option<Value> {
 }
 
 impl Overlay {
-    fn read(bytes: Option<&[u8]>) -> Option<Self> {
+    pub(crate) fn read(bytes: Option<&[u8]>) -> Option<Self> {
         let Some(bytes) = bytes else {
             return Some(Self::default());
         };
@@ -61,35 +60,13 @@ impl Overlay {
         }
         let mut page: Self = serde_json::from_slice(bytes).ok()?;
         let mut ids = HashSet::new();
+        let mut claims = HashSet::new();
         for shape in &mut page.shapes {
-            // RawValue preserves the browser's key order but skips checking
-            // whether escaped surrogate pairs form valid Unicode.
-            if shape.props.get().contains("\\u") {
-                serde_json::from_str::<Value>(shape.props.get()).ok()?;
-            }
-            let s = &mut shape.data;
-            for axis in ["x", "y", "rotation"] {
-                s[axis] = coordinate(s[axis].as_f64()?)?;
-            }
-            if !ids.insert(&shape.id)
-                || !matches!(
-                    s["kind"].as_str()?,
-                    "text" | "geo" | "arrow" | "line" | "draw-native" | "note" | "highlight"
-                )
-                || !matches!(s["state"].as_str()?, "live" | "detached")
-                || !s["renderRevision"].is_string()
-                || !version(&s["version"])
-                || ![
-                    "propsVersion",
-                    "poseVersion",
-                    "opacityVersion",
-                    "browserIndexVersion",
-                ]
-                .iter()
-                .all(|k| s.get(k).is_none_or(version))
-            {
+            shape.validate()?;
+            if !ids.insert(&shape.id) {
                 return None;
             }
+            shape.projections(|id| claims.insert(id))?;
         }
         page.tombstones.values().all(version).then_some(page)
     }
@@ -103,92 +80,111 @@ impl Overlay {
             self.tombstones.insert(id, stamp);
         }
     }
-
-    fn merge(
-        mut self,
-        other: Self,
-        originals: &BTreeMap<String, Shape>,
-        mut projected: HashMap<String, Option<Shape>>,
-        obsolete: &mut HashSet<crate::ink::Portable>,
-    ) -> Option<Self> {
-        for (id, stamp) in other.tombstones {
-            self.retire(id, stamp);
-        }
-        // Preserve local paint order, then append new incoming shapes.
-        let mut pairs: IndexMap<String, (Shape, Option<Value>)> = IndexMap::new();
-        for mut s in self.shapes.into_iter().chain(other.shapes) {
-            if let Some((winner, peer)) = pairs.get_mut(&s.id) {
-                if let Some(result) = projected.remove(&s.id) {
-                    if let Some(mut shape) = result {
-                        metadata(
-                            &mut shape.data,
-                            Some(&winner.data),
-                            self.tombstones.get(&s.id),
-                        )?;
-                        *winner = shape;
-                        *peer = Some(s.data);
-                    } else {
-                        self.tombstones.insert(s.id, s.data["version"].take());
-                    }
-                    continue;
-                }
-                // Only compare writes to the same incarnation of a shape.
-                // A tablet move can keep the browser version. A legacy
-                // opacity edit can advance it without changing any lines.
-                let old = originals.get(&s.id).filter(|old| {
-                    self.tombstones
-                        .get(&s.id)
-                        .is_none_or(|v| newer(&old.data["version"], v))
-                });
-                let changed = |shape: &Shape| old.is_none_or(|o| !o.same_projection(shape));
-                match (changed(winner), changed(&s)) {
-                    (false, true) => std::mem::swap(winner, &mut s),
-                    (true, false) => (),
-                    _ => {
-                        if newer(&s.data["version"], &winner.data["version"]) {
-                            std::mem::swap(winner, &mut s);
-                        } else if !newer(&winner.data["version"], &s.data["version"])
-                            && !winner.same_source(&s)
-                        {
-                            return None;
-                        }
-                        if old.is_some_and(|o| o.moved_to(winner) && o.moved_to(&s))
-                            && !winner.same_projection(&s)
-                        {
-                            s.projections(|id| obsolete.insert(id))?;
-                        }
-                    }
-                }
-                *peer = Some(s.data);
-            } else {
-                pairs.insert(s.id.clone(), (s, None));
-            }
-        }
-        self.shapes = Vec::new();
-        for (id, (mut winner, other)) in pairs {
-            let deleted = self.tombstones.get(&id);
-            if deleted.is_some_and(|v| !newer(&winner.data["version"], v)) {
-                continue;
-            }
-            metadata(&mut winner.data, other.as_ref(), deleted)?;
-            self.shapes.push(winner);
-        }
-        Some(self)
-    }
 }
 
 impl Shape {
-    fn moved_to(&self, next: &Self) -> bool {
-        self.data["state"] == "live"
-            && next.data["state"] == "live"
-            && self.data["kind"] == next.data["kind"]
-            && self.props.get() == next.props.get()
-            && newer(&next.data["version"], &self.data["version"])
-            // Moving away and back creates new lines at the original pose.
-            && self.data["rendered"] != next.data["rendered"]
+    pub(crate) fn layer(&self) -> Option<Portable> {
+        let layer = self.data.get("layer")?;
+        if layer.get("authorUuid")?.is_null() {
+            let clock = layer["clock"].as_u64()?;
+            (clock > 0 && clock < 1 << 48).then_some(([0; 16], clock))
+        } else {
+            reference(layer)
+        }
     }
 
-    fn same_projection(&self, other: &Self) -> bool {
+    pub(crate) fn validate(&mut self) -> Option<()> {
+        if self.id.is_empty() || self.data.get("layer").is_some() && self.layer().is_none() {
+            return None;
+        }
+        // RawValue preserves the browser's key order but skips checking
+        // whether escaped surrogate pairs form valid Unicode.
+        if self.props.get().contains("\\u") {
+            serde_json::from_str::<Value>(self.props.get()).ok()?;
+        }
+        let s = &mut self.data;
+        for axis in ["x", "y", "rotation"] {
+            s[axis] = coordinate(s[axis].as_f64()?)?;
+        }
+        if !matches!(
+            s["kind"].as_str()?,
+            "text" | "geo" | "arrow" | "line" | "draw-native" | "note" | "highlight" | "group"
+        ) || s
+            .get("parentId")
+            .is_some_and(|parent| !parent.is_string() || parent == &self.id)
+            || s.get("browserIndex")
+                .is_some_and(|value| !value.is_string())
+            || s.get("coordinateSpace")
+                .is_some_and(|value| value != "page")
+            || s.get("opacity")
+                .is_some_and(|v| v.as_f64().is_none_or(|n| !(0.0..=1.0).contains(&n)))
+            || s["kind"] == "group" && !s["rendered"].as_array()?.is_empty()
+            || s.get("inkChildren").is_some_and(|children| {
+                s["kind"] != "group"
+                    || children.as_array().is_none_or(|members| {
+                        members.iter().any(|member| {
+                            !member["shapeId"].is_string()
+                                || !member["index"].is_string()
+                                || reference(&member["item"]).is_none()
+                        })
+                    })
+            })
+            || s.get("inkTargets").is_some_and(|targets| {
+                s["kind"] != "arrow"
+                    || targets.as_array().is_none_or(|links| {
+                        links.len() > 2
+                            || links.iter().any(|link| {
+                                !link["shapeId"].is_string() || reference(&link["item"]).is_none()
+                            })
+                    })
+            })
+            || !matches!(s["state"].as_str()?, "live" | "detached")
+            || !s["renderRevision"].is_string()
+            || !version(&s["version"])
+            || ![
+                "propsVersion",
+                "poseVersion",
+                "opacityVersion",
+                "browserIndexVersion",
+            ]
+            .iter()
+            .all(|k| s.get(k).is_none_or(version))
+        {
+            return None;
+        }
+        let mut keys = HashSet::new();
+        let mut glyphs = Vec::new();
+        for part in s["rendered"].as_array()? {
+            let key = part["partKey"].as_str()?;
+            if !keys.insert(key) {
+                return None;
+            }
+            let length = part.get("sourceLength").map_or(Some(1), Value::as_u64)?;
+            if !(1..1 << 32).contains(&length) {
+                return None;
+            }
+            if let Some(offset) = key
+                .strip_prefix("label:")
+                .unwrap_or(key)
+                .strip_prefix("glyph:")
+            {
+                if !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit()) {
+                    let start = offset.parse::<u32>().ok()? as u64;
+                    if start + length > 1 << 32 {
+                        return None;
+                    }
+                    glyphs.push((start, start + length));
+                }
+            }
+        }
+        glyphs.sort_unstable();
+        if glyphs.windows(2).any(|p| p[0].1 > p[1].0) {
+            return None;
+        }
+        Some(())
+    }
+
+    pub(crate) fn same_projection(&self, other: &Self) -> bool {
         fn content(data: &Value) -> impl Iterator<Item = (&String, &Value)> {
             data.as_object().into_iter().flatten().filter(|(k, _)| {
                 !matches!(
@@ -216,10 +212,97 @@ impl Shape {
         self.id == other.id && self.same_revision(&other.data) && self.same_projection(other)
     }
 
+    // One writer may erase a suffix in a single gesture while another
+    // detaches it with an interior erase before reaching the same result.
+    // An explicit browser re-attachment has its own object version.
+    pub(crate) fn keep_detached(&mut self, other: &Self) {
+        if self.data["state"] == "live" && other.data["state"] == "detached" {
+            self.data["state"] = "detached".into();
+            if !self.same_source(other) {
+                self.data["state"] = "live".into();
+            }
+        }
+    }
+
+    // A tablet moved some strokes while another tablet independently
+    // erased or moved others. Both projections can therefore name retired
+    // strokes. An inherited part keeps its identity and stroke order on a
+    // verified translation. Never borrow strokes from a browser redraw.
+    pub(crate) fn recover_moves(
+        &mut self,
+        others: &[Self],
+        erased: &HashSet<Portable>,
+        origins: &HashMap<Portable, Portable>,
+    ) -> Option<()> {
+        if self.data["renderRevision"] != "" {
+            return Some(());
+        }
+        let mut replacements = HashMap::new();
+        for source in others {
+            if source.data["renderRevision"] != ""
+                || source.data["kind"] != self.data["kind"]
+                || source.data["layer"] != self.data["layer"]
+                || !self.same_revision(&source.data)
+            {
+                continue;
+            }
+            for part in source.data["rendered"].as_array()? {
+                if part["contentHash"] != "" {
+                    continue;
+                }
+                let key = part["partKey"].as_str()?;
+                let width = part["sourceLength"].as_u64().unwrap_or(1);
+                let items = part["items"].as_array()?;
+                for (index, item) in items.iter().enumerate() {
+                    if let Some(&origin) = origins.get(&reference(item)?) {
+                        replacements.insert((key, width, items.len(), index), (item, origin));
+                    }
+                }
+            }
+        }
+        if replacements.is_empty() {
+            return Some(());
+        }
+        let mut moved = false;
+        for part in self.data["rendered"].as_array_mut()? {
+            let key = part["partKey"].as_str()?.to_owned();
+            let width = part["sourceLength"].as_u64().unwrap_or(1);
+            let items = part["items"].as_array_mut()?;
+            let count = items.len();
+            let mut changed = false;
+            for (index, item) in items.iter_mut().enumerate() {
+                let id = reference(item)?;
+                if erased.contains(&id) {
+                    if let Some(&(replacement, origin)) =
+                        replacements.get(&(key.as_str(), width, count, index))
+                    {
+                        // On repeated moves the link names the *first*
+                        // placement, already absent from both candidates.
+                        // Never borrow the successor of another live slot.
+                        if origin == id || !erased.contains(&origin) {
+                            *item = replacement.clone();
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                part["contentHash"] = "".into();
+                moved = true;
+            }
+        }
+        if moved {
+            // No individual save proves a uniform move of the combined
+            // selection. Keep all the ink for explicit re-attachment.
+            self.data["state"] = "detached".into();
+        }
+        Some(())
+    }
+
     // Offline saves can detach a shape before later erases resolve a hole.
     // Accept that loss of editability only when the entire source still
     // matches. Reattachment must be an explicit browser edit.
-    fn verify_projection(&mut self, actual: &Self) -> Option<bool> {
+    fn verify_projection(&mut self, actual: &Self) -> Option<()> {
         let detached = self.data["state"] == "live" && actual.data["state"] == "detached";
         if detached {
             self.data["state"] = "detached".into();
@@ -233,25 +316,29 @@ impl Shape {
                 }
             }
         }
-        self.same_source(actual).then_some(detached)
+        self.same_source(actual).then_some(())
     }
 
     // Detachment prevents automatic positioning. A detached label still
     // owns its remaining glyphs, including across separate tablet saves.
-    fn rebind(&mut self, changes: &crate::ink::LineChanges) -> Option<()> {
+    pub(crate) fn rebind(&mut self, changes: &crate::ink::LineChanges) -> Option<()> {
         let detached = self.data["state"] == "detached";
         let mut uniform = !detached;
         let mut shift = None;
         let text = self.data["kind"] == "text";
+        let prefix = if text { "glyph:" } else { "label:glyph:" };
         let mut partial = false;
+        let mut displaced = false;
         let parts = self.data["rendered"].as_array_mut()?;
-        let mut cut = HashSet::new();
-        let mut last = None;
+        let mut missing = BTreeMap::new();
+        let mut last = 0;
         for part in parts.iter_mut() {
             let glyph = part["partKey"]
                 .as_str()?
-                .strip_prefix("glyph:")
+                .strip_prefix(prefix)
                 .and_then(|key| key.parse::<usize>().ok());
+            let length =
+                usize::try_from(part.get("sourceLength").map_or(Some(1), Value::as_u64)?).ok()?;
             let pending = detached && part["contentHash"] == "";
             let items = part["items"].as_array_mut()?;
             let n = items.len();
@@ -260,7 +347,7 @@ impl Shape {
                 let id = reference(item).unwrap(); // checked by projections
                 if let Some(&((author, clock), delta)) = changes.moved.get(&id) {
                     uniform &= delta.include(&mut shift);
-                    moved = true;
+                    moved |= delta.delta != [0., 0.];
                     item["authorUuid"] = crate::ink::uuid_string(author).into();
                     item["clock"] = clock.into();
                     true
@@ -269,40 +356,32 @@ impl Shape {
                     !changes.erased.contains(&id)
                 }
             });
-            if n != items.len() || pending && n == 0 {
+            let erased = n != items.len();
+            let gone = items.is_empty();
+            displaced |= moved || erased;
+            if moved || erased {
+                part["contentHash"] = "".into();
+            }
+            if erased || pending && gone {
                 match glyph {
-                    Some(i) if items.is_empty() => {
-                        cut.insert(i);
+                    Some(start) if gone => {
+                        missing.insert(start, (start.checked_add(length)?, part.clone()));
                     }
                     _ => partial = true,
                 }
             }
-            if let Some(i) = glyph.filter(|_| !items.is_empty()) {
-                last = Some(i.max(last.unwrap_or(0)));
-            }
-            if moved || n != items.len() {
-                part["contentHash"] = "".into();
+            if let Some(start) = glyph.filter(|_| !gone) {
+                last = last.max(start.checked_add(length)?);
             }
         }
-        // An interior hole cannot reflow automatically. Keep the erased
-        // glyph key without any native claims until a later erase makes
-        // it part of a suffix. Whitespace can have no glyph to begin with.
-        parts.retain(|p| !p["items"].as_array().unwrap().is_empty());
-        if parts.is_empty() {
+        // A pure reorder changes native IDs, never glyph coverage or pose.
+        // Keep the hashes so a later keystroke can still reuse its prefix.
+        if !displaced {
+            return Some(());
+        }
+        parts.retain(|part| !part["items"].as_array().unwrap().is_empty());
+        if parts.is_empty() || text && last == 0 && !missing.is_empty() {
             return None;
-        }
-        if let Some(end) = last.filter(|_| text && !cut.is_empty()) {
-            // Put empty parts last so the first stroke still supplies the layer.
-            // An interior hole never prevents a proven suffix from being
-            // trimmed. The same erases may arrive in one save or several.
-            let mut pending: Vec<_> = cut.extract_if(|&i| i <= end).collect();
-            partial |= !pending.is_empty();
-            pending.sort_unstable();
-            parts.extend(pending.into_iter().map(|i| {
-                serde_json::json!({
-                    "partKey":format!("glyph:{i}"), "contentHash":"", "items":[]
-                })
-            }));
         }
         self.data["renderRevision"] = "".into();
         if let Some(shift) = shift {
@@ -319,25 +398,30 @@ impl Shape {
                 return Some(());
             }
         }
-        // Even a detached label must not bring an erased suffix back
-        // when the user reattaches it.
-        if text && !cut.is_empty() && last.is_some() {
+        // Interior holes stay after the live parts so the first retained
+        // stroke still supplies the layer. Keep each full source interval
+        // across saves. A later erase can turn the hole into a suffix.
+        let mut suffix = missing.split_off(&last);
+        partial |= !missing.is_empty();
+        if !suffix.is_empty() {
             let mut props: Value = serde_json::from_str(self.props.get()).ok()?;
-            if props
-                .get_mut("richText")
-                .is_some_and(|text| erase_glyphs(text, &mut cut))
-            {
+            if erase_glyphs(&mut props, &suffix) {
                 self.props = serde_json::value::to_raw_value(&props).ok()?;
-                if shift.is_none() && !partial {
+                if shift.is_none_or(|shift| shift.delta == [0., 0.]) && !partial {
                     return Some(());
                 }
+            } else {
+                missing.append(&mut suffix);
             }
         }
+        self.data["rendered"]
+            .as_array_mut()?
+            .extend(missing.into_values().map(|(_, part)| part));
         self.data["state"] = "detached".into();
         Some(())
     }
 
-    fn projections(&self, mut check: impl FnMut(([u8; 16], u64)) -> bool) -> Option<()> {
+    pub(crate) fn projections(&self, mut check: impl FnMut(([u8; 16], u64)) -> bool) -> Option<()> {
         for part in self.data["rendered"].as_array()? {
             part["partKey"].as_str()?;
             part["contentHash"].as_str()?;
@@ -354,40 +438,197 @@ impl Shape {
 fn reference(item: &Value) -> Option<Portable> {
     let id = item["authorUuid"].as_str()?;
     let clock = item["clock"].as_u64()?;
-    if !crate::catalogue::uuid(id) || clock >= 1 << 53 {
+    if !crate::catalogue::uuid(id) || clock >= 1 << 48 {
         return None;
     }
     let mut author = [0; 16];
     hex::decode_to_slice(id.replace('-', ""), &mut author).ok()?;
-    Some((author, clock))
+    (author != [0; 16] || clock != 0).then_some((author, clock))
+}
+
+/// A restore explicitly allocates new marks. Relink just those marks while
+/// preserving the original shape IDs, property JSON, clocks and group links.
+pub(crate) fn restore_refs(overlay: &[u8], ids: &BTreeMap<Portable, Portable>) -> Option<Vec<u8>> {
+    let mut page = Overlay::read(Some(overlay))?;
+    let mut changed = false;
+    let mut seen = HashSet::new();
+    let mut remap = |item: &mut Value, owns: bool| {
+        let old = reference(item)?;
+        let &(author, clock) = ids.get(&old).unwrap_or(&old);
+        if (owns && !seen.insert((author, clock)))
+            || clock >= 1 << 48
+            || (author == [0; 16] && clock == 0)
+        {
+            return None;
+        }
+        if old != (author, clock) {
+            item["authorUuid"] = crate::ink::uuid_string(author).into();
+            item["clock"] = clock.into();
+            changed = true;
+        }
+        Some(())
+    };
+    for shape in &mut page.shapes {
+        for part in shape.data["rendered"].as_array_mut()? {
+            for item in part["items"].as_array_mut()? {
+                remap(item, true)?;
+            }
+        }
+        if let Some(children) = shape.data.get_mut("inkChildren") {
+            for child in children.as_array_mut()? {
+                remap(&mut child["item"], true)?;
+            }
+        }
+        if let Some(targets) = shape.data.get_mut("inkTargets") {
+            for target in targets.as_array_mut()? {
+                remap(&mut target["item"], false)?;
+            }
+        }
+    }
+    if changed {
+        serde_json::to_vec(&page).ok()
+    } else {
+        Some(overlay.to_vec())
+    }
+}
+
+/// Loose group members and arrow targets do not own a rendered stroke.
+/// Follow only explicit predecessor links, including image drags. A second
+/// copy of the same photo is never evidence of the first one's placement.
+fn rebind_placements(page: &mut Overlay, sources: &[&[u8]], ink: &[u8]) -> Option<bool> {
+    let fields = ["inkChildren", "inkTargets"];
+    if !page.shapes.iter().any(|shape| {
+        fields.iter().any(|field| {
+            shape.data[field]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        })
+    }) {
+        return Some(false);
+    }
+    let live = crate::ink::live_placements(ink)?;
+    let mut links: Option<HashMap<Portable, Portable>> = None;
+    let mut changed = false;
+    for shape in &mut page.shapes {
+        for field in fields {
+            let Some(items) = shape.data.get_mut(field) else {
+                continue;
+            };
+            let items = items.as_array_mut()?;
+            for member in items.iter_mut() {
+                let item = &mut member["item"];
+                let id = reference(item)?;
+                if live.contains(&id) {
+                    continue;
+                }
+                if links.is_none() {
+                    let mut map = HashMap::new();
+                    for source in sources {
+                        for (from, to) in crate::ink::placement_changes(source, ink)? {
+                            if map.insert(from, to).is_some_and(|old| old != to) {
+                                return None;
+                            }
+                        }
+                    }
+                    links = Some(map);
+                }
+                if let Some(&(author, clock)) = links.as_ref()?.get(&id) {
+                    item["authorUuid"] = crate::ink::uuid_string(author).into();
+                    item["clock"] = clock.into();
+                } else {
+                    *member = Value::Null;
+                }
+                changed = true;
+            }
+            items.retain(|member| !member.is_null());
+        }
+    }
+    Some(changed)
 }
 
 // Match the code point offsets in rm-ink. Both a hard break and the
 // separator between paragraphs occupy one position without a glyph.
-fn erase_glyphs(text: &mut Value, cut: &mut HashSet<usize>) -> bool {
-    fn visit(node: &mut Value, pos: &mut usize, cut: &mut HashSet<usize>) -> bool {
-        let block = match node["type"].as_str() {
-            Some("text") => {
-                if let Some(Value::String(s)) = node.get_mut("text") {
-                    s.retain(|_| {
-                        *pos += 1;
-                        !cut.remove(&(*pos - 1))
-                    });
-                    return !s.is_empty();
-                }
-                false
-            }
-            Some("paragraph" | "heading" | "hardBreak") => true,
-            _ => false,
-        };
-        if let Some(Value::Array(children)) = node.get_mut("content") {
-            children.retain_mut(|child| visit(child, pos, cut));
-        }
-        *pos += usize::from(block);
-        true
+fn erase_glyphs(props: &mut Value, cut: &BTreeMap<usize, (usize, Value)>) -> bool {
+    struct Erase<'a> {
+        cut: &'a BTreeMap<usize, (usize, Value)>,
+        first: usize,
+        position: usize,
+        erased: usize,
+        suffix: bool,
     }
-    visit(text, &mut 0, cut);
-    cut.is_empty()
+
+    impl Erase<'_> {
+        fn remove(&mut self, value: &mut String) {
+            value.retain(|ch| {
+                let index = self.position;
+                self.position += 1;
+                if self
+                    .cut
+                    .range(..=index)
+                    .next_back()
+                    .is_some_and(|(_, (end, _))| index < *end)
+                {
+                    self.erased += 1;
+                    return false;
+                }
+                // A legacy export may have omitted an unsupported glyph.
+                // Its absence is not proof that an earlier erase was final.
+                if index >= self.first && !ch.is_whitespace() {
+                    self.suffix = false;
+                }
+                true
+            });
+        }
+
+        fn visit(&mut self, node: &mut Value) -> bool {
+            let block = match node["type"].as_str() {
+                Some("text") => {
+                    if let Some(Value::String(s)) = node.get_mut("text") {
+                        self.remove(s);
+                        return !s.is_empty();
+                    }
+                    false
+                }
+                Some("paragraph" | "heading" | "hardBreak") => true,
+                _ => false,
+            };
+            if let Some(Value::Array(children)) = node.get_mut("content") {
+                children.retain_mut(|child| self.visit(child));
+            }
+            self.position += usize::from(block);
+            true
+        }
+    }
+
+    let expected = cut.iter().try_fold(0usize, |total, (start, (end, _))| {
+        total.checked_add(end.checked_sub(*start)?)
+    });
+    let mut erase = Erase {
+        cut,
+        first: *cut.keys().next().unwrap(),
+        position: 0,
+        erased: 0,
+        suffix: true,
+    };
+    match props.get_mut("richText") {
+        Some(Value::String(s)) => {
+            let Ok(mut rich) = serde_json::from_str(s) else {
+                return false;
+            };
+            erase.visit(&mut rich);
+            *s = rich.to_string();
+        }
+        Some(rich) => {
+            erase.visit(rich);
+        }
+        None => {
+            let Some(Value::String(text)) = props.get_mut("text") else {
+                return false;
+            };
+            erase.remove(text);
+        }
+    }
+    erase.suffix && expected == Some(erase.erased)
 }
 
 // Older shapes have a single clock for all fields.
@@ -395,47 +636,11 @@ fn clock<'a>(s: &'a Value, stamp: &str) -> &'a Value {
     s.get(stamp).unwrap_or(&s["version"])
 }
 
-// Reordering and explicit opacity writes can outlive a concurrent geometry edit.
-fn metadata(shape: &mut Value, other: Option<&Value>, deleted: Option<&Value>) -> Option<()> {
-    for (field, stamp) in [
-        ("browserIndex", "browserIndexVersion"),
-        ("opacity", "opacityVersion"),
-    ] {
-        let valid = |s: &Value| {
-            let v = clock(s, stamp);
-            if deleted.is_some_and(|d| !newer(v, d) || !newer(&s["version"], d)) {
-                return false;
-            }
-            if field == "browserIndex" {
-                return s.get(field).is_some();
-            }
-            s["kind"] == shape["kind"]
-                && s[field].as_f64().is_some_and(|n| (0.0..=1.0).contains(&n))
-        };
-        let current = valid(shape);
-        let other = other.filter(|s| valid(s));
-        if current
-            && other
-                .is_some_and(|s| clock(s, stamp) == clock(shape, stamp) && s[field] != shape[field])
-        {
-            return None;
-        }
-        if let Some(s) = other.filter(|s| !current || newer(clock(s, stamp), clock(shape, stamp))) {
-            shape[field] = s[field].clone();
-            shape[stamp] = clock(s, stamp).clone();
-        } else if !current {
-            let map = shape.as_object_mut().unwrap();
-            map.remove(field);
-            map.remove(stamp);
-        }
-    }
-    Some(())
-}
-
 /// Only the resolved page proves an erase: stock may omit a stroke it
 /// hasn't received yet. Keep surviving ink editable as native lines when
 /// a tablet changes part of a shape. A uniform move can keep it editable
 /// when all successor lines are identified.
+#[cfg(any(test, unix))]
 pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) -> Option<Vec<u8>> {
     reconcile_edit(current_ink, merged_ink, overlay, None)
 }
@@ -465,13 +670,15 @@ fn project(
     prior: Option<&[u8]>,
 ) -> Option<(Overlay, bool)> {
     let mut page = Overlay::read(Some(overlay))?;
-    if page.shapes.iter().all(|shape| {
-        shape.data["state"] == "live"
-            && shape.data["rendered"].as_array().is_some_and(Vec::is_empty)
-    }) {
-        return Some((page, false));
+    let mut changed = rebind_placements(&mut page, &[current_ink], merged_ink)?;
+    if prior.is_none()
+        && page.shapes.iter().all(|shape| {
+            shape.data["state"] == "live"
+                && shape.data["rendered"].as_array().is_some_and(Vec::is_empty)
+        })
+    {
+        return Some((page, changed));
     }
-    let mut changed = false;
     let before = crate::ink::live_lines(current_ink)?;
     let after = crate::ink::live_lines(merged_ink)?;
     let mut seen = HashSet::new();
@@ -490,6 +697,7 @@ fn project(
     let original = Overlay::read(prior)?;
     let sources: HashMap<_, _> = original.shapes.iter().map(|s| (&s.id, s)).collect();
     let mut moves = None;
+    let mut projected: Option<HashMap<String, Shape>> = None;
     for mut shape in std::mem::take(&mut page.shapes) {
         if prior.is_some()
             && (original.tombstones.get(&shape.id) != page.tombstones.get(&shape.id)
@@ -497,6 +705,32 @@ fn project(
                     .get(&shape.id)
                     .is_some_and(|old| old.same_projection(&shape)))
         {
+            // A local tablet journal may already have followed the native
+            // edit. A new pose, text or set of owned marks without a fresh
+            // browser stamp must be reproducible from those exact pages.
+            if let Some(old) = sources.get(&shape.id) {
+                if old.data["version"] == shape.data["version"]
+                    && !old.data["rendered"].as_array()?.is_empty()
+                {
+                    if original.tombstones.get(&shape.id) != page.tombstones.get(&shape.id) {
+                        return None;
+                    }
+                    if projected.is_none() {
+                        let derived = project(current_ink, merged_ink, prior?, None)?.0;
+                        projected = Some(
+                            derived
+                                .shapes
+                                .into_iter()
+                                .map(|s| (s.id.clone(), s))
+                                .collect(),
+                        );
+                    }
+                    projected
+                        .as_mut()?
+                        .get_mut(&shape.id)?
+                        .verify_projection(&shape)?;
+                }
+            }
             shape.projections(|id| after.contains_key(&id) && seen.insert(id))?;
             page.shapes.push(shape);
             continue;
@@ -523,10 +757,11 @@ fn project(
         let proven = missing.iter().all(|id| {
             before.contains_key(id)
                 && (changes.erased.contains(id)
-                    || movable
-                        && changes.moved.get(id).is_some_and(|(to, _)| {
-                            after.contains_key(to) && !before.contains_key(to)
-                        }))
+                    || changes.moved.get(id).is_some_and(|(to, shift)| {
+                        (movable || shift.delta == [0., 0.])
+                            && after.contains_key(to)
+                            && !before.contains_key(to)
+                    }))
         });
         if proven && shape.rebind(changes).is_some() {
             page.shapes.push(shape)
@@ -535,232 +770,6 @@ fn project(
         }
     }
     Some((page, changed))
-}
-
-// Which browser objects still have the original source? Tablet edits
-// change their native strokes, but do not author a new browser object.
-// Check the surviving references, the clocks and the lifetime of each
-// object independently. Other objects on this page can have real edits.
-fn inherited(
-    base: &[u8],
-    ink: &[u8],
-    prior: &[u8],
-    actual: &Overlay,
-) -> Option<HashMap<String, bool>> {
-    let (expected, _) = project(base, ink, prior, None)?;
-    let shapes: HashMap<_, _> = actual.shapes.iter().map(|s| (&s.id, s)).collect();
-    let mut result = HashMap::new();
-    for mut source in expected.shapes {
-        let Some(shape) = shapes.get(&source.id) else {
-            continue;
-        };
-        let Some(detached) = source.verify_projection(shape) else {
-            continue;
-        };
-        let deleted = actual.tombstones.get(&source.id);
-        if expected.tombstones.get(&source.id) != deleted {
-            continue;
-        }
-        if source.data != shape.data {
-            metadata(&mut source.data, Some(&shape.data), deleted)?;
-            if source.data != shape.data {
-                continue;
-            }
-        }
-        result.insert(source.id, detached);
-    }
-    Some(result)
-}
-
-// For a shared source, derive the binding once from the resolved ink.
-// A missing result retires that binding. No presentation write can
-// reinstate a deleted shape or attach one the user has detached.
-fn shared_projections(
-    base: &[u8],
-    prior: &[u8],
-    live: (&[u8], &Overlay),
-    draft: (&[u8], &Overlay),
-    ink: &[u8],
-) -> Option<HashMap<String, Option<Shape>>> {
-    let a = inherited(base, live.0, prior, live.1)?;
-    let b = inherited(base, draft.0, prior, draft.1)?;
-    let mut resolved: HashMap<_, _> = a
-        .keys()
-        .filter(|id| b.contains_key(*id))
-        .map(|id| (id.clone(), None))
-        .collect();
-    if !resolved.is_empty() {
-        let (page, _) = project(base, ink, prior, None)?;
-        for mut shape in page.shapes {
-            if let Some(out) = resolved.get_mut(&shape.id) {
-                if a[&shape.id] || b[&shape.id] {
-                    shape.data["state"] = "detached".into();
-                }
-                *out = Some(shape);
-            }
-        }
-    }
-    Some(resolved)
-}
-
-pub(super) fn merge_overlay(
-    base: Option<&[u8]>,
-    current_ink: &[u8],
-    incoming_ink: &[u8],
-    ink: &[u8],
-    [prior, incoming, current]: [Option<&[u8]>; 3],
-) -> Option<(Vec<u8>, HashSet<Portable>)> {
-    if let Some(overlay) = current.filter(|_| prior == incoming) {
-        return Some((
-            reconcile_overlay(current_ink, ink, overlay)?,
-            HashSet::new(),
-        ));
-    }
-    let mut left = Overlay::read(current)?;
-    let same = current == incoming;
-    let mut right = Overlay::read(incoming.filter(|_| !same))?;
-    // Either a tablet can retire a partial projection or a browser can
-    // release it as native ink. Both require the original shape's identity.
-    let mut inherited = BTreeMap::new();
-    if !left.tombstones.is_empty()
-        || !right.tombstones.is_empty()
-        || !same && prior != incoming && prior != current
-    {
-        for s in Overlay::read(prior)?.shapes {
-            inherited.insert(s.id.clone(), s);
-        }
-    }
-    let mut native = HashSet::new();
-    let mut live = HashMap::new();
-    let mut draft = HashMap::new();
-    for (shapes, peer, deleted, claims) in [
-        (
-            &right.shapes,
-            &left.shapes,
-            &mut left.tombstones,
-            &mut draft,
-        ),
-        (
-            &left.shapes,
-            &right.shapes,
-            &mut right.tombstones,
-            &mut live,
-        ),
-    ] {
-        let present: HashSet<_> = peer
-            .iter()
-            .map(|s| &s.id)
-            .filter(|id| deleted.contains_key(*id))
-            .collect();
-        for shape in shapes {
-            if let (Some(old), Some(stamp)) = (inherited.get(&shape.id), deleted.get_mut(&shape.id))
-            {
-                if !present.contains(&shape.id)
-                    && !newer(&old.data["version"], stamp)
-                    && old.same_projection(shape)
-                {
-                    shape.projections(|id| native.insert(id))?;
-                    // Metadata can advance the version without drawing.
-                    if newer(&shape.data["version"], stamp) {
-                        *stamp = shape.data["version"].clone();
-                    }
-                    continue;
-                }
-            }
-            shape.projections(|id| claims.insert(id, &shape.id).is_none())?;
-        }
-    }
-    let mut visible = HashSet::new();
-    if !live.is_empty() || !draft.is_empty() || !native.is_empty() {
-        let lines = crate::ink::live_lines(ink)?;
-        let before = crate::ink::live_lines(current_ink)?;
-        for id in native {
-            if live.contains_key(&id)
-                || draft.contains_key(&id)
-                || lines
-                    .get(&id)
-                    .is_some_and(|line| before.get(&id) != Some(line))
-            {
-                return None;
-            }
-        }
-        // An ID can survive a tablet edit with a different pen or parent.
-        // Compare each surviving projection with its actual input branch.
-        for id in live.keys() {
-            if let Some(line) = lines.get(id) {
-                if before.get(id) != Some(line) {
-                    return None;
-                }
-                visible.insert(*id);
-            }
-        }
-        if !draft.is_empty() {
-            let incoming = crate::ink::live_lines(incoming_ink)?;
-            for (id, owner) in draft {
-                if let Some(line) = lines.get(&id) {
-                    if incoming.get(&id) != Some(line)
-                        || before.contains_key(&id) && live.get(&id) != Some(&owner)
-                    {
-                        return None;
-                    }
-                    visible.insert(id);
-                }
-            }
-        }
-    }
-    let mut obsolete = HashSet::new();
-    let (page, original) = if same || prior == incoming {
-        (left, current)
-    } else if prior == current {
-        // Resolved projections use one envelope order, whether the native
-        // edit and the presentation change arrived together or separately.
-        // Shape props retain the writer's exact JSON for render hashes.
-        (right, incoming.filter(|_| base.is_none()))
-    } else {
-        let projected = match base.zip(prior) {
-            Some((base, prior)) => shared_projections(
-                base,
-                prior,
-                (current_ink, &left),
-                (incoming_ink, &right),
-                ink,
-            )?,
-            None => HashMap::new(),
-        };
-        (
-            left.merge(right, &inherited, projected, &mut obsolete)?,
-            None,
-        )
-    };
-    // Exactly one winning shape must own each surviving projection.
-    for shape in &page.shapes {
-        shape.projections(|item| visible.remove(&item))?;
-    }
-    if !visible.is_subset(&obsolete) {
-        return None;
-    }
-    let bytes = original
-        .map(|b| b.to_vec())
-        .or_else(|| serde_json::to_vec(&page).ok())?;
-    Some((bytes, visible))
-}
-
-#[cfg(test)]
-fn merge_shapes(
-    current_ink: &[u8],
-    incoming_ink: &[u8],
-    ink: &[u8],
-    prior: Option<&[u8]>,
-    incoming: Option<&[u8]>,
-    current: Option<&[u8]>,
-) -> Option<(Vec<u8>, HashSet<Portable>)> {
-    merge_overlay(
-        None,
-        current_ink,
-        incoming_ink,
-        ink,
-        [prior, incoming, current],
-    )
 }
 
 #[cfg(test)]
@@ -785,6 +794,23 @@ fn two_strokes() -> (Vec<u8>, Vec<u8>, &'static str) {
         {"authorUuid":"11111111-1111-1111-1111-111111111111","clock":14},
         {"authorUuid":"11111111-1111-1111-1111-111111111111","clock":15}]}]}]}"#;
     (both, ink, old)
+}
+
+#[test]
+fn restoring_relinks_just_the_recreated_marks() {
+    let (_, _, old) = two_strokes();
+    let old = old.as_bytes();
+    let first = ([0x11; 16], 14);
+    let second = ([0x11; 16], 15);
+    let new = ([0x22; 16], 105);
+    assert_eq!(restore_refs(old, &BTreeMap::new()).unwrap(), old);
+    assert!(restore_refs(old, &BTreeMap::from([(first, second)])).is_none());
+    let bytes = restore_refs(old, &BTreeMap::from([(first, new)])).unwrap();
+    let page = Overlay::read(Some(&bytes)).unwrap();
+    let items = &page.shapes[0].data["rendered"][0]["items"];
+    assert_eq!(reference(&items[0]), Some(new));
+    assert_eq!(reference(&items[1]), Some(second));
+    assert_eq!(page.shapes[0].props.get(), "{}");
 }
 
 #[test]
@@ -815,35 +841,6 @@ fn only_a_whole_suffix_can_shorten_a_label() {
             state == "live"
         );
         assert_eq!(reconcile_overlay(&first, &first, &next).unwrap(), next);
-        // Erasing one letter at a time can leave the same projection
-        // detached. A branch cannot claim the inverse as a native edit.
-        let mut alternate = page.clone();
-        alternate["shapes"][0]["state"] = if state == "live" { "detached" } else { "live" }.into();
-        let old = serde_json::to_vec(&original).unwrap();
-        let alternate = serde_json::to_vec(&alternate).unwrap();
-        if state == "detached" {
-            assert!(inherited(
-                &both,
-                &first,
-                &old,
-                &Overlay::read(Some(&alternate)).unwrap()
-            )
-            .unwrap()
-            .is_empty());
-            continue;
-        }
-        for (draft, live) in [(&alternate, &next), (&next, &alternate)] {
-            let (bytes, _) = merge_overlay(
-                Some(&both),
-                &first,
-                &first,
-                &first,
-                [Some(&old), Some(draft), Some(live)],
-            )
-            .unwrap();
-            let merged: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(merged["shapes"][0]["state"], "detached");
-        }
     }
 }
 
@@ -925,210 +922,137 @@ fn partial_erases_keep_the_original_and_only_surviving_lines() {
 }
 
 #[test]
-fn release_leaves_native_ink_even_with_concurrent_opacity() {
-    let (ink, _, old) = two_strokes();
-    let edit = old
-        .replace(r#""ts":1"#, r#""ts":2"#)
-        .replace(r#""x":1"#, r#""x":1,"opacity":0.4"#);
-    let released = br#"{"shapes":[],"tombstones":{"a":{"ts":3,"actor":"b"}}}"#;
-    let merge = |current: &[u8], incoming: &[u8]| {
-        merge_shapes(
-            &ink,
-            &ink,
-            &ink,
-            Some(old.as_bytes()),
-            Some(incoming),
-            Some(current),
-        )
-    };
-    assert_eq!(merge(old.as_bytes(), released).unwrap().0, released);
-    for (a, b) in [
-        (edit.as_bytes(), released.as_slice()),
-        (released.as_slice(), edit.as_bytes()),
-    ] {
-        let (bytes, _) = merge(a, b).unwrap();
-        let page = Overlay::read(Some(&bytes)).unwrap();
-        assert!(page.shapes.is_empty());
-        assert_eq!(page.tombstones["a"]["ts"], 3);
-    }
-    assert!(merge(old.as_bytes(), br#"{"shapes":[]}"#).is_none());
+fn grouped_loose_ink_and_native_arrow_targets_follow_restored_placements_without_claiming_a_copy() {
+    use serde_json::json;
+    let (both, first, old) = two_strokes();
+    let mut label: Value = serde_json::from_str::<Value>(old).unwrap()["shapes"][0].take();
+    let member = label["rendered"][0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    label["parentId"] = "group".into();
+    let mut group = label.clone();
+    group["shapeId"] = "group".into();
+    group["kind"] = "group".into();
+    group["rendered"] = json!([]);
+    group.as_object_mut().unwrap().remove("parentId");
+    group["inkChildren"] = json!([{"shapeId":"loose","index":"a1","item":member}]);
+    let mut arrow = label.clone();
+    arrow["kind"] = "arrow".into();
+    arrow["shapeId"] = "arrow".into();
+    arrow["rendered"] = json!([]);
+    arrow["inkTargets"] = json!([{"shapeId":"loose","item":member}]);
+    let source = serde_json::to_vec(&json!({"shapes":[group,label,arrow]})).unwrap();
+    let next = restore_refs(
+        &source,
+        &BTreeMap::from([(([0x11; 16], 15), ([0x22; 16], 75))]),
+    )
+    .unwrap();
+    let restored: Value = serde_json::from_slice(&next).unwrap();
+    let shapes = &restored["shapes"];
+    assert_eq!(shapes[0]["inkChildren"][0]["item"]["clock"], 75);
+    assert_eq!(shapes[1]["rendered"][0]["items"][0]["clock"], 14);
+    assert_eq!(
+        shapes[2]["inkTargets"][0]["item"],
+        shapes[0]["inkChildren"][0]["item"]
+    );
+    let erased = reconcile_overlay(&both, &first, &source).unwrap();
+    let erased: Value = serde_json::from_slice(&erased).unwrap();
+    assert_eq!(erased["shapes"][0]["inkChildren"], json!([]));
+    assert_eq!(erased["shapes"][2]["inkTargets"], json!([]));
+    assert_eq!(erased["shapes"][1]["parentId"], "group");
 }
 
 #[test]
-fn opacity_cannot_revive_a_partially_erased_shape() {
-    let (both, ink, old) = two_strokes();
-    let ink = ink.as_slice();
-    let edit = old
-        .replace(r#""ts":1"#, r#""ts":2"#)
-        .replace(r#""x":1"#, r#""x":1,"opacity":0.4"#);
-    let old = old.as_bytes();
-    let erased = reconcile_overlay(&both, ink, old).unwrap();
-    let merge = |after: &[u8], change: &[u8]| {
-        merge_shapes(ink, &both, after, Some(old), Some(change), Some(&erased))
-    };
-    let changed = edit.replace(r#""x":1"#, r#""x":2"#);
-    let edit = edit.as_bytes();
-    let merged = merge(ink, edit).unwrap().0;
-    let result = Overlay::read(Some(&merged)).unwrap();
-    let shape = &result.shapes[0].data;
-    assert_eq!(shape["state"], "detached");
-    assert_eq!(shape["opacity"], 0.4);
-    assert_eq!(shape["opacityVersion"]["ts"], 2);
-    assert_eq!(shape["version"]["ts"], 1);
-    assert_eq!(reconcile_overlay(ink, ink, &merged).unwrap(), merged);
-    assert!(merge(&both, edit).is_none());
-    assert!(merge(ink, changed.as_bytes()).is_none());
-    let intact = merge_shapes(&both, &both, &both, Some(old), Some(edit), Some(old));
-    assert_eq!(intact.unwrap().0, edit);
-    // Neither a new claim on unrelated ink nor reuse of a replaced
-    // glyph under the same author and clock proves shape ownership.
-    assert!(merge_shapes(&both, &both, &both, None, Some(edit), None).is_none());
-    let mut changed = both.clone();
-    changed[ink.len() - 17] ^= 1;
-    let merged = |live: &[u8], draft: &[u8]| {
-        merge_shapes(live, draft, &changed, Some(old), Some(edit), Some(old))
-    };
-    assert!(merged(&changed, &both).is_none());
-    assert!(merged(&both, &changed).is_none());
-}
-
-#[test]
-fn conflicting_stamps_hold_and_recreation_starts_without_old_order() {
-    let old = r#"{"shapes":[{"shapeId":"a","kind":"text","state":"live","props":{"v":"x"},
-        "x":1,"y":0,"rotation":0,"rendered":[],"renderRevision":"r",
-        "version":{"ts":1,"actor":"a"},"browserIndex":"a1"}]}"#;
-    let merge = |a: &str, b: &str| {
-        merge_shapes(&[], &[], &[], None, Some(a.as_bytes()), Some(b.as_bytes()))
-    };
-    for other in [old.replace(r#""x":1"#, r#""x":2"#), old.replace("a1", "a2")] {
-        assert!(merge(old, &other).is_none());
-        assert!(merge(&other, old).is_none());
-    }
-    let escaped =
-        |value: &str| Overlay::read(Some(old.replacen(r#""x""#, value, 1).as_bytes())).is_some();
-    assert!(!escaped(r#""\uD800""#));
-    assert!(escaped(r#""\uD800\uDC00""#));
-    let new = r#"{"shapes":[{"shapeId":"a","kind":"text","state":"live","props":{},
-        "x":2,"y":0,"rotation":0,"rendered":[],"renderRevision":"s",
-        "version":{"ts":3,"actor":"a"}}],"tombstones":{"a":{"ts":2,"actor":"a"}}}"#;
-    let (merged, _) = merge(new, old).unwrap();
-    let page = Overlay::read(Some(&merged)).unwrap();
-    assert!(page.shapes[0].data.get("browserIndex").is_none());
-}
-
-#[test]
-fn shape_order_and_opacity_have_independent_clocks() {
-    let older = br#"{"shapes":[{"shapeId":"a","kind":"geo","props":{},"state":"live",
-        "x":1,"y":0,"rotation":0,"rendered":[],"renderRevision":"old","version":{"ts":3,"actor":"a"},
-        "browserIndex":"a2","browserIndexVersion":{"ts":5,"actor":"a"},"opacity":0.5}]}"#;
-    let newer = br#"{"shapes":[{"shapeId":"a","kind":"geo","props":{"z":1,"a":2},"state":"live",
-        "x":2,"y":0,"rotation":0,"rendered":[],"renderRevision":"new","version":{"ts":4,"actor":"b"},
-        "propsVersion":{"ts":3,"actor":"b"},"poseVersion":{"ts":4,"actor":"b"},
-        "browserIndex":"a1","opacity":1,"opacityVersion":{"ts":1,"actor":"a"}}],
-        "tombstones":{"a":{"ts":2,"actor":"b"}}}"#;
-    for (a, b) in [
-        (older.as_slice(), newer.as_slice()),
-        (newer.as_slice(), older.as_slice()),
-    ] {
-        let (merged, _) = merge_shapes(&[], &[], &[], None, Some(a), Some(b)).unwrap();
-        let page = Overlay::read(Some(&merged)).unwrap();
-        let shape = &page.shapes[0];
-        assert_eq!(shape.props.get(), r#"{"z":1,"a":2}"#);
+fn embedded_labels_erase_only_complete_source_clusters_and_keep_the_body() {
+    use serde_json::json;
+    let (both, first, old) = two_strokes();
+    let mut sheet: Value = serde_json::from_str(old).unwrap();
+    let items = sheet["shapes"][0]["rendered"][0]["items"].clone();
+    for kind in ["arrow", "geo", "note"] {
+        let shape = &mut sheet["shapes"][0];
+        shape["kind"] = kind.into();
+        shape["props"] = json!({"color":"red","richText":{"type":"doc","content":[
+            {"type":"paragraph","content":[{"type":"text","text":"e\u{301}","marks":[{"type":"bold"}]}]}
+        ]}});
+        shape["rendered"] = json!([
+            {"partKey":"contour:0","contentHash":"body","items":[items[0]]},
+            {"partKey":"label:glyph:0","sourceLength":2,"contentHash":"label","items":[items[1]]}
+        ]);
+        let before = serde_json::to_vec(&sheet).unwrap();
+        let bytes = reconcile_overlay(&both, &first, &before).unwrap();
+        let output: Value = serde_json::from_slice(&bytes).unwrap();
+        let shape = &output["shapes"][0];
+        assert_eq!(shape["state"], "live");
+        assert_eq!(shape["props"]["color"], "red");
         assert_eq!(
-            shape.data["propsVersion"],
-            serde_json::json!({"ts":3,"actor":"b"})
+            shape["props"]["richText"]["content"][0]["content"],
+            json!([])
         );
-        assert_eq!(shape.data["poseVersion"], shape.data["version"]);
-        assert_eq!(shape.data["browserIndex"], "a2");
-        assert_eq!(shape.data["opacity"], 0.5);
-        let deleted = br#"{"shapes":[],"tombstones":{"a":{"ts":4,"actor":"b"}}}"#;
-        let (erased, _) = merge_shapes(&[], &[], &[], None, Some(deleted), Some(&merged)).unwrap();
-        assert!(Overlay::read(Some(&erased)).unwrap().shapes.is_empty());
+        assert_eq!(
+            shape["rendered"],
+            json!([sheet["shapes"][0]["rendered"][0]])
+        );
+        assert_eq!(reconcile_overlay(&first, &first, &bytes).unwrap(), bytes);
     }
 }
 
 #[test]
-fn native_sources_follow_only_the_unchanged_shape_identity() {
+fn a_missing_joined_character_is_one_source_interval_even_across_paragraphs() {
     use serde_json::json;
-    let (base, live, prior) = two_strokes();
-    let derived = reconcile_overlay(&base, &live, prior.as_bytes()).unwrap();
-    let mut page: Value = serde_json::from_slice(&derived).unwrap();
-    page["shapes"][0]["x"] = json!(1.0);
-    let mut other = page["shapes"][0].clone();
-    other["shapeId"] = json!("peer");
-    other["rendered"] = json!([]);
-    other["props"] = json!({"text":"edited"});
-    page["shapes"].as_array_mut().unwrap().insert(0, other);
-    page["shapes"][1]["browserIndex"] = json!("a2");
-    page["shapes"][1]["browserIndexVersion"] = json!({"ts":2, "actor":"c"});
-    let source = |doc: &Value| {
-        let bytes = serde_json::to_vec(doc).unwrap();
-        let current = Overlay::read(Some(&bytes)).unwrap();
-        inherited(&base, &live, prior.as_bytes(), &current)
-            .unwrap()
-            .remove("a")
-    };
-    assert!(source(&page).is_some());
-    for (field, value) in [
-        ("props", json!({"text":"changed"})),
-        ("x", json!(5)),
-        ("version", json!({"ts":3,"actor":"c"})),
-        ("propsVersion", json!({"ts":3,"actor":"c"})),
-        ("poseVersion", json!({"ts":3,"actor":"c"})),
-        ("shapeId", json!("new")),
-    ] {
-        let mut changed = page.clone();
-        changed["shapes"][1][field] = value;
-        assert!(source(&changed).is_none(), "{field}");
-    }
-    let mut replaced = page.clone();
-    replaced["shapes"][1]["rendered"][0]["items"][0]["clock"] = json!(16);
-    assert!(source(&replaced).is_none());
-    page["tombstones"] = json!({"a":{"ts":0,"actor":"a"}});
-    assert!(source(&page).is_none());
+    let (both, first, old) = two_strokes();
+    let mut sheet: Value = serde_json::from_str(old).unwrap();
+    let shape = &mut sheet["shapes"][0];
+    let items = shape["rendered"][0]["items"].take();
+    let initial = json!({"type":"heading","content":[{"type":"text","text":"🦆"}]});
+    shape["props"] = json!({"richText":{"type":"doc","content":[initial,
+        {"type":"paragraph","content":[{"type":"hardBreak"},{"type":"text","text":"👨‍👩‍👦"}]}
+    ]}});
+    shape["rendered"] = json!([
+        {"partKey":"glyph:0","contentHash":"x","items":[items[0]]},
+        {"partKey":"glyph:3","sourceLength":5,"contentHash":"y","items":[items[1]]},
+    ]);
+    let source = serde_json::to_vec(&sheet).unwrap();
+    let erased = reconcile_overlay(&both, &first, &source).unwrap();
+    let out: Value = serde_json::from_slice(&erased).unwrap();
+    let content = &out["shapes"][0]["props"]["richText"]["content"];
+    assert_eq!(out["shapes"][0]["state"], "live");
+    assert_eq!(content[0], initial);
+    assert_eq!(content[1]["content"], json!([{"type":"hardBreak"}]));
+    let shape = &mut sheet["shapes"][0];
+    shape["rendered"] =
+        json!([{"partKey":"glyph:3","sourceLength":5,"contentHash":"y","items":items}]);
+    let erased = reconcile_overlay(&both, &first, &serde_json::to_vec(&sheet).unwrap()).unwrap();
+    let out: Value = serde_json::from_slice(&erased).unwrap();
+    assert_eq!(out["shapes"][0]["state"], "detached");
+    assert_eq!(out["shapes"][0]["props"], sheet["shapes"][0]["props"]);
+    assert_eq!(out["shapes"][0]["rendered"][0]["items"], json!([items[0]]));
 }
 
 #[test]
-fn only_verified_presentation_writes_can_accompany_a_native_projection() {
+fn overlapping_glyphs_and_invalid_portable_claims_are_rejected() {
     use serde_json::json;
-    let (base, draft, old) = two_strokes();
-    let old = old.as_bytes();
-    let projection = reconcile_overlay(&base, &draft, old).unwrap();
-    let mut shape: Value = serde_json::from_slice(&projection).unwrap();
-    shape["shapes"][0]["opacity"] = json!(0.5);
-    shape["shapes"][0]["opacityVersion"] = json!({"ts":2,"actor":"c"});
-    let edits = |page: &Value| {
-        let bytes = serde_json::to_vec(page).unwrap();
-        let actual = Overlay::read(Some(&bytes))?;
-        inherited(&base, &draft, old, &actual)?.remove("a")
-    };
-    assert!(edits(&shape).is_some());
-    for (key, value) in [
-        ("props", json!({"text":"new"})),
-        ("rendered", json!([])),
-        ("x", json!(12)),
-        ("poseVersion", json!({"ts":2,"actor":"c"})),
-        ("propsVersion", json!({"ts":2,"actor":"c"})),
-    ] {
-        let mut changed = shape.clone();
-        changed["shapes"][0][key] = value;
-        assert!(edits(&changed).is_none(), "{key}");
-        let changed = serde_json::to_vec(&changed).unwrap();
-        let result = merge_shapes(
-            &draft,
-            &draft,
-            &draft,
-            Some(old),
-            Some(&changed),
-            Some(&projection),
-        );
-        assert!(result.is_none(), "{key}");
+    let (_, _, old) = two_strokes();
+    let mut sheet: Value = serde_json::from_str(old).unwrap();
+    let items = sheet["shapes"][0]["rendered"][0]["items"].take();
+    let valid = |sheet: &Value| Overlay::read(Some(&serde_json::to_vec(sheet).unwrap())).is_some();
+    for key in ["glyph:0", "glyph:1"] {
+        sheet["shapes"][0]["rendered"] = json!([
+            {"partKey":"glyph:0","sourceLength":2,"contentHash":"x","items":[items[0]]},
+            {"partKey":key,"contentHash":"x","items":[items[1]]}
+        ]);
+        assert!(!valid(&sheet));
     }
-    shape["shapes"][0]["opacity"] = json!(2);
-    assert!(edits(&shape).is_none());
-    for key in ["poseVersion", "propsVersion"] {
-        let mut changed = shape.clone();
-        changed["shapes"][0][key] = json!({"ts":2});
-        assert!(Overlay::read(Some(&serde_json::to_vec(&changed).unwrap())).is_none());
-    }
+    sheet["shapes"][0]["rendered"][1]["partKey"] = "glyph:2".into();
+    assert!(valid(&sheet));
+    sheet["shapes"][0]["rendered"][1]["items"][0] = items[0].clone();
+    assert!(!valid(&sheet));
+    sheet["shapes"][0]["rendered"][1]["items"][0]["clock"] = (1u64 << 48).into();
+    assert!(!valid(&sheet));
+    sheet["shapes"][0]["rendered"][1]["items"][0] = items[1].clone();
+    sheet["shapes"][0]["layer"] = json!({"clock":11});
+    assert!(!valid(&sheet));
+    sheet["shapes"][0]["layer"] = json!({"clock":11,"authorUuid":null});
+    assert!(valid(&sheet));
 }

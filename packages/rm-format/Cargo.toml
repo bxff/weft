@@ -1,0 +1,19 @@
+[package]
+name = "weft-page-codec"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "native.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Keep the legacy brush math identical to device/revisions.
+libm = { version = "=0.2.16", default-features = false, features = ["force-soft-floats"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

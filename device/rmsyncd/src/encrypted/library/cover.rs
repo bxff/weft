@@ -149,12 +149,12 @@ impl Job {
         let hash = Vault::id(&bytes);
         let (tip, repair) = {
             let log = self.log.try_lock().map_err(|_| invalid())?;
-            let h = log.history();
+            let h = &*log;
             let scope = &self.key.library;
             let tip = h.live_head(scope).ok_or_else(invalid)?;
             if !h.is_confirmed(&tip)
                 || !h.live_contains(scope, &self.key.revision)
-                || !h.replica_tips().is_ok_and(|tips| tips.is_empty())
+                || !h.pending_keys().is_empty()
                 || !log.matches_entry(&tip, "content", &body)
                 || !log.matches_entry(&tip, "metadata", &meta)
             {
@@ -212,9 +212,10 @@ impl Directory {
             return;
         }
         let clients = registry.lock().unwrap();
-        let Some((_, root)) = clients.get("") else {
+        let Some((scope, root)) = clients.get("") else {
             return;
         };
+        let directory = scope.clone();
         let root = root.clone();
         let listed = root.directory.lock().unwrap().clone();
         let mut jobs = vec![];
@@ -264,7 +265,7 @@ impl Directory {
                 }
             }
             scopes.sort_unstable();
-            let missing = sync.missing_covers(&scopes).await;
+            let missing = sync.missing_covers(&directory, &scopes).await;
             for item in jobs {
                 if *root.directory.lock().unwrap() != listed {
                     break;

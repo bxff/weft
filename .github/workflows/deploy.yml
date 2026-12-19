@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/deploy.yml'
+      - '.github/workflows/hosted-rollout.yml'
+      - 'scripts/pages-smoke.mjs'
       - 'scripts/deploy-preflight.sh'
       - 'scripts/deploy-vps-ci.sh'
       - 'scripts/deploy-vps-receive.sh'
@@ -69,12 +71,17 @@ jobs:
             exit 1
           }
 
-  vps:
+  rollout:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'workflow_run' && vars.WEFT_ENCRYPTED_HOSTING == 'true'))
     needs: preflight
+    uses: ./.github/workflows/hosted-rollout.yml
+
+  vps:
+    needs: rollout
+    if: needs.rollout.outputs.ready == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # Restrict this protected environment to main in GitHub settings.

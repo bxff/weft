@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="137" viewBox="0 0 480 137" role="img" aria-labelledby="offsets-title" aria-describedby="offsets-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<title id="offsets-title">Reading a sealed body</title>
+<desc id="offsets-desc">Save 5 starts at byte 480. The next offset is 560. The relay returns that 80-byte body, its header and its signatures, leaving the other five bodies in the pack.</desc>
+<text x="4" y="27" fill="#252c33" text-anchor="start">Save</text>
+<text x="4" y="78" fill="#252c33" text-anchor="start">Body</text>
+<text x="4" y="126" fill="#566270" text-anchor="start">Offset</text>
+<rect x="106" y="47" width="360" height="42" rx="3" fill="none" stroke="#b6bfc7"/>
+<path d="M166 47v42" stroke="#b6bfc7" fill="none"/>
+<path d="M216 47v42" stroke="#b6bfc7" fill="none"/>
+<path d="M286 47v42" stroke="#b6bfc7" fill="none"/>
+<path d="M346 47v42" stroke="#b6bfc7" fill="none"/>
+<path d="M386 47v42" stroke="#b6bfc7" fill="none"/>
+<rect x="346" y="47" width="40" height="42" rx="3" fill="none" stroke="#1858d3"/>
+<text x="136" y="27" fill="#252c33" text-anchor="middle">1</text>
+<g transform="translate(136 68)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#566270" fill="none"/></g>
+<text x="191" y="27" fill="#252c33" text-anchor="middle">2</text>
+<g transform="translate(191 68)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#566270" fill="none"/></g>
+<text x="251" y="27" fill="#252c33" text-anchor="middle">3</text>
+<g transform="translate(251 68)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#566270" fill="none"/></g>
+<text x="316" y="27" fill="#252c33" text-anchor="middle">4</text>
+<g transform="translate(316 68)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#566270" fill="none"/></g>
+<text x="366" y="27" fill="#1858d3" text-anchor="middle">5</text>
+<g transform="translate(366 68)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#1858d3" fill="none"/></g>
+<text x="426" y="27" fill="#252c33" text-anchor="middle">6</text>
+<g transform="translate(426 68)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#566270" fill="none"/></g>
+<path d="M106 89v11" stroke="#566270" fill="none"/>
+<text x="106" y="125" fill="#566270" text-anchor="middle">0</text>
+<path d="M166 89v11" stroke="#566270" fill="none"/>
+<text x="166" y="125" fill="#566270" text-anchor="middle">120</text>
+<path d="M216 89v11" stroke="#566270" fill="none"/>
+<text x="216" y="125" fill="#566270" text-anchor="middle">220</text>
+<path d="M286 89v11" stroke="#566270" fill="none"/>
+<text x="286" y="125" fill="#566270" text-anchor="middle">360</text>
+<path d="M346 89v4l-5 5v2" stroke="#1858d3" fill="none"/>
+<text x="341" y="125" fill="#1858d3" text-anchor="middle">480</text>
+<path d="M386 89v4l5 5v2" stroke="#1858d3" fill="none"/>
+<text x="391" y="125" fill="#1858d3" text-anchor="middle">560</text>
+<path d="M466 89v11" stroke="#566270" fill="none"/>
+<text x="459" y="125" fill="#566270" text-anchor="middle">720</text>
+</svg>

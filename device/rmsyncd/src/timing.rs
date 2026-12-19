@@ -1,0 +1,75 @@
+//! Opt-in process totals for the existing loopback health probe. No per-file
+//! labels, timestamps, payloads or identifiers leave the process.
+use std::{
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    time::Instant,
+};
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn enable() {
+    ENABLED.store(true, Relaxed);
+}
+
+macro_rules! stages {
+    ($($name:ident: $label:literal),+ $(,)?) => {
+        $(pub(crate) static $name: Timing = Timing::new();)+
+
+        pub(crate) fn report(health: &mut serde_json::Value) {
+            if ENABLED.load(Relaxed) {
+                health["syncTimings"] = serde_json::json!({
+                    $($label: $name.snapshot()),+
+                });
+            }
+        }
+    };
+}
+
+stages! {
+    CAPTURE: "capture",
+    REPLAY: "replay",
+    INSTALL: "install",
+    RELOAD: "dbus",
+    RELAY: "exchange",
+    DEFERRED: "deferred",
+}
+
+pub(crate) struct Timing {
+    count: AtomicU64,
+    total: AtomicU64,
+    longest: AtomicU64,
+}
+
+impl Timing {
+    const fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            longest: AtomicU64::new(0),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn start(&self) -> Option<Sample<'_>> {
+        ENABLED.load(Relaxed).then(|| Sample(self, Instant::now()))
+    }
+
+    fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "count": self.count.load(Relaxed),
+            "totalUs": self.total.load(Relaxed),
+            "maxUs": self.longest.load(Relaxed),
+        })
+    }
+}
+
+pub(crate) struct Sample<'a>(&'a Timing, Instant);
+
+impl Drop for Sample<'_> {
+    fn drop(&mut self) {
+        let micros = self.1.elapsed().as_micros() as u64;
+        self.0.count.fetch_add(1, Relaxed);
+        self.0.total.fetch_add(micros, Relaxed);
+        self.0.longest.fetch_max(micros, Relaxed);
+    }
+}

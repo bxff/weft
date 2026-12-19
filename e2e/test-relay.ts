@@ -6,15 +6,14 @@ import { createInterface } from 'node:readline'
 /** Start a private relay for tests that switch away from the application's origin. */
 export async function startTestRelay(
     env: NodeJS.ProcessEnv = {},
-    opts: { port?: string; db?: string; staticDir?: string; sourceRoot?: string } = {},
+    opts: { port?: string; staticDir?: string; sourceRoot?: string } = {},
 ) {
     const child = spawn(
         join(homedir(), '.bun/bin/bun'),
-        ['--no-env-file', 'apps/cloud/src/server.ts', '--port', opts.port ?? '0', '--db', opts.db ?? ':memory:',
-            ...(opts.staticDir ? ['--static-dir', opts.staticDir] : [])],
+        ['--no-env-file', 'scripts/test-relay.ts', opts.port ?? '0', ...(opts.staticDir ? [opts.staticDir] : [])],
         {
             cwd: opts.sourceRoot ?? join(import.meta.dirname, '..'),
-            env: { HOST: '127.0.0.1', ...env },
+            env: { HOST: '127.0.0.1', HOME: homedir(), PATH: process.env.PATH, WEFT_TEST_PG_BIN: process.env.WEFT_TEST_PG_BIN, ...env },
             stdio: ['ignore', 'pipe', 'inherit'],
         },
     )
@@ -24,13 +23,13 @@ export async function startTestRelay(
         const port = await new Promise<string>((resolve, reject) => {
             const timeout = setTimeout(
                 () => reject(new Error('Timed out waiting for test relay to listen')),
-                15_000,
+                35_000,
             )
             lines.on('line', (line) => {
                 const ready = /^weft-cloud listening on :(\d+)$/.exec(line)
                 if (ready) {
                     clearTimeout(timeout)
-                    resolve(ready[1])
+                    resolve(ready[1]!)
                 }
             })
             lines.once('close', () => {

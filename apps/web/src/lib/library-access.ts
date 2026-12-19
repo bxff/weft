@@ -2,7 +2,7 @@ import { temporarilyUnavailable } from '../../../../device/revisions/offline'
 import { passwordKey } from './password'
 import type { Access } from './keys'
 import type { Enrollment, TransferProgress } from '../../../../device/revisions/client'
-import { browserDevice, cacheAccess, clearBrowserAccess, saveTransfer } from './trusted-browser'
+import { browserDevice, cacheAccess, clearBrowserAccess, saveRotation } from './trusted-browser'
 
 const encode = (value: string) => new TextEncoder().encode(value)
 const random = (n: number) => crypto.getRandomValues(new Uint8Array(n))
@@ -85,11 +85,14 @@ export async function newPassword(value: string, signal: AbortSignal) {
 
 type Secret = CryptoKey | Awaited<ReturnType<typeof passkey>> | Awaited<ReturnType<typeof newPassword>>
 type Device = Awaited<ReturnType<typeof browserDevice>>
-type Account = { upgrade?: boolean; usage?: { bytes: number; limit: number }; existing: boolean; root?: string; tag?: string; envelope?: string }
+type Account = {
+    existing: boolean; root?: string; tag?: string; envelope?: string
+    generation?: number; import?: boolean; transferring?: boolean; usage?: { bytes: number; limit: number }
+}
 type Slots = Record<string, string>
 type Method = 'password' | 'passkey' | 'recovery' | 'link'
 
-async function account(access: Access, change?: Enrollment): Promise<Account> {
+async function account(access: Access, change?: Enrollment | { requestTransfer: true }): Promise<Account> {
     const response = await fetch(access.scope.relay + '/api/account/library', {
         method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
         signal: AbortSignal.any([access.signal, AbortSignal.timeout(12_000)]),
@@ -99,6 +102,8 @@ async function account(access: Access, change?: Enrollment): Promise<Account> {
     if (!response.ok) throw Object.assign(Error('Could not check library access'), { status: response.status })
     const result: Account = await response.json()
     if (!access.current() || typeof result?.existing !== 'boolean') throw Error('Account changed')
+    if (result.generation !== undefined && (!Number.isSafeInteger(result.generation) || result.generation < 0) ||
+        result.import !== undefined && typeof result.import !== 'boolean') throw Error('Invalid library state')
     return result
 }
 
@@ -134,38 +139,34 @@ export class LibraryAccess {
         // Keep the original root pinned while the owner proves access again.
         if (!session.current() || device.root && record.root !== device.root &&
             !(record.existing && !record.root && !record.envelope)) throw Error('Account changed')
+        const generation = record.generation ?? 0
+        if (record.envelope && generation < (device.generation ?? 0)) throw Error('Library key changed')
         if (device.cache && record.root && record.envelope && !unpack(record.envelope)[1][device.id])
-            device = (await cacheAccess(session.scope.key, device, session.current, record.root))!
+            device = (await cacheAccess(session.scope.key, device, session.current, record.root, generation))!
         return new LibraryAccess(session, device, record)
     }
 
-    get upgrading() { return this.record.upgrade === true && this.existing && !this.enrolled }
     async transferProgress() {
-        if (!this.device.transfer) return
-        const bytes = await open(this.device.key, this.context('upgrade'), this.device.transfer)
+        if (!this.device.rotation) return
+        const bytes = await open(this.device.key, this.context('rotation/v3'), this.device.rotation)
         return JSON.parse(new TextDecoder().decode(bytes)) as TransferProgress
     }
 
     async saveProgress(progress?: TransferProgress) {
         const { scope, signedIn } = this.session
-        const sealed = progress && await seal(this.device.key, this.context('upgrade'), encode(JSON.stringify(progress)))
-        this.device = (await saveTransfer(scope.key, this.device, signedIn, sealed))!
+        const sealed = progress && await seal(this.device.key, this.context('rotation/v3'), encode(JSON.stringify(progress)))
+        this.device = (await saveRotation(scope.key, this.device, signedIn, sealed))!
     }
 
+    get generation() { return this.record.generation ?? 0 }
+    get convert() { return this.record.import === true }
+    get transferring() { return this.record.transferring === true && !this.enrolled }
     async transfer() {
-        if (!this.upgrading || !this.session.signedIn()) throw Error('Sign in to upgrade')
-        const { signal, scope, token } = this.session
-        const response = await fetch(scope.relay + '/api/account/upgrade', {
-            method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
-            signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
-            headers: { authorization: 'Bearer ' + await token() },
-        })
-        if (!response.ok) throw Object.assign(Error('Could not upgrade'), { status: response.status })
-        const { file, ticket } = await response.json()
-        if (!this.session.signedIn() || !file || typeof ticket !== 'string') throw Error('Account changed')
-        return { file: JSON.stringify(file), ticket }
+        if (!this.transferring || !this.session.signedIn()) throw Error('Sign in to finish setup')
+        const {file,ticket} = await account(this.session, { requestTransfer:true }) as Account & { file?:unknown; ticket?:string }
+        if (!this.session.signedIn() || !file || typeof ticket !== 'string') throw Error('Library changed')
+        return { file:JSON.stringify(file), ticket }
     }
-
     get usage() { return this.record.usage }
     get existing() { return this.record.existing }
     get enrolled() { return !!this.record.envelope }
@@ -205,8 +206,9 @@ export class LibraryAccess {
         const [box, slots] = unpack(envelope)
         const id = this.device.id
         if (!slots[id]) throw Error('Browser no longer registered')
-        const cache = JSON.stringify({ existing: true, root, envelope: JSON.stringify([box, { [id]: slots[id] }]) })
-        this.device = (await cacheAccess(scope.key, this.device, current, root, cache))!
+        const generation = this.generation
+        const cache = JSON.stringify({ existing: true, root, generation, envelope: JSON.stringify([box, { [id]: slots[id] }]) })
+        this.device = (await cacheAccess(scope.key, this.device, current, root, generation, cache))!
     }
 
     async saved() {
@@ -218,7 +220,7 @@ export class LibraryAccess {
         // Adding a browser or changing a password only changes the slots.
         // Rotation replaces the encrypted profile itself.
         const fresh = await account(this.session)
-        return fresh.root === this.record.root && !!fresh.envelope && !!this.record.envelope &&
+        return fresh.root === this.record.root && (fresh.generation ?? 0) === this.generation && !!fresh.envelope && !!this.record.envelope &&
             unpack(fresh.envelope)[0] === unpack(this.record.envelope)[0]
     }
 
@@ -233,7 +235,8 @@ export class LibraryAccess {
         const { scope, token, signal } = this.session
         const { openBrowser, importApiKey } = await import('../../../../device/revisions/client')
         const file = await this.saved()
-        const library = file && await openBrowser(file, scope.relay, token, signal, scope.key)
+        const library = file && await openBrowser(file, scope.relay, token, signal, scope.key, 'online', undefined,
+            { generation: this.generation, convert: this.convert })
         if (library && 'book' in library) {
             library.book.close()
             throw Error('Expected a library.')
@@ -257,7 +260,7 @@ export class LibraryAccess {
     private async replace(file: string, box: string, slots: Slots, commit = false) {
         const { library: root, revision: anchor } = JSON.parse(file)
         const envelope = JSON.stringify([box, slots])
-        const payload: Enrollment = { root, anchor, before: this.record.tag ?? null, envelope }
+        const payload: Enrollment = { root, anchor, before: this.record.tag ?? null, envelope, generation: this.generation }
         if (!commit) {
             const stored = await account(this.session, payload).catch(async cause => {
                 // A one-use code may have been consumed before the response was lost.
@@ -265,7 +268,8 @@ export class LibraryAccess {
                     !(cause?.status >= 500 && cause.status !== 507)) throw cause
                 return account(this.session)
             })
-            if (stored.envelope !== envelope) throw Error('Could not verify access')
+            if (stored.root !== root || (stored.generation ?? 0) !== payload.generation || stored.envelope !== envelope)
+                throw Error('Could not verify access')
             this.record = stored
         }
         return payload
@@ -273,10 +277,13 @@ export class LibraryAccess {
 
     // For a new library or rotation, hand this to the SDK before publication.
     async prepare(file: string, method: Exclude<Method, 'link'>, secret: Secret, commit = true) {
-        if (commit && this.record.existing && !(this.upgrading && method === 'password')) {
+        if (commit && this.record.existing && !this.transferring) {
             // Another browser may have joined since Settings opened. Rotate
             // only while this browser can still open the current profile.
-            this.record = await account(this.session)
+            const fresh = await account(this.session)
+            if (!fresh.envelope || !this.record.envelope || (fresh.generation ?? 0) !== this.generation ||
+                unpack(fresh.envelope)[0] !== unpack(this.record.envelope)[0]) throw Error('Library key changed')
+            this.record = fresh
             await this.read()
         }
         const root: string = JSON.parse(file).library

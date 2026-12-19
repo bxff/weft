@@ -1,4 +1,4 @@
-import { Pen, PenColor } from '@weft/rm-format'
+import { PaperProPen, Pen, PenColor } from '@weft/rm-format'
 import {
     PAPER_PRO_PERMUTATION,
     type NativeCamera,
@@ -17,9 +17,23 @@ function core() {
         env: { sin: Math.sin, cos: Math.cos, atan2: Math.atan2 },
     }).exports as Core
 }
+// Keep the point buffer and color texture on the same retained shader.
+function retainedBrush(tool: Pen) {
+    switch (tool) {
+        case PaperProPen.MECHANICAL_PENCIL_2:
+        case PaperProPen.PENCIL_2: return 0
+        case Pen.MARKER_2: return 1
+        case Pen.PAINTBRUSH_2: return 3
+        case PaperProPen.BALLPOINT_2: return 4
+        case Pen.HIGHLIGHTER_2: return 5
+        case Pen.SHADER: return 6
+        default: return 2
+    }
+}
+
 export function gpuGrain(s: NativeStroke) {
     const { line } = s
-    if (![Pen.PENCIL_2, Pen.MARKER_2, Pen.BALLPOINT_2].includes(line.tool)) return false
+    if (![PaperProPen.MECHANICAL_PENCIL_2, Pen.MARKER_2, PaperProPen.PENCIL_2].includes(line.tool)) return false
     const pts = line.points
     if (pts.length < 2 || (pts[0]!.x === pts.at(-1)!.x && pts[0]!.y === pts.at(-1)!.y)) return false
     let lastX = 0,
@@ -229,20 +243,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                     t = Infinity,
                     b = -Infinity,
                     max = 0
-                const brush =
-                    line.tool === Pen.SHADER
-                        ? 6
-                        : line.tool === Pen.HIGHLIGHTER_2
-                          ? 5
-                          : line.tool === Pen.MARKER_2
-                            ? 1
-                            : line.tool === Pen.PAINTBRUSH_2
-                              ? 3
-                              : line.tool === Pen.MECHANICAL_PENCIL_2
-                                ? 4
-                                : [Pen.PENCIL_2, Pen.BALLPOINT_2].includes(line.tool)
-                                  ? 0
-                                  : 2
+                const brush = retainedBrush(line.tool)
                 const hl = brush === 5 || brush === 1
                 const ptr = cursor
                 for (const p of line.points) {
@@ -267,9 +268,9 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                             Math.fround(line.thicknessScale) *
                                 (line.tool === Pen.CALLIGRAPHY
                                     ? 6
-                                    : line.tool === Pen.PENCIL_2
+                                    : line.tool === PaperProPen.MECHANICAL_PENCIL_2
                                       ? 4
-                                      : line.tool === Pen.BALLPOINT_2
+                                      : line.tool === PaperProPen.PENCIL_2
                                         ? 18
                                         : brush === 3
                                           ? 15
@@ -296,26 +297,13 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                     raw = [Pen.MARKER_2, Pen.PAINTBRUSH_2].includes(line.tool)
                 const start = (i + 1) * 8
                 bytes.set(raw ? [r, g, b, a] : [(r * a) / 255, (g * a) / 255, (b * a) / 255, a], start)
-                bytes[start + 5] =
-                    line.tool === Pen.SHADER
-                        ? 6
-                        : line.tool === Pen.HIGHLIGHTER_2
-                          ? 5
-                          : line.tool === Pen.MARKER_2
-                            ? 1
-                            : line.tool === Pen.PAINTBRUSH_2
-                              ? 3
-                              : line.tool === Pen.MECHANICAL_PENCIL_2
-                                ? 4
-                                : [Pen.PENCIL_2, Pen.BALLPOINT_2].includes(line.tool)
-                                  ? 0
-                                  : 2
+                bytes[start + 5] = retainedBrush(line.tool)
                 bytes[start + 4] =
                     line.tool === Pen.SHADER
                         ? bytes[start] === a && bytes[start + 1] === a && bytes[start + 2] === a
                             ? 4
                             : 3
-                        : [Pen.PENCIL_2, Pen.BALLPOINT_2, Pen.PAINTBRUSH_2, Pen.MARKER_2].includes(line.tool)
+                        : [PaperProPen.MECHANICAL_PENCIL_2, PaperProPen.PENCIL_2, Pen.PAINTBRUSH_2, Pen.MARKER_2].includes(line.tool)
                           ? 2
                           : Number(line.tool === Pen.HIGHLIGHTER_2 && line.color !== PenColor.GRAY_OVERLAP)
             })

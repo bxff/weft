@@ -19,7 +19,7 @@ function run(cmd, args, cwd, env = process.env) {
   return result
 }
 
-function fixture(t) {
+function fixture(t, stageChange) {
   const scratch = mkdtempSync(join(tmpdir(), 'weft-upgrade-unit-'))
   t.after(() => rmSync(scratch, { recursive: true, force: true }))
   // Resolve /var -> /private/var on macOS before comparing Docker mount paths.
@@ -50,7 +50,8 @@ function fixture(t) {
   git('commit', '-m', 'Current source')
   const old = git('rev-parse', 'HEAD')
   writeFileSync(join(dir, 'app-revision'), 'new\n')
-  git('add', 'app-revision')
+  stageChange?.(dir)
+  git('add', '.')
   git('commit', '-m', 'Next source')
   const target = git('rev-parse', 'HEAD')
   git('tag', tag)
@@ -58,18 +59,12 @@ function fixture(t) {
   mkdirSync(join(dir, 'apps/web/build'))
   writeFileSync(join(dir, 'apps/web/build/index.html'), '<p>old</p>')
   writeFileSync(join(dir, 'apps/web/.env'), 'PUBLIC_TLDRAW_LICENSE_KEY=example\n')
-  const database = run('bun', ['--no-env-file', '-e', `
-    import { CloudStore } from './apps/cloud/src/store'
-    const store = new CloudStore(process.argv.at(-1))
-    store.mintApiKey('u', 'old')
-    store.close()
-  `, join(disk, 'data/weft.db')], dir)
-  assert.equal(database.status, 0, database.stderr)
   const docker = run('which', ['docker'], cwd).stdout.trim()
   writeFileSync(join(mock, 'docker'), `#!/usr/bin/env node
 const fs=require('node:fs'), p=require('node:path'), cp=require('node:child_process');
 const args=process.argv.slice(2), d=process.env.MOCK_DISK, mode=process.env.MOCK_MODE;
-const original='a'.repeat(64), changed='b'.repeat(64);
+const original='a'.repeat(64), changed='b'.repeat(64), db='c'.repeat(64);
+const mount=(target,name,rw=false)=>({Destination:target, Type:'volume', Name:'weft-upgrade-fixture_cloud-'+name, RW:rw});
 const current=fs.existsSync(p.join(d, 'activated'))?changed:original;
 const failure=code=>process.exit(code), output=data=>console.log(data);
 fs.appendFileSync(p.join(d,'events'), JSON.stringify(args)+'\\n');
@@ -78,29 +73,40 @@ if(args[0]==='compose'){
     const r=cp.spawnSync(process.env.REAL_DOCKER,args,{stdio:'inherit'});
     failure(r.status??1);
   }
-  if(args.includes('ps')) output(current);
+  if(args.includes('ps')) output(args.at(-1)==='postgres'?db:current);
   else if(args.includes('up')){
     if(mode==='activation-fail') failure(42);
     fs.writeFileSync(p.join(d,'activated'),'on');
   } else failure(2);
 }else if(args[0]==='inspect'){
   if(args.includes('--format')){
-    output(args.includes('{{.Id}}')?current:process.env.MOCK_TARGET);
+    output(args.includes('{{.Id}}')?args.at(-1):process.env.MOCK_TARGET);
+  }else if(args.at(-1)===db){
+    output(JSON.stringify([{State:{Running:true},Config:{
+      Labels:{'com.docker.compose.service':'postgres'},Env:['PGDATA=/var/lib/postgresql/18/docker']
+    },Mounts:[mount('/var/lib/postgresql','postgres',true),mount('/var/run/postgresql','socket',true),
+      mount('/archive',mode==='wrong-archive'?'unexpected':'archive',true),mount('/keys','keys',true)]}]));
   }else{
     const labels={'com.docker.compose.oneoff':'False'};
     labels['org.opencontainers.image.revision']='inherited-bun-image-revision';
     if(current===changed) labels['page.weft.selfhost.revision']=process.env.MOCK_TARGET;
     else if(process.env.MOCK_DEPLOYED) labels['page.weft.selfhost.revision']=process.env.MOCK_DEPLOYED;
     output(JSON.stringify([{Image:'sha256:'+'d'.repeat(64),State:{Running:true},Config:{
-      Labels:labels,Env:['CLOUD_DB=/data/weft.db','CLOUD_STATIC_DIR=/web']
-    },Mounts:[{Destination:'/data',Type:'volume',Name:'weft-upgrade-fixture_cloud-data',RW:true},
+      Labels:labels,Env:['WEFT_DATABASE_URL=postgres://bun@localhost/weft?host=/var/run/postgresql',
+        'WEFT_PREVIOUS_SQLITE_PATH=/legacy/weft.db','CLOUD_STATIC_DIR=/web']
+    },Mounts:[mount('/storage','postgres'),mount('/var/run/postgresql','socket'),
+      mount('/legacy','data',mode==='writable-legacy'),mount('/archive','archive'),
       {Destination:'/web',Type:'bind',Source:p.join(process.cwd(),'apps/web/build'),RW:false}]}]));
   }
 }else if(args[0]==='exec' && mode==='legacy' && args.some(arg=>arg.includes('encryptedOnly'))) failure(1);
-else if(args[0]==='ps') output(current);
-else if(args[0]==='cp'){
+else if(args[0]==='ps') {
+  output(current); output(db);
+  if(mode==='foreign-writer') output('f'.repeat(64));
+}else if(args[0]==='exec' && args.includes('/app/apps/cloud/src/backup.ts')){
+  if(args[1]!=='--user'||args[2]!=='postgres'||args[3]!==db||args.at(-1)!=='scheduled') failure(47);
   if(mode==='copy-fail') failure(41);
-  fs.cpSync(p.join(d,'data'),args[2],{recursive:true});
+  output(JSON.stringify({verified:mode!=='bad-verification',action:'incremental',
+    series:'6941bebb-9730-44cc-a25e-c93e739d8039',backup:'0098768d-02a2-410e-8741-74b8b99a838e'}));
 }else if(args[0]==='build'){
   const context=args.at(-1);
   // A regular non-root container user must read sources copied by Docker.
@@ -156,11 +162,16 @@ test('managed upgrade backs up data, switches exact source and keeps operator se
   assert.equal(readFileSync(join(f.dir, 'apps/web/.env'), 'utf8'), 'PUBLIC_TLDRAW_LICENSE_KEY=example\n')
   assert.equal(f.backups().length, 1)
   const backup = join(f.state, 'backups', f.backups()[0])
-  const archive = join(backup, readdirSync(backup).find(name => name.startsWith('20')))
+  const capture = JSON.parse(readFileSync(join(backup, 'capture.json'), 'utf8'))
+  assert.equal(capture.verified, true)
+  assert.equal(capture.action, 'incremental')
   assert.equal(existsSync(join(backup, 'data')), false)
-  const restored = run('bun', ['--no-env-file', 'apps/cloud/src/restore-backup.ts', '--offline', '--no-ledger',
-    '--archive', archive, '--destination', join(f.state, 'restore')], f.dir)
-  assert.equal(restored.status, 0, restored.stderr)
+  const events = f.events()
+  const stopped = events.findIndex(args => args[0] === 'stop')
+  const verified = events.findIndex(args => args.includes('/app/apps/cloud/src/backup.ts'))
+  const published = events.findIndex(args => args.includes('up'))
+  assert.ok(stopped >= 0 && stopped < verified && verified < published)
+  assert.equal(events.some(args => args[0] === 'stop' && args.includes('c'.repeat(64))), false)
   assert.equal(readFileSync(join(backup, 'web-build/.old'), 'utf8'), 'prior')
   assert.equal(readFileSync(join(backup, 'web-build/index.html'), 'utf8'), '<p>old</p>')
   assert.equal(existsSync(join(f.state, 'activation-pending')), false)
@@ -180,9 +191,32 @@ test('tag/SHA and active managed revision mismatch refuse before build or downti
   assert.equal(f.events().some((args) => ['build', 'stop'].includes(args[0])), false)
 })
 
-test('backup failure restarts exactly the prior stopped container', (t) => {
+for (const [file, change] of [
+  ['apps/cloud/Dockerfile', text => text+'FROM postgres:18.7-bookworm\n'],
+  ['docker-compose.yml', text => text.replace('archive_timeout=60', 'archive_timeout=120')],
+  ['apps/cloud/src/backup-proof.ts', text => text+"\nconsole.log('different verification')\n"],
+]) test('database or worker changes require manual maintenance before downtime ('+file+')', (t) => {
+  const f = fixture(t, dir => {
+    const path = join(dir, file)
+    writeFileSync(path, change(readFileSync(path, 'utf8')))
+  })
+  const attempt = f.upgrade()
+  assert.notEqual(attempt.status, 0)
+  assert.match(attempt.stderr, /manual maintenance/)
+  assert.equal(f.events().some(args => ['build', 'stop'].includes(args[0])), false)
+  assert.equal(f.git('rev-parse', 'HEAD'), f.old)
+})
+
+for (const mode of ['wrong-archive', 'writable-legacy', 'foreign-writer']) test('unsafe deployment refuses before downtime (' + mode + ')', (t) => {
   const f = fixture(t)
-  assert.notEqual(f.upgrade({ mode: 'copy-fail' }).status, 0)
+  assert.notEqual(f.upgrade({ mode }).status, 0)
+  assert.equal(f.events().some(args => args[0] === 'stop'), false)
+  assert.equal(f.git('rev-parse', 'HEAD'), f.old)
+})
+
+for (const mode of ['copy-fail', 'bad-verification']) test('backup failure restarts exactly the prior stopped container (' + mode + ')', (t) => {
+  const f = fixture(t)
+  assert.notEqual(f.upgrade({ mode }).status, 0)
   assert.equal(f.git('rev-parse', 'HEAD'), f.old)
   assert.equal(readFileSync(join(f.dir, 'apps/web/build/index.html'), 'utf8'), '<p>old</p>')
   assert.deepEqual(f.events().filter((args) => args[0] === 'start'), [['start', 'a'.repeat(64)]])

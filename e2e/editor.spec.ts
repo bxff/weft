@@ -1,8 +1,13 @@
+import { directoryId, notebookAppend } from './v3'
 import { expect, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { colorPagesPdf } from './pdf-fixture'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
+
+// WebKit can route requests through the worker before Playwright's
+// page routes. Only these network fault tests must bypass it.
+const networkTest = test.extend({ serviceWorkers: 'block' })
 
 test('import pages in a folder and recover the original PDF', async ({ page, context }) => {
     await createLibrary(page)
@@ -81,8 +86,9 @@ async function replay(page: Page, action: 'Undo' | 'Redo') {
 
 async function publish(page: Page, edit: () => Promise<unknown>) {
     // The local save notice can disappear before the next frame.
+    const directory = directoryId(page)
     await Promise.all([
-        page.waitForResponse(r => r.request().method() === 'PUT' && r.ok()),
+        page.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok()),
         edit(),
     ])
     await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
@@ -252,7 +258,8 @@ test('Undo follows a restored character even after an offline tab changes writer
     await page.bringToFront()
     await typeColumn(page, 'ABC')
     await peer.bringToFront()
-    await typeColumn(peer, 'AB', 'Home')
+    // On macOS Home scrolls the document in Firefox and WebKit.
+    await typeColumn(peer, 'AB', process.platform === 'darwin' ? 'Meta+ArrowLeft' : 'Home')
     const column = peer.locator('[data-shape-type=device-text]')
     await expect(column).toHaveText('ABStart')
     await typeColumn(peer, 'BStart', 'ControlOrMeta+a')
@@ -473,6 +480,10 @@ test('cut a native pen dot and paste it into another notebook', async ({ page })
     await page.keyboard.press('ControlOrMeta+a')
     await send('cut')
     await expect(page.locator('body')).toHaveAttribute('data-refused', 'cut')
+    // Regaining focus queues an immediate sync. Close in the same event
+    // turn so the next notebook must schedule its own sync after cancellation.
+    await button(page, 'Close').evaluate(close => close.addEventListener('click',
+        () => window.dispatchEvent(new Event('focus')), { capture: true, once: true }))
     await button(page, 'Close').click()
     await openNotebook(page, 'Dot')
     await expect(ink).toHaveCount(1)
@@ -522,10 +533,11 @@ test('duplicate grouped ink in the original paint order', async ({ page }) => {
     expect([...scene.walk()].flatMap(([, line]) => line.kind === 'line' ? [line.color] : [])).toEqual([...colors, ...colors])
 })
 
-test('recover editable shapes on a tablet duplicate without redrawing the page', async ({ page }) => {
+networkTest('recover editable shapes on a tablet duplicate without redrawing the page', async ({ page }) => {
     await createLibrary(page)
     await createItem(page, 'Original')
     await openNotebook(page, 'Original')
+    const directory = directoryId(page)
     await addText(page, 'Keep me editable')
     const buffer = await downloadPage(page)
     await button(page, 'Close').click()
@@ -540,7 +552,7 @@ test('recover editable shapes on a tablet duplicate without redrawing the page',
     let writes = 0, disconnected = false
     await page.route('**/api/encrypted/**', async route => {
         if (disconnected) return route.abort()
-        if (route.request().method() !== 'PUT') return route.continue()
+        if (!notebookAppend(route.request(), directory)) return route.continue()
         expect((await route.fetch()).ok()).toBe(true)
         disconnected = ++writes === 1
         return route.abort()
@@ -817,26 +829,48 @@ test('shorten a rejected device text paste without retrying the same edit', asyn
     await expect(text).toHaveText('Keep this paragraph')
 })
 
-test('retries text after a background sync runs out of browser storage', async ({ page }) => {
-    await createLibrary(page)
+test('retries text after a background sync runs out of browser storage', async ({ page, browser }) => {
+    const code = await createLibrary(page)
     await createItem(page, 'Journal')
     await openNotebook(page, 'Journal')
     await expect(page.getByText('Synced with Weft.')).toBeVisible()
-    await page.getByTestId('tools.device-text').click()
+    // Unchanged polls do not write a save. Hold a real new edit until
+    // the first browser is typing, so its background download hits quota.
+    const directory = directoryId(page)
+    const peer = await browser.newPage()
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
     const text = '[data-shape-type=device-text] .ProseMirror'
-    await expect(page.locator(text)).toBeFocused()
-    await page.evaluate(() => {
-        const put = IDBObjectStore.prototype.put
-        IDBObjectStore.prototype.put = function (value, key) {
-            if (typeof key === 'string' && key.includes('/api/encrypted/') && !document.body.dataset.retry) {
-                if (key.includes('/entry/')) document.body.dataset.aborted = 'yes'
-                if (key.includes('/entry/') || key.endsWith('/editor')) throw new DOMException('Full', 'QuotaExceededError')
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Journal')
+        await peer.route('**/append', async route => {
+            if (notebookAppend(route.request(), directory)) await blocked
+            await route.continue().catch(() => {})
+        })
+        await addText(peer, 'From peer')
+        await page.bringToFront()
+        await page.getByTestId('tools.device-text').click()
+        await expect(page.locator(text)).toBeFocused()
+        await page.evaluate(directory => {
+            const put = IDBObjectStore.prototype.put
+            IDBObjectStore.prototype.put = function (value, key) {
+                if (typeof key === 'string' && /^v3\/[a-f0-9]{32}\/(writer$|save\/)/.test(key) &&
+                    key.split('/')[1] !== directory && !document.body.dataset.retry) {
+                    if (key.includes('/save/')) document.body.dataset.aborted = 'yes'
+                    throw new DOMException('Full', 'QuotaExceededError')
+                }
+                return put.call(this, value, key)
             }
-            return put.call(this, value, key)
-        }
-    })
-    await page.keyboard.type('Keep me')
-    await expect(page.getByText('Finish editing to save text.')).toBeVisible()
+        }, directory)
+        await page.keyboard.type('Keep me')
+        await expect(page.getByText('Finish editing to save text.')).toBeVisible()
+        const sent = peer.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok())
+        release()
+        await sent
+    } finally { release(); await peer.close() }
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
     await expect(page.locator('body')).toHaveAttribute('data-aborted', 'yes')
     await page.keyboard.press('Escape')
     await expect(page.getByText('Couldn’t save text.')).toBeVisible()
@@ -851,11 +885,12 @@ test('retries text after a background sync runs out of browser storage', async (
     await expect(page.locator(text)).toHaveText('Keep me')
 })
 
-test('a notebook held while editing sends its pending changes when the tablet returns it', async ({ page }) => {
+networkTest('a notebook held while editing sends its pending changes when the tablet returns it', async ({ page }) => {
     let book = '', held = '', requested = 0, uploaded = false, renewed = false, opened = false
     await page.route('**/api/encrypted/**', async route => {
         const req = route.request(), url = new URL(req.url())
-        if (url.searchParams.has('window')) {
+        if (url.pathname.endsWith('/events')) return route.continue()
+        if (url.pathname.endsWith('/window')) {
             const { scopes, request, open } = req.postDataJSON()
             if (open) opened = true
             if (open && uploaded) renewed = true
@@ -866,9 +901,9 @@ test('a notebook held while editing sends its pending changes when the tablet re
             return route.fulfill({ json: { free: true, limit: 1024 ** 3, paused: false, capacity: false,
                 status: held ? [[book, held]] : [] }, headers: { 'x-weft-window': '1' } })
         }
-        if (book && url.pathname.split('/')[3] === book) {
+        if (book && url.pathname.split('/')[4] === book) {
             if (held) return route.fulfill({ status: 423 })
-            if (requested && req.method() === 'PUT') uploaded = true
+            if (requested && url.pathname.endsWith('/append')) uploaded = true
         }
         const response = await route.fetch()
         await route.fulfill({ response, headers: { ...response.headers(), 'x-weft-window': '1' } })

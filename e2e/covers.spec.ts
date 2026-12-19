@@ -1,6 +1,4 @@
-import { execFile } from 'node:child_process'
-import { homedir } from 'node:os'
-import { promisify } from 'node:util'
+import { tabletFixture } from './v3'
 import { expect } from '@playwright/test'
 import { button, createLibrary, test } from './notebook'
 
@@ -8,39 +6,8 @@ test.use({ serviceWorkers: 'block', trace: 'off', video: 'off', screenshot: 'off
 
 test('cached tablet covers render together even while all three relay reads are stalled', async ({ page, baseURL }) => {
     await createLibrary(page)
-    await page.getByRole('link', { name: 'Settings' }).click()
-    await button(page, 'Add tablet').click()
-    const save = page.waitForEvent('download')
-    await button(page, 'Save tablet profile').click()
-    const profile = await (await save).path()
-
-    // The tablet supplies the original PNG. Publish four real encrypted covers
-    // so the last visible card cannot rely on a free network slot after reload.
-    await promisify(execFile)(homedir() + '/.bun/bin/bun', ['--no-env-file', '-e', `
-        import { init, Library, MemoryStorage } from './device/revisions/client'
-        import { Vault, Kind } from './device/target/revisions/weft_revisions.js'
-        await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
-        const [origin, file] = process.argv.slice(-2)
-        const { sync, directory } = await Bun.file(file).json()
-        const { token } = await (await fetch(origin + '/api/login', { method: 'POST',
-            body: JSON.stringify({ password: 'browser-fixture' }) })).json()
-        const key = JSON.stringify({ version: 2, relay: origin, library: directory.library,
-            key: directory.key, revision: directory.from })
-        const owner = await Library.recover(key, origin, async () => token, new MemoryStorage())
-        const image = await Bun.file('fixtures/test-photo.png').bytes()
-        for (const name of ['A', 'B', 'C', 'D']) {
-            const { library, book, keyFile, tip } = await owner.open(await owner.createItem('notebook', name))
-            book.close()
-            const vault = Vault.from_hex(library, JSON.parse(keyFile).key)
-            const body = vault.seal(Kind.Cover, image)
-            vault.free()
-            const result = await fetch(origin + '/api/encrypted/' + library + '/cover', { method: 'PUT', body,
-                headers: { 'x-device-token': sync.token, 'x-base-revision': tip,
-                    'x-weft-directory': directory.library + '/' + JSON.parse(owner.keyFile).revision } })
-            if (result.status !== 204) throw Error('Cover upload failed ' + result.status)
-        }
-        owner.close()
-    `, baseURL!, profile])
+    const tablet = await tabletFixture(page, baseURL!)
+    await tablet('covers')
 
     const images = page.locator('.wf-library-cover img')
     const ready = () => images.evaluateAll(nodes => nodes.filter(n => (n as HTMLImageElement).naturalWidth > 0).length)
@@ -78,7 +45,7 @@ test('cached tablet covers render together even while all three relay reads are 
     let running = 0
     let release!: () => void
     const resume = new Promise<void>(resolve => { release = resolve })
-    await page.route('**/api/encrypted/*/cover', async route => {
+    await page.route('**/api/encrypted/v3/*/cover', async route => {
         running++
         await resume
         await route.continue()
@@ -89,3 +56,44 @@ test('cached tablet covers render together even while all three relay reads are 
         await expect.poll(ready).toBe(4)
     } finally { release() }
 })
+
+for (const response of [200, 204, 404]) {
+    test('a delayed ' + response + ' after waking cannot replace the newer cover installed in another tab',
+        async ({ page, context, baseURL }) => {
+            await createLibrary(page)
+            const tablet = await tabletFixture(page, baseURL!)
+            const scope = await tablet('one-cover')
+            const endpoint = baseURL + '/api/encrypted/v3/' + scope + '/cover'
+            const peer = await context.newPage()
+            const width = (tab: typeof page) => tab.locator('.wf-library-cover img')
+                .evaluate(node => (node as HTMLImageElement).naturalWidth)
+            for (const tab of [page, peer]) {
+                await tab.goto('/library')
+                await expect.poll(() => width(tab)).toBe(58)
+            }
+            // A replacement gets new authenticated ciphertext even if the
+            // tablet redraws the identical bitmap.
+            if (response === 200) await tablet('redraw-cover')
+            let release!: () => void
+            const hold = new Promise<void>(resolve => { release = resolve })
+            let status: number | undefined
+            await page.route(endpoint, async route => {
+                const stale = await route.fetch()
+                status = response === 404 ? 404 : stale.status()
+                await hold
+                if (response === 404) await route.fulfill({ status: 404 })
+                else await route.fulfill({ response: stale })
+            }, { times: 1 })
+            const wake = (tab: typeof page) => tab.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+            try {
+                await wake(page)
+                await expect.poll(() => status).toBe(response)
+                await tablet('replace-cover')
+                await wake(peer)
+                await expect.poll(() => width(peer)).toBe(192)
+                expect(await width(page)).toBe(58)
+            } finally { release() }
+            await expect.poll(() => width(page)).toBe(192)
+            await peer.close()
+        })
+}

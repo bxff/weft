@@ -44,14 +44,19 @@ async function request(url, mime, retries = 0) {
     return contents
 }
 
-if (process.argv[2] === 'relay') {
+if (process.argv[2] === 'relay' || process.argv[2] === 'rollout') {
+    const rollout = process.argv[2] === 'rollout'
     const url = new URL(process.argv[3].replace(/\/+$/, '') + '/api/health')
     const health = JSON.parse(await request(url, /application\/json/, 12))
-    const modes = process.argv[4] === '--hosted' ? ['clerk'] : ['clerk', 'password']
-    if (health.daemon !== 'weft-cloud' || health.encryptedOnly !== true ||
+    const modes = rollout || process.argv[4] === '--hosted' ? ['clerk'] : ['clerk', 'password']
+    // The previous hosted release reports libraryAccess but no protocol.
+    // Only automatic rollouts may pause here. Publishing always requires v3.
+    const waiting = rollout && !Object.hasOwn(health, 'protocol')
+    if (health.daemon !== 'weft-cloud' || (!waiting && health.protocol !== 3) || health.encryptedOnly !== true ||
         health.libraryAccess !== true || !modes.includes(health.authMode)) {
-        throw new Error('Upgrade the relay to support encrypted library access before publishing the editor.')
+        throw new Error('Upgrade the relay to encrypted sync protocol 3 before publishing the editor.')
     }
+    if (rollout) console.log(waiting ? 'migration' : 'ready')
     process.exit(0)
 }
 

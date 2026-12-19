@@ -1,63 +1,50 @@
-import { seedRevision } from "./revision-fixture";
+import type { SQL } from "bun";
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CloudStore } from "../src/store";
-import { isAccountFenced, stageAccountPurge } from "../src/account-purge";
-import { provisionLedger, recordDeletion, restoreWithLedger, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
+import { isAccountFenced } from "../src/account-purge";
+import { provisionLedger, recordDeletion, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
+import { testDatabase } from "./postgres";
+import { copyFixture, recoverFixture, seed } from "./relay-fixture";
 
-const queue = (db: Database, user: string) => db.query<{ provider_tag: string; completed_at: number | null }, [string]>(
-  "SELECT provider_tag, completed_at FROM account_manual_deletions WHERE user_id=?",
-).get(user);
+const queue = async (sql: SQL, user: string) =>
+  (await sql`SELECT provider_tag,completed_at::float8 FROM account_manual_deletions WHERE user_id=${user}`)[0];
 
-test("trusted external provider work survives restoring an older local backup", () => {
-  const root = mkdtempSync(join(tmpdir(), "weft-provider-replay-test-"));
-  const store = new CloudStore(join(root, "primary.db"));
-  const ledger = join(root, "external.db");
-  const deployment = "synthetic-tenant";
-  const target = "deletion-target", peer = "unrelated-user";
-  const providerTag = "a".repeat(64);
-  const db = store["db"];
+test("trusted external provider work survives restoring an older local backup", async () => {
+  await using db=await testDatabase();
+  const root=mkdtempSync(join(tmpdir(),"weft-provider-replay-"));
+  const store=await CloudStore.open(db.url);
+  const ledger=join(root,"external.db");
+  const deployment="synthetic-tenant";
+  const target="deletion-target",peer="unrelated-user";
+  const providerTag="a".repeat(64);
   try {
-    provisionLedger(ledger, deployment);
-    db.run("INSERT INTO config (key,value) VALUES (?,?)", [RESTORE_LEDGER_KEY, deployment]);
-    seedRevision(store, target, 1);
-    seedRevision(store, peer, 2);
-    const archive = store.backup(join(root, "archives"));
-    const generation = recordDeletion(ledger, deployment, target, providerTag);
-    expect(recordDeletion(ledger, deployment, target, providerTag)).toBe(generation);
-    expect(() => recordDeletion(ledger, deployment, target, "b".repeat(64))).toThrow("Deletion provider binding changed");
-    // Exactly the draft's non-network stage: the live fence and pending queue commit together.
-    stageAccountPurge(db, target, providerTag);
-    expect(queue(db, target)).toEqual({ provider_tag: providerTag, completed_at: null });
-    const restoredPath = restoreWithLedger({
-      archive, finalDir: join(root, "restored"), ledger, deployment, minimumGeneration: generation,
-    });
-    const restored = new Database(restoredPath, { readonly: true });
-    try {
-      expect(isAccountFenced(restored, target)).toBe(true);
-      expect(restored.query("SELECT 1 FROM encrypted_revisions WHERE user_id=?").get(peer)).not.toBeNull();
-      expect(restored.query("SELECT 1 FROM encrypted_revisions WHERE user_id=?").get(target)).toBeNull();
-      expect(queue(restored, target)).toEqual({ provider_tag: providerTag, completed_at: null });
-    } finally { restored.close(); }
+    provisionLedger(ledger,deployment);
+    await db.sql`INSERT INTO config VALUES (${RESTORE_LEDGER_KEY},${deployment})`;
+    await seed(store,target);
+    await seed(store,peer);
+    await using archive=await copyFixture(db.url,root);
+    const generation=recordDeletion(ledger,deployment,target,providerTag);
+    expect(recordDeletion(ledger,deployment,target,providerTag)).toBe(generation);
+    expect(() => recordDeletion(ledger,deployment,target,"b".repeat(64))).toThrow("Deletion provider binding changed");
+    await store.stageAccountPurge(target,providerTag);
+    expect(await queue(db.sql,target)).toEqual({provider_tag:providerTag,completed_at:null});
+    const env={WEFT_DELETION_DEPLOYMENT:deployment,WEFT_DELETION_LEDGER_PATH:ledger,WEFT_DELETION_MIN_GENERATION:String(generation)};
+    await recoverFixture(archive,env);
+    expect(await isAccountFenced(archive.sql,target)).toBe(true);
+    expect((await archive.sql`SELECT user_id FROM pack_runs`)[0]).toEqual({user_id:peer});
+    expect(await queue(archive.sql,target)).toEqual({provider_tag:providerTag,completed_at:null});
 
-    db.run("UPDATE account_manual_deletions SET completed_at=1234 WHERE user_id=?", [target]);
-    const postCompletion = store.backup(join(root, "archives"));
-    const completed = new Database(restoreWithLedger({
-      archive: postCompletion, finalDir: join(root, "completed"), ledger, deployment, minimumGeneration: generation,
-    }), { readonly: true });
-    try {
-      expect(queue(completed, target)).toEqual({ provider_tag: providerTag, completed_at: 1234 });
-    } finally { completed.close(); }
-
-    const legacyUser = "legacy-storage-only-target";
-    const legacyGeneration = recordDeletion(ledger, deployment, legacyUser);
-    expect(legacyGeneration).toBe(generation + 1);
-    expect(() => recordDeletion(ledger, deployment, legacyUser, providerTag)).toThrow(
-      "Existing deletion intent has no provider binding",
-    );
-    expect(recordDeletion(ledger, deployment, legacyUser)).toBe(legacyGeneration);
-  } finally { db.close(); rmSync(root, {recursive:true, force:true}); }
+    await db.sql`UPDATE account_manual_deletions SET completed_at=1234 WHERE user_id=${target}`;
+    await using completed=await copyFixture(db.url,root);
+    await recoverFixture(completed,env);
+    expect(await queue(completed.sql,target)).toEqual({provider_tag:providerTag,completed_at:1234});
+    const legacyUser="legacy-storage-only-target";
+    const legacyGeneration=recordDeletion(ledger,deployment,legacyUser);
+    expect(legacyGeneration).toBe(generation+1);
+    expect(() => recordDeletion(ledger,deployment,legacyUser,providerTag)).toThrow("Existing deletion intent has no provider binding");
+    expect(recordDeletion(ledger,deployment,legacyUser)).toBe(legacyGeneration);
+  } finally { await store.close(); rmSync(root,{recursive:true,force:true}); }
 });

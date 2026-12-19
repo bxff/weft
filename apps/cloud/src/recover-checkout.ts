@@ -1,16 +1,19 @@
 /** Bind one missing Creem checkout ID while the relay is stopped. */
-import { Database } from "bun:sqlite";
-import { isAccountFenced } from "./account-purge";
-import { creemLedger, createCreemBilling } from "./creem-billing";
+import { deletionWitnessConfig } from "./deletion-witness";
+import { config } from "./account-purge";
+import { createCreemBilling } from "./creem-billing";
+import { CloudStore } from "./store";
 
 const [flag, requestId, checkoutId] = process.argv.slice(2);
-if (flag !== "--offline" || !requestId || !checkoutId || !process.env.CLOUD_DB)
-  throw Error("Set CLOUD_DB and run recover-checkout.ts --offline REQUEST_ID CHECKOUT_ID");
-
-const db = new Database(process.env.CLOUD_DB, { readwrite: true, create: false });
+if (flag !== "--offline" || !requestId || !checkoutId || !process.env.WEFT_DATABASE_URL) {
+  throw Error("Set WEFT_DATABASE_URL and run recover-checkout.ts --offline REQUEST_ID CHECKOUT_ID");
+}
+const store = await CloudStore.open(process.env.WEFT_DATABASE_URL, false);
 try {
-  if (!db.query("SELECT 1 FROM config WHERE key=?").get("creem_billing_scope")) throw Error("Missing billing deployment");
-  const billing = createCreemBilling(process.env, creemLedger(db), id => !isAccountFenced(db, id), true);
+  if (!await config(store.sql, "creem_billing_scope")) throw Error("Missing billing deployment");
+  const witness = deletionWitnessConfig(process.env);
+  await store.guardDeletionLedgerStartup(process.env, witness ? {binding:witness.binding,rows:await witness.list()} : undefined);
+  const billing = await createCreemBilling(process.env, store.creem, async user => !await store.isAccountFenced(user));
   if (!billing || billing.checkoutEnabled) throw Error("Enable billing and pause sales");
   console.log(await billing.recoverCheckout(requestId, checkoutId));
-} finally { db.close(); }
+} finally { await store.close(); }

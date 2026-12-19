@@ -2,10 +2,11 @@ import { describe, expect, spyOn, test } from 'bun:test'
 import { crdtId, RmDocument, type CrdtId } from '@weft/rm-format'
 import { RESERVED_CLOCK_FLOOR } from '../../rm-format/src/crdt-id'
 import { polylineToPoints } from '@weft/rm-ink/pure'
-import { applyOps, sameEditInputs, type LocalOp } from '../src/apply-ops'
+import { applyOps, hashStrokes, sameEditInputs, type LocalOp } from '../src/apply-ops'
 import { RefResolver } from '../src/refs'
 import { mergeBrowserOrder } from '../src/ops'
 import type { OverlayDocument } from '../src/types'
+import { isPageOverlay } from '../src/types'
 
 const AUTHOR = 'c8050a7c-0000-4000-a000-000000000001'
 
@@ -57,6 +58,55 @@ function produce(ops: LocalOp[]) {
     applyOps(doc, overlay, ops, { authorUuid: AUTHOR })
     return { doc, overlay }
 }
+
+test('a projected prefix is reusable only for the same emitted sample values', () => {
+    const op = shapeOp('style')
+    if (op.type !== 'upsert-shape') throw Error('Expected projection')
+    const strokes = op.parts[0]!.strokes
+    const original = hashStrokes(strokes)
+    for (const field of ['speed', 'direction', 'pressure', 'width', 'x', 'y'] as const) {
+        const altered = structuredClone(strokes)
+        altered[0]!.points[0]![field] += field === 'x' ? 0.01 : 1
+        expect(hashStrokes(altered)).not.toBe(original)
+    }
+    const subpixel = structuredClone(strokes)
+    subpixel[0]!.points[0]!.x += 0.004
+    expect(hashStrokes(subpixel)).toBe(original)
+    subpixel[0]!.points[0]!.x += 6553.6
+    expect(hashStrokes(subpixel)).not.toBe(original)
+})
+
+test('portable references reject duplicate author slots and the sequence boundary, including legacy system ink', () => {
+    const doc = base()
+    const system = '00000000-0000-0000-0000-000000000000'
+    const refs = new RefResolver(doc)
+    expect(refs.toRef(crdtId(0, 13))).toEqual({ authorUuid: system, clock: 13 })
+    expect(refs.toId({ authorUuid: system, clock: 13 })).toEqual(crdtId(0, 13))
+    expect(refs.toRef(crdtId(0, 0))).toBeNull()
+    expect(refs.toId({ authorUuid: system, clock: 0 })).toBeNull()
+    const authors = doc.blocks.find(b => b.type === 'authorIds')!
+    authors.authors.set(3, AUTHOR.toUpperCase())
+    const ambiguous = new RefResolver(doc)
+    expect(ambiguous.toRef(crdtId(1, 13))).toBeNull()
+    expect(ambiguous.toId({ authorUuid: AUTHOR, clock: 13 })).toBeNull()
+})
+
+test('overlapping source intervals and duplicate owners are rejected on a browser reload', () => {
+    const { overlay } = produce([shapeOp('text', 2)])
+    const [a, b] = overlay.shapes[0]!.rendered
+    a!.partKey = 'glyph:0'
+    a!.sourceLength = 2
+    b!.partKey = 'glyph:1'
+    expect(isPageOverlay(overlay)).toBe(false)
+    b!.partKey = 'glyph:2'
+    expect(isPageOverlay(overlay)).toBe(true)
+    const saved = b!.items
+    b!.items = a!.items
+    expect(isPageOverlay(overlay)).toBe(false)
+    b!.items = saved
+    b!.items[0]!.clock = 2 ** 48
+    expect(isPageOverlay(overlay)).toBe(false)
+})
 
 describe('per-part incremental re-mint (the 17k-op-page fix, 2026-07-09)', () => {
     /** A text-like shape whose parts have independent geometry, so single
@@ -195,8 +245,13 @@ describe('per-part incremental re-mint (the 17k-op-page fix, 2026-07-09)', () =>
         overlay.shapes[0]!.state = 'detached'
 
         // re-attach re-projects identical content (hashes match), but detached
-        // forbids reuse: old strokes must die (pruneInkShapes keys on death)
-        applyOps(doc, overlay, [glyphShape('shape:T', ['a', 'b'], 2)], {
+        // forbids reuse. Only the exact previewed source authorizes replacement.
+        const edit = glyphShape('shape:T', ['a', 'b'], 2)
+        applyOps(doc, overlay, [edit], { authorUuid: AUTHOR })
+        expect(overlay.shapes[0]?.state).toBe('detached')
+        expect(liveKeys(doc)).toHaveLength(2)
+        if (edit.type !== 'upsert-shape') throw Error('Expected a shape edit')
+        applyOps(doc, overlay, [{ ...edit, expectedDetached: structuredClone(overlay.shapes[0]!) }], {
             authorUuid: AUTHOR,
         })
         const newKeys = ['glyph:0', 'glyph:1'].flatMap((k) => itemKeys(overlay, 'shape:T', k))
@@ -340,7 +395,7 @@ describe('transform-ink', () => {
                 const line = {
                     ...block.line,
                     points: points.map((p) => ({ ...p, x: Math.round(p.x * 100) / 100, y: Math.round(p.y * 100) / 100 })),
-                    moveId: id,
+                    moveId: block.line.moveId ?? id,
                 }
                 serial.tombstone(id)
                 serial.appendLine(line, { authorUuid: actor, parentId: block.parentId })

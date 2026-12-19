@@ -60,7 +60,7 @@ export function computeAnchorOffsets(
     const text = doc.tree().rootText
     if (!text) return out
     const paragraphs = linearizeRootText(text)
-    const chars = rootTextCharPositions(text)
+    const chars = rootTextCharPositions(text, { includeSurrogateTails: true })
     const { paras, lastLineTopInk } = layoutText(paragraphs, text.width, measure)
     const posY = text.posY
     const posX = text.posX

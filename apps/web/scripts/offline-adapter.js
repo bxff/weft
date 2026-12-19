@@ -29,9 +29,19 @@ export function withNotebookOfflineManifest(adapter) {
                     if (path.startsWith(immutable)) assets.add(path)
                 }
                 for (const child of entry.imports ?? []) add(child)
+                for (const child of entry.dynamicImports ?? []) {
+                    if (child.startsWith('../../device/revisions/') ||
+                        /^src\/lib\/branches\/.+\.ts$/.test(child) || child === 'src/lib/pdf-render.ts') add(child)
+                }
             }
-            // Pin the client and its WASM, editor chunks and renderers alongside the library.
-            add('../../device/revisions/client.ts')
+            // Vite can split the notebook client into a shared chunk when
+            // both the Library and the share route import it. React DOM also
+            // has a "client" chunk, so identify the notebook by its imports.
+            const client = '../../device/revisions/client.ts'
+            const shared = Object.keys(manifest).find(key => manifest[key].name === 'client' &&
+                manifest[key].dynamicImports?.includes('../../device/revisions/branch-log.ts'))
+            add(manifest[client] ? client : shared ?? client)
+            add('../../device/target/revisions/weft_revisions_bg.wasm')
             add('src/lib/tldraw/TldrawApp.tsx')
             for (const [key, entry] of Object.entries(manifest)) {
                 if (assets.has(`${paths.base}/${entry.file}`)) {

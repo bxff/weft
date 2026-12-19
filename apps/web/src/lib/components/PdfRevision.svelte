@@ -60,8 +60,15 @@
 
     async function compare(file: File, signal: AbortSignal) {
         if (!/\.pdf$/i.test(file.name) || file.size > 128 * 1024 * 1024) throw Error()
-        const { book, tip } = await library.open(original.id, 'online', signal)
+        const { book, library: scope } = await library.open(original.id, 'online', signal)
         signal.addEventListener('abort', () => book.close(), { once: true })
+        // Closing now hands the upload to the Library. A review started
+        // immediately afterwards must include those last local annotations.
+        // An overlapping background receipt can empty the queue while this
+        // instance still sees an older head. Refresh before pinning either way.
+        await book.syncEditor(undefined, signal)
+        const tip = book.head(scope)
+        if (!tip) throw Error('Missing original PDF')
         const pages = await book.pdfPages(tip)
         const old = await inspectPdf(() => book.read(tip, 'pdf'), signal, true)
         const next = await inspectPdf(file, signal, true)

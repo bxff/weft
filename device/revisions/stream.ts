@@ -1,0 +1,851 @@
+// One encrypted stream. Only writer coverage and the locations of sealed
+// bytes are public. Wall time, file names and branch links stay inside saves.
+import {
+    Vault, Blobs, ClientLog, EditSet, missing_ranges,
+    type Outgoing,
+} from '../target/revisions/weft_revisions.js'
+import { LocalLog, notifyBrowser, type Allocation, type Receipt, type Sealed, type Save } from './browser'
+import { MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
+import { temporarilyUnavailable } from './offline'
+import type { Guard } from './branches'
+
+type Have = { writer: string; ranges: [number, number][] }
+type Agreement = { generation: number; tag: string; writer: string; sealed: string }
+type Inventory = { version: 3; generation: number; have: Have[]; tag: string; checkpoints: string[] }
+export type StreamKey = { library: string; relay: string; key: string }
+type Units = ReadonlyMap<string, Uint8Array>
+type Tx = { batch: EditSet; native?: Record<string, number>; modified?: number }
+type Input = { from?: string; kind?: string; guard?: Guard }
+export type Connection = {
+    store: KeyValueStorage
+    token: (signal: AbortSignal) => Promise<string>
+    signal?: AbortSignal | undefined
+    generation?: number | undefined
+    guest?: 'view' | 'edit'
+    lineage?: Stream
+    shared?: boolean
+}
+const root = '/api/encrypted/v3/'
+const hex = /^[0-9a-f]{64}$/
+const string = JSON.stringify
+const utf8 = new TextEncoder()
+// Wire values use canonical, padded base64. Avoid decoding large bodies
+// a second time just to count their ciphertext bytes.
+const byteLength = (s: string) => s.length * 3 / 4 - (s.endsWith('==') ? 2 : s.endsWith('=') ? 1 : 0)
+const missing = (available: Have[], held: Have[]): Have[] => JSON.parse(missing_ranges(string(available), string(held)))
+const stale = () => Object.assign(Error('The selection changed. Review it again.'), { status: 412 })
+export class RelayUnavailable extends Error {}
+export class TabletRequired extends Error {
+    readonly status = 423
+    constructor() { super('This file is on your tablet. Request sync to open it here.') }
+}
+
+export function origin(url: string) {
+    const target = new URL(url)
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname)
+    if (target.protocol !== 'https:' && !(local && target.protocol === 'http:')) throw Error('Use an HTTPS relay')
+    if (target.origin !== url && target.origin + '/' !== url) throw Error('Expected a relay origin')
+    return target.origin
+}
+
+export function randomKey() {
+    return Array.from(Vault.generate_key(), b => b.toString(16).padStart(2, '0')).join('')
+}
+
+export function collect(blobs: Blobs) {
+    try { return new Map(blobs.ids().map(id => [id, blobs.take(id)])) }
+    finally { blobs.free() }
+}
+
+export function unpack(outgoing: Outgoing): Sealed {
+    const save: Save = JSON.parse(outgoing.save())
+    const clock = JSON.parse(outgoing.clock())
+    return { save, clock, objects: collect(outgoing.blobs()) }
+}
+
+export function withBlobs<T>(objects: Units, use: (blobs: Blobs) => T) {
+    const blobs = new Blobs()
+    try {
+        for (const [id, bytes] of objects) blobs.add(id, bytes)
+        return use(blobs)
+    } finally { blobs.free() }
+}
+
+function page(needed: Have[]) {
+    const result: Have[] = []
+    let budget = 4096
+    for (const { writer, ranges } of needed) {
+        if (!budget || result.length === 1024) break
+        const part = ranges.slice(0, budget)
+        result.push({ writer, ranges: part })
+        budget -= part.length
+    }
+    return result
+}
+
+function includes(have: Have[], save: Pick<Save, 'writer' | 'seq'>) {
+    return have.some(h => h.writer === save.writer && h.ranges.some(([a, b]) => a <= save.seq && b >= save.seq))
+}
+
+async function parallel<T>(values: readonly T[], act: (value: T) => Promise<void>) {
+    let i = 0
+    await Promise.all(Array.from({ length: Math.min(values.length, 4) }, async () => {
+        while (i < values.length) await act(values[i++]!)
+    }))
+}
+
+// Keep transport failures distinguishable from a missing key, an invalid
+// signature, an absent history segment and an account that lost access.
+async function network<T>(action: () => Promise<T>, signal?: AbortSignal | null) {
+    try { return await action() }
+    catch (cause) {
+        signal?.throwIfAborted()
+        if (cause instanceof TypeError || (cause as { code?: string })?.code === 'ECONNRESET')
+            throw new RelayUnavailable('The relay is unavailable', { cause })
+        throw cause
+    }
+}
+export function post(data: unknown, signal?: AbortSignal): RequestInit {
+    return { method: 'POST', signal: signal ?? null, headers: { 'content-type': 'application/json' }, body: string(data) }
+}
+export async function json<T>(response: Response): Promise<T> {
+    return network(() => response.json() as Promise<T>)
+}
+
+export class Stream {
+    // Branch journals share the notebook's author counter even after a
+    // rotation. Keep the account-local lookup opaque to the storage layer.
+    static outboxOwner({ library, key }: Pick<StreamKey, 'library' | 'key'>) {
+        return Vault.id(utf8.encode('weft/outbox/v3/' + library + '/' + key.split('.')[0]))
+    }
+
+    readonly scope: string
+    readonly vault: Vault
+    readonly path: string
+    readonly cache: LocalLog
+    readonly signal: AbortSignal
+    readonly stop = new AbortController()
+    private state: ClientLog
+    private last?: Inventory
+    private epoch: Uint8Array | null | undefined
+    // A failed IDB transaction leaves the verified save in memory. Remember
+    // only its position so a retry can fetch it again, without pinning a PDF.
+    private readonly unsaved = new Map<string, Pick<Save,'writer'|'seq'>>()
+    private verifiedEpoch: Uint8Array | null | undefined
+    private loading?: Promise<void>
+    private generation_: number | undefined
+    readonly relay: string
+    private serial: Promise<unknown> = Promise.resolve()
+    private checkpoints = 0
+    private sealedSinceCheckpoint = 0
+    private verification?: { tag: string; at: number }
+    private mismatch = false
+    private needsRefill = false
+    private appliedRepair: Uint8Array | null | undefined
+    private repairs = 0
+    get repairCount() { return this.repairs }
+    private diagnostic: Promise<void> | undefined
+    private diagnosticTimer: ReturnType<typeof setTimeout> | undefined
+    policy = false
+
+    constructor(private readonly key: StreamKey, readonly connection: Connection, private readonly source?: Stream) {
+        this.scope = key.library
+        this.relay = origin(key.relay)
+        this.path = root + key.library + '/'
+        this.signal = connection.signal ? AbortSignal.any([this.stop.signal, connection.signal]) : this.stop.signal
+        this.vault = Vault.from_hex(this.scope, key.key)
+        this.state = new ClientLog(this.vault)
+        this.generation_ = connection.shared || connection.guest ? 1 : connection.generation
+        const parent = connection.lineage ?? this
+        this.cache = new LocalLog(connection.store, key.library, parent.scope, {
+            seal: bytes => parent.log.seal_local('writer', bytes),
+            open: bytes => parent.log.open_local('writer', bytes),
+        }, connection.lineage && Stream.outboxOwner(parent.key))
+    }
+
+    matches(key: string) { return key === this.key.key }
+    events(account: string) {
+        // A tab can only share wakeups for the same account and stream.
+        // Neither a credential nor a raw account ID enters a channel name.
+        const id = Vault.id(utf8.encode(string([account, this.relay, this.scope, this.generation])))
+        return { id, signal: this.signal, open: (signal: AbortSignal) =>
+            this.request(this.path + 'events', { signal, headers: { accept: 'text/event-stream' } }) }
+    }
+    get log() { this.signal.throwIfAborted(); return this.state }
+    get tag() { return this.last?.tag ?? this.log.tag() }
+    get generation() { return this.generation_ ?? 0 }
+    get anchor() { return this.log.last() }
+    get store() { return this.connection.store }
+    version() { return this.log.pin() }
+    pin(version = '') { return this.log.freeze(version) }
+    keys(version = '') { return this.log.keys(version) }
+    fingerprint(version: string, key: string) { return this.log.file_hash(version, key) }
+    confirmed(id: string) { return !!this.last && this.log.covers(id, string(this.last.have)) }
+    private get have(): Have[] { return JSON.parse(this.log.have()) }
+    private get epochKey() { return 'v3/' + this.scope + '/changed' }
+
+    close() {
+        clearTimeout(this.diagnosticTimer)
+        if (this.stop.signal.aborted) return
+        this.stop.abort()
+        this.state.free()
+        this.vault.free()
+    }
+
+    async request(path: string, init: RequestInit = {}) {
+        const target = new URL(path, this.relay)
+        if (target.origin !== this.relay || !target.pathname.startsWith('/api/')) throw Error('Invalid relay path')
+        if (this.connection.guest && !target.pathname.startsWith(this.path) && target.pathname !== '/api/shares/access')
+            throw Error('Link cannot access that stream')
+        const signal = init.signal ? AbortSignal.any([this.signal, init.signal]) : this.signal
+        const token = await this.connection.token(signal)
+        if (!token) throw Error('Notebook is locked')
+        const headers = new Headers(init.headers)
+        headers.set('authorization', 'Bearer ' + token)
+        const send = () => network(() => fetch(target, {
+            ...init, headers, signal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store',
+        }), signal)
+        signal.throwIfAborted()
+        let response = await send()
+        const wait = Number(response.headers.get('retry-after'))
+        if (response.status === 429 && wait > 0 && wait <= 3) {
+            await response.body?.cancel()
+            await new Promise(resolve => setTimeout(resolve, wait * 1000))
+            signal.throwIfAborted()
+            response = await send()
+        }
+        if (response.ok) return response
+        const { status } = response
+        const capacity = (status === 503 || status === 507) &&
+            (await response.json().catch(() => null))?.reason === 'capacity'
+        if (!response.bodyUsed) await response.body?.cancel()
+        if (status === 423) throw new TabletRequired()
+        if (status === 412) throw stale()
+        if (temporarilyUnavailable(response)) throw Object.assign(new RelayUnavailable('Try again when connected'), { status, capacity })
+        const message = status === 507 ? 'Library storage is full' : status === 409 ? 'Refresh your library access' :
+            status === 401 || status === 403 ? 'Sign in again to continue' : 'Could not complete sync'
+        throw Object.assign(Error(message), { status, capacity })
+    }
+
+    async inventory(signal?: AbortSignal) {
+        const response = await this.request(this.path + 'inventory', { signal: signal ?? null })
+        const view = await json<Inventory>(response)
+        if (view.version !== 3 || !Number.isSafeInteger(view.generation) || view.generation < 0 ||
+            !hex.test(view.tag) || !Array.isArray(view.checkpoints) || view.checkpoints.some(id => !hex.test(id)))
+            throw Error('Invalid stream inventory')
+        if (this.generation_ !== undefined && view.generation !== this.generation_)
+            throw Object.assign(Error('Refresh library access before syncing'), { status: 409 })
+        this.generation_ = view.generation
+        this.policy = response.headers.get('x-weft-window') === '1'
+        return view
+    }
+
+    async objects(ids: string[], given?: Units, allowNetwork = true, signal?: AbortSignal, cache = true, repair = false) {
+        const map = new Map<string, Uint8Array>()
+        await parallel([...new Set(ids)], async id => {
+            if (!hex.test(id)) throw Error('Invalid object reference')
+            let value = given?.get(id) ?? await this.cache.object(id)
+            if (!value && this.source) value = await this.source.cache.object(id)
+            if (!value && this.connection.lineage) value = await this.connection.lineage.cache.object(id)
+            if (repair && value && Vault.id(value) !== id) value = null
+            if (!value) {
+                if (!allowNetwork) throw Error('Incomplete local attachment')
+                const source = this.connection.lineage?.log.has_object(id) ? this.connection.lineage : this
+                const response = await source.request(source.path + 'objects/' + id, { signal: signal ?? null })
+                value = new Uint8Array(await network(() => response.arrayBuffer(), signal))
+                if (Vault.id(value) !== id) throw Error('Incorrect attachment')
+                // A save and all its objects are cached atomically by receive.
+                // Partial downloads must not displace a working offline book.
+                if (cache) await source.cache.cache(id, value).catch(() => {})
+            }
+            map.set(id, value)
+        })
+        return map
+    }
+
+    async read(version: string, key: string): Promise<Uint8Array | undefined> {
+        try {
+            const refs = this.log.read_objects(version, key)
+            if (!refs.length) return withBlobs(new Map(), b => this.log.read(version, key, b))
+            const objects = await this.objects(refs)
+            return withBlobs(objects, b => this.log.read(version, key, b))
+        } catch (cause) {
+            if (!this.log.reduced() || !String(cause).includes('Read the original saves')) throw cause
+            const pin = this.log.freeze(version)
+            await this.originals()
+            return this.read(this.log.remember(pin), key)
+        }
+    }
+
+    private async accept(save: Save, given?: Units, network = false, signal?: AbortSignal, repair?: Uint8Array) {
+        const raw = string(save)
+        const retry = network && this.unsaved.has(save.commitment)
+        if (!this.log.eligible(raw) && !retry) return
+        const objects = await this.objects(save.objects, given, network, signal, false, !!repair)
+        const fresh = withBlobs(objects, blobs => this.log.receive(raw, blobs))
+        if (fresh) this.sealedSinceCheckpoint += byteLength(save.header) + byteLength(save.body)
+        if (network && (fresh || retry)) {
+            this.unsaved.set(save.commitment, { writer: save.writer, seq: save.seq })
+            await this.cache.receive([save], objects, { repair })
+            this.unsaved.delete(save.commitment)
+        }
+    }
+
+    private async resume(ids: string[], remote: boolean, signal?: AbortSignal) {
+        if (this.mismatch || this.connection.guest || this.connection.lineage || this.log.count()) return
+        // A relay may still advertise the signed checkpoint that produced
+        // the disagreement. This scope can use locally rebuilt ones instead.
+        if (remote && this.appliedRepair) return
+        for (const id of ids) {
+            try {
+                const material = await this.objects([id], undefined, remote, signal, false)
+                const manifest = material.get(id)!
+                const refs = this.log.checkpoint_objects(id, manifest)
+                const parts = await this.objects(refs, undefined, remote, signal, false)
+                for (const [k, v] of parts) material.set(k, v)
+                if (!await this.unchanged(this.appliedRepair ?? null) || this.log.count()) return
+                withBlobs(material, b => this.log.resume(id, b))
+                this.checkpoints = this.log.count()
+                this.sealedSinceCheckpoint = 0
+                if (remote) await this.cache.checkpoint(id, manifest, parts).catch(() => {})
+                return
+            } catch {
+                signal?.throwIfAborted()
+                this.signal.throwIfAborted()
+                if (this.log.count()) return
+                // Optional indexes never substitute for the original saves.
+            }
+        }
+    }
+
+    private async replay() {
+        const known = (r: Receipt) => this.log.receipt(r.writer, BigInt(r.seq), r.commitment, r.signature)
+        for (const save of await this.cache.saved(this.log.count() ? known : undefined)) await this.accept(save)
+    }
+
+    private async unchanged(token: Uint8Array | null) {
+        const [held, repaired] = await this.store.getPair(this.cache.holdKey, this.cache.repairKey)
+        return !held && !this.mismatch && sameBytes(token, repaired) && sameBytes(token, this.appliedRepair ?? null)
+            && !await this.cache.interrupted()
+    }
+
+    private adoptRepair(fresh: Stream, token: Uint8Array) {
+        fresh.log.restore_pins(this.log)
+        const previous = this.state
+        this.state = fresh.state
+        fresh.state = previous
+        this.appliedRepair = token
+        this.mismatch = false
+        this.repairs++
+        this.checkpoints = 0
+        this.sealedSinceCheckpoint = fresh.sealedSinceCheckpoint
+    }
+
+    async local() {
+        if (this.loading) return this.loading
+        const load = async () => {
+            const [before, hold] = await this.store.getPair(this.epochKey, this.cache.holdKey)
+            if (hold) this.mismatch = true
+            if (this.epoch !== undefined && sameBytes(before, this.epoch)) return
+            const [repaired, interrupted] = await Promise.all([this.store.get(this.cache.repairKey), this.cache.interrupted()])
+            if (interrupted) this.mismatch = true
+            if (!this.log.count()) {
+                this.appliedRepair = repaired
+                if (repaired && !hold && !interrupted) this.mismatch = false
+            } else if (repaired && !hold && !interrupted && !sameBytes(repaired, this.appliedRepair ?? null)) {
+                // A sibling tab repaired the scene. Receipts alone look
+                // identical, so replay into an empty log before handing off.
+                this.mismatch = true
+                const fresh = new Stream(this.key, { ...this.connection, signal: this.signal })
+                try {
+                    await fresh.replay()
+                    const [after, held] = await this.store.getPair(this.epochKey, this.cache.holdKey)
+                    if (held || !sameBytes(before, after) || fresh.log.held()) return
+                    if (!missing(this.have, fresh.have).length) this.adoptRepair(fresh, repaired)
+                } finally { fresh.close() }
+            }
+            await this.resume(await this.cache.checkpoints(), false)
+            const empty = !this.log.count()
+            try {
+                await this.replay()
+            } catch (cause) {
+                // A failed repair can leave a bad confirmed body on disk.
+                // Reopen only through a verified, online refill. A damaged
+                // pending edit still blocks opening and is never overwritten.
+                if (!empty || !this.mismatch || !hold && !interrupted || !(await this.cache.receipts()).length) throw cause
+                await this.cache.pending()
+                this.state.free()
+                this.state = new ClientLog(this.vault)
+                this.needsRefill = true
+            }
+            this.epoch = before
+        }
+        this.loading = load()
+        try { await this.loading } finally { delete this.loading }
+    }
+
+    private async fetchPages(view: Inventory, signal?: AbortSignal, repair?: Uint8Array) {
+        for (;;) {
+            let durable = this.have
+            for (const { writer, seq } of this.unsaved.values()) {
+                durable = missing(durable, [{ writer, ranges: [[seq, seq]] }])
+            }
+            const want = page(missing(view.have, durable))
+            if (!want.length) break
+            const { saves } = await json<{ saves: Save[] }>(await this.request(this.path + 'read', post({ want }, signal)))
+            if (!saves.length || saves.length > 500) throw Error('Incomplete save batch')
+            const seen = new Set<string>()
+            for (const s of saves) {
+                if (!includes(want, s) || seen.has(s.commitment) || s.generation > view.generation)
+                    throw Error('Invalid save range')
+                seen.add(s.commitment)
+                await this.accept(s, undefined, true, signal, repair)
+            }
+        }
+        if (this.log.fingerprint(string(view.have)) !== view.tag) throw Error('The relay and local save receipts disagree')
+        this.last = view
+    }
+
+    private async refresh(signal?: AbortSignal) {
+        const view = await this.inventory(signal)
+        if (this.needsRefill) {
+            const [held, repaired] = await this.store.getPair(this.cache.holdKey, this.cache.repairKey)
+            const token = held ?? await this.cache.hold(null, repaired)
+            for (const save of await this.cache.pending()) await this.accept(save)
+            await this.fetchPages(view, signal, token)
+            await this.replay()
+            this.needsRefill = false
+        }
+        if (this.mismatch) {
+            const [hold, token] = await this.store.getPair(this.cache.holdKey, this.cache.repairKey)
+            if (!hold && token && !sameBytes(token, this.appliedRepair ?? null) && !await this.cache.interrupted()) {
+                // A sleeping tab may have missed both the repair and the
+                // subsequent eviction of confirmed bodies. Refill originals
+                // while preserving local edits and frozen history selections.
+                const fresh = new Stream(this.key, { ...this.connection, signal: this.signal })
+                try {
+                    await fresh.replay()
+                    await fresh.fetchPages(view, signal)
+                    const [held, latest] = await this.store.getPair(this.cache.holdKey, this.cache.repairKey)
+                    if (!held && sameBytes(token, latest) && !fresh.log.held() && !missing(this.have, fresh.have).length)
+                        this.adoptRepair(fresh, token)
+                } finally { fresh.close() }
+            }
+        }
+        if (!this.log.count()) await this.resume(view.checkpoints, true, signal)
+        await this.fetchPages(view, signal)
+        if (this.log.held()) throw Error('Waiting for missing saves')
+        return view
+    }
+
+    private guard<T>(op: () => Promise<T>): Promise<T> {
+        const task = this.serial.then(op)
+        this.serial = task.catch(() => {})
+        return task
+    }
+
+    async pull(signal?: AbortSignal) {
+        return this.guard(async () => {
+            await this.local()
+            return this.confirmLocal(await this.refresh(signal), signal)
+        })
+    }
+
+    async originals(signal?: AbortSignal, allowNetwork = true) {
+        if (!this.log.reduced()) return
+        return this.guard(() => this.expand(signal, allowNetwork))
+    }
+
+    // The caller already holds the stream guard.
+    private async expand(signal?: AbortSignal, allowNetwork = true) {
+        if (!this.log.reduced()) return
+        // Keep the displayed history intact until every signed original
+        // is available. An empty cache must not resume this checkpoint again.
+        const original = new Stream(this.key, { ...this.connection, signal: this.signal, generation: this.generation_ }, this.source)
+        try {
+            const before = await this.store.get(this.epochKey)
+            await original.replay()
+            if (missing(this.have, original.have).length) {
+                if (!allowNetwork) throw Error('Reconnect to open this document')
+                await original.fetchPages(await original.inventory(signal), signal)
+            }
+            // Another tab or this editor could have saved during the fetch.
+            // restore_pins checks complete signed coverage again at swap.
+            if (!sameBytes(before, await this.store.get(this.epochKey))) await original.replay()
+            signal?.throwIfAborted()
+            if (original.log.reduced() || original.log.held()) throw Error('Incomplete history')
+            original.log.restore_pins(this.log)
+            const former = this.state
+            this.state = original.state
+            original.state = former
+            if (original.last) this.last = original.last
+        } finally { original.close() }
+    }
+
+    // Staging a referenced file cannot publish an edit by itself.
+    async stage(sealed: Pick<Sealed, 'objects'>, signal?: AbortSignal) {
+        const entries = Array.from(sealed.objects ?? [])
+        await parallel(entries, async ([id, value]) => {
+            const response = await this.request(this.path + 'objects/' + id, {
+                method: 'PUT', body: new Uint8Array(value), signal: signal ?? null,
+                headers: { 'content-type': 'application/octet-stream' },
+            })
+            await response.body?.cancel()
+        })
+    }
+
+    async send(rows: Save[], signal?: AbortSignal) {
+        for (let at = 0; at < rows.length;) {
+            let size = 0
+            const saves: Save[] = []
+            do {
+                const next = rows[at++]!
+                size += string(next).length + 1
+                if (size > (8 << 20) - 128 && saves.length) { at--; break }
+                saves.push(next)
+            } while (at < rows.length && saves.length < 500)
+            const request = await json<{ ok: true }>(await this.request(this.path + 'append', post({ saves }, signal)))
+            if (request.ok !== true) throw Error('Missing upload receipt')
+        }
+    }
+
+    async sync(signal?: AbortSignal) {
+        await this.guard(async () => {
+            await this.local()
+            let view = await this.refresh(signal)
+            const pending = await this.cache.pending()
+            if (this.connection.guest === 'view' && pending.length) throw Error('Read-only link')
+            const send: Save[] = []
+            for (let save of pending) {
+                if (!this.log.receipt(save.writer, BigInt(save.seq), save.commitment, save.signature)) await this.accept(save)
+                if (!includes(view.have, save)) {
+                    let objects = await this.objects(save.objects, undefined, false)
+                    if (save.generation < view.generation) {
+                        const old = string(save)
+                        const fresh = await this.cache.retry(save, seed => withBlobs(objects, b =>
+                            unpack(this.log.reseal(seed, view.generation, old, b))))
+                        if (!fresh) continue
+                        save = fresh.save
+                        objects = await this.objects(save.objects, fresh.objects, false)
+                    }
+                    if (save.generation !== view.generation) throw Error('Reconnect before sending edits')
+                    await this.stage({ objects }, signal)
+                }
+                send.push(save)
+            }
+            const newSaves = send.filter(s => !includes(view.have, s))
+            if (newSaves.length) {
+                await this.send(newSaves, signal)
+                view = await this.refresh(signal)
+            }
+            for (const save of send) {
+                if (!includes(view.have, save) || !this.log.receipt(save.writer, BigInt(save.seq), save.commitment, save.signature))
+                    throw Error('Save was not confirmed')
+                await this.cache.ack(save)
+            }
+            await this.confirmLocal(view, signal)
+        })
+    }
+
+    private async confirmLocal(view: Inventory, signal?: AbortSignal) {
+        // An evicted body leaves behind a signed receipt. Even if two empty
+        // histories agree, a fresh tab must check those retained receipts.
+        if (this.log.needs_originals()) await this.expand(signal)
+        const epoch = await this.store.get(this.epochKey)
+        if (this.verifiedEpoch !== undefined && sameBytes(this.verifiedEpoch, epoch) && this.log.tag() === view.tag)
+            return view
+        const receipts = await this.cache.receipts()
+        const pending = new Set((await this.cache.pending()).map(p => p.commitment))
+        const needed = receipts.filter(r => !includes(view.have, r) && !pending.has(r.commitment))
+        if (needed.length) {
+            view = await this.inventory(signal)
+            if (needed.some(r => !includes(view.have, r))) throw Error('The relay is missing previously confirmed saves')
+            await this.fetchPages(view, signal)
+            if (this.log.needs_originals()) await this.expand(signal)
+        }
+        // A concurrent append might still be waiting for its first upload.
+        // The next pass must check that row even if only its marker changed.
+        for (const r of receipts) {
+            if (pending.has(r.commitment)) continue
+            if (!this.log.receipt(r.writer, BigInt(r.seq), r.commitment, r.signature))
+                throw Error('Local receipt does not match history')
+        }
+        this.verifiedEpoch = pending.size ? undefined : epoch
+        return view
+    }
+
+    // The reservation and the outbox live in one IndexedDB write. The
+    // callback can run twice when storage has to make room, so it must not
+    // mutate cached editor state or the WASM log.
+    private allocate(build: (a: Allocation) => Tx, kind: string, basis: string,
+        delivery: 'outbox' | 'conditional', active?: () => boolean) {
+        if (this.connection.guest === 'view') throw Error('Read-only link')
+        return this.cache.append(a => {
+            const { batch, ...report } = build(a)
+            const outgoing = this.log.prepare(string({ ...a, generation: this.generation, now: Date.now(), kind }), batch, basis)
+            return { ...unpack(outgoing), ...report }
+        }, () => !this.signal.aborted && (!active || active()), delivery)
+    }
+
+    async append(build: (a: Allocation) => Tx, kind = 'edit', basis = this.version(), active?: () => boolean) {
+        const sealed = await this.allocate(build, kind, basis, 'outbox', active)
+        await this.accept(sealed.save, sealed.objects)
+        return sealed.save.commitment
+    }
+
+    // Reserve a real writer slot only for a proposal we will submit. The
+    // callback may run twice. WASM takes ownership of the batch each time.
+    async propose(input: EditSet | ((a: Allocation) => Tx), kind: string, basis = this.version()) {
+        if (typeof input === 'function') return this.allocate(input, kind, basis, 'conditional')
+        try { return await this.allocate(() => ({ batch: input.copy() }), kind, basis, 'conditional') }
+        finally { input.free() }
+    }
+
+    // Previews and one-off initialization have no durable writer to advance.
+    prepare(batch: EditSet, kind: string, from = this.version(), generation = this.generation) {
+        if (this.connection.guest === 'view') throw Error('Read-only link')
+        return unpack(this.log.prepare(string({
+            seed: randomKey(), seq: 1, previous: [0, 0], now: Date.now(), generation, kind,
+        }), batch, from))
+    }
+
+    async edits(updates: ReadonlyMap<string, Uint8Array | null>, from = this.version()) {
+        const result = new Map<string, [Uint8Array | undefined, Uint8Array | undefined]>()
+        for (const [key, next] of updates) result.set(key, [await this.read(from, key), next ?? undefined])
+        return () => {
+            const batch = new EditSet()
+            for (const [key, [before, after]] of result) batch.put(key, before, after)
+            return batch
+        }
+    }
+
+    async commit(updates: ReadonlyMap<string, Uint8Array | null>, options: Input = {}) {
+        const { from = this.version(), kind = 'edit', guard } = options
+        const make = await this.edits(updates, from)
+        if (guard) {
+            const prepared = await this.propose(make(), kind, from)
+            await this.guarded(prepared, guard)
+            return prepared.save.commitment
+        }
+        const id = await this.append(() => ({ batch: make() }), kind, from)
+        await this.sync()
+        return id
+    }
+
+    rotated(key: string, generation: number, catalogueParent?: string) {
+        if (this.connection.shared || this.connection.guest || this.generation + 1 !== generation)
+            throw Error('Unexpected library key')
+        const next = new Stream({ ...this.key, key }, { ...this.connection, generation })
+        try {
+            const state = this.log.rotate(next.vault, catalogueParent)
+            next.state.free()
+            next.state = state
+            for (const [id, position] of this.unsaved) next.unsaved.set(id, position)
+            return next
+        } catch (error) { next.close(); throw error }
+    }
+
+    async simulate(proposal: Sealed) {
+        const preview = new Stream(this.key, { ...this.connection, store: new MemoryStorage(), signal: this.signal }, this)
+        try {
+            preview.state.free()
+            preview.state = this.log.copy()
+            await preview.accept(proposal.save, proposal.objects, true)
+            return preview
+        } catch (err) {
+            preview.close()
+            throw err
+        }
+    }
+
+    async guarded(proposal: Sealed, guard: Guard) {
+        const { expected, requestId, revoke, finalize } = guard
+        const target = this.scope
+        if (expected.find(g => g.stream === target)?.tag !== this.log.tag()) throw stale()
+        const more = finalize?.stream
+        let auxiliary: Sealed | undefined
+        if (more && finalize) {
+            const batch = await more.edits(new Map([[finalize.key, finalize.value]]))
+            auxiliary = await more.propose(batch(), 'branch')
+            await more.stage(auxiliary)
+        }
+        await this.stage(proposal)
+        const body = {
+            target, expected, requestId, saves: [proposal.save], revoke,
+            ...more && auxiliary && { finalize: { target: more.scope, saves: [auxiliary.save] } },
+        }
+        const submit = async () => json<{ ok: boolean }>(await this.request('/api/shares/merge', post(body)))
+        const result = await submit().catch(err => {
+            if (err instanceof RelayUnavailable) return submit()
+            throw err
+        })
+        if (!result.ok) throw Error('Branch publication not confirmed')
+        await this.accept(proposal.save, proposal.objects, true)
+        if (more && auxiliary) await more.accept(auxiliary.save, auxiliary.objects, true)
+        await Promise.all([this.pull(), more?.pull()])
+        if (!this.confirmed(proposal.save.commitment) || more && auxiliary && !more.confirmed(auxiliary.save.commitment))
+            throw Error('Incomplete branch publication')
+    }
+
+    get disagreement() { return this.mismatch }
+
+    // Coalesce typing and pen gestures. A comparison and an optional
+    // checkpoint run after the edit is durably saved, off the write path.
+    maintain() {
+        if (this.connection.guest || this.connection.shared || this.connection.lineage ||
+            this.signal.aborted || this.diagnostic || this.diagnosticTimer) return
+        const tag = this.tag
+        if (this.verification?.tag === tag && Date.now() - this.verification.at < 60_000) return
+        this.diagnosticTimer = setTimeout(() => {
+            this.diagnosticTimer = undefined
+            if (this.signal.aborted || tag !== this.tag || tag !== this.log.tag()) return
+            const signal = AbortSignal.timeout(30_000)
+            this.diagnostic = this.verifyPeers(signal).then(async () => {
+                if (tag === this.tag && !this.disagreement) await this.checkpoint(signal)
+            }).catch(() => {}).finally(() => { this.diagnostic = undefined })
+        }, 1200)
+    }
+
+    async verifyPeers(signal?: AbortSignal) {
+        const view = this.last
+        if (!view || this.connection.guest || this.connection.shared || this.connection.lineage ||
+            !this.log.count() || this.log.held() || this.log.tag() !== view.tag) return
+        const key = this.cache.verifierKey
+        const seed = await this.store.update([key], ([prior]) => {
+            if (prior) return { result: new TextDecoder().decode(this.log.open_local('verifier', prior)), writes: [] }
+            const value = randomKey()
+            return { result: value, writes: [[key, this.log.seal_local('verifier', new TextEncoder().encode(value))],
+                [this.cache.readyKey, Uint8Array.of(1)]] }
+        }, { evict: false })
+        const current = () => !this.signal.aborted && !signal?.aborted && this.log.tag() === view.tag
+        if (!current()) return
+        let [hold, repaired] = await this.store.getPair(this.cache.holdKey, this.cache.repairKey)
+        if (!sameBytes(this.appliedRepair ?? null, repaired)) this.mismatch = true
+        if (hold || await this.cache.interrupted()) this.mismatch = true
+        if (!current()) return
+        const ours: Agreement = JSON.parse(this.log.agreement(seed, view.generation))
+        const { peers } = await json<{ peers: Agreement[] }>(await this.request(this.path + 'agreement', post(ours, signal)))
+        if (!current() || !Array.isArray(peers) || peers.length > 4) return
+        const compare = (log: ClientLog) => {
+            let matched = false
+            for (const peer of peers) {
+                if (peer?.generation !== view.generation || peer.tag !== view.tag || peer.writer === ours.writer) continue
+                let result
+                try { result = log.compare(string(peer)) } catch { continue }
+                if (result === 'conflict') return 'conflict'
+                if (result === 'equal' || result === 'normalized') matched = true
+            }
+            return matched ? 'checked' : 'waiting'
+        }
+        const verdict = compare(this.log)
+        if (verdict === 'waiting') {
+            this.verification = { tag: view.tag, at: Date.now() }
+            return verdict
+        }
+        if (verdict === 'conflict' || this.mismatch) {
+            // Protect the local copy before the first fallible read. The
+            // fresh log receives originals only, never a checkpoint. Cache
+            // each verified original before replacing the displayed state.
+            this.mismatch = true
+            if (verdict === 'conflict' || !hold) hold = await this.cache.hold(hold, repaired)
+            if (!current()) return
+            const fresh = new Stream(this.key, { ...this.connection, signal: this.signal })
+            try {
+                await fresh.fetchPages(view, signal, hold)
+                if (!current() || fresh.log.held()) return
+                if (compare(fresh.log) !== 'checked') return 'conflict'
+                fresh.log.restore_pins(this.log)
+                if (!await this.cache.release(hold, current) || !current()) return
+                this.adoptRepair(fresh, hold)
+                notifyBrowser(this.store, 'content')
+                if (verdict === 'conflict') {
+                    const corrected = JSON.parse(this.log.agreement(seed, view.generation))
+                    await this.request(this.path + 'agreement', post(corrected, signal)).catch(() => {})
+                }
+            } finally { fresh.close() }
+        }
+        this.verification = { tag: view.tag, at: Date.now() }
+        return 'checked'
+    }
+
+    async checkpoint(signal?: AbortSignal) {
+        if (this.connection.guest || this.connection.shared || this.connection.lineage || this.log.held() ||
+            this.disagreement || this.unsaved.size || this.last?.tag !== this.log.tag() ||
+            (this.log.count() < this.checkpoints + 256 && this.sealedSinceCheckpoint < 1024 * 1024)) return
+        const token = this.appliedRepair ?? null
+        if (!await this.unchanged(token)) return
+        const coveredBytes = this.sealedSinceCheckpoint
+        const index = this.log.checkpoint(randomKey(), this.generation)
+        const info = JSON.parse(index.info())
+        const objects = collect(index.blobs())
+        const manifest = objects.get(info.id)!
+        const count = this.log.count()
+        await this.stage({ objects }, signal)
+        if (!await this.unchanged(token) || this.last?.tag !== this.log.tag() || this.log.count() !== count) return
+        const accepted = await json<{ ok: boolean }>(await this.request(this.path + 'checkpoints', post(info, signal)))
+        if (!accepted.ok) throw Error('Checkpoint not confirmed')
+        if (this.checkpoints >= count || !await this.unchanged(token)) return
+        this.checkpoints = count
+        // Edits made during the upload belong to the next interval.
+        this.sealedSinceCheckpoint -= coveredBytes
+        objects.delete(info.id)
+        await this.cache.checkpoint(info.id, manifest, objects, token)
+    }
+
+    async prune(signal?: AbortSignal) {
+        return !!await this.evict(signal)
+    }
+
+    // Verify an idle, complete local copy without downloading a newer
+    // version while the browser is already trying to make room.
+    async evict(signal?: AbortSignal, idle = () => true): Promise<Save[] | undefined> {
+        await this.local()
+        if (this.disagreement) return
+        const copies = await this.cache.saved()
+        if (!copies.length || !idle() || (await this.cache.pending()).length) return
+        const view = await this.inventory(signal)
+        if (copies.some(s => !includes(view.have, s) ||
+            !this.log.receipt(s.writer, BigInt(s.seq), s.commitment, s.signature))) return
+        // A read of each covered routing header checks that the relay can
+        // still supply the signed logical change at this generation.
+        const check = new Map(copies.map(save => [save.commitment, save]))
+        while (check.size) {
+            const part = [...check.values()].slice(0, 500).sort((a, b) => a.writer === b.writer ?
+                a.seq - b.seq : a.writer < b.writer ? -1 : 1)
+            const want: Have[] = []
+            for (const { writer, seq } of part) {
+                if (want.at(-1)?.writer !== writer) want.push({ writer, ranges: [] })
+                want.at(-1)!.ranges.push([seq, seq])
+            }
+            const verify = async () => json<{ saves: (Save & {bodyHash:string})[] }>(
+                await this.request(this.path + 'read', post({ want, headers: true }, signal)))
+            const { saves } = await verify().catch(error => {
+                if (!(error instanceof RelayUnavailable) || !idle()) throw error
+                return verify()
+            })
+            if (!saves.length) return
+            for (const header of saves) {
+                const expected = check.get(header.commitment)
+                // A reseal can preserve the signed logical change but use
+                // different object IDs. Only evict what refill can retrieve.
+                if (!expected || header.generation !== expected.generation || header.seal !== expected.seal ||
+                    !this.log.receipt(header.writer, BigInt(header.seq), header.commitment, header.signature)) return
+                this.log.header(string(header))
+                check.delete(header.commitment)
+            }
+        }
+        signal?.throwIfAborted()
+        if (await this.cache.prune(copies, idle)) return copies
+    }
+
+    // If even the last eviction could not fit the attempted write, refill
+    // exactly what was removed. Never evict another notebook to do so.
+    async refill(copies: Save[], signal?: AbortSignal) {
+        for (const save of copies) {
+            const objects = await this.objects(save.objects, undefined, true, signal, false)
+            signal?.throwIfAborted()
+            this.signal.throwIfAborted()
+            await this.cache.receive([save], objects, { evict: false })
+        }
+    }
+}

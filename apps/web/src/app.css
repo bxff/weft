@@ -509,6 +509,47 @@
     overflow-wrap: anywhere;
 }
 .wf-docs-article pre { margin-block: 1rem; }
+/* Inline line drawings share the article's type and paper. */
+.wf-docs-article .wf-figure {
+    display: block;
+    max-width: 31rem;
+    margin: 1.65rem auto;
+    container-type: inline-size;
+}
+.wf-figure svg { display: block; width: 100%; height: auto; }
+@container (max-width: 430px) {
+    .wf-figure svg { font-size: 17px; }
+}
+@container (max-width: 350px) {
+    .wf-figure svg { font-size: 19px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+    .wf-figure.in-view :is(.across, .back) { animation: wf-travel 2.25s ease-in-out 2; }
+    .wf-figure .back { --direction: -1; }
+    .wf-figure.in-view .need { animation: wf-receive 2.25s ease-in-out 2; }
+    .wf-figure.in-view .thin { animation: wf-thin 2.25s ease-in-out 2; }
+    .wf-figure.in-view .insert { animation: wf-pack 2.25s ease-in-out 2; }
+    @keyframes wf-pack {
+        0%, 20% { opacity: 0; transform: translateY(-6px); }
+        35%, 65% { opacity: 1; }
+        85%, 100% { opacity: 0; transform: translateY(34px); }
+    }
+    @keyframes wf-travel {
+        0% { opacity: 0; transform: translateX(0); }
+        10%, 31%, 72%, 88% { opacity: 1; }
+        38%, 62% { opacity: 0; }
+        95%, 100% { opacity: 0; transform: translateX(calc(309px * var(--direction, 1))); }
+    }
+    @keyframes wf-receive {
+        0%, 15% { fill: #1858d300; }
+        55%, 75% { fill: #1858d323; }
+        100% { fill: #1858d300; }
+    }
+    @keyframes wf-thin {
+        0%, 20% { r: 3.6px; fill: #1858d3; }
+        70%, 100% { r: 1.25px; fill: #b6bfc7; }
+    }
+}
 .wf-code { min-width: 0; }
 .wf-code code,
 .wf-docs-article pre code {

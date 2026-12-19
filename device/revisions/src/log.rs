@@ -1,0 +1,1145 @@
+//! The notebook is the union of verified saves. Network order is irrelevant.
+//! A stream has one counter per writer. Weft's counters are independent of
+//! page author clocks, which may be sparse or shared through Connect.
+use super::{identifier, ink, random, Kind, Vault, INVALID};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod agreement;
+mod branch;
+mod checkpoint;
+mod delta;
+mod fields;
+mod guest;
+mod inventory;
+mod restore;
+mod timeline;
+pub use agreement::{Agreement, Comparison};
+pub use timeline::{PageHistory, PageSave};
+mod paper;
+mod shapes;
+mod wire;
+use delta::Change;
+pub use inventory::{includes, missing, Clock, Have, Inventory, MAX_SEQ};
+pub use wire::{writer, Checkpoint, Objects, Package, Save};
+
+type R<T> = Result<T, &'static str>;
+const MISSING: &str = "Missing encrypted object";
+const UNREADABLE: &str = "Page needs an earlier edit or an updated reader";
+const HISTORY: &str = "Read the original saves for this version";
+const REUSE: &str = "Writer reused a save number";
+const RULES: u8 = 1;
+const MAX_KEYS: usize = 131072;
+
+fn key_ok(key: &str) -> bool {
+    key.len() <= 512
+        && key.split('/').all(|part| {
+            !matches!(
+                part,
+                "" | "." | ".." | "__proto__" | "constructor" | "prototype"
+            ) && part.len() <= 255
+                && !part.contains(['\\', ':'])
+                && !part.chars().any(char::is_control)
+        })
+}
+
+/// The writer reservation for one save. Commit the counter and its
+/// signed result together before exposing the save to a peer.
+#[derive(Clone, Copy)]
+pub struct WriteContext<'a> {
+    pub seed: &'a [u8; 32],
+    pub seq: u64,
+    pub previous: Clock,
+    pub now: u64,
+    pub generation: u32,
+}
+
+impl<'a> WriteContext<'a> {
+    pub fn new(seed: &'a [u8; 32], seq: u64, previous: Clock, now: u64, generation: u32) -> Self {
+        Self {
+            seed,
+            seq,
+            previous,
+            now,
+            generation,
+        }
+    }
+}
+
+type FileChange = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+#[derive(Default, Clone)]
+pub struct Batch {
+    entries: BTreeMap<String, FileChange>,
+    // Resolutions have to be written even when choosing the value that the
+    // publishing client already sees.
+    force: BTreeSet<String>,
+    staged: Objects,
+    observed_clock: Clock,
+    // Kept only while preparing a signed projection.
+    owner: Option<([u8; 32], [u8; 32])>,
+    legacy: Vec<String>,
+    pub(crate) named_draft: Option<String>,
+    // A physical view may keep an older catalogue while a new page waits
+    // for its assets. Never interpret a turn against the uninstalled order.
+    pub(crate) reading_basis: Option<Vec<u8>>,
+    migration: Option<([u8; 32], [u8; 32])>,
+    inherited: Vec<Contribution>,
+    layout_authors: Option<fields::Updates>,
+    intent: Option<Intent>,
+    fork: Option<Fork>,
+}
+
+impl Batch {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+            && self.inherited.is_empty()
+            && self.legacy.is_empty()
+            && self.fork.is_none()
+    }
+
+    pub fn put(&mut self, key: String, before: Option<Vec<u8>>, after: Option<Vec<u8>>) -> R<()> {
+        if !key_ok(&key)
+            || self.entries.len() >= MAX_KEYS
+            || self.entries.contains_key(&key)
+            || before.iter().chain(&after).any(|buf| buf.len() > 128 << 20)
+        {
+            return Err(INVALID);
+        }
+        if before != after {
+            self.entries.insert(key, (before, after));
+        }
+        Ok(())
+    }
+
+    pub fn resolve(
+        &mut self,
+        key: String,
+        before: Option<Vec<u8>>,
+        after: Option<Vec<u8>>,
+    ) -> R<()> {
+        if !key_ok(&key) || key.ends_with("/ink") || self.entries.len() >= MAX_KEYS {
+            return Err(INVALID);
+        }
+        self.force.insert(key.clone());
+        self.entries.insert(key, (before, after));
+        Ok(())
+    }
+
+    pub(crate) fn import(&mut self, legacy: &str, branch: [u8; 32], salt: [u8; 32]) -> R<()> {
+        self.migration = Some((branch, salt));
+        if !identifier(legacy, 64) {
+            return Err(INVALID);
+        }
+        self.legacy.push(legacy.to_owned());
+        Ok(())
+    }
+}
+
+/// Original rank is retained when forwarding work. Publication time controls
+/// visibility in History. It cannot turn an older assignment into a newer one.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    clock: Clock,
+    stream: String,
+    writer: String,
+    seq: u64,
+}
+
+impl Rank {
+    fn in_set(&self, have: &[Have]) -> bool {
+        includes(have, &self.writer, self.seq)
+    }
+    fn valid(&self) -> bool {
+        identifier(&self.writer, 64)
+            && identifier(&self.stream, 32)
+            && (1..=MAX_SEQ).contains(&self.seq)
+            && self.clock.0 <= MAX_SEQ
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Fork {
+    pub stream: String,
+    pub tag: String,
+    pub have: Vec<Have>,
+}
+
+type Edits = BTreeMap<String, Change>;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Contribution {
+    at: Rank,
+    commitment: String,
+    edits: Edits,
+}
+
+// Include application receipts in the encrypted save, outside page files.
+// Retries survive a reload or a reseal and never alter the rendered notebook.
+#[derive(Clone, Serialize, Deserialize)]
+enum Intent {
+    Request([u8; 32]),
+    Restore(Fork),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Body {
+    rules: u8,
+    observed: Vec<Have>,
+    legacy: Vec<String>,
+    named_draft: Option<String>,
+    intent: Option<Intent>,
+    fork: Option<Fork>,
+    inherited: Vec<Contribution>,
+    edits: Edits,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Receipt {
+    id: String,
+    kind: String,
+    time: u64,
+    seen: Vec<Have>,
+    changed: Vec<String>,
+    removed: Vec<String>,
+    legacy: Vec<String>,
+    named_draft: Option<String>,
+    intent: Option<Intent>,
+    signature: String,
+    owner: Option<([u8; 32], [u8; 32])>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Located {
+    // Empty for a pinned Main input, supplied separately from the draft.
+    publications: BTreeSet<Rank>,
+    data: Change,
+    archive: bool,
+}
+
+type Path = BTreeMap<Rank, Located>;
+
+#[derive(Clone)]
+pub struct Log {
+    vault: Vault,
+    index: inventory::Index,
+    timeline: BTreeMap<Rank, Receipt>,
+    ids: BTreeMap<String, Rank>,
+    origins: BTreeMap<(String, String, u64), (Clock, String)>,
+    paths: BTreeMap<String, Path>,
+    remembered: BTreeMap<String, Vec<Have>>,
+    clock: Clock,
+    fork: Option<(Rank, Fork)>,
+    linked: Option<Vault>,
+    archived: Vec<Have>,
+    waiting: BTreeSet<Rank>,
+    blocked: BTreeMap<(String, u64), Vec<Rank>>,
+    removals: BTreeSet<Rank>,
+    assets: BTreeMap<[u8; 32], wire::Chunks>,
+    inherited_assets: BTreeSet<String>,
+    prefix: Option<checkpoint::Prefix>,
+    cache: std::cell::RefCell<BTreeMap<String, delta::Cached>>,
+    page_order: std::cell::OnceCell<std::sync::Arc<[String]>>,
+    paper: std::cell::OnceCell<std::sync::Arc<paper::Scope>>,
+}
+
+impl Log {
+    pub fn new(vault: Vault) -> Self {
+        Self {
+            vault,
+            index: Default::default(),
+            timeline: BTreeMap::new(),
+            ids: BTreeMap::new(),
+            origins: BTreeMap::new(),
+            paths: BTreeMap::new(),
+            remembered: BTreeMap::new(),
+            clock: (0, 0),
+            fork: None,
+            linked: None,
+            archived: vec![],
+            waiting: BTreeSet::new(),
+            blocked: BTreeMap::new(),
+            removals: BTreeSet::new(),
+            prefix: None,
+            assets: BTreeMap::new(),
+            inherited_assets: BTreeSet::new(),
+            page_order: Default::default(),
+            paper: Default::default(),
+            cache: Default::default(),
+        }
+    }
+
+    pub fn vault(&self) -> &Vault {
+        &self.vault
+    }
+
+    /// The disk importer has verified the archive through its last rotation.
+    /// Existing saves are still readable under the identical key prefix.
+    #[cfg(all(unix, feature = "relay"))]
+    pub(crate) fn adopt_verified_vault(&mut self, next: Vault) -> R<()> {
+        if self.vault.scope != next.scope
+            || self.vault.keys.len() > next.keys.len()
+            || self
+                .vault
+                .keys
+                .iter()
+                .zip(&next.keys)
+                .any(|(a, b)| a.id != b.id || a.cut != b.cut)
+        {
+            return Err(INVALID);
+        }
+        self.vault = next;
+        Ok(())
+    }
+    pub fn scope(&self) -> String {
+        hex::encode(self.vault.scope)
+    }
+    pub fn clock(&self) -> Clock {
+        self.clock
+    }
+    pub fn generation(&self) -> u32 {
+        (self.vault.keys.len() - 1) as u32
+    }
+    pub fn have(&self) -> Vec<Have> {
+        self.index.have.clone()
+    }
+    pub fn tag(&self) -> String {
+        self.index.tag(&self.scope(), None)
+    }
+    pub fn fingerprint(&self, have: &[Have]) -> R<String> {
+        if have == self.index.have {
+            return Ok(self.tag());
+        }
+        if !missing(have, &self.index.have)?.is_empty() {
+            return Err(MISSING);
+        }
+        Ok(self.index.tag(&self.scope(), Some(have)))
+    }
+    pub fn contains(&self, id: &str) -> bool {
+        self.ids.contains_key(id) || self.remembered.contains_key(id) || id == self.tag()
+    }
+    /// The final legacy alias names the whole source version. Earlier
+    /// aliases can name incomplete parts of the same imported save.
+    pub fn legacy_pin(&self, commitment: &str) -> Option<&str> {
+        let received = self.receipt(commitment).ok()?;
+        (received.id == commitment)
+            .then(|| received.legacy.last().map(String::as_str))
+            .flatten()
+    }
+    pub fn versions(&self) -> Vec<String> {
+        self.timeline.values().map(|r| r.id.clone()).collect()
+    }
+    pub fn changed(&self, id: &str) -> R<Vec<String>> {
+        Ok(self.receipt(id)?.changed.clone())
+    }
+    pub fn removed(&self, id: &str) -> R<Vec<String>> {
+        Ok(self.receipt(id)?.removed.clone())
+    }
+    fn direct(&self, id: &str) -> bool {
+        self.receipt(id).is_ok_and(|entry| entry.id == id)
+    }
+    fn receipt(&self, id: &str) -> R<&Receipt> {
+        let key = self.ids.get(id).ok_or(MISSING)?;
+        self.timeline.get(key).ok_or(MISSING)
+    }
+
+    pub fn pin(&mut self) -> String {
+        let tag = self.tag();
+        self.remembered.insert(tag.clone(), self.have());
+        tag
+    }
+    pub fn selection(&self, version: &str) -> R<Vec<Have>> {
+        if version.is_empty() {
+            return Ok(self.have());
+        }
+        if let Some(held) = self.remembered.get(version) {
+            return Ok(held.clone());
+        }
+        if let Some(rank) = self.ids.get(version) {
+            let mut have = self.receipt(version)?.seen.clone();
+            inventory::add(&mut have, &rank.writer, rank.seq);
+            return Ok(have);
+        }
+        if version == self.tag() {
+            return Ok(self.have());
+        }
+        Err(MISSING)
+    }
+    pub fn until(&mut self, id: &str) -> R<String> {
+        let end = self.ids.get(id).ok_or(MISSING)?;
+        let (have, tag) = self.index.through(&self.scope(), end);
+        self.remembered.insert(tag.clone(), have);
+        Ok(tag)
+    }
+    pub fn remember(&mut self, tag: &str, have: &[Have]) -> R<()> {
+        if self.receipt(tag).is_ok_and(|r| r.named_draft.is_some()) {
+            if self.selection(tag)? != have || !missing(have, &self.index.have)?.is_empty() {
+                return Err(INVALID);
+            }
+            return Ok(());
+        }
+        if self.fingerprint(have)? != tag {
+            return Err(INVALID);
+        }
+        self.remembered.insert(tag.to_owned(), have.to_vec());
+        Ok(())
+    }
+
+    pub fn prepare(&self, ctx: WriteContext<'_>, kind: &str, changes: Batch) -> R<Package> {
+        self.prepare_at(ctx, kind, changes, &self.index.have)
+    }
+
+    pub fn prepare_at(
+        &self,
+        ctx: WriteContext<'_>,
+        kind: &str,
+        changes: Batch,
+        observed: &[Have],
+    ) -> R<Package> {
+        self.capture(ctx, kind, changes, observed, false)?
+            .ok_or(INVALID)
+    }
+
+    pub fn prepare_if_changed_at(
+        &self,
+        ctx: WriteContext<'_>,
+        kind: &str,
+        changes: Batch,
+        observed: &[Have],
+    ) -> R<Option<Package>> {
+        self.capture(ctx, kind, changes, observed, true)
+    }
+
+    fn capture(
+        &self,
+        ctx: WriteContext<'_>,
+        kind: &str,
+        mut changes: Batch,
+        observed: &[Have],
+        skip_empty: bool,
+    ) -> R<Option<Package>> {
+        let WriteContext {
+            seed,
+            seq,
+            previous,
+            now,
+            ..
+        } = ctx;
+        if kind.is_empty()
+            || kind.len() > 40
+            || !kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+            || !missing(observed, &self.index.have)?.is_empty()
+        {
+            return Err(INVALID);
+        }
+        let who = writer(seed);
+        if !(1..=MAX_SEQ).contains(&seq)
+            || self
+                .index
+                .have
+                .iter()
+                .any(|h| h.writer == who && h.ranges.last().is_some_and(|r| r.1 >= seq))
+        {
+            return Err(REUSE);
+        }
+        let source_clock = changes
+            .inherited
+            .iter()
+            .map(|c| c.at.clock)
+            .max()
+            .unwrap_or_default();
+        let (clock, origin, salt) = match changes.migration {
+            Some((branch, salt)) if kind == "import" => {
+                (inventory::tick(now, previous, (0, 0))?, Some(branch), salt)
+            }
+            None => (
+                inventory::tick(
+                    now,
+                    previous,
+                    self.clock.max(source_clock).max(changes.observed_clock),
+                )?,
+                None,
+                random()?,
+            ),
+            _ => return Err(INVALID),
+        };
+        if changes.migration.is_none() {
+            self.follow_lines(&mut changes, observed)?;
+        }
+        let reading = self.reading_page(&changes, observed);
+        let mut objects = changes.staged;
+        let mut edits = BTreeMap::new();
+        for (key, (before, after)) in changes.entries {
+            if let Some(mut change) = Change::capture(
+                self,
+                &key,
+                before.as_deref(),
+                after,
+                changes.force.contains(&key),
+                &mut objects,
+            )? {
+                if let Change::Fields(update) = &mut change {
+                    if key == "metadata" {
+                        update.reading = reading.clone();
+                        update.bind_listing(self, observed, changes.named_draft.is_some());
+                    }
+                    update.validate(&self.scope(), &key)?;
+                }
+                edits.insert(key, change);
+            }
+        }
+        if let Some(authors) = changes.layout_authors {
+            if !authors.empty()
+                && changes
+                    .inherited
+                    .iter()
+                    .any(|c| c.edits.contains_key("content"))
+            {
+                // Slot declarations belong to this new publication. Do not
+                // mutate a signed assignment under its original identity.
+                match edits.get_mut("content") {
+                    Some(Change::Fields(f)) => f.use_authors(&authors),
+                    None => {
+                        edits.insert("content".into(), Change::Fields(authors));
+                    }
+                    _ => return Err(UNREADABLE),
+                }
+            }
+        }
+        if skip_empty
+            && edits.is_empty()
+            && changes.legacy.is_empty()
+            && changes.inherited.is_empty()
+            && changes.fork.is_none()
+        {
+            return Ok(None);
+        }
+        if let Some((key, removals)) = changes.owner {
+            changes.intent = Some(Intent::Request(guest::observation(
+                &key,
+                &removals,
+                &self.scope(),
+                &who,
+                seq,
+            )));
+        }
+        let mut body = Body {
+            rules: RULES,
+            intent: changes.intent,
+            observed: observed.to_vec(),
+            legacy: changes.legacy,
+            named_draft: changes.named_draft,
+            fork: changes.fork,
+            inherited: changes.inherited,
+            edits,
+        };
+        let data = wire::encode(&body)?;
+        let digest = body.digest(&data)?;
+        let origin = match changes.owner {
+            Some((key, _)) if kind == "project" => {
+                Some(branch::attest(&key, &self.scope(), &who, seq, &digest))
+            }
+            Some(_) => return Err(INVALID),
+            None => origin,
+        };
+        let head = wire::Header {
+            version: 3,
+            clock,
+            device_ms: now,
+            kind: kind.into(),
+            digest,
+            salt,
+            origin,
+        };
+        let refs = body.references();
+        check_size(&objects, objects.keys())?;
+        Save::wrap(&self.vault, ctx, &head, &data, objects, refs).map(Some)
+    }
+
+    pub fn reseal(
+        &self,
+        seed: &[u8; 32],
+        generation: u32,
+        save: &Save,
+        objects: &Objects,
+    ) -> R<Package> {
+        let (h, raw, _) = save.open(&self.vault, objects)?;
+        let body: Body = wire::decode(&raw)?;
+        let mut replacement = save.clone();
+        let mut retained = Objects::new();
+        let mut body = body;
+        for edit in body
+            .edits
+            .values_mut()
+            .chain(body.inherited.iter_mut().flat_map(|c| c.edits.values_mut()))
+        {
+            if let Change::File(delta::File::External(c))
+            | Change::Opaque(_, delta::File::External(c)) = edit
+            {
+                let bytes = c.read(&self.vault, delta::ASSET, |id| {
+                    objects.get(id).cloned().ok_or(MISSING)
+                })?;
+                *c = wire::Chunks::store(&self.vault, delta::ASSET, &bytes, &mut retained)?;
+            }
+        }
+        replacement.objects = body.references();
+        replacement.package(
+            &self.vault,
+            seed,
+            generation,
+            &h,
+            &wire::encode(&body)?,
+            retained,
+        )
+    }
+}
+
+impl Body {
+    // Ciphertext locations and the encryption generation may change. Bind
+    // the signature to the length and digest of each logical asset instead.
+    fn digest(&mut self, bytes: &[u8]) -> R<[u8; 32]> {
+        let refs = |b: &mut Body, f: &mut dyn FnMut(&mut Vec<String>)| {
+            for v in b
+                .edits
+                .values_mut()
+                .chain(b.inherited.iter_mut().flat_map(|c| c.edits.values_mut()))
+            {
+                if let Change::File(delta::File::External(c))
+                | Change::Opaque(_, delta::File::External(c)) = v
+                {
+                    f(&mut c.ids);
+                }
+            }
+        };
+        let mut saved = Vec::new();
+        refs(self, &mut |slot| saved.push(std::mem::take(slot)));
+        if saved.is_empty() {
+            return Ok(Sha256::digest(bytes).into());
+        }
+        let encoded = wire::encode(self);
+        let mut iter = saved.into_iter();
+        refs(self, &mut |slot| *slot = iter.next().unwrap());
+        Ok(Sha256::digest(encoded?).into())
+    }
+
+    fn references(&self) -> Vec<String> {
+        let mut refs = BTreeSet::new();
+        for change in self
+            .edits
+            .values()
+            .chain(self.inherited.iter().flat_map(|i| i.edits.values()))
+        {
+            refs.extend(change.refs().iter().cloned());
+        }
+        refs.into_iter().collect()
+    }
+}
+
+impl Log {
+    pub fn receive(&mut self, save: &Save, objects: &Objects) -> R<bool> {
+        check_size(objects, save.objects.iter())?;
+        self.receive_with(save, |id| objects.get(id).cloned().ok_or(MISSING))
+    }
+
+    /// Verify each referenced object as it is needed, without holding an
+    /// entire sealed attachment in memory. Fetch must return stable bytes.
+    pub fn receive_with(
+        &mut self,
+        save: &Save,
+        mut fetch: impl FnMut(&str) -> R<Vec<u8>>,
+    ) -> R<bool> {
+        let mut seen = BTreeSet::new();
+        let mut left = MAX_OBJECT_BYTES;
+        let mut load = |id: &str| {
+            let index = save
+                .objects
+                .binary_search_by(|s| s.as_str().cmp(id))
+                .map_err(|_| INVALID)?;
+            let bytes = fetch(id)?;
+            if bytes.len() > 4 << 20 {
+                return Err(INVALID);
+            }
+            if seen.insert(index) {
+                left = left
+                    .checked_sub(bytes.len())
+                    .ok_or("Encrypted source is too large")?;
+            }
+            Ok(bytes)
+        };
+        let (head, bytes, mut refs) = save.open_with(&self.vault, &mut load)?;
+        if let Some(prior) = self.index.get(&save.writer, save.seq) {
+            if prior.commitment != save.commitment || prior.signature != save.signature {
+                return Err(REUSE);
+            }
+            // A retry can carry fresh ciphertext after a key change or an
+            // independent conversion. Verify its actual object placement
+            // before anyone uses the replacement to repair a local cache.
+            let body: Body = wire::decode(&bytes)?;
+            refs.extend(body.references());
+            refs.sort_unstable();
+            refs.dedup();
+            if refs != save.objects {
+                return Err(INVALID);
+            }
+            for file in body
+                .edits
+                .values()
+                .chain(body.inherited.iter().flat_map(|c| c.edits.values()))
+            {
+                if let Some(c) = file.chunks() {
+                    c.verify(&self.vault, delta::ASSET, &mut load)?;
+                }
+            }
+            return Ok(false);
+        }
+        if self.direct(&save.commitment) {
+            return Err(REUSE);
+        }
+        let rank = Rank {
+            stream: self.scope(),
+            writer: save.writer.clone(),
+            seq: save.seq,
+            clock: head.clock,
+        };
+        self.index.check_clock(&rank)?;
+        let mut have = self.index.have.clone();
+        inventory::add(&mut have, &save.writer, save.seq);
+        inventory::check(&have)?;
+        let body: Body = wire::decode(&bytes)?;
+        inventory::check(&body.observed)?;
+        if body.rules != RULES
+            || body
+                .legacy
+                .iter()
+                .any(|id| !identifier(id, 64) || id == &save.commitment)
+            || !body.legacy.is_empty() && head.kind != "import"
+            || body.observed.iter().any(|h| {
+                h.writer == rank.writer && h.ranges.last().is_some_and(|r| r.1 >= rank.seq)
+            })
+        {
+            return Err(INVALID);
+        }
+        if let Some(Intent::Restore(at)) = &body.intent {
+            if at.stream != rank.stream
+                || !identifier(&at.tag, 64)
+                || !missing(&at.have, &body.observed)?.is_empty()
+            {
+                return Err(INVALID);
+            }
+            inventory::check(&at.have)?;
+        }
+        if let Some(fork) = &body.fork {
+            if head.kind != "branch"
+                || self.fork.is_some()
+                || fork.stream == rank.stream
+                || !identifier(&fork.stream, 32)
+                || !identifier(&fork.tag, 64)
+            {
+                return Err(INVALID);
+            }
+            inventory::check(&fork.have)?;
+        }
+        if !body.inherited.is_empty()
+            && !matches!(head.kind.as_str(), "update" | "merge" | "guest" | "import")
+        {
+            return Err(INVALID);
+        }
+        refs.extend(body.references());
+        refs.sort_unstable();
+        refs.dedup();
+        if refs != save.objects {
+            return Err(INVALID);
+        }
+        let mut changed = BTreeSet::new();
+        let mut removed = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for (r, id, edits) in body
+            .inherited
+            .iter()
+            .map(|c| (&c.at, &c.commitment, &c.edits))
+            .chain(std::iter::once((&rank, &save.commitment, &body.edits)))
+        {
+            let k = (r.stream.clone(), r.writer.clone(), r.seq);
+            if r != &rank && (r.stream == rank.stream || r.clock >= rank.clock)
+                || !r.valid()
+                || !identifier(id, 64)
+                || !seen.insert(k.clone())
+                || self
+                    .origins
+                    .get(&k)
+                    .is_some_and(|(t, h)| *t != r.clock || h != id)
+            {
+                return Err(REUSE);
+            }
+            for (name, change) in edits {
+                if !key_ok(name) {
+                    return Err(INVALID);
+                }
+                change.verify(self, name, &mut load)?;
+                if let Some(known) = self.paths.get(name).and_then(|m| m.get(r)) {
+                    if !known.data.same(change) {
+                        return Err(REUSE);
+                    }
+                }
+                if matches!(change, Change::Remove) {
+                    removed.insert(name.clone());
+                }
+                changed.insert(name.clone());
+            }
+            if changed.len() > MAX_KEYS {
+                return Err(INVALID);
+            }
+        }
+        // Do not modify coverage or the live document until the entire
+        // authenticated transaction (including its assets) passes.
+        if let Some(fork) = body.fork {
+            self.fork = Some((rank.clone(), fork))
+        }
+        for c in body
+            .inherited
+            .into_iter()
+            .chain(std::iter::once(Contribution {
+                at: rank.clone(),
+                commitment: save.commitment.clone(),
+                edits: body.edits,
+            }))
+        {
+            self.origins.insert(
+                (c.at.stream.clone(), c.at.writer.clone(), c.at.seq),
+                (c.at.clock, c.commitment),
+            );
+            for (name, data) in c.edits {
+                if let Some(c) = data.chunks() {
+                    self.assets.insert(c.digest, c.clone());
+                }
+                let slot = self
+                    .paths
+                    .entry(name)
+                    .or_default()
+                    .entry(c.at.clone())
+                    .or_insert_with(|| Located {
+                        publications: BTreeSet::new(),
+                        data,
+                        archive: body.named_draft.is_some(),
+                    });
+                slot.publications.insert(rank.clone());
+            }
+        }
+        self.invalidate(&changed, &removed);
+        let receipt = Receipt {
+            intent: body.intent,
+            owner: head.origin.map(|proof| (proof, head.digest)),
+            id: save.commitment.clone(),
+            time: head.device_ms,
+            kind: head.kind,
+            seen: body.observed,
+            changed: changed.into_iter().collect(),
+            removed: removed.into_iter().collect(),
+            signature: save.signature.clone(),
+            legacy: body.legacy,
+            named_draft: body.named_draft,
+        };
+        self.register(rank, receipt);
+        Ok(true)
+    }
+
+    fn invalidate(&mut self, keys: &BTreeSet<String>, removed: &BTreeSet<String>) {
+        let cache = self.cache.get_mut();
+        if keys.contains("content")
+            || keys.contains("pdf")
+            || keys.contains("epub")
+            || keys.iter().any(|k| paper::page_key(k))
+        {
+            self.paper.take();
+        }
+        if keys.contains("content") {
+            self.page_order.take();
+            cache.remove("metadata");
+        }
+        if keys.contains("content") || keys.contains("pdf") || keys.contains("epub") {
+            cache.retain(|name, _| !paper::page_key(name));
+        } else if !self.removals.is_empty() || removed.iter().any(|k| k.ends_with("/ink")) {
+            // Learning a page's creation or retirement also changes which
+            // offline photos belong to it, even if their files didn't change.
+            let pages: BTreeSet<_> = keys.iter().filter_map(|k| k.strip_suffix("/ink")).collect();
+            if !pages.is_empty() {
+                self.page_order.take();
+                cache.remove("content");
+                cache.remove("metadata");
+                cache.retain(|name, _| {
+                    name.split_once('/')
+                        .is_none_or(|(p, _)| !pages.contains(p.strip_prefix("page-").unwrap_or(p)))
+                });
+            }
+        }
+        for key in keys {
+            cache.remove(key);
+            if let Some(page) = key.strip_suffix("/ink") {
+                cache.remove(&format!("{page}/overlay"));
+            }
+            if let Some(page) = key.strip_suffix("/overlay") {
+                cache.remove(&format!("{page}/ink"));
+            }
+        }
+    }
+
+    // Index each incomplete save under one missing input. Other arrivals
+    // never have to scan the entire queue.
+    fn watch(&mut self, rank: Rank) {
+        let seen = &self.timeline[&rank].seen;
+        let gaps = missing(seen, &self.index.have).expect("validated ranges");
+        if let Some(h) = gaps.first() {
+            self.blocked
+                .entry((h.writer.clone(), h.ranges[0].0))
+                .or_default()
+                .push(rank.clone());
+            self.waiting.insert(rank);
+        } else {
+            self.waiting.remove(&rank);
+        }
+    }
+
+    fn register(&mut self, rank: Rank, receipt: Receipt) {
+        self.clock = self.clock.max(rank.clock);
+        self.index.insert(&rank, &receipt);
+        if receipt.named_draft.is_some() {
+            inventory::add(&mut self.archived, &rank.writer, rank.seq)
+        }
+        self.ids.insert(receipt.id.clone(), rank.clone());
+        // A legacy identifier can map to multiple parts of a migrated
+        // revision. Never let an alias shadow a signed save in either order.
+        for id in &receipt.legacy {
+            if self.direct(id) {
+                continue;
+            }
+            let known = self.ids.entry(id.clone()).or_insert_with(|| rank.clone());
+            if rank < *known {
+                known.clone_from(&rank)
+            }
+        }
+        if let Some(blocked) = self.blocked.remove(&(rank.writer.clone(), rank.seq)) {
+            for other in blocked {
+                self.watch(other)
+            }
+        }
+        if receipt.named_draft.is_none() && receipt.removed.iter().any(|key| key.ends_with("/ink"))
+        {
+            self.removals.insert(rank.clone());
+        }
+        self.timeline.insert(rank.clone(), receipt);
+        self.watch(rank);
+    }
+
+    fn cuts_prefix(&self, prefix: &checkpoint::Prefix, visible: &[Have]) -> R<bool> {
+        // A pin includes archived receipts even though its Main projection
+        // excludes them. Only a missing live save can split that projection.
+        Ok(!missing(&missing(&prefix.have, visible)?, &self.archived)?.is_empty())
+    }
+
+    fn selected(&self, version: &str) -> R<Option<Vec<Have>>> {
+        if version.is_empty() {
+            return Ok(None);
+        }
+        let have = self.selection(version)?;
+        let draft = self.receipt(version).is_ok_and(|r| r.named_draft.is_some());
+        if !draft && have == self.index.have {
+            return Ok(None);
+        }
+        if !missing(&have, &self.index.have)?.is_empty() {
+            return Err(MISSING);
+        }
+        let have = if draft {
+            have
+        } else if !self.archived.is_empty() {
+            missing(&have, &self.archived)?
+        } else {
+            have
+        };
+        Ok(Some(have))
+    }
+
+    pub fn keys(&self, version: &str) -> R<Vec<String>> {
+        self.keys_with_prefix(version, "")
+    }
+
+    pub fn keys_with_prefix(&self, version: &str, prefix: &str) -> R<Vec<String>> {
+        let selected = self.selected(version)?;
+        let paper = self.paper_scope(selected.as_deref())?;
+        if paper.expand.iter().any(|key| key.starts_with(prefix)) {
+            return Err(HISTORY);
+        }
+        if let (Some(cp), Some(have)) = (&self.prefix, selected.as_ref()) {
+            if cp.values.keys().any(|key| key.starts_with(prefix)) && self.cuts_prefix(cp, have)? {
+                return Err(HISTORY);
+            }
+        }
+        Ok(self
+            .paths
+            .range(prefix.to_owned()..)
+            .take_while(|(name, _)| name.starts_with(prefix))
+            .filter_map(|(name, path)| {
+                let selection = paper.for_key(name).or(selected.as_deref());
+                let last = path.iter().rev().find(|(_, v)| v.visible(selection));
+                let prior = self.prefix.as_ref().and_then(|p| p.last.get(name));
+                let exists = match last {
+                    Some((at, v)) if prior.is_none_or(|r| r <= at) => v.data.present(),
+                    _ => self.base(name).is_some_and(delta::Cached::present),
+                };
+                exists.then(|| name.clone())
+            })
+            .collect())
+    }
+    pub fn read(
+        &self,
+        version: &str,
+        key: &str,
+        fetch: impl FnMut(&str) -> R<Vec<u8>>,
+    ) -> R<Option<Vec<u8>>> {
+        let selected = self.selected(version)?;
+        self.view(key, selected.as_deref())?.bytes(self, fetch)
+    }
+
+    /// An older page must not contribute records to a replacement which
+    /// happens to reuse its key. The most recent explicit removal is the
+    /// common boundary even after many consecutive rebuilds.
+    pub fn same_lifetime(&self, key: &str, observed: &[Have]) -> bool {
+        if !missing(observed, &self.index.have).is_ok_and(|r| r.is_empty()) {
+            return false;
+        }
+        self.paths
+            .get(key)
+            .and_then(|path| {
+                path.values()
+                    .rev()
+                    .find(|p| p.visible(None) && matches!(p.data, Change::Remove))
+            })
+            .is_none_or(|p| p.visible(Some(observed)))
+    }
+
+    pub fn pending(&self) -> Vec<String> {
+        // A missing or conflicting sheet map can prevent resolving the
+        // keys themselves. Keep that condition visible to the caller.
+        let Ok(keys) = self.keys("") else {
+            return vec!["content".into()];
+        };
+        keys.into_iter()
+            .filter(|k| {
+                k.starts_with("native/")
+                    || matches!(self.view(k, None), Err(_) | Ok(delta::Cached::Opaque(_)))
+            })
+            .collect()
+    }
+
+    pub fn state_hash(&self) -> R<String> {
+        use hmac::{Hmac, Mac};
+        let mut h = Hmac::<Sha256>::new_from_slice(&self.vault.keys.last().unwrap().check)
+            .map_err(|_| INVALID)?;
+        h.update(b"weft/state/3");
+        h.update(&[RULES]);
+        h.update(&self.vault.scope);
+        for key in self.keys("")? {
+            h.update(&(key.len() as u64).to_be_bytes());
+            h.update(key.as_bytes());
+            let value = self.view(&key, None)?;
+            h.update(&value.hash()?);
+        }
+        Ok(hex::encode(h.finalize().into_bytes()))
+    }
+
+    fn base(&self, name: &str) -> Option<&delta::Cached> {
+        self.prefix.as_ref().and_then(|p| p.values.get(name))
+    }
+
+    fn view(&self, name: &str, have: Option<&[Have]>) -> R<delta::Cached> {
+        if self.fork.is_some() && self.linked.is_none() {
+            return Err("Open the frozen Main selection first");
+        }
+        if have.is_none() {
+            if let Some(value) = self.cache.borrow().get(name) {
+                return Ok(value.clone());
+            }
+        }
+        // Catalogue, background and metadata assignments are retained in
+        // full. A reduction on another key must not block navigation, or
+        // finding a removed page's original number while offline.
+        if let (Some(cp), Some(selected)) = (&self.prefix, have) {
+            if cp.values.contains_key(name) && self.cuts_prefix(cp, selected)? {
+                return Err(HISTORY);
+            }
+        }
+        let Some(path) = self.paths.get(name) else {
+            return Ok(delta::Cached::Absent);
+        };
+        // A sparse assignment can look well-formed without its base. Never
+        // fabricate the metadata, overlay, or native row of a missing save.
+        if have.is_some() || !self.waiting.is_empty() {
+            let complete = |r: &Rank| match have {
+                None => !self.waiting.contains(r),
+                Some(h) => {
+                    r.in_set(h)
+                        && self.timeline.get(r).is_some_and(|receipt| {
+                            missing(&receipt.seen, h)
+                                .and_then(|gaps| missing(&gaps, &self.archived))
+                                .is_ok_and(|g| g.is_empty())
+                        })
+                }
+            };
+            if path.values().any(|v| {
+                v.visible(have)
+                    && !matches!(v.data, Change::File(_) | Change::Remove)
+                    && !v.publications.is_empty()
+                    && !v.publications.iter().any(complete)
+            }) {
+                return Err(UNREADABLE);
+            }
+        }
+        let value = delta::fold(self, name, path, have)?;
+        if have.is_none() {
+            self.cache.borrow_mut().insert(name.into(), value.clone());
+        }
+        Ok(value)
+    }
+}
+
+impl Located {
+    fn visible(&self, have: Option<&[Have]>) -> bool {
+        if self.archive && have.is_none() {
+            return false;
+        }
+        self.publications.is_empty()
+            || have.is_none_or(|set| self.publications.iter().any(|p| p.in_set(set)))
+    }
+}
+
+pub const MAX_OBJECT_BYTES: usize = 256 << 20;
+impl Log {
+    pub fn kind(&self, id: &str) -> Option<&str> {
+        self.receipt(id).ok().map(|r| r.kind.as_str())
+    }
+    pub fn device_time(&self, id: &str) -> Option<u64> {
+        self.receipt(id).ok().map(|r| r.time)
+    }
+    pub fn signed_position(&self, id: &str) -> Option<(&str, u64)> {
+        self.ids.get(id).map(|r| (r.writer.as_str(), r.seq))
+    }
+}
+
+fn check_size<'a>(objects: &Objects, keys: impl Iterator<Item = &'a String>) -> R<()> {
+    let mut left = MAX_OBJECT_BYTES;
+    for k in keys {
+        if let Some(v) = objects.get(k) {
+            if v.len() > 4 << 20 {
+                return Err(INVALID);
+            }
+            left = left
+                .checked_sub(v.len())
+                .ok_or("Encrypted source is too large")?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) use inventory::add as observe;
+#[cfg(target_arch = "wasm32")]
+mod web;

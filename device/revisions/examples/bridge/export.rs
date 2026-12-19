@@ -28,7 +28,8 @@ struct Route {
     id: String,
 }
 
-type Index = HashMap<String, Vec<(Route, u64, usize)>>;
+mod stream;
+type Index = HashMap<String, stream::Stream>;
 
 #[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -39,11 +40,20 @@ enum State {
 }
 
 #[derive(Deserialize)]
+struct Pending {
+    root: String,
+    library: String,
+    anchor: String,
+}
+
+#[derive(Deserialize)]
 struct Manifest {
     #[serde(rename = "documents")]
     _documents: [serde::de::IgnoredAny; 0],
     #[serde(default)]
     window: Vec<(String, String, String, State)>,
+    #[serde(rename = "legacyPending", default)]
+    pending: Vec<Pending>,
 }
 
 // An account can have more than one library. Find the directory first,
@@ -67,11 +77,14 @@ fn index(file: &File) -> io::Result<(Index, Manifest)> {
         serde_json::from_reader(entry).map_err(|_| invalid())
     };
     let about = next()?;
-    if about.path_bytes() != b"about.json".as_slice()
-        || json(about)?["format"] != "weft-notebooks-v1"
-    {
+    if about.path_bytes() != b"about.json".as_slice() {
         return Err(invalid());
     }
+    let packs = match json(about)?["format"].as_str() {
+        Some("weft-notebooks-v1") => false,
+        Some("weft-notebooks-v3") => true,
+        _ => return Err(invalid()),
+    };
     let documents = next()?;
     if documents.path_bytes() != b"documents.json".as_slice() {
         return Err(invalid());
@@ -79,7 +92,8 @@ fn index(file: &File) -> io::Result<(Index, Manifest)> {
     // One account export spans every Free sync survey. Read directly from
     // the bounded tar entry, without imposing a single survey’s row limit.
     let manifest = serde_json::from_reader(io::BufReader::new(documents)).map_err(|_| invalid())?;
-    for n in 0usize.. {
+    let mut n = 0usize;
+    loop {
         let header = next()?;
         if header.path_bytes() == b"complete.json".as_slice() {
             let end = header.raw_file_position() + 512;
@@ -96,6 +110,25 @@ fn index(file: &File) -> io::Result<(Index, Manifest)> {
             }
             break;
         }
+        let bytes = header.path_bytes();
+        if let Some(path) = bytes.strip_prefix(b"packs/") {
+            if !packs {
+                return Err(invalid());
+            }
+            let (scope, name) = std::str::from_utf8(path)
+                .ok()
+                .and_then(|s| s.split_once('/'))
+                .ok_or_else(invalid)?;
+            if scope.len() != 32 || !scope.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')) {
+                return Err(invalid());
+            }
+            map.entry(scope.into()).or_default().pack(
+                name,
+                header.raw_file_position(),
+                header.size(),
+            )?;
+            continue;
+        }
         if header.path_bytes() != format!("encrypted/{n}/revision.json").as_bytes() {
             return Err(invalid());
         }
@@ -108,13 +141,14 @@ fn index(file: &File) -> io::Result<(Index, Manifest)> {
         }
         map.entry(std::mem::take(&mut route.library))
             .or_default()
-            .push((route, data.raw_file_position(), data.size() as usize));
+            .original(route, data.raw_file_position(), data.size() as usize);
+        n += 1;
     }
     Ok((map, manifest))
 }
 
 fn export_files(log: &Journal, scope: &str, doc: &str, root: &Path) -> io::Result<()> {
-    let tip = log.history().live_head(scope).ok_or_else(invalid)?;
+    let tip = log.live_head(scope).ok_or_else(invalid)?;
     if log.read(&tip, "document")?.as_deref() != Some(doc.as_bytes()) {
         return Err(invalid());
     }
@@ -163,10 +197,33 @@ pub fn recover(
     let key = parse_recovery_key(key, relay).map_err(|_| invalid())?;
     let file = File::open(path)?;
     let (mut index, manifest) = index(&file)?;
+    let mut prefixes = HashMap::new();
+    for Pending {
+        root,
+        library,
+        anchor,
+    } in manifest.pending
+    {
+        let mut prefix = None;
+        if let Some(stream) = index.get_mut(&library) {
+            prefix = stream.take_prefix();
+            if stream.empty() {
+                index.remove(&library);
+            }
+        }
+        if prefixes.insert(library, (root, anchor, prefix)).is_some() {
+            return Err(invalid());
+        }
+    }
     let mut window = HashMap::new();
     for (root, scope, anchor, mut state) in manifest.window {
         let rows = index.get(&scope);
-        if state == State::Initial && rows.is_some_and(|r| r.iter().any(|(h, ..)| h.id == anchor)) {
+        if state == State::Initial
+            && rows
+                .map(|r| r.contains(&file, &anchor))
+                .transpose()?
+                .unwrap_or(false)
+        {
             state = State::Returning;
         }
         if state == State::Tablet && rows.is_some()
@@ -185,26 +242,20 @@ pub fn recover(
     fs::create_dir(&history)?;
     let files = dest.path().join("files");
     fs::create_dir(&files)?;
-    let mut open = |scope: &str, secret: &str, pin: Option<&str>| {
+    let open = |index: &mut Index, scope: &str, secret: &str, pin: Option<&str>| {
         let vault = Vault::from_hex(scope, secret).map_err(io::Error::other)?;
         let dir = history.join(scope);
         fs::create_dir(&dir)?;
-        let mut log = Journal::open(&dir, vault)?;
-        for (route, offset, len) in index.remove(scope).ok_or_else(invalid)? {
-            let mut packet = vec![0; len];
-            file.read_exact_at(&mut packet, offset)?;
-            log.receive(&route.id, &packet, &route.branch, &route.parent)?;
-        }
-        if pin.is_some_and(|id| !log.history().live_contains(scope, id)) {
+        let stream = index.remove(scope).ok_or_else(invalid)?;
+        let log = stream.open(&file, &dir, vault)?;
+        if pin.is_some_and(|id| !log.is_confirmed(id)) {
             return Err(invalid());
         }
-        log.compact()?;
         Ok(log)
     };
-    let root = open(&key.library, &key.key, key.revision.as_deref())?;
+    let root = open(&mut index, &key.library, &key.key, key.revision.as_deref())?;
     if key.document.is_empty() {
         let head = root
-            .history()
             .directory_head(key.revision.as_deref().ok_or_else(invalid)?)
             .ok_or_else(invalid)?;
         let entries = key.directory(&head, |at| root.read(at, "directory"))?;
@@ -214,13 +265,34 @@ pub fn recover(
         let mut partial = Vec::new();
         for entry in entries {
             if let Some(b) = entry.book {
+                // The retained archive may stop in the middle of the old
+                // multipart upload even after the same tablet finishes a
+                // complete v3 return. Authenticate it separately.
+                let mut old_anchor = None;
+                if let Some((root, anchor, prefix)) = prefixes.remove(&b.library) {
+                    if root == key.library {
+                        old_anchor = Some(anchor)
+                    }
+                    if let Some(prefix) = prefix {
+                        let dir = history.join(format!("{}.legacy", b.library));
+                        fs::create_dir(&dir)?;
+                        let vault =
+                            Vault::from_hex(&b.library, &b.key).map_err(io::Error::other)?;
+                        prefix.prefix(&file, &dir, vault)?;
+                    }
+                }
+                let mut returning_anchor = None;
                 if let Some((root, anchor, state, started)) = window.remove(&b.library) {
                     // Another library can register this same notebook at a later
                     // revision. Its return applies here too, never its omissions.
-                    if root == key.library && anchor != b.revision
-                        || root != key.library && state != State::Returning
+                    if state != State::Returning
+                        && (root != key.library
+                            || anchor != b.revision && old_anchor.as_ref() != Some(&b.revision))
                     {
                         return Err(invalid());
+                    }
+                    if state == State::Returning && root == key.library {
+                        returning_anchor = Some(anchor)
                     }
                     let meta: Value = serde_json::from_str(&entry.metadata)?;
                     let title = meta["visibleName"].clone();
@@ -239,24 +311,27 @@ pub fn recover(
                             // An interrupted first save can contain authenticated
                             // Parts but must never hide a complete revision.
                             if started {
-                                let log = open(&b.library, &b.key, None)?;
-                                if !log.ids().all(|id| {
-                                    log.route(id).is_some_and(|(branch, _)| branch == b.library)
-                                        && !log.history().on_branch(&b.library, id)
-                                }) {
-                                    return Err(invalid());
-                                }
+                                let dir = history.join(&b.library);
+                                fs::create_dir(&dir)?;
+                                let vault = Vault::from_hex(&b.library, &b.key)
+                                    .map_err(io::Error::other)?;
+                                index
+                                    .remove(&b.library)
+                                    .ok_or_else(invalid)?
+                                    .prefix(&file, &dir, vault)?;
                             }
                             partial.push(title);
                         }
                         continue;
                     }
                 }
-                let log = open(&b.library, &b.key, Some(&b.revision))?;
-                if !log.history().covers_key(&key)
+                let log = open(&mut index, &b.library, &b.key, Some(&b.revision))?;
+                if returning_anchor.as_ref().is_some_and(|anchor| {
+                    anchor != &b.revision && log.commitment(&b.revision) != Some(anchor.as_str())
+                }) || !log.covers_key(&key)
                     || entry
                         .indexed
-                        .is_some_and(|id| !log.history().live_range(&b.library, &b.revision, &id))
+                        .is_some_and(|id| !log.live_range(&b.library, &b.revision, &id))
                 {
                     return Err(invalid());
                 }

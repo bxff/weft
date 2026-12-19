@@ -1,0 +1,655 @@
+use super::*;
+use serde_json::json;
+
+const INK: &str = "11111111-1111-1111-1111-111111111111/ink";
+const OVERLAY: &str = "11111111-1111-1111-1111-111111111111/overlay";
+const AUTHOR: &str = "11111111-1111-1111-1111-111111111111";
+
+fn log() -> Log {
+    Log::new(Vault::new(&[6; 16], &[2; 32]).unwrap())
+}
+
+fn accept(log: &mut Log, p: &Package) {
+    assert!(log.receive(&p.save, &p.objects).unwrap());
+}
+
+fn save(log: &Log, who: u8, when: u64, changes: Batch) -> Package {
+    log.prepare(
+        crate::log::WriteContext::new(&[who; 32], 1, (0, 0), when, 0),
+        "edit",
+        changes,
+    )
+    .unwrap()
+}
+
+fn put(batch: &mut Batch, path: &str, old: Option<&[u8]>, new: &[u8]) {
+    batch
+        .put(path.into(), old.map(<[u8]>::to_vec), Some(new.to_vec()))
+        .unwrap();
+}
+
+fn read(log: &Log, path: &str) -> Vec<u8> {
+    log.read("", path, |_| Err("unavailable")).unwrap().unwrap()
+}
+
+fn page(out: &[u8], retired: &[u8], additions: &[(u8, Option<u8>)]) -> Vec<u8> {
+    let mut out = out.to_vec();
+    if !retired.is_empty() {
+        ink::retire_lines(
+            &mut out,
+            retired
+                .iter()
+                .map(|&x| ([0x11; 16], u64::from(x)))
+                .collect(),
+        )
+        .unwrap();
+    }
+    let mut left = 16;
+    for &(id, origin) in additions {
+        // One native marker sample, with an optional 7f movement link.
+        let mut pen=hex::decode("031411000000240000000038000000000000004044000000005c0e0000000000f04100000000000014000080").unwrap();
+        pen.extend([0x6f, 1, id]);
+        if let Some(from) = origin {
+            pen.extend([0x7f, 1, from])
+        }
+        let mut item = vec![
+            0x1f, 0, 11, 0x2f, 1, id, 0x3f, 1, left, 0x4f, 0, 0, 0x54, 0, 0, 0, 0, 0x6c,
+        ];
+        if id == 14 {
+            item[7] = 0;
+            item[8] = 0
+        }
+        item.extend((pen.len() as u32).to_le_bytes());
+        item.extend(pen);
+        out.extend((item.len() as u32).to_le_bytes());
+        out.extend([0, 0, 2, 5]);
+        out.extend(item);
+        left = id;
+    }
+    out
+}
+
+fn drawing(text: &str, ids: &[u8], ts: u8) -> Value {
+    let rendered: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, clock)| {
+            json!({
+                "partKey":format!("glyph:{i}"), "contentHash":format!("h{i}"),
+                "items":[{"authorUuid":AUTHOR, "clock":clock}]
+            })
+        })
+        .collect();
+    json!({"shapes":[{"shapeId":"shape:label","kind":"text","props":{"text":text},
+        "x":0,"y":1,"rotation":0,"coordinateSpace":"page","rendered":rendered,"state":"live",
+        "version":{"actor":"web","ts":ts},"renderRevision":format!("r{ts}"), "browserIndex":"a1"}]})
+}
+
+fn setup(text: &str) -> (Log, Package, Vec<u8>, Value) {
+    let mut base = log();
+    let ink = page(
+        &ink::empty_page(AUTHOR).unwrap(),
+        &[],
+        &[(14, None), (15, None), (16, None)],
+    );
+    let overlay = drawing(text, &[14, 15, 16][..text.len()], 10);
+    let mut changes = Batch::default();
+    put(&mut changes, INK, None, &ink);
+    put(&mut changes, OVERLAY, None, overlay.to_string().as_bytes());
+    let p = save(&base, 1, 10, changes);
+    accept(&mut base, &p);
+    (base, p, ink, overlay)
+}
+
+fn concurrent(
+    log: &Log,
+    who: u8,
+    ms: u64,
+    old: &[u8],
+    next: Option<&[u8]>,
+    overlay: &Value,
+    update: Option<&Value>,
+) -> Package {
+    let mut changes = Batch::default();
+    if let Some(value) = next {
+        put(&mut changes, INK, Some(old), value)
+    }
+    if let Some(value) = update {
+        put(
+            &mut changes,
+            OVERLAY,
+            Some(overlay.to_string().as_bytes()),
+            value.to_string().as_bytes(),
+        )
+    }
+    save(log, who, ms, changes)
+}
+
+fn converges(seed: &Package, updates: &[&Package], live: &[u64]) -> Value {
+    let mut a = log();
+    let mut b = log();
+    for dst in [&mut a, &mut b] {
+        accept(dst, seed)
+    }
+    for u in updates {
+        accept(&mut a, u)
+    }
+    for u in updates.iter().rev() {
+        accept(&mut b, u)
+    }
+    let (checkpoint, objects) = a.checkpoint(&[7; 32], 0).unwrap();
+    let mut reopened = log();
+    reopened.resume(&checkpoint.id, &objects).unwrap();
+    let result = read(&a, OVERLAY);
+    let native = read(&a, INK);
+    for dst in [&a, &b, &reopened] {
+        assert!(dst.pending().is_empty());
+        assert_eq!(read(dst, OVERLAY), result);
+        assert_eq!(read(dst, INK), native);
+    }
+    let mut ids = ink::live_lines(&native)
+        .unwrap()
+        .keys()
+        .map(|p| p.1)
+        .collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(ids, live);
+    serde_json::from_slice(&result).unwrap()
+}
+
+#[test]
+fn three_redraws_and_a_style_keep_one_intact_render_and_unrelated_ink() {
+    let (base, seed, ink, overlay) = setup("ab");
+    let update = |who, when, one, two, text| {
+        concurrent(
+            &base,
+            who,
+            when,
+            &ink,
+            Some(&page(&ink, &[14, 15], &[(one, None), (two, None)])),
+            &overlay,
+            Some(&drawing(text, &[one, two], who)),
+        )
+    };
+    let a = update(2, 20, 21, 22, "ax");
+    let b = update(3, 30, 31, 32, "by");
+    let c = update(4, 40, 41, 42, "cz");
+    let mut style = overlay.clone();
+    style["shapes"][0]["opacity"] = 0.25.into();
+    style["shapes"][0]["opacityVersion"] = json!({"actor":"brush","ts":90});
+    let d = concurrent(&base, 5, 35, &ink, None, &overlay, Some(&style));
+    let out = converges(&seed, &[&a, &b, &c, &d], &[16, 41, 42]);
+    assert_eq!(out["shapes"][0]["props"]["text"], "cz");
+    assert_eq!(out["shapes"][0]["opacity"], 0.25);
+    assert_eq!(
+        out["shapes"][0]["opacityVersion"],
+        style["shapes"][0]["opacityVersion"]
+    );
+}
+
+#[test]
+fn a_concurrent_erasure_of_a_reused_prefix_selects_an_intact_projection() {
+    let (base, seed, ink, overlay) = setup("ab");
+    let full = page(&ink, &[14, 15], &[(21, None), (22, None)]);
+    let partial = page(&ink, &[15], &[(31, None)]);
+    let a = concurrent(
+        &base,
+        2,
+        20,
+        &ink,
+        Some(&full),
+        &overlay,
+        Some(&drawing("xy", &[21, 22], 20)),
+    );
+    let b = concurrent(
+        &base,
+        3,
+        30,
+        &ink,
+        Some(&partial),
+        &overlay,
+        Some(&drawing("az", &[14, 31], 30)),
+    );
+    let out = converges(&seed, &[&a, &b], &[16, 21, 22]);
+    assert_eq!(out["shapes"][0]["props"]["text"], "xy");
+}
+
+#[test]
+fn competing_moves_follow_the_native_winner_even_when_published_earlier() {
+    let (base, seed, ink, overlay) = setup("a");
+    let movement = |who, ms, id, index: &str| {
+        let mut moved = drawing("a", &[id], 10);
+        moved["shapes"][0]["browserIndex"] = index.into();
+        let next = page(&ink, &[14], &[(id, Some(14))]);
+        concurrent(&base, who, ms, &ink, Some(&next), &overlay, Some(&moved))
+    };
+    let a = movement(2, 20, 41, "a4");
+    let b = movement(3, 30, 31, "a3");
+    let out = converges(&seed, &[&a, &b], &[15, 16, 41]);
+    assert_eq!(out["shapes"][0]["rendered"][0]["items"][0]["clock"], 41);
+}
+
+#[test]
+fn partial_moves_on_different_glyphs_keep_both_placements() {
+    let (base, seed, ink, overlay) = setup("ab");
+    let drag = |who, time, from, to, x: f32| {
+        let mut moved = page(&ink, &[from], &[(to, Some(from))]);
+        let pos = moved
+            .windows(4)
+            .rposition(|n| n == 30f32.to_le_bytes())
+            .unwrap();
+        moved[pos..pos + 4].copy_from_slice(&x.to_le_bytes());
+        concurrent(&base, who, time, &ink, Some(&moved), &overlay, None)
+    };
+    for (left, right) in [(20, 30), (30, 20)] {
+        let a = drag(2, left, 14, 41, 256.);
+        let b = drag(3, right, 15, 42, 127.);
+        let out = converges(&seed, &[&a, &b], &[16, 41, 42]);
+        let shape = &out["shapes"][0];
+        assert_eq!(shape["state"], "detached");
+        assert_eq!(shape["props"]["text"], "ab");
+        assert_eq!(shape["rendered"][0]["items"][0]["clock"], 41);
+        assert_eq!(shape["rendered"][1]["items"][0]["clock"], 42);
+    }
+}
+
+#[test]
+fn two_native_erasures_can_shorten_a_label_together() {
+    let (base, seed, ink, overlay) = setup("abc");
+    let erase = |who, ms, clock| {
+        concurrent(
+            &base,
+            who,
+            ms,
+            &ink,
+            Some(&page(&ink, &[clock], &[])),
+            &overlay,
+            None,
+        )
+    };
+    let a = erase(2, 20, 15);
+    let b = erase(3, 30, 16);
+    let out = converges(&seed, &[&a, &b], &[14]);
+    assert_eq!(out["shapes"][0]["props"]["text"], "a");
+    assert_eq!(out["shapes"][0]["rendered"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn stale_redraw_after_keep_as_ink_cannot_erase_the_released_marks() {
+    let (base, seed, ink, overlay) = setup("a");
+    let released = json!({"shapes":[],"tombstones":{"shape:label":{"ts":20,"actor":"web"}}});
+    let a = concurrent(&base, 2, 20, &ink, None, &overlay, Some(&released));
+    let late = page(&ink, &[], &[(31, None)]);
+    let b = concurrent(
+        &base,
+        3,
+        30,
+        &ink,
+        Some(&late),
+        &overlay,
+        Some(&drawing("b", &[31], 30)),
+    );
+    assert_eq!(converges(&seed, &[&a, &b], &[14, 15, 16]), released);
+}
+
+#[test]
+fn a_claim_on_the_wrong_layer_is_not_a_usable_binding() {
+    let (base, seed, ink, mut overlay) = setup("a");
+    let before = overlay.clone();
+    overlay["shapes"][0]["layer"] = json!({"authorUuid":null,"clock":29});
+    let bad = concurrent(&base, 2, 30, &ink, None, &before, Some(&overlay));
+    let mut dst = log();
+    accept(&mut dst, &seed);
+    accept(&mut dst, &bad);
+    assert_eq!(dst.read("", OVERLAY, |_| Err("missing")), Err(UNREADABLE));
+    assert_eq!(ink::live_lines(&read(&dst, INK)).unwrap().len(), 3);
+}
+
+// Prepare a paired browser/native save, including precomputed tablet
+// projections received from a local journal. Exercise the same validation
+// that runs before an outgoing package is signed.
+fn paired(
+    log: &Log,
+    before: &[u8],
+    after: &[u8],
+    original: &Value,
+    proposed: &Value,
+) -> R<Package> {
+    let mut changes = Batch::default();
+    put(&mut changes, INK, Some(before), after);
+    put(
+        &mut changes,
+        OVERLAY,
+        Some(original.to_string().as_bytes()),
+        proposed.to_string().as_bytes(),
+    );
+    log.prepare(
+        crate::log::WriteContext::new(&[6; 32], 1, (0, 0), 70, 0),
+        "edit",
+        changes,
+    )
+}
+
+#[test]
+fn a_precomputed_partial_erase_accepts_only_the_correct_shape_and_native_claims() {
+    let (base, seed, ink, original) = setup("abc");
+    let after = page(&ink, &[15], &[]);
+    let projected =
+        crate::overlay::reconcile_overlay(&ink, &after, original.to_string().as_bytes()).unwrap();
+    let mut edited: Value = serde_json::from_slice(&projected).unwrap();
+    let label = &mut edited["shapes"][0];
+    assert_eq!(label["state"], "detached");
+    label["x"] = json!(0.0);
+    label["opacity"] = json!(0.4);
+    label["opacityVersion"] = json!({"ts":11,"actor":"a"});
+    label["browserIndex"] = json!("a2");
+    label["browserIndexVersion"] = json!({"ts":12,"actor":"b"});
+    let mut peer = drawing("peer", &[], 15)["shapes"][0].take();
+    peer["shapeId"] = json!("shape:peer");
+    edited["shapes"].as_array_mut().unwrap().push(peer);
+    let save = paired(&base, &ink, &after, &original, &edited).unwrap();
+    let merged = converges(&seed, &[&save], &[14, 16]);
+    assert_eq!(merged["shapes"][0]["opacity"], 0.4);
+    assert_eq!(merged["shapes"][0]["browserIndex"], "a2");
+    assert_eq!(merged["shapes"][0]["state"], "detached");
+    assert_eq!(merged["shapes"][1]["props"]["text"], "peer");
+
+    for (field, value) in [
+        ("x", json!(5)),
+        ("rotation", json!(0.1)),
+        ("props", json!({"text":"different"})),
+        ("rendered", json!([])),
+        ("poseVersion", json!({"ts":12,"actor":"c"})),
+        ("propsVersion", json!({"ts":12,"actor":"c"})),
+        ("shapeId", json!("shape:new")),
+        ("state", json!("live")),
+        ("opacity", json!(2)),
+        ("propsVersion", json!({"ts":12})),
+        ("poseVersion", json!({"ts":12})),
+    ] {
+        let mut invalid = edited.clone();
+        invalid["shapes"][0][field] = value;
+        assert!(
+            paired(&base, &ink, &after, &original, &invalid).is_err(),
+            "{field}"
+        );
+    }
+    let mut invalid = edited.clone();
+    invalid["shapes"][0]["rendered"][0]["items"][0]["clock"] = json!(16);
+    assert!(paired(&base, &ink, &after, &original, &invalid).is_err());
+    edited["tombstones"] = json!({"shape:label":{"ts":1,"actor":"a"}});
+    assert!(paired(&base, &ink, &after, &original, &edited).is_err());
+}
+
+fn translated(ink: &[u8], from: u8, to: u8, x: f32) -> Vec<u8> {
+    let mut out = page(ink, &[from], &[(to, Some(14))]);
+    let pos = out
+        .windows(4)
+        .rposition(|n| n == 30f32.to_le_bytes())
+        .unwrap();
+    out[pos..pos + 4].copy_from_slice(&x.to_le_bytes());
+    out
+}
+
+#[test]
+fn accumulated_translation_rounding_must_still_explain_every_sample() {
+    let mut base = log();
+    let ink = page(
+        &ink::empty_page(AUTHOR).unwrap(),
+        &[],
+        &[(14, None), (15, None), (16, None)],
+    );
+    let mut original = drawing("a", &[14], 10);
+    original["shapes"][0]["x"] = json!(0.04);
+    let mut changes = Batch::default();
+    put(&mut changes, INK, None, &ink);
+    put(&mut changes, OVERLAY, None, original.to_string().as_bytes());
+    let seed = save(&base, 1, 10, changes);
+    accept(&mut base, &seed);
+    let step = translated(&ink, 14, 41, 256.);
+    let end = translated(&step, 41, 42, 482.);
+    let prior = original.to_string();
+    let first = crate::overlay::reconcile_overlay(&ink, &step, prior.as_bytes()).unwrap();
+    let stages = crate::overlay::reconcile_overlay(&step, &end, &first).unwrap();
+    let once = crate::overlay::reconcile_overlay(&ink, &end, prior.as_bytes()).unwrap();
+    assert_ne!(once, stages);
+    let staged: Value = serde_json::from_slice(&stages).unwrap();
+    let exact: Value = serde_json::from_slice(&once).unwrap();
+    let valid = paired(&base, &ink, &end, &original, &staged).unwrap();
+    assert!(paired(&base, &ink, &end, &original, &exact).is_ok());
+    let out = converges(&seed, &[&valid], &[15, 16, 42]);
+    assert_eq!(out["shapes"][0]["x"], staged["shapes"][0]["x"]);
+    assert_eq!(out["shapes"][0]["state"], "live");
+    for (field, value) in [
+        ("x", json!(288.041)),
+        ("rotation", json!(1e-10)),
+        ("poseVersion", json!({"ts":20,"actor":"other"})),
+        ("props", json!({"text":"other"})),
+    ] {
+        let mut invalid = staged.clone();
+        invalid["shapes"][0][field] = value;
+        assert!(
+            paired(&base, &ink, &end, &original, &invalid).is_err(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn separate_erases_never_auto_reattach_an_identical_shortened_label() {
+    let (base, seed, ink, original) = setup("abc");
+    let interior = page(&ink, &[15], &[]);
+    let end = page(&ink, &[15, 16], &[]);
+    let hole = concurrent(&base, 2, 20, &ink, Some(&interior), &original, None);
+    let mut branch = log();
+    accept(&mut branch, &seed);
+    accept(&mut branch, &hole);
+    let prior: Value = serde_json::from_slice(&read(&branch, OVERLAY)).unwrap();
+    assert_eq!(prior["shapes"][0]["state"], "detached");
+    let trimmed = concurrent(&branch, 3, 40, &interior, Some(&end), &prior, None);
+    for time in [30, 50] {
+        let all = concurrent(&base, 4, time, &ink, Some(&end), &original, None);
+        let out = converges(&seed, &[&hole, &trimmed, &all], &[14]);
+        assert_eq!(out["shapes"][0]["state"], "detached");
+        assert_eq!(out["shapes"][0]["props"]["text"], "a");
+    }
+}
+
+#[test]
+fn opacity_can_follow_a_partial_erase_but_never_undo_a_release() {
+    let (base, seed, ink, original) = setup("abc");
+    let mut edit = original.clone();
+    edit["shapes"][0]["version"] = json!({"ts":20,"actor":"legacy"});
+    edit["shapes"][0]["opacity"] = json!(0.4);
+    let erase = concurrent(
+        &base,
+        2,
+        30,
+        &ink,
+        Some(&page(&ink, &[15], &[])),
+        &original,
+        None,
+    );
+    let released = json!({"shapes":[],"tombstones":{"shape:label":{"ts":30,"actor":"b"}}});
+    let keep = concurrent(&base, 3, 30, &ink, None, &original, Some(&released));
+    for time in [20, 40] {
+        let style = concurrent(&base, 4, time, &ink, None, &original, Some(&edit));
+        let out = converges(&seed, &[&erase, &style], &[14, 16]);
+        let s = &out["shapes"][0];
+        assert_eq!(s["state"], "detached");
+        assert_eq!(s["opacity"], 0.4);
+        assert_eq!(s["opacityVersion"], edit["shapes"][0]["version"]);
+        assert_eq!(s["version"], original["shapes"][0]["version"]);
+        assert_eq!(converges(&seed, &[&keep, &style], &[14, 15, 16]), released);
+    }
+    assert!(paired(&base, &ink, &ink, &original, &json!({"shapes":[]})).is_err());
+}
+
+#[test]
+fn independent_order_and_opacity_survive_a_redraw_preserving_browser_prop_order() {
+    let (base, seed, ink, original) = setup("ab");
+    let mut order = original.clone();
+    order["shapes"][0]["browserIndex"] = json!("a5");
+    order["shapes"][0]["browserIndexVersion"] = json!({"ts":20,"actor":"order"});
+    let mut opacity = original.clone();
+    opacity["shapes"][0]["opacity"] = json!(0.4);
+    opacity["shapes"][0]["opacityVersion"] = json!({"ts":21,"actor":"opacity"});
+    let index = concurrent(&base, 2, 20, &ink, None, &original, Some(&order));
+    let fade = concurrent(&base, 3, 30, &ink, None, &original, Some(&opacity));
+    let mut redraw = drawing("xy", &[31, 32], 40);
+    redraw["shapes"][0]["x"] = json!(25);
+    redraw["shapes"][0]["propsVersion"] = json!({"ts":30,"actor":"writer"});
+    redraw["shapes"][0]["poseVersion"] = json!({"ts":40,"actor":"writer"});
+    let props = r#"{"z":1,"a":2}"#;
+    let bytes = redraw.to_string().replace(r#"{"text":"xy"}"#, props);
+    let after = page(&ink, &[14, 15], &[(31, None), (32, None)]);
+    let mut changes = Batch::default();
+    put(&mut changes, INK, Some(&ink), &after);
+    put(
+        &mut changes,
+        OVERLAY,
+        Some(original.to_string().as_bytes()),
+        bytes.as_bytes(),
+    );
+    let geometry = save(&base, 4, 40, changes);
+    let out = converges(&seed, &[&geometry, &index, &fade], &[16, 31, 32]);
+    let shape = &out["shapes"][0];
+    for field in ["propsVersion", "poseVersion", "x", "rendered"] {
+        assert_eq!(shape[field], redraw["shapes"][0][field]);
+    }
+    for field in ["browserIndex", "browserIndexVersion"] {
+        assert_eq!(shape[field], order["shapes"][0][field]);
+    }
+    for field in ["opacity", "opacityVersion"] {
+        assert_eq!(shape[field], opacity["shapes"][0][field]);
+    }
+    let mut merged = log();
+    for p in [&seed, &fade, &index, &geometry] {
+        accept(&mut merged, p);
+    }
+    let bytes = read(&merged, OVERLAY);
+    assert_eq!(
+        Overlay::read(Some(&bytes)).unwrap().shapes[0].props.get(),
+        props
+    );
+}
+
+#[test]
+fn equal_browser_stamps_are_resolved_by_original_save_rank() {
+    let (base, seed, ink, original) = setup("ab");
+    let paint = |who, time, start, text: &str, order: &str| {
+        let mut shape = drawing(text, &[start, start + 1], 20);
+        shape["shapes"][0]["x"] = json!(start);
+        shape["shapes"][0]["browserIndex"] = json!(order);
+        concurrent(
+            &base,
+            who,
+            time,
+            &ink,
+            Some(&page(&ink, &[14, 15], &[(start, None), (start + 1, None)])),
+            &original,
+            Some(&shape),
+        )
+    };
+    // V3 browser stamps can coincide across profiles. Ranking the signed
+    // saves selects one complete render, independent of network delivery.
+    let a = paint(2, 20, 21, "ab", "a2");
+    let b = paint(3, 30, 31, "cd", "a3");
+    let winner = converges(&seed, &[&a, &b], &[16, 31, 32]);
+    let shape = &winner["shapes"][0];
+    assert_eq!(shape["props"]["text"], "cd");
+    assert_eq!(shape["x"], 31);
+    assert_eq!(shape["browserIndex"], "a3");
+}
+
+#[test]
+fn a_new_lifetime_does_not_inherit_any_old_order_or_opacity() {
+    let (base, seed, ink, original) = setup("a");
+    let mut stale = original.clone();
+    stale["shapes"][0]["browserIndex"] = json!("a5");
+    stale["shapes"][0]["browserIndexVersion"] = json!({"ts":90,"actor":"stale"});
+    stale["shapes"][0]["opacity"] = json!(0.5);
+    stale["shapes"][0]["opacityVersion"] = json!({"ts":90,"actor":"stale"});
+    let edit = concurrent(&base, 2, 90, &ink, None, &original, Some(&stale));
+    let erased = page(&ink, &[14], &[]);
+    let tomb = json!({"shapes":[],"tombstones":{"shape:label":{"ts":20,"actor":"web"}}});
+    let gone = concurrent(&base, 3, 20, &ink, Some(&erased), &original, Some(&tomb));
+    let mut branch = log();
+    accept(&mut branch, &seed);
+    accept(&mut branch, &gone);
+    let new = page(&erased, &[], &[(21, None)]);
+    let mut recreated = drawing("b", &[21], 30);
+    recreated["tombstones"] = tomb["tombstones"].clone();
+    recreated["shapes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("browserIndex");
+    let restore = concurrent(&branch, 4, 30, &erased, Some(&new), &tomb, Some(&recreated));
+    assert_eq!(
+        converges(&seed, &[&gone, &restore, &edit], &[15, 16, 21]),
+        recreated
+    );
+}
+
+#[test]
+fn a_native_erase_cannot_assign_the_old_label_to_an_unrelated_live_stroke() {
+    let (base, _, ink, original) = setup("a");
+    let after = page(&ink, &[14], &[]);
+    let forged = drawing("a", &[15], 10);
+    assert!(paired(&base, &ink, &after, &original, &forged).is_err());
+}
+
+#[test]
+fn raw_browser_props_require_valid_unicode() {
+    let shape = drawing("placeholder", &[], 1).to_string();
+    let valid = |escaped: &str| {
+        let bytes = shape.replace(r#""placeholder""#, escaped);
+        Update::capture(None, bytes.as_bytes(), false).is_ok()
+    };
+    assert!(!valid(r#""\uD800""#));
+    assert!(valid(r#""\uD800\uDC00""#));
+}
+
+#[test]
+fn archived_label_cannot_claim_a_main_stroke() {
+    let derive = |archived: bool, erase: u8| {
+        let (mut main, _, ink, overlay) = setup("a");
+        if archived {
+            let mut archive = Batch::default();
+            archive.import(&"1".repeat(64), [7; 32], [3; 32]).unwrap();
+            archive.named_draft = Some("legacy".into());
+            let draft = drawing("x", &[15], 20);
+            put(
+                &mut archive,
+                OVERLAY,
+                Some(overlay.to_string().as_bytes()),
+                draft.to_string().as_bytes(),
+            );
+            let saved = main
+                .prepare(
+                    crate::log::WriteContext::new(&[2; 32], 1, (0, 0), 20, 0),
+                    "import",
+                    archive,
+                )
+                .unwrap();
+            accept(&mut main, &saved);
+            let other = main
+                .read(&saved.save.commitment, OVERLAY, |_| Err("missing"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&other).unwrap()["shapes"][0]["props"]["text"],
+                "x"
+            );
+        }
+        let next = page(&ink, &[erase], &[]);
+        let edit = concurrent(&main, 3, 30, &ink, Some(&next), &overlay, None);
+        accept(&mut main, &edit);
+        assert!(main.pending().is_empty());
+        (read(&main, INK), read(&main, OVERLAY))
+    };
+    // Only stroke 14 belongs to the label on Main.
+    for erase in [15, 14, 16] {
+        assert_eq!(derive(false, erase), derive(true, erase));
+    }
+}

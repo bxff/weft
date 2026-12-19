@@ -9,6 +9,8 @@ import type { CloudStore } from './store'
 
 export interface AuthContext {
     userId: string
+    grant?: string
+    expires?: number
     clerkIssuer?: string
     clerkAuthorizedParty?: string
     clerkOwner?: boolean
@@ -45,7 +47,7 @@ export async function signSelfHostToken(secret: string, ttlSeconds = 60 * 60 * 2
 }
 
 /** Verify an HS256 self-host session JWT. Returns the subject or null. */
-async function verifySelfHostToken(token: string, secret: string): Promise<string | null> {
+async function verifySelfHostToken(token: string, secret: string): Promise<AuthContext | null> {
     const parts = token.split('.')
     if (parts.length !== 3) return null
     const [header, payload, sig] = parts as [string, string, string]
@@ -61,7 +63,7 @@ async function verifySelfHostToken(token: string, secret: string): Promise<strin
             exp?: number
         }
         if (typeof claims.exp !== 'number' || claims.exp <= Math.floor(Date.now() / 1000)) return null
-        return claims.sub === SELF_HOST_USER ? SELF_HOST_USER : null
+        return claims.sub === SELF_HOST_USER ? {userId: SELF_HOST_USER, via:"selfhost", expires:claims.exp} : null
     } catch {
         return null
     }
@@ -94,17 +96,15 @@ export async function authenticate(
     },
 ): Promise<AuthContext | null> {
     const url = new URL(req.url)
-    const encrypted = url.pathname.startsWith('/api/encrypted/')
+    const encrypted = url.pathname.startsWith('/api/encrypted/v3/')
     const deviceToken = req.headers.get('x-device-token')
     if (deviceToken) {
-        const userId = encrypted && store.userForDeviceToken(deviceToken)
-        return userId ? { userId, via: 'device' } : null
+        return encrypted ? store.lookup('device', deviceToken) : null
     }
 
     const apiKey = apiKeyOf(req)
     if (apiKey) {
-        const userId = encrypted && store.userForApiKey(apiKey)
-        return userId ? { userId, via: 'apikey' } : null
+        return encrypted ? store.lookup('apikey', apiKey) : null
     }
 
     const token = bearerToken(req)
@@ -113,8 +113,7 @@ export async function authenticate(
     // Self-host: shared-password HS256 session JWT. Mutually exclusive with
     // Clerk by env (startCloud refuses to boot if both are set).
     if (selfHostSecret) {
-        const sub = await verifySelfHostToken(token, selfHostSecret)
-        return sub ? { userId: sub, via: 'selfhost' } : null
+        return verifySelfHostToken(token, selfHostSecret)
     }
 
     if (!secretKey) return null
@@ -131,6 +130,7 @@ export async function authenticate(
         return {
             userId: payload.sub,
             via: 'clerk',
+            expires: payload.exp,
             clerkOwner,
             ...(typeof payload.iss === 'string' && { clerkIssuer: payload.iss }),
             ...(typeof payload.azp === 'string' && { clerkAuthorizedParty: payload.azp }),

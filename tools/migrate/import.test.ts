@@ -6,11 +6,25 @@ import { RmDocument } from '../../packages/rm-format/src/index'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
 import { recoveryPage } from '../../packages/sync-engine/src/snapshot'
 import { importApiKey, init, Library, MemoryStorage } from '../../device/revisions/client'
-import { History, Vault, new_catalogue } from '../../device/target/revisions/weft_revisions.js'
+import { new_catalogue } from '../../device/target/revisions/weft_revisions.js'
 import { startCloud } from '../../apps/cloud/src/server'
+import { testDatabase } from '../../apps/cloud/test/postgres'
 import { history, json, record } from './history'
 import { prepare } from './library'
 import { catalogue, tabletOriginals } from './catalogue'
+
+async function relayFixture() {
+    const database = await testDatabase()
+    try {
+        const server = await startCloud({ db: database.url, port: 0, testLocal: true })
+        return { ...server, async stop() {
+            try { await server.stop() } finally { await database.close() }
+        } }
+    } catch (error) {
+        await database.close()
+        throw error
+    }
+}
 
 async function reader() {
     if (!process.env.WEFT_LEGACY_ROOT) throw Error('Set WEFT_LEGACY_ROOT to the pinned release checkout')
@@ -26,7 +40,10 @@ test('a detached original keeps only surviving bindings at the imported tip', as
     const source = RmDocument.parse(await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes())
     const stroke = source.blocks.find(b => b.type === 'sceneLineItem' && b.line)
     if (stroke?.type !== 'sceneLineItem' || !stroke.line) throw Error('Missing stroke fixture')
-    const refs = [0, 1].map(() => ({ authorUuid, clock: doc.appendLine(stroke.line!, { authorUuid }).itemId.part2 }))
+    // These are independent strokes. The source fixture's move ID would
+    // make both refer to another placement of the same native mark.
+    const line = { ...stroke.line, moveId: null }
+    const refs = [0, 1].map(() => ({ authorUuid, clock: doc.appendLine(line, { authorUuid }).itemId.part2 }))
     const shape = {
         shapeId: 'shape:arrow', kind: 'arrow', props: {}, state: 'detached', x: 0, y: 0, rotation: 0,
         renderRevision: 'rev', version: { ts: 1, actor: authorUuid },
@@ -44,7 +61,7 @@ test('a detached original keeps only surviving bindings at the imported tip', as
     expect(rows()).toEqual([{ shapes: [{ ...shape, kind: 'draw-native' }] }])
     shape.kind = 'arrow'
     doc.tombstone({ part1: doc.resolveAuthor(authorUuid), part2: refs[1]!.clock })
-    expect(rows()).toEqual([{ shapes: [shape] }, { shapes: [{ ...shape,
+    expect(rows()).toEqual([{ shapes: [{ ...shape,
         rendered: [{ partKey: 'head', contentHash: '', items: [refs[0]] }],
     }] }])
 })
@@ -128,10 +145,12 @@ test('the offline copy includes retired pages from just one owner', async () => 
     const live = join(dir, 'source'), snapshot = join(dir, 'frozen')
     const cache = join(dir, 'sealed'), key = join(dir, 'key'), output = join(dir, 'originals')
     const doc = crypto.randomUUID(), page = crypto.randomUUID(), retired = crypto.randomUUID()
+    const cloud = await relayFixture()
+    const relay = 'http://127.0.0.1:' + cloud.port
     const run = (mode: string, input = snapshot) => Bun.spawn([process.execPath, '--no-env-file', '--no-install',
         'tools/migrate/index.ts', mode], { env: {
         WEFT_LEGACY_ROOT: root, WEFT_SNAPSHOT: input, WEFT_ACCOUNT: 'owner', WEFT_OUTPUT: output, WEFT_TABLET: dir,
-        WEFT_RELAY: 'https://relay.invalid', WEFT_CACHE: cache, WEFT_KEY_FILE: key,
+        WEFT_RELAY: relay, WEFT_CACHE: cache, WEFT_KEY_FILE: key,
     }, stdout: 'ignore', stderr: 'pipe' }).exited
     try {
         const source = new CloudStore(live)
@@ -174,15 +193,16 @@ test('the offline copy includes retired pages from just one owner', async () => 
         expect(existsSync(cache)).toBe(false)
         expect(await run('--prepare')).toBe(0)
         await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
-        const library = await Bun.file(key).json()
-        const log = new History(Vault.from_hex(library.library, library.key))
+        const { key: api } = await cloud.store.mintApiKey('owner', 'verify migration')
+        const upload = Bun.spawn(['device/target/release/examples/bridge', '--publish-initial'], {
+            env: { WEFT_RELAY: relay, WEFT_CACHE: cache, WEFT_KEY_FILE: key, WEFT_API_KEY: api },
+        })
+        expect(await upload.exited).toBe(0)
+        const view = await Library.recover(await Bun.file(key).text(), relay, async () => api, new MemoryStorage())
         try {
-            const bytes = await Bun.file(join(cache, 'directory')).bytes()
-            log.receive(library.library, 'new', library.revision, bytes)
-            expect(log.directory_head(library.revision)).toBe(library.revision)
-            expect(JSON.parse(Buffer.from(log.apply(library.revision, bytes, 'templates')!).toString()))
+            expect(JSON.parse(Buffer.from((await view.templates())!).toString()))
                 .toEqual({ Grid: ['', 'svg', Buffer.from('<svg/>').toString('base64')] })
-        } finally { log.free() }
+        } finally { view.close() }
         expect(await run('--extract-originals')).toBe(0)
         const rows = readFileSync(output, 'utf8').trim().split('\n').map(line => JSON.parse(line).row)
         expect(rows.find(r => r.file === page + '.rm')?.bytes.base64).toBe(Buffer.from(different).toString('base64'))
@@ -200,8 +220,8 @@ test('the offline copy includes retired pages from just one owner', async () => 
         truncateSync(join(cache, (await Bun.file(key + '.originals').json()).id), 30)
         expect(await run('--extract-originals')).toBe(1)
         expect(existsSync(output)).toBe(false)
-    } finally { rmSync(dir, { recursive: true, force: true }) }
-})
+    } finally { await cloud.stop(); rmSync(dir, { recursive: true, force: true }) }
+}, 20000)
 
 test('offline history preserves checkpoint identity, reverted photos and page templates', async () => {
     const { CloudStore, encodeSnapshot } = await reader()
@@ -284,12 +304,39 @@ test('offline history preserves checkpoint identity, reverted photos and page te
         expect(rows[0]![page + '/' + filename]).toEqual(Buffer.from(image))
         expect(rows[0]![page + '/ink']).toEqual(Buffer.from(scene.serialize()))
         expect(rows[1]![page + '/ink']).toEqual(Buffer.from(drawn))
-        expect(rows.at(-2)![page + '/ink']).toEqual(rows[0]![page + '/ink'])
-        expect(JSON.parse(rows.at(-2)![page + '/overlay'])).toEqual({ shapes: [label] })
-        expect(Object.keys(rows.at(-1)!)).toEqual([page + '/overlay'])
+        expect(rows.at(-1)![page + '/ink']).toEqual(rows[0]![page + '/ink'])
+        expect(JSON.parse(rows.at(-1)!['origin/point']).overlay).toEqual({ shapes: [label] })
         expect(JSON.parse(rows.at(-1)![page + '/overlay'])).toEqual({ shapes: [{ ...label, rendered: [
             { partKey: 'mixed', contentHash: '', items: [{ authorUuid, clock }] },
         ] }] })
+
+        const invalid = structuredClone(label)
+        invalid.rendered[0]!.items[0]!.clock = clock
+        source.putDocuments('duplicate', library)
+        source.putAsset('duplicate', document, page, filename, image)
+        source.putSnapshot('duplicate', document, page, encodeSnapshot(scene.serialize(), { shapes: [invalid] }))
+        await expect(readHistory('duplicate')).rejects.toThrow('Incomplete or damaged page history')
+        const cloud = await relayFixture()
+        try {
+            const relay = 'http://127.0.0.1:' + cloud.port
+            const cache = join(dir, 'sealed'), key = join(dir, 'key')
+            await prepare(relay, cache, key, catalogue(source, 'owner', snapshot, dir))
+            const { key: api } = await cloud.store.mintApiKey('owner', 'migration')
+            const publish = Bun.spawn(['device/target/release/examples/bridge', '--publish-initial'], {
+                env: { WEFT_RELAY: relay, WEFT_CACHE: cache, WEFT_KEY_FILE: key, WEFT_API_KEY: api },
+                stdout: 'ignore', stderr: 'inherit',
+            })
+            expect(await publish.exited).toBe(0)
+            const view = await Library.recover(await Bun.file(key).text(), relay, async () => api, new MemoryStorage())
+            try {
+                const { book, tip } = await view.open(document)
+                const read = async (name: string) => JSON.parse(Buffer.from((await book.read(tip, name))!).toString())
+                expect((await read('origin/point')).overlay).toEqual({ shapes: [label] })
+                expect(await read(page + '/overlay')).toEqual(JSON.parse(rows.at(-1)![page + '/overlay']))
+                expect(await book.read(tip, page + '/' + filename)).toEqual(image)
+                book.close()
+            } finally { view.close() }
+        } finally { await cloud.stop() }
 
         source.appendOps('owner', document, page, [Buffer.from('{"op":"future-page-change"}')], 'browser')
         await expect(readHistory()).rejects.toThrow('cannot replay')
@@ -456,12 +503,15 @@ test('the same prepared library resumes with a replacement Settings key', async 
     await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
     const dir = mkdtempSync(join(tmpdir(), 'weft-import-'))
     const cache = join(dir, 'sealed'), key = join(dir, 'key')
-    const cloud = startCloud({ port: 0, testLocal: true })
-    let interrupt = true
+    const cloud = await relayFixture()
+    let interrupt = true, unavailable = false
     const proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+        if (unavailable) return new Response(null, { status: 503 })
         const response = await cloud.fetch(req)
-        if (interrupt && response.ok && req.url.endsWith('/commit')) {
+        if (interrupt && response.ok && req.url.endsWith('/append')) {
+            // Lose the committed response and the follow-up receipt check.
             interrupt = false
+            unavailable = true
             return new Response(null, { status: 502 })
         }
         return response
@@ -486,23 +536,26 @@ test('the same prepared library resumes with a replacement Settings key', async 
             env: { WEFT_RELAY: relay, WEFT_CACHE: cache, WEFT_API_KEY_FILE: '-' },
             stdin: new Blob([pack(api), '\n']), stdout: 'ignore', stderr: 'ignore',
         }).exited
-        const first = issue()
+        const first = await issue()
         expect(await publish(first.key)).not.toBe(0)
-        expect(cloud.store.encrypted.access('owner')).toEqual({ existing: true })
+        expect(unavailable).toBe(true)
+        unavailable = false
         const { library } = await Bun.file(key).json()
-        expect(cloud.store.encrypted.read('owner', library, revision)).toBeNull()
-        cloud.store.revokeApiKey('owner', first.id)
+        const coverage = async (token: string) => {
+            const response = await fetch(relay + '/api/encrypted/v3/' + library + '/inventory', {
+                headers: { Authorization: 'Bearer ' + token },
+            })
+            expect(response.ok).toBe(true)
+            return (await response.json() as { have: unknown[] }).have
+        }
+        expect(await coverage(first.key)).toEqual([])
+        await cloud.store.revoke('owner', 'apikey', first.id)
         expect(await publish(first.key)).not.toBe(0)
-        const next = issue()
+        const next = await issue()
         expect(await publish(next.key)).toBe(0)
         expect(await publish(next.key)).toBe(0)
-        const packet = cloud.store.encrypted.read('owner', library, revision)!.bytes
-        const log = new History(Vault.from_hex(library, (await Bun.file(key).json()).key))
-        try {
-            log.receive(library, 'new', revision, packet)
-            const entries = JSON.parse(Buffer.from(log.apply(revision, packet, 'directory')!).toString())
-            expect(entries.find((entry: { document: string }) => entry.document !== document).excluded).toBe(true)
-        } finally { log.free() }
+        expect(await coverage(next.key)).toHaveLength(1)
+        expect((await Bun.file(key).json()).revision).toBe(revision)
         const disk = new MemoryStorage()
         const view = await Library.recover(await Bun.file(key).text(), relay, async () => next.key, disk)
         try {
@@ -513,21 +566,27 @@ test('the same prepared library resumes with a replacement Settings key', async 
             expect(view.list(true)).toHaveLength(0)
             const item = view.list().find(i => i.document === document)!
             const saved = await view.previewTrash(document)
-            await expect(saved.book.saveText(saved.tip, page, 'private')).rejects.toThrow('Read-only')
-            await expect(saved.book.createDraft('private', saved.tip)).rejects.toThrow('Read-only')
-            expect(await disk.keys('outbox/')).toHaveLength(0)
+            await expect(saved.book.saveText(saved.tip, page, 'private')).rejects.toThrow(/Read[- ]only/i)
+            await expect(saved.book.branchLog()).rejects.toThrow(/Read[- ]only/i)
+            expect(await saved.book.pending()).toHaveLength(0)
             await view.restoreItem(document, item.restoreRevision!)
             await expect(view.restoreItem(document, item.restoreRevision!)).rejects.toMatchObject({ status: 409 })
             const restored = await view.open(document)
             expect(restored.tip).toBe(saved.tip)
             expect(Buffer.from((await restored.book.read(restored.tip, 'content'))!).toString())
                 .toBe(JSON.stringify({ ...content, fileType: '' }))
-            // An old preview cannot modify the restored notebook or deliver another tab's draft.
-            await expect(saved.book.updateText(saved.tip, page, 'private')).rejects.toThrow('Read-only')
-            await expect(saved.book.publish(saved.tip)).rejects.toThrow('Read-only')
+            // An old preview cannot modify the restored notebook or deliver another tab's queued edit.
+            await expect(saved.book.updateText(saved.tip, page, 'private')).rejects.toThrow(/Read[- ]only/i)
+            await expect(saved.book.publish(saved.tip)).rejects.toThrow(/Read[- ]only/i)
             await restored.book.saveText(restored.tip, page, 'intended')
-            await expect(saved.book.exchangeEditor()).rejects.toThrow('Read-only')
-            expect(await disk.keys('outbox/')).toHaveLength(1)
+            await saved.book.exchangeEditor()
+            expect(await restored.book.pending()).toHaveLength(1)
+            const other = await Library.recover(await Bun.file(key).text(), relay, async () => next.key, new MemoryStorage())
+            try {
+                const unopened = await other.open(document)
+                expect(await unopened.book.text(unopened.tip, page)).toBe('')
+                unopened.book.close()
+            } finally { other.close() }
             await restored.book.exchangeEditor()
             await saved.book.pull()
             expect(await saved.book.text(saved.tip, page)).toBe('')
@@ -535,8 +594,8 @@ test('the same prepared library resumes with a replacement Settings key', async 
             saved.book.close()
             restored.book.close()
         } finally { view.close() }
-    } finally { proxy.stop(true); cloud.stop(); rmSync(dir, { recursive: true, force: true }) }
-})
+    } finally { proxy.stop(true); await cloud.stop(); rmSync(dir, { recursive: true, force: true }) }
+}, 20000)
 
 test('legacy notebooks with implicit type keep their original catalogue and reject ambiguous sources', async () => {
     const { CloudStore } = await reader()
@@ -574,7 +633,7 @@ test('browser recovery reopens the saved PDF sheets, rendered EPUB and Trash wit
     const { colorPagesPdf } = await import('../../e2e/pdf-fixture')
     await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
     const dir = mkdtempSync(join(tmpdir(), 'weft-browser-view-'))
-    const cloud = startCloud({ port: 0, testLocal: true })
+    const cloud = await relayFixture()
     const relay = 'http://127.0.0.1:' + cloud.port
     const cache = join(dir, 'cache'), key = join(dir, 'key'), snapshot = join(dir, 'snapshot')
     const db = new CloudStore(join(dir, 'source'))
@@ -601,7 +660,7 @@ test('browser recovery reopens the saved PDF sheets, rendered EPUB and Trash wit
         const prepared = run('--prepare-browser-view')
         expect(prepared.exitCode, prepared.stderr.toString()).toBe(0)
         expect(prepared.stderr.toString()).toContain('static PDFs')
-        const api = cloud.store.mintApiKey('owner', 'migration').key
+        const api = (await cloud.store.mintApiKey('owner', 'migration')).key
         const pack = await importApiKey(Bun.file(key), relay)
         const upload = Bun.spawn(['device/target/release/examples/bridge', '--publish-initial'], {
             env: { WEFT_RELAY: relay, WEFT_CACHE: cache, WEFT_API_KEY_FILE: '-' },
@@ -632,7 +691,7 @@ test('browser recovery reopens the saved PDF sheets, rendered EPUB and Trash wit
             }
             expect(view.list(true)).toHaveLength(3)
         } finally { view.close() }
-    } finally { db.close(); cloud.stop(); cloud.store.close(); rmSync(dir, { recursive: true, force: true }) }
+    } finally { db.close(); await cloud.stop(); rmSync(dir, { recursive: true, force: true }) }
 }, 20000)
 
 test('browser recovery never invents a PDF mapping or an absent source', async () => {
@@ -673,7 +732,7 @@ test('tablet upgrade limits the Trash exception to an explicitly archived, empty
     })
     const kept = make('Saved', true), empty = make('Unsynced', true), paused = make('Only on relay', false)
     const active = { id: crypto.randomUUID(), name: 'Folder', parent: '', type: 'folder' }
-    const cloud = startCloud({ port: 0, testLocal: true })
+    const cloud = await relayFixture()
     const relay = 'http://127.0.0.1:' + cloud.port
     const snapshot = () => {
         const path = join(dir, crypto.randomUUID())
@@ -720,7 +779,7 @@ test('tablet upgrade limits the Trash exception to an explicitly archived, empty
         expect(JSON.parse(rows.find(r => r.table === 'documents').row.json).documents).toContainEqual(empty)
         expect(rows.some(r => r.table === 'tablet_files')).toBe(false)
         const pack = await importApiKey(Bun.file(key), relay)
-        const api = cloud.store.mintApiKey('owner', 'migration').key
+        const api = (await cloud.store.mintApiKey('owner', 'migration')).key
         expect(await Bun.spawn(['device/target/release/examples/bridge', '--publish-initial'], {
             env: { WEFT_RELAY: relay, WEFT_CACHE: cache, WEFT_API_KEY_FILE: '-' },
             stdin: new Blob([pack(api), '\n']), stdout: 'ignore',
@@ -738,7 +797,7 @@ test('tablet upgrade limits the Trash exception to an explicitly archived, empty
             await view.setSync(paused.id, true)
             expect(view.list(true).map(e => e.document)).toContain(paused.id)
         } finally { view.close() }
-    } finally { db.close(); cloud.stop(); cloud.store.close(); rmSync(dir, { recursive: true, force: true }) }
+    } finally { db.close(); await cloud.stop(); rmSync(dir, { recursive: true, force: true }) }
 }, 20000)
 
 test('a reordered PDF keeps its native page positions and the source for each annotation', async () => {
@@ -829,3 +888,61 @@ test('matching Trash PDFs retain tablet clocks and layout without importing a pr
         }
     } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('the bridge verifies a signed PDF export and rejects missing or damaged resources', async () => {
+    const { onePagePdf } = await import('../../e2e/pdf-fixture')
+    const { streamNotebookExport } = await import('../../apps/cloud/src/account-export')
+    await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
+    const dir = mkdtempSync(join(tmpdir(), 'weft-bridge-'))
+    const cloud = await relayFixture()
+    const relay = 'http://127.0.0.1:' + cloud.port
+    const initial = join(dir, 'initial'), key = join(dir, 'key'), source = join(dir, 'original.pdf')
+    const cache = join(dir, 'cache'), tar = join(dir, 'export.tar')
+    try {
+        mkdirSync(cache)
+        const document = crypto.randomUUID(), page = crypto.randomUUID(), folder = crypto.randomUUID()
+        const ink = RmDocument.empty(crypto.randomUUID()).serialize()
+        const data = onePagePdf(120, 120, 128 << 10)
+        writeFileSync(source, data)
+        const anchor = await prepare(relay, initial, key, [
+            { document: folder, metadata: JSON.stringify({ parent: '', type: 'CollectionType', visibleName: 'Notes' }) },
+            { document, metadata: JSON.stringify({ parent: folder, type: 'DocumentType', visibleName: 'Private' }),
+                book: { source, content: json({ pages: [page], formatVersion: 1, fileType: 'pdf' }),
+                    history: [record([[page + '/ink', ink], ['origin/point', json({ seq: 1 })]])] } },
+        ])
+        const api = (await cloud.store.mintApiKey('owner', 'bridge')).key
+        const run = async (...args: string[]) => {
+            const proc = Bun.spawn(['device/target/release/examples/bridge', ...args], {
+                env: { WEFT_RELAY: relay, WEFT_KEY_FILE: key, WEFT_API_KEY: api,
+                    WEFT_CACHE: args[0] === '--publish-initial' ? initial : cache },
+                stdout: 'pipe', stderr: 'pipe',
+            })
+            const output = await new Response(proc.stdout).text()
+            if (await proc.exited) throw Error(await new Response(proc.stderr).text())
+            return output.trim()
+        }
+        expect(await run('--publish-initial')).toBe(anchor)
+        expect((await run('--library')).split('\n').map(row => JSON.parse(row).name)).toEqual(['Notes', 'Private'])
+        const trace = (await run('--library', document, '--trace')).split('\n').map(row => JSON.parse(row))
+        expect(trace).toHaveLength(2)
+        expect(trace[0].files).toBeUndefined()
+        const edit = JSON.parse(await run('--library', document, trace[0].revision))
+        expect(edit.revision).toBe(trace[1].revision)
+        expect(edit.files).toContain(page + '/ink')
+        const stream = await streamNotebookExport(cloud.store, 'owner', () => {})
+        const bytes = Buffer.from(await new Response(stream).arrayBuffer())
+        writeFileSync(tar, bytes)
+        const restored = await run('--recover-export', tar)
+        expect(readFileSync(join(restored, 'files', document + '.pdf'))).toEqual(Buffer.from(data))
+        expect(readFileSync(join(restored, 'files', document, page + '.rm'))).toEqual(Buffer.from(ink))
+        expect((await Bun.file(join(restored, 'files', document + '.metadata')).json()).parent).toBe(folder)
+        writeFileSync(tar, bytes.subarray(0, bytes.length - 512))
+        await expect(run('--recover-export', tar)).rejects.toThrow()
+        const resource = bytes.indexOf('/objects/')
+        expect(resource).toBeGreaterThan(0)
+        const offset = resource - resource % 512 + 512
+        bytes[offset] = bytes[offset]! ^ 1
+        writeFileSync(tar, bytes)
+        await expect(run('--recover-export', tar)).rejects.toThrow()
+    } finally { await cloud.stop(); rmSync(dir, { recursive: true, force: true }) }
+}, 20000)

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="210" viewBox="0 0 480 210" role="img" aria-labelledby="backup-title" aria-describedby="backup-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<title id="backup-title">Rebuilding from changed blocks</title>
+<desc id="backup-desc">The first backup contains A, B, C and D. Only B changes in the next six hours. Only D changes in the next six. Rebuilding combines A, the new B, C and the new D. PostgreSQL replays its log after this step.</desc>
+<text x="8" y="28" fill="#252c33" text-anchor="start">Seed</text>
+<text x="8" y="74" fill="#252c33" text-anchor="start">6 hours</text>
+<text x="8" y="120" fill="#252c33" text-anchor="start">12 hours</text>
+<text x="8" y="189" fill="#252c33" text-anchor="start">Rebuilt</text>
+<g transform="translate(140 23)" ><path d="M-30 -16h60v32h-60z" stroke="#b6bfc7" fill="none"/><text x="0" y="5" fill="#252c33" text-anchor="middle">A</text></g>
+<g transform="translate(228 23)" ><path d="M-30 -16h60v32h-60z" stroke="#b6bfc7" fill="none"/><text x="0" y="5" fill="#252c33" text-anchor="middle">B</text></g>
+<g transform="translate(316 23)" ><path d="M-30 -16h60v32h-60z" stroke="#b6bfc7" fill="none"/><text x="0" y="5" fill="#252c33" text-anchor="middle">C</text></g>
+<g transform="translate(404 23)" ><path d="M-30 -16h60v32h-60z" stroke="#b6bfc7" fill="none"/><text x="0" y="5" fill="#252c33" text-anchor="middle">D</text></g>
+
+<path d="M140 44V158m-4 -5l4 5 4 -5" stroke="#b6bfc7" fill="none"/>
+<g transform="translate(140 184)" ><path d="M-30 -16h60v32h-60z" stroke="#b6bfc7" fill="none"/><text x="0" y="5" fill="#252c33" text-anchor="middle">A</text></g>
+<g transform="translate(228 69)" ><path d="M-30 -16h60v32h-60z" stroke="#1858d3" fill="none"/><text x="0" y="5" fill="#1858d3" text-anchor="middle">B′</text></g>
+<path d="M228 90V158m-4 -5l4 5 4 -5" stroke="#1858d3" fill="none"/>
+<g transform="translate(228 184)" ><path d="M-30 -16h60v32h-60z" stroke="#1858d3" fill="none"/><text x="0" y="5" fill="#1858d3" text-anchor="middle">B′</text></g>
+
+<path d="M316 44V158m-4 -5l4 5 4 -5" stroke="#b6bfc7" fill="none"/>
+<g transform="translate(316 184)" ><path d="M-30 -16h60v32h-60z" stroke="#b6bfc7" fill="none"/><text x="0" y="5" fill="#252c33" text-anchor="middle">C</text></g>
+<g transform="translate(404 115)" ><path d="M-30 -16h60v32h-60z" stroke="#1858d3" fill="none"/><text x="0" y="5" fill="#1858d3" text-anchor="middle">D′</text></g>
+<path d="M404 136V158m-4 -5l4 5 4 -5" stroke="#1858d3" fill="none"/>
+<g transform="translate(404 184)" ><path d="M-30 -16h60v32h-60z" stroke="#1858d3" fill="none"/><text x="0" y="5" fill="#1858d3" text-anchor="middle">D′</text></g>
+</svg>

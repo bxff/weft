@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="158" viewBox="0 0 480 158" role="img" aria-labelledby="overlay-title" aria-describedby="overlay-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<title id="overlay-title">One rectangle, nine strokes</title>
+<desc id="overlay-desc">The overlay connects an editable rectangle in tldraw to one outline and eight diagonal strokes in a reMarkable page.</desc>
+<g transform="translate(12 43)" fill="none">
+  <rect width="80" height="48" stroke="#252c33"/>
+  <path d="M1 7L7 1M1 23L23 1M1 39L39 1M9 47L55 1M25 47L71 1M41 47L79 9M57 47L79 25M73 47L79 41" stroke="#566270"/>
+  <g fill="white" stroke="#1858d3">
+    <rect x="-3.5" y="-3.5" width="7" height="7"/><rect x="76.5" y="-3.5" width="7" height="7"/>
+    <rect x="-3.5" y="44.5" width="7" height="7"/><rect x="76.5" y="44.5" width="7" height="7"/>
+  </g>
+</g>
+<g fill="none" stroke="#b6bfc7">
+  <path d="M103 67H127M239 67H248Q258 67 258 56V46Q258 35 269 35H282M248 67Q258 67 258 78V88Q258 99 269 99H282"/>
+  <path d="M277 30L282 35L277 40M277 94L282 99L277 104"/>
+  <rect x="127" y="49.5" width="112" height="35" rx="3" stroke="#1858d3"/>
+</g>
+<rect x="294" y="11" width="80" height="48" stroke="#252c33" fill="none"/>
+<path transform="translate(294 75)" d="M1 7L7 1M1 23L23 1M1 39L39 1M9 47L55 1M25 47L71 1M41 47L79 9M57 47L79 25M73 47L79 41" stroke="#566270" fill="none"/>
+<text x="387" y="40" fill="#252c33">outline</text>
+<text x="387" y="104" fill="#252c33">8 lines</text>
+<g fill="#566270" text-anchor="middle">
+  <text x="183" y="72" fill="#1858d3">Shape ID</text>
+  <text x="52" y="148">tldraw</text>
+  <text x="183" y="148">overlay</text>
+  <text x="334" y="148">.rm</text>
+</g>
+</svg>

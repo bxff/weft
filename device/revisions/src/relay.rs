@@ -1,17 +1,34 @@
-//! The companion and Rust integrations follow the same encrypted feed.
-use crate::history::disk::{GROUP, SMALL};
-use crate::{identifier, Action, Changes, Journal, Vault};
+//! The tablet companion and SDK exchange the same signed, encrypted saves.
+use crate::{
+    identifier,
+    log::{self, Have, Inventory, Save},
+    Journal, Vault,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{Client, RequestBuilder, Url};
 use serde::Deserialize;
-use std::{io, sync::Mutex, time::Duration};
+use serde_json::json;
+use std::{
+    collections::BTreeSet,
+    io,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+mod agreement;
+mod checkpoint;
+mod sdk;
+pub use sdk::{Library, Notebook};
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid encrypted notebook")
 }
 
 fn disconnected(e: reqwest::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::ConnectionAborted, e)
+    io::Error::new(io::ErrorKind::ConnectionAborted, e.without_url())
 }
 
 pub mod window;
@@ -62,6 +79,8 @@ pub struct Connection {
     pub from: Option<String>,
     #[serde(skip, default = "http_client")]
     client: io::Result<Client>,
+    #[serde(skip)]
+    generation: Arc<AtomicU32>,
 }
 
 // An explicit null must not turn recovery into a first upload.
@@ -76,23 +95,32 @@ impl Connection {
         let request = feed
             .client
             .put(format!("{}/status", feed.url))
+            .header("x-weft-generation", self.generation.load(Ordering::Acquire))
             .timeout(Duration::from_secs(5))
             .body(sealed);
         feed.request(request, 0).await.map(drop)
     }
 
     /// A restored relay can lack optional covers despite a local receipt.
-    pub async fn missing_covers(&self, scopes: &[String]) -> io::Result<Vec<String>> {
-        let Some(first) = scopes.first() else {
-            return Ok(Vec::new());
-        };
-        let feed = self.connect(first, None)?.feed;
-        let request = feed
+    pub async fn missing_covers(
+        &self,
+        directory: &str,
+        scopes: &[String],
+    ) -> io::Result<Vec<String>> {
+        if scopes.is_empty() {
+            return Ok(vec![]);
+        }
+        let scopes = scopes.iter().collect::<BTreeSet<_>>();
+        if scopes.len() > 48 || scopes.iter().any(|s| !identifier(s, 32)) {
+            return Err(invalid());
+        }
+        let feed = self.connect(directory, None)?.feed;
+        let req = feed
             .client
-            .post(format!("{}?missing-covers", feed.url))
-            .body(serde_json::to_vec(scopes)?);
-        let missing: Vec<String> = serde_json::from_slice(&feed.request(request, 2048).await?)?;
-        if missing.iter().any(|scope| !scopes.contains(scope)) {
+            .post(format!("{}/missing-covers", feed.url))
+            .body(serde_json::to_vec(&scopes)?);
+        let missing: Vec<String> = serde_json::from_slice(&feed.request(req, 2048).await?)?;
+        if missing.iter().any(|s| !scopes.contains(s)) {
             return Err(invalid());
         }
         Ok(missing)
@@ -115,6 +143,7 @@ impl Connection {
         }
         let response = request
             .header("x-device-token", &self.token)
+            .header("x-weft-generation", self.generation.load(Ordering::Acquire))
             .header("x-base-revision", tip)
             .header("x-weft-directory", directory)
             .timeout(Duration::from_secs(10))
@@ -128,56 +157,37 @@ impl Connection {
         Ok(())
     }
 
-    /// An idle check never advances a journal. A reported difference still
-    /// goes through the normal authenticated pull, including after a restore.
-    pub async fn changed(&self, mut reports: &[(String, Vec<String>)]) -> io::Result<Vec<String>> {
+    /// Advisory batch poll. Absence of a receipt is represented by null.
+    pub async fn changed(&self, reports: &[(String, Vec<String>)]) -> io::Result<Vec<String>> {
         let Some((scope, _)) = reports.first() else {
-            return Ok(Vec::new());
+            return Ok(vec![]);
         };
-        let mut unique = std::collections::HashSet::new();
-        if reports.iter().any(|(id, tips)| {
-            !identifier(id, 32) || !unique.insert(id) || tips.iter().any(|tip| !identifier(tip, 64))
-        }) {
-            return Err(invalid());
-        }
         let feed = self.connect(scope, None)?.feed;
-        let url = format!("{}/api/encrypted/changes", self.relay.trim_end_matches('/'));
+        let url = format!("{}/api/encrypted/v3/changes", origin(&self.relay)?);
+        let mut unique = BTreeSet::new();
         let mut changed = Vec::new();
-        while !reports.is_empty() {
-            let mut size = 2;
-            let count = reports
-                .iter()
-                .take(512)
-                .take_while(|(_, tips)| {
-                    size += 41 + 67 * tips.len();
-                    size <= 1 << 20
-                })
-                .count();
-            // An unusually wide frontier may only fit in an individual pull.
-            if count == 0 {
-                changed.push(reports[0].0.clone());
-                reports = &reports[1..];
-                continue;
-            }
-            let (batch, tail) = reports.split_at(count);
-            let request = feed.client.post(&url).body(serde_json::to_vec(batch)?);
-            let rows: Vec<String> = match feed.request(request, 32 << 10).await {
-                Ok(body) => serde_json::from_slice(&body)?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    changed.extend(reports.iter().map(|row| row.0.clone()));
-                    break;
+        for chunk in reports.chunks(512) {
+            let mut sent = BTreeSet::new();
+            let mut batch = Vec::new();
+            for (id, tags) in chunk {
+                if !identifier(id, 32)
+                    || !unique.insert(id)
+                    || tags.len() > 1
+                    || tags.iter().any(|t| !identifier(t, 64))
+                {
+                    return Err(invalid());
                 }
-                Err(e) => return Err(e),
-            };
-            // The server returns a subsequence, never another library.
-            let mut sent = batch.iter();
-            for id in rows {
-                if !sent.any(|row| row.0 == id) {
+                sent.insert(id);
+                batch.push((id, tags.first()));
+            }
+            let req = feed.client.post(&url).body(serde_json::to_vec(&batch)?);
+            let ids: Vec<String> = serde_json::from_slice(&feed.request(req, 32 << 10).await?)?;
+            for id in ids {
+                if !sent.remove(&id) {
                     return Err(invalid());
                 }
                 changed.push(id);
             }
-            reports = tail;
         }
         Ok(changed)
     }
@@ -197,13 +207,13 @@ impl Connection {
         let client = self.client.as_ref().map_err(|_| invalid())?.clone();
         let auth = Auth::Device(self.token.clone());
         Ok(Relay {
-            feed: Feed::new(&self.relay, library, auth, client)?,
+            feed: Feed::new(&self.relay, library, auth, client, self.generation.clone())?,
             writer: self.replica.clone(),
             window_enabled: false,
             stock: None,
-            initial: from.is_none(),
+            checkpoint: Default::default(),
+            agreement: Default::default(),
             from,
-            sent: 0,
         })
     }
 }
@@ -213,11 +223,12 @@ pub struct Relay {
     window_enabled: bool,
     pub writer: String,
     stock: Option<[String; 2]>,
+    checkpoint: checkpoint::Progress,
+    agreement: agreement::Scan,
     pub from: Option<String>,
-    sent: usize,
-    initial: bool,
 }
 
+#[derive(Clone)]
 enum Auth {
     Device(String),
     Api(String),
@@ -228,7 +239,24 @@ struct Feed {
     url: String,
     auth: Auth,
     live: String,
+    generation: Arc<AtomicU32>,
     directory: Option<Box<dyn Fn() -> io::Result<String> + Send + Sync>>,
+}
+
+struct InventoryFlags {
+    window: bool,
+    import_retired: bool,
+}
+
+impl InventoryFlags {
+    fn read(headers: &reqwest::header::HeaderMap) -> Self {
+        let mut values = headers.get_all("x-weft-legacy-import").iter();
+        Self {
+            window: headers.get("x-weft-window").is_some_and(|v| v == "1"),
+            import_retired: values.next().is_some_and(|v| v == "retired")
+                && values.next().is_none(),
+        }
+    }
 }
 
 // The companion shares its journal with the file watcher. SDK callers
@@ -243,7 +271,10 @@ impl Storage<'_> {
         match self {
             Self::Local(log) => f(log),
             Self::Tablet(log) => {
-                let work = || f(&mut log.lock().unwrap());
+                let work = || {
+                    let mut guard = log.lock().map_err(|_| invalid())?;
+                    f(&mut guard)
+                };
                 if tokio::runtime::Handle::current().runtime_flavor()
                     == tokio::runtime::RuntimeFlavor::MultiThread
                 {
@@ -254,89 +285,6 @@ impl Storage<'_> {
             }
         }
     }
-}
-
-#[derive(Deserialize)]
-struct Row<T = Option<String>> {
-    id: String,
-    branch: String,
-    parent: String,
-    packet: T,
-}
-
-fn inline(body: &str) -> io::Result<Vec<u8>> {
-    let mut data = vec![0; SMALL];
-    let len = STANDARD
-        .decode_slice(body, &mut data)
-        .map_err(|_| invalid())?;
-    data.truncate(len);
-    Ok(data)
-}
-
-#[derive(serde::Serialize)]
-struct Upload(String, String, String, String, String);
-
-impl Row<Vec<u8>> {
-    fn local(log: &Journal, id: &str) -> io::Result<Self> {
-        let (branch, parent) = log.route(id).ok_or_else(invalid)?;
-        Ok(Self {
-            id: id.into(),
-            branch: branch.into(),
-            parent: parent.into(),
-            packet: log.packet(id)?,
-        })
-    }
-
-    fn upload(&self, scope: &str) -> Upload {
-        Upload(
-            scope.into(),
-            self.branch.clone(),
-            self.parent.clone(),
-            self.id.clone(),
-            STANDARD.encode(&self.packet),
-        )
-    }
-}
-
-/// A validated prefix and, if the writer advanced, its proposed merge.
-/// The next scan can discard either without changing the journal.
-pub struct FirstSave {
-    through: usize,
-    proposal: Option<Row<Vec<u8>>>,
-}
-
-impl FirstSave {
-    pub fn prepare(log: &Journal, book: &crate::directory::Book, writer: &str) -> io::Result<Self> {
-        // Include the writer's first receipt even if it has no edits.
-        // A backup taken as soon as the book appears must cover it too.
-        let last = log.ids().position(|id| id == writer).ok_or_else(invalid)?;
-        let proposal = match log.prepare_merge(writer)? {
-            Some((parent, packet)) if parent == book.revision => Some(Row {
-                id: Vault::id(&packet),
-                branch: book.library.clone(),
-                parent,
-                packet,
-            }),
-            Some(_) => return Err(invalid()),
-            None => None,
-        };
-        Ok(Self {
-            through: last + 1,
-            proposal,
-        })
-    }
-
-    pub fn indexed(&self) -> Option<String> {
-        self.proposal.as_ref().map(|row| row.id.clone())
-    }
-}
-
-/// First saves and the directory row that makes them reachable commit
-/// together. Large packets wait in temporary relay storage until then.
-#[derive(Default)]
-pub struct Registration {
-    rows: Vec<Upload>,
-    staged_bytes: usize,
 }
 
 /// Validate a relay origin before preparing local keys or making requests.
@@ -357,98 +305,30 @@ impl Feed {
         if !api.strip_prefix("chs_").is_some_and(|v| identifier(v, 64)) {
             return Err(invalid());
         }
-        Self::new(relay, library, Auth::Api(api.into()), http_client()?)
+        Self::new(
+            relay,
+            library,
+            Auth::Api(api.into()),
+            http_client()?,
+            Arc::default(),
+        )
     }
 
-    async fn push(
-        &self,
-        mut disk: Storage<'_>,
-        range: std::ops::Range<usize>,
-        writers: &[&str],
-        mut initial: bool,
-    ) -> io::Result<bool> {
-        let mut rows = Vec::new();
-        let mut parts: Vec<Upload> = Vec::new();
-        for slot in range {
-            let pending = disk.with(|log| {
-                let id = &log.ids()[slot];
-                let (branch, _) = log.route(id).ok_or_else(invalid)?;
-                // Only the originating tablet can have unsent live revisions
-                // before its first fork. Never republish a missing peer entry.
-                initial &= branch == self.live;
-                if log.history().is_confirmed(id) {
-                    return Ok(None);
-                }
-                if !writers.contains(&branch) && !initial {
-                    return Err(invalid());
-                }
-                Ok(Some((Row::local(log, id)?, log.is_part(id))))
-            })?;
-            let Some((row, part)) = pending else { continue };
-            // One capture is a contiguous chain of Parts and its final Edit.
-            // A refused suffix must never leave a charged, unusable prefix.
-            if part || !parts.is_empty() {
-                if let Some(last) = parts.last() {
-                    if last.1 != row.branch || last.3 != row.parent {
-                        return Err(invalid());
-                    }
-                } else {
-                    self.flush(&mut rows).await?;
-                }
-                parts.push(self.stage(&self.live, row, SMALL, None).await?);
-                if !part {
-                    self.commit(&parts, None).await?;
-                    parts.clear();
-                }
-            } else if row.packet.len() <= SMALL {
-                rows.push(row);
-                if rows.len() == 128 {
-                    self.flush(&mut rows).await?;
-                }
-            } else {
-                self.flush(&mut rows).await?;
-                self.put(&row.id, &row.branch, &row.parent, row.packet)
-                    .await?;
-            }
-        }
-        if !parts.is_empty() {
-            return Err(invalid());
-        }
-        self.flush(&mut rows).await?;
-        Ok(initial)
-    }
-
-    async fn commit(&self, rows: &[Upload], directory: Option<&str>) -> io::Result<()> {
-        let url = format!("{}commit", self.url.strip_suffix(&self.live).unwrap());
-        let request = self.client.post(url).body(serde_json::to_vec(rows)?);
-        let ids: Vec<String> =
-            serde_json::from_slice(&self.write(request, 67 * rows.len() + 1, directory).await?)?;
-        if !ids.iter().eq(rows.iter().map(|r| &r.3)) {
-            return Err(invalid());
-        }
-        Ok(())
-    }
-
-    async fn flush(&self, rows: &mut Vec<Row<Vec<u8>>>) -> io::Result<()> {
-        if rows.len() == 1 {
-            let row = rows.pop().unwrap();
-            self.put(&row.id, &row.branch, &row.parent, row.packet)
-                .await?;
-        } else if !rows.is_empty() {
-            let body: Vec<_> = rows.drain(..).map(|r| r.upload(&self.live)).collect();
-            self.commit(&body, None).await?;
-        }
-        Ok(())
-    }
-
-    fn new(relay: &str, library: &str, auth: Auth, client: Client) -> io::Result<Self> {
+    fn new(
+        relay: &str,
+        library: &str,
+        auth: Auth,
+        client: Client,
+        generation: Arc<AtomicU32>,
+    ) -> io::Result<Self> {
         let origin = origin(relay)?;
         if !identifier(library, 32) {
             return Err(invalid());
         }
         Ok(Self {
             client,
-            url: format!("{origin}/api/encrypted/{library}"),
+            url: format!("{origin}/api/encrypted/v3/{library}"),
+            generation,
             auth,
             live: library.into(),
             directory: None,
@@ -484,7 +364,12 @@ impl Feed {
         Ok(bytes)
     }
 
-    async fn response(&self, request: RequestBuilder, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+    async fn response(
+        &self,
+        request: RequestBuilder,
+        limit: usize,
+    ) -> io::Result<(Vec<u8>, InventoryFlags)> {
+        let request = request.header("accept", "application/json");
         let request = match &self.auth {
             Auth::Device(token) => request.header("x-device-token", token),
             Auth::Api(key) => request.bearer_auth(key),
@@ -521,10 +406,22 @@ impl Feed {
                     }
                 }
             }
+            if response.status() == 409 {
+                let bytes = Self::body(&mut response, 4096).await?;
+                if serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .is_ok_and(|v| v["error"] == "reconnect-required")
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Reconnect this device to continue encrypted sync",
+                    ));
+                }
+            }
             let kind = match response.status().as_u16() {
                 401 | 403 => io::ErrorKind::PermissionDenied,
                 404 => io::ErrorKind::NotFound,
-                409 => io::ErrorKind::AlreadyExists,
+                409 | 412 => io::ErrorKind::AlreadyExists,
+                426 => io::ErrorKind::Unsupported,
                 429 => io::ErrorKind::WouldBlock,
                 500 | 502..=504 => io::ErrorKind::ConnectionAborted,
                 _ => io::ErrorKind::Other,
@@ -532,158 +429,497 @@ impl Feed {
             return Err(io::Error::new(kind, response.status().to_string()));
         }
         let bytes = Self::body(&mut response, limit).await?;
-        let window = response
-            .headers()
-            .get("x-weft-window")
-            .is_some_and(|v| v == "1");
-        Ok((bytes, window))
+        Ok((bytes, InventoryFlags::read(response.headers())))
     }
 
-    async fn put(&self, id: &str, branch: &str, parent: &str, bytes: Vec<u8>) -> io::Result<()> {
-        let request = self
-            .client
-            .put(format!("{}/{id}?branch={branch}", self.url))
-            .header("x-base-revision", parent)
-            .body(bytes);
-        self.receipt(request, id, None).await
-    }
-
-    async fn receipt(
-        &self,
-        request: RequestBuilder,
-        id: &str,
-        head: Option<&str>,
-    ) -> io::Result<()> {
-        let receipt: serde_json::Value =
-            serde_json::from_slice(&self.write(request, 1024, head).await?)?;
-        if receipt["id"] != id {
+    async fn inventory(&self) -> io::Result<(Inventory, InventoryFlags)> {
+        let request = self.client.get(format!("{}/inventory", self.url));
+        let (raw, flags) = self.response(request, 4 << 20).await?;
+        let inv: Inventory = serde_json::from_slice(&raw)?;
+        if inv.version != 3 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if inv.have.len() > 4096
+            || inv.have.iter().any(|h| h.ranges.len() > 4096)
+            || inv.have.iter().map(|h| h.ranges.len()).sum::<usize>() > 32768
+            || !identifier(&inv.tag, 64)
+            || inv.checkpoints.len() > 4096
+            || inv.checkpoints.iter().any(|id| !identifier(id, 64))
+            || inv.generation < self.generation.load(Ordering::Acquire)
+        {
             return Err(invalid());
         }
-        Ok(())
+        log::missing(&inv.have, &[]).map_err(io::Error::other)?;
+        self.generation.fetch_max(inv.generation, Ordering::Release);
+        Ok((inv, flags))
     }
 
-    async fn stage(
+    async fn page<T: serde::de::DeserializeOwned>(
         &self,
-        scope: &str,
-        mut row: Row<Vec<u8>>,
-        inline: usize,
-        head: Option<&str>,
-    ) -> io::Result<Upload> {
-        if row.packet.len() > inline {
-            let base = self.url.strip_suffix(&self.live).unwrap();
-            let request = self
-                .client
-                .put(format!("{base}{scope}/{}?stage=1", row.id))
-                .header("x-base-revision", &row.parent)
-                .body(std::mem::take(&mut row.packet));
-            self.receipt(request, &row.id, head).await?;
+        mut want: Vec<Have>,
+        headers: bool,
+    ) -> io::Result<(Vec<Have>, Vec<T>, bool)> {
+        #[derive(Deserialize)]
+        struct Page<T> {
+            saves: Vec<T>,
+            more: bool,
         }
-        Ok(row.upload(scope))
+        want.truncate(1024);
+        let mut remaining = 4096;
+        for row in &mut want {
+            row.ranges.truncate(remaining);
+            remaining -= row.ranges.len();
+        }
+        want.retain(|h| !h.ranges.is_empty());
+        let req = self
+            .client
+            .post(format!("{}/read", self.url))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({"want":want,"headers":headers}))?);
+        let Page { saves, more } = serde_json::from_slice(&self.request(req, 8 << 20).await?)?;
+        if saves.is_empty() || saves.len() > 500 {
+            return Err(invalid());
+        }
+        Ok((want, saves, more))
     }
 
-    async fn pull(&self, mut disk: Storage<'_>, writers: &[&str]) -> io::Result<bool> {
-        loop {
-            let have = disk.with(|log| Ok(serde_json::to_vec(&log.history().frontier())?))?;
-            let request = self
-                .client
-                .post(&self.url)
-                .query(&[("inline", "1"), ("batch", "1")])
-                .body(have);
-            let (body, window) = self.response(request, 768 << 10).await?;
-            let rows: Vec<Row> = serde_json::from_slice(&body)?;
-            let count = rows.len();
-            if count > 128 {
-                return Err(invalid());
-            }
-            if count > 0 {
-                let result = self.receive(&mut disk, writers, rows).await;
-                // Keep the verified prefix even if a later download failed.
-                let _ = disk.with(|log| log.save_frontier());
-                result?;
-            }
-            if count < 128 {
-                return Ok(window);
-            }
-        }
-    }
-
-    async fn receive(
+    // Compare at most one physical pack at a time after a fingerprint
+    // mismatch. Headers identify the disputed position only. A complete
+    // signed packet is required before the journal isolates evidence.
+    async fn inspect_mismatch(
         &self,
         disk: &mut Storage<'_>,
-        writers: &[&str],
-        rows: Vec<Row>,
+        inventory: &Inventory,
     ) -> io::Result<()> {
-        let mut rows = rows.as_slice();
-        while let Some((row, rest)) = rows.split_first() {
-            if let Some(group) = rows.first_chunk::<GROUP>() {
-                if disk.with(|log| {
-                    if !log.ids().len().is_multiple_of(GROUP) {
-                        return Ok(false);
+        #[derive(Deserialize)]
+        struct Locator {
+            writer: String,
+            seq: u64,
+            commitment: String,
+        }
+        let mut want = inventory.have.clone();
+        while !want.is_empty() {
+            let (batch, rows, _) = self.page::<Locator>(want.clone(), true).await?;
+            let mut arrived = Vec::new();
+            let dispute = disk.with(|journal| {
+                for row in rows {
+                    if !log::includes(&batch, &row.writer, row.seq)
+                        || log::includes(&arrived, &row.writer, row.seq)
+                    {
+                        return Err(invalid());
                     }
-                    let mut data = [const { Vec::new() }; GROUP];
-                    for (row, bytes) in group.iter().zip(&mut data) {
-                        if log.history().contains(&row.id)
-                            || writers.contains(&row.branch.as_str())
-                            || (row.parent == "new" && row.branch != self.live)
-                        {
-                            return Ok(false);
-                        }
-                        let Some(Ok(body)) = row.packet.as_deref().map(inline) else {
-                            return Ok(false);
-                        };
-                        *bytes = body;
+                    if journal.log().signed_position(&row.commitment)
+                        != Some((row.writer.as_str(), row.seq))
+                    {
+                        return Ok(Some(Have {
+                            writer: row.writer,
+                            ranges: vec![(row.seq, row.seq)],
+                        }));
                     }
-                    log.receive_group(std::array::from_fn(|i| {
-                        let r = &group[i];
-                        (
-                            r.branch.as_str(),
-                            r.parent.as_str(),
-                            r.id.as_str(),
-                            data[i].as_slice(),
-                        )
-                    }))
-                })? {
-                    rows = &rows[GROUP..];
-                    continue;
+                    log::observe(&mut arrived, &row.writer, row.seq)
                 }
+                Ok(None)
+            })?;
+            if let Some(slot) = dispute {
+                self.fetch(vec![slot], inventory.generation, disk).await?;
+                break;
             }
-            let Row {
-                id,
-                branch,
-                parent,
-                packet,
-            } = row;
-            rows = rest;
-            if !identifier(id, 64) || (parent == "new" && branch != &self.live) {
+            want = log::missing(&want, &arrived).map_err(io::Error::other)?;
+        }
+        Err(invalid())
+    }
+
+    /// An answer cannot count toward receipt unless every addressed save
+    /// really was wanted.
+    async fn fetch(
+        &self,
+        want: Vec<Have>,
+        generation: u32,
+        disk: &mut Storage<'_>,
+    ) -> io::Result<Vec<Have>> {
+        let (want, saves, more) = self.page::<Save>(want, false).await?;
+        if saves
+            .windows(2)
+            .any(|p| (&p[0].writer, p[0].seq) >= (&p[1].writer, p[1].seq))
+        {
+            return Err(invalid());
+        }
+        let mut arrived = Vec::<Have>::new();
+        for save in &saves {
+            if save.generation > generation || !log::includes(&want, &save.writer, save.seq) {
                 return Err(invalid());
             }
-            let known = disk.with(|log| match log.route(id) {
-                Some(pair) if pair != (branch.as_str(), parent.as_str()) => Err(invalid()),
-                entry => Ok(entry.is_some()),
-            })?;
-            if !known || packet.is_some() {
-                if !known && writers.contains(&branch.as_str()) {
-                    return Err(invalid());
-                }
-                let bytes = match packet {
-                    Some(body) => inline(body)?,
-                    None => {
-                        self.request(self.client.get(format!("{}/{id}", self.url)), 32 << 20)
-                            .await?
-                    }
+            // Authenticate the bounded object list before following any reference.
+            save.verify_route(&self.live).map_err(io::Error::other)?;
+            log::observe(&mut arrived, &save.writer, save.seq);
+            let mut remaining = log::MAX_OBJECT_BYTES;
+            for id in &save.objects {
+                let local = disk.with(|j| match j.object(id) {
+                    Ok(bytes) => Ok(Some(bytes.len())),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(e),
+                })?;
+                let size = if let Some(n) = local {
+                    n
+                } else {
+                    let req = self.client.get(format!("{}/objects/{id}", self.url));
+                    let bytes = self.request(req, remaining.min(4 << 20)).await?;
+                    disk.with(|j| j.stage(id, &bytes))?;
+                    bytes.len()
                 };
-                disk.with(|log| log.receive(id, &bytes, branch, parent))?;
-            } else {
-                disk.with(|log| log.received_locally(id))?;
+                remaining = remaining.checked_sub(size).ok_or_else(invalid)?;
             }
         }
+        if !more
+            && !log::missing(&want, &arrived)
+                .map_err(io::Error::other)?
+                .is_empty()
+        {
+            return Err(invalid());
+        }
+        disk.with(|j| j.receive_page(&saves))?;
+        Ok(arrived)
+    }
+
+    async fn pull(&self, disk: &mut Storage<'_>) -> io::Result<(Inventory, InventoryFlags)> {
+        let (inventory, flags) = self.inventory().await?;
+        let mut want = disk.with(|j| {
+            if j.log().scope() != self.live {
+                return Err(invalid());
+            }
+            // Rotation and parallel legacy conversion can change encrypted
+            // bytes under the same signed commitment. The tablet's proof of
+            // custody must hash the actual active representation.
+            if j.refresh_packages(inventory.generation) {
+                return Ok(inventory.have.clone());
+            }
+            log::missing(&inventory.have, &j.log().have()).map_err(io::Error::other)
+        })?;
+        while !want.is_empty() {
+            let arrived = self.fetch(want.clone(), inventory.generation, disk).await?;
+            want = log::missing(&want, &arrived).map_err(io::Error::other)?;
+        }
+        let verified = disk.with(|j| {
+            if !log::missing(j.receipt(), &inventory.have)
+                .map_err(io::Error::other)?
+                .is_empty()
+            {
+                // Do not forget older evidence. The upload pass can refill
+                // missing ranges, including ranges previously acknowledged.
+                if j.log()
+                    .fingerprint(&inventory.have)
+                    .map_err(io::Error::other)?
+                    != inventory.tag
+                {
+                    return Err(invalid());
+                }
+                return j.rewind();
+            }
+            j.confirm(&inventory)
+        });
+        if let Err(error) = verified {
+            if disk.with(|j| {
+                j.check_root()?;
+                Ok(j.log()
+                    .fingerprint(&inventory.have)
+                    .map_err(io::Error::other)?
+                    != inventory.tag)
+            })? {
+                self.inspect_mismatch(disk, &inventory).await?;
+            }
+            return Err(error);
+        }
+        Ok((inventory, flags))
+    }
+
+    /// A recovery pin can be an original v2 address. Convert only the
+    /// authenticated originals for this stream, never an unconfirmed local
+    /// suffix from the SDK cache. Publication is idempotent across clients.
+    async fn recover(
+        &self,
+        disk: &mut Storage<'_>,
+        pin: Option<&str>,
+    ) -> io::Result<(Inventory, InventoryFlags)> {
+        let verified = if let Some(vault) = disk.with(|j| Ok(j.proposed()))? {
+            let archive = self
+                .originals(&vault)
+                .await?
+                .ok_or(io::ErrorKind::WouldBlock)?;
+            disk.with(|j| j.verify_rotation(&archive))?;
+            Some(archive)
+        } else {
+            None
+        };
+        let (mut current, mut flags) = self.pull(disk).await?;
+        if !disk.with(|j| j.check_import(pin, flags.import_retired))? {
+            return Ok((current, flags));
+        }
+        let vault = disk.with(|j| Ok(j.log().vault().clone()))?;
+        let importer = match verified {
+            Some(archive) => Some(archive),
+            None => self.originals(&vault).await?,
+        };
+        let Some(importer) = importer else {
+            disk.with(|j| {
+                if j.archive_pending() || pin.is_some_and(|id| j.is_confirmed(id)) {
+                    j.migrated()
+                } else {
+                    Ok(())
+                }
+            })?;
+            return Ok((current, flags));
+        };
+        if let Some(pin) = pin {
+            if !disk.with(|j| Ok(j.contains(pin)))?
+                && !crate::legacy::disk::includes(&importer, pin)
+            {
+                return Err(invalid());
+            }
+        }
+        let scratch = tempfile::tempdir()?;
+        let mut old = Journal::open(scratch.path(), vault)?;
+        let mut empty = old.inventory();
+        empty.generation = current.generation;
+        old.confirm(&empty)?;
+        old.import_history(importer, vec![])?;
+        let migration = old.inventory();
+        let wanted = log::missing(&migration.have, &current.have).map_err(io::Error::other)?;
+        if !wanted.is_empty() {
+            let result = self
+                .push(&mut Storage::Local(&mut old), &current, &wanted)
+                .await;
+            if let Err(e) = result {
+                if e.kind() != io::ErrorKind::ConnectionAborted {
+                    return Err(e);
+                }
+            }
+            (current, flags) = self.pull(disk).await?;
+        }
+        disk.with(|j| {
+            if !log::missing(&migration.have, j.receipt())
+                .map_err(io::Error::other)?
+                .is_empty()
+                || j.log()
+                    .fingerprint(&migration.have)
+                    .map_err(io::Error::other)?
+                    != migration.tag
+            {
+                return Err(invalid());
+            }
+            j.migrated()
+        })?;
+        Ok((current, flags))
+    }
+
+    async fn originals(&self, vault: &Vault) -> io::Result<Option<crate::legacy::Importer>> {
+        #[derive(Deserialize)]
+        struct Row {
+            library: String,
+            seq: u64,
+            branch: String,
+            parent: String,
+            id: String,
+            bytes: String,
+        }
+        #[derive(Deserialize)]
+        struct Page {
+            rows: Vec<Row>,
+            next: Option<String>,
+        }
+        let mut importer = None;
+        let url = format!(
+            "{}/import",
+            self.url.rsplit_once('/').ok_or_else(invalid)?.0
+        );
+        let mut cursor: Option<String> = None;
+        let mut seq = 0;
+        loop {
+            let mut req = self.client.get(&url).query(&[("library", &self.live)]);
+            if let Some(after) = &cursor {
+                req = req.query(&[("after", after)]);
+            }
+            let Page { rows, next } = serde_json::from_slice(&self.request(req, 44 << 20).await?)?;
+            if rows.len() > 64 {
+                return Err(invalid());
+            }
+            let mut last = None;
+            for row in rows {
+                if row.library != self.live || row.seq > 9007199254740991 || row.seq <= seq {
+                    return Err(invalid());
+                }
+                seq = row.seq;
+                last = Some(format!("{}.{seq}", row.library));
+                let bytes = STANDARD.decode(row.bytes).map_err(|_| invalid())?;
+                importer
+                    .get_or_insert_with(|| crate::legacy::Importer::new(vault.clone()))
+                    .ingest_routed(&row.id, &bytes, &row.branch, &row.parent, true)
+                    .map_err(io::Error::other)?;
+            }
+            if next.is_none() {
+                break;
+            }
+            if next != last {
+                return Err(invalid());
+            }
+            cursor = next;
+        }
+        Ok(importer)
+    }
+
+    async fn stage_object(&self, id: &str, bytes: Vec<u8>, generation: u32) -> io::Result<()> {
+        let req = self
+            .client
+            .put(format!("{}/objects/{id}", self.url))
+            .header("content-type", "application/octet-stream")
+            .header("x-weft-generation", generation)
+            .body(bytes);
+        self.write(req, 1024, None).await?;
         Ok(())
+    }
+
+    async fn append(&self, saves: &mut Vec<Save>) -> io::Result<()> {
+        #[derive(serde::Serialize)]
+        struct Append<'a> {
+            saves: &'a [Save],
+        }
+        #[derive(Deserialize)]
+        struct Reply {
+            ok: bool,
+        }
+        let body = serde_json::to_vec(&Append { saves })?;
+        if body.len() > 8 << 20 {
+            return Err(invalid());
+        }
+        let req = self
+            .client
+            .post(format!("{}/append", self.url))
+            .header("content-type", "application/json")
+            .body(body);
+        let response: Reply = serde_json::from_slice(&self.write(req, 1024, None).await?)?;
+        if !response.ok {
+            return Err(invalid());
+        }
+        saves.clear();
+        Ok(())
+    }
+
+    async fn push(
+        &self,
+        disk: &mut Storage<'_>,
+        inventory: &Inventory,
+        want: &[Have],
+    ) -> io::Result<()> {
+        let ids = disk.with(|j| Ok(j.ordered(want)))?;
+        let mut batch = vec![];
+        let mut size = 16;
+        let mut staged = BTreeSet::new();
+        for id in ids {
+            let save = disk.with(|j| j.upload(&id, inventory.generation))?;
+            let n = serde_json::to_vec(&save)?.len() + 1;
+            if !batch.is_empty() && (size + n > 8 << 20 || batch.len() == 500) {
+                self.append(&mut batch).await?;
+                size = 16;
+            }
+            for object in &save.objects {
+                if !staged.insert(object.clone()) {
+                    continue;
+                }
+                let bytes = disk.with(|j| j.object(object))?;
+                self.stage_object(object, bytes, inventory.generation)
+                    .await?;
+            }
+            size += n;
+            batch.push(save);
+        }
+        if !batch.is_empty() {
+            self.append(&mut batch).await?
+        }
+        Ok(())
+    }
+
+    /// Pin the outgoing inventory before the first upload. A pen capture
+    /// during HTTP remains queued for the next pass.
+    async fn sync(&self, mut disk: Storage<'_>, limit: Option<Vec<Have>>) -> io::Result<bool> {
+        let (inventory, flags) = if disk.with(|j| Ok(j.archive_pending()))? {
+            self.recover(&mut disk, None).await?
+        } else {
+            self.pull(&mut disk).await?
+        };
+        let selected = match limit {
+            Some(have) => have,
+            None => disk.with(|j| Ok(j.log().have()))?,
+        };
+        let wanted = log::missing(&selected, &inventory.have).map_err(io::Error::other)?;
+        if wanted.is_empty() {
+            return Ok(flags.window);
+        }
+        let result = self.push(&mut disk, &inventory, &wanted).await;
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() != io::ErrorKind::ConnectionAborted)
+        {
+            return result.map(|_| flags.window);
+        }
+        let (after, flags) = self.pull(&mut disk).await?;
+        if !log::missing(&selected, &after.have)
+            .map_err(io::Error::other)?
+            .is_empty()
+        {
+            return Err(result.err().unwrap_or_else(invalid));
+        }
+        Ok(flags.window)
+    }
+}
+
+/// Freeze the verified initial tablet inventory. A later capture belongs
+/// to the next ordinary exchange, even if it lands during registration.
+pub struct FirstSave {
+    anchor: String,
+    indexed: Option<String>,
+    have: Vec<Have>,
+}
+
+impl FirstSave {
+    pub fn prepare(log: &Journal, book: &crate::directory::Book, tip: &str) -> io::Result<Self> {
+        log.require_agreement()?;
+        if log.log().scope() != book.library
+            || log.initial() != Some(&book.revision)
+            || log.read(tip, "metadata")? != log.read("", "metadata")?
+        {
+            return Err(invalid());
+        }
+        let indexed = log
+            .latest_save("metadata")
+            .filter(|id| *id != book.revision);
+        Ok(Self {
+            anchor: book.revision.clone(),
+            indexed,
+            have: log.log().have(),
+        })
+    }
+    pub fn indexed(&self) -> Option<String> {
+        self.indexed.clone()
+    }
+}
+
+#[derive(Default)]
+pub struct Registration {
+    scopes: BTreeSet<String>,
+}
+
+pub struct PreparedSave {
+    id: String,
+    parent: String,
+    children: BTreeSet<String>,
+}
+
+impl PreparedSave {
+    pub fn id(&self) -> &str {
+        &self.id
     }
 }
 
 impl Relay {
-    /// Bind child commits to the directory snapshot that admitted them.
-    /// Reads, directory writes and standalone notebooks have no precondition.
     pub fn guard_writes(
         &mut self,
         directory: impl Fn() -> io::Result<String> + Send + Sync + 'static,
@@ -691,8 +927,6 @@ impl Relay {
         self.feed.directory = Some(Box::new(directory));
     }
 
-    /// A tablet shares the encrypted journal between its editor and optional
-    /// reMarkable Cloud copy. Keep the existing editor ID on upgrade.
     pub fn select_book(&mut self) {
         if self.stock.is_none() {
             let stock = Self::book_writer(&self.writer, &self.feed.live, true);
@@ -701,139 +935,93 @@ impl Relay {
         }
     }
 
+    // These are local copy names retained across upgrades. The network
+    // writer identity is a distinct per-installation Ed25519 public key.
     pub fn book_writer(replica: &str, library: &str, stock: bool) -> String {
         let domain = if stock { "stock" } else { "writer" };
         Vault::id(format!("{domain}/1/{replica}/{library}").as_bytes())[..32].into()
     }
-
-    // A stock conflict has two independent inputs, even when both arrive
-    // in a single batch. Reuse this branch for later conflicts in this book.
     pub fn sibling_writer(stock: &str) -> String {
         Vault::id(format!("sibling/1/{stock}").as_bytes())[..32].into()
     }
 
-    fn writers(&self) -> Vec<&str> {
-        std::iter::once(self.writer.as_str())
-            .chain(self.stock.iter().flatten().map(String::as_str))
-            .collect()
-    }
-
-    fn check_writers(&self, log: &Journal) -> io::Result<()> {
-        let h = log.history();
-        if !h.accepts_writer(&self.writer, false)
+    pub fn ready(&self, log: &Journal) -> bool {
+        log.attached(&self.writer).is_some()
             || self
                 .stock
                 .iter()
                 .flatten()
-                .any(|s| !h.accepts_writer(s, true))
-        {
+                .any(|w| log.attached(w).is_some())
+    }
+
+    pub fn pending(&self, log: &Journal, _held: &[String]) -> bool {
+        self.ready(log) && !log.fully_confirmed()
+    }
+
+    pub async fn exchange(&mut self, disk: &Mutex<Journal>) -> io::Result<Vec<String>> {
+        self.window_enabled = self.feed.sync(Storage::Tablet(disk), None).await?;
+        Ok(disk
+            .lock()
+            .map_err(|_| invalid())?
+            .pending_keys()
+            .into_iter()
+            .collect())
+    }
+
+    pub async fn pull_pinned(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
+        let mut storage = Storage::Tablet(disk);
+        self.window_enabled = self.feed.recover(&mut storage, Some(pin)).await?.1.window;
+        if !storage.with(|j| Ok(j.is_confirmed(pin)))? {
             return Err(invalid());
         }
         Ok(())
-    }
-
-    pub fn ready(&self, log: &Journal) -> bool {
-        self.writers()
-            .iter()
-            .any(|w| log.history().head(w).is_some())
-    }
-
-    async fn pull(&self, disk: &Mutex<Journal>) -> io::Result<bool> {
-        self.feed.pull(Storage::Tablet(disk), &self.writers()).await
-    }
-
-    // A reply can disappear after commit. Pull the exact ID before retrying,
-    // just as we do on success. A definite refusal still goes to the caller.
-    async fn confirm<T>(
-        &self,
-        disk: &Mutex<Journal>,
-        ids: &[String],
-        result: io::Result<T>,
-    ) -> io::Result<Option<T>> {
-        if result
-            .as_ref()
-            .is_err_and(|e| e.kind() != io::ErrorKind::ConnectionAborted)
-        {
-            return result.map(Some);
-        }
-        let confirmed = || {
-            let log = disk.lock().unwrap();
-            ids.iter().all(|id| log.history().is_confirmed(id))
-        };
-        if !confirmed() {
-            self.pull(disk).await?;
-            if !confirmed() {
-                return Err(result.err().unwrap_or_else(invalid));
-            }
-        }
-        Ok(result.ok())
-    }
-
-    /// Open the journal with the updated credential before calling this.
-    /// A clean writer only needs to download the new receipts. With offline
-    /// edits, return a verified sibling to install in one directory exchange.
-    /// Dropping it leaves the original journal and writer unchanged.
-    pub async fn refresh_key(&self, log: &mut Journal) -> io::Result<Option<tempfile::TempDir>> {
-        self.check_writers(log)?;
-        let pin = self.from.as_deref().ok_or_else(invalid)?;
-        if !log.history().on_branch(&self.feed.live, pin) {
-            return Err(invalid());
-        }
-        if !log.awaiting_key() {
-            return log
-                .history()
-                .live_contains(&self.feed.live, pin)
-                .then_some(None)
-                .ok_or_else(invalid);
-        }
-        let writers = self.writers();
-        let mut staged = log.stage_key(&self.feed.live, &writers)?;
-        let (target, protected) = match &mut staged {
-            Some((_, next)) => (next, &[][..]),
-            None => (&mut *log, writers.as_slice()),
-        };
-        self.feed.pull(Storage::Local(target), protected).await?;
-        let h = target.history();
-        if !h.live_contains(&self.feed.live, pin) || !h.fully_confirmed() {
-            return Err(invalid());
-        }
-        if let Some((dir, mut next)) = staged {
-            next.resume_writers(log, &writers)?;
-            self.check_writers(&next)?;
-            return Ok(Some(dir));
-        }
-        Ok(None)
     }
 
     pub async fn bootstrap(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
-        self.pull_pinned(disk, pin).await?;
-        if !disk.lock().unwrap().history().fully_confirmed() {
+        let mut storage = Storage::Tablet(disk);
+        let (_, flags) = self.feed.recover(&mut storage, Some(pin)).await?;
+        self.window_enabled = flags.window;
+        let (known, pending) = storage.with(|j| Ok((j.contains(pin), !j.fully_confirmed())))?;
+        if !known {
+            return Err(invalid());
+        }
+        if pending {
+            self.window_enabled = self.feed.sync(storage, None).await?;
+        }
+        if !disk.lock().map_err(|_| invalid())?.is_confirmed(pin) {
             return Err(invalid());
         }
         Ok(())
     }
 
-    /// Fetch an existing archive without publishing or adopting pending local edits.
-    pub async fn pull_pinned(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
-        let window = self.pull(disk).await?;
-        if !disk.lock().unwrap().history().is_confirmed(pin) {
+    /// The vault already contains all key generations. Commit the replacement
+    /// packaging of each unsent save before retrying its original identity.
+    pub async fn refresh_key(&self, log: &mut Journal) -> io::Result<()> {
+        let pin = self.from.as_deref().ok_or_else(invalid)?;
+        self.feed
+            .recover(&mut Storage::Local(log), Some(pin))
+            .await?;
+        if !log.is_confirmed(pin) || log.awaiting_key() {
             return Err(invalid());
         }
-        self.window_enabled = window;
         Ok(())
     }
 
-    /// The live directory is a compare-and-swap. Keep local enrollment
-    /// records until a subsequent pull confirms the new membership.
     pub fn prepare_directory(
         &self,
         disk: &Mutex<Journal>,
         parent: &str,
         entries: &[crate::directory::Entry],
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<PreparedSave> {
         let bytes = serde_json::to_vec(entries)?;
         crate::directory::decode(&bytes, &self.feed.live).map_err(io::Error::other)?;
-        self.prepare_root(disk, parent, "directory", bytes)
+        let mut save = self.prepare_root(disk, parent, "directory", bytes)?;
+        save.children.extend(
+            entries
+                .iter()
+                .filter_map(|e| e.book.as_ref().map(|b| b.library.clone())),
+        );
+        Ok(save)
     }
 
     pub fn prepare_templates(
@@ -841,7 +1029,7 @@ impl Relay {
         disk: &Mutex<Journal>,
         parent: &str,
         bytes: Vec<u8>,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<PreparedSave> {
         if bytes.len() > crate::directory::TEMPLATE_LIMIT {
             return Err(invalid());
         }
@@ -854,72 +1042,67 @@ impl Relay {
         parent: &str,
         key: &str,
         after: Vec<u8>,
-    ) -> io::Result<Vec<u8>> {
-        let branch = &self.feed.live;
-        Storage::Tablet(disk).with(|log| {
-            if log.history().directory_head(parent).as_deref() != Some(parent) {
-                return Err(invalid());
-            }
-            let mut changes = Changes::new();
-            log.add_change(&mut changes, parent, key.into(), Some(after))?;
-            log.history()
-                .prepare(
-                    branch.clone(),
-                    parent.into(),
-                    Action::Edit,
-                    String::new(),
-                    changes,
-                )
-                .map_err(io::Error::other)
+    ) -> io::Result<PreparedSave> {
+        let mut j = disk.lock().map_err(|_| invalid())?;
+        if j.log().scope() != self.feed.live
+            || j.directory_head(parent).as_deref() != Some(parent)
+            || !j.fully_confirmed()
+        {
+            return Err(invalid());
+        }
+        let mut changes = log::Batch::default();
+        changes
+            .put(key.into(), j.read(parent, key)?, Some(after))
+            .map_err(io::Error::other)?;
+        let id = j.publish("directory", changes)?;
+        Ok(PreparedSave {
+            id,
+            parent: parent.into(),
+            children: BTreeSet::new(),
         })
     }
 
-    /// Freeze the prefix through the inspected save. Keep its merge out of
-    /// the journal until the relay confirms the registration, even on retry.
     pub async fn stage_book(
         &self,
         registration: &mut Registration,
         head: &str,
         disk: &Mutex<Journal>,
         entry: &crate::directory::Entry,
-        initial: FirstSave,
+        first: FirstSave,
     ) -> io::Result<bool> {
         let book = entry.book.as_ref().ok_or_else(invalid)?;
-        let FirstSave { through, proposal } = initial;
-        let end = through + usize::from(proposal.is_some());
-        // A long offline history gets its own transaction.
-        if !registration.rows.is_empty() && registration.rows.len() + end >= 128 {
+        if book.revision != first.anchor
+            || entry.indexed != first.indexed
+            || !identifier(head, 64)
+            || registration.scopes.contains(&book.library)
+        {
+            return Err(invalid());
+        }
+        if registration.scopes.len() >= 128 {
             return Ok(false);
         }
-        // Reserve 8 KiB for the directory. Each row has at most 192 hex
-        // digits and 18 JSON separators. Stage data exceeding its share
-        // of the 32 MiB request instead of buffering it on the tablet.
-        let per_row = ((32_usize << 20) - 8192) / end.max(1);
-        let inline = per_row.checked_sub(210).ok_or_else(|| {
-            io::Error::other("Initial history exceeds the registration request size")
-        })? / 4
-            * 3;
-        let inline = inline.min(SMALL);
-        let mut rows = Vec::with_capacity(end);
-        let mut staged = registration.staged_bytes;
-        let prefix =
-            (0..through).map(|i| Storage::Tablet(disk).with(|log| Row::local(log, &log.ids()[i])));
-        for row in prefix.chain(proposal.map(Ok)) {
-            let row = row?;
-            if row.packet.len() > inline {
-                staged += row.packet.len();
-                if !registration.rows.is_empty() && staged > 192 << 20 {
-                    return Ok(false);
-                }
-            }
-            rows.push(
-                self.feed
-                    .stage(&book.library, row, inline, Some(head))
-                    .await?,
-            );
+        let directory = format!("{}/{head}", self.feed.live);
+        let mut feed = Feed::new(
+            self.feed
+                .url
+                .split_once("/api/encrypted/")
+                .ok_or_else(invalid)?
+                .0,
+            &book.library,
+            self.feed.auth.clone(),
+            self.feed.client.clone(),
+            self.feed.generation.clone(),
+        )?;
+        feed.directory = Some(Box::new(move || Ok(directory.clone())));
+        feed.sync(Storage::Tablet(disk), Some(first.have)).await?;
+        let j = disk.lock().map_err(|_| invalid())?;
+        j.require_agreement()?;
+        if !j.is_confirmed(&book.revision)
+            || entry.indexed.as_ref().is_some_and(|id| !j.is_confirmed(id))
+        {
+            return Err(invalid());
         }
-        registration.rows.extend(rows);
-        registration.staged_bytes = staged;
+        registration.scopes.insert(book.library.clone());
         Ok(true)
     }
 
@@ -927,9 +1110,9 @@ impl Relay {
         &mut self,
         disk: &Mutex<Journal>,
         parent: String,
-        bytes: Vec<u8>,
+        save: PreparedSave,
     ) -> io::Result<()> {
-        self.publish_registration(disk, parent, bytes, Registration::default())
+        self.publish_registration(disk, parent, save, Registration::default())
             .await
     }
 
@@ -937,450 +1120,105 @@ impl Relay {
         &mut self,
         disk: &Mutex<Journal>,
         parent: String,
-        bytes: Vec<u8>,
-        mut registration: Registration,
+        save: PreparedSave,
+        registration: Registration,
     ) -> io::Result<()> {
-        let branch = &self.feed.live;
-        let id = Vault::id(&bytes);
-        let result = if registration.rows.is_empty() {
-            self.feed.put(&id, branch, &parent, bytes).await
-        } else {
-            let row = Row {
-                id: id.clone(),
-                branch: branch.clone(),
-                parent: parent.clone(),
-                packet: bytes,
-            };
-            registration
-                .rows
-                .push(self.feed.stage(branch, row, SMALL, Some(&parent)).await?);
-            self.feed.commit(&registration.rows, Some(&parent)).await
-        };
-        self.confirm(disk, &[id], result).await?;
-        if !disk.lock().unwrap().history().fully_confirmed() {
+        if save.parent != parent || !registration.scopes.is_subset(&save.children) {
+            return Err(invalid());
+        }
+        self.window_enabled = self.feed.sync(Storage::Tablet(disk), None).await?;
+        if !disk.lock().map_err(|_| invalid())?.is_confirmed(&save.id) {
             return Err(invalid());
         }
         Ok(())
     }
-
-    /// A peer can publish during our last merge. The receipt pull confirms
-    /// that tip even though it was absent from the earlier merge list.
-    pub fn pending(&self, log: &Journal, held: &[String]) -> bool {
-        let h = log.history();
-        if !self.ready(log) {
-            return false;
-        }
-        !h.fully_confirmed()
-            || h.replica_tips()
-                .map_or(true, |tips| tips.iter().any(|tip| !held.contains(tip)))
-            || self.writers().iter().any(|writer| {
-                !h.is_replica(writer)
-                    && h.head(writer)
-                        .is_some_and(|id| !held.contains(&id) && h.needs_merge(&id).unwrap_or(true))
-            })
-    }
-
-    /// Return edits that need another input before retrying the merge.
-    pub async fn exchange(&mut self, disk: &Mutex<Journal>) -> io::Result<Vec<String>> {
-        self.pull(disk).await?;
-        // Capture can continue during the upload. Freeze the inputs at
-        // one journal boundary and confirm all before advancing sent.
-        let writers = self.writers();
-        let (end, sources) = {
-            let log = disk.lock().unwrap();
-            self.check_writers(&log)?;
-            let sources: Vec<_> = writers
-                .iter()
-                .filter_map(|w| log.history().head(w))
-                .collect();
-            if sources.is_empty() {
-                return Err(invalid());
-            }
-            let end = log.ids().len();
-            (end, sources)
-        };
-        let result = self
-            .feed
-            .push(
-                Storage::Tablet(disk),
-                self.sent..end,
-                &writers,
-                self.initial,
-            )
-            .await;
-        if let Some(initial) = self.confirm(disk, &sources, result).await? {
-            self.sent = end;
-            self.initial = initial;
-        }
-        // A peer can disconnect after publishing. Finish its merge too.
-        let peers = Storage::Tablet(disk).with(|log| {
-            let h = log.history();
-            let mut tips = h.replica_tips().map_err(io::Error::other)?;
-            let writers = self.writers();
-            tips.retain(|tip| !writers.iter().any(|w| h.on_branch(w, tip)));
-            Ok(tips)
-        })?;
-        let mut held = Vec::new();
-        for tip in sources.into_iter().chain(peers) {
-            if !disk.lock().unwrap().history().is_confirmed(&tip) {
-                return Err(invalid());
-            }
-            let proposal = Storage::Tablet(disk).with(|log| log.prepare_merge(&tip));
-            let (parent, bytes) = match proposal {
-                Ok(Some(pair)) => pair,
-                Ok(None) => continue,
-                Err(e)
-                    if e.kind() == io::ErrorKind::Other
-                        && crate::history::merge_conflict(&e.to_string()) =>
-                {
-                    held.push(tip);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            // Accept the proposal only when it appears on the live branch.
-            let id = Vault::id(&bytes);
-            let result = self.feed.put(&id, &self.feed.live, &parent, bytes).await;
-            self.confirm(disk, &[id], result).await?;
-            held.clear(); // Reconsider earlier edits against this new parent.
-        }
-        Ok(held)
-    }
 }
 
-/// A local encrypted journal backed by an authenticated relay. One directory
-/// belongs to one notebook. Keep the recovery file outside that directory.
-pub struct Notebook {
-    log: Journal,
-    feed: Feed,
-    document: String,
-}
+#[cfg(test)]
+mod retirement {
+    use super::*;
+    use reqwest::header::HeaderMap;
 
-/// A verified directory snapshot. Each book opens its own journal lazily.
-pub struct Library {
-    entries: Vec<crate::directory::Entry>,
-    directory: String,
-    cache: std::path::PathBuf,
-    key: crate::RecoveryKey,
-    api: String,
-}
-
-impl crate::directory::Entry {
-    fn notebook(&self, relay: &str) -> io::Result<crate::RecoveryKey> {
-        let book = self.book.as_ref().ok_or_else(invalid)?;
-        Ok(crate::RecoveryKey {
-            version: 1,
-            document: self.document.clone(),
-            relay: relay.into(),
-            library: book.library.clone(),
-            key: book.key.clone(),
-            revision: Some(book.revision.clone()),
-            pins: None,
-        })
-    }
-}
-
-impl crate::RecoveryKey {
-    // Shared by online SDK opens and offline account export recovery.
-    pub fn directory(
-        &self,
-        head: &str,
-        read: impl Fn(&str) -> io::Result<Option<Vec<u8>>>,
-    ) -> io::Result<Vec<crate::directory::Entry>> {
-        let pin = self.revision.as_deref().ok_or_else(invalid)?;
-        let decode = |at: &str| {
-            let bytes = read(at)?.ok_or_else(invalid)?;
-            self.checked_directory(&bytes, at).map_err(io::Error::other)
-        };
-        if self.pinned() && head != pin {
-            decode(pin)?;
-        }
-        decode(head)
-    }
-}
-
-impl Library {
-    /// Open a library with a single Settings key and a trusted origin.
-    pub async fn from_api_key(
-        relay: &str,
-        secret: &str,
-        cache: &std::path::Path,
-    ) -> io::Result<Self> {
-        let relay = origin(relay)?;
-        let access = crate::access::parse_api_key(secret, &relay).map_err(|_| invalid())?;
-        Self::recover(&relay, access.file.as_bytes(), &access.authorization, cache).await
+    #[test]
+    fn only_an_explicit_inventory_header_retires_import() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-weft-window", "1".parse().unwrap());
+        let flags = InventoryFlags::read(&headers);
+        assert!(flags.window);
+        assert!(!flags.import_retired);
+        let key = "x-weft-legacy-import";
+        headers.insert(key, "retired".parse().unwrap());
+        assert!(InventoryFlags::read(&headers).import_retired);
+        headers.append(key, "active".parse().unwrap());
+        assert!(!InventoryFlags::read(&headers).import_retired);
+        headers.insert(key, "0".parse().unwrap());
+        assert!(!InventoryFlags::read(&headers).import_retired);
     }
 
-    pub async fn recover(
-        relay: &str,
-        key_file: &[u8],
-        api: &str,
-        cache: &std::path::Path,
-    ) -> io::Result<Self> {
-        let key = crate::parse_recovery_key(key_file, relay).map_err(|_| invalid())?;
-        if key.version == 1 {
-            return Err(invalid());
-        }
-        let root = Notebook::load(relay, api, &journal_dir(cache, &key.library)?, &key).await?;
-        let head = root
-            .history()
-            .directory_head(key.revision.as_deref().ok_or_else(invalid)?)
-            .ok_or_else(invalid)?;
-        let mut entries = key.directory(&head, |at| root.read(at, "directory"))?;
-        let view = crate::directory::visibility(&entries).map_err(io::Error::other)?;
-        entries
-            .retain(|e| !view.excluded.contains(&e.document) && !view.trash.contains(&e.document));
-        Ok(Self {
-            directory: format!("{}/{head}", key.library),
-            entries,
-            cache: cache.into(),
-            key,
-            api: api.into(),
-        })
-    }
-
-    /// Native document IDs and metadata for visible files and folders.
-    pub fn list(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.entries
-            .iter()
-            .map(|e| (e.document.as_str(), e.metadata.as_str()))
-    }
-
-    pub async fn open(&self, document: &str) -> io::Result<Notebook> {
-        let entry = self
-            .entries
-            .iter()
-            .find(|e| e.document == document)
-            .ok_or_else(invalid)?;
-        let book = entry.book.as_ref().ok_or_else(invalid)?;
-        let key = entry.notebook(&self.key.relay)?;
-        let mut child = Notebook::load(
-            &self.key.relay,
-            &self.api,
-            &journal_dir(&self.cache, &book.library)?,
-            &key,
+    #[test]
+    fn only_a_fully_confirmed_replacement_can_use_retired_aliases() -> io::Result<()> {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/offline-v2.json"))?;
+        let dir = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let vault = Vault::from_hex(
+            fixture["library"].as_str().unwrap(),
+            fixture["key"].as_str().unwrap(),
         )
-        .await?;
-        if !child.history().covers_key(&self.key)
-            || entry.indexed.as_ref().is_some_and(|id| {
-                !child
-                    .history()
-                    .live_range(&book.library, &book.revision, id)
-            })
-        {
-            return Err(invalid());
+        .unwrap();
+        let rows = fixture["rows"].as_array().unwrap();
+        let pin = rows[0][0].as_str().unwrap();
+        for (i, row) in rows.iter().enumerate() {
+            let bytes = STANDARD.decode(row[1].as_str().unwrap()).unwrap();
+            let name = format!("{i:016x}.{}", row[0].as_str().unwrap());
+            std::fs::write(dir.path().join(name), bytes)?;
         }
-        let directory = self.directory.clone();
-        child.feed.directory = Some(Box::new(move || Ok(directory.clone())));
-        Ok(child)
-    }
-}
-
-fn journal_dir(cache: &std::path::Path, scope: &str) -> io::Result<std::path::PathBuf> {
-    let dir = cache.join(scope);
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
-impl Notebook {
-    /// Publish a prepared notebook or library. Only a byte-for-byte
-    /// prefix can be resumed. Read back every packet before listing the notebook.
-    pub async fn publish_initial(
-        relay: &str,
-        key_file: &[u8],
-        api_key: &str,
-        directory: &std::path::Path,
-    ) -> io::Result<String> {
-        let key = crate::parse_recovery_key(key_file, relay).map_err(|_| invalid())?;
-        if key.version == 1 {
-            return Self::upload_initial(key, api_key, directory, None).await;
+        let mut old = Journal::open(dir.path(), vault.clone())?;
+        let mut fresh = Journal::open(cache.path(), vault.clone())?;
+        let inventory = old.inventory();
+        let mut prefix = None;
+        for id in old.ids() {
+            let (save, objects) = old.package(id)?;
+            fresh.receive(&save, &objects)?;
+            prefix.get_or_insert_with(|| fresh.inventory());
         }
-        if key.pinned() {
-            return Err(invalid());
+        assert!(fresh.check_import(Some(pin), true).is_err());
+        // A confirmed first pin cannot hide subsequent offline edits.
+        let prefix = prefix.unwrap();
+        for log in [&mut fresh, &mut old] {
+            log.confirm(&prefix)?;
+            assert!(log.is_confirmed(pin));
+            assert!(!log.fully_confirmed());
+            assert!(log.check_import(Some(pin), true).is_err());
+            assert!(log.check_import(Some(pin), false)?);
         }
-        // The first directory holds all the notebook keys. Open the sealed
-        // revision offline so a partial upload never appears in My files.
-        let scope = &key.library;
-        let pin = key.revision.as_deref().ok_or_else(invalid)?;
-        let feed = Feed::api(relay, scope, api_key)?;
-        let sealed = crate::history::disk::read_packet(&directory.join("directory"))?;
-        let mut h =
-            crate::History::new(Vault::from_hex(scope, &key.key).map_err(io::Error::other)?);
-        h.receive(scope, "new", pin, &sealed)
-            .map_err(io::Error::other)?;
-        if h.directory_head(pin).is_none() {
-            return Err(invalid());
-        }
-        let bytes = h
-            .apply(pin, &sealed, "directory", None)
-            .map_err(io::Error::other)?
-            .ok_or_else(invalid)?;
-        let entries = crate::directory::decode(&bytes, scope).map_err(io::Error::other)?;
-        if entries.is_empty() || entries.iter().any(|e| e.indexed.is_some()) {
-            return Err(invalid());
-        }
-        for entry in entries.iter().filter(|e| e.book.is_some()) {
-            let child = entry.notebook(relay)?;
-            let dir = directory.join(&child.library);
-            Self::upload_initial(child, api_key, &dir, Some(entry)).await?;
-        }
-        feed.put(pin, scope, "new", sealed).await?;
-        let dir = tempfile::tempdir()?;
-        let copy = Self::load(relay, api_key, dir.path(), &key).await?;
-        if copy.log.ids().len() != 1 || copy.history().directory_head(pin).as_deref() != Some(pin) {
-            return Err(invalid());
-        }
-        Ok(pin.to_owned())
-    }
-
-    async fn upload_initial(
-        key: crate::RecoveryKey,
-        api_key: &str,
-        directory: &std::path::Path,
-        listing: Option<&crate::directory::Entry>,
-    ) -> io::Result<String> {
-        let pin = key.revision.ok_or_else(invalid)?;
-        let scope = &key.library;
-        let feed = Feed::api(&key.relay, scope, api_key)?;
-        let vault = || Vault::from_hex(scope, &key.key).map_err(io::Error::other);
-        let mut log = Journal::open(directory, vault()?)?;
-        let end = log.ids().len();
-        if end == 0
-            || log.history().head(scope).as_ref() != Some(&pin)
-            || log.ids()[end - 1] != pin
-            || log.ids().any(|id| {
-                log.route(id).is_none_or(|(b, _)| b != scope) || log.history().is_confirmed(id)
-            })
-            || log.read(&pin, "document")?.as_deref() != Some(key.document.as_bytes())
-        {
-            return Err(invalid());
-        }
-        if let Some(entry) = listing {
-            let content: serde_json::Value =
-                serde_json::from_slice(&log.read(&pin, "content")?.ok_or_else(invalid)?)?;
-            let kind = &entry.book.as_ref().ok_or_else(invalid)?.kind;
-            if log.read(&pin, "metadata")?.as_deref() != Some(entry.metadata.as_bytes())
-                || crate::catalogue::document_kind(&content) != Some(kind.as_str())
-            {
-                return Err(invalid());
-            }
-        }
-        let dir = tempfile::tempdir()?;
-        let mut copy = Journal::open(dir.path(), vault()?)?;
-        feed.pull(Storage::Local(&mut copy), &[]).await?;
-        let start = copy.ids().len();
-        if !copy.ids().eq(log.ids().take(start)) {
-            return Err(invalid());
-        }
-        if start < end {
-            feed.push(Storage::Local(&mut log), start..end, &[scope], false)
-                .await?;
-            feed.pull(Storage::Local(&mut copy), &[]).await?;
-            if !copy.ids().eq(log.ids()) {
-                return Err(invalid());
-            }
-        }
-        Ok(pin)
-    }
-
-    /// The caller chooses the trusted origin independently of the key file.
-    /// The API key authorizes HTTP requests. Only the recovery key opens the log.
-    pub async fn recover(
-        relay: &str,
-        key_file: &[u8],
-        api_key: &str,
-        directory: &std::path::Path,
-    ) -> io::Result<Self> {
-        let key = crate::parse_recovery_key(key_file, relay).map_err(|_| invalid())?;
-        if key.version != 1 {
-            return Err(invalid());
-        }
-        Self::load(relay, api_key, directory, &key).await
-    }
-
-    async fn load(
-        relay: &str,
-        api_key: &str,
-        directory: &std::path::Path,
-        key: &crate::RecoveryKey,
-    ) -> io::Result<Self> {
-        let feed = Feed::api(relay, &key.library, api_key)?;
-        let vault = Vault::from_hex(&key.library, &key.key).map_err(io::Error::other)?;
-        let mut book = Self {
-            log: Journal::open(directory, vault)?,
-            feed,
-            document: key.document.clone(),
-        };
-        book.sync().await?;
-        if key
-            .revision
-            .as_deref()
-            .is_some_and(|id| !book.history().live_contains(book.library(), id))
-            || key.version == 1
-                && book.read(&book.head(), "document")?.as_deref() != Some(book.document.as_bytes())
-        {
-            return Err(invalid());
-        }
-        Ok(book)
-    }
-
-    pub fn library(&self) -> &str {
-        &self.feed.live
-    }
-
-    pub fn document(&self) -> &str {
-        &self.document
-    }
-
-    pub fn history(&self) -> &crate::History {
-        self.log.history()
-    }
-
-    pub fn head(&self) -> String {
-        self.history()
-            .live_head(self.library())
-            .expect("verified live history")
-    }
-
-    pub fn read(&self, revision: &str, key: &str) -> io::Result<Option<Vec<u8>>> {
-        self.log.read(revision, key)
-    }
-
-    pub fn pages(&self, revision: &str) -> io::Result<Vec<String>> {
-        let content = self.read(revision, "content")?.ok_or_else(invalid)?;
-        crate::catalogue::document_pages(&content).map_err(io::Error::other)
-    }
-
-    /// Pull all published branches. A truncated feed cannot replace local history.
-    pub async fn sync(&mut self) -> io::Result<()> {
-        self.feed.pull(Storage::Local(&mut self.log), &[]).await?;
-        if !self.history().fully_confirmed() || self.history().live_head(self.library()).is_none() {
-            return Err(invalid());
-        }
+        fresh.confirm(&inventory)?;
+        // Even an identical v3 inventory does not prove a local upgrade
+        // has seen the last v2 peer edit.
+        old.confirm(&inventory)?;
+        assert!(old.is_confirmed(pin));
+        assert!(old.check_import(Some(pin), true).is_err());
+        assert!(old.check_import(None, true).is_err());
+        assert!(old.check_import(Some(pin), false)?);
+        assert!(old.archive_pending());
+        let canonical = fresh.commitment(pin).unwrap().to_owned();
+        assert_ne!(canonical, pin);
+        assert!(fresh.check_import(Some(pin), false)?);
+        assert!(fresh.check_import(Some(&"f".repeat(64)), true).is_err());
+        fresh.rewind()?;
+        assert!(fresh.check_import(Some(pin), true).is_err());
+        fresh.confirm(&inventory)?;
+        fresh.verdict(true, None)?;
+        assert!(fresh.check_import(Some(pin), true).is_err());
+        fresh.verdict(false, None)?;
+        assert!(!fresh.check_import(Some(pin), true)?);
+        drop(fresh);
+        let mut fresh = Journal::open(cache.path(), vault)?;
+        assert!(!fresh.check_import(Some(pin), false)?);
+        assert!(fresh.is_confirmed(pin));
+        let ink = format!("{}/ink", fixture["page"].as_str().unwrap());
+        assert_eq!(fresh.read("", &ink)?, old.read("", &ink)?);
+        assert_eq!(fresh.read(pin, &ink)?, old.read(pin, &ink)?);
         Ok(())
-    }
-
-    /// Merge a known writer or fork into the published notebook. After
-    /// losing a reply, sync and retry with the same immutable source ID.
-    pub async fn merge(&mut self, source: &str) -> io::Result<Option<String>> {
-        match self.log.prepare_merge(source)? {
-            Some((_, sealed)) => self.publish(&sealed).await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    /// Publish bytes returned by History::prepare. Retry the same bytes after
-    /// a lost response. AlreadyExists means another edit advanced the branch.
-    pub async fn publish(&mut self, sealed: &[u8]) -> io::Result<String> {
-        let id = Vault::id(sealed);
-        let route = self.log.submission(&id, sealed)?;
-        self.feed
-            .put(&id, &route[0], &route[1], sealed.to_vec())
-            .await?;
-        self.sync().await?;
-        if !self.history().is_confirmed(&id) {
-            return Err(invalid());
-        }
-        Ok(id)
     }
 }

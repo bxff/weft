@@ -1,0 +1,435 @@
+import { expect, type Page } from '@playwright/test'
+import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
+import { directoryId, notebookAppend } from './v3'
+
+test.use({ serviceWorkers: 'block', trace: 'off', video: 'off', screenshot: 'off' })
+
+// Inspect only record counts in this disposable profile, never notebook
+// identifiers, account names, dates, keys or page contents.
+async function activity(page: Page) {
+    return page.evaluate(async () => {
+        const name = (await indexedDB.databases()).find(db => db.name?.startsWith('weft-encrypted/'))?.name
+        if (!name) throw Error('Missing browser journal')
+        return new Promise<{ views: number; outgoing: number }>((resolve, reject) => {
+            const open = indexedDB.open(name)
+            open.onerror = () => reject(open.error)
+            open.onsuccess = () => {
+                const db = open.result
+                const keys = db.transaction('pages').objectStore('pages').getAllKeys()
+                db.close()
+                keys.onerror = () => reject(keys.error)
+                keys.onsuccess = () => resolve({
+                    views: keys.result.filter(key => String(key).endsWith('/view')).length,
+                    outgoing: keys.result.filter(key => String(key).startsWith('activity/')).length,
+                })
+            }
+        })
+    })
+}
+
+async function sort(page: Page, name: string) {
+    await button(page, 'Sort documents').click()
+    await page.getByRole('menuitemradio', { name }).click()
+}
+
+// Terminate the disposable Chromium renderer without running unload
+// handlers. Firefox exercises the same path with an abrupt tab close.
+async function loseTab(tab: Page) {
+    if (tab.context().browser()?.browserType().name() === 'chromium') {
+        const session = await tab.context().newCDPSession(tab)
+        const crashed = tab.waitForEvent('crash')
+        void session.send('Page.crash').catch(() => {})
+        await crashed
+    }
+    await tab.close({ runBeforeUnload: false })
+}
+
+async function offlineText(tab: Page, text: string) {
+    await tab.bringToFront()
+    // Branch dialogs can restore keyboard focus to the header. Exercise
+    // the visible tool and wait until this canvas owns the input.
+    await button(tab, 'Text — T').click()
+    const box = (await canvas(tab).boundingBox())!
+    await tab.mouse.click(box.x + box.width / 2, box.y + 260)
+    const label = tab.locator('.tl-shape[data-shape-type=text]')
+    await expect(label.locator('[contenteditable=true]')).toBeFocused()
+    await tab.keyboard.type(text)
+    await canvas(tab).click({ position: { x: 210, y: 340 } })
+    await expect(label.locator('[contenteditable=true]')).toHaveCount(0)
+    await expect(label.filter({ hasText: text })).toHaveText(text)
+    await expect(tab.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+}
+
+async function blockWrites(page: Page) {
+    let count = 0
+    let release!: () => void
+    const waiting = new Promise<void>(resolve => { release = resolve })
+    await page.route('**/api/encrypted/**', async route => {
+        const request = route.request()
+        if (request.method() === 'PUT' || /\/(?:append|commit)$/.test(request.url())) {
+            count++
+            await waiting
+        }
+        await route.continue().catch(() => {})
+    })
+    return { release, count: () => count }
+}
+
+test('the first visible card takes a single click while the prior notebook upload stalls', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'First')
+    await createItem(page, 'Second')
+    const destination = await button(page, 'Second').getAttribute('href')
+    await openNotebook(page, 'First')
+    const gate = await blockWrites(page)
+    try {
+        await addText(page, 'Kept locally')
+        await expect.poll(gate.count).toBeGreaterThan(0)
+        await button(page, 'Close').click()
+        // Locator.click() would mask an inert grid by waiting and retrying.
+        const target = page.locator('.wf-library-card-link[href="' + destination + '"]')
+        await target.waitFor({ state: 'visible', timeout: 2500 })
+        const point = await target.evaluate(link => {
+            const rect = link.getBoundingClientRect()
+            return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, inert: !!link.closest('[inert]') }
+        })
+        expect(point.inert).toBe(false)
+        await page.mouse.click(point.x, point.y)
+        const feedback = page.getByRole('status').filter({ hasText: 'Opening Second' })
+        await expect(feedback.or(canvas(page)).first()).toBeVisible({ timeout: 1000 })
+        await expect(canvas(page)).toBeVisible()
+        await expect.poll(() => page.url().includes(destination + '/')).toBe(true)
+    } finally { gate.release() }
+    await button(page, 'Close').click()
+    await openNotebook(page, 'First')
+    await expect(page.locator('.tl-shape[data-shape-type=text]')).toHaveText('Kept locally')
+})
+
+test('a stalled cold open gives feedback, cancels, times out and retries without counting failed visits', async ({ page, browser }) => {
+    const code = await createLibrary(page)
+    await createItem(page, 'Cold')
+    const peer = await browser.newPage()
+    try {
+        await peer.clock.install()
+        await login(peer)
+        await unlock(peer, code)
+        let blocked = 0, release!: () => void
+        const gate = new Promise<void>(resolve => { release = resolve })
+        await peer.route('**/api/encrypted/**', async route => {
+            if (!route.request().url().endsWith('/cover')) { blocked++; await gate }
+            await route.continue().catch(() => {})
+        })
+        try {
+            await button(peer, 'Cold').click()
+            await expect(peer.getByRole('status').filter({ hasText: 'Opening Cold' })).toBeVisible({ timeout: 1000 })
+            await expect.poll(() => blocked).toBeGreaterThan(0)
+            await button(peer, 'Cancel').click()
+            await expect(button(peer, 'Cold')).toBeVisible()
+            await expect(button(peer, 'Retry opening')).toHaveCount(0)
+            const prior = blocked
+            await button(peer, 'Cold').click()
+            await expect.poll(() => blocked).toBeGreaterThan(prior)
+            await peer.clock.fastForward(21_000)
+            await expect(peer.getByRole('alert')).toContainText('took too long')
+            await expect(button(peer, 'Retry opening')).toBeVisible()
+            expect(await activity(peer)).toEqual({ views: 0, outgoing: 0 })
+        } finally { release() }
+        await button(peer, 'Retry opening').click()
+        await expect(canvas(peer)).toBeVisible()
+        await expect.poll(async () => (await activity(peer)).views).toBe(1)
+        await expect(peer.getByRole('alert')).toHaveCount(0)
+    } finally { await peer.close() }
+})
+
+test('an offline foreground visit survives reload and sorts another profile without modifying the notebook', async ({ page, browser, context }) => {
+    const code = await createLibrary(page)
+    await createItem(page, 'Earlier')
+    await createItem(page, 'Later')
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await sort(peer, 'Last opened')
+        const titles = peer.locator('.wf-library-card-title')
+        await expect(titles).toHaveText(['Later', 'Earlier'])
+        await sort(page, 'Last opened')
+        await expect(page.locator('.wf-library-card-title')).toHaveText(['Later', 'Earlier'])
+        await context.setOffline(true)
+        await page.evaluate(() => Object.defineProperty(document, 'hidden', { value: true, configurable: true }))
+        await openNotebook(page, 'Earlier')
+        expect(await activity(page)).toEqual({ views: 0, outgoing: 0 })
+        await page.evaluate(() => {
+            Reflect.deleteProperty(document, 'hidden')
+            document.dispatchEvent(new Event('visibilitychange'))
+        })
+        await expect.poll(() => activity(page)).toEqual({ views: 1, outgoing: 1 })
+        await button(page, 'Close').click()
+        await expect(page.locator('.wf-library-card-title')).toHaveText(['Earlier', 'Later'])
+        const writes = await blockWrites(page)
+        try {
+            await context.setOffline(false)
+            await page.reload()
+            await expect(page.locator('.wf-library-card-title')).toHaveText(['Earlier', 'Later'])
+            await expect.poll(writes.count).toBeGreaterThan(0)
+            expect(await activity(page)).toEqual({ views: 1, outgoing: 1 })
+        } finally { writes.release() }
+        await expect.poll(() => activity(page)).toEqual({ views: 1, outgoing: 0 })
+        await peer.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+        await expect(titles).toHaveText(['Earlier', 'Later'])
+        await peer.reload()
+        await expect(titles).toHaveText(['Earlier', 'Later'])
+        await sort(peer, 'Last modified')
+        await expect(titles).toHaveText(['Later', 'Earlier'])
+        expect(await activity(peer)).toEqual({ views: 0, outgoing: 0 })
+    } finally { await peer.close() }
+})
+
+test('a known page link opens locally when encrypted reads stall after a wake', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Local')
+    await openNotebook(page, 'Local')
+    const url = page.url()
+    await button(page, 'Close').click()
+    await expect(button(page, 'Local')).toBeVisible()
+    await page.goto('about:blank')
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    await page.route('**/api/encrypted/**', async route => {
+        await blocked
+        await route.continue().catch(() => {})
+    })
+    try {
+        await page.goto(url)
+        await expect(canvas(page)).toBeVisible({ timeout: 3500 })
+        await expect(page.locator('.wf-editor-opening')).toHaveCount(0)
+        expect(page.url()).toBe(url)
+    } finally { release() }
+})
+
+test('active search catches a typed column edit in another tab without reopening search or the notebook', async ({ page, context }) => {
+    await createLibrary(page)
+    await createItem(page, 'Study')
+    const writer = await context.newPage()
+    await writer.goto('/library')
+    await openNotebook(writer, 'Study')
+    await button(page, 'Search library').click()
+    await page.getByRole('searchbox').fill('archipelago')
+    await button(page, 'Search synced files').click()
+    const match = page.getByRole('link', { name: 'Study, page 1' })
+    await expect(page.getByText('No matches.', { exact: true })).toBeVisible()
+    await writer.getByTestId('tools.device-text').click()
+    await expect(writer.locator('[data-shape-type=device-text] .ProseMirror')).toBeFocused()
+    await writer.keyboard.type('archipelago')
+    await writer.keyboard.press('Escape')
+    await expect(writer.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    await expect(match).toBeVisible()
+    await writer.close()
+    await expect(canvas(page)).toHaveCount(0)
+})
+
+for (const closed of ['first', 'second']) test(`offline edits from both canvases survive losing the ${closed} tab`,
+    async ({ page, context, browser }) => {
+        const code = await createLibrary(page)
+        await createItem(page, 'Shared')
+        await openNotebook(page, 'Shared')
+        const peer = await context.newPage()
+        await peer.goto('/library')
+        await openNotebook(peer, 'Shared')
+        await context.setOffline(true)
+
+        const labels = ['From the first tab', 'From the second tab']
+        await offlineText(page, labels[0]!)
+        await offlineText(peer, labels[1]!)
+        const [lost, survivor] = closed === 'first' ? [page, peer] : [peer, page]
+        await loseTab(lost)
+        await survivor.bringToFront()
+        await context.setOffline(false)
+        const verify = async (tab: Page) => {
+            const shapes = tab.locator('.tl-shape[data-shape-type=text]')
+            await expect(shapes).toHaveCount(2, { timeout: 12_000 })
+            for (const text of labels) await expect(shapes.filter({ hasText: text })).toHaveCount(1)
+        }
+        await verify(survivor)
+        await expect(survivor.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+
+        const fresh = await browser.newPage()
+        try {
+            await login(fresh)
+            await unlock(fresh, code)
+            await openNotebook(fresh, 'Shared')
+            await verify(fresh)
+        } finally { await fresh.close() }
+    })
+
+test('a waking tab rechecks sign-out when a suspended page missed storage events', async ({ page, context }) => {
+    await page.addInitScript(() => window.addEventListener('storage', event => event.stopImmediatePropagation(), true))
+    await createLibrary(page)
+    await createItem(page, 'Bound account')
+    await openNotebook(page, 'Bound account')
+    const settings = await context.newPage()
+    await settings.goto('/settings')
+    await button(settings, 'Sign out').click()
+    await expect(settings.getByTestId('selfhost-password')).toBeVisible()
+    await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+    await page.waitForURL('**/login', { timeout: 5000 })
+    await expect(canvas(page)).toHaveCount(0)
+})
+
+async function reviewBranch(draft: Page) {
+    await button(draft, 'Branches').click()
+    await button(draft, 'Create branch').click()
+    await draft.getByLabel('Branch name').fill('Review')
+    await button(draft, 'Create branch').click()
+    await expect(draft.getByRole('dialog')).toBeHidden()
+    await expect(button(draft, 'Branches')).toContainText('Review')
+    await expect(button(draft, 'Text — T')).toBeVisible()
+    await expect(button(draft, 'Sync')).toBeEnabled()
+    await expect(draft).toHaveURL(/\/branch\/[a-f0-9]{32}\//)
+    return /\/branch\/([a-f0-9]{32})\//.exec(draft.url())![1]!
+}
+
+for (const closed of ['Main', 'Review']) test(`the surviving tab delivers the closed ${closed} edit without switching or merging`,
+    async ({ page, context, browser }) => {
+        const code = await createLibrary(page)
+        await createItem(page, 'Book')
+        await openNotebook(page, 'Book')
+        const draft = await context.newPage()
+        await draft.goto('/library')
+        await openNotebook(draft, 'Book')
+        const branch = await reviewBranch(draft)
+        const directory = directoryId(page)
+        await context.setOffline(true)
+        await offlineText(page, 'Main only')
+        await offlineText(draft, 'Private only')
+        const [lost, survivor] = closed === 'Main' ? [page, draft] : [draft, page]
+        const foreground = survivor.url()
+        await loseTab(lost)
+        await survivor.bringToFront()
+        const delivered = new Set<string>()
+        survivor.on('response', response => {
+            if (response.ok() && notebookAppend(response.request(), directory))
+                delivered.add(response.url().endsWith('/' + branch + '/append') ? 'private' : 'main')
+        })
+        await context.setOffline(false)
+        await expect.poll(() => [...delivered].sort(), { timeout: 18_000 }).toEqual(['main', 'private'])
+        expect(survivor.url()).toBe(foreground)
+        const text = '.tl-shape[data-shape-type=text]'
+        await expect(survivor.locator(text)).toHaveText(survivor === page ? 'Main only' : 'Private only')
+
+        const fresh = await browser.newPage()
+        try {
+            await login(fresh)
+            await unlock(fresh, code)
+            await openNotebook(fresh, 'Book')
+            await expect(fresh.locator(text)).toHaveText('Main only')
+            await button(fresh, 'Branches').click()
+            await button(fresh, 'Review').click()
+            await expect(fresh.locator(text)).toHaveText('Private only')
+        } finally { await fresh.close() }
+    })
+
+test('a private offline edit waits for explicit restoration of its archived branch', async ({ page, context, browser }) => {
+    const code = await createLibrary(page)
+    await createItem(page, 'Book')
+    await openNotebook(page, 'Book')
+    const branch = await reviewBranch(page)
+    await context.setOffline(true)
+    await offlineText(page, 'While away')
+    await button(page, 'Close').click()
+    await expect(button(page, 'Book')).toBeVisible()
+    const other = await browser.newPage()
+    try {
+        await login(other)
+        await unlock(other, code)
+        await openNotebook(other, 'Book')
+        await button(other, 'Branches').click()
+        await button(other, 'Archive Review').click()
+        await button(other, 'Archive branch').click()
+        await expect(other.getByText(/Archived branches/)).toBeVisible()
+
+        let attempts = 0
+        page.on('request', request => {
+            if (request.url().endsWith('/' + branch + '/append')) attempts++
+        })
+        await context.setOffline(false)
+        await page.reload()
+        await expect(page.getByText('Edits saved on this device. Weft will retry sync.')).toBeVisible()
+        expect(attempts).toBe(0)
+        await other.getByText(/Archived branches/).click()
+        await button(other, 'Restore Review').click()
+        await expect(button(other, 'Review')).toBeVisible()
+        await page.bringToFront()
+        await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+        await expect.poll(() => attempts, { timeout: 12_000 }).toBe(1)
+        await expect(page.getByText('Edits saved on this device. Weft will retry sync.')).toBeHidden()
+        await button(other, 'Review').click()
+        await expect(other.locator('.tl-shape[data-shape-type=text]')).toHaveText('While away')
+    } finally { await other.close() }
+})
+
+test('one unreadable outbox leaves other notebooks free to sync and keeps the original edit',
+    async ({ page, browser, context }) => {
+        const code = await createLibrary(page)
+        await createItem(page, 'Held')
+        await createItem(page, 'Healthy')
+        await openNotebook(page, 'Held')
+        const directory = directoryId(page)
+        await context.setOffline(true)
+        const write = async (text: string) => {
+            await addText(page, text)
+            await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+            await button(page, 'Close').click()
+            await expect(button(page, 'Healthy')).toBeVisible()
+        }
+        await write('Recover me')
+        // Keep the exact retry marker inside the disposable browser. Only
+        // the one marker becomes unreadable, its signed body stays in place.
+        const repair = await page.evaluateHandle(async () => {
+            const get = <T>(read: IDBRequest<T>) => new Promise<T>((resolve, reject) => {
+                read.onsuccess = () => resolve(read.result)
+                read.onerror = () => reject(read.error)
+            })
+            const name = (await indexedDB.databases()).find(db => db.name?.startsWith('weft-encrypted/'))?.name
+            if (!name) throw Error('Missing browser journal')
+            const db = await get(indexedDB.open(name))
+            const keys = await get(db.transaction('pages').objectStore('pages').getAllKeys())
+            const pending = keys.filter(key => String(key).startsWith('v3/send/'))
+            if (pending.length !== 1) throw Error('Expected one pending edit')
+            const marker = pending[0]!
+            const prior = await get(db.transaction('pages').objectStore('pages').get(marker))
+            const swap = (value: Uint8Array) => new Promise<void>((resolve, reject) => {
+                const tx = db.transaction('pages', 'readwrite')
+                tx.oncomplete = () => resolve()
+                tx.onabort = () => reject(tx.error)
+                tx.objectStore('pages').put(value, marker)
+            })
+            await swap(Uint8Array.of(255))
+            return async () => { await swap(prior); db.close() }
+        })
+        await openNotebook(page, 'Healthy')
+        await write('Send me')
+        const delivered = new Set<string>()
+        page.on('response', result => {
+            if (notebookAppend(result.request(), directory) && result.ok()) delivered.add(result.url())
+        })
+        await context.setOffline(false)
+        await expect.poll(() => delivered.size).toBe(1)
+        const warning = page.getByText('Edits saved on this device. Weft will retry sync.')
+        await expect(warning).toBeVisible()
+        const fresh = await browser.newPage()
+        try {
+            await login(fresh)
+            await unlock(fresh, code)
+            await openNotebook(fresh, 'Healthy')
+            const text = fresh.locator('.tl-shape[data-shape-type=text]')
+            await expect(text).toHaveText('Send me')
+            await button(fresh, 'Close').click()
+            await repair.evaluate(restore => restore())
+            await repair.dispose()
+            await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+            await expect.poll(() => delivered.size, { timeout: 12_000 }).toBe(2)
+            await expect(warning).toBeHidden()
+            await openNotebook(fresh, 'Held')
+            await expect(text).toHaveText('Recover me')
+        } finally { await fresh.close() }
+    })

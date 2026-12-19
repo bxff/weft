@@ -1,15 +1,17 @@
-import { feed, seedRevision } from "./revision-fixture";
-import { expect, spyOn, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { expect,test } from "bun:test";
+import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { CloudStore } from "../src/store";
 import { startCloud } from "../src/server";
-import { provisionLedger, recordDeletion, restoreWithLedger, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
+import { provisionLedger, recordDeletion, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
+import { markBoundary, finishRecovery } from "../src/recovery";
+import { access } from "../src/library-access";
+import { testDatabase } from "./postgres";
+import { copyFixture, feed, libraryId, seed } from "./relay-fixture";
+import { envelope } from "./legacy-fixture";
 
-function withStartupLedger<T>(config: { path: string; identity: string; generation: number } | null, run: () => T): T {
+async function withStartupLedger<T>(config: { path: string; identity: string; generation: number } | null, run: () => Promise<T>): Promise<T> {
   const keys = ["WEFT_DELETION_LEDGER_PATH", "WEFT_DELETION_DEPLOYMENT", "WEFT_DELETION_MIN_GENERATION"];
   const before = keys.map(key => process.env[key]);
   const set = (key: string, value?: string) => {
@@ -19,40 +21,33 @@ function withStartupLedger<T>(config: { path: string; identity: string; generati
   const values = config ? [config.path, config.identity, String(config.generation)] : [];
   try {
     keys.forEach((key, i) => set(key, values[i]));
-    return run();
+    return await run();
   } finally {
     keys.forEach((key, i) => set(key, before[i]));
   }
 }
 
-test("offline restore fails closed without its current external deletion ledger", async () => {
-  const root = mkdtempSync(join(tmpdir(), "weft-restore-ledger-test-"));
-  const store = new CloudStore(join(root, "live.db"));
-  const ext = join(root, "external-only"); mkdirSync(ext);
-  const ledger = join(ext, "ledger.sqlite");
-  const stale = join(ext, "stale.sqlite");
-  const foreign = join(ext, "foreign.sqlite");
-  const target = "synthetic-target", peer = "synthetic-neighbor";
-  const deployment = crypto.randomUUID();
+test("restore needs the current independent ledger and the authenticated final WAL boundary", async () => {
+  await using db=await testDatabase();
+  const ext=mkdtempSync(join(tmpdir(),"weft-ledger-"));
+  const ledger=join(ext,"external.db"), stale=join(ext,"stale.db"), deployment="trial";
+  const target="target",peer="other";
+  const store=await CloudStore.open(db.url);
   try {
-    provisionLedger(ledger, deployment);
-    cpSync(ledger, stale);
-    provisionLedger(foreign, "other-" + deployment);
-    const erased = seedRevision(store, target, 1);
-    const retained = seedRevision(store, peer, 2);
-    const envelope = JSON.stringify(["a".repeat(128), { recovery: "b".repeat(80) }]);
-    store.encrypted.enroll(target, { root: erased.library, before: null, anchor: erased.id, envelope });
-    store.encrypted.enroll(peer, { root: retained.library, before: null, anchor: retained.id, envelope });
-    const targetToken = store.mintDeviceToken(target, "synthetic target");
-    const peerToken = store.mintDeviceToken(peer, "synthetic peer");
-    const legacyArchive = store.backup(join(root, "legacy-archives"));
-    store["db"].run("INSERT INTO config (key,value) VALUES (?,?)", [RESTORE_LEDGER_KEY, deployment]);
-    const archive = store.backup(join(root, "archives"));
-    expect(readdirSync(archive).sort()).toEqual(["encrypted.sha256","files","weft.db"]);
-    // Parent deliberately kills a real child after its external FULL commit
-    // but before any live stage/drain or durable in-volume fence.
+    provisionLedger(ledger,deployment);
+    cpSync(ledger,stale);
+    await db.sql`INSERT INTO config VALUES (${RESTORE_LEDGER_KEY},${deployment})`;
+    await seed(store,target);
+    const retained=await seed(store,peer);
+    const targetToken=await store.mintDeviceToken(target,"former");
+    const peerToken=await store.mintDeviceToken(peer,"former");
+    const [box,slots]=JSON.parse(envelope);
+    const previous=JSON.stringify([box,{...slots,link:"A".repeat(92),[crypto.randomUUID()]:"b".repeat(80)}]);
+    for (const user of [target,peer]) await db.sql`INSERT INTO library_access(user_id,root,tag,envelope)
+      VALUES (${user},${libraryId},${Bun.SHA256.hash(previous,"hex")},${previous})`;
+    await using copy=await copyFixture(db.url,ext);
     const committed = join(ext,"committed");
-    const child = Bun.spawn([process.execPath, "--eval", `
+    const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", `
       import {recordDeletion} from ${JSON.stringify(import.meta.resolve("../src/offline-restore-ledger.ts"))};
       const generation=recordDeletion(${JSON.stringify(ledger)},${JSON.stringify(deployment)},${JSON.stringify(target)});
       await Bun.write(${JSON.stringify(committed)},String(generation));
@@ -73,133 +68,85 @@ test("offline restore fails closed without its current external deletion ledger"
     const generation=Number(await Bun.file(committed).text());
     expect(generation).toBe(1);
     expect(recordDeletion(ledger, deployment, target)).toBe(generation);
-    expect([...store.encrypted.export(target)]).toEqual([erased]);
-    expect(store.isAccountFenced(target)).toBe(false);
-    const dest = join(root, "promoted");
-    const guard = {archive,finalDir:dest,ledger,deployment,minimumGeneration:generation};
-    // Even a valid file copied into the backup tree is not a trusted external ledger.
-    const embedded = join(archive, "embedded-ledger.sqlite"); cpSync(ledger, embedded);
-    expect(()=>restoreWithLedger({...guard,ledger:embedded})).toThrow("outside the restore image");
-    const copyDb = new Database(join(archive,"weft.db"));
-    copyDb.run("UPDATE config SET value=? WHERE key=?", ["foreign-archive", RESTORE_LEDGER_KEY]);
-    copyDb.close();
-    expect(()=>restoreWithLedger(guard)).toThrow("Wrong archive identity");
-    const fixDb = new Database(join(archive,"weft.db"));
-    fixDb.run("UPDATE config SET value=? WHERE key=?", [deployment, RESTORE_LEDGER_KEY]); fixDb.close();
-    expect(existsSync(dest)).toBe(false);
-    expect(readdirSync(root).some(name=>name.startsWith(".weft-restore-"))).toBe(false);
-
-    const command = new URL("../src/restore-backup.ts", import.meta.url).pathname;
-    const input = ["--archive", archive, "--destination", dest, "--ledger", ledger,
-      "--deployment", deployment, "--minimum-generation", String(generation)];
-    const run = (...args: string[]) => Bun.spawnSync([process.execPath, command, ...args], {
-      env: { CLOUD_DB: join(root, "live.db") }, stdout: "pipe", stderr: "pipe",
-    });
-    const fail = (args: string[], reason: string) => {
-      const result = run(...args);
-      expect(result.exitCode).toBe(1);
-      expect(result.stderr.toString()).toContain(reason);
-      expect(existsSync(dest)).toBe(false);
-    };
-    const standalone = ["--offline", "--no-ledger", "--archive", archive, "--destination", dest];
-    fail(standalone, "Wrong archive identity");
-    fail([...standalone, "--ledger", ledger], "without a deletion ledger");
-    fail([], "every restore input");
-    fail(input, "offline confirmation");
-    fail(["--offline", ...input, "--ledger", join(ext, "absent.sqlite")], "existing external ledger");
-    fail(["--offline", ...input, "--ledger", foreign], "Wrong ledger identity");
-    fail(["--offline", ...input, "--ledger", stale], "Ledger is stale");
-    fail(["--offline", ...input, "--archive", legacyArchive], "Wrong archive identity");
-    fail(["--offline", ...input, "--destination", join(archive, "nested")], "cannot overlap");
-    fail(["--offline", ...input, "--minimum-generation", "1.1"], "every restore input");
-
-    const unexpected = join(archive, "files", "old-blob");
-    fs.writeFileSync(unexpected, "unexpected");
-    fail(["--offline", ...input], "Unexpected external files");
-    fs.unlinkSync(unexpected);
-
-    const rename = fs.renameSync;
-    const sync = fs.fsyncSync;
-    let published = false;
-    const renaming = spyOn(fs, "renameSync").mockImplementation((from, to) => {
-      rename(from, to);
-      if (String(to).endsWith("/promoted")) published = true;
-    });
-    const syncing = spyOn(fs, "fsyncSync").mockImplementation(fd => {
-      if (published) throw new Error("Injected restore parent sync failure");
-      sync(fd);
-    });
+    expect(await store.isAccountFenced(target)).toBe(false);
+    const boundary=await markBoundary(copy.sql);
+    const env={WEFT_DELETION_LEDGER_PATH:ledger,WEFT_DELETION_DEPLOYMENT:deployment,WEFT_DELETION_MIN_GENERATION:"1"};
+    await expect(finishRecovery(copy.sql,"wrong",env)).rejects.toThrow("boundary");
+    await expect(finishRecovery(copy.sql,boundary,{})).rejects.toThrow("external deletion ledger");
+    await expect(finishRecovery(copy.sql,boundary,{...env,WEFT_BACKUP_DIR:ext})).rejects.toThrow("outside");
+    await expect(finishRecovery(copy.sql,boundary,{...env,WEFT_DELETION_DEPLOYMENT:"different"})).rejects.toThrow("external deletion ledger");
+    await expect(finishRecovery(copy.sql,boundary,{...env,WEFT_DELETION_LEDGER_PATH:stale})).rejects.toThrow("Ledger is stale");
+    const start=()=>startCloud({port:0,testLocal:true,db:copy.url});
+    const current={path:ledger,identity:deployment,generation};
+    await expect(withStartupLedger(current,start)).rejects.toThrow("sealed");
+    await finishRecovery(copy.sql,boundary,env);
+    await expect(finishRecovery(copy.sql,boundary,env)).rejects.toThrow("boundary");
+    await expect(withStartupLedger(null,start)).rejects.toThrow("external deletion ledger");
+    await expect(withStartupLedger({...current,path:stale},start)).rejects.toThrow("Ledger is stale");
+    const relay=await withStartupLedger(current,start);
     try {
-      expect(() => restoreWithLedger(guard)).toThrow("Injected restore parent sync failure");
-      expect(published).toBe(true);
-    } finally {
-      syncing.mockRestore();
-      renaming.mockRestore();
-    }
-    expect(existsSync(dest)).toBe(false);
-    expect(readdirSync(root).some(name => name.startsWith(".weft-restore-"))).toBe(false);
-
-    const originalDatabase = readFileSync(join(archive, "weft.db"));
-    const originalLive = readFileSync(join(root, "live.db"));
-    const output = run("--offline", ...input);
-    expect(output.exitCode).toBe(0);
-    const restored = output.stdout.toString().trim();
-    expect(restored).toEndWith("/promoted/relay.db");
-    expect(readFileSync(join(archive, "weft.db"))).toEqual(originalDatabase);
-    expect(readFileSync(join(root, "live.db"))).toEqual(originalLive);
-    const repeated = run("--offline", ...input);
-    expect(repeated.exitCode).toBe(1);
-    expect(repeated.stderr.toString()).toContain("fresh destination");
-    expect(() => withStartupLedger(null, () => startCloud({ port: 0, testLocal: true, db: restored }))).toThrow("requires its configured external");
-    expect(() => withStartupLedger({ path: stale, identity: deployment, generation }, () =>
-      startCloud({ port: 0, testLocal: true, db: restored }))).toThrow("Ledger is stale");
-    const relay = withStartupLedger({ path: ledger, identity: deployment, generation }, () =>
-      startCloud({ port: 0, testLocal: true, db: restored }));
-    try {
-      const list = (token:string) => fetch("http://127.0.0.1:"+relay.port+feed,{headers:{"x-device-token":token}});
+      const list=(token:string)=>fetch("http://127.0.0.1:"+relay.port+feed+"/inventory",{headers:{"x-device-token":token}});
       expect((await list(targetToken)).status).toBe(401);
       expect((await list(peerToken)).status).toBe(401);
-      expect((await list(relay.store.mintDeviceToken(peer, "new tablet"))).status).toBe(200);
-      expect(relay.store.isAccountFenced(target)).toBe(true);
-      expect(relay.store.encrypted.access(target)).toEqual({ existing: false });
-      expect(relay.store.encrypted.access(peer).envelope).toBe(envelope);
-      expect([...relay.store.encrypted.export(target)]).toEqual([]);
-      expect([...relay.store.encrypted.export(peer)]).toEqual([retained]);
-      expect(() => seedRevision(relay.store, target, 99)).toThrow("Account is fenced");
-    } finally { relay.stop(); relay.store["db"].close(); }
-    store.stageAccountPurge(peer);
-    expect(() => restoreWithLedger({ ...guard, finalDir: join(root, "stale-replay"),
-      currentPrimary: join(root, "live.db") })).toThrow("Deletion ledger predates");
-  } finally { store["db"].close(); rmSync(root,{recursive:true,force:true}); }
+      expect((await list(await relay.store.mintDeviceToken(peer,"new tablet"))).status).toBe(200);
+      expect(await relay.store.isAccountFenced(target)).toBe(true);
+      expect((await access(copy.sql,target)).existing).toBe(false);
+      expect((await access(copy.sql,peer)).envelope).toBe(envelope);
+      expect((await copy.sql`SELECT user_id,writer FROM pack_runs`)[0]).toEqual({user_id:peer,writer:retained.writer});
+      await expect(seed(relay.store,target)).rejects.toMatchObject({status:410});
+      await expect(markBoundary(copy.sql)).rejects.toThrow("Stop the relay");
+    } finally { await relay.stop(); }
+    expect((await db.sql`SELECT 1 FROM credentials`).length).toBe(2);
+  } finally { await store.close(); rmSync(ext,{recursive:true,force:true}); }
 });
 
-
-test("relay replays an externally committed intent before listening", () => {
-  const root = mkdtempSync(join(tmpdir(), "weft-ledger-boot-"));
-  const deployment = "synthetic-deployment";
-  const ledger = join(root, "external.sqlite");
-  const db = join(root, "relay.sqlite");
-  const before = new CloudStore(db);
+test("startup replays an external deletion before returning a listener", async () => {
+  await using db=await testDatabase();
+  const root=mkdtempSync(join(tmpdir(),"weft-external-"));
+  const path=join(root,"mirror.db"),identity="trial";
+  const store=await CloudStore.open(db.url);
   try {
-    before["db"].run("INSERT INTO config(key,value) VALUES (?,?)", [RESTORE_LEDGER_KEY, deployment]);
-    seedRevision(before, "erase", 1);
-    const peer = seedRevision(before, "retain", 2);
-    const token = before.mintDeviceToken("erase", "synthetic");
-    expect(before.userForDeviceToken(token)).toBe("erase");
-    before["db"].close();
-
-    provisionLedger(ledger, deployment);
-    const generation = recordDeletion(ledger, deployment, "erase");
-    const relay = withStartupLedger({ path: ledger, identity: deployment, generation }, () =>
-      startCloud({ port: 0, testLocal: true, db }));
+    provisionLedger(path,identity);
+    await db.sql`INSERT INTO config VALUES (${RESTORE_LEDGER_KEY},${identity})`;
+    const device=await store.mintDeviceToken("erase","tablet");
+    await seed(store,"erase");
+    const peer=await seed(store,"peer");
+    const generation=recordDeletion(path,identity,"erase");
+    expect((await store.lookup("device",device))?.userId).toBe("erase");
+    const relay=await withStartupLedger({path,identity,generation},()=>startCloud({port:0,testLocal:true,db:db.url}));
     try {
-      expect(relay.store.isAccountFenced("erase")).toBe(true);
-      expect(relay.store.userForDeviceToken(token)).toBe(null);
-      expect([...relay.store.encrypted.export("erase")]).toEqual([]);
-      expect([...relay.store.encrypted.export("retain")]).toEqual([peer]);
-    } finally { relay.stop(); relay.store["db"].close(); }
-  } finally {
-    before["db"].close();
-    rmSync(root, { recursive: true, force: true });
-  }
+      expect(await relay.store.isAccountFenced("erase")).toBe(true);
+      expect(await relay.store.lookup("device",device)).toBeNull();
+      expect((await db.sql`SELECT user_id,writer FROM pack_runs`)[0]).toEqual({user_id:"peer",writer:peer.writer});
+    } finally { await relay.stop(); }
+  } finally { await store.close(); rmSync(root,{recursive:true,force:true}); }
 });
+
+test("a standalone deletion ledger can be enrolled offline and never replaces a serving deployment", async () => {
+  await using db=await testDatabase();
+  const dir=mkdtempSync(join(tmpdir(),"weft-ledger-cli-"));
+  const ledger=join(dir,"deletions.sqlite"), deployment="isolated";
+  provisionLedger(ledger,deployment);
+  const env = {
+    PATH:process.env.PATH, WEFT_DATABASE_URL:db.url, WEFT_DELETION_LEDGER_PATH:ledger,
+    WEFT_DELETION_DEPLOYMENT:deployment,WEFT_DELETION_MIN_GENERATION:"0",
+  };
+  const enroll = () => Bun.spawn([process.execPath,"--no-env-file",join(import.meta.dir,"../src/restore-backup.ts"),
+    "--offline","--enroll-ledger"],{env,stderr:"pipe",stdout:"pipe"});
+  try {
+    const initial = await startCloud({db:db.url,port:0,testLocal:true});
+    try {
+      const blocked = enroll();
+      expect(await blocked.exited).toBe(1);
+      expect(await new Response(blocked.stderr).text()).toContain("Stop the relay");
+    } finally { await initial.stop(); }
+    const enrolled = enroll();
+    expect(await enrolled.exited).toBe(0);
+    expect(await new Response(enrolled.stdout).text()).toContain("Ledger enrolled");
+    await expect(startCloud({db:db.url,port:0,testLocal:true})).rejects.toThrow("external deletion ledger");
+    await withStartupLedger({path:ledger,identity:deployment,generation:0},async()=>{
+      const relay = await startCloud({db:db.url,port:0,testLocal:true});
+      await relay.stop();
+    });
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+}, 90_000);

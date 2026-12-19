@@ -8,9 +8,8 @@ import { readViewerInkArgb, paperProMaskColor, supportsPaperProInk, type NativeS
 import {
     AssetRecordType,
     createShapeId,
-    DefaultFontFamilies,
     defaultHandleExternalTldrawContent,
-    getDisplayValues,
+    defaultHandleExternalTextContent,
     isShapeId,
     isEqual,
     Mat,
@@ -19,7 +18,6 @@ import {
     getIndicesBetween,
     isPageId,
     type IndexKey,
-    type PathBuilder,
     type TLContent,
     type TLInstance,
     type TLAssetId,
@@ -45,28 +43,17 @@ import {
     type LocalOp,
     type OpVersion,
     type OverlayShape,
+    type PaintPosition,
 } from '@weft/sync-engine'
 import {
-    drawShapeToInk,
     decodeRmPointData,
     readRmPointData,
     penToBrush,
+    penColorName,
     lineToDrawShape,
-    textToGlyphParts,
-    wrappedLineCount,
-    fillContours,
-    walkPathCommands,
-    pathBuilderCommands,
-    flattenSvgD,
-    polylineToPoints,
     mapToRmSpace,
-    applyDashPattern,
-    dottedDots,
-    tldrawWidthToRmMarkerWidth,
     RM_SCALE,
     type InkStroke,
-    type ShapeTransform,
-    type GlyphPart,
 } from '@weft/rm-ink'
 import { TextHistory, pageText, requireTextLayout, PageTextError, RefResolver, type NativeReplacement, type NativePlacement } from '@weft/sync-engine'
 import {
@@ -80,6 +67,7 @@ import {
     Pen,
     PenColor,
     type Line,
+    type SceneLineItemBlock,
     type Image,
     type Text,
 } from '@weft/rm-format'
@@ -93,7 +81,6 @@ import {
     type RichLine,
 } from './device-text-richtext'
 import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
-import { textFromNode, canonicalRichText } from './richtext-plain'
 import {
     nativeTextFontSpecs,
     canvasMeasure,
@@ -104,8 +91,9 @@ import {
 import { computeAnchorOffsets } from './text-anchor-layout'
 import { imageTexture, imageVertices } from './image-texture'
 import { CanvasHistory, guardHistory, isReplayingHistory } from './canvas-history'
-import type { ProjectionFontLoader, ProjectionFamily, ProjectionFontKey } from './projection-fonts'
-import { measureRichProjection, richProjection } from './richtext-projection'
+import { canvasGroups, displayStack, validIndex } from './canvas-order'
+import { extractPlainText, projectionKeys, projectionRevision, RETRY_TEXT_PROJECTION, ShapeInkProjector } from './shape-projection'
+import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts'
 import { atom, getPointsFromDrawSegments } from 'tldraw'
 import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
 
@@ -121,7 +109,6 @@ function shapeAnchor(shape: TLShape): AnchorOffset {
     }
 }
 
-const STROKE_SIZES: Record<string, number> = { s: 2, m: 3.5, l: 5, xl: 10 }
 // One gesture can update content, opacity and paint order together. Retain
 // the first stroke's metadata until completion and the original edit clocks
 // across projection retries. Native moves use their original geometry instead.
@@ -135,11 +122,10 @@ type OverlayEdit = {
     repaint?: boolean
 }
 type InkGesture = { kind: 'ink'; before: TLDrawShape | null; layer: LayerRef | null }
-type Gesture = OverlayEdit | { kind: 'restore' } | { kind: 'image' } | InkGesture
+type Gesture = OverlayEdit | { kind: 'restore' } | { kind: 'image' } | { kind: 'order' } | InkGesture
 type ShapeEdit = Gesture | { kind: 'delete'; version: OpVersion; interrupted: Gesture | undefined }
 
-const FONT_SIZES: Record<string, number> = { s: 18, m: 24, l: 36, xl: 44 }
-const SYNCABLE = new Set(['draw', 'geo', 'arrow', 'line', 'text', 'highlight', 'note'])
+const SYNCABLE = new Set(['draw', 'geo', 'arrow', 'line', 'text', 'highlight', 'note', 'group'])
 
 function penStyle({ rmTool, rmPenColor, rmThicknessScale, rmBrush }: TLShape['meta']) {
     if (typeof rmTool === 'number' && Object.hasOwn(Pen, rmTool) && penToBrush(rmTool) === rmBrush &&
@@ -184,12 +170,14 @@ export interface NotebookPage {
     camera?: import('./page-camera').PageCamera | undefined
     templates?: {
         current: string
+        readOnly?: boolean
         load(): Promise<Uint8Array | undefined>
         pick(name: string): void
         changed?: (name: string) => void
         refresh?: () => void
     } | undefined
     preview?: boolean | 'fit'
+    sharedEditor?: boolean
     paper?: import('../pdf-render').PaperImage | undefined
     journal: import('@weft/sync-engine').PageJournal & {
         source?: import('../../../../../device/revisions/client').PageSource | undefined
@@ -202,6 +190,14 @@ export interface NotebookPage {
     pendingText?(text: string, final?: boolean): Promise<void>
     hiddenShapes?(shapes: OverlayShape[]): void
     editingText?(active: boolean): void
+}
+
+export interface DetachedPreview {
+    revision: string
+    source: OverlayShape
+    proposal: Extract<LocalOp, { type: 'upsert-shape' }>
+    before: (InkStroke & { nativeColor: PenColor })[]
+    after: InkStroke[]
 }
 
 export interface ControllerOptions {
@@ -242,7 +238,6 @@ function sameNativeLine(a: Line, b: Line): boolean {
 }
 
 const EDIT_DEBOUNCE_MS = 180
-const RETRY_TEXT_PROJECTION = Symbol('retry-text-projection')
 
 export class StudioController {
     private session!: OfflineSession
@@ -264,7 +259,7 @@ export class StudioController {
     /** Refresh the page size after journal and text updates. */
     onMetaChanged: (() => void) | null = null
     private pending = new Map<TLShapeId, ShapeEdit>()
-    private browserOrderTies = new Map<string, { accepted: IndexKey; displayed: IndexKey }>()
+    private readonly orderedInk = new Set<TLShapeId>()
     private browserOrderNeedsRefresh = false
     private erased = new Map<TLShapeId, { placement: NativePlacement; interrupted?: Gesture | undefined }>()
     private issuedShapeVersions = new Map<string, number>()
@@ -312,9 +307,26 @@ export class StudioController {
         }
         editor.registerExternalAssetHandler('url', null)
         editor.registerExternalAssetHandler('file', null)
+        if (notebook.preview) {
+            editor.registerExternalContentHandler('tldraw', null)
+            editor.registerExternalContentHandler('files', null)
+            editor.registerExternalContentHandler('text', null)
+            this.renderInitial()
+            void this.settleDeviceFonts()
+            editor.updateInstanceState({ isReadonly: true })
+            return !this.disposed && notebook.current()
+        }
         editor.registerExternalContentHandler('tldraw', async input => {
-            if (canPaste(input.content)) await defaultHandleExternalTldrawContent(editor, input)
+            if (!canPaste(input.content)) return
+            if (notebook.sharedEditor) {
+                const { safeGuestContent } = await import('../branches/shape-guard')
+                if (this.disposed || !input.content.shapes.every(shape => safeGuestContent(shape.props))) return
+            }
+            await defaultHandleExternalTldrawContent(editor, input)
         })
+        // Pasted HTML can carry link marks or remote resources.
+        if (notebook.sharedEditor) editor.registerExternalContentHandler('text', ({ text, point }) =>
+            defaultHandleExternalTextContent(editor, { text, ...point && { point } }))
         const drawFont = this.ensureFont()
         this.registerImageDrop()
         // Select All bypasses the SDK visibility callback. Keep canvas
@@ -324,7 +336,7 @@ export class StudioController {
             const selectedShapeIds = prev.selectedShapeIds === next.selectedShapeIds
                 ? next.selectedShapeIds : this.canvasTargets(next.selectedShapeIds)
             const erasingShapeIds = prev.erasingShapeIds === next.erasingShapeIds
-                ? next.erasingShapeIds : this.canvasTargets(next.erasingShapeIds)
+                ? next.erasingShapeIds : this.canvasTargets(next.erasingShapeIds, true)
             return selectedShapeIds === next.selectedShapeIds && erasingShapeIds === next.erasingShapeIds
                 ? next : { ...next, selectedShapeIds, erasingShapeIds }
         })
@@ -374,16 +386,21 @@ export class StudioController {
                     if (record.typeName === 'binding' && record.type === 'arrow') this.queueArrow(record.fromId)
                 }
                 for (const [before, after] of Object.values(changes.updated)) {
-                    if (before.typeName === 'shape' && after.typeName === 'shape' && after.meta.rmBrush &&
-                        before.parentId !== after.parentId && sameNativeShapeGeometry(before, after)) {
+                    let preservedPose = false
+                    if (before.typeName === 'shape' && after.typeName === 'shape' && before.parentId !== after.parentId &&
+                        (after.type === 'group' || after.type === 'frame' || after.meta.rmBrush && sameNativeShapeGeometry(before, after))) {
                         const previous = previousPageTransform(before, id => {
                             const record = changes.updated[id]?.[0] ?? changes.removed[id]
                             if (record?.typeName === 'shape') return record
                             if (!changes.added[id]) return this.editor.getShape(id)
                         })
-                        if (previous && sameTransform(previous, this.editor.getShapePageTransform(after))) continue
+                        preservedPose = !!previous && sameTransform(previous, this.editor.getShapePageTransform(after))
+                        if (after.meta.rmBrush && preservedPose) {
+                            this.queueNativeOrder(after, before)
+                            continue
+                        }
                     }
-                    this.noteChange(after as TLShape, before as TLShape)
+                    this.noteChange(after as TLShape, before as TLShape, preservedPose)
                     if (after.typeName === 'binding' && after.type === 'arrow') this.queueArrow(after.fromId)
                     if (after.typeName === 'shape') {
                         for (const binding of this.editor.getBindingsToShape(after.id, 'arrow')) {
@@ -394,6 +411,7 @@ export class StudioController {
                 for (const record of Object.values(changes.removed)) {
                     if (record.typeName === 'binding' && record.type === 'arrow') this.queueArrow(record.fromId)
                     if (record.typeName !== 'shape') continue
+                    if (record.meta.rmBrush) this.queueGroupMembership(record.parentId)
                     const prior = this.pending.get(record.id)
                     if (prior?.kind !== 'delete') {
                         this.pending.set(record.id, { kind: 'delete', version: this.shapeEditVersion(record.id), interrupted: prior })
@@ -418,7 +436,7 @@ export class StudioController {
         this.editor.on('event', completeDraw)
         this.completedDrawUnsub = () => this.editor.off('event', completeDraw)
         // The first offline text edit needs the font and its outline parser.
-        if (!notebook.preview) await drawFont
+        await drawFont
         return !this.disposed && notebook.current()
     }
 
@@ -440,8 +458,8 @@ export class StudioController {
         this.editor.store.mergeRemoteChanges(fn)
     }
 
-    /** Only a readable detached shape releases its surviving ink for editing.
-     *  Erasing an unreadable shape's last stroke would retire its saved record. */
+    /** A readable detached shape displays its actual surviving native ink.
+     * An unreadable record must never release its original projections. */
     private ownedItemKeys(): Set<string> {
         const owned = new Set<string>()
         for (const s of this.session.currentOverlay.shapes) {
@@ -449,30 +467,6 @@ export class StudioController {
             for (const part of s.rendered) for (const i of part.items) owned.add(itemRefKey(i))
         }
         return owned
-    }
-
-    /** Drop loose-ink tldraw shapes whose doc items are now dead or owned by
-     *  an attached shape (own writes emit no patches to do it). */
-    private pruneInkShapes(): void {
-        const doc = this.session.document
-        const resolver = new RefResolver(doc)
-        const owned = this.ownedItemKeys()
-        const loose = new Set<string>()
-        for (const [itemId, item] of doc.tree().walk()) {
-            if (item.kind !== 'line' && item.kind !== 'image') continue
-            const ref = resolver.toRef(itemId)
-            if (!ref) continue
-            const key = itemRefKey(ref)
-            if (!owned.has(key)) loose.add(key)
-        }
-        const toDelete: TLShapeId[] = []
-        for (const [key, id] of this.inkShapes) {
-            if (!loose.has(key) && this.pending.get(id)?.kind !== 'image') {
-                toDelete.push(id)
-                this.dropInkBinding(key)
-            }
-        }
-        if (toDelete.length) this.editor.deleteShapes(toDelete)
     }
 
     private ensureFont(key: ProjectionFontKey = 'draw') {
@@ -501,43 +495,54 @@ export class StudioController {
         return missing
     }
 
-    /** Detached-shape resolution: re-render from props (text stays text). */
-    async reattachShape(shapeId: string): Promise<void> {
-        if (this.disposed) return
-        const shape = this.editor.getShape(shapeId as TLShapeId)
-        if (!shape) return
-        if (!this.projectionReady(shape)) {
-            if (!(await this.ensureShapeFonts(shape)) || this.disposed || this.editor.getShape(shape.id) !== shape) return
-        }
-        const opacity = this.storedOpacity(shapeId)
-        const op = this.projectShape(shape)
-        if (!op || op === RETRY_TEXT_PROJECTION) return
-        await this.trackCommand(this.applyLocal([op], () => this.remote(() => {
-            this.editor.updateShape({
-                id: shape.id,
-                type: shape.type,
-                opacity,
-                meta: { ...shape.meta, detached: false },
-            })
-            // re-projection replaced the surviving device strokes; their
-            // loose-ink shapes (rendered while detached) must not linger
-            this.pruneInkShapes()
-            if (this.hasHiddenLayers) this.applyLayerVisibility()
-        })))
+    private detachedSource(shapeId: string): OverlayShape | undefined {
+        if (this.disposed || this.opts.notebook.preview || this.isLayerHidden(shapeId as TLShapeId)) return
+        return this.session.currentOverlay.shapes.find(s => s.shapeId === shapeId && s.state === 'detached')
     }
 
-    /** Detached-shape resolution: keep the surviving tablet ink, drop the
-     *  semantic shape (it becomes plain ink owned by the page). */
-    async releaseShape(shapeId: string): Promise<void> {
-        if (this.disposed) return
-        await this.trackCommand(this.applyLocal([{ type: 'release-shape', shapeId, version: this.shapeEditVersion(shapeId) }], () => {
-            const shape = this.editor.getShape(shapeId as TLShapeId)
-            this.remote(() => {
-                if (shape) this.editor.deleteShapes([shape.id])
-                this.renderInkItems(this.ownedItemKeys())
-                this.applyLayerVisibility()
+    /** Preview the exact strokes to be applied. Merely opening or cancelling
+     * this dialog must not allocate a native ID or modify the page. */
+    async previewReattachment(shapeId: string): Promise<DetachedPreview | undefined> {
+        const source = this.detachedSource(shapeId)
+        const shape = this.editor.getShape(shapeId as TLShapeId)
+        if (!source || !shape?.meta.detached) return
+        if (!this.projectionReady(shape) && !await this.ensureShapeFonts(shape)) return
+        if (source !== this.detachedSource(shapeId) || this.editor.getShape(shape.id) !== shape) return
+        const proposal = this.projectShape(shape)
+        if (!proposal || proposal === RETRY_TEXT_PROJECTION || proposal.type !== 'upsert-shape') return
+        const before: DetachedPreview['before'] = []
+        for (const part of source.rendered) for (const ref of part.items) {
+            const key = itemRefKey(ref)
+            const line = this.inkLineSources.get(key)
+            if (!line) return
+            const { dx, dy } = this.inkShapeOff.get(key) ?? NO_ANCHOR
+            before.push({
+                pen: line.tool, color: penColorName(line.color), nativeColor: line.color,
+                points: dx || dy ? line.points.map(p => ({ ...p, x: p.x + dx, y: p.y + dy })) : line.points,
             })
-        }))
+        }
+        const after = proposal.parts.flatMap(part => part.strokes)
+        if (!before.length || !after.length) return
+        return { revision: this.session.localRevision, source, proposal, before, after }
+    }
+
+    async reattachShape(preview: DetachedPreview): Promise<boolean> {
+        const { source, revision, proposal } = preview
+        if (source !== this.detachedSource(source.shapeId) || revision !== this.session.localRevision) return false
+        const op = { ...proposal, expectedDetached: structuredClone(source) }
+        await this.trackCommand(this.applyLocal([op], () => this.reconcileToSessionState()))
+        const saved = this.session.currentOverlay.shapes.find(shape => shape.shapeId === source.shapeId)
+        return saved?.state === 'live' && isEqual(saved.version, proposal.shape.version)
+    }
+
+    /** Release only this shape. Its native strokes retain their IDs and slots. */
+    async releaseShape(shapeId: string): Promise<boolean> {
+        const source = this.detachedSource(shapeId)
+        if (!source) return false
+        await this.trackCommand(this.applyLocal([{
+            type: 'release-shape', shapeId, expectedDetached: structuredClone(source), version: this.shapeEditVersion(shapeId),
+        }], () => this.reconcileToSessionState()))
+        return !this.session.currentOverlay.shapes.some(shape => shape.shapeId === shapeId)
     }
 
     dispose(): void {
@@ -715,7 +720,7 @@ export class StudioController {
     // ----- initial render -----
 
     private renderInitial(): void {
-        this.remote(() => this.renderSceneShapes())
+        this.remote(() => this.editor.run(() => this.renderSceneShapes(), { history: 'ignore', ignoreShapeLock: true }))
     }
 
     /** Device-text wrap points are measured with canvas measureText, which
@@ -833,36 +838,67 @@ export class StudioController {
         for (const [key, id] of [...this.inkShapes]) {
             if (!wantInk.has(key) && this.pending.get(id)?.kind !== 'image') this.dropInkBinding(key)
         }
-        this.remote(() => {
+        this.remote(() => this.editor.run(() => {
+            // SDK deletion cascades to descendants. A remote ungroup or
+            // partial page may leave every child intact.
+            const retiring = new Set([...toDelete, ...toHide])
+            for (const id of retiring) {
+                if (this.editor.getShape(id)?.type !== 'group') continue
+                const children = this.editor.getSortedChildIdsForParent(id).filter(child => !retiring.has(child))
+                if (children.length) this.editor.reparentShapes(children, this.editor.getCurrentPageId())
+            }
             if (toDelete.length) this.editor.deleteShapes(toDelete)
             this.hideUnreadableShapes(toHide)
-            this.renderSceneShapes(unreadable)
-        })
+            this.renderSceneShapes(unreadable, wantInk)
+        }, { history: 'ignore', ignoreShapeLock: true }))
     }
 
     /** Create the ink + overlay shapes for the current session state. Caller
      *  owns the remote() wrapper (so it composes inside onPatch). */
-    private renderSceneShapes(unreadable = this.unreadableShapes()): void {
+    private renderSceneShapes(unreadable = this.unreadableShapes(), loose?: Set<string>): void {
         const _t = performance.now()
         const _lap = (l: string) =>
             console.debug(`weft:render ${l} +${(performance.now() - _t).toFixed(0)}ms`)
         const overlay = this.session.currentOverlay
         _lap('buildView')
         // 1. tablet ink (items owned by no attached shape)
-        this.renderInkItems(this.ownedItemKeys())
+        const owned = this.ownedItemKeys()
+        const readable = overlay.shapes.filter(shape => !unreadable.has(shape.shapeId))
+        if (!loose && readable.some(shape => shape.kind === 'group')) {
+            loose = new Set()
+            const doc = this.session.document
+            const resolver = new RefResolver(doc)
+            for (const [id, item] of doc.tree().walk()) {
+                if (item.kind !== 'line' && item.kind !== 'image') continue
+                const ref = resolver.toRef(id)
+                if (ref && !owned.has(itemRefKey(ref))) loose.add(itemRefKey(ref))
+            }
+        }
+        const { groups, ink } = canvasGroups(readable, loose ?? new Set())
+        this.renderInkItems(owned, undefined, ink)
+        // Snapshot page poses before changing the parent transforms. A
+        // separately moved native stroke retains its own placement.
+        const poses = new Map<TLShapeId, { parentId: TLShape['parentId']; pose: Mat }>()
+        for (const [key, id] of this.inkShapes) {
+            const live = this.editor.getShape(id)
+            if (!live || this.pending.has(id)) continue
+            const parentId = ink.get(key)?.parentId ?? this.editor.getCurrentPageId()
+            if (isPageId(parentId) && isPageId(live.parentId)) continue
+            poses.set(id, { parentId, pose: this.editor.getShapePageTransform(live) })
+        }
         _lap('ink-shapes')
         // 2. overlay shapes restored as native tldraw shapes (text stays text).
         //    A shape with an un-flushed local edit is SKIPPED: the rebuild
         //    preserved it in the editor, and overwriting it with session state
         //    would clobber the pending edit before the debounce projects it.
-        const defs = overlay.shapes
-            .filter(shape => !unreadable.has(shape.shapeId) && !this.deferOpacityWhilePending(shape.shapeId))
+        const defs = readable
+            .filter(shape => !this.deferOpacityWhilePending(shape.shapeId) &&
+                (shape.kind !== 'group' || groups.has(shape.shapeId)))
             .map((shape) => ({
                 id: shape.shapeId as TLShapeId,
                 type: overlayShapeType(shape),
-                // Snapshot reconciliation already treats stored poses as page-relative.
-                ...this.displayOverlayPose(shape, 'page'),
-                index: this.displayIndex(shape),
+                ...this.displayOverlayPose(shape, groups),
+                index: validIndex(shape.browserIndex) ? shape.browserIndex : undefined,
                 props: browserOverlayProps(shape) as never,
                 opacity: displayOpacity(shape),
                 meta: { weft: true, detached: shape.state === 'detached', weftHistory: this.canvasHistory.stamps(shape.shapeId) },
@@ -877,18 +913,31 @@ export class StudioController {
         const toUpdate = defs.filter((d) => {
             const live = this.editor.getShape(d.id)
             if (!live) return false
-            if (live.opacity !== d.opacity || (d.index !== undefined && live.index !== d.index) ||
+            if (live.opacity !== d.opacity || live.parentId !== d.parentId ||
                 live.meta.weft !== true || live.meta.detached !== d.meta.detached ||
                 !isEqual(live.meta.weftHistory, d.meta.weftHistory)) return true
             // A tablet move changes the accepted pose independently of the hash.
             const desired = Mat.Translate(d.x, d.y).rotate(d.rotation)
-            return !sameTransform(this.editor.getShapeLocalTransform(live), desired) ||
-                hashOf(live, this.editor) !== revByShape.get(d.id)
+            if (live.type !== d.type || !sameTransform(this.editor.getShapeLocalTransform(live), desired)) return true
+            // Native erases and moves clear the projection hash. Compare the
+            // visible props directly so a replay keeps the derived sibling index.
+            const revision = revByShape.get(d.id)
+            return revision === '' ? !isEqual(live.props, d.props) : hashOf(live, this.editor) !== revision
         })
         if (toCreate.length) this.editor.createShapes(toCreate as never[])
         if (toUpdate.length) this.editor.updateShapes(toUpdate as never[])
+        const reparent: TLShapePartial[] = []
+        for (const [id, { parentId, pose }] of poses) {
+            const live = this.editor.getShape(id)
+            if (!live || (live.parentId === parentId && sameTransform(pose, this.editor.getShapePageTransform(live)))) continue
+            const parent = isPageId(parentId) ? undefined : this.editor.getShape(parentId)
+            const local = parent ? Mat.Compose(Mat.Inverse(this.editor.getShapePageTransform(parent)), pose) : pose
+            reparent.push({ id, type: live.type, parentId: parent?.id ?? this.editor.getCurrentPageId(),
+                x: local.e, y: local.f, rotation: Math.atan2(local.b, local.a) })
+        }
+        if (reparent.length) this.editor.updateShapes(reparent)
         this.restoreOverlayArrowLinks()
-        this.applyBrowserOrderTies()
+        this.applyBrowserOrder()
         // Re-apply per-layer visibility on every render: the scene walk yields
         // hidden-layer items too, so without this a hidden layer renders VISIBLE
         // on open / re-bootstrap / editRootText. Idempotent (reads the doc).
@@ -903,129 +952,52 @@ export class StudioController {
             const id = shape.shapeId as TLShapeId
             if (shape.kind === 'arrow' && shape.state === 'live' && !this.pending.has(id) &&
                 shape.props && typeof shape.props === 'object') {
-                restoreArrowLinks(this.editor, id, shape.props)
+                const targets = shape.inkTargets && new Map(shape.inkTargets.map(target =>
+                    [target.shapeId, this.inkShapes.get(itemRefKey(target.item))]))
+                restoreArrowLinks(this.editor, id, shape.props, targets)
             }
         }
     }
 
-    private displayOverlayPose(shape: OverlayShape, coordinateSpace = shape.coordinateSpace) {
+    private displayOverlayPose(shape: OverlayShape, groups: ReadonlyMap<string, OverlayShape>) {
         const { x, y, rotation } = shape
-        // Unmarked incremental patches keep their historical local interpretation.
-        if (coordinateSpace === 'page') {
-            const live = this.editor.getShape(shape.shapeId as TLShapeId)
-            // The SDK would otherwise pick a nearby container for a new shape.
-            if (!live && shape.coordinateSpace === 'page') {
-                return { x, y, rotation, parentId: this.editor.getCurrentPageId() }
-            }
-            if (live && !isPageId(live.parentId)) {
-                const local = Mat.Compose(
-                    Mat.Inverse(this.editor.getShapeParentTransform(live)),
-                    Mat.Translate(x, y).rotate(rotation),
-                )
-                return { x: local.e, y: local.f, rotation: Math.atan2(local.b, local.a) }
-            }
-        }
-        return { x, y, rotation }
+        const parent = shape.parentId && groups.get(shape.parentId)
+        if (!parent) return { x, y, rotation, parentId: this.editor.getCurrentPageId() }
+        const local = Mat.Compose(
+            Mat.Inverse(Mat.Translate(parent.x, parent.y).rotate(parent.rotation)),
+            Mat.Translate(x, y).rotate(rotation),
+        )
+        return { x: local.e, y: local.f, rotation: Math.atan2(local.b, local.a), parentId: parent.shapeId as TLShapeId }
     }
 
-    private displayIndex(shape: OverlayShape): IndexKey | undefined {
-        const index = shape.browserIndex
-        if (typeof index !== 'string' || !T.indexKey.isValid(index)) return
-        const live = this.editor.getShape(shape.shapeId as TLShapeId)
-        if (live && !isPageId(live.parentId)) return
-        const tie = this.browserOrderTies.get(shape.shapeId)
-        return tie?.accepted === index ? tie.displayed : index
-    }
-
-    private collectSplitBrowserTies(ops: LocalOp[]): void {
-        if (!this.browserOrderTies.size) return
-        const orderWrites = new Map<string, string>()
-        for (const op of ops) {
-            if (op.type === 'set-browser-index') orderWrites.set(op.shapeId, op.index)
-            else if (op.type === 'upsert-shape' && op.shape.browserIndex !== undefined) {
-                orderWrites.set(op.shape.shapeId, op.shape.browserIndex)
-            }
-        }
-        if (!orderWrites.size) return
-        const indices = [...orderWrites.values()]
-        const persisted = new Map(this.session.currentOverlay.shapes.map(shape => [shape.shapeId, shape]))
-        for (const [shapeId, { accepted, displayed }] of this.browserOrderTies) {
-            if (orderWrites.has(shapeId) || this.pending.has(shapeId as TLShapeId) ||
-                !indices.some(index => index > accepted && index < displayed)) continue
-            const stored = persisted.get(shapeId)
-            const live = this.editor.getShape(shapeId as TLShapeId)
-            if (stored?.browserIndex !== accepted || !live || live.index !== displayed || !isPageId(live.parentId)) continue
-            ops.push({ type: 'set-browser-index', shapeId, from: accepted, index: displayed, version: this.shapeEditVersion(shapeId) })
-        }
-    }
-
-    /** SDK keys can coincide on concurrent writers. Resolve only the display
-     * keys, with a stable tie-break and without changing native records. */
-    private applyBrowserOrderTies(): void {
+    /** Native sequence order, including pen marks and photos, is authoritative.
+     * A received revision only changes the SDK display. It cannot emit another
+     * journal operation or replace a user's still-pending placement. */
+    private applyBrowserOrder(): void {
         this.browserOrderNeedsRefresh = this.pending.size > 0
-        const keys = new Map<IndexKey, TLShape[]>()
-        const bounds = new Set<IndexKey>()
-        const acceptedIds = new Set<string>()
-        const retained = new Map<string, { accepted: IndexKey; displayed: IndexKey }>()
-        const pendingSlots = [...this.pending.values()].flatMap(edit => edit.kind === 'overlay' && edit.index ? [edit.index] : [])
-        let differs = false
-        for (const { shapeId, browserIndex } of this.session.currentOverlay.shapes) {
-            if (this.pending.has(shapeId as TLShapeId)) {
-                const tie = this.browserOrderTies.get(shapeId)
-                if (tie) retained.set(shapeId, tie)
-                continue
-            }
-            if (typeof browserIndex !== 'string' || !T.indexKey.isValid(browserIndex)) continue
-            const shape = this.editor.getShape(shapeId as TLShapeId)
-            if (!shape || !isPageId(shape.parentId)) continue
-            differs ||= shape.index !== browserIndex
-            const tie = this.browserOrderTies.get(shapeId)
-            // An unflushed insertion already uses this display gap. Keep it
-            // until the local batch can persist the crossed sibling's slot.
-            if (tie?.accepted === browserIndex && shape.index === tie.displayed &&
-                pendingSlots.some(index => index > browserIndex && index < tie.displayed)) {
-                retained.set(shapeId, tie)
-                continue
-            }
-            acceptedIds.add(shapeId)
-            const group = keys.get(browserIndex)
-            if (group) group.push(shape)
-            else keys.set(browserIndex, [shape])
-            bounds.add(browserIndex)
-        }
-        if (!this.browserOrderTies.size && !differs && keys.size === acceptedIds.size) return
-        for (const shape of this.editor.getCurrentPageShapes()) {
-            if (isPageId(shape.parentId) && !acceptedIds.has(shape.id)) bounds.add(shape.index)
-        }
-        const sortedBounds = [...bounds].sort()
-        const updates: { id: TLShapeId; type: TLShape['type']; index: IndexKey }[] = []
-        for (const [position, accepted] of sortedBounds.entries()) {
-            const group = keys.get(accepted)
-            if (!group) continue
-            if (group.length === 1) {
-                const shape = group[0]!
-                if (shape.index !== accepted) updates.push({ id: shape.id, type: shape.type, index: accepted })
-                continue
-            }
-            group.sort((left, right) => left.id < right.id ? -1 : 1)
-            const upper = sortedBounds[position + 1] ?? null
-            let lower = accepted
-            const previous = group.slice(1).map(shape => this.browserOrderTies.get(shape.id))
-            const reusable = previous.every(tie => {
-                if (!tie || tie.accepted !== accepted || tie.displayed <= lower ||
-                    (upper !== null && tie.displayed >= upper)) return false
-                lower = tie.displayed
-                return true
-            })
-            const indices = [accepted, ...(reusable ? previous.map(tie => tie!.displayed) :
-                getIndicesBetween(accepted, upper, group.length - 1))]
-            for (const [index, shape] of group.entries()) {
-                const displayed = indices[index]!
-                if (shape.index !== displayed) updates.push({ id: shape.id, type: shape.type, index: displayed })
-                if (displayed !== accepted) retained.set(shape.id, { accepted, displayed })
+        if (this.browserOrderNeedsRefresh) return
+        const doc = this.session.document
+        const refs = new RefResolver(doc)
+        const owners = new Map(this.inkShapes)
+        const keys = new Map<TLShapeId, IndexKey>()
+        for (const shape of this.session.currentOverlay.shapes) {
+            const id = shape.shapeId as TLShapeId
+            if (validIndex(shape.browserIndex)) keys.set(id, shape.browserIndex)
+            if (shape.state !== 'live') continue
+            for (const part of shape.rendered) for (const item of part.items) owners.set(itemRefKey(item), id)
+            for (const child of shape.inkChildren ?? []) {
+                const assigned = this.inkShapes.get(itemRefKey(child.item))
+                if (assigned && validIndex(child.index)) keys.set(assigned, child.index)
             }
         }
-        this.browserOrderTies = retained
+        const ordered: TLShapeId[] = []
+        for (const [id, item] of doc.tree().walk()) {
+            if (item.kind !== 'line' && item.kind !== 'image') continue
+            const ref = refs.toRef(id)
+            const owner = ref && owners.get(itemRefKey(ref))
+            if (owner) ordered.push(owner)
+        }
+        const updates = displayStack(this.editor.getCurrentPageShapes(), ordered, keys)
         if (updates.length) this.editor.run(() => this.editor.updateShapes(updates), {
             history: 'ignore', ignoreShapeLock: true,
         })
@@ -1251,7 +1223,9 @@ export class StudioController {
 
     private readonly insertingPhotos = new Set<string>()
 
-    private renderInkItems(excluded: Set<string>, localPhoto?: string): void {
+    private renderInkItems(
+        excluded: Set<string>, localPhoto?: string, grouped?: ReturnType<typeof canvasGroups>['ink'],
+    ): void {
         const _t = performance.now()
         const doc = this.session.document
         const resolver = new RefResolver(doc)
@@ -1274,6 +1248,7 @@ export class StudioController {
         let pendingStart = 0
         const moves: { key: string; offset: AnchorOffset; change: TLShapePartial }[] = []
         const selected = this.editor.inputs.getIsPointing() ? new Set(this.editor.getSelectedShapeIds()) : null
+        const reserved = new Set(this.session.currentOverlay.shapes.map(s => s.shapeId))
         for (const [itemId, item] of doc.tree().walk()) {
             if (item.kind !== 'line' && item.kind !== 'image') continue
             const ref = resolver.toRef(itemId)
@@ -1350,7 +1325,10 @@ export class StudioController {
             // Leave this one placement for its own user-sourced Undo step.
             if (localPhoto ? item.kind !== 'image' || item.filename !== localPhoto :
                 item.kind === 'image' && item.filename && this.insertingPhotos.has(item.filename)) continue
-            const id = createShapeId()
+            const native = 'native-' + ref.authorUuid + '-' + ref.clock
+            let id = grouped?.get(key)?.id ?? createShapeId(native)
+            for (let i = 1; reserved.has(id) || this.editor.getShape(id); i++) id = createShapeId(native + '-' + i)
+            reserved.add(id)
             const record = item.kind === 'image' ? this.imageRecord(id, item, off) : lineToDrawShape(id, item)
             if (!record) continue
             if (record.type === 'draw') {
@@ -1583,7 +1561,20 @@ export class StudioController {
         else if (!before) edit.before = null
     }
 
-    private noteChange(record: TLShape, before?: TLShape): void {
+    private queueGroupMembership(parent: TLShape['parentId']): void {
+        if (isShapeId(parent) && this.editor.getShape(parent)?.type === 'group') {
+            this.editOverlay(parent).projection = 'content'
+        }
+    }
+
+    private queueNativeOrder(shape: TLShape, before?: TLShape): void {
+        if (before && before.parentId !== shape.parentId) this.queueGroupMembership(before.parentId)
+        this.queueGroupMembership(shape.parentId)
+        this.orderedInk.add(shape.id)
+        if (!this.pending.has(shape.id)) this.pending.set(shape.id, { kind: 'order' })
+    }
+
+    private noteChange(record: TLShape, before?: TLShape, preservedPose = false): void {
         if (record.typeName !== 'shape') return
         const prior = this.pending.get(record.id)
         if (prior?.kind === 'delete') {
@@ -1592,6 +1583,7 @@ export class StudioController {
             else this.pending.delete(record.id)
         }
         if (record.meta.rmBrush && !before) {
+            this.queueGroupMembership(record.parentId)
             if (prior?.kind === 'delete') return
             const erased = this.erased.get(record.id)
             if (erased) this.pending.set(record.id, erased.interrupted ?? { kind: 'restore' })
@@ -1600,6 +1592,9 @@ export class StudioController {
                 else this.queueInk(record.id, null)
             }
             return
+        }
+        if (record.meta.rmBrush && before && (record.index !== before.index || record.parentId !== before.parentId)) {
+            this.queueNativeOrder(record, before)
         }
         if (record.meta.rmBrush && before && record.x === before.x && record.y === before.y &&
             record.rotation === before.rotation && record.parentId === before.parentId) {
@@ -1613,20 +1608,30 @@ export class StudioController {
             }
             return
         }
-        // Containers can move without a change to any child record. We
-        // store page coordinates, so reproject leaves through the new parent.
+        // A container can move or cross a sibling without an event on its
+        // children. Keep geometry and ordering separate so grouping an
+        // untouched native pen stroke does not round-trip its samples.
         if (record.type === 'group' || record.type === 'frame') {
-            if (!before || (record.x === before.x && record.y === before.y &&
-                record.rotation === before.rotation && record.parentId === before.parentId)) return
-            for (const id of this.editor.getShapeAndDescendantIds([record.id])) {
+            const moved = !preservedPose && before && (record.x !== before.x || record.y !== before.y ||
+                record.rotation !== before.rotation || record.parentId !== before.parentId)
+            const ordered = !before || record.index !== before.index || record.parentId !== before.parentId
+            if (moved || ordered) for (const id of this.editor.getShapeAndDescendantIds([record.id])) {
+                if (id === record.id) continue
                 const child = this.editor.getShape(id)
                 if (!child || child.meta.detached) continue
                 if (child.meta.rmBrush) {
-                    if (child.type === 'image') this.pending.set(id, { kind: 'image' })
-                    else this.queueInk(id, null)
-                } else if (SYNCABLE.has(child.type)) this.editOverlay(id).projection = 'content'
+                    if (ordered) this.queueNativeOrder(child)
+                    if (moved) {
+                        if (child.type === 'image') this.pending.set(id, { kind: 'image' })
+                        else this.queueInk(id, null)
+                    }
+                } else if (SYNCABLE.has(child.type)) {
+                    const edit = this.editOverlay(id)
+                    if (ordered) edit.index = child.index
+                    if (moved) edit.projection = 'content'
+                }
+                for (const binding of this.editor.getBindingsToShape(id, 'arrow')) this.queueArrow(binding.fromId)
             }
-            return
         }
         if (!SYNCABLE.has(record.type)) return
         // a detached shape is FROZEN: re-projecting it would re-render stale
@@ -1638,7 +1643,7 @@ export class StudioController {
         if (!before || before.opacity !== record.opacity) {
             edit.opacity = { opacity: record.opacity, opacityVersion: edit.version }
         }
-        if (isPageId(record.parentId) && (!before || before.index !== record.index || before.parentId !== record.parentId)) {
+        if (!before || before.index !== record.index || before.parentId !== record.parentId) {
             edit.index = record.index
         }
         if ((record.type === 'draw' || record.type === 'highlight') && !(record as TLDrawShape).props.isComplete) {
@@ -1675,7 +1680,7 @@ export class StudioController {
     }
 
     private async applyLocal(ops: LocalOp[], render?: () => void): Promise<void> {
-        if (this.disposed) return
+        if (this.disposed || this.opts.notebook.preview) return
         const failure = this.saveFailure
         try {
             await this.session.apply(ops, () => {
@@ -1742,7 +1747,7 @@ export class StudioController {
 
     /** Keep the outgoing editor alive until its completed edits reach local storage. */
     async saveBeforeNavigation(): Promise<void> {
-        if (!this.session || this.disposed) return
+        if (!this.session || this.disposed || this.opts.notebook.preview) return
         try {
             do {
                 this.editor.complete()
@@ -1837,6 +1842,7 @@ export class StudioController {
         const overlay = new Map<TLShapeId, OverlayEdit>()
         const replacements = new Map<TLShapeId, NativeReplacement>()
         const inkMoves = new Map<TLShapeId, InkGesture>()
+        const ordered = new Set<TLShapeId>()
         let deleting = false
         let moving = false
         for (const [id, edit] of batch) {
@@ -1858,11 +1864,12 @@ export class StudioController {
                     const erased = this.erased.get(id)
                     if (erased) replacements.set(id, erased.placement)
                 } else if (edit.kind === 'ink') inkMoves.set(id, edit)
-                else {
+                else if (edit.kind === 'image') {
                     const op = this.projectImageMove(id)
                     if (op) replacements.set(id, op)
                 }
             }
+            if (!this.pending.has(id) && this.orderedInk.delete(id) && edit.kind !== 'delete') ordered.add(id)
         }
         if (moving) this.schedule() // pointer release may emit no store change
         const transforms = this.projectInkTransforms(ops, inkMoves, replacements)
@@ -1876,13 +1883,13 @@ export class StudioController {
             if (!shape || shape.meta.detached) continue
             const edit = overlay.get(shapeId)!
             const { index, version, opacity } = edit
-            const orderVersion = index === shape.index && isPageId(shape.parentId) ? version : undefined
+            const orderVersion = index === shape.index ? version : undefined
             if (edit.projection === 'metadata') {
                 if (opacity) ops.push({ type: 'set-opacity', shapeId, opacity: opacity.opacity, version: opacity.opacityVersion })
                 if (orderVersion && index !== undefined) {
                     orders ??= new Map(this.session.currentOverlay.shapes.map(s => [s.shapeId, s]))
                     const stored = orders.get(shapeId)
-                    if (stored && stored.browserIndex !== index) ops.push({ type: 'set-browser-index', shapeId, index, version })
+                    if (stored) ops.push({ type: 'set-browser-index', shapeId, index, version })
                 }
                 continue
             }
@@ -1904,10 +1911,8 @@ export class StudioController {
             if (text) await this.opts.notebook.pendingText?.(text)
         }
 
+        const orderChanged = this.capturePaintOrder(ops, replacements, transforms, ordered)
         if (ops.length && !this.disposed) {
-            const orderChanged = ops.some(op => op.type === 'set-browser-index' ||
-                (op.type === 'upsert-shape' && op.shape.browserIndex !== undefined))
-            if (orderChanged) this.collectSplitBrowserTies(ops)
             await this.applyLocal(ops, () => {
                 if (this.disposed) return
                 if (transforms.length) this.rebindTransformedInk(transforms)
@@ -1927,12 +1932,13 @@ export class StudioController {
                 else if (this.hasHiddenLayers) this.applyLayerVisibility()
                 else for (const op of ops) {
                     // Avoid walking the page on every stroke when all layers are visible.
-                    if (op.type === 'upsert-shape' && op.layer) this.overlayLayers.set(op.shape.shapeId, op.layer)
+                    if (op.type === 'upsert-shape' && op.layer) {
+                        const layer = accepted.shapes.find(s => s.shapeId === op.shape.shapeId)?.layer
+                        if (layer) this.overlayLayers.set(op.shape.shapeId, layer)
+                    }
                 }
-                // The local gesture may introduce or dissolve a paint-index
-                // tie. Our own echo won't request a repaint.
-                if (orderChanged || this.browserOrderNeedsRefresh || this.browserOrderTies.size > 0) {
-                    this.remote(() => this.applyBrowserOrderTies())
+                if (orderChanged || this.browserOrderNeedsRefresh) {
+                    this.remote(() => this.applyBrowserOrder())
                 }
             })
         }
@@ -2118,7 +2124,8 @@ export class StudioController {
     }
 
     get canEditDeviceText(): boolean {
-        return !!this.session?.canEditText && !this.textCommands.length && !this.deviceTextWork && !this.deviceTextConflict
+        return !this.opts?.notebook?.preview && !!this.session?.canEditText &&
+            !this.textCommands.length && !this.deviceTextWork && !this.deviceTextConflict
     }
 
     private setDeviceTextConflict(conflict: StudioController['deviceTextConflict']): void {
@@ -2333,9 +2340,8 @@ export class StudioController {
         const target: { bold: boolean; italic: boolean }[] = []
         for (const line of lines) {
             for (const seg of line.segments) {
-                // one entry per CODE POINT (planFormatEdits walks code points via
-                // expandItem's [...value]); counting UTF-16 units would over-count
-                // by one per emoji/astral char and drop the whole mark plan (#79)
+                // Formatting uses visible code points. An astral character
+                // occupies two native clocks but one formatting position.
                 for (const _ch of seg.text) {
                     target.push({ bold: seg.bold, italic: seg.italic })
                 }
@@ -2401,7 +2407,12 @@ export class StudioController {
         this.onLayersChanged?.()
     }
 
+    get canChangeLayers() {
+        return !this.opts.notebook.preview && !this.opts.notebook.sharedEditor
+    }
+
     async createLayer(label: string): Promise<void> {
+        if (!this.canChangeLayers) return
         await this.trackCommand(this.applyLocal([{ type: 'create-layer', label }], () => {
             this.applyLayerVisibility()
             this.onLayersChanged?.()
@@ -2409,6 +2420,7 @@ export class StudioController {
     }
 
     async setLayerVisible(ref: LayerRef, visible: boolean): Promise<void> {
+        if (!this.canChangeLayers) return
         await this.trackCommand(this.applyLocal([{ type: 'set-layer-visible', layer: ref, visible }], () => {
             this.applyLayerVisibility()
             this.onLayersChanged?.()
@@ -2416,6 +2428,7 @@ export class StudioController {
     }
 
     private hasHiddenLayers = false
+    private multiLayer = false
     private readonly overlayLayers = new Map<string, LayerRef>()
     private readonly hiddenShapes = atom<ReadonlySet<TLShapeId>>('Hidden notebook shapes', new Set())
 
@@ -2423,15 +2436,19 @@ export class StudioController {
         return this.hiddenShapes.get().has(id)
     }
 
-    private canvasTargets(ids: TLShapeId[]): TLShapeId[] {
+    private readonly detachedInk = new Set<TLShapeId>()
+    private readonly detachedShapes = new Set<TLShapeId>()
+
+    private canvasTargets(ids: TLShapeId[], erasing = false): TLShapeId[] {
         const hidden = this.hiddenShapes.get()
-        if (!hidden.size && !ids.includes('shape:device-text' as TLShapeId)) return ids
+        if (!hidden.size && !this.detachedShapes.size && !ids.includes('shape:device-text' as TLShapeId)) return ids
+        const blocked = (id: TLShapeId) => id === 'shape:device-text' || hidden.has(id) ||
+            this.detachedShapes.has(id) || !erasing && this.detachedInk.has(id)
         const allowed = ids.filter(id => {
-            if (id === 'shape:device-text' || hidden.has(id)) return false
-            if (!hidden.size) return true
+            if (blocked(id)) return false
             if (this.editor.getShape(id)?.type !== 'group') return true
             for (const child of this.editor.getShapeAndDescendantIds([id])) {
-                if (this.isLayerHidden(child)) return false
+                if (blocked(child)) return false
             }
             return true
         })
@@ -2440,13 +2457,13 @@ export class StudioController {
 
     private setHiddenShapes(ids: Set<TLShapeId>): void {
         const previous = this.hiddenShapes.get()
-        if (previous.size === ids.size && [...ids].every(id => previous.has(id))) return
-        this.hiddenShapes.set(ids)
+        if (previous.size !== ids.size || [...ids].some(id => !previous.has(id))) this.hiddenShapes.set(ids)
+        else if (!this.detachedShapes.size) return
         // Visibility is display state. Leave the stored opacity, bindings and
         // Undo history untouched, including for an edit waiting to be saved.
-        if (ids.size) this.editor.run(() => {
+        if (ids.size || this.detachedShapes.size) this.editor.run(() => {
             this.editor.setSelectedShapes(this.canvasTargets(this.editor.getSelectedShapeIds()))
-            this.editor.setErasingShapes(this.canvasTargets(this.editor.getErasingShapeIds()))
+            this.editor.setErasingShapes(this.canvasTargets(this.editor.getErasingShapeIds(), true))
         }, { history: 'ignore' })
         this.onPaperProInkImported?.()
     }
@@ -2455,7 +2472,18 @@ export class StudioController {
     private applyLayerVisibility(): void {
         const doc = this.session.document
         const layers = doc.layers()
+        this.detachedInk.clear()
+        this.detachedShapes.clear()
+        for (const shape of this.session.currentOverlay.shapes) {
+            if (shape.state !== 'detached') continue
+            this.detachedShapes.add(shape.shapeId as TLShapeId)
+            for (const part of shape.rendered) for (const item of part.items) {
+                const id = this.inkShapes.get(itemRefKey(item))
+                if (id) this.detachedInk.add(id)
+            }
+        }
         this.hasHiddenLayers = layers.some(layer => !layer.visible)
+        this.multiLayer = layers.length > 1
         if (!this.hasHiddenLayers && layers.length < 2) {
             this.overlayLayers.clear()
             return this.setHiddenShapes(new Set())
@@ -2518,6 +2546,14 @@ export class StudioController {
                 if (!owner) continue
                 if (!this.overlayLayers.has(shape.shapeId)) this.overlayLayers.set(shape.shapeId, owner.ref)
                 if (!owner.visible) masked.add(shape.shapeId as TLShapeId)
+            }
+            if (!this.overlayLayers.has(shape.shapeId) && shape.layer) {
+                const { authorUuid, clock } = shape.layer
+                const owner = [...owners.values()].find(({ ref }) => ref.authorUuid === authorUuid && ref.clock === clock)
+                if (owner) {
+                    this.overlayLayers.set(shape.shapeId, owner.ref)
+                    if (!owner.visible) masked.add(shape.shapeId as TLShapeId)
+                }
             }
         }
         this.setHiddenShapes(masked)
@@ -2635,7 +2671,7 @@ export class StudioController {
         for (const [id, op] of replacements) {
             const replacement = this.session.nativeTarget(op)
             const key = replacement && itemRefKey(replacement)
-            if (op.type !== 'move-image') {
+            if ('source' in op) {
                 this.erased.delete(id)
                 if (!key || this.inkShapes.has(key)) {
                     this.remote(() => this.editor.deleteShape(id))
@@ -2655,15 +2691,18 @@ export class StudioController {
                 else this.inkImageSources.set(key, op.source)
             } else {
                 const oldKey = itemRefKey(op.item)
+                if (key === oldKey && this.inkShapes.get(oldKey) === id) continue
                 if (!key || this.inkShapes.has(key) || this.inkShapes.get(oldKey) !== id) {
                     needsRefresh = true
                     continue
                 }
                 const off = this.inkShapeOff.get(oldKey)
                 const image = this.inkImageSources.get(oldKey)
+                const line = this.inkLineSources.get(oldKey)
                 this.dropInkBinding(oldKey)
                 if (off) this.inkShapeOff.set(key, off)
-                if (image) this.inkImageSources.set(key, { ...image, vertices: op.vertices })
+                if (image) this.inkImageSources.set(key, op.type === 'move-image' ? { ...image, vertices: op.vertices } : image)
+                if (line) this.inkLineSources.set(key, line)
             }
             this.inkShapes.set(key, id)
         }
@@ -2691,6 +2730,10 @@ export class StudioController {
         for (const sh of this.session.currentOverlay.shapes)
             for (const part of sh.rendered) for (const i of part.items) referenced.add(itemRefKey(i))
         const items: InkTransform[] = []
+        const lines = new Map<string, SceneLineItemBlock>()
+        if (moves.size > 1) for (const block of doc.blocks) {
+            if (block.type === 'sceneLineItem') lines.set(crdtIdKey(block.itemId), block)
+        }
         for (const shapeId of this.projectionOrder(moves)) {
             const { before, layer } = moves.get(shapeId)!
             const shape = this.editor.getShape(shapeId)
@@ -2700,7 +2743,7 @@ export class StudioController {
             if (key && referenced.has(key)) continue
             const ref = key ? itemFromKey(key) : null
             const id = ref && resolver.toId(ref)
-            const block = id ? doc.findLineItem(id) : null
+            const block = id ? moves.size > 1 ? lines.get(crdtIdKey(id)) : doc.findLineItem(id) : null
             if (key && (!block?.line || block.deletedLength > 0)) continue
             // Portable replay can represent a plain v2 block exactly.
             // Other native records still use the existing transform path.
@@ -2717,6 +2760,7 @@ export class StudioController {
                     }
                     items.push({
                         ref,
+                        editorId: shapeId,
                         // Older clients can still replay a queued move via the
                         // baked-point form if the browser build is rolled back.
                         points: block.line.points.map(point => ({
@@ -2765,7 +2809,7 @@ export class StudioController {
                 }
             })
             if (key && ref) {
-                items.push({ ref, points })
+                items.push({ ref, points, editorId: shapeId })
             } else if (restore?.source.kind === 'line') {
                 placements.set(shapeId, { ...restore, source: { ...restore.source, points } })
             } else if (shape.meta.weftCopyOf) {
@@ -2821,10 +2865,6 @@ export class StudioController {
         return { ts, actor: this.opts.clientId }
     }
 
-    private storedOpacity(shapeId: string): number {
-        return shapeOpacity(this.session.currentOverlay.shapes.find(shape => shape.shapeId === shapeId)?.opacity) ?? 1
-    }
-
     private projectionOrder(batch: ReadonlyMap<TLShapeId, unknown>): Iterable<TLShapeId> {
         if (batch.size < 2) return batch.keys()
         const fresh = new Set<string>(batch.keys())
@@ -2840,6 +2880,123 @@ export class StudioController {
         const reordered = new Set<string>(ordered)
         let next = 0
         return Array.from(batch.keys(), (id) => reordered.has(id) ? ordered[next++]! : id)
+    }
+
+    private groupedInk(groupId: TLShapeId) {
+        const refs = new Map([...this.inkShapes].map(([key, id]) => [id, itemFromKey(key)]))
+        return this.editor.getSortedChildIdsForParent(groupId).flatMap(id => {
+            const shape = this.editor.getShape(id)
+            if (!shape?.meta.rmBrush) return []
+            const item = refs.get(id)
+            return [{ shapeId: id, index: shape.index, ...(item && { item }) }]
+        })
+    }
+
+    private inkTargets(arrowId: TLShapeId) {
+        const native = this.editor.getBindingsFromShape(arrowId, 'arrow').map(b => b.toId)
+            .filter(id => this.editor.getShape(id)?.meta.rmBrush)
+        if (!native.length) return []
+        const refs = new Map([...this.inkShapes].map(([key, id]) => [id, itemFromKey(key)]))
+        return [...new Set(native)].sort().map(shapeId => {
+            const item = refs.get(shapeId)
+            return { shapeId, ...(item && { item }) }
+        })
+    }
+
+    /** Resolve a user gesture against the actual displayed stack, including
+     * native marks with no stored fractional key. The next stationary mark
+     * is an unambiguous portable anchor even when sibling indices coincide. */
+    private capturePaintOrder(
+        ops: LocalOp[], replacements: Map<TLShapeId, NativeReplacement>, transforms: InkTransform[],
+        ordered: ReadonlySet<TLShapeId>,
+    ): boolean {
+        const moving = new Map<TLShapeId, { paint?: PaintPosition }>()
+        const layer = new Map<TLShapeId, LayerRef>()
+        let changed = ordered.size > 0
+        for (const [id, op] of replacements) {
+            op.editorId = id
+            moving.set(id, op)
+            changed ||= op.type === 'paste-ink' || op.type === 'copy-ink'
+            if (op.type === 'paste-ink' && op.layer) layer.set(id, op.layer)
+        }
+        for (const item of transforms) if (item.editorId) moving.set(item.editorId as TLShapeId, item)
+        for (const op of ops) {
+            if (op.type === 'set-browser-index') {
+                changed = true
+                moving.set(op.shapeId as TLShapeId, op)
+            } else if (op.type === 'upsert-shape' && op.shape.kind !== 'group') {
+                const id = op.shape.shapeId as TLShapeId
+                moving.set(id, op)
+                changed ||= op.shape.browserIndex !== undefined
+                if (op.layer) layer.set(id, op.layer)
+            }
+        }
+        if (!changed) return false
+        const doc = this.session.document
+        if (ops.length === 1 && ops[0]?.type === 'upsert-shape' && !ops[0].shape.parentId &&
+            !ops[0].layer && !this.hasHiddenLayers && !this.multiLayer &&
+            this.editor.getSortedChildIdsForParent(this.editor.getCurrentPageId()).at(-1) === ops[0].shape.shapeId) {
+            // The common completed pen stroke needs no second scene walk.
+            ops[0].paint = { before: null, rank: 0 }
+            return false
+        }
+        const marks = new Map<TLShapeId, ItemRef>()
+        for (const [key, id] of this.inkShapes) marks.set(id, itemFromKey(key))
+        for (const id of ordered) {
+            const item = marks.get(id)
+            if (!item || moving.has(id)) continue
+            const op: NativeReplacement = { type: 'set-ink-index', item, editorId: id, paint: { before: null, rank: 0 } }
+            replacements.set(id, op)
+            moving.set(id, op)
+            ops.push(op)
+        }
+        for (const [id, op] of replacements) if ('item' in op) marks.set(id, op.item)
+        for (const shape of this.session.currentOverlay.shapes) {
+            if (shape.state !== 'live') continue
+            const item = shape.rendered.find(part => part.items.length)?.items[0]
+            if (item) marks.set(shape.shapeId as TLShapeId, item)
+        }
+        const refs = new RefResolver(doc)
+        const parent = new Map<string, string>()
+        const ancestors = new Map<string, string>()
+        const layerKey = (id: LayerRef) => (id.authorUuid?.toLowerCase() ?? '@') + ':' + id.clock
+        const parentKeys = new Map<string, string>()
+        const key = (id: Parameters<typeof layerIdToRef>[1]) => {
+            const local = crdtIdKey(id)
+            if (!parentKeys.has(local)) parentKeys.set(local, layerKey(layerIdToRef(doc, id)))
+            return parentKeys.get(local)!
+        }
+        for (const block of doc.blocks) {
+            if (block.type === 'sceneGroupItem' && !block.deletedLength && block.nodeId) {
+                ancestors.set(key(block.nodeId), key(block.parentId))
+            }
+            if (block.type !== 'sceneLineItem' && block.type !== 'sceneImageItem') continue
+            const ref = refs.toRef(block.itemId)
+            if (ref) parent.set(itemRefKey(ref), key(block.parentId))
+        }
+        const first = doc.defaultLayerId()
+        const fallback = first && key(first)
+        const next = new Map<string, ItemRef>()
+        const sorted = this.editor.getCurrentPageShapesSorted()
+        for (let rank = sorted.length - 1; rank >= 0; rank--) {
+            const id = sorted[rank]!.id
+            const item = marks.get(id)
+            const owner = item && parent.get(itemRefKey(item))
+            const target = moving.get(id)
+            if (target) {
+                const group = owner ?? (layer.has(id) ? layerKey(layer.get(id)!) : fallback)
+                target.paint = { before: group && next.get(group) || null, rank }
+            } else if (owner && item) {
+                // A text-anchored subgroup also occupies one whole slot in
+                // its containing layer. Children never escape their anchor.
+                let group: string | undefined = owner
+                for (let i = 0; group && i <= ancestors.size; i++) {
+                    next.set(group, item)
+                    group = ancestors.get(group)
+                }
+            }
+        }
+        return true
     }
 
     private projectShape(
@@ -2861,6 +3018,8 @@ export class StudioController {
             y: page?.f ?? shape.y,
             rotation: page ? Math.atan2(page.b, page.a) : shape.rotation,
             coordinateSpace: 'page',
+            ...(!isPageId(shape.parentId) && this.editor.getShape(shape.parentId)?.type === 'group' &&
+                { parentId: shape.parentId }),
             ...opacityWrite,
             ...(orderVersion && { browserIndex: shape.index, browserIndexVersion: orderVersion }),
             renderRevision: hashOf(shape, this.editor),
@@ -2868,8 +3027,13 @@ export class StudioController {
         }
         // Capture both writers before a rebase. A replica applying this edit
         // may have a different predecessor, even with identical visible fields.
-        const sameProps = prior && isEqual(prior.props, base.props)
-        const samePose = prior && prior.x === base.x && prior.y === base.y && prior.rotation === base.rotation
+        const inkChildren = shape.type === 'group' ? this.groupedInk(shape.id) : undefined
+        const inkTargets = shape.type === 'arrow' ? this.inkTargets(shape.id) : undefined
+        const sameProps = prior && isEqual(prior.props, base.props) &&
+            (!inkTargets || isEqual(prior.inkTargets ?? [], inkTargets)) &&
+            (!inkChildren || isEqual(prior.inkChildren ?? [], inkChildren))
+        const samePose = prior && prior.x === base.x && prior.y === base.y && prior.rotation === base.rotation &&
+            prior.parentId === base.parentId
         if (sameProps && samePose && !orderVersion && !opacityWrite && prior.state === 'live' &&
             prior.coordinateSpace === base.coordinateSpace && prior.renderRevision === base.renderRevision) return null
         base.propsVersion = sameProps ? prior.propsVersion ?? prior.version : version
@@ -2878,573 +3042,13 @@ export class StudioController {
         // The selected layer is for new shapes. A move or a bound arrow
         // redraw must keep the original placement, even after a page switch.
         const existing = prior || this.session.currentOverlay.tombstones?.[shape.id]
-        const layer = this.overlayLayers.get(shape.id) ?? (existing ? undefined : target)
-        switch (shape.type) {
-            case 'draw': {
-                const ink = drawShapeToInk(shape as TLDrawShape, colorOf(shape), this.pageMapper(shape))
-                if (!ink) return null
-                const { isClosed, fill, dash } = (shape as TLDrawShape).props
-                const rendered = ink.points.length > 1 || dash === 'none' ? this.dashStrokes([ink], shape, dash) : [ink]
-                const parts = isClosed ? this.fillParts(shape, [ink], fill) : []
-                if (!rendered.length && !parts.length && dash !== 'none') return null
-                rendered.forEach((stroke, i) => parts.push({
-                    partKey: stroke === ink ? 'whole' : `contour:${i}`, strokes: [stroke],
-                }))
-                return { type: 'upsert-shape', shape: base, parts, ...(layer && { layer }) }
-            }
-            case 'highlight': {
-                // A highlight IS ink — the tablet has a native highlighter. Same
-                // freehand geometry as a draw stroke, but stamped with the
-                // highlighter brush so it renders as a highlight on-device.
-                const ink = drawShapeToInk(
-                    shape as unknown as TLDrawShape,
-                    colorOf(shape),
-                    this.pageMapper(shape),
-                )
-                if (!ink) return null
-                ink.pen = Pen.HIGHLIGHTER_2
-                // A highlighter lays down a MUCH wider band than a pen at the
-                // same size — the draw-shape width formula alone renders it
-                // pen-thin on-device. Widen the band to read as a highlight.
-                for (const p of ink.points) p.width = Math.round(p.width * 3.2)
-                return {
-                    type: 'upsert-shape',
-                    shape: base,
-                    parts: [{ partKey: 'whole', strokes: [ink] }],
-                    ...(layer && { layer }),
-                }
-            }
-            case 'text': {
-                const font = this.fonts.get(projectionFamily(shape))
-                if (!font) return null
-                const props = shape.props as {
-                    richText?: unknown
-                    size?: string
-                    scale?: number
-                    w?: number
-                    autoSize?: boolean
-                    textAlign?: 'start' | 'middle' | 'end'
-                }
-                const text = extractPlainText(props)
-                if (!text.trim()) return null
-                const scale = props.scale ?? 1
-                const fontSize = (FONT_SIZES[props.size ?? 'm'] ?? 24) * scale
-                // fixed-width text box wraps to props.w (scale folds into fontSize
-                // and the width alike); autoSize text only breaks on explicit '\n'.
-                const width =
-                    props.autoSize === false && typeof props.w === 'number'
-                        ? props.w * scale
-                        : undefined
-                const t = this.editor.getShapePageTransform(shape)
-                // browser-measured spans (the SAME layout the DOM rendered);
-                // null in tests / when the measurer is unavailable
-                const measure = {
-                    fontSize: FONT_SIZES[props.size ?? 'm'] ?? 24,
-                    scale,
-                    width: props.autoSize === false && typeof props.w === 'number'
-                        ? Math.max(16, Math.floor(props.w))
-                        : Math.ceil(this.editor.getShapeGeometry(shape).bounds.w / scale) + 2,
-                    textAlign: props.textAlign ?? 'start',
-                    font: projectionFamily(shape),
-                }
-                const styled = this.measureStyled(shape, measure)
-                if (styled === null) return RETRY_TEXT_PROJECTION
-                const spans = styled?.spans ?? this.measureSpans(text, measure)
-                const transform: ShapeTransform = {
-                    x: shape.x, y: shape.y, rotation: shape.rotation, m: [t.a, t.b, t.c, t.d, t.e, t.f],
-                }
-                const color = colorOf(shape)
-                const parts = textToGlyphParts(font, { text, fontSize }, transform, color,
-                    spans ? { spans } : { width, align: props.textAlign })
-                if (styled) parts.unshift(...this.projectTextExtras(styled, font, fontSize, transform, color))
-                if (parts.length === 0) return null
-                return {
-                    type: 'upsert-shape',
-                    shape: base,
-                    parts,
-                    ...(layer && { layer }),
-                }
-            }
-            case 'geo':
-            case 'arrow':
-            case 'note':
-            case 'line': {
-                const body = this.projectGeometry(shape)
-                const { dash, fill } = shape.props as { dash?: string; fill?: string }
-                const heads = shape.type === 'arrow' ? this.projectArrowheads(shape, body) : []
-                // The tablet draws parts in paint order. Only closed arrowheads
-                // have an interior. Never close the shaft or an open chevron.
-                const parts = shape.type === 'note' ? this.fillParts(shape, body, 'tint')
-                    : shape.type === 'geo' && fill && fill !== 'none'
-                        ? this.fillParts(shape, this.projectGeometry(shape, true), fill)
-                        : this.fillParts(shape, heads.filter(h => h.points.length >= 4), fill)
-                const rendered = this.dashStrokes(body, shape, dash)
-                rendered.push(...heads)
-                rendered.forEach((stroke, i) => parts.push({ partKey: `contour:${i}`, strokes: [stroke] }))
-                const label = extractPlainText(shape.props as { richText?: unknown; text?: string })
-                if (label.trim()) {
-                    const labelParts = this.projectLabel(shape, label)
-                    if (!labelParts) return RETRY_TEXT_PROJECTION
-                    parts.push(...labelParts)
-                }
-                // An invisible shape still owns its editable record and
-                // must retire any ink from its previous style.
-                if (!parts.length && dash !== 'none') return null
-                return { type: 'upsert-shape', shape: base, parts, ...(layer && { layer }) }
-            }
-            default:
-                return null
-        }
-    }
-
-    /** Shape-LOCAL point -> RM page coords, composing the shape's full PAGE
-     *  transform (group/frame parents, ancestor + own rotation). raw shape.x/y
-     *  are parent-local for a nested child and place ink at the wrong spot —
-     *  every shape type must map through this, as geo/arrow/line do. */
-    private pageMapper(shape: TLShape): (p: { x: number; y: number }) => { x: number; y: number } {
-        const t = this.editor.getShapePageTransform(shape)
-        return (p) => {
-            const pg = t.applyToPoint(p)
-            return { x: pg.x / RM_SCALE, y: pg.y / RM_SCALE }
-        }
-    }
-
-    private projectGeometry(shape: TLShape, fillOnly = false): InkStroke[] {
-        const geometry = this.editor.getShapeGeometry(shape)
-        const props = shape.props as { size?: string; scale?: number; dash?: string }
-        const sw = (STROKE_SIZES[props.size ?? 'm'] ?? 3.5) * (props.scale ?? 1)
-        const width = tldrawWidthToRmMarkerWidth(sw)
-        const color = colorOf(shape)
-        const toRm = this.pageMapper(shape)
-        // dash:'draw' shapes render through PathBuilder.toDrawD (rounded
-        // corners + seeded wobble) — projecting the raw skeleton shipped
-        // sharp CAD corners to the tablet while the web drew them smooth
-        // (owner: hexagon/cloud "extremely rough, sharp corners")
-        const draw =
-            props.dash === 'draw' ? { strokeWidth: sw, randomSeed: shape.id } : undefined
-        return collectSubpaths(geometry, draw, fillOnly).map((pts) => ({
-            points: polylineToPoints(pts.map(toRm), { width }),
-            color,
-        }))
-    }
-
-    // Native pages have no vector fill. Use denser ink for solid fills
-    // and a light hatch behind labels so text remains legible on e-ink.
-    private fillParts(shape: TLShape, body: InkStroke[], fill?: string): GlyphPart[] {
-        if (!body.length || !fill || fill === 'none') return []
-        const props = shape.props as { size?: string; scale?: number }
-        const sw = (STROKE_SIZES[props.size ?? 'm'] ?? 3.5) * (props.scale ?? 1)
-        const width = tldrawWidthToRmMarkerWidth(sw)
-        const pitch = Math.max(sw / RM_SCALE * (fill === 'solid' ? 1.4 : 3), 3)
-        const color = colorOf(shape)
-        return fillContours(body.map(s => s.points), pitch).map((line, i) => ({
-            partKey: `fill:${i}`,
-            strokes: [{ points: polylineToPoints(line, { width }), color }],
-        }))
-    }
-
-    private measureStyled(
-        shape: TLShape,
-        opts: { fontSize: number; scale: number; width: number; textAlign: string; font: ProjectionFamily; lineHeight?: number },
-    ) {
-        const rich = shapeRichText(shape)
-        if (!rich || !richProjection(rich, opts.font).styled) return undefined
-        return measureRichProjection(this.editor, this.fonts, rich, { ...opts, family: opts.font, align: opts.textAlign })
-    }
-
-    private projectTextExtras(
-        measured: NonNullable<ReturnType<typeof measureRichProjection>>,
-        font: NonNullable<ReturnType<ProjectionFontLoader['get']>>,
-        fontSize: number,
-        transform: ShapeTransform,
-        color: string,
-    ): GlyphPart[] {
-        const extra: GlyphPart[] = measured.highlight.map(({ x, y, w, h }, i) => {
-            // A native yellow mark is transparent over ink and can survive
-            // separate stroke reuse. Inset ends to account for the round caps.
-            const thickness = Math.min(h * 0.82, w)
-            const mid = y + h / 2
-            const points = mapToRmSpace([
-                { x: x + thickness / 2, y: mid },
-                { x: x + w - thickness / 2 + 0.01, y: mid },
-            ], transform)
-            return { partKey: `highlight:${i}`, strokes: [{
-                points: polylineToPoints(points, { width: tldrawWidthToRmMarkerWidth(thickness) }),
-                color: 'yellow', pen: Pen.HIGHLIGHTER_2,
-            }] }
-        })
-        for (const { text, sourceIndex, x, baseline } of measured.markers) {
-            const strokes = textToGlyphParts(font, { text, fontSize }, transform, color, {
-                spans: [{ text, x, y: 0, w: 0, h: 0, baseline }],
-            }).flatMap((part) => part.strokes)
-            if (strokes.length) extra.push({ partKey: `marker:${sourceIndex}`, strokes })
-        }
-        return extra
-    }
-
-    /** The browser's own text layout via tldraw's TextManager: the exact
-     *  word runs and rects the DOM rendered. Any re-implemented wrap drifts
-     *  (break-word, letter-spacing, hinting) — the owner read the drift as
-     *  "a different render path" on the device. Returns null when the
-     *  measurer is unavailable (tests, no DOM); callers fall back to the
-     *  internal wrap. Coordinates come back SCALED (shape-local px). */
-    private measureSpans(
-        text: string,
-        opts: { fontSize: number; scale: number; width: number; textAlign: string; font?: string },
-    ): { text: string; x: number; y: number; w: number; h: number; offsets?: number[] }[] | null {
-        try {
-            const tm = (
-                this.editor as unknown as {
-                    textMeasure?: {
-                        measureTextSpans(
-                            t: string,
-                            o: Record<string, unknown>,
-                        ): { text: string; box: { x: number; y: number; w: number; h: number } }[]
-                        measureText?: (t: string, o: Record<string, unknown>) => { w: number }
-                    }
-                }
-            ).textMeasure
-            if (!tm?.measureTextSpans) return null
-            const family =
-                (DefaultFontFamilies as Record<string, string>)[opts.font ?? 'draw'] ??
-                DefaultFontFamilies.draw
-            // font + padding styles shared by BOTH measureTextSpans and the
-            // per-glyph measureText calls, so prefix widths match the span
-            // metric exactly (getMeasureStyles reads padding — it must be 0).
-            const measureOpts = {
-                fontSize: opts.fontSize,
-                fontWeight: 'normal',
-                fontStyle: 'normal',
-                fontFamily: family,
-                lineHeight: 1.35,
-                padding: 0,
-            }
-            // measure UNSCALED like tldraw does (scale is a CSS transform on
-            // the rendered shape), then fold the scale into the rects
-            const spans = tm.measureTextSpans(text, {
-                overflow: 'wrap',
-                width: opts.width,
-                height: 100000,
-                textAlign: opts.textAlign,
-                ...measureOpts,
-            })
-            const s = opts.scale
-            // Per-glyph pen offsets from the browser's OWN prefix widths. These
-            // are suffix-independent (measuring "Re" never changes when the word
-            // later becomes "Remarkable"), so appending a glyph leaves every
-            // earlier glyph's projected strokes byte-identical — killing the
-            // whole-word re-mint churn that span.w/total drift caused (the fit
-            // ratio decays as a word grows because span.w carries a ~constant
-            // measurement overhead; see textToGlyphParts). measureText is the
-            // same DOM text metric tldraw uses; one call per glyph, on the
-            // debounced projection path. If it's unavailable, omit offsets and
-            // textToGlyphParts falls back to the (fidelity-correct) fit scaling.
-            const measure = tm.measureText
-            return spans.map((sp) => {
-                let offsets: number[] | undefined
-                // offset[i] = browser pen x of glyph i = width of the first i
-                // chars (offset[0] = 0). Prefix widths are suffix-independent, so
-                // they never move as the word grows. One measure per glyph — a
-                // span is a whitespace-delimited word, so this is a handful of
-                // calls; cap it so a pathological long token can't spam the DOM
-                // (that span just falls back to fit scaling, which is fine for a
-                // single run — the churn only bit repeated per-keystroke edits).
-                if (measure && sp.text.length <= 64) {
-                    const chars = [...sp.text]
-                    offsets = chars.map((_, i) =>
-                        i === 0 ? 0 : measure(chars.slice(0, i).join(''), measureOpts).w * s,
-                    )
-                }
-                return {
-                    text: sp.text,
-                    x: sp.box.x * s,
-                    y: sp.box.y * s,
-                    w: sp.box.w * s,
-                    h: sp.box.h * s,
-                    ...(offsets ? { offsets } : {}),
-                }
-            })
-        } catch {
-            return null
-        }
-    }
-
-    /** Project a shape's text LABEL (a rectangle/ellipse/arrow/line label),
-     *  wrapped to the shape width and centered in its bounds like tldraw draws
-     *  it. Local glyph coords are composed with the shape page transform so a
-     *  grouped/rotated shape's label follows. */
-    private projectLabel(shape: TLShape, label: string): GlyphPart[] | null {
-        const labelColor = (shape.props as { labelColor?: string }).labelColor ?? colorOf(shape)
-        const font = this.fonts.get(projectionFamily(shape))
-        if (!font) return []
-        const rich = shapeRichText(shape)
-        if (rich && richProjection(rich, projectionFamily(shape)).styled &&
-            (shape.type === 'geo' || shape.type === 'arrow' || shape.type === 'note')) {
-            const util = this.editor.getShapeUtil(shape)
-            const geometry = util.getGeometry(shape)
-            const labelBox = ('children' in geometry
-                ? (geometry.children as { isLabel: boolean; bounds: typeof geometry.bounds }[]).find((child) => child.isLabel)
-                : undefined)?.bounds
-            if (!labelBox) return []
-            // Editor.getShapeUtil exposes base ShapeUtil options; the three
-            // built-in labelled utilities all implement these display methods.
-            const options = util.options as Parameters<typeof getDisplayValues>[0]['options']
-            const display = getDisplayValues({ editor: this.editor, options }, shape) as {
-                labelFontSize: number; labelLineHeight: number; labelPadding: number;
-                labelHorizontalAlign?: string;
-            }
-            const scale = (shape.props as { scale?: number }).scale ?? 1
-            const { labelFontSize, labelLineHeight, labelPadding } = display
-            const note = shape.type === 'note' && 'getLabelSize' in util
-                ? (util.getLabelSize as (shape: TLShape) => { fontSizeAdjustment?: number })(shape)
-                : undefined
-            const baseSize = labelFontSize * (note?.fontSizeAdjustment ?? 1)
-            const pad = labelPadding * scale
-            const measured = measureRichProjection(this.editor, this.fonts, rich, {
-                family: projectionFamily(shape), fontSize: baseSize, scale,
-                width: Math.max(1, (labelBox.w - 2 * pad) / scale),
-                align: shape.type === 'arrow' ? 'center' : display.labelHorizontalAlign ?? 'center',
-                lineHeight: labelLineHeight,
-            })
-            if (!measured) return null
-            const x = labelBox.x + pad
-            const y = labelBox.y + (labelBox.h - measured.height) / 2
-            const t = this.editor.getShapePageTransform(shape)
-            const transform: ShapeTransform = {
-                x: shape.x, y: shape.y, rotation: shape.rotation,
-                m: [t.a, t.b, t.c, t.d, t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f],
-            }
-            const fontSize = baseSize * scale
-            const color = labelColor
-            const parts = textToGlyphParts(font, { text: label, fontSize }, transform, color, { spans: measured.spans })
-            return [...this.projectTextExtras(measured, font, fontSize, transform, color), ...parts]
-                .map(({ partKey, strokes }) => ({ partKey: `label:${partKey}`, strokes }))
-        }
-        const props = shape.props as {
-            size?: string
-            scale?: number
-            align?: string
-            verticalAlign?: string
-        }
-        const scale = props.scale ?? 1
-        // LABELS are not text shapes: tldraw renders them at LABEL_FONT_SIZES
-        // (16px theme base x 1.125/1.375/1.625/2) inset by LABEL_PADDING=16,
-        // wrapped to max(minWidth + stroke, w/scale - 2*padding). Projecting
-        // with the TEXT sizes (m=24 vs 22) wrapped differently ("llj" stayed
-        // together on the device while the browser broke "ll"/"j").
-        const size = (props.size ?? 'm') as 's' | 'm' | 'l' | 'xl'
-        const LABEL_SIZES = { s: 18, m: 22, l: 26, xl: 32 } as const
-        const LABEL_MIN_W = { s: 12, m: 14, l: 16, xl: 20 } as const
-        const LABEL_STROKES = { s: 1, m: 1.75, l: 2.5, xl: 5 } as const
-        const LABEL_PAD = 16
-        const fontSize = LABEL_SIZES[size] * scale
-        const bounds = this.editor.getShapeGeometry(shape).bounds
-        const pad = LABEL_PAD * scale
-        const wrapW = Math.max(
-            Math.ceil(LABEL_MIN_W[size] + 2 * LABEL_STROKES[size]),
-            Math.ceil(bounds.w / scale - LABEL_PAD * 2),
-        )
-        const innerW = wrapW * scale
-        const lineHeight = 1.35
-        const align =
-            props.align === 'end' || props.align === 'start' || props.align === 'middle'
-                ? props.align
-                : 'middle'
-        const measure = { fontSize: LABEL_SIZES[size], scale, width: wrapW, textAlign: align, font: projectionFamily(shape) }
-        const spans = this.measureSpans(label, measure)
-        const blockH = spans?.length
-            ? Math.max(...spans.map((s) => s.y + s.h)) - Math.min(...spans.map((s) => s.y))
-            : wrappedLineCount(font, { text: label, fontSize }, innerW) * fontSize * lineHeight
-        // top-left of the text block in shape-LOCAL px: horizontally inset by
-        // the pad; vertical follows verticalAlign (default middle, as tldraw).
-        const originX = bounds.x + pad
-        const originY =
-            props.verticalAlign === 'start'
-                ? bounds.y + pad
-                : props.verticalAlign === 'end'
-                  ? bounds.y + bounds.h - pad - blockH
-                  : bounds.y + Math.max(0, (bounds.h - blockH) / 2)
-        const t = this.editor.getShapePageTransform(shape)
-        // compose t with the local (originX, originY) translate (see toRmSpace):
-        const m: [number, number, number, number, number, number] = [
-            t.a,
-            t.b,
-            t.c,
-            t.d,
-            t.a * originX + t.c * originY + t.e,
-            t.b * originX + t.d * originY + t.f,
-        ]
-        return textToGlyphParts(
-            font,
-            { text: label, fontSize },
-            { x: shape.x, y: shape.y, rotation: shape.rotation, m },
-            labelColor,
-            spans
-                ? { spans }
-                : { width: innerW, align: align as 'start' | 'middle' | 'end' },
-        ).map((p) => ({ partKey: `label:${p.partKey}`, strokes: p.strokes }))
-    }
-
-    /** Break body strokes into dash segments when the shape's dash style is
-     *  'dashed'/'dotted' (RM has no dash attribute — a dashed line IS many
-     *  short strokes). 'draw'/'solid'/undefined pass through unchanged. */
-    private dashStrokes(
-        strokes: InkStroke[],
-        shape: TLShape,
-        dash: string | undefined,
-    ): InkStroke[] {
-        if (dash === 'none' && (shape.type === 'geo' || shape.type === 'draw')) return []
-        if (dash !== 'dashed' && dash !== 'dotted') return strokes
-        const props = shape.props as { size?: string; scale?: number }
-        const sw = (STROKE_SIZES[props.size ?? 'm'] ?? 3.5) * (props.scale ?? 1)
-        const width = tldrawWidthToRmMarkerWidth(sw)
-        // dash sizing works in RM units (the stroke points are already RM space)
-        const rmWidth = sw / RM_SCALE
-        const out: InkStroke[] = []
-        for (const stroke of strokes) {
-            const pts = stroke.points.map((p) => ({ x: p.x, y: p.y }))
-            let total = 0
-            for (let i = 1; i < pts.length; i++) {
-                total += Math.hypot(pts[i]!.x - pts[i - 1]!.x, pts[i]!.y - pts[i - 1]!.y)
-            }
-            if (dash === 'dotted') {
-                // geometry-true circles; half pen width so the dot reads
-                // ~strokeWidth across (circle radius carries the other half)
-                for (const dot of dottedDots(pts, total, rmWidth)) {
-                    if (dot.length >= 2) {
-                        out.push({
-                            points: polylineToPoints(dot, { width: width / 2 }),
-                            color: stroke.color,
-                        })
-                    }
-                }
-                continue
-            }
-            for (const seg of applyDashPattern(pts, total, rmWidth, dash)) {
-                if (seg.length >= 2) {
-                    out.push({ points: polylineToPoints(seg, { width }), color: stroke.color })
-                }
-            }
-        }
-        return out
-    }
-
-    /**
-     * Arrowheads are NOT part of tldraw's shape geometry (only the body is;
-     * heads are drawn by the component) — derive them from the body's end
-     * tangents, like the renderer does, and draw the SPECIFIC head type
-     * (arrow/triangle/diamond/dot/square/bar/pipe/inverted) as ink outlines.
-     * 'none' suppresses. Body points are already in RM page space here.
-     */
-    private projectArrowheads(shape: TLShape, bodyStrokes: InkStroke[]): InkStroke[] {
-        const body = bodyStrokes[0]
-        if (!body || body.points.length < 2) return []
-        const props = shape.props as {
-            size?: string
-            scale?: number
-            arrowheadStart?: string
-            arrowheadEnd?: string
-        }
-        const sw = (STROKE_SIZES[props.size ?? 'm'] ?? 3.5) * (props.scale ?? 1)
-        const width = tldrawWidthToRmMarkerWidth(sw)
-        const color = body.color
-        // tldraw heads are ~4x stroke size in page px -> RM units
-        const len = (sw * 4) / RM_SCALE
-        const ANGLE = Math.PI / 6
-
-        const head = (
-            tip: { x: number; y: number },
-            from: { x: number; y: number },
-            type: string,
-        ): InkStroke[] => {
-            if (type === 'none') return []
-            const dx = tip.x - from.x
-            const dy = tip.y - from.y
-            if (Math.hypot(dx, dy) < 1e-3) return []
-            const theta = Math.atan2(dy, dx)
-            const ux = Math.cos(theta)
-            const uy = Math.sin(theta) // forward unit (from -> tip)
-            const px = -uy
-            const py = ux // perpendicular unit
-            const back = (d: number) => ({ x: tip.x - d * ux, y: tip.y - d * uy })
-            const off = (base: { x: number; y: number }, d: number) => ({
-                x: base.x + d * px,
-                y: base.y + d * py,
-            })
-            const wing = (side: number) => ({
-                x: tip.x - len * Math.cos(theta + side * ANGLE),
-                y: tip.y - len * Math.sin(theta + side * ANGLE),
-            })
-            const stroke = (poly: { x: number; y: number }[]): InkStroke => ({
-                points: polylineToPoints(poly, { width }),
-                color,
-            })
-            const circle = (c: { x: number; y: number }, r: number): { x: number; y: number }[] => {
-                const poly: { x: number; y: number }[] = []
-                for (let k = 0; k <= 14; k++) {
-                    const a = (k / 14) * Math.PI * 2
-                    poly.push({ x: c.x + r * Math.cos(a), y: c.y + r * Math.sin(a) })
-                }
-                return poly
-            }
-            switch (type) {
-                case 'triangle': {
-                    // closed filled-look triangle: two wings + base back to start
-                    const w1 = wing(1)
-                    const w2 = wing(-1)
-                    return [stroke([w1, tip, w2, w1])]
-                }
-                case 'inverted': {
-                    // triangle pointing BACK along the line: base bar across the
-                    // tip, apex behind it (the old code apexed AT the tip, which
-                    // is just a forward 'triangle' head — indistinguishable).
-                    const apex = back(len)
-                    return [stroke([off(tip, len * 0.5), apex, off(tip, -len * 0.5), off(tip, len * 0.5)])]
-                }
-                case 'diamond': {
-                    const mid = back(len / 2)
-                    const b = back(len)
-                    return [stroke([tip, off(mid, len * 0.5), b, off(mid, -len * 0.5), tip])]
-                }
-                case 'dot': {
-                    const c = back(len / 2)
-                    return [stroke(circle(c, len / 2))]
-                }
-                case 'square': {
-                    const b = back(len)
-                    return [
-                        stroke([
-                            off(tip, len * 0.5),
-                            off(b, len * 0.5),
-                            off(b, -len * 0.5),
-                            off(tip, -len * 0.5),
-                            off(tip, len * 0.5),
-                        ]),
-                    ]
-                }
-                case 'bar':
-                case 'pipe': {
-                    // a perpendicular bar across the tip
-                    return [stroke([off(tip, len * 0.6), off(tip, -len * 0.6)])]
-                }
-                case 'arrow':
-                default: {
-                    return [stroke([wing(1), tip, wing(-1)])]
-                }
-            }
-        }
-
-        const pts = body.points
-        const out: InkStroke[] = []
-        out.push(
-            ...head(
-                pts[pts.length - 1]!,
-                pts[pts.length - 2]!,
-                props.arrowheadEnd ?? 'arrow',
-            ),
-        )
-        out.push(...head(pts[0]!, pts[1]!, props.arrowheadStart ?? 'none'))
-        return out
+        const layer = this.overlayLayers.get(shape.id) ?? prior?.layer ?? (existing ? undefined : target)
+        if (shape.type === 'group') return { type: 'upsert-shape', shape: base, parts: [], inkChildren: inkChildren! }
+        const projector = new ShapeInkProjector(this.editor.getShapePageTransform(shape),
+            () => this.editor.getShapeGeometry(shape), { editor: this.editor, fonts: this.fonts })
+        const parts = projector.project(shape)
+        if (!Array.isArray(parts)) return parts
+        return { type: 'upsert-shape', shape: base, parts, ...(inkTargets?.length && { inkTargets }), ...(layer && { layer }) }
     }
 
     // ----- engine -> view -----
@@ -3465,10 +3069,8 @@ export class StudioController {
 
 // ----- helpers -----
 
-const DETACHED_OPACITY = 0.25
-
 function displayOpacity(shape: OverlayShape): number {
-    return (shapeOpacity(shape.opacity) ?? 1) * (shape.state === 'detached' ? DETACHED_OPACITY : 1)
+    return shape.state === 'detached' ? 0 : shapeOpacity(shape.opacity) ?? 1
 }
 
 // A parent removed by an ungroup still defines the previous page pose.
@@ -3507,32 +3109,6 @@ function itemFromKey(key: string) {
     return { authorUuid: key.slice(0, idx), clock: Number(key.slice(idx + 1)) }
 }
 
-function colorOf(shape: TLShape): string {
-    return ((shape.props as { color?: string }).color ?? 'black') as string
-}
-
-/** Bump a KIND's entry when the projection pipeline changes what it draws
- *  for that kind (baseline math, font, wrap, wobble, dots): it invalidates
- *  those shapes' stored renderRevision, so each re-projects ONCE on its
- *  next open instead of keeping stale device ink forever (owner: the heart
- *  label's old wrap survived the fix). PER KIND, not global — a global bump
- *  mass-re-projected every shape on every seeded page at once, which raced
- *  the device-text flows. History: text 2 = Informal font + spans layout;
- *  label kinds 3 = LABEL_FONT_SIZES/padding fix.
- */
-const PROJECTION_VERSION: Record<string, number> = {
-    // the RM_SCALE 72->144 unit change re-projects EVERY kind once: old
-    // web-authored ink was written at the huge ratio and shrinks to its
-    // device-natural size on the next open of its page
-    text: 3,
-    geo: 5,
-    arrow: 5,
-    line: 4,
-    note: 5,
-    draw: 3,
-    highlight: 2,
-}
-
 function browserOverlayProps(shape: OverlayShape): unknown {
     return shape.kind === 'arrow' && shape.props && typeof shape.props === 'object'
         ? unpackArrowProps(shape.props).props
@@ -3545,133 +3121,6 @@ function hashOf(shape: TLShape, editor: Editor): string {
     // idempotence guard skip its re-projection (frame contents stopped
     // following on the tablet)
     const t = editor.getShapePageTransform(shape)
-    // Ignore equivalent TipTap default attrs so hydration does not reproject glyphs.
     const saved = shape.type === 'arrow' ? arrowRecordProps(editor, shape) : shape.props
-    const props = saved as { richText?: unknown }
-    const p =
-        props && props.richText !== undefined
-            ? { ...props, richText: canonicalRichText(props.richText) }
-            : saved
-    const json = JSON.stringify({
-        v: PROJECTION_VERSION[shape.type] ?? 1,
-        p,
-        m: [t.a, t.b, t.c, t.d, Math.round(t.e * 100), Math.round(t.f * 100)],
-    })
-    let hash = 0x811c9dc5
-    for (let i = 0; i < json.length; i++) {
-        hash ^= json.charCodeAt(i)
-        hash = Math.imul(hash, 0x01000193)
-    }
-    return (hash >>> 0).toString(16)
-}
-
-/**
- * Flatten any tldraw Geometry2d into polylines. PathBuilder (when present)
- * gives curve-resolved paths; ARROWS have no PathBuilder — their body and
- * arrowheads are plain geometries — so fall back to each geometry's own
- * vertices. Group children are all visited (this is what puts arrowheads
- * on the tablet), labels skipped.
- */
-function collectSubpaths(
-    geometry: unknown,
-    draw?: { strokeWidth: number; randomSeed: string },
-    fillOnly = false,
-): { x: number; y: number }[][] {
-    const out: { x: number; y: number }[][] = []
-    // A multi-subpath PathBuilder (x-box, check-box) is exposed by tldraw as a
-    // Group2d of N children that ALL share the SAME PathBuilder object, and
-    // pathBuilderCommands returns the WHOLE command list — so walking it once
-    // already yields all N subpaths. Walking per child gave N² overlapping
-    // strokes. Dedup by path identity: walk each distinct PathBuilder once.
-    const seenPaths = new Set<unknown>()
-    const visit = (g: unknown): void => {
-        const node = g as {
-            children?: unknown[]
-            isLabel?: boolean
-            path?: PathBuilder
-            vertices?: { x: number; y: number }[]
-            isClosed?: boolean
-        }
-        if (node.isLabel) return
-        if (Array.isArray(node.children)) {
-            for (const child of node.children) visit(child)
-            return
-        }
-        if (node.path) {
-            if (seenPaths.has(node.path)) return
-            seenPaths.add(node.path)
-            if (fillOnly) {
-                // Match GeoShapeBody. Two sketch passes cancel in an even-odd
-                // fill, and decorative check marks aren't interior boundaries.
-                const path = draw
-                    ? node.path.toDrawD({ ...draw, passes: 1, offset: 0, onlyFilled: true })
-                    : node.path.toD({ onlyFilled: true })
-                out.push(...flattenSvgD(path))
-                return
-            }
-            if (draw) {
-                // ship the SAME hand-drawn outline the browser renders for
-                // dash:'draw' (default toDrawD passes/offset/roundness match
-                // toSvg's draw style; the seed makes it deterministic)
-                try {
-                    out.push(...flattenSvgD(node.path.toDrawD(draw)))
-                    return
-                } catch {
-                    // fall through to the skeleton path
-                }
-            }
-            out.push(...walkPathCommands(pathBuilderCommands(node.path as never)))
-            return
-        }
-        const v = node.vertices
-        if (Array.isArray(v) && v.length >= 2) {
-            const pts = v.map((p) => ({ x: p.x, y: p.y }))
-            if (node.isClosed && pts.length >= 3) pts.push({ ...pts[0]! })
-            out.push(pts)
-        }
-    }
-    visit(geometry)
-    return out
-}
-
-function projectionFamily(shape?: TLShape): ProjectionFamily {
-    const family = (shape?.props as { font?: string } | undefined)?.font
-    return family === 'sans' || family === 'serif' || family === 'mono' ? family : 'draw'
-}
-
-function needsProjectionFont(shape?: TLShape): boolean {
-    if (!shape) return false
-    if (shape.type === 'text') return true
-    return (shape.type === 'geo' || shape.type === 'arrow' || shape.type === 'line' || shape.type === 'note') &&
-        !!extractPlainText(shape.props as { richText?: unknown; text?: string }).trim()
-}
-
-function shapeRichText(shape: TLShape): TLRichText | undefined {
-    const value = (shape.props as { richText?: unknown }).richText
-    try {
-        const rich = typeof value === 'string' ? JSON.parse(value) : value
-        return rich?.type === 'doc' && Array.isArray(rich.content) ? rich as TLRichText : undefined
-    } catch {
-        return undefined
-    }
-}
-
-function projectionKeys(shape: TLShape): Iterable<ProjectionFontKey> {
-    if (!needsProjectionFont(shape)) return []
-    const family = projectionFamily(shape)
-    const rich = shapeRichText(shape)
-    return rich ? richProjection(rich, family).fonts : [family]
-}
-
-function extractPlainText(props: { richText?: unknown; text?: string }): string {
-    if (props.richText) {
-        try {
-            const root =
-                typeof props.richText === 'string' ? JSON.parse(props.richText) : props.richText
-            return textFromNode(root)
-        } catch {
-            // fall through
-        }
-    }
-    return props.text ?? ''
+    return projectionRevision(shape.type, t, saved)
 }

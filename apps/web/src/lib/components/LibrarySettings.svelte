@@ -145,5 +145,5 @@
         <p>Your recent notes are available offline while you’re signed in. Sign out on shared computers.</p>
         <button class="wf-link" {disabled} onclick={() => update('forget')}>Forget this browser</button>
     </section>
-    <AccountDevices {access} {account} {disabled} />
+    <AccountDevices {access} {account} {disabled} {manage} />
 </div>

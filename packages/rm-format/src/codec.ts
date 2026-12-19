@@ -1,0 +1,101 @@
+import binary from './wasm.generated.js'
+import { type CrdtId, crdtId } from './crdt-id.js'
+
+interface Native {
+    memory: WebAssembly.Memory
+    prepare(values: number, bytes: number): void
+    values(index: number): number
+    data(index: number): number
+    value_count(): number
+    byte_count(): number
+    decode(strict: boolean, previous: boolean): number
+    version(): number
+    split_lines(): number
+    convert(width: number, height: number, landscape: boolean): number
+    encode(): number
+    roots(): number
+    image_origin(): number
+    scene_stamps(): number
+    varuint(): number
+    frame(): number
+    text_value(read: boolean): number
+    style(requireKnown?: boolean): number
+    membership_wins(next: number, current: number, authorOrder: number): number
+    stamp_wins(next: number, current: number, authorOrder: number): number
+    sequence_order(rejectCycles: boolean, ranked: boolean, scene: boolean): number
+}
+
+let instance: Native | undefined
+
+function native(): Native {
+    if (!instance) {
+        const bytes = atob(binary)
+        const code = new Uint8Array(bytes.length)
+        for (let i = 0; i < code.length; i++) code[i] = bytes.charCodeAt(i)
+        instance = new WebAssembly.Instance(new WebAssembly.Module(code)).exports as unknown as Native
+    }
+    return instance
+}
+
+export const EMPTY = new Uint8Array(0)
+const decoder = new TextDecoder()
+
+// Returned views expire on the next call. Copy bytes used in mutable JS objects.
+export function transfer(
+    bytes: Uint8Array, values: ArrayLike<number>, invoke: (api: Native) => number,
+) {
+    const api = native()
+    api.prepare(values.length, bytes.length)
+    const memory = api.memory
+    if (bytes.length) new Uint8Array(memory.buffer, api.data(0), bytes.length).set(bytes)
+    if (values.length) new Float64Array(memory.buffer, api.values(0), values.length).set(values)
+    const ok = invoke(api)
+    const data = new Uint8Array(memory.buffer, api.data(1), api.byte_count())
+    if (!ok) throw new Error(decoder.decode(data))
+    return { data, numbers: new Float64Array(memory.buffer, api.values(1), api.value_count()) }
+}
+
+/** Native image value field 5, preserved inside extraValueData. */
+export function imageMoveOrigin(extraValueData: Uint8Array): CrdtId | null {
+    if (!extraValueData.length) return null
+    const { numbers } = transfer(extraValueData, [], api => api.image_origin())
+    return numbers.length ? crdtId(numbers[0]!, numbers[1]!) : null
+}
+
+/** Replace the first-placement link, retaining all subsequent optional fields. */
+export function withImageMoveOrigin(extraValueData: Uint8Array, firstPlacement: CrdtId): Uint8Array {
+    const { part1, part2 } = firstPlacement
+    return transfer(extraValueData, [part1, part2], api => api.image_origin()).data.slice()
+}
+
+export function membershipWins(next: number, current: number, authorOrder: number): boolean {
+    return !!native().membership_wins(next, current, authorOrder)
+}
+
+export function stampWins(next: number, current: number, authorOrder: number): boolean {
+    return !!native().stamp_wins(next, current, authorOrder)
+}
+
+export function sequence_order(rows: Uint32Array, authors: Uint8Array, rejectCycles: boolean, ranked: boolean, scene: boolean): Uint32Array {
+    return new Uint32Array(transfer(authors, rows, api => api.sequence_order(rejectCycles, ranked, scene)).numbers)
+}
+
+/** Extract v5 pages in original page order from a combined .lines document. */
+export function splitLines(data: ArrayBuffer | Uint8Array): Uint8Array[] {
+    const input = data instanceof Uint8Array ? data : new Uint8Array(data)
+    const pages = transfer(input, [], api => api.split_lines())
+    let at = 0
+    return Array.from(pages.numbers, size => {
+        const page = pages.data.slice(at, at + size)
+        at += size
+        return page
+    })
+}
+
+export function sceneStamps(extraData: Uint8Array): CrdtId[] {
+    if (!extraData.length) return []
+    const { numbers } = transfer(extraData, [], api => api.scene_stamps())
+    const stamps: CrdtId[] = []
+    for (let i = 0; i < numbers.length; i += 2) stamps.push(crdtId(numbers[i]!, numbers[i + 1]!))
+    return stamps
+}

@@ -2,8 +2,10 @@
 //! cross the relay boundary, including while a tablet is catching up.
 mod delivery;
 mod library;
+mod opaque;
 mod relay;
 mod restore;
+mod worker;
 use crate::native_capture::{
     migration::linked_image, open_separate_capture_directory, regular_file, require_private, uuid,
     MAX_ASSET_BYTES, MAX_PAGE_BYTES,
@@ -19,7 +21,9 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use weft_revisions::{catalogue::private_file, source_files, Journal, Vault, MAX_SOURCE_BYTES};
+use weft_revisions::{
+    catalogue::private_file, source_files, Journal, Provenance, Vault, MAX_SOURCE_BYTES,
+};
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -161,6 +165,40 @@ struct Local<'a> {
 }
 
 impl Local<'_> {
+    fn capture(
+        self,
+        log: &mut Journal,
+        writer: &str,
+        doc: &str,
+        changes: impl IntoIterator<Item = io::Result<(String, Vec<u8>)>>,
+        verify: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        // Once the input bytes are owned, briefly lock and verify the
+        // physical generation. A later stroke must not invalidate this
+        // observation while the private save is being encoded or synced.
+        #[cfg(target_os = "linux")]
+        self.state.store.check_editor_lock(doc)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = doc;
+        let snapshot = || {
+            self.verify()?;
+            #[cfg(target_os = "linux")]
+            let guards = self.state.store.lock_editor_page(doc)?;
+            verify()?;
+            #[cfg(target_os = "linux")]
+            if let Some(guard) = &guards {
+                guard.verify()?;
+            }
+            self.verify()
+        };
+        if self.stock.is_some() {
+            // Stock must remain stopped up to the commit boundary.
+            log.capture(writer, changes, snapshot)
+        } else {
+            log.capture_observed(writer, changes, snapshot, || self.verify())
+        }
+    }
+
     fn verify(self) -> io::Result<()> {
         if self.state.store.stock_owns_index != self.stock.is_some()
             || self.stock.is_some_and(|current| {
@@ -172,16 +210,16 @@ impl Local<'_> {
         Ok(())
     }
 
-    fn fork(self, journal: &mut Journal, pin: Option<&str>) -> io::Result<()> {
+    fn attach(self, journal: &mut Journal, pin: Option<&str>) -> io::Result<()> {
         self.verify()?;
         let Some(id) = self.writer else { return Ok(()) };
-        let before = journal.ids().len();
+        let before = journal.progress();
         if self.stock.is_some() {
-            journal.fork_mirror(id, pin)?;
+            journal.attach(id, Provenance::Stock, pin)?;
         } else {
-            journal.fork_writer(id, pin)?;
+            journal.attach(id, Provenance::Editor, pin)?;
         }
-        if before != journal.ids().len() {
+        if before != journal.progress() {
             self.wake.notify_one();
         }
         Ok(())
@@ -419,8 +457,9 @@ pub fn open(path: &Path, live: &Path, file: &File, profile: Profile) -> io::Resu
         match book.open(parent, Home::Standalone(&live), sync.as_ref(), None, None) {
             Ok(book) => books.push(book),
             Err(e) => eprintln!(
-                "Encrypted notebook {} unavailable at startup: {e}",
-                index + 1
+                "Encrypted notebook {} unavailable at startup: {}",
+                index + 1,
+                e.kind()
             ),
         }
     }
@@ -522,25 +561,22 @@ impl Enrollment {
         } = self;
         let nested = kind.is_some();
         let joining = relay.as_mut().filter(|r| r.from.is_some());
-        if let Some(tip) = journal.history().head(&library) {
+        if let Some(tip) = journal.head(&library) {
             // A partially fetched prefix may predate the registered catalogue.
             // A new writer checks it after bootstrap, before installing files.
             let ready = joining
                 .as_ref()
-                .is_none_or(|r| journal.history().head(&r.writer).is_some());
+                .is_none_or(|r| journal.head(&r.writer).is_some());
             if ready || !nested {
                 verify_member(&journal, &tip, &document, kind.as_deref())?;
             }
         } else if joining.is_none() && journal.ids().len() != 0 {
             return Err(invalid());
         }
-        let routes = || journal.ids().filter_map(|id| journal.route(id));
         if let Some(r) = joining {
-            if let Some((_, pin)) = routes().find(|(b, _)| *b == r.writer) {
+            if let Some(pin) = journal.attached(&r.writer) {
                 let registered = r.from.as_deref().ok_or_else(invalid)?;
-                if !journal.history().live_range(&library, registered, pin)
-                    || !nested && pin != registered
-                {
+                if !journal.live_range(&library, registered, pin) || !nested && pin != registered {
                     return Err(invalid());
                 }
                 if nested {
@@ -548,18 +584,12 @@ impl Enrollment {
                 }
                 r.from = Some(pin.to_owned());
             }
-        } else {
-            // The originating tablet forked before importing any other writers.
-            if let Some((branch, _)) = routes().find(|(b, _)| *b != library) {
-                if stock.or_else(|| relay.as_ref().map(|r| r.writer.as_str())) != Some(branch) {
-                    return Err(invalid());
-                }
-            }
-            if let Some(id) = stock {
-                journal.fork_mirror(id, None)?;
-            } else if let Some(r) = &relay {
-                journal.fork_writer(&r.writer, None)?;
-            }
+        } else if let Some(id) = stock {
+            journal.attach(id, Provenance::Stock, None)?;
+        } else if let Some(r) = &relay {
+            journal.attach(&r.writer, Provenance::Editor, None)?;
+        } else if journal.originating_writer().is_some() {
+            return Err(invalid());
         }
         Ok(Notebook {
             document,
@@ -613,38 +643,51 @@ fn add(files: &mut Files, key: String, path: PathBuf) -> io::Result<()> {
 type Inputs = Box<dyn Iterator<Item = io::Result<(String, Vec<u8>)>>>;
 
 fn changed_files<'a>(
+    root: &'a Path,
     files: &'a Files,
     prior: &'a Files,
 ) -> impl Iterator<Item = io::Result<(String, Vec<u8>)>> + 'a {
     files
         .iter()
         .filter(|(key, (_, stamp))| prior.get(*key).is_none_or(|(_, old)| old != stamp))
-        .flat_map(|(key, (path, stamp))| {
-            capture_file(key, path, stamp).unwrap_or_else(|e| Box::new(std::iter::once(Err(e))))
+        .flat_map(move |(key, (path, stamp))| {
+            capture_file(root, key, path, stamp)
+                .unwrap_or_else(|e| Box::new(std::iter::once(Err(e))))
         })
 }
 
-fn capture_file(key: &str, path: &Path, stamp: &FileStamp) -> io::Result<Inputs> {
+fn capture_file(root: &Path, key: &str, path: &Path, stamp: &FileStamp) -> io::Result<Inputs> {
+    if opaque::opaque(key) {
+        let bytes = opaque::read(root, key, path, stamp)?;
+        return Ok(Box::new(std::iter::once(Ok((key.into(), bytes)))));
+    }
     if matches!(key, "pdf" | "epub") {
-        let dir = File::open(path.parent().ok_or_else(invalid)?)?;
-        let file = regular_file(
-            &dir,
-            path.file_name().ok_or_else(invalid)?,
-            MAX_SOURCE_BYTES,
-        )?;
-        if FileStamp::from_metadata(&file.metadata()?).as_ref() != Some(stamp) {
-            return Err(invalid());
-        }
+        let file = open_source(path, stamp)?;
         return Ok(Box::new(source_files(key, file)?));
     }
     let bytes = read_stamped(path, stamp)?;
-    if bytes.is_empty() && !matches!(key, "pagedata" | "tombstone" | "cloudarchive")
+    if bytes.is_empty()
+        && !key.ends_with("/ink")
+        && !matches!(key, "pagedata" | "tombstone" | "cloudarchive")
         || matches!(key, "metadata" | "content")
             && !serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v.is_object())
     {
         return Err(invalid());
     }
     Ok(Box::new(std::iter::once(Ok((key.into(), bytes)))))
+}
+
+fn open_source(path: &Path, stamp: &FileStamp) -> io::Result<File> {
+    let dir = File::open(path.parent().ok_or_else(invalid)?)?;
+    let file = regular_file(
+        &dir,
+        path.file_name().ok_or_else(invalid)?,
+        MAX_SOURCE_BYTES,
+    )?;
+    if FileStamp::from_metadata(&file.metadata()?).as_ref() != Some(stamp) {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok(file)
 }
 
 // A partial download is safe to archive. A failed OS lock is not.
@@ -712,11 +755,28 @@ fn matching_snapshot<'a>(
     Ok((pin, independent))
 }
 
-fn verify_capture(log: &Journal, pin: &str, inputs: Inputs) -> io::Result<()> {
+fn verify_capture(
+    log: &Journal,
+    pin: &str,
+    root: &Path,
+    key: &str,
+    path: &Path,
+    stamp: &FileStamp,
+) -> io::Result<()> {
+    // Compare cold sources one verified chunk at a time. An annotation
+    // must stay on exactly the background named by its installed receipt.
+    if matches!(key, "pdf" | "epub") {
+        let file = open_source(path, stamp)?;
+        let same = log.verify_source(pin, key, &file)?;
+        if FileStamp::from_metadata(&file.metadata()?).as_ref() != Some(stamp) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        return same.then_some(()).ok_or_else(invalid);
+    }
     matching_snapshot(
         log,
         vec![(pin, BTreeSet::new(), false)],
-        inputs,
+        capture_file(root, key, path, stamp)?,
         Snapshot::Exact,
     )
     .map(drop)
@@ -778,6 +838,11 @@ fn native_keys<'a>(
 ) -> io::Result<BTreeSet<&'a str>> {
     let mut native = BTreeSet::new();
     for key in keys {
+        if opaque::opaque(key) {
+            let document = log.read(tip, "document")?.ok_or_else(invalid)?;
+            let doc = std::str::from_utf8(&document).map_err(|_| invalid())?;
+            opaque::validate(key, doc, &log.read(tip, key)?.ok_or_else(invalid)?)?;
+        }
         if private_file(key) {
             log.read(tip, key)?;
         } else {
@@ -816,13 +881,15 @@ fn available_files(root: &Path, doc: &str, names: &[&str]) -> io::Result<Files> 
     Ok(files)
 }
 
-fn inventory(root: &Path, doc: &str) -> io::Result<Files> {
-    scan_pages(document_files(root, doc)?, root, doc)
+fn inventory(store: &crate::store::Store, doc: &str) -> io::Result<Files> {
+    scan_pages(document_files(&store.xochitl_dir, doc)?, store, doc)
 }
 
-fn scan_pages(mut files: Files, root: &Path, doc: &str) -> io::Result<Files> {
-    // A page directory without a catalogue must be accounted for in full.
-    let loose = !files.contains_key("metadata") && !files.contains_key("content");
+fn scan_pages(mut files: Files, store: &crate::store::Store, doc: &str) -> io::Result<Files> {
+    let root = &store.xochitl_dir;
+    for path in store.extra_paths(doc)? {
+        opaque::include(&mut files, root, doc, path)?;
+    }
     let folder = root.join(doc);
     if restore::absent(&folder)? {
         return Ok(files);
@@ -853,16 +920,14 @@ fn scan_pages(mut files: Files, root: &Path, doc: &str) -> io::Result<Files> {
                     } else {
                         add(&mut files, key, image.path())?;
                     }
-                } else if loose {
-                    return Err(invalid());
+                } else if !file.starts_with(".weft-") {
+                    opaque::include(&mut files, root, doc, image.path())?;
                 }
             }
-        } else if loose
-            && !name
-                .strip_suffix(".rm.remote")
-                .is_some_and(|id| files.contains_key(&format!("remote/{id}/ink")))
+        } else if !name.starts_with(".weft-")
+            && !(store.stock_owns_index && name.strip_suffix(".rm.remote").is_some_and(uuid))
         {
-            return Err(invalid());
+            opaque::include(&mut files, root, doc, entry.path())?;
         }
     }
     Ok(files)
@@ -886,21 +951,80 @@ fn private_log(
     Ok(Some((branch, Journal::open(&slot, vault)?)))
 }
 
+// A private snapshot has no merge semantics. In particular, another
+// observed .rm must not turn an earlier archive into a replayed scene.
+// Keep interpreted names out of the shared log's native readers.
+fn archive_key(key: &str) -> String {
+    if matches!(key, "metadata" | "content") || key.ends_with("/ink") {
+        format!("raw/{key}.bin")
+    } else {
+        key.to_owned()
+    }
+}
+
+fn archive_inputs<'a>(
+    root: &'a Path,
+    files: &'a Files,
+    receipt: Option<(&str, &str)>,
+) -> io::Result<impl Iterator<Item = io::Result<(String, Vec<u8>)>> + 'a> {
+    let paths = files
+        .keys()
+        .map(|key| (key, archive_key(key)))
+        .collect::<BTreeMap<_, _>>();
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "version": 2, "receipt": receipt, "files": paths,
+    }))?;
+    let inputs = files.iter().map(move |(key, (path, stamp))| {
+        let bytes = if opaque::opaque(key) {
+            opaque::read(root, key, path, stamp)?
+        } else if matches!(key.as_str(), "pdf" | "epub") {
+            let file = open_source(path, stamp)?;
+            crate::store::read_stable(&file, MAX_SOURCE_BYTES, Some(stamp))?
+        } else {
+            read_stamped(path, stamp)?
+        };
+        Ok((archive_key(key), bytes))
+    });
+    Ok(std::iter::once(Ok(("files".into(), manifest))).chain(inputs))
+}
+
 fn archive_files(
     (branch, mut log): (String, Journal),
+    root: &Path,
     files: &Files,
     verify: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let manifest = serde_json::to_vec(&files.keys().collect::<Vec<_>>())?;
-    let changes = std::iter::once(Ok(("files".into(), manifest)));
-    log.capture(
-        &branch,
-        changes.chain(changed_files(files, &Files::new())),
-        verify,
-    )
+    log.capture(&branch, archive_inputs(root, files, None)?, verify)
 }
 
 impl Notebook {
+    // A sealed delivery may be in progress, or another writer may have
+    // removed and reused this page key. Keep each subsequent physical
+    // observation in a separate, local-only journal before any handoff.
+    fn archive_unresolved(
+        &self,
+        local: Local<'_>,
+        log: &Journal,
+        files: &Files,
+        receipt: (&str, &str),
+        verify: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let writer = local.writer.ok_or_else(invalid)?;
+        let doc = &self.document;
+        let path = log.local_parent()?;
+        let home = crate::native_capture::directory(path)?;
+        require_private(&home, "Private library required")?;
+        let key = log.local_copy(writer, doc)?;
+        let (branch, mut archive) =
+            private_log(&home, path.join(format!("unresolved-{doc}")), key, true)?
+                .ok_or_else(invalid)?;
+        let changes = archive_inputs(&local.state.store.xochitl_dir, files, Some(receipt))?;
+        local.capture(&mut archive, &branch, doc, changes, || {
+            log.check_root()?;
+            verify()
+        })
+    }
+
     // Local enrollment never waits for the network. While one copy is
     // waiting for an editor reload the other can still exchange changes.
     async fn join(&mut self, local: Local<'_>, pin: &str, deferred: bool) -> io::Result<bool> {
@@ -909,10 +1033,10 @@ impl Notebook {
         let root = &local.state.store.xochitl_dir;
         let joined = {
             let mut log = self.journal.lock().unwrap();
-            if log.history().head(writer).is_some() {
-                local.fork(&mut log, None)?;
+            if log.head(writer).is_some() {
+                local.attach(&mut log, None)?;
                 true
-            } else if log.history().is_confirmed(pin) || deferred && local.stock.is_some() {
+            } else if log.is_confirmed(pin) || deferred && local.stock.is_some() {
                 // The private copy may join this tablet's own sealed first save
                 // before the optional Free window admits it to Weft.
                 false
@@ -956,12 +1080,22 @@ impl Notebook {
     }
 
     fn capture(&mut self, local: Local<'_>, join: Option<&mut Pins>) -> io::Result<bool> {
+        self.capture_observed(local, join, None)
+    }
+
+    fn capture_observed(
+        &mut self,
+        local: Local<'_>,
+        join: Option<&mut Pins>,
+        observed: Option<Files>,
+    ) -> io::Result<bool> {
+        let _timing = crate::timing::CAPTURE.start();
         local.verify()?;
         let store = &local.state.store;
         let writer = local.writer;
         let root = &store.xochitl_dir;
         let enrolling = join.is_some();
-        let mut files = match inventory(root, &self.document) {
+        let mut files = match observed.map_or_else(|| inventory(store, &self.document), Ok) {
             Err(e) if local.stock.is_some() && e.kind() == io::ErrorKind::NotFound => {
                 return Err(io::ErrorKind::WouldBlock.into())
             }
@@ -971,16 +1105,21 @@ impl Notebook {
             return Ok(false);
         }
         let mut journal = self.journal.lock().unwrap();
+        if enrolling && journal.install_blocked() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let start = journal.ids().len();
         if !enrolling {
-            local.fork(&mut journal, None)?;
+            local.attach(&mut journal, None)?;
         }
         let mut private = Files::new();
         let mut missing = BTreeMap::new();
+        let mut staged = BTreeMap::new();
         if self.kind.is_some() {
             let (path, stamp) = files.get("content").ok_or_else(invalid)?;
             let content = serde_json::from_slice(&read_stamped(path, stamp)?)?;
-            let has = |key: &str| files.contains_key(key);
+            staged = opaque::combined(root, &self.document, &files, &content)?;
+            let has = |key: &str| files.contains_key(key) || staged.contains_key(key);
             let incomplete_book = |e: &'static str| {
                 if local.stock.is_some() {
                     io::Error::from(io::ErrorKind::WouldBlock)
@@ -988,7 +1127,7 @@ impl Notebook {
                     io::Error::other(e)
                 }
             };
-            if enrolling && self.kind.as_deref() == Some("notebook") {
+            if enrolling && staged.is_empty() && self.kind.as_deref() == Some("notebook") {
                 let (kind, pages) = weft_revisions::catalogue::inventory_kind(&content, has)
                     .map_err(incomplete_book)?;
                 if kind != "notebook" {
@@ -1005,6 +1144,19 @@ impl Notebook {
                 weft_revisions::catalogue::complete(&content, self.kind.as_deref(), has)
                     .map_err(incomplete_book)?;
             }
+            // An older .lines file cannot replace a newer native save just
+            // because its individual files are temporarily unavailable.
+            if !enrolling && !staged.is_empty() {
+                if let Some(basis) = journal.head(writer.unwrap_or(&self.library)) {
+                    for (key, bytes) in &staged {
+                        if !journal.verify_entry(&basis, key, bytes)? {
+                            return Err(incomplete_book(
+                                "Combined notebook differs from installed pages",
+                            ));
+                        }
+                    }
+                }
+            }
             if local.stock.is_none() && writer.is_some() {
                 let retired = journal.retired_originals(&self.library, &content)?;
                 private = files
@@ -1015,7 +1167,7 @@ impl Notebook {
             }
         }
         let verify = |files: &Files| {
-            let current = inventory(root, &self.document)?;
+            let current = inventory(store, &self.document)?;
             if current.len() != files.len() + private.len()
                 || files
                     .iter()
@@ -1027,15 +1179,44 @@ impl Notebook {
             }
             local.verify()
         };
+        if let Some(writer) = writer.filter(|_| !enrolling) {
+            let stale = journal.stale_keys(writer);
+            if !stale.is_empty() {
+                // Include the page's own resources and catalogue, without
+                // re-reading an unrelated backing PDF after each pen lift.
+                let affected = files
+                    .iter()
+                    .filter(|(key, _)| {
+                        matches!(key.as_str(), "content" | "metadata")
+                            || stale.contains(*key)
+                            || key
+                                .split_once('/')
+                                .is_some_and(|(p, _)| stale.contains(&format!("{p}/ink")))
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<Files>();
+                if affected.iter().any(|(k, v)| self.stamps.get(k) != Some(v)) {
+                    let parent = journal.head(writer).ok_or_else(invalid)?;
+                    let source = journal.head(&self.library).ok_or_else(invalid)?;
+                    self.archive_unresolved(
+                        local,
+                        &journal,
+                        &affected,
+                        (&parent, &source),
+                        || verify(&files),
+                    )?;
+                }
+            }
+        }
         if !private.is_empty() {
             let home = journal.local_parent()?;
-            let root = crate::native_capture::directory(home)?;
-            require_private(&root, "Private library required")?;
+            let archive = crate::native_capture::directory(home)?;
+            require_private(&archive, "Private library required")?;
             let path = home.join(format!("retired-{}", self.document));
             let key = journal.local_copy(writer.ok_or_else(invalid)?, &self.document)?;
             let changed = private.iter().any(|(k, v)| self.stamps.get(k) != Some(v));
-            if let Some(history) = private_log(&root, path, key, changed)? {
-                archive_files(history, &private, || {
+            if let Some(history) = private_log(&archive, path, key, changed)? {
+                archive_files(history, root, &private, || {
                     journal.check_root()?;
                     verify(&files)
                 })?;
@@ -1046,7 +1227,7 @@ impl Notebook {
         // stock finishes it or the confirmed mirror can prove the binding.
         if let Some(pin) = writer
             .filter(|_| !enrolling && local.stock.is_some() && self.kind.is_some())
-            .and_then(|id| journal.history().head(id))
+            .and_then(|id| journal.head(id))
         {
             let known = journal.keys(&pin);
             let pages = known
@@ -1071,10 +1252,25 @@ impl Notebook {
                 }
             }
         }
-        let inputs = changed_files(&files, &self.stamps).map(|input| {
+        let inputs = changed_files(root, &files, &self.stamps).map(|input| {
             let (key, bytes) = input?;
             if self.kind.is_some() {
-                if key.contains('/') {
+                if opaque::opaque(&key) {
+                    opaque::validate(&key, &self.document, &bytes)?;
+                } else if key.ends_with("/ink") {
+                    // Keep malformed stock input in the private archive while
+                    // the handoff stays stopped. The editor can still record
+                    // such a page as opaque alongside unaffected native pages.
+                    if local.stock.is_some()
+                        && !weft_revisions::ink::framed(&bytes)
+                        && !opaque::versioned_page(&bytes)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Unrecognized native page",
+                        ));
+                    }
+                } else if key.contains('/') {
                     delivery::checked_item(&key, &bytes)?;
                 } else if key == "metadata" {
                     let meta = serde_json::from_slice(&bytes)?;
@@ -1090,6 +1286,7 @@ impl Notebook {
         let pin = if let Some(candidates) = join {
             let keys = files
                 .keys()
+                .chain(staged.keys())
                 .map(String::as_str)
                 .chain(["document"])
                 .collect();
@@ -1099,10 +1296,11 @@ impl Notebook {
                 let document = ("document".to_owned(), self.document.as_bytes().to_vec());
                 let prior = Files::new();
                 let local = std::iter::once(Ok(document))
-                    .chain(changed_files(&files, &prior))
+                    .chain(changed_files(root, &files, &prior))
                     .chain(
                         missing
                             .iter()
+                            .chain(&staged)
                             .map(|(key, blank)| Ok((key.clone(), blank.clone()))),
                     );
                 journal
@@ -1116,7 +1314,7 @@ impl Notebook {
                 .chain(intermediate)
                 .chain(candidates.first.as_deref())
             {
-                if !journal.history().live_contains(&self.library, pin)
+                if !journal.live_contains(&self.library, pin)
                     || journal.read(pin, "document")?.as_deref() != Some(self.document.as_bytes())
                 {
                     continue;
@@ -1127,12 +1325,13 @@ impl Notebook {
                 // present byte before allowing stock to fetch missing files.
                 let mut partial = missing
                     .iter()
+                    .chain(&staged)
                     .any(|(k, v)| !journal.matches_entry(pin, k, v));
                 for &key in expected.difference(&keys) {
                     if !missing.contains_key(key)
                         && !(local.stock.is_some()
                             && self.kind.is_some()
-                            && journal.history().is_confirmed(pin)
+                            && journal.is_confirmed(pin)
                             && unreferenced_photo(&journal, pin, key, &files)?)
                     {
                         partial = true;
@@ -1184,6 +1383,9 @@ impl Notebook {
             // The exact selected revision proves a never-materialized blank.
             // Create it without replacement so the normal delivery path has
             // its real parent bytes, even on a restart or concurrent pen save.
+            if !missing.is_empty() {
+                store.check_quiet(&self.document)?;
+            }
             for (key, bytes) in missing {
                 if !journal.verify_entry(selected, &key, &bytes)? {
                     return Err(invalid());
@@ -1204,9 +1406,9 @@ impl Notebook {
             if !independent.is_empty() {
                 let writer = writer.ok_or_else(invalid)?;
                 if local.stock.is_some() {
-                    journal.fork_mirror(writer, Some(selected))?;
+                    journal.attach(writer, Provenance::Stock, Some(selected))?;
                 } else {
-                    journal.fork_import(writer, selected)?;
+                    journal.attach(writer, Provenance::Import, Some(selected))?;
                 }
                 // Keep the entire first save before releasing the book.
                 // Reopen only the differing files, one at a time.
@@ -1214,7 +1416,9 @@ impl Notebook {
                     let (path, stamp) = &files[&key];
                     Ok((key, read_stamped(path, stamp)?))
                 });
-                journal.capture(writer, inputs, || verify(&files))?;
+                local.capture(&mut journal, writer, &self.document, inputs, || {
+                    verify(&files)
+                })?;
                 files.append(&mut private);
                 self.stamps = files;
                 local.wake.notify_one();
@@ -1223,18 +1427,53 @@ impl Notebook {
             Some(selected)
         } else {
             let branch = writer
-                .filter(|w| journal.history().head(w).is_some())
+                .filter(|w| journal.head(w).is_some())
                 .unwrap_or(&self.library);
             let first = journal
-                .history()
                 .head(branch)
                 .is_none()
                 .then(|| Ok(("document".into(), self.document.as_bytes().to_vec())));
-            journal.capture(branch, first.into_iter().chain(inputs), || verify(&files))?;
+            let converted = staged
+                .iter()
+                .map(|(key, page)| Ok((key.clone(), page.clone())));
+            let changes = first.into_iter().chain(inputs).chain(converted);
+            if let Err(error) = local.capture(&mut journal, branch, &self.document, changes, || {
+                verify(&files)
+            }) {
+                // A replacement source can change what every annotation
+                // refers to. Retain this physical generation separately,
+                // without publishing it or installing the older original.
+                if local.stock.is_none()
+                    && writer == Some(branch)
+                    && error.kind() == io::ErrorKind::InvalidData
+                {
+                    let parent = journal.head(branch).ok_or_else(invalid)?;
+                    let source = journal.head(&self.library).ok_or_else(invalid)?;
+                    self.archive_unresolved(local, &journal, &files, (&parent, &source), || {
+                        verify(&files)
+                    })?;
+                }
+                return Err(error);
+            }
+            if !staged.is_empty() {
+                // Verify every v5 page and its original file in the sealed
+                // capture before recording the successful native inventory.
+                let captured = journal.head(branch).ok_or_else(invalid)?;
+                for (key, bytes) in &staged {
+                    if !journal.verify_entry(&captured, key, bytes)? {
+                        return Err(invalid());
+                    }
+                }
+                let id = opaque::key(&format!("{}.lines", self.document));
+                let (path, stamp) = files.get(&id).ok_or_else(invalid)?;
+                if !journal.verify_entry(&captured, &id, &opaque::read(root, &id, path, stamp)?)? {
+                    return Err(invalid());
+                }
+            }
             None
         };
         if enrolling || start == 0 {
-            local.fork(&mut journal, pin)?;
+            local.attach(&mut journal, pin)?;
         }
         let captured = journal.ids().len() != start;
         files.append(&mut private);
@@ -1286,7 +1525,7 @@ fn start(
     let writer = book.relay.as_ref().map(|r| r.writer.clone());
     tokio::spawn(async move {
         let connection = book.relay.take();
-        let mut pin = connection.as_ref().and_then(|r| r.from.clone());
+        let pin = connection.as_ref().and_then(|r| r.from.clone());
         let copy = Local {
             state: &state,
             writer: writer.as_deref(),
@@ -1298,50 +1537,10 @@ fn start(
         let log = book.journal.clone();
         let exchange = async {
             if let Some(relay) = connection {
-                relay::run(relay, log, signal.clone(), root).await;
+                relay::run(relay, log, signal.clone(), root.clone()).await;
             }
         };
-        let local = async {
-            loop {
-                let step = async {
-                    if signal.hidden() {
-                        return Ok(());
-                    }
-                    if let Some(id) = &pin {
-                        if !signal.ready() {
-                            return Ok(());
-                        }
-                        book.join(copy, id, false).await?;
-                        pin = None;
-                    }
-                    book.update(copy).await.map(drop)
-                };
-                let result = step.await;
-                signal.oversized.store(
-                    result
-                        .as_ref()
-                        .is_err_and(|e| e.kind() == io::ErrorKind::FileTooLarge),
-                    std::sync::atomic::Ordering::Release,
-                );
-                signal.recording.store(
-                    pin.is_none() && result.is_ok() && !signal.hidden(),
-                    std::sync::atomic::Ordering::Release,
-                );
-                if let Err(e) = result {
-                    let operation = if pin.is_some() {
-                        "enrollment"
-                    } else {
-                        "notebook"
-                    };
-                    eprintln!("Encrypted {operation} pending: {e}");
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(5), signal.received.notified())
-                            .await;
-                } else {
-                    signal.received.notified().await;
-                }
-            }
-        };
+        let local = worker::run(&mut book, copy, pin, &signal, root.as_deref());
         tokio::join!(biased; exchange, local);
     })
 }
@@ -1413,6 +1612,31 @@ pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState, watching:
 }
 
 #[cfg(test)]
+fn assert_native_projection(log: &Journal, tip: &str, key: &str, observed: &[&[u8]]) -> Vec<u8> {
+    // Native replay retains author reservations, even when a later writer
+    // reused the same slot. Compute the exact expected native page directly
+    // from the observations before checking what the journal delivered.
+    use weft_revisions::ink::{native_apply, native_changes};
+    let mut prior = None;
+    let mut changes = Vec::new();
+    for input in observed {
+        let change = native_changes(prior.as_deref(), input).unwrap();
+        changes.push(change);
+        prior = Some(if changes.len() == 1 {
+            input.to_vec()
+        } else {
+            native_apply(None, &changes).unwrap().page().to_vec()
+        });
+    }
+    let bytes = log.read(tip, key).unwrap().unwrap();
+    assert!(
+        prior.as_ref().unwrap() == &bytes,
+        "native projection differs"
+    );
+    bytes
+}
+
+#[cfg(test)]
 fn stock_photo_placement() -> Vec<u8> {
     hex::decode(concat!(
     "72654d61726b61626c65202e6c696e65732066696c652c2076657273696f6e3d36202020202020202020203100000000",
@@ -1472,7 +1696,7 @@ mod tests {
         assert!(log.retired_originals(&main, &mismatch)?.is_empty());
 
         let ink = format!("{gone}/ink");
-        log.fork_writer(&writer, None)?;
+        log.attach(&writer, Provenance::Editor, None)?;
         log.capture(&writer, [Ok((ink, b"edit".to_vec()))], || Ok(()))?;
         assert!(log.retired_originals(&main, &content)?.is_empty());
         Ok(())
@@ -1486,7 +1710,7 @@ mod tests {
         fs::create_dir_all(&dir)?;
         let photo = File::create(dir.join(format!("{page}.png")))?;
         photo.set_len(MAX_ASSET_BYTES)?;
-        let scan = || scan_pages(Files::new(), root.path(), "doc");
+        let scan = || scan_pages(Files::new(), &Store::new(root.path().into()), "doc");
         assert_eq!(scan()?.len(), 1);
         photo.set_len(MAX_ASSET_BYTES + 1)?;
         assert!(scan().is_err());
@@ -1536,7 +1760,7 @@ mod tests {
         })
         .await?;
         let log = log.lock().unwrap();
-        let tip = log.history().head(&book(2).library).unwrap();
+        let tip = log.head(&book(2).library).unwrap();
         assert_eq!(log.read(&tip, "document")?.unwrap(), doc.as_bytes());
         assert_eq!(fs::read(&bad)?, b"unavailable");
         Ok(())
@@ -1572,11 +1796,12 @@ mod tests {
             ],
             || Ok(()),
         )?;
-        let base = log.history().head(&main).unwrap();
-        log.receive(&base, &log.packet(&base)?, &main, "new")?;
+        let base = log.head(&main).unwrap();
+        log.confirm(&log.inventory())?;
         log.capture(&main, [Ok((key.clone(), ink.to_vec()))], || Ok(()))?;
-        let next = log.history().head(&main).unwrap();
-        log.receive(&next, &log.packet(&next)?, &main, &base)?;
+        let next = log.head(&main).unwrap();
+        log.confirm(&log.inventory())?;
+        let projected = assert_native_projection(&log, &next, &key, &[&blank, ink]);
         let local = Local {
             state: &state,
             writer: Some(&writer),
@@ -1599,7 +1824,7 @@ mod tests {
         assert!(book.join(local, &base, false).await?);
         assert_eq!(fs::read(&path)?, blank);
         book.update(local).await?;
-        assert_eq!(fs::read(path)?, ink);
+        assert!(fs::read(path)? == projected);
         Ok(())
     }
 
@@ -1639,9 +1864,9 @@ mod tests {
             .map(|(k, v)| Ok((k.to_owned(), v.to_vec()))),
             || Ok(()),
         )?;
-        let pin = log.history().head(&main).unwrap();
-        log.receive(&pin, &log.packet(&pin)?, &main, "new")?;
-        let files = inventory(root.path(), doc)?;
+        let pin = log.head(&main).unwrap();
+        log.confirm(&log.inventory())?;
+        let files = inventory(&state.store, doc)?;
         assert!(unreferenced_photo(&log, &pin, &photo, &files)?);
         assert!(!unreferenced_photo(&log, &pin, &ink, &files)?);
         let local = Local {
@@ -1671,6 +1896,7 @@ mod tests {
         fs::write(&path, &blank)?;
         book.update(local).await?;
         let mut prior = pin;
+        let mut scenes = vec![blank.as_slice()];
         for scene in [
             include_bytes!("../../../fixtures/ferrari-bridge-real-page.rm").as_slice(),
             &placement,
@@ -1678,19 +1904,23 @@ mod tests {
             {
                 let mut log = book.journal.lock().unwrap();
                 log.capture(&main, [Ok((ink.clone(), scene.to_vec()))], || Ok(()))?;
-                let next = log.history().head(&main).unwrap();
-                let packet = log.packet(&next)?;
-                log.receive(&next, &packet, &main, &prior)?;
+                let next = log.head(&main).unwrap();
+
+                let receipt = log.inventory();
+                log.confirm(&receipt)?;
                 assert!(!unreferenced_photo(
                     &log,
                     &next,
                     &photo,
-                    &inventory(root.path(), doc)?
+                    &inventory(&state.store, doc)?
                 )?);
                 prior = next;
             }
             assert!(book.update(local).await?);
-            assert_eq!(fs::read(&path)?, scene);
+            scenes.push(scene);
+            let projected =
+                assert_native_projection(&book.journal.lock().unwrap(), &prior, &ink, &scenes);
+            assert!(fs::read(&path)? == projected);
             assert_eq!(folder.join(&photo).exists(), scene == placement);
             assert!(!folder.join(&orphan).exists());
         }
@@ -1698,10 +1928,10 @@ mod tests {
             let log = book.journal.lock().unwrap();
             assert_eq!(fs::read(folder.join(&photo))?, png);
             assert_eq!(log.read(&prior, &orphan)?.unwrap(), png);
-            let files = inventory(root.path(), doc)?;
+            let files = inventory(&state.store, doc)?;
             assert!(unreferenced_photo(&log, &prior, &orphan, &files)?);
             fs::remove_file(folder.join(&photo))?;
-            let missing = inventory(root.path(), doc)?;
+            let missing = inventory(&state.store, doc)?;
             assert!(!unreferenced_photo(&log, &prior, &photo, &missing)?);
             assert!(!unreferenced_photo(&log, &prior, &orphan, &missing)?);
         }
@@ -1720,13 +1950,25 @@ mod tests {
         let ink = format!("{page}/ink");
         let photo = format!("{page}/de000000-0000-4000-a000-000000000001.png");
         let png = include_bytes!("../../../fixtures/test-photo.png");
-        let blank = weft_revisions::ink::empty_page(page).unwrap();
         let metadata = br#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#;
         let content = format!(r#"{{"fileType":"notebook","pages":["{page}"]}}"#);
         let main = "01".repeat(16);
         let writer = "02".repeat(16);
-        let old = include_bytes!("../../../fixtures/ferrari-bridge-real-page.rm").as_slice();
         let placement = stock_photo_placement();
+        // Start with this page's own migration and author table. The
+        // registration and placement are its two final native records.
+        let mut rest = &placement[weft_revisions::codec::HEADER.len()..];
+        let mut versions = Vec::new();
+        while !rest.is_empty() {
+            versions.push(&placement[..placement.len() - rest.len()]);
+            weft_revisions::codec::read_frame(&mut rest).unwrap();
+        }
+        let blank = versions.pop().unwrap().to_owned();
+        let mut named = blank.clone();
+        let label = named.windows(7).position(|s| s == b"Layer 1").unwrap();
+        named[label + 6] = b'2';
+        let (renamed, _) = weft_revisions::ink::native_restore(&blank, &named, [4; 16], 0).unwrap();
+        let old = renamed.as_slice();
         let red = hex::decode("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082").unwrap();
         // History can contain different bytes under the same filename
         // even when neither the current nor restored ink uses that image.
@@ -1749,9 +1991,9 @@ mod tests {
             fs::write(root.path().join(format!("{doc}.content")), &content)?;
             let path = state.store.page_path(doc, page);
             fs::write(&path, &blank)?;
-            let confirm = |log: &mut Journal, previous: &str| -> io::Result<_> {
-                let next = log.history().head(&main).unwrap();
-                log.receive(&next, &log.packet(&next)?, &main, previous)?;
+            let confirm = |log: &mut Journal| -> io::Result<_> {
+                let next = log.ids().last().unwrap().clone();
+                log.confirm(&log.inventory())?;
                 Ok(next)
             };
             log.capture(
@@ -1767,7 +2009,7 @@ mod tests {
                 .chain(replacement.then(|| Ok((photo.clone(), red.clone())))),
                 || Ok(()),
             )?;
-            let base = confirm(&mut log, "new")?;
+            let base = confirm(&mut log)?;
             log.capture(
                 &main,
                 [
@@ -1776,9 +2018,17 @@ mod tests {
                 ],
                 || Ok(()),
             )?;
-            let placed = confirm(&mut log, &base)?;
-            log.capture(&main, [Ok((ink.clone(), blank.clone()))], || Ok(()))?;
-            let pin = confirm(&mut log, &placed)?;
+            let placed = confirm(&mut log)?;
+            // A file merely missing the placement is not an erase. Remove
+            // it explicitly before stock omits the now-unreferenced image.
+            let visible = log.read(&placed, &ink)?.unwrap();
+            let (erased, _) = weft_revisions::ink::native_restore(&visible, &blank, [5; 16], 0)
+                .expect("erase the placement");
+            log.capture(&main, [Ok((ink.clone(), erased))], || Ok(()))?;
+            let pin = confirm(&mut log)?;
+            let captured = log.read(&pin, &ink)?.unwrap();
+            assert!(weft_revisions::ink::images(&captured).unwrap().is_empty());
+            fs::write(&path, captured)?;
             let local = Local {
                 state: &state,
                 writer: Some(&writer),
@@ -1795,39 +2045,45 @@ mod tests {
                 stamps: Files::new(),
                 indexed: None,
             };
-            assert!(book.join(local, &pin, false).await?);
-            {
+            assert!(book
+                .join(local, &pin, false)
+                .await
+                .expect("join after erase"));
+            let restored = {
                 let mut log = book.journal.lock().unwrap();
-                let changes = log.history().page_restore(&pin, &base, page).unwrap();
-                let catalog = Some(content.as_bytes().to_vec());
-                let packet = log
-                    .history()
-                    .prepare_restore(
-                        main.clone(),
-                        pin.clone(),
-                        base,
-                        changes,
-                        catalog.clone(),
-                        catalog,
-                    )
-                    .unwrap();
-                log.receive(&Vault::id(&packet), &packet, &main, &pin)?;
+                let restore = log
+                    .log()
+                    .restore(&base, page, |id| {
+                        log.object(id).map_err(|_| "Missing test resource")
+                    })
+                    .map_err(io::Error::other)?;
+                if !restore.is_empty() {
+                    log.publish("restore", restore)?;
+                }
+                let receipt = log.inventory();
+                log.confirm(&receipt)?;
+                let restored = log.read(&receipt.tag, &ink)?.unwrap();
+                assert_eq!(
+                    weft_revisions::ink::images(&restored).unwrap(),
+                    weft_revisions::ink::images(first).unwrap()
+                );
                 if restart {
                     let delivery = log.delivery(&writer, false)?.unwrap();
                     log.stage_delivery(&delivery)?;
                     if first != placement {
-                        fs::write(&path, first)?;
+                        fs::write(&path, &restored)?;
                     }
                 }
-            }
+                restored
+            };
             if restart {
                 drop(book.journal);
                 book.journal = Arc::new(Mutex::new(open()?));
                 book.stamps.clear();
             }
-            book.update(local).await?;
-            assert!(!book.update(local).await?);
-            assert_eq!(fs::read(&path)?, first);
+            book.update(local).await.expect("apply restored page");
+            assert!(!book.update(local).await.expect("check installed page"));
+            assert!(fs::read(&path)? == restored);
             let file = root.path().join(doc).join(&photo);
             if first == placement {
                 assert_eq!(fs::read(file)?, red);
@@ -1856,9 +2112,9 @@ mod tests {
         let writer = "02".repeat(16);
         let open = || Journal::open(history.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
         let mut log = open()?;
-        let confirm = |log: &mut Journal, parent: &str| -> io::Result<_> {
-            let id = log.history().head(&main).unwrap();
-            log.receive(&id, &log.packet(&id)?, &main, parent)?;
+        let confirm = |log: &mut Journal| -> io::Result<_> {
+            let id = log.head(&main).unwrap();
+            log.confirm(&log.inventory())?;
             Ok(id)
         };
         log.capture(
@@ -1879,7 +2135,7 @@ mod tests {
             .map(|(k, v)| Ok((k.to_owned(), v))),
             || Ok(()),
         )?;
-        let pin = confirm(&mut log, "new")?;
+        let pin = confirm(&mut log)?;
         log.capture(&main, [Ok(("api/text".into(), vec![0]))], || Ok(()))?;
         let mut book = Notebook {
             document: doc.into(),
@@ -1905,7 +2161,7 @@ mod tests {
         let tree = root.path().join(".tree");
         fs::write(&tree, b"stock")?;
         assert!(book.join(install, &pin, false).await.is_err());
-        let current = confirm(&mut book.journal.lock().unwrap(), &pin)?;
+        confirm(&mut book.journal.lock().unwrap())?;
         assert!(!book.join(capture, &pin, false).await?);
         assert!(!page.exists());
         assert!(book.join(install, &pin, false).await?);
@@ -1922,9 +2178,8 @@ mod tests {
         drop(book.journal);
         fs::write(&page, original)?;
         let mut log = open()?;
-        log.receive(&pin, &log.packet(&pin)?, &main, "new")?;
-        confirm(&mut log, &pin)?;
-        let first = log.history().head(&other).unwrap();
+        log.confirm(&log.inventory())?;
+        let first = log.head(&other).unwrap();
         assert_eq!(log.read(&first, &key)?.unwrap(), edit);
         book.journal = Arc::new(Mutex::new(log));
         book.stamps.clear();
@@ -1932,8 +2187,7 @@ mod tests {
         {
             let log = book.journal.lock().unwrap();
             assert_eq!(
-                log.read(&log.history().head(&other).unwrap(), &key)?
-                    .unwrap(),
+                log.read(&log.head(&other).unwrap(), &key)?.unwrap(),
                 original
             );
         }
@@ -1951,16 +2205,16 @@ mod tests {
         }
         assert!(book.update(install).await.is_err());
         assert_eq!(fs::read(&page)?, original);
-        confirm(&mut book.journal.lock().unwrap(), &current)?;
+        confirm(&mut book.journal.lock().unwrap())?;
         book.update(capture).await?;
         assert_eq!(fs::read(&page)?, original);
         let pending = {
             let mut log = book.journal.lock().unwrap();
             let next = log.delivery(&writer, false)?.unwrap();
             log.stage_delivery(&next)?;
+            fs::write(&page, log.read(&next.source, &key)?.unwrap())?;
             next
         };
-        fs::write(&page, edit)?;
         drop(book.journal);
         book.journal = Arc::new(Mutex::new(open()?));
         book.stamps.clear();
@@ -1972,12 +2226,9 @@ mod tests {
         book.update(capture).await?;
         {
             let log = book.journal.lock().unwrap();
-            let id = log.history().head(&writer).unwrap();
-            assert!(log.history().observed(&id));
-            assert_eq!(
-                log.history().source(&id).as_deref(),
-                Some(pending.source.as_str())
-            );
+            let id = log.head(&writer).unwrap();
+            assert!(log.observed(&writer, &id));
+            assert_eq!(id, pending.source);
             assert!(log.delivery(&writer, true)?.is_none());
             assert_eq!(
                 fs::read(root.path().join(format!("{doc}.pagedata")))?,
@@ -1985,11 +2236,15 @@ mod tests {
             );
         }
         fs::write(&page, original)?;
+        fs::write(
+            root.path().join(format!("{doc}.metadata")),
+            br#"{"type":"DocumentType","parent":"","visibleName":"Renamed"}"#,
+        )?;
         assert!(book.update(revoked).await.is_err());
         book.update(capture).await?;
         let log = book.journal.lock().unwrap();
-        let id = log.history().head(&writer).unwrap();
-        assert!(log.history().needs_merge(&id).unwrap());
+        let id = log.head(&writer).unwrap();
+        assert!(log.unpublished(&writer));
         assert_eq!(log.read(&id, &key)?.unwrap(), original);
         assert_eq!(fs::read(&tree)?, b"stock");
         Ok(())
@@ -2039,17 +2294,17 @@ mod tests {
             fs::write(path("metadata"), metadata("A"))?;
             fs::write(path("content"), prior)?;
             fs::write(path("pdf"), b"%PDF-1.7\n%%EOF")?;
-            let files = inventory(root.path(), doc)?;
+            let files = inventory(&state.store, doc)?;
             log.capture(
                 &main,
                 std::iter::once(Ok(("document".into(), doc.as_bytes().to_vec())))
-                    .chain(changed_files(&files, &Files::new())),
+                    .chain(changed_files(root.path(), &files, &Files::new())),
                 || Ok(()),
             )?;
-            let base = log.history().head(&main).unwrap();
-            log.receive(&base, &log.packet(&base)?, &main, "new")?;
-            log.fork_writer(&writer, Some(&base))?;
-            let before = log.history().head(&writer).unwrap();
+            let base = log.head(&main).unwrap();
+            log.confirm(&log.inventory())?;
+            log.attach(&writer, Provenance::Editor, Some(&base))?;
+            let before = log.head(&writer).unwrap();
             let file = if key == annotation {
                 ink.to_vec()
             } else if key == "metadata" {
@@ -2058,8 +2313,7 @@ mod tests {
                 content(0)
             };
             log.capture(&main, [Ok((key.into(), file))], || Ok(()))?;
-            let next = log.history().head(&main).unwrap();
-            log.receive(&next, &log.packet(&next)?, &main, &base)?;
+            log.confirm(&log.inventory())?;
             let receipt = log.delivery(&writer, false)?.unwrap();
             log.stage_delivery(&receipt)?;
             drop(log);
@@ -2113,7 +2367,7 @@ mod tests {
             assert_eq!(fs::read(path("content"))?, after);
             drop(book);
             let log = open()?;
-            let tip = log.history().head(&writer).unwrap();
+            let tip = log.head(&writer).unwrap();
             if successor {
                 assert!(result.is_err() && tip == before);
                 assert!(log.delivery(&writer, true)?.is_some());
@@ -2125,8 +2379,9 @@ mod tests {
                     assert!(log.matches_entry(&tip, key, ink));
                 }
                 assert!(log.matches_entry(&tip, "metadata", &latest));
-                assert!(log.history().needs_merge(&tip).unwrap());
-                assert!(log.prepare_merge(&tip)?.is_some());
+                assert!(log.unpublished(&writer));
+                let latest_save = log.latest_save("metadata").unwrap();
+                assert!(log.matches_entry(&latest_save, "metadata", &latest));
             }
         }
         Ok(())

@@ -20,6 +20,10 @@ export enum PenColor {
     CYAN = 11,
     MAGENTA = 12,
     YELLOW_2 = 13,
+    HIGHLIGHTER_BLUE = 14,
+    HIGHLIGHTER_ORANGE = 15,
+    HIGHLIGHTER_GRAY = 16,
+    LAST_COLOR = 17,
 }
 
 export enum Pen {
@@ -32,16 +36,35 @@ export enum Pen {
     ERASER = 6,
     MECHANICAL_PENCIL_1 = 7,
     ERASER_AREA = 8,
+    CLEAR_PAGE = 9,
+    ZOOM = 10,
+    SELECTION = 11,
     PAINTBRUSH_2 = 12,
+    // Keep the existing SDK names. The 3.29 device enum calls slots
+    // 13–15 SharpPencilv2, Pencilv2 and Ballpointv2, respectively.
     PENCIL_2 = 13,
     BALLPOINT_2 = 14,
     MECHANICAL_PENCIL_2 = 15,
     MARKER_2 = 16,
     FINELINER_2 = 17,
     HIGHLIGHTER_2 = 18,
+    SOLID_PEN = 19,
+    RESERVED_PEN = 20,
     CALLIGRAPHY = 21,
+    MASKED_ERASER = 22,
     SHADER = 23,
+    UNDEFINED = 24,
 }
+
+/**
+ * Paper Pro 3.29 names for the three tools with historical SDK aliases.
+ * Keep Pen's persisted numeric values and reverse lookup stable.
+ */
+export const PaperProPen = Object.freeze({
+    MECHANICAL_PENCIL_2: Pen.PENCIL_2, // 13, SharpPencilv2
+    PENCIL_2: Pen.BALLPOINT_2, // 14, Pencilv2
+    BALLPOINT_2: Pen.MECHANICAL_PENCIL_2, // 15, Ballpointv2
+})
 
 export enum ParagraphStyle {
     BASIC = 0,

@@ -1,20 +1,23 @@
-/** Encrypted notebook relay. Configure either WEFT_PASSWORD or CLERK_SECRET_KEY. */
-import { libraryUpgrades } from "./library-upgrades";
+/** PostgreSQL 18 encrypted relay. Configure either WEFT_PASSWORD or CLERK_SECRET_KEY. */
+import { mountedSnapshot } from "./snapshot-file";
+import Negotiator from "negotiator";
 import { CloudStore } from "./store";
-import {
-  apiKeyOf,
-  authenticate,
-  isRecentClerkSession,
-  signSelfHostToken,
-} from "./auth";
-import { FRONTIER_BYTES, validEnvelope, validTips } from "./encrypted-revisions";
+import { authenticate, isRecentClerkSession, signSelfHostToken } from "./auth";
+import { closed, config, lockAccount } from "./account-purge";
 import { streamNotebookExport } from "./account-export";
-import { HOSTED_STORAGE_RESERVE, isStorageCapacityError } from "./storage-headroom";
 import { accountDeletionConfig, startAccountDeletion } from "./account-deletion";
 import { deletionWitnessConfig, WitnessAppendRejected, type DeletionWitness } from "./deletion-witness";
-import { requireWitnessEnrollment, type WitnessSnapshot } from "./offline-restore-ledger";
+import { RESTORE_WITNESS_KEY, recordDeletion } from "./offline-restore-ledger";
 import { createCreemBilling, type CreemProvider } from "./creem-billing";
-import Negotiator from "negotiator";
+import { isStorageCapacityError } from "./storage-headroom";
+import { readBytes, readJson } from "./request";
+import { Usage, envInt } from "./usage";
+import { SyncWindow } from "./sync-window";
+import { transfers } from "./transfers";
+import { access, enroll } from "./library-access";
+import { encryptedRoute } from "./library-routes";
+import { handlePacks, notifyChanges, pruneStaged } from "./packs";
+import { authorizeShare, handleShares } from "./shares";
 
 const args = process.argv.slice(2);
 const argOf = (name: string) => {
@@ -22,19 +25,12 @@ const argOf = (name: string) => {
   return i >= 0 ? args[i + 1] : undefined;
 };
 
-/** Non-negative integer env var, falling back on unset/NaN/negative input
- *  (so a malformed WEFT_* value can't, e.g., busy-loop the backup timer). */
-const envInt = (name: string, dflt: number): number => {
-  const v = Number(process.env[name]);
-  return Number.isFinite(v) && v >= 0 ? v : dflt;
-};
-
 export interface CloudServer {
   port: number;
   /** In-process request dispatch for exercising the same HTTP routes in tests. */
   fetch(request: Request): Response | Promise<Response>;
   store: CloudStore;
-  stop(): void;
+  stop(): Promise<void>;
 }
 
 function acceptedEncodings(req: Request, available?: string[], preferred?: string[]): string[] {
@@ -46,7 +42,7 @@ function acceptedEncodings(req: Request, available?: string[], preferred?: strin
   return negotiator.encodings(available, { preferred });
 }
 
-const clientPage = /^\/(?:install|library|login|settings(?:\/keys)?)\/?$/;
+const clientPage = /^\/(?:install|library|login|share|settings(?:\/keys)?)\/?$/;
 const prerenderedPage = /^\/(?:docs(?:\/[a-zA-Z0-9_-]+)*|privacy|terms)\/?$/;
 const acceptsHtml = /^(?:[^,]*,)*\s*text\/html\s*(?=[;,]|$)(?![^,]*;\s*q\s*=\s*0(?:\.0*)?\s*(?:[;,]|$))[^,]*(?:,.*)?$/i;
 
@@ -68,8 +64,8 @@ async function serveStatic(dir: string, pathname: string, req: Request): Promise
     ) return new Response(null, { status: 404, headers });
 
     if (clientPage.test(rel)) {
-      const library = dir + "/library.html";
-      path = /^\/library\/?$/.test(rel) && await Bun.file(library).exists() ? library : dir + "/index.html";
+      const library = dir + (/^\/share\/?$/.test(rel) ? "/share.html" : "/library.html");
+      path = /^\/(?:library|share)\/?$/.test(rel) && await Bun.file(library).exists() ? library : dir + "/index.html";
     } else if (prerenderedPage.test(rel)) {
       path = dir + rel.replace(/\/$/, "") + ".html";
     } else {
@@ -115,145 +111,115 @@ type CloudOptions = {
   testLocal?: boolean;
 };
 
-export function startCloud(opts: CloudOptions = {}): CloudServer {
-  if (deletionWitnessConfig(process.env)) throw new Error("Witnessed startup must reconcile before opening the relay");
+export async function startCloud(opts: CloudOptions = {}): Promise<CloudServer> {
+  if (deletionWitnessConfig(process.env)) throw Error("Witnessed startup must reconcile before opening the relay");
   return startPreparedCloud(opts);
 }
 
 export async function startCloudWithDeletionWitness(opts: CloudOptions = {}): Promise<CloudServer> {
   const witness = deletionWitnessConfig(process.env);
-  if (!witness) return startPreparedCloud(opts);
-  if (!process.env.CLERK_SECRET_KEY || process.env.WEFT_PASSWORD) throw new Error("Deletion witness requires hosted Clerk mode");
-  requireWitnessEnrollment(opts.db, witness.binding);
-  const snapshot = { binding: witness.binding, rows: await witness.list() };
-  return startPreparedCloud(opts, { witness, snapshot });
+  if (witness && (!process.env.CLERK_SECRET_KEY || process.env.WEFT_PASSWORD)) {
+    throw Error("Deletion witness requires hosted Clerk mode");
+  }
+  return startPreparedCloud(opts, witness ?? undefined);
 }
 
-function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWitness; snapshot: WitnessSnapshot }): CloudServer {
-  const staticDir = opts.staticDir;
-  // One auth mode only: self-host (WEFT_PASSWORD) or hosted (CLERK_SECRET_KEY),
-  // never both, else the self-host branch silently shadows Clerk.
+const privateHeaders = { "cache-control": "no-store" };
+const sensitiveHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
+const CORS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-headers": "authorization, content-type, x-base-revision, x-weft-directory, x-weft-generation, if-none-match, if-match, x-device-token, x-api-key",
+  "access-control-allow-methods": "GET, PUT, POST, DELETE, OPTIONS",
+  "access-control-expose-headers": "etag, x-base-revision, x-weft-window, retry-after",
+};
+const json = (body: unknown, status = 200, headers: Record<string, string> = privateHeaders) =>
+  Response.json(body, { status, headers });
+const missing = () => json({ error: "not found" }, 404);
+const unauthorized = () => json({ error: "unauthorized" }, 401);
+
+async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness): Promise<CloudServer> {
   const password = process.env.WEFT_PASSWORD;
   const secretKey = process.env.CLERK_SECRET_KEY;
-  if (password && secretKey) {
-    throw new Error(
-      "Set only one of WEFT_PASSWORD (self-host) or CLERK_SECRET_KEY (hosted), not both.",
-    );
-  }
-  if (opts.testLocal && opts.port !== 0) throw new Error("Local test relays require a random port");
-  if (!opts.testLocal && !password && !secretKey) {
-    throw new Error("Set WEFT_PASSWORD (self-host) or CLERK_SECRET_KEY (hosted).");
-  }
-  if (!opts.testLocal && (!opts.db || opts.db === ":memory:")) {
-    throw new Error("Encrypted sync requires a persistent database");
+  if (password && secretKey) throw Error("Set only one of WEFT_PASSWORD (self-host) or CLERK_SECRET_KEY (hosted), not both.");
+  if (opts.testLocal && opts.port !== 0) throw Error("Local test relays require a random port");
+  if (!opts.testLocal && !password && !secretKey) throw Error("Set WEFT_PASSWORD (self-host) or CLERK_SECRET_KEY (hosted).");
+  const address = opts.db ?? process.env.WEFT_DATABASE_URL;
+  if (!address || address === ":memory:") throw Error("Encrypted sync requires a persistent database. Set WEFT_DATABASE_URL.");
+  if (process.env.CLOUD_DB || process.env.WEFT_LIBRARY_UPGRADE_DIR || process.env.WEFT_SYNC_WINDOW_RESTORE ||
+      process.env.WEFT_SYNC_WINDOW_REFRESH || (import.meta.main && args.some(a => /^--db(?:=|$)/.test(a)))) {
+    throw Error("Finish the offline cutover and remove retired SQLite upgrade and recovery settings");
   }
   const accountOrigin = process.env.WEFT_ACCOUNT_AUTHORIZED_ORIGIN;
   const providerIssuer = process.env.WEFT_ACCOUNT_PROVIDER_ISSUER;
-  const accountExport = process.env.WEFT_ACCOUNT_EXPORT === "1" &&
-    !!secretKey && !!providerIssuer && !!accountOrigin && !!opts.db && opts.db !== ":memory:";
-  const billingHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
-  // Keep only the latest opaque heartbeat per device. It is never part
-  // of a backup, a sync receipt, or the account's storage allowance.
-  const tabletReports = new Map<string, { user: string; library: string; at: number; sealed: string }>();
-  const activeExports = new Set<string>();
-  // One outstanding ticket per account, consumed before its browser download.
-  // Standard browser downloads cannot attach an Authorization header.
-  const accountExports = new Map<string, { userId: string; expires: number }>();
-  const exportHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
-  const deletionConfig = accountDeletionConfig(process.env);
-  let deletion: ReturnType<typeof startAccountDeletion> | null = null;
-  let stopping = false;
-  const dbPath = opts.db ?? ":memory:";
-  const CAPACITY_BYTES = envInt("WEFT_CAPACITY_BYTES", 0);
-  const store = new CloudStore(dbPath);
-  store.guardDeletionLedgerStartup(process.env, prepared?.snapshot);
-  let syncWindow, creem;
-  try {
-    store.mount(process.env.WEFT_SYNC_WINDOW_RESTORE);
-    store.upgrades = libraryUpgrades(store, process.env, dbPath, staticDir);
-    creem = createCreemBilling(process.env, store.creem, user => !stopping && !store.isAccountFenced(user),
-      dbPath !== ":memory:", opts.testCreemProvider);
-    syncWindow = store.syncWindow(!!secretKey && !password, creem);
-  }
-  catch (error) { store.close(); throw error; }
-  // Keep the selected mode stable for the lifetime of this listener.
-  const selfHostSecret = password ? process.env.WEFT_JWT_SECRET || store.getOrCreateJwtSecret() : undefined;
-  const credentials = { selfHostSecret, secretKey, jwtKey: opts.testClerkJwtKey };
-  if (secretKey || CAPACITY_BYTES > 0) store.setStorageHeadroom(HOSTED_STORAGE_RESERVE);
-  store.pruneStaleDeviceTokens();
-
-  // Publish one verified archive at boot and rotate only confirmed archives.
-  let backupTimer: ReturnType<typeof setInterval> | null = null;
-  // Only the service entry point owns the backup schedule. Embedded
-  // previews and tests can inherit the service environment.
-  const backupDir = import.meta.main && process.env.WEFT_BACKUP_DIR;
-  if (backupDir && dbPath !== ":memory:") {
-    const intervalMin = envInt("WEFT_BACKUP_INTERVAL_MIN", 60);
-    const keep = envInt("WEFT_BACKUP_KEEP", 24) || 24;
-    const run = () => {
-      try {
-        const published = store.backup(backupDir);
-        store.pruneBackups(backupDir, keep, published);
-        if (!activeExports.size && process.env.WEFT_SYNC_WINDOW_REFRESH === "1") {
-          try { store.refreshRecovery(published); }
-          catch (e) { console.error("weft-cloud: could not refresh the Free recovery copy:", e); }
-        }
-      } catch (e) {
-        console.error("weft-cloud: backup failed:", e);
-      }
-    };
-    run(); // one at boot
-    backupTimer = setInterval(run, Math.max(1, intervalMin) * 60_000);
-    backupTimer.unref?.(); // never keep the process alive just for backups
-  }
-
-  const closeAccountAccess = (user: string) => {
-    for (const [id, report] of tabletReports) if (report.user === user) tabletReports.delete(id);
-    for (const [ticket, grant] of accountExports) if (grant.userId === user) accountExports.delete(ticket);
-  };
-
-  const json = (
-    body: unknown,
-    status = 200,
-    headers: Record<string, string> = {},
-  ) =>
-    new Response(JSON.stringify(body), {
-      status,
-      headers: { "content-type": "application/json", ...CORS, ...headers },
-    });
-
-  const CORS = {
-    "access-control-allow-origin": "*",
-    "access-control-allow-headers": "authorization, content-type, x-base-revision, x-weft-directory, if-none-match, x-device-token, x-api-key",
-    "access-control-allow-methods": "GET, PUT, POST, DELETE, OPTIONS",
-    "access-control-expose-headers": "retry-after",
-  };
-  const MAX_PACKET = 32 * 1024 * 1024;
-  const defaultQuota = envInt("WEFT_QUOTA_CREATED_BYTES", 1024 * 1024 * 1024);
-
-  // Global capacity watermark. WEFT_CAPACITY_BYTES = storage provisioned for
-  // user data on this box (0 = disabled, self-host default). Thresholds on the
-  // total across all users:
-  //  - 80%: stop admitting new users (a zero-byte user gets 503 on first write;
-  //    existing users unaffected);
-  //  - 85%: refuse all storage-growing writes with 507 (reads/deletes/
-  //    non-growing sync keep working; nothing existing is lost).
-  // Deliberately not per-user: N accounts x quota can exceed a fixed disk, and
-  // a runaway storage bug grows the total regardless of account. The watermark
-  // bounds both.
-  // WEFT_ADMIN_USERS = comma-separated user ids; /api/admin/* answers only for
-  // those users (404 for everyone else, indistinguishable from a missing
-  // route). Unset/empty = the endpoints don't exist.
-  const ADMIN_USERS = new Set(
-    (process.env.WEFT_ADMIN_USERS ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
-  );
-  const bootedAt = Date.now();
-  // since-boot counters (in-memory, single-node)
+  const accountExport = process.env.WEFT_ACCOUNT_EXPORT === "1" && !!secretKey && !!providerIssuer && !!accountOrigin;
   const counters = { requests: 0, rate429: 0, quota507: 0, capacity: 0 };
-
+  const deletionConfig = accountDeletionConfig(process.env);
+  let stopping = false;
+  const previous = mountedSnapshot(process.env.WEFT_PREVIOUS_SQLITE_PATH);
+  const store = await CloudStore.open(address, !witness && !process.env.WEFT_DELETION_DEPLOYMENT);
+  const serving = await store.sql.reserve();
+  const shutdown = async () => {
+    // Pool shutdown can return before PostgreSQL observes the disconnect.
+    // A failed startup or a stopped listener must finish unlocking before
+    // an immediately following offline command checks for a serving relay.
+    try { await serving`SELECT pg_advisory_unlock_shared(1877,3)`; }
+    catch { /* Disconnected sessions release their locks on backend exit. */ }
+    try { await serving.release(); } catch { /* a shutdown backend has already dropped the lock */ }
+    await store.close();
+  };
+  let claims: Awaited<ReturnType<typeof transfers>>;
+  let deletion: ReturnType<typeof startAccountDeletion> | null = null;
+  let usage: Usage, window: SyncWindow, creem, selfHostSecret;
+  try {
+    // The offline recovery command refuses to seal while a listener is serving.
+    await serving`SELECT pg_advisory_lock_shared(1877,3)`;
+    await store.sql.begin(async tx => {
+      await tx`SELECT pg_advisory_xact_lock(1877,1)`;
+      if (await config(tx,"recovery_boundary")) throw Error("Recovery is sealed. Do not reopen this deployment.");
+      if (previous) {
+        const receipt = await config(tx,"import_receipt");
+        if (!receipt || JSON.parse(receipt)?.source !== previous) {
+          throw Error("Complete the offline import of the mounted SQLite primary before accepting any writes.");
+        }
+      }
+      await tx`INSERT INTO config VALUES ('served','1') ON CONFLICT DO NOTHING`;
+    });
+    if (witness && await config(store.sql, RESTORE_WITNESS_KEY) !== witness.binding) {
+      throw Error("Hosted relay requires its enrolled deletion witness");
+    }
+    const prepared = witness && { binding: witness.binding, rows: await witness.list() };
+    await store.guardDeletionLedgerStartup(process.env, prepared);
+    // A crash between persisting a hold and receiving the external receipt
+    // must neither reopen the account nor lose the already authorized job.
+    for (const pending of await store.sql`SELECT user_id,deletion_pending FROM accounts
+      WHERE deletion_pending IS NOT NULL ORDER BY user_id`) {
+      if (!deletionConfig || deletionConfig.providerTag !== pending.deletion_pending) {
+        throw Error("Resume pending deletion with its original provider configuration");
+      }
+      const receipt = await witness?.append(pending.user_id);
+      const seq = recordDeletion(deletionConfig.ledger, deletionConfig.deployment, pending.user_id, pending.deletion_pending);
+      if (receipt && prepared) {
+        if (receipt.seq !== seq || seq !== prepared.rows.length + 1) throw Error("Unexpected witnessed deletion sequence");
+        prepared.rows.push(receipt);
+      }
+      await store.stageAccountPurge(pending.user_id, pending.deletion_pending);
+    }
+    claims = await transfers(store.sql,process.env,false,opts.staticDir);
+    creem = await createCreemBilling(process.env, store.creem,
+      async user => !stopping && !await store.isAccountFenced(user), opts.testCreemProvider);
+    usage = await Usage.open(store, creem, counters, !!secretKey);
+    window = new SyncWindow(usage);
+    await window.ready();
+    selfHostSecret = password ? process.env.WEFT_JWT_SECRET || await store.getOrCreateJwtSecret() : undefined;
+    await store.pruneStaleDeviceTokens();
+    if (deletionConfig) deletion = startAccountDeletion(store, deletionConfig, opts.testAccountDeletionRetryMs,
+      witness && prepared ? { witness, generation: prepared.rows.length } : undefined);
+  } catch (error) { await shutdown(); throw error; }
+  const credentials = { selfHostSecret, secretKey, jwtKey: opts.testClerkJwtKey };
+  const activeExports = new Set<string>();
+  const accountExports = new Map<string, { userId: string; expires: number }>();
+  const bootedAt = Date.now();
+  const admins = new Set((process.env.WEFT_ADMIN_USERS ?? "").split(",").map(s => s.trim()).filter(Boolean));
   // Token-bucket rate limiting, in-memory (single-node). Two buckets:
   //  - per authenticated user on every /api route (defaults far above real
   //    client behavior but stop sustained hammering);
@@ -282,6 +248,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (now - b.last > (burst / rps) * 1000) buckets.delete(k);
       }
     }
+    if (buckets.size >= 60_000 && !buckets.has(key)) return 1000;
     let b = buckets.get(key);
     if (!b) {
       b = { tokens: burst, last: now };
@@ -307,764 +274,368 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       },
     );
   };
-  const quotaFor = (uid: string) => syncWindow.limit(uid, defaultQuota, store.userQuotaOverride(uid));
-  /** Watermark check for a storage-growing write; null = allowed. Runs before
-   *  the per-user quota so a capacity refusal reports reason:"capacity", never
-   *  misread as the user's own quota. */
-  const newAccountWatermark = (total?: number): boolean =>
-    CAPACITY_BYTES > 0 && (total ?? store.totalUsageBytes()) >= CAPACITY_BYTES * 0.8;
-  const newAccountPause = (): Response => {
-    counters.capacity++;
-    return json({
-      error: "the beta is at capacity for new accounts — please try again later",
-      reason: "capacity",
-    }, 503);
-  };
-  const physicalCapacityPause = (): Response => {
-    counters.capacity++;
-    return json({ error: "server storage is full; try again when space is available", reason: "capacity" }, 507);
-  };
-  const atCapacity = (uid: string, incoming = 0, growth = 0): Response | null => {
-    if (!store.hasDatabaseHeadroom(incoming)) return physicalCapacityPause();
-    if (CAPACITY_BYTES <= 0) return null;
-    const total = store.totalUsageBytes();
-    const ceiling = CAPACITY_BYTES * 0.85;
-    if (total < ceiling && newAccountWatermark(total) && store.usageTotal(uid) === 0) return newAccountPause();
-    if (total >= ceiling || total + growth > ceiling) {
-      counters.capacity++;
-      return json(
-        {
-          error:
-            "service is at capacity — new uploads are paused while we add storage; existing notes remain readable and synced",
-          reason: "capacity",
-        },
-        507,
-      );
-    }
-    return null;
-  };
-  const storageGuard = (uid: string, scope: string, incoming: number,
-                        options: { accessBytes?: number; useReserve?: boolean } = {}): Response | null => {
-    const full = atCapacity(uid, incoming + (options.accessBytes ?? 0), incoming);
-    if (full) {
-      syncWindow.full(uid);
-      return full;
-    }
-    const limit = quotaFor(uid);
-    if (!limit) return null;
-    const usage = store.usageTotal(uid);
-    // Reserve room for small saves on new bulk writes. A verified archive
-    // may already include those saves and must fit at its original charge.
-    const reserve = !options.useReserve && incoming > 256 * 1024 ? Math.min(8 << 20, Math.floor(limit / 100)) : 0;
-    if (usage + incoming + reserve <= limit) return null;
-    syncWindow.refused(uid, scope, incoming + reserve);
-    counters.quota507++;
-    return json({ error: "storage quota exceeded", reason: "quota", class: "created",
-      usage, limit, reserved: reserve }, 507);
-  };
-  const respondToAdmission = <T>(write: () => T): T | Response => {
-    try { return write(); }
-    catch (error) {
-      if (error instanceof Response) return error;
-      throw error;
-    }
-  };
-  const accountClosed = () => json({ error: "account-closed" }, 410, { "cache-control": "no-store" });
-  const overHeader = (req: Request, cap: number) =>
-    Number(req.headers.get("content-length") ?? 0) > cap;
-
-  const witnessedRequestUsers = new WeakMap<Request, string>();
-  const readBytes = async (
-    req: Request,
-    cap: number,
-  ): Promise<{ bytes: Uint8Array } | { error: Response }> => {
-    const user = witnessedRequestUsers.get(req);
-    const closed = () => user !== undefined && store.isAccountFenced(user);
-    const refusal = () => ({ error: accountClosed() });
-    if (closed()) return refusal();
-    if (overHeader(req, cap))
-      return { error: json({ error: "too large" }, 413) };
-    if (!req.body) {
-      const bytes = new Uint8Array(await req.arrayBuffer());
-      if (closed()) return refusal();
-      if (bytes.length > cap)
-        return { error: json({ error: "too large" }, 413) };
-      return { bytes };
-    }
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    const reader = req.body.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (closed()) {
-        void reader.cancel().catch(() => {});
-        return refusal();
-      }
-      if (done) break;
-      if (!value) continue;
-      total += value.length;
-      if (total > cap) {
-        try {
-          await reader.cancel();
-        } catch {
-          // already errored/closed: the 413 below answers either way
-        }
-        return { error: json({ error: "too large" }, 413) };
-      }
-      chunks.push(value);
-    }
-    const bytes = new Uint8Array(total);
-    let o = 0;
-    for (const c of chunks) {
-      bytes.set(c, o);
-      o += c.length;
-    }
-    return { bytes };
-  };
-
-  const readJson = async (req: Request, cap: number): Promise<{ value: unknown } | { error: Response }> => {
-    const body = await readBytes(req, cap);
-    if ("error" in body) return body;
-    try { return { value: JSON.parse(new TextDecoder().decode(body.bytes)) }; }
-    catch { return { error: json({ error: "invalid json" }, 400) }; }
-  };
-
-  const handleRequest = async (req: Request, srv: Bun.Server<undefined>) => {
+  const handle = async (req: Request, srv: Bun.Server<undefined>) => {
     const url = new URL(req.url);
     const path = url.pathname;
-
-    if (req.method === "OPTIONS")
-      return new Response(null, { status: 204, headers: CORS });
-    if (path === "/api/creem/webhook" && req.method === "POST") {
-      if (!creem) return json({ error: "not found" }, 404, billingHeaders);
-      const ip = srv.requestIP(req)?.address ?? "unknown";
-      const limited = rateLimited(`billing:${ip}`, 5, 40);
-      if (limited !== null) return rateError(limited);
-      const body = await readBytes(req, 256 * 1024);
-      if ("error" in body) return body.error;
-      try {
-        const status = await creem.event(body.bytes, req.headers.get("creem-signature"));
-        return new Response(null, { status, headers: billingHeaders });
-      } catch {
-        // Do not report upstream payloads, customer details or API errors.
-        return new Response(null, { status: 503, headers: billingHeaders });
-      }
-    }
+    const post = req.method === "POST";
+    if (req.method === "OPTIONS") return new Response(null, { status: 204 });
     if (path === "/api/health") {
-      // Advertise the login mode so the web app shows the right door:
-      // 'password' = self-host (shared password), else Clerk/hosted.
-      const authMode = password ? "password" : "clerk";
-      return json({
-        daemon: "weft-cloud",
-        version: "0.1.0",
-        firmware: "",
-        model: "cloud",
-        authMode,
-        encryptedOnly: true,
-        libraryAccess: true,
-        accountExport,
-        creemBilling: !!creem,
-        creemCheckout: !!creem?.checkoutEnabled,
-        accountDeletion: !!deletion?.ready,
-      }, 200, { "cache-control": "no-store" });
+      return json({ daemon: "weft-cloud", version: "0.3.0", protocol: 3, firmware: "", model: "cloud",
+        authMode: password ? "password" : "clerk", encryptedOnly: true, libraryAccess: true, accountExport,
+        creemBilling: !!creem, creemCheckout: !!creem?.checkoutEnabled, accountDeletion: !!deletion?.ready });
     }
-
-    // Self-host login: exchange the shared password for a session JWT.
-    // Only enabled when WEFT_PASSWORD is set (i.e. self-host mode).
-    if (path === "/api/login" && req.method === "POST") {
-      if (!password || !selfHostSecret)
-        return json({ error: "password login is disabled" }, 404);
-      // brute-force guard: per-IP bucket (the shared password is the whole
-      // self-host auth surface; 10 tries then 1 per 2s).
-      const ip = srv.requestIP(req)?.address ?? "unknown";
-      const loginRetry = rateLimited(
-        `login:${ip}`,
-        LOGIN_RATE_RPS,
-        LOGIN_RATE_BURST,
-      );
-      if (loginRetry !== null) return rateError(loginRetry);
-      const input = await readJson(req, 4096);
-      if ("error" in input) return input.error;
-      const body = input.value as { password?: unknown } | null;
-      const expected = password;
-      const given = typeof body?.password === "string" ? body.password : "";
-      // constant-time-ish compare
-      let diff = given.length ^ expected.length;
-      for (let i = 0; i < given.length; i++)
-        diff |= given.charCodeAt(i) ^ (expected.charCodeAt(i) || 0);
+    if (path === "/api/creem/webhook" && post) {
+      if (!creem) return missing();
+      const limited = rateLimited("billing:" + (srv.requestIP(req)?.address ?? "unknown"), 5, 40);
+      if (limited !== null) return rateError(limited);
+      const bytes = await readBytes(req, 256 << 10);
+      try {
+        const status = await creem.event(bytes, req.headers.get("creem-signature"));
+        return new Response(null, { status, headers: sensitiveHeaders });
+      } catch { return new Response(null, { status: 503, headers: sensitiveHeaders }); }
+    }
+    if (path === "/api/login" && post) {
+      if (!password || !selfHostSecret) return missing();
+      const limited = rateLimited("login:" + (srv.requestIP(req)?.address ?? "unknown"), LOGIN_RATE_RPS, LOGIN_RATE_BURST);
+      if (limited !== null) return rateError(limited);
+      const input = await readJson(req, 4096) as {password?:unknown} | null;
+      const given = typeof input?.password === "string" ? input.password : "";
+      let diff = given.length ^ password.length;
+      for (let i = 0; i < given.length; i++) diff |= given.charCodeAt(i) ^ (password.charCodeAt(i) || 0);
       if (diff !== 0) return json({ error: "invalid password" }, 401);
-      // sign with the dedicated JWT secret, never the password
-      return json({
-        token: await signSelfHostToken(selfHostSecret),
-      }, 200, { "cache-control": "no-store" });
+      return json({ token: await signSelfHostToken(selfHostSecret) });
     }
-
-    const deleteAccount = path === "/api/account" && req.method === "DELETE";
-    const billingPath = req.method === "POST" && /^\/api\/account\/creem\/(status|checkout|portal)$/.exec(path)?.[1];
-    const stats = req.method === "GET" && path === "/api/admin/stats";
-    const quota = req.method === "PUT" && path === "/api/admin/quota";
-    const exportPath = path === "/api/account/export" || path === "/api/account/export/download";
     const folder = path === "/library" && url.searchParams.get("folder");
     if (path === "/" || /^\/join\/?$/.test(path) || path.startsWith("/app/") || folder) {
       const legacy = folder && /^[a-f0-9-]{36}$/i.test(folder) ? "#folder/" + folder
         : /^\/app\/[a-f0-9-]{36}\/[a-f0-9-]{36}\/?$/i.test(path) ? "#" + path.slice(1).replace(/\/$/, "") : "";
       return new Response(null, { status: 302, headers: { location: "/library" + legacy, "referrer-policy": "no-referrer" } });
     }
-    const upgrade = store.upgrades && req.method === "POST" && path === "/api/account/upgrade";
-    const access = req.method === "POST" && path === "/api/account/library";
-    const issueDevice = req.method === "POST" && path === "/api/pair/encrypted";
-    const issueKey = req.method === "POST" && path === "/api/keys/encrypted";
+    if (opts.staticDir && (req.method === "GET" || req.method === "HEAD") &&
+        path !== "/api" && !path.startsWith("/api/") && path !== "/ws") {
+      return serveStatic(opts.staticDir, path, req);
+    }
+    const encrypted = path.startsWith("/api/encrypted/v3/");
+    if (!encrypted && path.startsWith("/api/encrypted/")) return json({ error: "Update the sync client", protocol: 3 }, 426);
+    const shares = path === "/api/shares" || path === "/api/shares/access" || path === "/api/shares/merge";
+    const remove = path === "/api/account" && req.method === "DELETE";
+    const billingPath = post && /^\/api\/account\/creem\/(status|checkout|portal)$/.exec(path)?.[1];
+    const stats = req.method === "GET" && path === "/api/admin/stats";
+    const quota = req.method === "PUT" && path === "/api/admin/quota";
+    const exportPath = post && (path === "/api/account/export" || path === "/api/account/export/download");
+    const library = post && path === "/api/account/library";
+    const issueDevice = post && path === "/api/pair/encrypted";
+    const issueKey = post && path === "/api/keys/encrypted";
     const revoke = req.method === "DELETE" && /^\/api\/(keys|devices)\/([a-zA-Z0-9-]+)$/.exec(path);
-    if (path === "/ws" || path.startsWith("/api/") && !path.startsWith("/api/encrypted/") &&
-        !deleteAccount && !billingPath && !stats && !quota && !upgrade && !access && !issueDevice && !issueKey && !revoke &&
-        !(req.method === "POST" && exportPath) &&
-        !(req.method === "GET" && (path === "/api/keys" || path === "/api/devices"))) {
-      return json({ error: "not found" }, 404);
+    if (!encrypted && !shares && !remove && !billingPath && !stats && !quota && !library && !issueDevice &&
+        !issueKey && !revoke && !exportPath && !(req.method === "GET" && (path === "/api/keys" || path === "/api/devices"))) {
+      return missing();
     }
+    const origin = req.headers.get("origin");
+    if (remove && (!deletionConfig || origin !== deletionConfig.origin) ||
+        billingPath && (!creem || origin !== creem.origin) ||
+        exportPath && (!accountExport || origin !== accountOrigin)) return missing();
 
-    // Static SPA (single-origin / e2e): anything not under /api or /ws,
-    // served without auth (the app gates itself client-side).
-    if (
-      staticDir &&
-      (req.method === "GET" || req.method === "HEAD") &&
-      path !== "/api" &&
-      !path.startsWith("/api/") &&
-      path !== "/ws"
-    ) {
-      return serveStatic(staticDir, path, req);
-    }
-
-    const deletionHeaders = { "cache-control": "no-store" };
-    if (deleteAccount && (!deletionConfig || req.headers.get("origin") !== deletionConfig.origin)) {
-      return json({ error: "not found" }, 404, deletionHeaders);
-    }
-
-    if (billingPath && (!creem || req.headers.get("origin") !== creem.origin)) {
-      return json({ error: "not found" }, 404, billingHeaders);
-    }
-
-    if (exportPath && (!accountExport || req.headers.get("origin") !== accountOrigin)) {
-      return json({ error: "not found" }, 404, exportHeaders);
-    }
-
-    if (path === "/api/account/export/download" && req.method === "POST") {
-      if (req.headers.get("content-type")?.split(";")[0] !==
-          "application/x-www-form-urlencoded") return json({ error: "not found" }, 404, exportHeaders);
-      const body = await readBytes(req, 128);
-      if ("error" in body) return body.error;
-      // Put the bearer grant in the form body, never a URL/access-log query.
-      const ticket = new URLSearchParams(new TextDecoder().decode(body.bytes)).get("ticket") ?? "";
+    if (path === "/api/account/export/download") {
+      if (req.headers.get("content-type")?.split(";")[0] !== "application/x-www-form-urlencoded") return missing();
+      const ticket = new URLSearchParams(new TextDecoder().decode(await readBytes(req, 128))).get("ticket") ?? "";
       const grant = accountExports.get(ticket);
       accountExports.delete(ticket);
-      if (!grant || grant.expires <= Date.now() ||
-          store.isAccountFenced(grant.userId)) return json({ error: "not found" }, 404, exportHeaders);
-      if (activeExports.has(grant.userId) || activeExports.size >= 2) {
-        return json({ error: "export busy; please retry" }, 409, exportHeaders);
-      }
+      if (!grant || grant.expires <= Date.now() || await store.isAccountFenced(grant.userId)) return missing();
+      if (activeExports.has(grant.userId) || activeExports.size >= 2) return json({ error: "export busy; please retry" }, 409);
       activeExports.add(grant.userId);
       try {
-        return new Response(streamNotebookExport(store, grant.userId, () => activeExports.delete(grant.userId)), {
-          headers: {
-            ...exportHeaders, "content-type": "application/x-tar",
-            "content-disposition": 'attachment; filename="weft-notebooks.tar"',
-            "x-content-type-options": "nosniff",
-          },
+        return new Response(await streamNotebookExport(store, grant.userId, () => activeExports.delete(grant.userId)), {
+          headers: { ...sensitiveHeaders, "content-type": "application/x-tar",
+            "content-disposition": 'attachment; filename="weft-notebooks.tar"', "x-content-type-options": "nosniff" },
         });
       } catch {
         activeExports.delete(grant.userId);
-        return json({ error: "export unavailable; please retry" }, 503, exportHeaders);
+        return json({ error: "export unavailable; please retry" }, 503);
       }
     }
 
+    // A public credential must never fall back to an ambient owner session.
+    if (req.headers.get("authorization")?.startsWith("Bearer weft_share_")) {
+      if (!encrypted && path !== "/api/shares/access") return unauthorized();
+      const guest = await store.sql.begin(tx => authorizeShare(req, tx));
+      if (!guest) return unauthorized();
+      const limited = rateLimited("guest:" + guest.user, RATE_RPS, RATE_BURST);
+      if (limited !== null) return rateError(limited);
+      const ctx = usage.context({ userId: guest.user, via: "share" }, false, guest);
+      return await (shares ? handleShares(req, ctx) : handlePacks(req, ctx)) ?? missing();
+    }
     const auth = await authenticate(req, store, credentials);
-    if (!auth) return json({ error: "unauthorized" }, 401);
+    if (!auth) return unauthorized();
     const user = auth.userId;
-    if (prepared && !deleteAccount) {
-      witnessedRequestUsers.set(req, user);
-    }
-    if (!deleteAccount && !billingPath && path !== "/api/account/export" && store.isAccountFenced(user)) {
-      return json({ error: "account-closed" }, 410, deletionHeaders);
-    }
-
-    // per-user rate limit on every authenticated /api route (free service —
-    // stop sustained hammering; defaults never touch real client behavior).
-    counters.requests++;
-    const retryMs = rateLimited(`u:${user}`, RATE_RPS, RATE_BURST);
-    if (retryMs !== null) return rateError(retryMs);
-
-    const origin = req.headers.get("origin");
+    const signedIn = auth.via === "selfhost" || auth.via === "clerk" && !!auth.clerkOwner;
+    // Same-origin GETs and non-browser sync clients can omit Origin.
+    // Only explicit session bearers qualify. A supplied mismatch still fails.
+    const bearerSync = origin === null && encrypted && (
+      req.method === "GET" && path.endsWith("/status") ||
+      post && (path.endsWith("/checkpoints") || path.endsWith("/agreement") || path === "/api/encrypted/v3/commit")
+    );
     const owner = auth.via === "selfhost"
-      ? accountOrigin ? origin === accountOrigin : origin === url.origin || origin === `https://${url.host}`
-      : auth.via === "clerk" && auth.clerkOwner && accountOrigin && providerIssuer &&
-        origin === accountOrigin && auth.clerkAuthorizedParty === accountOrigin && auth.clerkIssuer === providerIssuer;
-    const canEnroll = (auth.via === "selfhost" || auth.via === "clerk" && auth.clerkOwner) && (!accountOrigin || owner);
-    const pending = store.upgrades?.pending(user);
-    const locked = () => json({ error: "Finish upgrading this library" }, 409, deletionHeaders);
-    if (upgrade) {
-      const headers = { "cache-control": "private, no-store", "access-control-allow-origin": accountOrigin! };
-      if (!owner || auth.via !== "clerk" || !isRecentClerkSession(auth))
-        return json({ error: "recent-sign-in-required" }, 403, headers);
-      if (!pending) return locked();
-      return json(store.upgrades!.transfer(user), 200, headers);
-    }
-    if (pending && (issueKey || issueDevice || path.startsWith("/api/encrypted/") &&
-        (auth.via !== "clerk" || !auth.clerkOwner || auth.clerkIssuer !== providerIssuer ||
-         auth.clerkAuthorizedParty !== accountOrigin || req.method === "PUT" || path === "/api/encrypted/commit")))
-      return locked();
-    if (access) {
-      const headers = { "cache-control": "private, no-store" };
-      if (!canEnroll) return json({ error: "Sign in on your own account" }, 403, headers);
-      const input = await readJson(req, 6 << 20);
-      if ("error" in input) return input.error;
-      if ((await authenticate(req, store, credentials))?.userId !== user) return json({ error: "unauthorized" }, 401);
-      if (store.isAccountFenced(user)) return accountClosed();
-      const usage = { bytes: store.usageTotal(user), limit: quotaFor(user) };
-      if (input.value === null) return json({ ...store.encrypted.access(user), usage,
-        ...store.upgrades?.pending(user) && { upgrade: true } }, 200, headers);
-      if (pending) return locked();
-      if (!store.hasDatabaseHeadroom(JSON.stringify(input.value).length)) return physicalCapacityPause();
-      const result = respondToAdmission(() => store.encrypted.enroll(user, input.value));
-      return result instanceof Response ? json({ error: "Could not update access" }, result.status, headers) : json({ ...result, usage }, 200, headers);
-    }
-    if (path.startsWith("/api/encrypted/")) {
-      const revisions = store.encrypted;
-      const device = auth.via === "device" ? store.deviceId(req.headers.get("x-device-token")!) : undefined;
-      const match = /^\/api\/encrypted\/([a-f0-9]{32})(?:\/([a-f0-9]{64}|cover|status))?$/.exec(path);
-      const probe = path === "/api/encrypted/changes" && req.method === "POST";
-      const commit = path === "/api/encrypted/commit" && req.method === "POST";
-      const rotate = path === "/api/encrypted/rotate" && req.method === "POST";
-      if (!match && !probe && !commit && !rotate) return json({ error: "not found" }, 404);
-      if (rotate && !owner) return json({ error: "Sign in to change keys" }, 403);
-      const library = match?.[1]!, id = match?.[2];
-      const directory = req.headers.get("x-weft-directory");
-      const headers = { ...CORS, "cache-control": "private, no-store",
-        ...(!id && syncWindow.tracks(user) && {
-          "x-weft-window": "1", "access-control-expose-headers": "x-weft-window, retry-after",
-        }) };
-      // Store-level conflicts must be readable by cross-origin clients, too.
-      const failure = (response: Response) => {
-        for (const [key, value] of Object.entries(headers)) response.headers.set(key, value);
-        return response;
-      };
-      const expired = () => (auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!) !== user) ||
-        (auth.via === "device" && store.userForDeviceToken(req.headers.get("x-device-token")!) !== user);
-      if (id === "status") {
-        if (req.method === "GET") {
-          if (auth.via !== "selfhost" && !(auth.via === "clerk" && auth.clerkOwner))
-            return json({ error: "Sign in to see tablets" }, 403, headers);
-          const now = performance.now();
-          return json(store.listDeviceTokens(user).flatMap<{ device: string; ageMs?: number; sealed?: string }>(({ id }) => {
-            const report = tabletReports.get(id);
-            if (!report) return [{ device: id }];
-            return report.user === user && report.library === library
-              ? [{ device: id, ageMs: Math.floor(now - report.at), sealed: report.sealed }] : [];
-          }), 200, headers);
-        }
-        if (req.method !== "PUT") return json({ error: "method not allowed" }, 405, headers);
-        if (!device) return json({ error: "Tablet required" }, 403, headers);
-        const body = await readBytes(req, 66);
-        if ("error" in body) return body.error;
-        if (store.isAccountFenced(user)) return accountClosed();
-        if (expired()) return json({ error: "unauthorized" }, 401, headers);
-        const { bytes } = body;
-        if (!validEnvelope(bytes) || bytes.length !== (bytes[0] === 1 ? 50 : 66))
-          return json({ error: "Invalid tablet report" }, 400, headers);
-        if (!revisions.head(user, library)) return json({ error: "Unknown library" }, 404, headers);
-        tabletReports.delete(device);
-        if (tabletReports.size >= 16384) tabletReports.delete(tabletReports.keys().next().value!);
-        tabletReports.set(device, { user, library, at: performance.now(), sealed: Buffer.from(bytes).toString("hex") });
-        return new Response(null, { status: 204, headers });
-      }
-      if (id === "cover") {
-        if (req.method === "GET") {
-          const cover = revisions.cover(user, library, req.headers.get("if-none-match"));
-          if (cover instanceof Response) return failure(cover);
-          if (!cover) return json({ error: "not found" }, 404, headers);
-          return new Response(cover.bytes && Buffer.from(cover.bytes), { status: cover.bytes ? 200 : 204, headers: {
-            ...headers, "content-type": "application/octet-stream", etag: `"${cover.id}"`, "x-base-revision": cover.tip,
-            "access-control-expose-headers": "etag, x-base-revision, retry-after",
-          } });
-        }
-        if (req.method !== "PUT") return json({ error: "method not allowed" }, 405, headers);
-        if (!device) return json({ error: "Tablet required" }, 403, headers);
-        const tip = req.headers.get("x-base-revision");
-        if (!tip || !directory) return json({ error: "Missing notebook or directory revision" }, 409, headers);
-        const body = await readBytes(req, (4 << 20) + 57);
-        if ("error" in body) return body.error;
-        if (store.isAccountFenced(user)) return accountClosed();
-        if (expired()) return json({ error: "unauthorized" }, 401);
-        const { bytes } = body;
-        if (!validEnvelope(bytes) || bytes.length > (4 << 20) + (bytes[0] === 1 ? 41 : 57))
-          return json({ error: "Invalid encrypted cover" }, 400, headers);
-        const hash = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-        const refusal = revisions.putCover(user, library, directory, { tip, id: hash, bytes }, (own, total) => {
-          const limit = quotaFor(user);
-          // Keep the next maximum-sized packet free even on a self-host.
-          // Never request notebook offload in response to optional traffic.
-          if (own > 64 << 20 || total > 512 << 20 || limit && own + store.usageTotal(user) > limit ||
-              CAPACITY_BYTES && (total > CAPACITY_BYTES * 0.05 || newAccountWatermark(store.totalUsageBytes() + total)) ||
-              !store.hasDatabaseHeadroom(bytes.length * 2, MAX_PACKET))
-            return json({ error: "Cover cache full" }, 507, headers);
-          return null;
-        }, req.headers.get("if-none-match") === "*");
-        return refusal ? failure(refusal) : new Response(null, { status: 204, headers });
-      }
-      // A tablet can outlive a pending checkout or a missed renewal webhook.
-      // Keep Free limits and defer offload until the payment is confirmed.
-      const windowRequest = match && !id && req.method === "POST" && url.searchParams.has("window");
-      if (creem && (windowRequest || commit || rotate || req.method === "PUT") &&
-          creem.plan(user) === "unknown" && !store.creem.restoring() &&
-          rateLimited(`plan:${user}`, 1 / 60, 1) === null) {
-        await creem.refresh(user).catch(() => {});
-      }
-      if (!id && (req.method === "GET" || req.method === "POST")) {
-        if (url.searchParams.has("after")) return json({ error: "Update the sync client" }, 409, headers);
-        const body = req.method === "POST" ? await readJson(req, rotate || (commit && device && directory) ? MAX_PACKET : FRONTIER_BYTES) : { value: [] };
-        if ("error" in body) return body.error;
-        const have = body.value;
-        if (windowRequest && device && creem && syncWindow.confirmingOffload(user, device, library, have) &&
-            store.creem.checkoutFor(user)?.remote_id &&
-            creem.plan(user) === "free") {
-          const retry = rateLimited(`confirm-plan:${user}`, 1, 8);
-          if (retry !== null) return rateError(retry);
-          try { await creem.refresh(user); }
-          catch { return json({ error: "Could not confirm plan" }, 409, headers); }
-        }
-        if (store.isAccountFenced(user)) return accountClosed();
-        if (req.method === "POST" && expired()) return json({ error: "unauthorized" }, 401);
-        if (windowRequest) {
-          if (pending && Object.keys(have ?? {}).some(k => k !== "head" && k !== "scopes")) return locked();
-          const result = respondToAdmission(() => syncWindow.handle(user, device, library, have, quotaFor(user),
-            (n, scope) => storageGuard(user, scope, n, { useReserve: true })));
-          return result instanceof Response ? failure(result) : json(result, 200, headers);
-        }
-        if (commit || rotate) {
-          const batch = have as { access?: unknown; rows?: unknown } | null;
-          const enrollment = batch?.access;
-          if (enrollment !== undefined && !canEnroll)
-            return json({ error: "Sign in to set up your library" }, 403, headers);
-          if ((rotate || enrollment !== undefined) && (await authenticate(req, store, credentials))?.userId !== user)
-            return json({ error: "unauthorized" }, 401);
-          if (store.isAccountFenced(user)) return accountClosed();
-          const accessBytes = enrollment === undefined ? 0 : JSON.stringify(enrollment).length;
-          if (pending && (!rotate || !store.upgrades?.pending(user))) return locked();
-          const result = respondToAdmission(() => revisions.commit(user, enrollment === undefined ? have : batch?.rows,
-            (n, scope, smallEdits = false) => storageGuard(user, scope, n, { accessBytes, useReserve: smallEdits }),
-            rotate, device, enrollment, directory, pending ? store.upgrades!.commit(user, enrollment) : undefined));
-          return result instanceof Response ? failure(result) : json(result, 200, headers);
-        }
-        if (probe) {
-          if (!Array.isArray(have) || !have.length || have.length > 512 ||
-              have.some(row => !Array.isArray(row) || row.length !== 2 || typeof row[0] !== "string" ||
-                !/^[a-f0-9]{32}$/.test(row[0]) || !validTips(row[1])) ||
-              new Set(have.map(row => row[0])).size !== have.length) {
-            return json({ error: "Invalid notebook list" }, 400, headers);
-          }
-          return json(have.filter(([scope, tips]) => !revisions.blocked(user, scope, device) && revisions.since(user, scope, tips, 0, "probe") === null)
-            .map(([scope]) => scope), 200, headers);
-        }
-        if (revisions.blocked(user, library, device)) return failure(revisions.unavailable());
-        const covers = device && url.searchParams.has("missing-covers");
-        if (req.method === "POST" && (covers || url.searchParams.has("sizes"))) {
-          if (!Array.isArray(have) || have.length > (covers ? 48 : 8192) || have.some((scope, i) =>
-            typeof scope !== "string" || !/^[a-f0-9]{32}$/.test(scope) || i > 0 && scope <= have[i - 1]))
-            return json({ error: "Invalid notebook list" }, 400, headers);
-          return json(covers ? revisions.missingCovers(user, have) : revisions.syncedSizes(user, have), 200, headers);
-        }
-        if (!validTips(have)) {
-          return json({ error: "Invalid revision list" }, 400, headers);
-        }
-        if (url.searchParams.has("verify")) {
-          // A browser about to free local space needs the encrypted packets
-          // themselves to be readable, including earlier revisions of a PDF.
-          if (!have.length || have.length > 128 || new Set(have).size !== have.length)
-            return json({ error: "Invalid receipt list" }, 400, headers);
-          let read = 0;
-          for (const id of have) {
-            const row = revisions.read(user, library, id);
-            if (!row) return json({ verified: false }, 200, headers);
-            if ((read += row.bytes.length) >= 16 << 20) {
-              read = 0;
-              await Bun.sleep(0);
-              if (store.isAccountFenced(user) || expired()) return accountClosed();
-            }
-          }
-          if (revisions.blocked(user, library, device)) return failure(revisions.unavailable());
-          return json({ verified: true }, 200, headers);
-        }
-        const rows = revisions.since(user, library, have, Number(url.searchParams.get("inline")),
-          url.searchParams.get("batch") === "1" ? "batch" : undefined);
-        return rows ? json(rows, 200, headers) : json({ error: "Unknown or duplicate branch tip" }, 409, headers);
-      }
-      if (req.method === "GET" && id) {
-        if (revisions.blocked(user, library, device)) return failure(revisions.unavailable());
-        const row = revisions.read(user, library, id);
-        return row ? new Response(Buffer.from(row.bytes), { headers: { ...headers, "content-type": "application/octet-stream" } })
-          : json({ error: "not found" }, 404, headers);
-      }
-      if (req.method !== "PUT" || !id) return json({ error: "method not allowed" }, 405);
-      const staging = url.searchParams.has("stage");
-      const branch = staging ? library : url.searchParams.get("branch");
-      const parent = req.headers.get("x-base-revision");
-      if (!branch || !/^[a-f0-9]{32}$/.test(branch) || !parent ||
-          (parent !== "new" && !/^[a-f0-9]{64}$/.test(parent))) {
-        return json({ error: "Invalid branch or parent" }, 400);
-      }
-      const body = await readBytes(req, MAX_PACKET);
-      if ("error" in body) return body.error;
-      if (store.isAccountFenced(user)) return accountClosed();
-      const { bytes } = body;
-      if (!validEnvelope(bytes) || new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== id) {
-        return json({ error: "Invalid encrypted revision" }, 400);
-      }
-      if (expired()) {
-        return json({ error: "unauthorized" }, 401);
-      }
-      const result = staging
-        ? revisions.stage(user, library, id, bytes, n => storageGuard(user, library, n), device, directory)
-        : revisions.append(user, { library, branch, parent, id, bytes }, n => storageGuard(user, library, n), device, directory);
-      if (result instanceof Response) return failure(result);
-      return result ? json(result, 200, headers) : json({ error: "Branch changed" }, 409, headers);
-    }
+      ? bearerSync || (accountOrigin ? origin === accountOrigin : origin === url.origin || origin === "https://" + url.host)
+      : !!(auth.via === "clerk" && auth.clerkOwner && accountOrigin && providerIssuer &&
+        (bearerSync || origin === accountOrigin) && auth.clerkAuthorizedParty === accountOrigin && auth.clerkIssuer === providerIssuer);
+    const canEnroll = signedIn && (!accountOrigin || owner);
+    counters.requests++;
+    const retry = rateLimited("user:" + user, RATE_RPS, RATE_BURST);
+    if (retry !== null) return rateError(retry);
+    const ctx = usage.context(auth, owner, undefined, req.headers.get("x-weft-directory"));
 
-    if (deleteAccount) {
-      if (!deletionConfig || !deletion || auth.via !== "clerk" ||
-          auth.clerkIssuer !== deletionConfig.issuer || auth.clerkAuthorizedParty !== deletionConfig.origin) {
-        return json({ error: "not found" }, 404, deletionHeaders);
-      }
-      const body = await readJson(req, 128);
-      if ("error" in body) return body.error;
-      const confirmation = (body.value as { confirm?: unknown } | null)?.confirm;
-      if (confirmation !== "DELETE") return json({ error: "confirmation-required" }, 400, deletionHeaders);
-      if (!isRecentClerkSession(auth)) return json({ error: "recent-sign-in-required" }, 403, deletionHeaders);
-      if (!deletion.ready) return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
+    if (remove) {
+      if (!deletionConfig || !deletion || auth.via !== "clerk" || auth.clerkIssuer !== deletionConfig.issuer ||
+          auth.clerkAuthorizedParty !== deletionConfig.origin) return missing();
+      const body = await readJson(req, 128) as {confirm?:unknown} | null;
+      if (body?.confirm !== "DELETE") return json({ error: "confirmation-required" }, 400);
+      if (!isRecentClerkSession(auth)) return json({ error: "recent-sign-in-required" }, 403);
+      if (!deletion.ready) return json({ error: "account-deletion-unavailable" }, 503);
       req.signal.throwIfAborted();
-      if (store.creem.pending(user)) return json({ error: "resolve-billing-before-deletion" }, 409, deletionHeaders);
-      if (!store.isAccountFenced(user)) {
-        if (prepared) {
-          store.holdAccountDeletion(user);
-          closeAccountAccess(user);
-        }
-        try { await deletion.stage(user); }
+      if (await store.holdAccountDeletion(user, deletionConfig.providerTag)) {
+        for (const [ticket, grant] of accountExports) if (grant.userId === user) accountExports.delete(ticket);
+        try { await deletion.stage(user); claims?.purge(user); }
         catch (error) {
-          if (prepared) {
-            if (error instanceof WitnessAppendRejected) store.releaseAccountDeletion(user);
-          } else {
-            // Preserve the synchronous legacy ledger's fail-closed behavior.
-            console.error("weft-cloud: halted after an uncertain account deletion; restart with the trusted ledger");
-            try { stop(); } finally { store.close(); }
+          if (error instanceof WitnessAppendRejected) await store.releaseAccountDeletion(user);
+          else if (!witness) {
+            console.error("weft-cloud: halted after an uncertain deletion; restart with the trusted ledger");
+            void stop();
           }
-          return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
+          return json({ error: "account-deletion-unavailable" }, 503);
         }
-        if (!prepared) closeAccountAccess(user);
       }
-      const job = store.manualDeletion(user, deletionConfig.providerTag);
-      if (!job) return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
-      if (!job.completed) return json({ status: "pending" }, 202, deletionHeaders);
-      return new Response(null, { status: 204, headers: { ...CORS, ...deletionHeaders } });
+      const job = await store.manualDeletion(user, deletionConfig.providerTag);
+      if (!job) return json({ error: "account-deletion-unavailable" }, 503);
+      return job.completed ? new Response(null, { status: 204 }) : json({ status: "pending" }, 202);
     }
 
+    if (await store.isAccountFenced(user)) return closed();
+    const pending=claims?.pending(user);
+    if (pending && (shares || issueKey || issueDevice || encrypted &&
+        (!claims?.issued(user) || auth.via!=="clerk" || !auth.clerkOwner || auth.clerkIssuer!==providerIssuer ||
+          auth.clerkAuthorizedParty!==accountOrigin || origin!==null && origin!==accountOrigin))) {
+      return json({error:"Finish setting up your library"},409,sensitiveHeaders);
+    }
+    if (shares) return await handleShares(req, ctx) ?? missing();
+    if (encrypted) {
+      // A tablet can outlive a checkout or a missed renewal webhook. Avoid
+      // rotating a paid account on stale information.
+      if (creem && (path.endsWith("/window") || path.endsWith("/append") || path.endsWith("/commit") || req.method === "PUT") &&
+          await creem.plan(user) === "unknown" && !await store.creem.restoring() &&
+          rateLimited("plan:" + user, 1 / 60, 1) === null) await creem.refresh(user).catch(() => {});
+      return encryptedRoute(req, ctx, usage, window, async () => {
+        if (!creem || !(await store.creem.checkoutFor(user))?.remote_id || await creem.plan(user) !== "free") return;
+        const limited = rateLimited("confirm-plan:" + user, 1, 8);
+        if (limited !== null) throw rateError(limited);
+        try { await creem.refresh(user); }
+        catch { throw json({ error: "Could not confirm plan" }, 409); }
+      });
+    }
+    if (library) {
+      if (!canEnroll) return json({ error: "Sign in on your own account" }, 403);
+      const input = await readJson(req, 8 << 20);
+      if ((await authenticate(req, store, credentials))?.userId !== user) return unauthorized();
+      if (input && (input as {rotate?:unknown}).rotate && !owner) return json({ error: "Sign in to change keys" }, 403);
+      if (input && !usage.hasSpace(JSON.stringify(input).length)) return usage.capacityPause(user);
+      if ((input as {requestTransfer?:unknown} | null)?.requestTransfer===true) {
+        if (!owner || !isRecentClerkSession(auth)) return json({error:"recent-sign-in-required"},403,sensitiveHeaders);
+        if (!claims || !pending) return missing();
+        return ctx.transaction(false,async tx=>{
+          if (!(await access(tx,user)).transferring) return missing();
+          return json({existing:true,...claims.issue(user)},200,sensitiveHeaders);
+        });
+      }
+      let burn: (()=>void) | undefined;
+      const response = await ctx.transaction(input !== null, async (tx, admit, generation) => {
+        if (input!==null && pending) burn=await claims!.claim(tx,user,input);
+        const result = input === null ? await access(tx, user) : await enroll(store, tx, ctx, admit, generation, input, !!burn);
+        return json({ ...result, usage: await usage.report(user, tx) }, 200, sensitiveHeaders);
+      },undefined,()=>burn?.());
+      if (burn) claims!.purge(user);
+      if (input !== null) notifyChanges(user);
+      return response;
+    }
     if (billingPath && creem) {
-      if (auth.via !== "clerk" || !owner) return json({ error: "not found" }, 404, billingHeaders);
-      if (store.isAccountFenced(user)) return accountClosed();
-      // Explicit administrative limits also apply on Plus. Don't sell a
-      // larger allowance when the effective limit would stay the same.
-      const larger = () => {
-        if (pending) return false;
-        const limit = store.userQuotaOverride(user) ?? creem.plusLimit;
-        return !limit || limit > quotaFor(user);
+      if (auth.via !== "clerk" || !owner) return missing();
+      const larger = async () => {
+        const limit = await store.userQuotaOverride(user) ?? creem.plusLimit;
+        return !limit || limit > await usage.limit(user);
       };
       try {
         if (billingPath === "checkout") {
-          const body = await readJson(req, 1024);
-          if ("error" in body) return body.error;
-          const period = (body.value as { period?: unknown } | null)?.period;
-          if (period !== "month" && period !== "annual") return json({ error: "invalid period" }, 400, billingHeaders);
-          if (store.isAccountFenced(user)) return accountClosed();
-          if (newAccountWatermark() || !store.hasDatabaseHeadroom()) return json({ error: "capacity" }, 503, billingHeaders);
-          if (!larger()) return json({ error: "plan-unavailable" }, 409, billingHeaders);
-          // Optional billing hint only. Ownership always follows the authenticated account.
-          const email = (body.value as { email?: unknown }).email;
+          const body = await readJson(req, 1024) as {period?:unknown;email?:unknown} | null;
+          const period = body?.period;
+          if (period !== "month" && period !== "annual") return json({ error: "invalid period" }, 400, sensitiveHeaders);
+          if (usage.capacity && await store.sql.begin(tx => usage.physical(tx)) >= usage.capacity * 0.8 || !usage.hasSpace()) {
+            return json({ error: "capacity" }, 503, sensitiveHeaders);
+          }
+          if (!await larger()) return json({ error: "plan-unavailable" }, 409, sensitiveHeaders);
+          const email = body?.email;
           const prefill = typeof email === "string" && email.length <= 254 && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) ? email : undefined;
           const checkout = await creem.checkout(user, period, prefill);
-          return json(checkout, checkout.url ? 200 : 409, billingHeaders);
+          if (await store.isAccountFenced(user)) return closed();
+          return json(checkout, checkout.url ? 200 : 409, sensitiveHeaders);
         }
         const state = billingPath === "portal" ? await creem.portal(user) : await creem.refresh(user);
-        if (store.isAccountFenced(user)) return accountClosed();
-        // Status can settle a checkout after Settings loaded its account record.
-        if ("plan" in state) return json({ ...state, ...state.plan === "free" && !larger() && { checkout: false },
-          plusLimit: store.userQuotaOverride(user) ?? creem.plusLimit,
-          usage: { bytes: store.usageTotal(user), limit: quotaFor(user) } }, 200, billingHeaders);
-        return json(state, "url" in state ? 200 : 409, billingHeaders);
-      } catch {
-        // A failed plan lookup does not unlink an existing billing customer.
-        const manage = billingPath === "status" && !store.isAccountFenced(user) && store.creem.forUser(user).length > 0;
-        return json({ plan: "unknown", checkout: false, manage }, 503, billingHeaders);
+        if (await store.isAccountFenced(user)) return closed();
+        if ("plan" in state) return json({ ...state, ...state.plan === "free" && !await larger() && { checkout: false },
+          plusLimit: await store.userQuotaOverride(user) ?? creem.plusLimit, usage: await usage.report(user) }, 200, sensitiveHeaders);
+        return json(state, "url" in state ? 200 : 409, sensitiveHeaders);
+      } catch (error) {
+        if (error instanceof Response) throw error;
+        const manage = billingPath === "status" && !await store.isAccountFenced(user) && (await store.creem.forUser(user)).length > 0;
+        return json({ plan: "unknown", checkout: false, manage }, 503, sensitiveHeaders);
       }
     }
-
-    if (path === "/api/account/export" && req.method === "POST") {
-      if (auth.via !== "clerk" || auth.clerkAuthorizedParty !== accountOrigin ||
-          auth.clerkIssuer !== providerIssuer) return json({ error: "not found" }, 404, exportHeaders);
-      if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, exportHeaders);
-      if (activeExports.has(user) || activeExports.size >= 2) {
-        return json({ error: "export busy; please retry" }, 409, exportHeaders);
-      }
+    if (exportPath) {
+      if (auth.via !== "clerk" || !owner) return missing();
+      if (activeExports.has(user) || activeExports.size >= 2) return json({ error: "export busy; please retry" }, 409);
       for (const [ticket, grant] of accountExports) {
         if (grant.userId === user || grant.expires <= Date.now()) accountExports.delete(ticket);
       }
-      const now = Date.now();
+      if (accountExports.size >= 4096) return json({ error: "export busy; please retry" }, 409);
       const ticket = crypto.randomUUID();
-      accountExports.set(ticket, { userId: user, expires: now + 30_000 });
-      return json({ ticket }, 200, exportHeaders);
+      accountExports.set(ticket, { userId: user, expires: Date.now() + 30_000 });
+      return json({ ticket }, 200, sensitiveHeaders);
     }
-
-    const adminHeaders = { "cache-control": "private, no-store" };
-    if ((stats || quota) && (!ADMIN_USERS.has(user) || !owner)) {
-      return json({ error: "not found" }, 404, adminHeaders);
-    }
+    if ((stats || quota) && (!admins.has(user) || !owner)) return missing();
     if (quota) {
-      const input = await readJson(req, 4096);
-      if ("error" in input) {
-        input.error.headers.set("cache-control", adminHeaders["cache-control"]);
-        return input.error;
-      }
-      const { userId: target, class: cls, bytes } = (input.value ?? {}) as { userId?: unknown; class?: unknown; bytes?: number | null };
-      if (typeof target !== "string" || !target.trim() || cls !== "created" ||
+      const { userId: target, class: cls, bytes } = (await readJson(req, 4096) ?? {}) as Record<string, unknown>;
+      if (typeof target !== "string" || !target.trim() || target.length > 512 || target.includes("\0") || cls !== "created" ||
           (bytes !== null && (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 0))) {
-        return json({ error: "Invalid userId, class or byte limit" }, 400, adminHeaders);
+        return json({ error: "Invalid userId, class or byte limit" }, 400);
       }
-      if ((await authenticate(req, store, credentials))?.userId !== user)
-        return json({ error: "unauthorized" }, 401, adminHeaders);
-      if (store.isAccountFenced(user) || store.isAccountFenced(target)) return accountClosed();
-      store.setUserQuota(target, bytes);
+      if ((await authenticate(req, store, credentials))?.userId !== user) return unauthorized();
+      if (await store.isAccountFenced(user)) return closed();
+      await store.setUserQuota(target, bytes);
+      return json({ userId: target, class: cls, limit: await usage.limit(target), overridden: bytes !== null });
+    }
+    if (stats) return store.transaction(auth, false, async tx => {
+      const [summary] = await tx`SELECT coalesce(sum(greatest(bytes,legacy_bytes)),0)::float8 AS total,count(*)::int AS users
+        FROM accounts WHERE bytes>0 OR legacy_bytes>0`;
+      const topUsers = await tx`SELECT user_id AS "user",greatest(bytes,legacy_bytes)::float8 AS bytes FROM accounts
+        WHERE bytes>0 OR legacy_bytes>0 ORDER BY bytes DESC,user_id LIMIT 20`;
       return json({
-        userId: target,
-        class: cls,
-        limit: quotaFor(target),
-        overridden: store.userQuotaOverride(target) !== null,
-      }, 200, adminHeaders);
-    }
-    if (stats) {
-      const total = store.totalUsageBytes();
-      const users = store.usageAllUsers();
-      return json({
-        uptimeSec: Math.round((Date.now() - bootedAt) / 1000),
-        totalBytes: total,
-        userCount: users.length,
-        capacity:
-          CAPACITY_BYTES > 0
-            ? {
-                bytes: CAPACITY_BYTES,
-                usedFraction: total / CAPACITY_BYTES,
-                newUserStopFraction: 0.8,
-                writeStopFraction: 0.85,
-              }
-            : null,
-        topUsers: users.slice(0, 20),
-        counters,
-      }, 200, adminHeaders);
-    }
-
-    // Device and API credentials only authenticate on /api/encrypted/*.
-    const privateHeaders = { "cache-control": "no-store" };
-    if (issueDevice || issueKey) {
-      const input = req.body ? await readJson(req, 4096) : { value: {} };
-      if ("error" in input) return input.error;
-      const label = (input.value as { label?: unknown } | null)?.label;
-      const before = (input.value as { before?: unknown } | null)?.before;
-      if (label !== undefined && typeof label !== "string") return json({ error: "Invalid label" }, 400);
-      if (store.isAccountFenced(user)) return accountClosed();
-      if (issueDevice) {
-        // A pending notebook return belongs to the installed grant. Reuse
-        // it while active, without receiving or returning its secret.
-        if (before !== undefined) {
-          if (typeof before !== "string" || !/^[0-9a-f]{64}$/.test(before)) return json({ error: "Invalid device" }, 400);
-          if (store.hasDeviceGrant(user, before)) return json({ reuse: true }, 200, privateHeaders);
-        }
-        if (CAPACITY_BYTES > 0 && store.usageTotal(user) === 0 && !store.hasPairedDevice(user)) {
-          const gate = atCapacity(user);
-          if (gate) return gate;
-        }
-        return json({ token: store.mintDeviceToken(user, label ?? "tablet") }, 200, privateHeaders);
-      }
-      if (before !== undefined) {
-        if (!canEnroll) return json({ error: "Sign in on your own account" }, 403, privateHeaders);
-        if (before !== (store.encrypted.access(user).tag ?? null))
-          return json({ error: "Library access changed" }, 409, privateHeaders);
-      }
-      return json(store.mintApiKey(user, label ?? "api key"), 200, privateHeaders);
-    }
-    if (path === "/api/keys") {
-      return json({ keys: store.listApiKeys(user), encryptedSync: true, encryptedOnly: true }, 200, privateHeaders);
-    }
-    if (path === "/api/devices") {
-      store.pruneStaleDeviceTokens();
-      return json({ devices: store.listDeviceTokens(user) }, 200, privateHeaders);
-    }
-    if (revoke) {
-      const ok = revoke[1] === "keys" ? store.revokeApiKey(user, revoke[2]!) : store.revokeDeviceToken(user, revoke[2]!);
-      if (ok && revoke[1] === "devices") tabletReports.delete(revoke[2]!);
-      return json({ ok }, ok ? 200 : 404, privateHeaders);
-    }
-    return json({ error: "not found" }, 404);
-  };
-  const server = Bun.serve({
-    port: opts.port ?? 8080,
-    hostname: opts.testLocal ? "127.0.0.1" : process.env.HOST || "0.0.0.0",
-    idleTimeout: 120,
-    async fetch(req, srv) {
-      const result = await handleRequest(req, srv);
-      const owner = witnessedRequestUsers.get(req);
-      if (owner && store.isAccountFenced(owner)) {
-        void result?.body?.cancel().catch(() => {});
-        return accountClosed();
-      }
-      return result;
-    },
-    error(err) {
-      if (isStorageCapacityError(err)) {
-        console.error("weft-cloud: storage exhausted:", err.code);
-        return physicalCapacityPause();
-      }
-      console.error("weft-cloud: route error:", err);
-      return new Response(JSON.stringify({ error: "internal error" }), {
-        status: 500,
-        headers: { "content-type": "application/json" },
+        uptimeSec: Math.round((Date.now() - bootedAt) / 1000), totalBytes: summary.total, userCount: summary.users,
+        capacity: usage.capacity ? { bytes: usage.capacity, usedFraction: await usage.physical(tx) / usage.capacity,
+          newUserStopFraction: 0.8, writeStopFraction: 0.85 } : null,
+        topUsers, counters,
       });
-    },
-  });
+    });
 
+    if (!signedIn) return json({ error: "Sign in on your own account" }, 403);
+    if (issueDevice || issueKey) {
+      const { label, before } = (req.body ? await readJson(req, 4096) ?? {} : {}) as Record<string, unknown>;
+      if (label !== undefined && (typeof label !== "string" || label.includes("\0"))) return json({ error: "Invalid label" }, 400);
+      return store.transaction(auth, true, async tx => {
+        if (issueDevice && before !== undefined) {
+          if (typeof before !== "string" || !/^[0-9a-f]{64}$/.test(before)) return json({ error: "Invalid device" }, 400);
+          if (await store.hasDeviceGrant(user, before, tx)) return json({ reuse: true });
+        }
+        if (issueKey && before !== undefined) {
+          if (!canEnroll) return json({ error: "Sign in on your own account" }, 403);
+          if (before !== ((await access(tx, user)).tag ?? null)) return json({ error: "Library access changed" }, 409);
+        }
+        const [count] = await tx`SELECT count(*)::int AS n,count(*) FILTER(WHERE kind='device')::int AS devices
+          FROM credentials WHERE user_id=${user}`;
+        if (count.n >= 4096) return json({ error: "Revoke unused credentials before adding more" }, 429);
+        if (issueDevice && usage.capacity && count.devices === 0 && !await store.usageTotal(user, tx)) {
+          await usage.admission(tx, user, 0, true);
+        }
+        return json(issueDevice ? { token: await store.mintDeviceToken(user, label ?? "tablet", tx) }
+          : await store.mintApiKey(user, label ?? "api key", tx));
+      });
+    }
+    if (path === "/api/keys") return store.transaction(auth, false, async tx =>
+      json({ keys: await store.list(user, "apikey", tx), encryptedSync: true, encryptedOnly: true }));
+    if (path === "/api/devices") {
+      await store.pruneStaleDeviceTokens();
+      return store.transaction(auth, false, async tx => json({ devices: await store.list(user, "device", tx) }));
+    }
+    if (revoke) return store.transaction(auth, true, async tx => {
+      const ok = await store.revoke(user, revoke[1] === "keys" ? "apikey" : "device", revoke[2]!, tx);
+      return json({ ok }, ok ? 200 : 404);
+    });
+    return missing();
+  };
+
+  let server: Bun.Server<undefined>;
+  try {
+    server = Bun.serve({
+      port: opts.port ?? 8080, hostname: opts.testLocal ? "127.0.0.1" : process.env.HOST || "0.0.0.0",
+      idleTimeout: 120, maxRequestBodySize: 9 << 20,
+      async fetch(req, srv) {
+        let response;
+        try { response = await handle(req, srv); }
+        catch (error) {
+          if (error instanceof Response) response = error;
+          else if (error instanceof Error && "errno" in error && error.errno==="55006") {
+            response = json({error:"Recovery in progress"},503);
+          } else if (isStorageCapacityError(error)) response = usage.capacityPause("");
+          else {
+            // SQL and provider exceptions can include request parameters.
+            console.error("weft-cloud: request failed");
+            response = json({ error: "internal error" }, 500);
+          }
+        }
+        if (new URL(req.url).pathname.startsWith("/api/")) {
+          for (const [key,value] of Object.entries(CORS)) response.headers.set(key, value);
+          if (!response.headers.has("cache-control")) response.headers.set("cache-control","private, no-store");
+        }
+        return response;
+      },
+      error() { return json({ error: "internal error" }, 500); },
+    });
+  } catch (error) { deletion?.stop(); await shutdown(); throw error; }
   const port = server.port;
-  if (port === undefined) throw new Error("Cloud relay requires a TCP listener");
+  if (port === undefined) throw Error("Cloud relay requires a TCP listener");
   console.log(`weft-cloud listening on :${port}`);
-  if (password) {
-    console.log(
-      "weft-cloud: self-host mode (shared-password login via WEFT_PASSWORD)",
-    );
-  }
-  const cleanup = setInterval(() => store.encrypted.expireUploads(), 60_000).unref();
-  const stop = () => {
+  let cleaning = false;
+  const cleanup = setInterval(async () => {
+    if (cleaning) return;
+    cleaning = true;
+    try {
+      const owners = await store.sql.begin(async tx => tx`SELECT DISTINCT user_id FROM (
+        SELECT user_id FROM pack_objects WHERE expires_at<=now() ORDER BY expires_at LIMIT 512
+      ) expired LIMIT 32`);
+      for (const { user_id } of owners) {
+        if (stopping) break;
+        await store.sql.begin(async tx => {
+          await lockAccount(tx, user_id);
+          await pruneStaged(tx, user_id);
+        });
+      }
+    } catch { if (!stopping) console.error("weft-cloud: staging cleanup failed"); }
+    finally { cleaning = false; }
+  }, 60_000).unref();
+  const stop = async () => {
     if (stopping) return;
     stopping = true;
     clearInterval(cleanup);
     deletion?.stop();
-    if (backupTimer) clearInterval(backupTimer);
-    server.stop(true);
+    await server.stop(true);
+    await shutdown();
   };
-  if (deletionConfig) deletion = startAccountDeletion(store, deletionConfig, opts.testAccountDeletionRetryMs, prepared && {
-    witness: prepared.witness, generation: prepared.snapshot.rows.length,
-  });
-  return { port, store, stop, fetch: (request) => server.fetch(request) };
+  return { port, store, stop, fetch: request => server.fetch(request) };
 }
 
 if (import.meta.main) {
   const staticDir = argOf("static-dir") ?? process.env.CLOUD_STATIC_DIR;
-  await startCloudWithDeletionWitness({
-    port: Number(argOf("port") ?? process.env.PORT ?? 8080),
-    db: argOf("db") ?? process.env.CLOUD_DB ?? "weft.db",
-    ...(staticDir ? { staticDir } : {}),
-  });
-  process.on("uncaughtException", (err) => console.error("weft-cloud: uncaught exception:", err));
-  process.on("unhandledRejection", (err) => console.error("weft-cloud: unhandled rejection:", err));
+  try {
+    const relay = await startCloudWithDeletionWitness({
+      port: Number(argOf("port") ?? process.env.PORT ?? 8080),
+      ...(staticDir ? { staticDir } : {}),
+    });
+    const stop = async () => { await relay.stop(); process.exit(0); };
+    process.once("SIGTERM", stop);
+    process.once("SIGINT", stop);
+  } catch (error) {
+    // Configuration errors are actionable. Database and third-party errors
+    // may include connection strings, values or credentials.
+    const message = error instanceof Error && error.constructor === Error && !("code" in error)
+      ? error.message : "Check database and service configuration";
+    console.error("weft-cloud: " + message);
+    process.exitCode = 1;
+  }
 }

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="90" viewBox="0 0 480 90" role="img" aria-labelledby="folders-title" aria-describedby="folders-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<title id="folders-title">Preventing a folder loop</title>
+<desc id="folders-desc">A is moved inside B. The reverse move would create a loop, so B keeps its original parent.</desc>
+<text x="12" y="27" fill="#252c33" text-anchor="start">A into B</text>
+<text x="12" y="72" fill="#252c33" text-anchor="start">B into A</text>
+<path d="M138 21H246m-6 -5L246 21l-6 5" stroke="#b6bfc7" fill="none"/>
+<path d="M138 66H246m-6 -5L246 66l-6 5" stroke="#b6bfc7" fill="none"/>
+<text x="272" y="27" fill="#252c33" text-anchor="start">B contains A</text>
+<text x="272" y="72" fill="#1858d3" text-anchor="start">Skip the loop</text>
+</svg>

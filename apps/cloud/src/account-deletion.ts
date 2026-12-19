@@ -88,9 +88,9 @@ export function startAccountDeletion(
   let generation = witnessed?.generation ?? 0;
   let ready = !config.instanceId && ledgerAllowsProvider(config);
   const advance = async (user: string) => {
-    if (!store.claimManualDeletion(user, config.providerTag, Date.now(), retryMs)) return;
+    if (!await store.claimManualDeletion(user, config.providerTag, Date.now(), retryMs)) return;
     await deleteHostedClerkUser(user, config.secret);
-    store.completeManualDeletion(user, config.providerTag);
+    await store.completeManualDeletion(user, config.providerTag);
   };
   const poll = async () => {
     if (stopped || polling) return;
@@ -109,20 +109,19 @@ export function startAccountDeletion(
           uncertainUser = undefined;
         } catch { /* keep the subject held until its receipt is confirmed */ }
       }
-      await Promise.allSettled(store.dueManualDeletions(config.providerTag, Date.now()).map(advance));
+      await Promise.allSettled((await store.dueManualDeletions(config.providerTag, Date.now())).map(advance));
     } finally { polling = false; }
   };
-  const stageLocal = (user: string, expectedGeneration?: number) => {
+  const stageLocal = async (user: string, expectedGeneration?: number) => {
     const seq = recordDeletion(config.ledger, config.deployment, user, config.providerTag);
     if (expectedGeneration !== undefined && seq !== expectedGeneration) throw new Error("Deletion ledger sequence mismatch");
-    store.stageAccountPurge(user, config.providerTag);
+    await store.stageAccountPurge(user, config.providerTag);
   };
   const stageWitnessed = async (user: string) => {
     const receipt = await witnessed!.witness.append(user);
     if (stopped || receipt.seq !== generation + 1) throw new Error("Unexpected witnessed deletion sequence");
-    stageLocal(user, receipt.seq);
+    await stageLocal(user, receipt.seq);
     generation = receipt.seq;
-    store.releaseAccountDeletion(user);
   };
   const pollSoon = () => void poll().catch(
     () => console.error("weft-cloud: unable to poll pending manual deletions"),

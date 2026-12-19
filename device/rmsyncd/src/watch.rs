@@ -1,11 +1,11 @@
 //! Xochitl saves through temporary files. Wake the affected notebook once
 //! per burst. The writer rechecks the complete save before publishing it.
 use crate::server::AppState;
-use crate::store::valid_asset_filename;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
+use tokio::time::{sleep_until, Instant};
 use weft_revisions::catalogue::uuid;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -19,6 +19,7 @@ pub fn start(state: &AppState) -> notify::Result<notify::RecommendedWatcher> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let root = state.store.xochitl_dir.canonicalize()?;
     let watched = root.clone();
+    let store = state.store.clone();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Some(event) = res.ok().filter(|e| !e.need_rescan()) else {
             let _ = tx.send(Change::Rescan);
@@ -29,6 +30,9 @@ pub fn start(state: &AppState) -> notify::Result<notify::RecommendedWatcher> {
         }
         for path in event.paths {
             if let Some(change) = changed(&watched, &path) {
+                if let Change::Book(doc) = &change {
+                    store.native_write(doc);
+                }
                 if path.extension().is_some_and(|ext| ext == "metadata") {
                     let _ = tx.send(Change::Directory);
                 }
@@ -41,12 +45,20 @@ pub fn start(state: &AppState) -> notify::Result<notify::RecommendedWatcher> {
     tokio::spawn(async move {
         while let Some(first) = rx.recv().await {
             let mut batch = HashSet::from([first]);
-            let delay = tokio::time::sleep(Duration::from_millis(250));
+            // Let a short save settle. A busy stylus extends that window
+            // only up to the bound, so sustained writing is still captured.
+            let limit = Instant::now() + Duration::from_secs(1);
+            let quiet = || (Instant::now() + Duration::from_millis(120)).min(limit);
+            let delay = sleep_until(quiet());
             tokio::pin!(delay);
             loop {
                 tokio::select! {
+                    biased;
                     _ = &mut delay => break,
-                    Some(next) = rx.recv() => { batch.insert(next); }
+                    Some(next) = rx.recv() => {
+                        batch.insert(next);
+                        delay.as_mut().reset(quiet());
+                    }
                 }
             }
             for change in batch {
@@ -59,26 +71,38 @@ pub fn start(state: &AppState) -> notify::Result<notify::RecommendedWatcher> {
 
 fn changed(root: &Path, path: &Path) -> Option<Change> {
     let mut parts = path.strip_prefix(root).ok()?.iter();
-    let head = parts.next()?.to_str()?;
+    // Classify even an invalid suffix by its ASCII document prefix.
+    // The inventory then surfaces the bad native name as a pending error.
+    let name = parts.next()?.to_string_lossy();
+    let head = name.as_ref();
     let Some(next) = parts.next() else {
-        let (doc, ext) = head.rsplit_once('.')?;
-        return (uuid(doc) && matches!(ext, "metadata" | "content" | "pagedata" | "pdf" | "epub"))
-            .then(|| Change::Book(doc.into()));
+        // A populated notebook folder can arrive by a single rename. The
+        // watcher need not receive a separate event for each file below it.
+        if uuid(head) {
+            return Some(Change::Book(head.into()));
+        }
+        let (doc, ext) = head.split_once('.')?;
+        if !uuid(doc) {
+            return None;
+        }
+        return match ext {
+            "tombstone" | "cloudarchive" | "thumbnails" => Some(Change::Directory),
+            _ => Some(Change::Book(doc.into())),
+        };
     };
-    let next = next.to_str()?;
-    if let Some(image) = parts.next() {
-        return (uuid(head)
-            && uuid(next)
-            && valid_asset_filename(image.to_str()?)
-            && parts.next().is_none())
-        .then(|| Change::Book(head.into()));
-    }
+    let next = next.to_string_lossy();
     if head.strip_suffix(".thumbnails").is_some_and(uuid)
         && next.strip_suffix(".png").is_some_and(uuid)
+        && parts.next().is_none()
     {
         return Some(Change::Directory);
     }
-    (uuid(head) && next.strip_suffix(".rm").is_some_and(uuid)).then(|| Change::Book(head.into()))
+    // Unknown nested resources have the same durability requirements as
+    // native ink. Ignore only this daemon's own unpublished staging names.
+    (uuid(head)
+        && !next.starts_with(".weft-")
+        && !parts.any(|part| part.as_encoded_bytes().starts_with(b".weft-")))
+    .then(|| Change::Book(head.into()))
 }
 
 #[cfg(test)]
@@ -86,18 +110,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_native_files_wake_a_writer() {
+    fn native_and_unrecognized_files_wake_only_the_affected_writer() {
         let root = Path::new("/store");
         let check = |rel: String| changed(root, &root.join(rel));
         let doc = "11111111-1111-4111-a111-111111111111";
         let page = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
         for file in [
+            doc.to_string(),
             format!("{doc}/{page}.rm"),
             format!("{doc}/{page}/image.jpg"),
             format!("{doc}.pdf"),
             format!("{doc}.metadata"),
+            format!("{doc}.lines"),
+            format!("{doc}/notes.rm"),
+            format!("{doc}/{page}X.rm"),
+            format!("{doc}/sub/{page}.rm"),
+            format!("{doc}/{page}.json"),
+            format!("{doc}/{page}/attachments/photo.webp"),
         ] {
             assert_eq!(check(file), Some(Change::Book(doc.into())));
+        }
+        for suffix in ["tombstone", "cloudarchive", "thumbnails"] {
+            assert_eq!(check(format!("{doc}.{suffix}")), Some(Change::Directory));
         }
         assert_eq!(
             check(format!("{doc}.thumbnails/{page}.png")),
@@ -105,12 +139,9 @@ mod tests {
         );
         for file in [
             format!("{doc}/.weft-tmp-{page}.rm"),
-            format!("{doc}/notes.rm"),
-            format!("{doc}/{page}X.rm"),
+            format!("{doc}/{page}/.weft-retire-test.png"),
             format!("invalid/{page}.rm"),
-            format!("{doc}/sub/{page}.rm"),
-            format!("{doc}/{page}.json"),
-            format!("{page}.rm"),
+            format!("{doc}.thumbnails/{page}.tmp"),
         ] {
             assert_eq!(check(file), None);
         }

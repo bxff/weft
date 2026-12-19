@@ -14,7 +14,7 @@ jobs:
   package:
     if: github.ref == 'refs/heads/main' && github.repository == 'bxff/weft'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -24,7 +24,9 @@ jobs:
         with:
           node-version: '24'
       - run: bun install --frozen-lockfile
-      - run: bun test apps/cli
+      - uses: ./.github/actions/postgres
+      - run: sh device/revisions/build.sh
+      - run: bun test --timeout 180000 apps/cli
       - run: node apps/cli/test/package-smoke.mjs "$RUNNER_TEMP/weft-cli.tgz"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

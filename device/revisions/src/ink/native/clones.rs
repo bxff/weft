@@ -12,18 +12,8 @@ pub(super) fn align<'a>(
     aliases: &mut Vec<Portable>,
 ) -> Option<()> {
     use sha2::{Digest, Sha256};
-    let Origin::Replica {
-        scope,
-        raw,
-        bare,
-        previous,
-    } = origin
-    else {
+    let Origin::Replica { scope, raw, bare } = origin else {
         return Some(());
-    };
-    let proof = match previous {
-        Some(data) => Some(Page::read(data, &Slots::new(&authors(data)?, table)?)?),
-        None => None,
     };
     // The same native line can arrive from any number of cloned tablets.
     // Reuse its exact slot, and share that slot across noncolliding clocks.
@@ -68,7 +58,7 @@ pub(super) fn align<'a>(
                 if vacant.is_some() {
                     return vacant;
                 }
-                let slot = (1..=255).find(|s| !table.contains_key(s))?;
+                let slot = (1..=Slot::MAX).find(|s| !table.contains_key(s))?;
                 table.insert(slot, name);
                 slots.insert(name, slot);
                 return Some((slot, id.1));
@@ -112,15 +102,9 @@ pub(super) fn align<'a>(
         if Some(item) == peer || covering(&before, id).is_some() {
             continue;
         }
-        let item = if item.value == Value::Empty
-            && matches!(peer.map(|p| p.value), Some(Value::Line(..)))
-        {
-            let mark = proof.as_ref()?.items.get(&id)?;
-            require(matches!(item.header[3], 5 | 8) && mark.erase(item.header) == *item)?;
-            mark
-        } else {
-            item
-        };
+        if item.value == Value::Empty && matches!(peer.map(|p| p.value), Some(Value::Line(..))) {
+            return None;
+        }
         let Value::Line(pen, time, moved) = item.value else {
             continue;
         };
@@ -150,7 +134,7 @@ pub(super) fn align<'a>(
         return Some(());
     }
     require(bare)?;
-    for page in [&*base, &*local, live].into_iter().chain(proof.as_ref()) {
+    for page in [&*base, &*local, live] {
         require(
             page.unbound.is_empty()
                 && page.text.is_none()

@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startCloud } from "../../apps/cloud/src/server";
+import { testDatabase } from "../../apps/cloud/test/postgres";
 import { RmDocument } from "../../packages/rm-format/src/index";
 import {
   Changes,
@@ -85,11 +86,12 @@ test("make-rm generates a native page for an encrypted notebook", async () => {
       ),
     ).arrayBuffer(),
   });
-  const relay = startCloud({ port: 0, testLocal: true });
+  await using db = await testDatabase();
+  const relay = await startCloud({ db: db.url, port: 0, testLocal: true });
   const origin = "http://127.0.0.1:" + relay.port;
-  const { key } = relay.store.mintApiKey("owner", "fixtures");
-  const token = async () => key;
   try {
+    const { key } = await relay.store.mintApiKey("owner", "fixtures");
+    const token = async () => key;
     const library = await Library.create(origin, token, new MemoryStorage());
     const id = await library.createItem("notebook", "Scratch");
     expect(await library.createItem("notebook", "Scratch", "", id)).toBe(id);
@@ -105,10 +107,25 @@ test("make-rm generates a native page for an encrypted notebook", async () => {
       return book.saveEdit(base, change);
     };
     const first = await put(tip, (await book.read(tip, path))!, ink);
-    const scene = RmDocument.parse(ink);
+    const saved = (await book.read(first, path))!;
+    // Replay retains the notebook's original author registry too. A
+    // file-local author number can differ from the imported .rm file.
+    const marks = (bytes: Uint8Array) => {
+      const file = RmDocument.parse(bytes);
+      const authors = file.authorTable();
+      const portable = ({ part1, part2 }: { part1: number; part2: number }) =>
+        [authors.get(part1), part2];
+      return [...file.tree().walk()].flatMap(([id, mark]) =>
+        mark.kind === "line"
+          ? [{ ...mark, id: portable(id), timestamp: portable(mark.timestamp) }]
+          : [],
+      );
+    };
+    expect(marks(saved)).toEqual(marks(ink));
+    const scene = RmDocument.parse(saved);
     scene.appendLines(strokeLines(input), { authorUuid: author });
-    const second = await put(first, ink, scene.serialize());
-    await expect(put(first, ink, scene.serialize())).rejects.toThrow(
+    const second = await put(first, saved, scene.serialize());
+    await expect(put(first, saved, scene.serialize())).rejects.toThrow(
       "Page changed",
     );
     await book.saveText(second, name, "Developer fixture");
@@ -124,7 +141,7 @@ test("make-rm generates a native page for an encrypted notebook", async () => {
       new MemoryStorage(),
     );
     const { book: reader, tip: current } = await copy.open(id);
-    expect(await reader.read(first, path)).toEqual(ink);
+    expect(await reader.read(first, path)).toEqual(saved);
     expect(await reader.text(current, name)).toBe("Developer fixture");
     const result = RmDocument.parse((await reader.read(current, path))!);
     expect(
@@ -134,7 +151,6 @@ test("make-rm generates a native page for an encrypted notebook", async () => {
     reader.close();
     copy.close();
   } finally {
-    relay.stop();
-    relay.store.close();
+    await relay.stop();
   }
-});
+}, 60_000);

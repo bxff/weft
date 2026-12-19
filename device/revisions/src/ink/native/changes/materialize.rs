@@ -1,0 +1,456 @@
+use super::*;
+use crate::order;
+
+type NodeConflicts = Conflicts<(Option<Key>, u8)>;
+
+fn merge_node<'a>(
+    target: &mut Node<'a>,
+    incoming: &Node<'a>,
+    table: &Table,
+    node: Option<Key>,
+    conflicts: &mut NodeConflicts,
+) -> Option<()> {
+    require(target.header[3] == incoming.header[3] && target.extra == incoming.extra)?;
+    target.header = target.header.max(incoming.header);
+    for (&code, &value) in &incoming.fields {
+        if let Some(old) = target.fields.get_mut(&code) {
+            conflicts.update((node, code), old, value, table);
+        } else {
+            target.fields.insert(code, value);
+        }
+    }
+    Some(())
+}
+
+impl<'a> Page<'a> {
+    // Optional records are byte-preserved in runs immediately after
+    // their known predecessor. A moved run can refer to a different
+    // object even if every byte in the run is unchanged.
+    fn anchored(&self) -> impl Iterator<Item = (After<'a>, Record<'a>)> + '_ {
+        let mut anchor = After::Header;
+        self.order.iter().copied().map(move |record| {
+            let before = anchor;
+            if !matches!(record, Record::Unknown(_)) {
+                anchor = After::anchor(record);
+            }
+            (before, record)
+        })
+    }
+
+    // Merging repeated rows erases the distinction between them. An
+    // optional frame attached to one particular row must stay pending.
+    pub(in crate::ink::native) fn check_anchors(&self) -> Option<()> {
+        let mut attached = BTreeMap::new();
+        for (anchor, record) in self.anchored() {
+            if matches!(record, Record::Unknown(_)) {
+                match anchor {
+                    After::Prefix(9)
+                    | After::Record(Record::Info | Record::Text | Record::Layer(_)) => {
+                        attached.insert(anchor, false);
+                    }
+                    After::Record(Record::Images(_)) => require(self.images.len() == 1)?,
+                    _ => (),
+                }
+            }
+        }
+        if !attached.is_empty() {
+            for &record in &self.order {
+                if let Some(seen) = attached.get_mut(&After::anchor(record)) {
+                    require(!*seen)?;
+                    *seen = true;
+                }
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn same_unknown(&self, old: &Self) -> bool {
+        let unknown = |(_, r): &(_, _)| matches!(r, Record::Unknown(_));
+        self.anchored()
+            .filter(unknown)
+            .eq(old.anchored().filter(unknown))
+    }
+
+    fn integrate_structure(
+        &mut self,
+        page: &Self,
+        table: &Table,
+        conflicts: &mut NodeConflicts,
+    ) -> Option<()> {
+        for (&id, tree) in &page.trees {
+            let t = self.trees.entry(id).or_insert(*tree);
+            require(t.node == tree.node && t.parent == tree.parent && t.update == tree.update)?;
+            t.header = t.header.max(tree.header);
+        }
+        for (&id, node) in &page.layers {
+            if let Some(current) = self.layers.get_mut(&id) {
+                merge_node(current, node, table, Some(id), conflicts)?;
+            } else {
+                self.layers.insert(id, node.clone());
+            }
+        }
+        if let Some(info) = &page.info {
+            if let Some(current) = &mut self.info {
+                merge_node(current, info, table, None, conflicts)?;
+            } else {
+                self.info = Some(info.clone());
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn display_order(&self, table: &Table) -> Option<Vec<Key>> {
+        let mut groups = BTreeMap::<Key, Vec<&Item>>::new();
+        let mut opaque = 0;
+        for item in self.items.values() {
+            // SceneTextItem is emitted through its preserved raw frame.
+            if item.header[3] == 6 {
+                opaque += 1;
+                continue;
+            }
+            groups.entry(item.parent).or_default().push(item);
+        }
+        let mut out = Vec::with_capacity(self.items.len());
+        for (parent, group) in groups {
+            require(
+                parent == ROOT
+                    || self.layers.contains_key(&parent)
+                    || self.trees.contains_key(&parent),
+            )?;
+            let sequence_items = group
+                .iter()
+                .map(|item| sequence_item(item.links, u64::from(item.links.deleted.max(1)), table))
+                .collect::<Vec<_>>();
+            for i in order::sequence(&sequence_items, true).ok()? {
+                out.push(group[i].links.id);
+            }
+        }
+        require(out.len() + opaque == self.items.len())?;
+        Some(out)
+    }
+}
+
+pub(in crate::ink::native) fn sequence_item(links: Links, len: u64, table: &Table) -> order::Item {
+    let map = |(slot, clock): Key| order::Id(if slot == 0 { SYSTEM } else { table[&slot] }, clock);
+    order::Item {
+        id: map(links.id),
+        left: (links.left != END).then(|| map(links.left)),
+        right: (links.right != END).then(|| map(links.right)),
+        len,
+    }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum After<'a> {
+    Header,
+    Prefix(u8),
+    Record(Record<'a>),
+}
+
+impl<'a> After<'a> {
+    fn anchor(record: Record<'a>) -> Self {
+        match record {
+            Record::Raw(raw) => Self::Prefix(raw[7]),
+            _ => Self::Record(record),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Context<'a> {
+    authors: Option<(Header, &'a [u8])>,
+    migration: Option<(Header, &'a [u8], Key, &'a [u8])>,
+    counters: Option<&'a [u8]>,
+    unknown: Vec<(After<'a>, &'a [u8])>,
+}
+
+impl<'a> Context<'a> {
+    fn include(&mut self, page: &Page<'a>, use_migration: bool) -> Option<()> {
+        let mut unknown = Vec::new();
+        for (anchor, record) in page.anchored() {
+            if let Record::Unknown(raw) = record {
+                unknown.push((anchor, raw));
+                continue;
+            }
+            if let Record::Raw(raw) = record {
+                let frame = read_block(&mut &*raw)?;
+                let ext = frame.extension;
+                match frame.header[3] {
+                    9 => {
+                        if let Some((old, extra)) = self.authors {
+                            require(extra == ext)?;
+                            self.authors = Some((old.max(frame.header), ext));
+                        } else {
+                            self.authors = Some((frame.header, ext));
+                        }
+                    }
+                    0 if use_migration => {
+                        let Opaque::Migration(header, key, tail) = page.migration()? else {
+                            return None;
+                        };
+                        let incoming = (*header, ext, *key, *tail);
+                        if let Some(old) = self.migration {
+                            require(old.1 == ext && old.2 == *key)?;
+                            if old.3 != *tail {
+                                require(
+                                    matches!(old.3, [0x21, _] | [0x21, _, 0x31, 0])
+                                        && matches!(*tail, [0x21, _] | [0x21, _, 0x31, 0]),
+                                )?;
+                            }
+                        }
+                        self.migration =
+                            Some(self.migration.map_or(incoming, |old| old.max(incoming)));
+                    }
+                    0 => (),
+                    10 => {
+                        if let Some(old) = self.counters {
+                            let prior = read_block(&mut &*old)?;
+                            let tail = |b: &'a [u8]| {
+                                b.get(if b.get(20) == Some(&0x54) { 25 } else { 20 }..)
+                            };
+                            require(
+                                prior.extension == ext
+                                    && tail(prior.payload) == tail(frame.payload),
+                            )?;
+                        }
+                        // Load and merge counts are local statistics. Keep a
+                        // single deterministic intact record, including tails.
+                        self.counters = Some(self.counters.map_or(raw, |old| old.max(raw)));
+                    }
+                    _ => {
+                        unknown.push((anchor, raw));
+                        continue;
+                    }
+                }
+            }
+        }
+        if !unknown.is_empty() {
+            if self.unknown.is_empty() {
+                self.unknown = unknown;
+            } else {
+                require(self.unknown == unknown)?;
+            }
+        }
+        Some(())
+    }
+
+    fn prefix(&self, table: &Table) -> (Vec<u8>, Vec<u8>) {
+        let (header, ext) = self.authors.unwrap_or(([0, 1, 1, 9], &[]));
+        let mut authors = Writer::default();
+        authors.frame(&[&header[..], ext].concat(), |w| {
+            w.var((table.len() - 1) as u64);
+            for (&slot, &name) in table.range(1..) {
+                w.sub(12, |w| {
+                    w.data.push(16);
+                    w.data.extend(name);
+                    w.data.extend(slot.to_le_bytes());
+                });
+            }
+        });
+        let mut migration = Writer::default();
+        if let Some((header, ext, key, tail)) = self.migration {
+            migration.frame(&[&header[..], ext].concat(), |w| {
+                w.key(0x1f, key);
+                w.data.extend(tail);
+            });
+        }
+        (authors.data, migration.data)
+    }
+
+    fn emit(self, mut page: Page<'a>, table: &Table) -> Option<Vec<u8>> {
+        let (authors, migration) = self.prefix(table);
+        let mut order = vec![Record::Raw(&authors)];
+        if !migration.is_empty() {
+            order.push(Record::Raw(&migration));
+        }
+        if let Some(raw) = self.counters {
+            order.push(Record::Raw(raw));
+        }
+        if page.info.is_some() {
+            order.push(Record::Info)
+        }
+        page.trees.sort_unstable_keys();
+        page.layers.sort_unstable_keys();
+        order.extend(page.trees.keys().copied().map(Record::Tree));
+        order.extend(page.layers.keys().copied().map(Record::Layer));
+        if page.text.is_some() {
+            order.push(Record::Text)
+        }
+        let items = page.display_order(table)?;
+        let image = items
+            .iter()
+            .position(|id| page.items[id].header[3] == 15)
+            .unwrap_or(items.len());
+        order.extend(items[..image].iter().copied().map(Record::Item));
+        order.extend((0..page.images.len()).map(Record::Images));
+        order.extend(items[image..].iter().copied().map(Record::Item));
+        // Unknown records may depend on one another and on their
+        // preceding record. If sorting the known scene would invert
+        // them, leave that observation pending with its exact bytes.
+        let expected = self.unknown.iter().map(|(_, raw)| *raw).collect::<Vec<_>>();
+        let mut pending = BTreeMap::<_, Vec<_>>::new();
+        for (anchor, raw) in self.unknown {
+            // A body frame would turn the generated dictionary into a
+            // late registration or hide an incoming migration record.
+            if anchor == After::Header || (anchor == After::Prefix(9) && !migration.is_empty()) {
+                require(prelude_frame(raw[7], raw[5]))?;
+            }
+            pending
+                .entry(anchor)
+                .or_default()
+                .push(Record::Unknown(raw));
+        }
+        let mut output = pending.remove(&After::Header).unwrap_or_default();
+        for record in order {
+            output.push(record);
+            if let Some(extra) = pending.remove(&After::anchor(record)) {
+                output.extend(extra);
+            }
+        }
+        require(
+            pending.is_empty()
+                && output
+                    .iter()
+                    .filter_map(|r| match r {
+                        Record::Unknown(raw) => Some(*raw),
+                        _ => None,
+                    })
+                    .eq(expected),
+        )?;
+        // The generated author and migration records only live for this write.
+        let scene = Page {
+            order: output,
+            ..page
+        };
+        scene.valid_ranges()?;
+        scene.attached(scene.layers.keys().copied())?;
+        scene.write(table, table, 0)
+    }
+}
+
+pub(super) fn join(sources: &[Source]) -> Option<Records> {
+    let winner = sources
+        .iter()
+        .map(|s| s.migration)
+        .max_by_key(|m| (m.rank(), m.legacy))?;
+    let Dictionary {
+        table,
+        by_uuid,
+        pinned,
+    } = combined_table(sources)?;
+    let mut evidence = Evidence {
+        pinned,
+        ..Evidence::default()
+    };
+    let mut result = Page::default();
+    let mut conflicts = NodeConflicts::default();
+    let mut context = Context::default();
+    let mut items = items::ItemsById::default();
+    let mut text = Vec::new();
+    let mut registries = Vec::new();
+    for source in sources {
+        let mode = winner.combine(source.migration);
+        evidence.clock = evidence.clock.max(source.records.evidence.clock);
+        if mode == Include::None {
+            continue;
+        }
+        let slots = Slots::aligned(&source.names, &by_uuid)?;
+        let page = Page::view(&source.records.bytes, &slots, &table)?;
+        if !page.unbound.is_empty() {
+            let mut pinned = Table::new();
+            page.pin_stamps(&table, &mut pinned)?;
+            require(
+                pinned
+                    .into_iter()
+                    .all(|p| source.records.evidence.pinned.binary_search(&p).is_ok()),
+            )?;
+            if mode == Include::All {
+                for (&id, &slot) in &page.unbound {
+                    require(
+                        result
+                            .unbound
+                            .insert(id, slot)
+                            .is_none_or(|old| old == slot),
+                    )?;
+                }
+            }
+        }
+        if page.images.len() > 1 {
+            // Combining registries cannot combine unknown per-frame fields.
+            require(
+                !page.images.iter().any(Registry::has_extra)
+                    && !page
+                        .extensions
+                        .keys()
+                        .any(|r| matches!(r, Record::Images(_))),
+            )?;
+        }
+        // A checkpoint's pinned dictionary names just the original
+        // opaque context. Authors of later understood additions can move.
+        if !source.checkpoint && page.opaque_bytes() {
+            require(source.names.iter().all(|(&slot, &uuid)| {
+                source
+                    .records
+                    .evidence
+                    .pinned
+                    .binary_search(&(slot, uuid))
+                    .is_ok()
+                    && table.get(&slot) == Some(&uuid)
+            }))?;
+        }
+        evidence.clock = evidence.clock.max(page.max_clock(&slots));
+        for (&key, &ext) in &page.extensions {
+            if mode == Include::All || key == Record::Text {
+                require(
+                    result
+                        .extensions
+                        .insert(key, ext)
+                        .is_none_or(|old| old == ext),
+                )?;
+            }
+        }
+        if mode == Include::All {
+            context.include(&page, source.migration == winner)?;
+            result.integrate_structure(&page, &table, &mut conflicts)?;
+            items.collect(&page, &source.records.evidence, &table, &by_uuid)?;
+            if page.images.len() <= 1 {
+                registries.extend(page.images);
+            } else {
+                registries.extend(Registry::file(page.images, &table)?);
+            }
+        }
+        if !source.checkpoint
+            && (source.initial || source.records.evidence.text != text::TextOrder::default())
+        {
+            // Only an observation can attest original display order.
+            // Never accept snapshot pins to IDs from a different file.
+            let mut observed = text::TextOrder::default();
+            if let Some(t) = &page.text {
+                observed.observe(t, &table);
+            }
+            require(observed == source.records.evidence.text)?;
+        }
+        if let Some(mut t) = page.text {
+            evidence
+                .text
+                .include(&mut t, &source.records.evidence.text, &table)?;
+            text.push(t);
+        }
+    }
+    conflicts.resolved()?;
+    if let Some(info) = &mut result.info {
+        info.bind_size()?;
+    }
+    result.text = Text::join(text, &table, &mut evidence.text)?;
+    result.images = Registry::join(registries, &table)?;
+    result.items = items.finish(&table, &by_uuid, &mut evidence)?;
+    result.unbound.retain(|id, _| {
+        result
+            .items
+            .get(id)
+            .is_some_and(|i| i.value != Value::Empty)
+    });
+    result.verify_placements()?;
+    let bytes = context.emit(result, &table)?;
+    Some(Records { bytes, evidence })
+}

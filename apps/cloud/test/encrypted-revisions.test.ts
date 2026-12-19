@@ -1,495 +1,252 @@
-import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { EncryptedRevisions, REVISION_OVERHEAD } from "../src/encrypted-revisions";
-import { SyncWindow } from "../src/sync-window";
-import { CloudStore } from "../src/store";
-import { provisionLedger, recordDeletion, restoreWithLedger, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { streamNotebookExport } from "../src/account-export";
+import { expect,test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { startCloud } from "../src/server";
+import { verifyStorageUsage } from "../src/storage-usage";
+import { jwt,origin,owner,peer,relayFixture } from "./hosted-fixture";
+import { directory,feed,libraryId,seed } from "./relay-fixture";
+import { digest,identity,save,tag } from "./pack-fixture";
 
-const library = "80".repeat(16), main = "00".repeat(16), draft = "ff".repeat(16);
-const digest = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-// The relay checks framing and ciphertext integrity. Only clients can validate the tag.
-const packet = (n: number) => Buffer.concat([Buffer.of(1), Buffer.alloc(64, n)]);
+const root="/api/encrypted/v3/"+directory;
+const headers=(user=owner)=>({authorization:"Bearer "+jwt(user),origin});
+const envelope=(box:string,slot="r")=>JSON.stringify([box.repeat(160),{recovery:slot.repeat(80)}]);
 
-test("a marked encrypted preview continues a branch written with text IDs and empty page tables", () => {
-  const store = new CloudStore();
-  const db = store["db"];
-  try {
-    db.exec("DROP TABLE encrypted_revisions; CREATE TABLE pages (id TEXT)");
-    db.exec(`CREATE TABLE encrypted_revisions (
-      user_id TEXT, library TEXT, seq INTEGER, branch TEXT, parent TEXT, id TEXT, bytes BLOB,
-      PRIMARY KEY (user_id, library, seq), UNIQUE (user_id, library, id))`);
-    const id = digest(packet(1));
-    db.run("INSERT INTO encrypted_revisions VALUES ('u', ?, 1, ?, 'new', ?, ?)", [library, main, id, packet(1)]);
-    const log = EncryptedRevisions.open(db);
-    expect(() => new SyncWindow(db, log, undefined, { WEFT_FREE_SYNC_WINDOW_ACCOUNTS: "u" }, true))
-      .toThrow("Free sync requires BLOB revision IDs");
-    const next = { library, branch: main, parent: id, id: digest(packet(2)), bytes: packet(2) };
-    expect(log.append("u", next, () => null)).toEqual({ id: next.id, head: next.id });
-    expect(log.since("u", library, [id])).toEqual([{ id: next.id, branch: main, parent: id }]);
-    expect([...log.export("u")].map(row => row.id)).toEqual([id, next.id]);
-    expect(log.syncedSizes("u", [library])).toEqual([2 * (packet(1).length + REVISION_OVERHEAD)]);
-    expect(EncryptedRevisions.backupDigest(db)?.required).toBe(false);
-    db.run("UPDATE encrypted_revisions SET library=?", [Buffer.from(library, "hex")]);
-    expect(() => EncryptedRevisions.backupDigest(db)).toThrow("Invalid encrypted revision storage");
-  } finally {
-    db.close();
-  }
+test("signed enrollment is atomic and idempotent, including two competing first browsers", async () => {
+  await using f=await relayFixture();
+  const route=f.base+"/api/account/library";
+  const post=(data:unknown,auth:Record<string,string>=headers())=>fetch(route,{method:"POST",headers:auth,body:JSON.stringify(data)});
+  const first=save(identity(),directory,1);
+  const setup={generation:0,root:directory,anchor:first.commitment,save:first,before:null,envelope:envelope("A")};
+  expect(await (await post(null)).json()).toMatchObject({existing:false,generation:0,import:false});
+  expect((await post({...setup,envelope:"{}"})).status).toBe(400);
+  expect((await post(setup,{...headers(),origin:"https://other.invalid"})).status).toBe(403);
+  expect((await post(setup,{"x-api-key":(await f.cloud.store.mintApiKey(owner,"client")).key})).status).toBe(401);
+  const conflict=save(identity(),directory,1);
+  const inputs=[setup,{...setup,save:conflict,anchor:conflict.commitment,envelope:envelope("B")}];
+  const replies=await Promise.all(inputs.map(body=>post(body)));
+  expect(replies.map(r=>r.status).sort()).toEqual([200,409]);
+  const accepted=inputs[replies.findIndex(r=>r.ok)]!;
+  const before=digest(accepted.envelope);
+  expect(await (await post(accepted)).json()).toMatchObject({tag:before,generation:0,root:directory});
+  expect((await f.db.sql`SELECT n FROM pack_runs WHERE user_id=${owner}`)[0].n).toBe(1);
+  expect(await (await post(null,headers(peer))).json()).toMatchObject({existing:false});
+  const rewrap={anchor:accepted.anchor,generation:0,root:directory,before,
+    envelope:envelope(accepted.envelope===setup.envelope?"A":"B","c")};
+  expect((await post({...rewrap,anchor:"aa".repeat(32)})).status).toBe(409);
+  expect((await post(rewrap)).status).toBe(200);
+  expect((await post(accepted)).status).toBe(409);
+  expect((await post({...rewrap,rotate:true})).status).toBe(409);
 });
 
-test("an encrypted database meters and fences revisions without a plaintext library", () => {
-  const dir = mkdtempSync(join(tmpdir(), "weft-sealed-"));
-  const file = join(dir, "live.db");
-  let store = new CloudStore(file);
-  try {
-    const bytes = packet(1);
-    const save = { library, branch: library, parent: "new", id: digest(bytes), bytes };
-    store.encrypted.append("u", save, () => null);
-    const token = store.mintDeviceToken("u", "tablet");
-    store.close();
-    store = new CloudStore(file);
-    const db = store["db"];
-    expect(db.query("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('pages','documents','page_ops','files','page_snapshots','document_retention')").all()).toEqual([]);
-    expect(store.usageTotal("u")).toBe(bytes.length + REVISION_OVERHEAD);
-    expect(store.userForDeviceToken(token)).toBe("u");
-    db.run("CREATE TABLE extra(user_id)");
-    expect(() => store.stageAccountPurge("u")).toThrow("review account purge");
-    expect(store.encrypted.read("u", library, save.id)?.bytes).toEqual(bytes);
-    db.run("DROP TABLE extra");
-    store.stageAccountPurge("u");
-    expect(store.usageTotal("u")).toBe(0);
-    expect(store.userForDeviceToken(token)).toBeNull();
-    expect(() => store.encrypted.append("u", save, () => null)).toThrow("fenced");
-  } finally {
-    store.close();
-    rmSync(dir, { recursive: true, force: true });
+test("rotation atomically changes the directory, private catalogue, object generation and active public access", async () => {
+  await using f=await relayFixture();
+  const store=f.cloud.store;
+  const post=(path:string,data:unknown,auth:Record<string,string>=headers())=>fetch(f.base+path,{method:"POST",headers:auth,body:JSON.stringify(data)});
+  const access=(data:unknown)=>post("/api/account/library",data);
+  const dirWriter=identity(),catWriter=identity();
+  const marker=save(dirWriter,directory,1);
+  const profile=envelope("A");
+  expect((await access({root:directory,generation:0,before:null,anchor:marker.commitment,envelope:profile,save:marker})).status).toBe(200);
+  const old=await seed(store,owner,libraryId,save(catWriter,libraryId,1));
+  const removed=await store.mintDeviceToken(owner,"removed");
+  const [device]=await store.list(owner,"device");
+  const stale=await store.mintDeviceToken(owner,"stale");
+  const api=await store.mintApiKey(owner,"client");
+  const publicStream="c1".repeat(16), dormant="c2".repeat(16);
+  const guest="weft_share_"+randomBytes(32).toString("hex");
+  expect((await post("/api/shares",{stream:publicStream,tokenHash:digest(guest),role:"edit"})).status).toBe(200);
+  const guestHeaders={authorization:"Bearer "+guest};
+  const guestRead=()=>fetch(f.base+"/api/shares/access",{headers:guestHeaders});
+  expect((await guestRead()).status).toBe(200);
+  const guestSave=save(identity(),publicStream,1,1);
+  const stage=async (path:string) => {
+    const data=randomBytes(257),id=digest(data);
+    expect((await fetch(f.base+path+"/objects/"+id,{method:"PUT",headers:headers(),body:data})).status).toBe(200);
+    return id;
+  };
+  const rootId=await stage(root), catId=await stage(feed);
+  const rotated=save(dirWriter,directory,2,1,[rootId]);
+  const catalogue=save(catWriter,libraryId,2,1,[catId]);
+  const expected=[
+    {stream:directory,tag:tag(directory,[marker])},
+    {stream:libraryId,tag:tag(libraryId,[old])},
+    {stream:publicStream,tag:tag(publicStream,[])},
+    {stream:dormant,tag:tag(dormant,[])},
+  ];
+  const input={generation:0,rotate:true,root:directory,before:digest(profile),anchor:rotated.commitment,
+    envelope:envelope("B"),save:rotated,revokeDevice:device!.id,expected,additional:[{stream:libraryId,save:catalogue}]};
+  expect((await post("/api/encrypted/v3/"+publicStream+"/append",{saves:[guestSave]},guestHeaders)).status).toBe(200);
+  expect((await access(input)).status).toBe(409);
+  expected[2]!.tag=tag(publicStream,[guestSave]);
+  const initial=await seed(store,owner,dormant);
+  expect((await access(input)).status).toBe(409);
+  expected[3]!.tag=tag(dormant,[initial]);
+  await f.db.sql`INSERT INTO sync_window(user_id,library,root,anchor,opened,used,state)
+    VALUES (${owner},${dormant},${directory},${initial.commitment},0,0,'tablet')`;
+  expect((await access(input)).status).toBe(409);
+  expect(await (await access(null)).json()).toMatchObject({envelope:profile,generation:0});
+  await f.db.sql`UPDATE sync_window SET state='online' WHERE user_id=${owner} AND library=${dormant}`;
+  expect((await access({...input,expected:expected.slice(1)})).status).toBe(409);
+  expect((await access({...input,additional:[...input.additional,...input.additional]})).status).toBe(400);
+  const wrong=save(dirWriter,directory,2,1,["a1".repeat(32)]);
+  expect((await access({...input,save:wrong,anchor:wrong.commitment})).status).toBe(409);
+  expect((await guestRead()).status).toBe(200);
+  expect((await store.lookup("device",removed))?.userId).toBe(owner);
+  expect((await f.db.sql`SELECT 1 FROM pack_objects WHERE generation=0 AND expires_at IS NOT NULL`).length).toBe(2);
+  expect(await (await access(null)).json()).toMatchObject({envelope:profile,generation:0});
+  for (let i=0;i<2;i++) expect(await (await access(input)).json()).toMatchObject({envelope:input.envelope,generation:1});
+  expect((await f.db.sql`SELECT 1 FROM pack_objects WHERE generation=1 AND expires_at IS NULL`).length).toBe(2);
+  expect((await guestRead()).status).toBe(401);
+  for (const auth of [{"x-device-token":stale},{"x-api-key":api.key}]) {
+    const response=await fetch(f.base+root+"/inventory",{headers:auth});
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({error:"reconnect-required",generation:1});
   }
+  expect((await fetch(f.base+root+"/inventory",{headers:{"x-device-token":removed}})).status).toBe(401);
+  const fresh=await store.mintDeviceToken(owner,"new");
+  const result=await fetch(f.base+feed+"/inventory",{headers:{"x-device-token":fresh}});
+  expect(await result.json()).toMatchObject({generation:1,tag:tag(libraryId,[old,catalogue])});
+  expect((await access({...input,revokeDevice:undefined})).status).toBe(409);
 });
 
-test("compacted backups preserve forks, check the last packet and replay deletions", () => {
-  const dir = mkdtempSync(join(tmpdir(), "weft-history-"));
-  const store = new CloudStore(join(dir, "live.db"));
-  try {
-    const ledger = join(dir, "ledger"), deployment = crypto.randomUUID();
-    provisionLedger(ledger, deployment);
-    store["db"].run("INSERT INTO config VALUES (?,?)", [RESTORE_LEDGER_KEY, deployment]);
-    const log = store.encrypted;
-    const a = digest(packet(1)), b = digest(packet(2)), c = digest(packet(3));
-    for (const user of ["owner", "retired"]) {
-      for (const [n, parent, branch] of [[1, "new", library], [2, a, library], [3, a, draft]] as const) {
-        const bytes = packet(n), id = digest(bytes);
-        expect(log.append(user, { library, branch, parent, id, bytes }, () => null)).toEqual({ id, head: id });
-      }
-    }
-    const archive = store.backup(join(dir, "backups"));
-    const finalDir = join(dir, "restored"), minimumGeneration = recordDeletion(ledger, deployment, "retired");
-    const restore = () => restoreWithLedger({ archive, finalDir, ledger, deployment, minimumGeneration });
-    const db = new Database(join(archive, "weft.db"));
-    try {
-      db.run("UPDATE encrypted_revisions SET bytes=? WHERE seq=3", [packet(4)]);
-      expect(restore).toThrow("integrity check");
-      db.run("UPDATE encrypted_revisions SET bytes=?,parent='new' WHERE seq=3", [packet(3)]);
-      expect(restore).toThrow("Invalid encrypted revision history");
-      db.run("DELETE FROM encrypted_revisions WHERE seq=3");
-      expect(restore).toThrow("differs from the backup");
-    } finally { db.close(); }
-    rmSync(join(archive, "encrypted.sha256"));
-    expect(restore).toThrow("differs from the backup");
-    const good = store.backup(join(dir, "backups"));
-    const restored = new CloudStore(restoreWithLedger({ archive: good, finalDir, ledger, deployment, minimumGeneration }));
-    try {
-      expect([...restored.encrypted.export("owner")].map(row => row.id)).toEqual([a, b, c]);
-      expect([...restored.encrypted.export("retired")]).toEqual([]);
-    } finally { restored.close(); }
-  } finally {
-    store.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
+test("conditional directory checks protect staged objects, commits, independent idle tags and exact owners", async () => {
+  await using f=await relayFixture();
+  const dir=await seed(f.cloud.store,owner,directory);
+  const token=await f.cloud.store.mintDeviceToken(owner,"test");
+  const auth={"x-device-token":token};
+  const stamp=directory+"/"+tag(directory,[dir]);
+  const object=randomBytes(500);
+  const id=digest(object);
+  const url=f.base+feed+"/objects/"+id;
+  const put=(head:string)=>fetch(url,{method:"PUT",headers:{...auth,"x-weft-directory":head},body:object});
+  const first=save(identity(),libraryId,1,0,[id]);
+  const append=(head:string)=>fetch(f.base+feed+"/append",{method:"POST",headers:{...auth,"x-weft-directory":head},
+    body:JSON.stringify({saves:[first]})});
+  expect((await put("invalid")).status).toBe(409);
+  expect((await put(stamp)).status).toBe(200);
+  const changed=await seed(f.cloud.store,owner,directory);
+  expect((await append(stamp)).status).toBe(409);
+  expect((await f.db.sql`SELECT 1 FROM pack_objects WHERE expires_at IS NOT NULL`).length).toBe(1);
+  const latest=directory+"/"+tag(directory,[dir,changed]);
+  expect((await append(latest)).status).toBe(200);
+  expect(await (await fetch(url,{headers:auth})).bytes()).toEqual(new Uint8Array(object));
+  expect((await fetch(url,{headers:headers(peer)})).status).toBe(404);
+  const childTag=tag(libraryId,[first]);
+  const changes=(input:unknown,credentials:Record<string,string>=auth)=>fetch(f.base+"/api/encrypted/v3/changes",
+    {method:"POST",headers:credentials,body:JSON.stringify(input)});
+  expect(await (await changes([[directory,stamp.split("/")[1]],[libraryId,childTag]])).json()).toEqual([directory]);
+  expect(await (await changes([[directory,latest.split("/")[1]],[libraryId,childTag]])).json()).toEqual([]);
+  expect((await changes([[libraryId,null],[libraryId,childTag]])).status).toBe(400);
+  expect(await (await changes([[libraryId,childTag]],headers(peer))).json()).toEqual([libraryId]);
+  expect((await fetch(f.base+"/api/encrypted/commit",{method:"POST",headers:auth})).status).toBe(426);
 });
 
-test("one encrypted history survives forks, offline catch-up, retries, export and account deletion", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "weft-revisions-"));
-  const db = join(dir, "relay.sqlite");
-  const start = () => startCloud({ port: 0, db, testLocal: true });
-  let server = start();
-  const keys = new Map(["owner", "group", "other"].map(user => [user, server.store.mintApiKey(user, "writer").key]));
-  const request = (path = "", user = "owner", body?: Buffer, parent?: string) =>
-    server.fetch(new Request("http://localhost/api/encrypted/" + library + path, {
-      method: body ? "PUT" : "GET",
-      headers: { authorization: "Bearer " + keys.get(user), ...(parent && { "x-base-revision": parent }) },
-      ...(body && { body: new Uint8Array(body) }),
+test("tablet-only reports and covers bind the owner, directory, generation and inventory without renewing opens", async () => {
+  await using f=await relayFixture();
+  const store=f.cloud.store;
+  const token=await store.mintDeviceToken(owner,"physical");
+  const auth={"x-device-token":token};
+  const api={"x-api-key":(await store.mintApiKey(owner,"client")).key};
+  const dir=await seed(store,owner,directory);
+  const book=await seed(store,owner);
+  await seed(store,peer,directory);
+  await seed(store,peer);
+  const before=await store.usageTotal(owner);
+  const rootTag=tag(directory,[dir]), tip=tag(libraryId,[book]);
+  const get=(path:string,credentials:Record<string,string>)=>fetch(f.base+path,{headers:credentials});
+  const put=(path:string,body:Uint8Array,credentials:Record<string,string>)=>fetch(f.base+path,{
+    method:"PUT",headers:{"x-weft-generation":"0",...credentials},body});
+  const report=Buffer.alloc(50,1);
+  expect((await put(root+"/status",report,api)).status).toBe(403);
+  expect((await put(root+"/status",report,auth)).status).toBe(204);
+  expect((await get(root+"/status",auth)).status).toBe(403);
+  expect((await get(root+"/status",api)).status).toBe(403);
+  expect((await get(root+"/status",{authorization:headers().authorization})).status).toBe(200);
+  expect((await get(root+"/status",{...headers(),origin:"https://other.invalid"})).status).toBe(403);
+  expect((await get(root+"/status",{authorization:"Bearer "+jwt(owner,"https://other.invalid")})).status).toBe(403);
+  expect(await (await get(root+"/status",headers())).json()).toMatchObject([{sealed:report.toString("hex")}]);
+  expect(await (await get(root+"/status",headers(peer))).json()).toEqual([]);
+  const cover=Buffer.alloc(1000,2);
+  const path=feed+"/cover";
+  const scope={"x-weft-directory":directory+"/"+rootTag,"x-base-revision":tip};
+  const lists=(op:string,credentials:Record<string,string>)=>fetch(f.base+root+"/"+op,
+    {method:"POST",headers:credentials,body:JSON.stringify([libraryId])});
+  expect((await lists("missing-covers",api)).status).toBe(403);
+  expect(await (await lists("missing-covers",auth)).json()).toEqual([libraryId]);
+  expect((await put(path,cover,{...scope,...api})).status).toBe(403);
+  expect((await put(path,cover,{...scope,...auth,"x-base-revision":rootTag})).status).toBe(409);
+  expect((await put(path,cover,{...scope,...auth,"x-weft-generation":"1"})).status).toBe(409);
+  expect((await put(path,cover,{...scope,...auth})).status).toBe(204);
+  expect(await (await lists("missing-covers",auth)).json()).toEqual([]);
+  expect((await put(path,cover,{...scope,...auth,"if-none-match":"*"})).status).toBe(412);
+  const response=await get(path,api);
+  expect(response.headers.get("x-base-revision")).toBe(tip);
+  const etag=response.headers.get("etag")!;
+  expect(await response.bytes()).toEqual(new Uint8Array(cover));
+  expect((await get(path,{...auth,"if-none-match":etag})).status).toBe(204);
+  expect((await get(path,headers(peer))).status).toBe(404);
+  expect(await store.usageTotal(owner)).toBe(before);
+  expect((await f.db.sql`SELECT 1 FROM sync_window`).length).toBe(0);
+  await f.db.sql`UPDATE encrypted_covers SET bytes='bad'::bytea WHERE user_id=${owner}`;
+  expect((await get(path,auth)).status).toBe(404);
+  expect(await (await lists("missing-covers",auth)).json()).toEqual([libraryId]);
+});
+
+test("agreement reports from browsers, tablets and API clients stay inside one library and never change its history", async () => {
+  await using f=await relayFixture();
+  const store=f.cloud.store;
+  const root=await seed(store,owner);
+  const peerRoot=await seed(store,peer);
+  const before=await store.usageTotal(owner);
+  const endpoint=f.base+feed+"/agreement";
+  const tip=tag(libraryId,[root]);
+  const post=(auth:Record<string,string>,writer:string,stamp=tip)=>fetch(endpoint,{
+    method:"POST",headers:auth,
+    body:JSON.stringify({writer:writer.repeat(64),generation:0,tag:stamp,sealed:"11".repeat(50)}),
+  });
+  const bearer={authorization:headers().authorization};
+  const tablet={"x-device-token":await store.mintDeviceToken(owner,"tablet")};
+  const api={"x-api-key":(await store.mintApiKey(owner,"client")).key};
+  expect((await post({...bearer,origin:"https://wrong.invalid"},"1")).status).toBe(403);
+  expect(await (await post(bearer,"1")).json()).toEqual({peers:[]});
+  expect((await (await post(tablet,"2")).json()).peers).toHaveLength(1);
+  expect((await (await post(api,"3")).json()).peers).toHaveLength(2);
+  expect((await post(headers(peer),"4")).status).toBe(409);
+  expect(await (await post(headers(peer),"4",tag(libraryId,[peerRoot]))).json()).toEqual({peers:[]});
+  expect((await (await fetch(f.base+feed+"/inventory",{headers:bearer})).json()).tag).toBe(tip);
+  expect(await store.usageTotal(owner)).toBe(before);
+  await store.stageAccountPurge(owner);
+  expect(await f.db.sql`SELECT 1 FROM pack_agreements WHERE user_id=${owner}`).toHaveLength(0);
+});
+
+test("two listeners sustain overlapping grants, retries and isolated reads for forty active accounts", async () => {
+  await using f=await relayFixture(false,true,{WEFT_CAPACITY_BYTES:"1000000000"});
+  const other=await startCloud({port:0,testLocal:true,db:f.db.url});
+  try {
+    const urls=[f.base+feed,"http://127.0.0.1:"+other.port+feed] as const;
+    const writer=identity();
+    // Even the writer, scope and sequence numbers coincide across owners.
+    // Interleave ordinary credential lookups and reserved transactions on
+    // both listeners. Each account must still see only its own ciphertext.
+    const clients=await Promise.all(Array.from({length:40},async (_,i)=>{
+      const key=await f.cloud.store.mintApiKey("test-owner-"+i,"sync");
+      return {headers:{"x-api-key":key.key},saves:Array.from({length:24},(_,n)=>
+        save(writer,libraryId,n+1,0,[],Buffer.from(i+"."+n)))};
     }));
-  const pull = (have: string[], query = "", user = "owner") =>
-    server.fetch(new Request("http://localhost/api/encrypted/" + library + query, {
-      method: "POST", headers: { authorization: "Bearer " + keys.get(user) }, body: JSON.stringify(have),
+    const outcomes=await Promise.allSettled(clients.map(async ({headers,saves})=>{
+      const request=async (url:string,path:string,value?:unknown)=>{
+        const response=await fetch(url+path,{headers,...(value!==undefined && {method:"POST",body:JSON.stringify(value)})});
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      const pieces=[0,1,2].map(offset=>({saves:saves.filter((_,i)=>i%3===offset)}));
+      await Promise.all(urls.flatMap(url=>pieces.map(piece=>request(url,"/append",piece))));
+      const inventory=await request(urls[0],"/inventory");
+      expect(inventory.tag).toBe(tag(libraryId,saves));
+      const read=await request(urls[1],"/read",{want:inventory.have});
+      expect(read.saves).toEqual(saves);
     }));
-  const put = (n: number, parent: string, branch = library) =>
-    request("/" + digest(packet(n)) + "?branch=" + branch, "owner", packet(n), parent);
-  const [a, b, c, d] = [1, 2, 3, 4].map(i => digest(packet(i))) as [string, string, string, string];
-  try {
-    const token = server.store.mintDeviceToken("owner", "tablet");
-    const tablet = (path: string, credential = token) => server.fetch(new Request("http://localhost" + path, {
-      headers: { "x-device-token": credential },
-    }));
-    const feed = "/api/encrypted/" + library;
-    const script = server.store.mintApiKey("owner", "script");
-    const api = (path: string, credential = script.key) => server.fetch(new Request("http://localhost" + path, {
-      headers: { "x-api-key": credential },
-    }));
-    const legacy = "chd_" + "0".repeat(32);
-    expect((await api(feed, "chk_" + "0".repeat(64))).status).toBe(401);
-    expect((await tablet(feed, legacy)).status).toBe(401);
-    for (const path of ["/api/documents", "/ws"]) {
-      expect((await api(path)).status).toBe(404);
-      expect((await tablet(path)).status).toBe(404);
-    }
-    expect((await tablet("/api/keys")).status).toBe(401);
-    expect((await tablet(feed)).status).toBe(200);
-    expect((await put(1, "new", draft)).status).toBe(409);
-    expect((await put(1, b)).status).toBe(409);
-    for (const invalid of [Buffer.of(1), Buffer.alloc(65, 2)]) {
-      expect((await request("/" + digest(invalid) + "?branch=" + library, "owner", invalid, "new")).status).toBe(400);
-    }
-    expect((await request("/" + b + "?branch=" + library, "owner", packet(1), "new")).status).toBe(400);
-    const commit = (rows: unknown[]) => server.fetch(new Request("http://localhost/api/encrypted/commit", {
-      method: "POST", headers: { authorization: "Bearer " + keys.get("group") }, body: JSON.stringify(rows),
-    }));
-    const row = (scope: string, n: number, parent: string) =>
-      [scope, scope, parent, digest(packet(n)), packet(n).toString("base64")];
-    const group = [[library, library, "new", a, ""], row(draft, 2, "new"), row(library, 3, a)];
-    const stage = (user: string) => request("/" + a + "?stage=1", user, packet(1), "new");
-    expect((await stage("other")).status).toBe(200);
-    expect((await commit(group)).status).toBe(409);
-    expect((await stage("group")).status).toBe(200);
-    expect((await request("/" + a, "group")).status).toBe(404);
-    const usage = () => server.store.usageTotal("group");
-    const conflict = await commit([...group, row(library, 4, a)]);
-    expect(conflict.status).toBe(409);
-    expect(conflict.headers.get("access-control-allow-origin")).toBe("*");
-    expect(conflict.headers.get("cache-control")).toBe("private, no-store");
-    expect((await commit([...group, [draft, draft, b, d, packet(1).toString("base64")]])).status).toBe(400);
-    expect(usage()).toBe(0);
-    const headroom = server.store.hasDatabaseHeadroom;
-    server.store.hasDatabaseHeadroom = (bytes = 0) => bytes < 1000;
-    try {
-      expect((await commit(group)).status).toBe(507);
-      expect(usage()).toBe(0);
-    } finally { server.store.hasDatabaseHeadroom = headroom; }
-    server.store.setUserQuota("group", 1000);
-    expect((await commit(group)).status).toBe(507);
-    expect(usage()).toBe(0);
-    expect([...server.store.encrypted.export("group")]).toEqual([]);
-    server.store.setUserQuota("group", null);
-    expect(await (await commit(group)).json()).toEqual([a, b, c]);
-    const charged = usage();
-    const sizes = [main, library, draft];
-    expect(await (await pull(sizes, "?sizes=1", "group")).json()).toEqual([null, 2 * charged / 3, charged / 3]);
-    expect(await (await pull(sizes, "?sizes=1", "other")).json()).toEqual([null, null, null]);
-    expect((await pull([draft, draft], "?sizes=1", "group")).status).toBe(400);
-    server.store.setUserQuota("group", charged);
-    // A retry may repeat the staging request after a committed response was lost.
-    expect((await stage("group")).status).toBe(200);
-    expect((await commit([[library, draft, "new", a, ""]])).status).toBe(409);
-    expect((await commit([[library, library, b, a, ""]])).status).toBe(409);
-    expect(await (await commit(group)).json()).toEqual([a, b, c]);
-    expect(usage()).toBe(charged);
-    expect((await put(1, "new")).status).toBe(200);
-    expect((await put(2, a)).status).toBe(200);
-    expect((await put(3, a)).status).toBe(409);
-    expect((await put(3, "new", draft)).status).toBe(409);
-    expect((await put(3, a, draft)).status).toBe(200);
-    expect((await put(2, a, draft)).status).toBe(409);
-    expect((await put(2, b)).status).toBe(409);
-    const probe = (have: unknown, credential = token) =>
-      server.fetch(new Request("http://localhost/api/encrypted/changes", {
-        method: "POST", headers: { "x-device-token": credential }, body: JSON.stringify(have),
-      }));
-    const current = [library, [c, b]];
-    expect(await (await probe([current, [draft, []]])).json()).toEqual([]);
-    for (const tips of [[b], [a, c], [b, c, d], [b, b]]) {
-      expect(await (await probe([[library, tips], [draft, []]])).json()).toEqual([library]);
-    }
-    expect(await (await probe([[library, []]], server.store.mintDeviceToken("other", "tablet"))).json()).toEqual([]);
-    expect((await probe([current], legacy)).status).toBe(401);
-    for (const invalid of [[], [current, current], [[library, [123]]], [[library, {}]], Array(513).fill(current)]) {
-      expect((await probe(invalid)).status).toBe(400);
-    }
-    expect(await (await pull([a])).json()).toEqual([
-      { id: b, parent: a, branch: library }, { id: c, parent: a, branch: draft },
-    ]);
-    expect(await (await pull([a], "?inline=2")).json()).toEqual([
-      { id: b, parent: a, branch: library }, { id: c, parent: a, branch: draft, packet: packet(3).toString("base64") },
-    ]);
-    expect(await (await pull([a, c])).json()).toEqual([{ id: b, parent: a, branch: library }]);
-    expect(await (await pull([b])).json()).toEqual([{ id: c, parent: a, branch: draft }]);
-    expect((await pull([a, b])).status).toBe(409);
-    expect((await pull([d])).status).toBe(409);
-    expect((await pull([c], "", "other")).status).toBe(409);
-    expect((await pull(["bad"])).status).toBe(400);
-    expect((await request("?after=" + c)).status).toBe(409);
-    expect((await request("/" + a, "other")).status).toBe(404);
-    expect(await (await request("", "other")).json()).toEqual([]);
-    const used = server.store.usageTotal("owner");
-    expect(used).toBeGreaterThan(packet(1).length * 3);
-    server.store.setUserQuota("owner", used);
-    server.stop();
-    server.store.close();
-    server = start();
-    expect((await tablet(feed)).status).toBe(200);
-    expect((await api(feed)).status).toBe(200);
-    expect(server.store.revokeApiKey("owner", script.id)).toBe(true);
-    expect((await api(feed)).status).toBe(401);
-    const device = server.store.listDeviceTokens("owner").find(d => d.preview.startsWith("che_"))!;
-    expect(device.preview).toBe(token.slice(0, 12) + "…" + token.slice(-4));
-    expect(server.store.revokeDeviceToken("owner", device.id)).toBe(true);
-    expect((await probe([current])).status).toBe(401);
-    expect((await tablet(feed)).status).toBe(401);
-    expect((await put(4, b)).status).toBe(507);
-    expect(await (await put(1, "new")).json()).toEqual({ id: a, head: b });
-    expect(await (await pull([c, b])).json()).toEqual([]);
-    expect(Buffer.from(await (await request("/" + a)).arrayBuffer())).toEqual(packet(1));
-    expect(server.store.usageTotal("owner")).toBe(used);
-    server.store.setUserQuota("owner", null);
-    const competing = await Promise.all([put(4, b), put(5, b)]);
-    expect(competing.map(r => r.status).sort()).toEqual([200, 409]);
-    const full = Buffer.alloc(4096, 1), large = Buffer.alloc(4097, 1);
-    const insert = (bytes: Buffer, parent: string) =>
-      request("/" + digest(bytes) + "?branch=" + draft, "owner", bytes, parent);
-    expect((await insert(full, c)).status).toBe(200);
-    expect((await insert(large, digest(full))).status).toBe(200);
-    const inline = async (query: string) => (await (await pull([b, c], query)).json() as {packet?: string}[]).map(r => r.packet);
-    expect(await inline("?inline=2")).toEqual([undefined, undefined, undefined]);
-    expect(await inline("?inline=2&batch=1")).toEqual([undefined, full.toString("base64"), undefined]);
-    const total = server.store.usageTotal("owner");
-    server.stop();
-    server.store.close();
-    server = start();
-    expect((await request()).status).toBe(200);
-    expect(server.store.usageTotal("owner")).toBe(total);
-    const archive = Buffer.from(await new Response(streamNotebookExport(server.store, "owner", () => {})).arrayBuffer());
-    expect(archive.includes(packet(3))).toBe(true);
-    expect(archive.includes(Buffer.from(c))).toBe(true);
-    server.store.stageAccountPurge("owner");
-    expect(server.store.encrypted.since("owner", library, [])).toEqual([]);
-    expect((await put(4, "new")).status).toBe(401);
-  } finally {
-    server.stop();
-    server.store.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("one long writer chain commits together without relaxing limits for mixed batches", () => {
-  const store = new CloudStore();
-  try {
-    const log = store.encrypted, accept = () => null;
-    let parent = "new";
-    const rows = Array.from({ length: 129 }, (_, i) => {
-      const bytes = packet(i), id = digest(bytes);
-      expect(log.stage("u", library, id, bytes, accept)).toEqual({ id });
-      const row = [library, library, parent, id, ""];
-      parent = id;
-      return row;
-    });
-    const mixed = rows.slice(0, 13);
-    mixed[12] = [library, main, ...mixed[12]!.slice(2)];
-    expect(log.commit("u", mixed, accept)).toMatchObject({ status: 400 });
-    const refuse = () => new Response(null, { status: 507 });
-    expect(() => log.commit("u", rows, refuse)).toThrow();
-    expect(log.sequence("u", library)).toBe(0);
-    const ids = rows.map(row => row[3]);
-    expect(log.commit("u", rows, accept)).toEqual(ids);
-    expect(log.commit("u", rows, refuse)).toEqual(ids);
-    expect(log.sequence("u", library)).toBe(rows.length);
-  } finally {
-    store.close();
-  }
-});
-
-test("a key change includes dormant branches and switches every notebook together", () => {
-  const store = new CloudStore();
-  const db = store["db"];
-  try {
-    const log = store.encrypted;
-    const accept = () => null;
-    const row = (scope: string, branch: string, parent: string, bytes: Buffer) =>
-      [scope, branch, parent, digest(bytes), bytes.toString("base64")];
-    const root = digest(packet(1)), fork = digest(packet(2));
-    const initial = [library, main].map(s => row(s, s, "new", packet(1)));
-    const late = row(main, draft, root, packet(2));
-    log.commit("u", [...initial, late], accept);
-    const marker = Buffer.alloc(64, 2);
-    const update = [library, main].map(s => [...row(s, s, root, marker), [root]]);
-    const rotate = () => log.commit("u", update, accept, true);
-    expect(rotate).toThrow();
-    expect(log.since("u", library, [root])).toEqual([]);
-    update[1]![5] = [root, fork];
-    expect(rotate()).toEqual([digest(marker), digest(marker)]);
-    expect(rotate()).toEqual([digest(marker), digest(marker)]);
-    const stale = { root: library, anchor: root, before: null,
-      envelope: JSON.stringify(["x".repeat(160), { recovery: "a".repeat(80) }]) };
-    expect(() => log.enroll("u", stale)).toThrow();
-    expect(log.commit("u", [late], accept)).toEqual([fork]);
-    for (const branch of [draft, library]) {
-      expect(() => log.commit("u", [row(main, branch, branch === draft ? fork : root, packet(3))], accept)).toThrow();
-    }
-    const edit = Buffer.from(marker);
-    edit[50] = 7;
-    expect(log.commit("u", [row(main, draft, fork, edit)], accept)).toEqual([digest(edit)]);
-    const later = row(library, library, digest(marker), edit);
-    log.commit("u", [later], accept);
-    expect(rotate()).toEqual([digest(marker), digest(marker)]);
-    expect(() => log.commit("u", [[...later, [digest(marker)]]], accept, true)).toThrow();
-    update[1]![5] = [root];
-    expect(rotate).toThrow();
-    expect(EncryptedRevisions.backupDigest(db)?.required).toBe(true);
-  } finally {
-    db.close();
-  }
-});
-
-test("a library and its encrypted sign-in methods commit, restore and disappear together", () => {
-  const store = new CloudStore();
-  const log = store.encrypted;
-  const root = digest(packet(1));
-  const row = [library, library, "new", root, packet(1).toString("base64")];
-  const box = (c: string) => JSON.stringify([c.repeat(160), { recovery: "a".repeat(80) }]);
-  const first = { root: library, anchor: root, before: null, envelope: box("x") };
-  const commit = (access: typeof first, full = false) => log.commit("u", [row],
-    () => full ? new Response(null, { status: 507 }) : null, false, undefined, access);
-  try {
-    for (const slots of [{ password: "a".repeat(80) }, { recovery: "a".repeat(80), salt: "b".repeat(22) + "==" }])
-      expect(() => commit({ ...first, envelope: JSON.stringify(["x".repeat(160), slots]) })).toThrow();
-    expect(() => commit(first, true)).toThrow();
-    expect(log.access("u")).toEqual({ existing: false });
-    expect(commit(first)).toEqual([root]);
-    expect(commit(first)).toEqual([root]);
-    const before = log.access("u").tag;
-    const checksum = log.digest().checksum;
-    expect(() => commit({ ...first, envelope: box("y") })).toThrow();
-    log.enroll("u", { ...first, before, envelope: box("z") });
-    expect(log.digest().checksum).not.toBe(checksum);
-    expect(() => log.enroll("u", { ...first, before })).toThrow();
-    expect(log.access("u").envelope).toBe(box("z"));
-    expect(log.access("other").existing).toBe(false);
-    store.stageAccountPurge("u");
-    expect(log.access("u").existing).toBe(false);
-    expect(() => commit(first)).toThrow();
-  } finally { store.close(); }
-});
-
-test("child writes require the supplied directory to stay current through staging and commit", async () => {
-  const server = startCloud({ port: 0, testLocal: true });
-  try {
-    const log = server.store.encrypted, token = server.store.mintDeviceToken("u", "tablet");
-    const send = (path: string, body: Uint8Array | string, directory: string) =>
-      server.fetch(new Request("http://localhost/api/encrypted/" + path, {
-        method: path === "commit" ? "POST" : "PUT", body,
-        headers: { "x-device-token": token, "x-base-revision": "new", "x-weft-directory": directory },
-      }));
-    const a = digest(packet(1)), b = digest(packet(2)), id = digest(packet(3));
-    const old = library + "/" + a, fresh = library + "/" + b;
-    const put = (directory: string, stage = false) =>
-      send(main + "/" + id + (stage ? "?stage" : "?branch=" + main), packet(3), directory);
-    const commit = (directory: string) => send("commit", JSON.stringify([[main, main, "new", id, ""]]), directory);
-    log.append("u", { library, branch: library, parent: "new", id: a, bytes: packet(1) }, () => null);
-    for (const guard of ["", library, old + "/extra", draft + "/" + a, fresh]) expect((await put(guard)).status).toBe(409);
-    expect((await put(old, true)).status).toBe(200);
-    log.append("u", { library, branch: library, parent: a, id: b, bytes: packet(2) }, () => null);
-    expect((await put(old, true)).status).toBe(409);
-    expect((await put(old)).status).toBe(409);
-    expect((await commit(old)).status).toBe(409);
-    expect(log.sequence("u", main)).toBe(0);
-    expect((await commit(fresh)).status).toBe(200);
-    expect((await put(fresh)).status).toBe(200);
-    log.append("u", { library, branch: draft, parent: b, id, bytes: packet(3) }, () => null);
-    expect((await commit(fresh)).status).toBe(409);
-    expect(log.sequence("u", main)).toBe(1);
-  } finally { server.stop(); server.store.close(); }
-});
-
-test("encrypted covers follow the live key, never a branch, renewal or usage charge", async () => {
-  const server = startCloud({ port: 0, testLocal: true });
-  const { store } = server, log = store.encrypted;
-  try {
-    const tablet = { "x-device-token": store.mintDeviceToken("u", "tablet") };
-    const client = { "x-api-key": store.mintApiKey("u", "client").key };
-    const a = digest(packet(1)), b = digest(packet(2)), directory = library + "/" + a;
-    const url = "http://localhost/api/encrypted/" + main + "/cover";
-    const put = (body = packet(3), tip = b, root = directory, auth: Record<string, string> = tablet) =>
-      server.fetch(new Request(url, { method: "PUT", body,
-        headers: { ...auth, "x-base-revision": tip, "x-weft-directory": root } }));
-    const get = (headers: Record<string, string> = client) => server.fetch(new Request(url, { headers }));
-    const append = (scope: string, n: number, parent = "new") =>
-      log.append("u", { library: scope, branch: scope, id: digest(packet(n)), bytes: packet(n), parent }, () => null);
-    append(library, 1);
-    append(main, 2);
-    const used = store.usageTotal("u");
-    expect((await put(packet(3), b, directory, client)).status).toBe(403);
-    expect((await put(packet(3), a)).status).toBe(409);
-    expect((await put(packet(3), b, library + "/" + b)).status).toBe(409);
-    const missing = async () => (await server.fetch(new Request("http://localhost/api/encrypted/" + library + "?missing-covers", {
-      method: "POST", headers: tablet, body: JSON.stringify([main]),
-    }))).json();
-    const repair = { ...tablet, "if-none-match": "*" };
-    expect(await missing()).toEqual([main]);
-    expect((await put(packet(3), b, directory, repair)).status).toBe(204);
-    expect(await missing()).toEqual([]);
-    expect((await put(packet(4), b, directory, repair)).status).toBe(412);
-    const cover = await get();
-    expect(new Uint8Array(await cover.arrayBuffer())).toEqual(packet(3));
-    const etag = '"' + digest(packet(3)) + '"';
-    expect(cover.headers.get("etag")).toBe(etag);
-    store["db"].run("UPDATE encrypted_covers SET bytes=zeroblob(length(bytes))");
-    expect((await put(packet(3), b, directory, repair)).status).toBe(204);
-    expect((await put(packet(3), b, directory, repair)).status).toBe(412);
-    store["db"].run("UPDATE encrypted_covers SET bytes=zeroblob(length(bytes))");
-    expect((await get()).status).toBe(404);
-    expect(await missing()).toEqual([main]);
-    expect((await put(packet(3), b, directory, repair)).status).toBe(204);
-    store["db"].run("UPDATE encrypted_covers SET bytes=zeroblob(length(bytes))");
-    expect((await put()).status).toBe(204);
-    expect(new Uint8Array(await (await get()).arrayBuffer())).toEqual(packet(3));
-    const cached = { ...client, "if-none-match": etag };
-    expect((await get(cached)).status).toBe(204);
-    expect((await get({ "x-api-key": store.mintApiKey("other", "reader").key })).status).toBe(404);
-    expect(store.usageTotal("u")).toBe(used);
-    store.setUserQuota("u", used);
-    expect((await put()).status).toBe(204);
-    expect((await put(packet(4))).status).toBe(507);
-    store["db"].run("UPDATE encrypted_covers SET bytes=zeroblob(length(bytes))");
-    expect((await put(packet(3), b, directory, repair)).status).toBe(507);
-    store.setUserQuota("u", used + 10000);
-    expect((await put(packet(3), b, directory, repair)).status).toBe(204);
-    append(main, 5, b);
-    const c = digest(packet(5));
-    expect((await put()).status).toBe(409);
-    expect((await get(cached)).status).toBe(204);
-    expect((await put(packet(4), c)).status).toBe(204);
-    expect((await get(cached)).status).toBe(200);
-    const db = store["db"];
-    db.run(`INSERT INTO sync_window (user_id,library,root,anchor,used,opened,state,device)
-      VALUES ('u',?,?,?,1,1,'returning',?)`, [Buffer.from(main, "hex"), library, b, store.deviceId(tablet["x-device-token"])!]);
-    expect((await get(tablet)).status).toBe(423);
-    expect(log.syncedSizes("u", [main])).toEqual([null]);
-    expect((await put(packet(4), c)).status).toBe(423);
-    expect((await put(packet(4), c, directory, repair)).status).toBe(423);
-    db.run("UPDATE sync_window SET state='online'");
-    const marker = Buffer.alloc(64, 2), next = digest(marker);
-    const rotate = () => log.commit("u", [[main, main, c, next, marker.toString("base64"), [c]]], () => null, true);
-    rotate();
-    expect((await get()).status).toBe(404);
-    expect((await put(packet(4), next)).status).toBe(409);
-    const refreshed = Buffer.from(marker);
-    refreshed[50] = 3;
-    expect((await put(refreshed, next)).status).toBe(204);
-    rotate();
-    expect((await get()).status).toBe(200);
-    store.stageAccountPurge("u");
-    expect(db.query("SELECT 1 FROM encrypted_covers").get()).toBeNull();
-  } finally { server.stop(); server.store.close(); }
-});
+    for (const result of outcomes) if (result.status==="rejected") throw result.reason;
+    expect((await f.db.sql`SELECT sum(n)::int AS n FROM pack_runs WHERE prior=0`)[0].n).toBe(40*24);
+    await verifyStorageUsage(f.db.sql);
+  } finally { await other.stop(); }
+},120_000);

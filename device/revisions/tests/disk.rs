@@ -1,250 +1,584 @@
 #![cfg(unix)]
-use std::fs;
-use weft_revisions::{Action::*, Changes, Journal, Vault};
+use std::{
+    fs,
+    io::{self, Write},
+    os::unix::fs::{symlink, MetadataExt},
+    path::Path,
+};
+use tempfile::tempdir;
+use weft_revisions::{ink, log::Batch, Journal, Provenance, Vault};
 
-#[test]
-fn offline_undo_follows_the_tablet_save_even_after_a_peer_edits() {
-    let dir = tempfile::tempdir().unwrap();
-    let open = |k| Journal::open(dir.path(), Vault::new(&[1; 16], &[k; 32]).unwrap());
-    let mut log = open(2).unwrap();
-    assert!(open(2).is_err());
-    let live = "01".repeat(16);
-    let tablet = "02".repeat(16);
-    let save = |log: &mut Journal, branch: &str, parent: &str, action, key: &str, value: &[u8]| {
-        let mut changes = Changes::new();
-        log.add_change(&mut changes, parent, key.into(), Some(value.to_vec()))
-            .unwrap();
-        let sealed = log
-            .history()
-            .prepare(branch.into(), parent.into(), action, String::new(), changes)
-            .unwrap();
-        let id = Vault::id(&sealed);
-        log.append(&id, &sealed).unwrap();
-        id
-    };
-    let root = save(&mut log, &live, "new", Edit, "p/ink", b"blank");
-    let stroke = save(&mut log, &tablet, &root, Fork, "p/ink", b"private stroke");
-    let peer = save(&mut log, &live, &root, Edit, "p/ink", b"peer");
-    let undo = save(&mut log, &tablet, &stroke, Edit, "p/ink", b"blank");
-    let first = save(&mut log, &tablet, &undo, Edit, "p/photo", b"image");
-    let second = save(&mut log, &tablet, &first, Edit, "p/photo", b"replacement");
-    let packet = log.packet(&second).unwrap();
-    log.append(&second, &packet).unwrap();
-    assert_eq!(log.ids().len(), 6);
-    let fresh = tempfile::tempdir().unwrap();
-    let mut other = Journal::open(fresh.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
-    assert!(other.append(&second, &packet).is_err());
-    assert_eq!(other.ids().len(), 0);
-    drop(log);
-    fs::write(dir.path().join(".pending-crash"), b"partial").unwrap();
-    assert!(open(3).is_err());
-    let log = open(2).unwrap();
-    for (id, bytes) in [
-        (&stroke, "private stroke"),
-        (&peer, "peer"),
-        (&undo, "blank"),
-    ] {
-        assert_eq!(log.read(id, "p/ink").unwrap().unwrap(), bytes.as_bytes());
-    }
-    assert_eq!(log.read(&first, "p/photo").unwrap().unwrap(), b"image");
-    assert_eq!(
-        log.read(&second, "p/photo").unwrap().unwrap(),
-        b"replacement"
-    );
-    for id in log.ids() {
-        let sealed = log.packet(id).unwrap();
-        assert!(!sealed.windows(14).any(|s| s == b"private stroke"));
-        other.append(id, &sealed).unwrap();
-    }
-    assert_eq!(other.history().head(&tablet), Some(second));
-    drop(log);
-    let file = dir.path().join(format!("{:016x}.{stroke}", 1));
-    fs::remove_file(&file).unwrap();
-    assert!(open(2).is_err());
-    fs::write(file, b"damage").unwrap();
-    assert!(open(2).is_err());
+const SCOPE: &str = "01010101010101010101010101010101";
+const EDITOR: &str = "02020202020202020202020202020202";
+const STOCK: &str = "03030303030303030303030303030303";
+const PAGE: &str = "00000000-0000-4000-8000-000000000001";
+const OTHER: &str = "00000000-0000-4000-8000-000000000002";
+
+fn open(dir: &Path) -> io::Result<Journal> {
+    Journal::open(dir, Vault::new(&[1; 16], &[2; 32]).unwrap())
+}
+
+fn save(log: &mut Journal, key: &str, bytes: &[u8]) -> io::Result<String> {
+    let mut edit = Batch::default();
+    edit.put(key.into(), log.read("", key)?, Some(bytes.to_vec()))
+        .unwrap();
+    log.publish("edit", edit)
+}
+
+fn receive(log: &mut Journal, source: &Journal, id: &str) -> io::Result<()> {
+    let (packet, objects) = source.package(id)?;
+    log.receive(&packet, &objects)
 }
 
 #[test]
-fn an_uncertain_install_never_replaces_a_packet_or_advances_the_head() {
-    let dir = tempfile::tempdir().unwrap();
-    let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
-    let mut log = open();
-    let branch = "12".repeat(16);
-    let mut changes = Changes::new();
-    log.add_change(&mut changes, "new", "a".into(), Some(vec![1]))
-        .unwrap();
-    let bytes = log
-        .history()
-        .prepare(branch.clone(), "new".into(), Edit, String::new(), changes)
-        .unwrap();
-    let id = Vault::id(&bytes);
-    let path = dir.path().join(format!("{:016x}.{id}", 0));
-    fs::write(&path, b"existing").unwrap();
-    assert!(log.append(&id, &bytes).is_err());
-    assert_eq!(fs::read(&path).unwrap(), b"existing");
-    fs::remove_file(&path).unwrap();
-    assert!(log.append(&id, &bytes).is_err());
-    assert!(log.history().head(&branch).is_none());
-    drop(log);
-    open().append(&id, &bytes).unwrap();
-    assert_eq!(open().history().head(&branch), Some(id));
+fn holes_are_not_receipts_and_order_does_not_affect_replay() -> io::Result<()> {
+    let home = tempdir()?;
+    let other = tempdir()?;
+    let mut a = open(home.path())?;
+    let mut b = open(other.path())?;
+    let first = save(&mut a, "api/a", b"one")?;
+    let second = save(&mut a, "api/b", b"two")?;
+    let third = save(&mut a, "api/c", b"three")?;
+    receive(&mut b, &a, &third)?;
+    receive(&mut b, &a, &first)?;
+    assert_eq!(b.inventory().have[0].ranges, [(1, 1), (3, 3)]);
+    assert!(b.confirm(&a.inventory()).is_err());
+    let sparse = b.inventory();
+    a.confirm(&sparse)?;
+    assert!(a.is_confirmed(&first));
+    assert!(!a.is_confirmed(&second));
+    // The third save is present, but its full observed state isn't yet.
+    assert!(!a.is_confirmed(&third));
+    receive(&mut b, &a, &second)?;
+    let before = b.progress();
+    receive(&mut b, &a, &second)?;
+    assert_eq!(b.progress(), before);
+    assert_eq!(a.inventory().tag, b.inventory().tag);
+    let mut forged = b.inventory();
+    forged.tag = Vault::id(b"not the same commitments");
+    assert!(a.confirm(&forged).is_err());
+    a.confirm(&b.inventory())?;
+    assert!(a.confirm(&sparse).is_err());
+    drop(a);
+    let a = open(home.path())?;
+    assert!(a.fully_confirmed() && a.is_confirmed(&third));
+    assert_eq!(a.log().state_hash(), b.log().state_hash());
+    Ok(())
 }
 
 #[test]
-fn interrupted_delivery_keeps_its_original_target_even_after_the_relay_advances() {
-    let dir = tempfile::tempdir().unwrap();
-    let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
-    let live = "01".repeat(16);
-    let writer = "02".repeat(16);
-    let mut log = open();
-    let mut save = |branch: &str, parent: &str, action, value: Option<u8>| {
-        let mut changes = Changes::new();
-        if let Some(n) = value {
-            log.add_change(&mut changes, parent, "p/ink".into(), Some(vec![n]))
-                .unwrap();
+fn restart_reuses_the_writer_but_restoring_a_copy_does_not() -> io::Result<()> {
+    let dir = tempdir()?;
+    let copy = tempdir()?;
+    let mut log = open(dir.path())?;
+    assert!(open(dir.path()).is_err());
+    let first = save(&mut log, "api/text", b"private text never sent to relay")?;
+    let writer = log.save(&first)?.writer;
+    drop(log);
+    for entry in fs::read_dir(dir.path())? {
+        let entry = entry?;
+        let raw = fs::read(entry.path())?;
+        assert!(!raw.windows(12).any(|b| b == b"private text"));
+        assert_eq!(entry.metadata()?.mode() & 0o077, 0);
+        fs::copy(entry.path(), copy.path().join(entry.file_name()))?;
+    }
+    let mut a = open(dir.path())?;
+    let second = save(&mut a, "api/text", b"second")?;
+    assert_eq!(a.save(&second)?.writer, writer);
+    assert_eq!(a.save(&second)?.seq, 2);
+    let mut b = open(copy.path())?;
+    let separate = save(&mut b, "api/other", b"separate")?;
+    assert_ne!(b.save(&separate)?.writer, writer);
+    assert_eq!(b.save(&separate)?.seq, 1);
+    receive(&mut b, &a, &second)?;
+    receive(&mut a, &b, &separate)?;
+    assert_eq!(a.inventory().tag, b.inventory().tag);
+    Ok(())
+}
+
+#[test]
+fn a_copied_journal_can_reopen_with_its_prior_profile_after_failed_setup() -> io::Result<()> {
+    let first = "02".repeat(32);
+    let rotated = format!("{first}.{}{}", "03".repeat(32), "04".repeat(32));
+    for prior in [first.as_str(), rotated.as_str()] {
+        let dir = tempdir()?;
+        let copy = tempdir()?;
+        let vault = Vault::from_hex(SCOPE, prior).unwrap();
+        let mut source = Journal::open(dir.path(), vault.clone())?;
+        let id = save(&mut source, "api/text", b"offline")?;
+        let writer = source.save(&id)?.writer;
+        drop(source);
+        for entry in fs::read_dir(dir.path())? {
+            let entry = entry?;
+            fs::copy(entry.path(), copy.path().join(entry.file_name()))?;
         }
-        let bytes = log
-            .history()
-            .prepare(branch.into(), parent.into(), action, String::new(), changes)
-            .unwrap();
-        let id = Vault::id(&bytes);
-        log.append(&id, &bytes).unwrap();
-        id
-    };
-    let root = save(&live, "new", Edit, Some(1));
-    let fork = save(&writer, &root, Fork, None);
-    let target = save(&live, &root, Edit, Some(2));
-    let delivery = log.delivery(&writer, false).unwrap().unwrap();
-    log.stage_delivery(&delivery).unwrap();
-    let competing = log.delivery(&writer, false).unwrap().unwrap();
-    assert!(log.cancel_delivery(&competing).is_err());
-    assert!(log.finish_delivery(&competing, || Ok(())).is_err());
-    log.cancel_delivery(&delivery).unwrap();
-    assert_eq!(log.history().head(&writer).unwrap(), fork);
-    log.stage_delivery(&delivery).unwrap();
-    assert!(log
-        .capture(&writer, [Ok(("p/ink".into(), vec![9]))], || Ok(()))
+        let proposed = format!("{prior}.{}{}", "05".repeat(32), "06".repeat(32));
+        let candidate = Journal::open(copy.path(), Vault::from_hex(SCOPE, &proposed).unwrap())?;
+        assert!(candidate.awaiting_key());
+        drop(candidate);
+        if prior == rotated {
+            assert!(open(copy.path()).is_err());
+        }
+        let mut restored = Journal::open(copy.path(), vault)?;
+        assert!(!restored.awaiting_key());
+        assert!(restored.verify_entry(&id, "api/text", b"offline")?);
+        let next = save(&mut restored, "api/text", b"continued")?;
+        assert_ne!(restored.save(&next)?.writer, writer);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_append_or_replaced_file_never_advances_the_boundary() -> io::Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path();
+    let data = path.join("saves.v3");
+    let state = path.join("journal.v3");
+    let mut j = open(path)?;
+    let first = save(&mut j, "api/file", b"kept")?;
+    drop(j);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&data)?
+        .write_all(b"uncommitted")?;
+    let mut j = open(path)?;
+    assert_eq!(j.ids().len(), 1);
+    let before = fs::read(&state)?;
+    fs::write(&state, b"replacement")?;
+    assert!(save(&mut j, "api/file", b"never visible").is_err());
+    assert!(j.read("", "api/file").is_err());
+    assert_eq!(fs::read(&state)?, b"replacement");
+    drop(j);
+    fs::write(state, before)?;
+    let mut j = open(path)?;
+    assert_eq!(j.read("", "api/file")?, Some(b"kept".to_vec()));
+    let newer = save(&mut j, "api/file", b"retry")?;
+    assert_eq!(j.save(&newer)?.seq, 2);
+    let mut bytes = fs::read(&data)?;
+    bytes[5] ^= 1;
+    fs::write(&data, &bytes)?;
+    assert!(j.save(&first).is_err());
+    assert!(j.read(&first, "api/file").is_err());
+    drop(j);
+    assert!(open(path).is_err());
+    fs::remove_file(&data)?;
+    assert!(open(path).is_err());
+    symlink(path.join("journal.v3"), data)?;
+    assert!(open(path).is_err());
+    Ok(())
+}
+
+#[test]
+fn verify_even_no_ops_and_preserve_the_exact_first_physical_copy() -> io::Result<()> {
+    let dir = tempdir()?;
+    let mut j = open(dir.path())?;
+    let raw = br#"{ "visibleName": "Private", "parent": "" }"#;
+    let key = format!("{PAGE}/ink");
+    let page = ink::empty_page(PAGE).unwrap();
+    j.capture(
+        SCOPE,
+        [
+            Ok(("metadata".into(), raw.to_vec())),
+            Ok((key.clone(), page.clone())),
+        ],
+        || Ok(()),
+    )?;
+    drop(j);
+    let mut j = open(dir.path())?;
+    j.attach(EDITOR, Provenance::Editor, None)?;
+    assert_eq!(j.originating_writer(), Some(EDITOR));
+    assert!(j.attach(STOCK, Provenance::Stock, None).is_err());
+    let before = j.head(EDITOR).unwrap();
+    assert!(j.verify_entry(&before, "metadata", raw)?);
+    assert!(j.verify_entry(&before, &key, &page)?);
+    let progress = j.progress();
+    assert!(j
+        .capture(EDITOR, [Ok(("metadata".into(), raw.to_vec()))], || Err(
+            io::Error::other("stale")
+        ))
         .is_err());
-    let mut changes = Changes::new();
-    log.add_change(&mut changes, &target, "p/ink".into(), Some(vec![3]))
-        .unwrap();
-    let newer = log
-        .history()
-        .prepare(live, target.clone(), Edit, String::new(), changes)
-        .unwrap();
-    log.append(&Vault::id(&newer), &newer).unwrap();
+    assert!(j
+        .capture(
+            EDITOR,
+            [Ok(("metadata".into(), b"changed".to_vec()))],
+            || Err(io::Error::other("stale"))
+        )
+        .is_err());
+    assert_eq!(j.progress(), progress);
+    let normalized = br#"{"parent":"","visibleName":"Private"}"#;
+    j.capture(
+        EDITOR,
+        [Ok(("metadata".into(), normalized.to_vec()))],
+        || Ok(()),
+    )?;
+    assert_eq!(j.ids().len(), 1);
+    assert!(j.verify_entry(&j.head(EDITOR).unwrap(), "metadata", normalized)?);
+    Ok(())
+}
+
+#[test]
+fn interrupted_install_preserves_its_target_while_later_changes_arrive() -> io::Result<()> {
+    let dir = tempdir()?;
+    let mut log = open(dir.path())?;
+    let root = save(&mut log, "api/file", b"one")?;
+    log.attach(EDITOR, Provenance::Editor, Some(&root))?;
+    let target = save(&mut log, "api/file", b"two")?;
+    assert!(log.delivery(EDITOR, false)?.is_none());
+    log.confirm(&log.inventory())?;
+    let d = log.delivery(EDITOR, false)?.unwrap();
+    assert!(log.is_confirmed(&target));
+    log.stage_delivery(&d)?;
+    assert!(log
+        .capture(EDITOR, [Ok(("api/file".into(), vec![9]))], || Ok(()))
+        .is_err());
+    save(&mut log, "api/file", b"three")?;
+    log.confirm(&log.inventory())?;
     drop(log);
-    let mut log = open();
-    let resumed = log.delivery(&writer, true).unwrap().unwrap();
-    assert_eq!(resumed.parent, fork);
-    assert_eq!(resumed.source, target);
-    assert_eq!(resumed.keys, ["p/ink"]);
+    let mut log = open(dir.path())?;
+    let resumed = log.delivery(EDITOR, true)?.unwrap();
+    assert_eq!(resumed.keys, ["api/file"]);
+    assert!(log.verify_entry(&resumed.source, "api/file", b"two")?);
     assert!(!resumed.committed);
     assert!(log
-        .finish_delivery(&resumed, || Err(std::io::Error::other("stop")))
+        .finish_delivery(&resumed, || Err(io::Error::other("cleanup failed")))
         .is_err());
     drop(log);
-    let mut log = open();
-    let cleanup = log.delivery(&writer, true).unwrap().unwrap();
+    let mut log = open(dir.path())?;
+    let cleanup = log.delivery(EDITOR, true)?.unwrap();
     assert!(cleanup.committed);
-    assert_eq!(cleanup.source, target);
     assert!(log.cancel_delivery(&cleanup).is_err());
-    log.finish_delivery(&cleanup, || Ok(())).unwrap();
-    drop(log);
-    let log = open();
-    assert!(log.delivery(&writer, true).unwrap().is_none());
-    let tip = log.history().head(&writer).unwrap();
-    assert_eq!(log.read(&tip, "p/ink").unwrap(), Some(vec![2]));
-    assert_eq!(
-        log.delivery(&writer, false).unwrap().unwrap().source,
-        Vault::id(&newer)
-    );
+    log.finish_delivery(&cleanup, || Ok(()))?;
+    assert!(log.delivery(EDITOR, true)?.is_none());
+    assert!(log.verify_entry(&log.head(EDITOR).unwrap(), "api/file", b"two")?);
+    let next = log.delivery(EDITOR, false)?.unwrap();
+    assert!(log.verify_entry(&next.source, "api/file", b"three")?);
+    assert_eq!(log.ids().len(), 3);
+    Ok(())
 }
 
 #[test]
-fn one_checkpoint_serves_a_lineage_without_crossing_branches() {
-    let dir = tempfile::tempdir().unwrap();
-    let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
-    let mut log = open();
-    let mut tip = "new".to_owned();
-    let mut ids = Vec::new();
-    for n in 1..=33u8 {
-        let (branch, action) = if n == 32 { ("02", Fork) } else { ("01", Edit) };
-        let mut changes = Changes::new();
-        log.add_change(&mut changes, &tip, "p/ink".into(), Some(vec![n; 512]))
-            .unwrap();
-        let packet = log
-            .history()
-            .prepare(
-                branch.repeat(16),
-                tip.clone(),
-                action,
-                String::new(),
-                changes,
-            )
-            .unwrap();
-        let id = Vault::id(&packet);
-        log.append(&id, &packet).unwrap();
-        if n != 32 {
-            tip = id.clone();
-        }
-        ids.push(id);
-    }
-    let read = |log: &Journal, n: usize| {
-        assert_eq!(
-            log.read(&ids[n - 1], "p/ink").unwrap().unwrap(),
-            [n as u8; 512]
-        )
-    };
-    read(&log, 32);
-    let cache = dir.path().join(format!(".pending-cache-{}-0", ids[0]));
-    let bytes = fs::read(&cache).unwrap();
-    assert!(!bytes.windows(16).any(|w| w == [32; 16]));
-    let mut reader = log.history().reader(&ids[31], "p/ink").unwrap();
-    reader.resume(log.history(), &bytes);
-    assert!(reader.next_id().is_none());
-    let original = log.packet(&ids[31]).unwrap();
+fn a_pending_native_page_does_not_hold_unrelated_pages() -> io::Result<()> {
+    let dir = tempdir()?;
+    let mut log = open(dir.path())?;
+    let opaque = format!("{PAGE}/ink");
+    let known = format!("{OTHER}/ink");
+    let first = save(&mut log, "document", b"unrelated")?;
+    log.attach(EDITOR, Provenance::Editor, Some(&first))?;
+    let future = b"reMarkable .lines file, version=9    ";
+    save(&mut log, &opaque, future)?;
+    save(&mut log, &known, &ink::empty_page(OTHER).unwrap())?;
+    log.confirm(&log.inventory())?;
+    let d = log.delivery(EDITOR, false)?.unwrap();
+    assert!(log.pending_keys().contains(&opaque));
+    assert_eq!(d.keys, std::slice::from_ref(&known));
+    log.stage_delivery(&d)?;
+    log.finish_delivery(&d, || Ok(()))?;
     drop(log);
-    let log = open();
-    read(&log, 33);
-    read(&log, 32);
-    fs::write(&cache, &bytes[..12]).unwrap();
-    read(&log, 32);
-    fs::remove_file(&cache).unwrap();
-    fs::create_dir(&cache).unwrap();
-    read(&log, 16);
-    // One pack, the loose tip and one checkpoint.
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    let log = open(dir.path())?;
+    let local = log.head(EDITOR).unwrap();
+    assert!(log.read(&local, &known)?.is_some());
+    assert!(log.read(&local, &opaque)?.is_none());
+    assert!(log.verify_entry("", &opaque, future)?);
+    assert!(log.delivery(EDITOR, false)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn copy_views_never_claim_an_uninstalled_peer_edit() -> io::Result<()> {
+    let dir = tempdir()?;
+    let mut log = open(dir.path())?;
+    let root = save(&mut log, "api/common", b"common")?;
+    log.attach(EDITOR, Provenance::Editor, Some(&root))?;
+    log.attach(STOCK, Provenance::Stock, Some(&root))?;
+    let remote = save(&mut log, "api/peer", b"peer")?;
+    log.capture(
+        EDITOR,
+        [Ok(("api/local".into(), b"offline".to_vec()))],
+        || Ok(()),
+    )?;
+    let local = log.latest_save("api/local").unwrap();
+    log.capture(STOCK, [Ok(("api/stock".into(), b"cloud".to_vec()))], || {
+        Ok(())
+    })?;
+    let stock = log.latest_save("api/stock").unwrap();
+    for tip in [
+        local.clone(),
+        stock.clone(),
+        log.head(EDITOR).unwrap(),
+        log.head(STOCK).unwrap(),
+    ] {
+        assert!(log.read(&tip, "api/peer")?.is_none());
+    }
+    assert!(!log.live_range(SCOPE, &remote, &local));
+    assert!(log.read(&stock, "api/local")?.is_none());
+    assert!(log.unpublished(EDITOR) && log.unpublished(STOCK));
+    log.confirm(&log.inventory())?;
+    assert!(!log.unpublished(EDITOR) && !log.unpublished(STOCK));
+    assert!(
+        log.verify_entry("", "api/local", b"offline")?
+            && log.verify_entry("", "api/stock", b"cloud")?
+    );
+    Ok(())
+}
+
+// Synthetic cfc14857 journal under the test key. Two regular saves and a
+// tablet copy with an outstanding install. Keep authentic v2 ciphertext
+// here so this test needs neither the old writer nor network access.
+#[test]
+fn import_and_finish_an_offline_v2_install_without_touching_originals() -> io::Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let dir = tempdir()?;
+    let originals = [
+        (".pending-delivery-02020202020202020202020202020202", "AW7kT8KWS5HiMnE8CoeYBRGnxmBKhCEsNke6Q3uAaFBbj5giOMhaNTBEWAf8s++/5lrOza4DTDCKybSHIKJ9Z8Dc5ukHcnjefJYH9uvpS7d+XrxPIcZ8Yjfn9TfAGqzjSD2VP671O85Cc58/Ge5gVOKCzjZiKWjh5rhuO7Qhtd6xvFxP7X+O26HAzi6ZEk5eNaZov1lRk8vLvY3G871fFtiPsD7SHKNAx46KEip94vAvsOSSzLp5sR/ENVZQKvbXq5KJn6aYAcMxZCv2jXA="),
+        ("0000000000000000.62fb0a2f69e9f378ea3ebed6e1f871f085c8e10a56b7621580b14a7d095874b0", "AQL4Yrfc/G8eq0AFkIR2ZO69YObEYV+w6TrBGPRsZrY1rqi2y0W9gSloCD/5/RX3JNU6KDYfKPkkmx3FmMa5jMesD6YGprQOCaSpDvIqyty9yjic/dl6gtknvW8I3mWlc4rclPpvzpOIILEZdKGd48Y9uBzem7B2B221k71ftbukCVv6jbaKRA=="),
+        ("0000000000000001.864ecaff3cbfe7971a0d3ca982c6796fa8b51eef23ab5fc804e9abf4ef1b1a00", "AcpIxbUJuqGsniu55OgWCEECyTYzKe91MORvkXNVnArPTw7Xhkin43+hPMC3nUuCYjwE+icS898ehnUBRwa8iXS2zRS4YGttSjC/2YlYmc7C1GuY6ekLnId123sUgulTUrpVuzGhURdreuctGK0Hbk9Q1H7R0xFhAdaGaZbggYC+K46bm4C2DqN+fmIakQ=="),
+        ("0000000000000002.50facd14461395bb0222259f784842f8293fc29d28f02ab7ae87145bdc0fafdf", "ATqv/qZuq2gi1863HO2L1GpW7hcsHoBxArEPXcn03WmXQ1bpSY30ILpXml3pIUkvoMSDmymn/DdYVfx2TZYpMVppsCpd0eq2brZ02zkc4sPg/eVDQZNQpvRQhhm+CWgZaQ5DHzHFlkigyNUFLX0MPD/HVbw2+k3KmIrLWvEvgG26DUwBEuzIWClmXwGOVanoIoW6+HY5pFKtY1yQbfOUw4rkF/MkR4FX5rKTsuzARuLXRy42jRUx4tvDjFdI8mXEQg/EkqbfhfxbcOU8NY8vcZ4gX3p+ZbTgUM6y+zfnhhwTP74inR6qCyo="),
+
+    ];
+    for (name, encoded) in originals {
+        fs::write(dir.path().join(name), STANDARD.decode(encoded).unwrap())?;
+    }
+    assert!(Journal::open(dir.path(), Vault::new(&[1; 16], &[3; 32]).unwrap()).is_err());
+    assert!(!dir.path().join("journal.v3").exists());
+    let mut j = open(dir.path())?;
+    let d = j.delivery(EDITOR, true)?.unwrap();
+    assert_eq!(d.keys, ["api/edit"]);
+    let active = j.commitment(&d.source).unwrap();
+    assert_ne!(active, d.source);
+    assert_eq!(j.commitment(active), Some(active));
+    assert!(j.verify_entry(&d.parent, "api/edit", b"original")?);
+    assert!(j.verify_entry(&d.source, "api/edit", b"undelivered")?);
+    j.finish_delivery(&d, || Ok(()))?;
+    let ids = j.log().versions();
+    drop(j);
+    let j = open(dir.path())?;
+    assert_eq!(j.log().versions(), ids);
+    assert!(j.delivery(EDITOR, true)?.is_none());
+    assert!(j.verify_entry(&j.head(EDITOR).unwrap(), "api/edit", b"undelivered")?);
+    for (name, encoded) in originals {
+        assert_eq!(
+            fs::read(dir.path().join(name))?,
+            STANDARD.decode(encoded).unwrap()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn repacking_an_object_never_changes_its_commitment_or_skips_verification() -> io::Result<()> {
+    let dir = tempdir()?;
+    let mut j = open(dir.path())?;
+    let source = (0..131072).map(|i| (i % 197) as u8).collect::<Vec<_>>();
+    let seed = [11; 32];
+    let mut edit = Batch::default();
+    edit.put("pdf".into(), None, Some(source.clone())).unwrap();
+    let first = j
+        .log()
+        .prepare(
+            weft_revisions::log::WriteContext::new(&seed, 1, (0, 0), 1, 0),
+            "edit",
+            edit,
+        )
+        .unwrap();
+    let id = &first.save.commitment;
+    j.receive(&first.save, &first.objects)?;
+    let tag = j.inventory().tag;
+    let next = j
+        .log()
+        .reseal(&seed, 1, &first.save, &first.objects)
+        .unwrap();
+    assert_eq!(&next.save.commitment, id);
+    assert_ne!(first.save.objects, next.save.objects);
+    let mut broken = next.objects.clone();
+    broken.values_mut().next().unwrap()[20] ^= 1;
+    assert!(j.receive(&next.save, &broken).is_err());
+    assert_eq!(j.save(id)?.generation, 0);
+    j.receive(&next.save, &next.objects)?;
+    assert_eq!(j.save(id)?.generation, 1);
+    assert_eq!(j.inventory().tag, tag);
+    assert_eq!(j.ids().len(), 1);
+    drop(j);
+    let j = open(dir.path())?;
+    assert!(j.verify_entry(id, "pdf", &source)?);
+    assert_eq!(j.save(id)?.objects, next.save.objects);
+    assert_eq!(j.ids().len(), 1);
+    let object = dir.path().join(format!("object-{}", next.save.objects[0]));
+    fs::write(&object, b"altered")?;
+    assert!(j.package(id).is_err());
+    drop(j);
+    assert!(open(dir.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_missing_or_changed_source_cannot_erase_original_annotations() -> io::Result<()> {
+    let dir = tempdir()?;
+    let files = tempdir()?;
+    let path = files.path().join("source.pdf");
+    let bytes = b"%PDF-1.5\noriginal";
+    fs::write(&path, bytes)?;
+    let mut j = open(dir.path())?;
+    let input = weft_revisions::source_files("pdf", fs::File::open(&path)?)?;
+    fs::write(&path, b"%PDF-1.6\nchanged size")?;
+    assert!(j.capture(SCOPE, input, || Ok(())).is_err());
+    assert_eq!(j.ids().len(), 0);
+    fs::write(&path, bytes)?;
+    let key = format!("{PAGE}/ink");
+    let ink = ink::empty_page(PAGE).unwrap();
+    j.capture(
+        SCOPE,
+        weft_revisions::source_files("pdf", fs::File::open(&path)?)?
+            .chain([Ok((key.clone(), ink.clone()))]),
+        || Ok(()),
+    )?;
+    j.attach(EDITOR, Provenance::Editor, None)?;
+    let initial = j.initial().unwrap().to_owned();
+    j.attach(STOCK, Provenance::Stock, Some(&initial))?;
+    let replacement = || [Ok(("pdf".into(), b"unrelated".to_vec()))];
+    assert_eq!(
+        j.capture(EDITOR, replacement(), || Ok(()))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        j.capture(STOCK, replacement(), || Ok(()))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        j.capture(EDITOR, replacement(), || Err(
+            io::ErrorKind::Interrupted.into()
+        ))
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::Interrupted
+    );
+    j.capture(EDITOR, std::iter::empty(), || Ok(()))?;
+    assert_eq!(j.ids().len(), 1);
+    let installed = j.head(EDITOR).unwrap();
+    assert!(j.verify_entry(&installed, "pdf", bytes)?);
+    assert!(j.verify_entry(&installed, &key, &ink)?);
+    Ok(())
+}
+
+#[test]
+fn an_offline_page_cannot_overwrite_a_new_page_reusing_its_name() -> io::Result<()> {
+    let dir = tempdir()?;
+    let mut j = open(dir.path())?;
+    let name = format!("{PAGE}/ink");
+    let original = ink::empty_page(PAGE).unwrap();
+    let replacement = ink::empty_page(OTHER).unwrap();
+    let stale = ink::empty_page("00000000-0000-4000-8000-000000000003").unwrap();
+    assert_ne!(replacement, stale);
+    let first = save(&mut j, &name, &original)?;
+    j.attach(EDITOR, Provenance::Editor, Some(&first))?;
+    let mut deletion = Batch::default();
+    deletion.put(name.clone(), Some(original), None).unwrap();
+    j.publish("edit", deletion)?;
+    save(&mut j, &name, &replacement)?;
+    assert!(j.stale_keys(EDITOR).contains(&name));
+    j.capture(
+        EDITOR,
+        [
+            Ok((name.clone(), stale.clone())),
+            Ok(("api/elsewhere".into(), b"new".to_vec())),
+        ],
+        || Ok(()),
+    )?;
+    let local = j.latest_save("api/elsewhere").unwrap();
+    assert_eq!(j.log().changed(&local).unwrap(), ["api/elsewhere"]);
+    assert!(j.verify_entry("", &name, &replacement)?);
+    assert!(j.verify_entry(&j.head(EDITOR).unwrap(), &name, &stale)?);
+    assert!(j.pending_keys().contains(&name));
+    j.confirm(&j.inventory())?;
+    let d = j.delivery(EDITOR, false)?.unwrap();
+    assert!(!d.keys.contains(&name));
+    j.stage_delivery(&d)?;
+    j.finish_delivery(&d, || Ok(()))?;
+    drop(j);
+    let mut j = open(dir.path())?;
+    assert!(j.unpublished(EDITOR));
+    assert!(j.verify_entry(&j.head(EDITOR).unwrap(), &name, &stale)?);
+    j.capture(EDITOR, [Ok((name.clone(), replacement))], || Ok(()))?;
+    assert!(!j.pending_keys().contains(&name));
+    assert_eq!(j.ids().len(), 4);
+    Ok(())
+}
+
+#[test]
+fn conflicting_signed_saves_are_quarantined_and_retire_the_writer() -> io::Result<()> {
+    let home = tempdir()?;
+    let dir = home.path();
+    let mut log = open(dir)?;
+    let first = save(&mut log, "api/text", b"first")?;
+    log.confirm(&log.inventory())?;
     drop(log);
 
-    // Recover a crash between pack installation and loose file cleanup.
-    let loose = dir.path().join(format!("{:016x}.{}", 31, ids[31]));
-    let reopen = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
-    fs::write(&loose, b"damaged").unwrap();
-    assert!(reopen().is_err());
-    assert!(loose.exists());
-    fs::write(&loose, &original).unwrap();
-    let mut log = open();
-    assert!(!loose.exists());
-    log.append(&ids[31], &original).unwrap();
-    for id in &ids {
-        assert_eq!(Vault::id(&log.packet(id).unwrap()), *id);
-    }
-    assert!(log.ids().eq(&ids));
-    read(&log, 32);
-    let pack = fs::read_dir(dir.path())
-        .unwrap()
-        .flatten()
-        .find(|e| e.file_name().to_string_lossy().contains(".+"))
-        .unwrap();
-    // Corrupt only the last packet between replays, preserving framing.
-    let mut bytes = fs::read(pack.path()).unwrap();
-    *bytes.last_mut().unwrap() ^= 1;
-    fs::write(pack.path(), bytes).unwrap();
-    assert!(log.packet(&ids[31]).is_err());
-    assert!(log.read(&ids[31], "p/ink").is_err());
+    // Restore an old backup in place. Even the directory inode is unchanged.
+    let journal = dir.join("journal.v3");
+    let saves = dir.join("saves.v3");
+    let state = fs::read(&journal)?;
+    let data = fs::read(&saves)?;
+    let mut log = open(dir)?;
+    let peer = save(&mut log, "api/text", b"second")?;
+    let (other, objects) = log.package(&peer)?;
     drop(log);
-    fs::write(pack.path(), b"truncated").unwrap();
-    assert!(reopen().is_err());
+    fs::write(journal, state)?;
+    fs::write(saves, data)?;
+    let mut log = open(dir)?;
+    let own = save(&mut log, "api/text", b"another second")?;
+    let local = log.save(&own)?;
+    assert_eq!((&local.writer, local.seq), (&other.writer, other.seq));
+    assert_ne!(local.commitment, other.commitment);
+
+    let evidence = dir.join(format!(".pending-conflict-{}", other.commitment));
+    let mut forged = other.clone();
+    forged.signature = "0".repeat(128);
+    let before = log.progress();
+    assert!(log.receive(&forged, &objects).is_err());
+    assert_eq!(log.progress(), before);
+    assert!(!evidence.exists());
+    assert!(log.is_confirmed(&first));
+    assert!(log.receive(&other, &objects).is_err());
+    assert!(evidence.exists());
+    assert!(!log.is_confirmed(&first));
+    assert!(!log.contains(&peer));
+    assert!(log.matches_entry(&own, "api/text", b"another second"));
+    drop(log);
+
+    let mut log = open(dir)?;
+    let before = log.progress();
+    assert!(log.receive(&other, &objects).is_err());
+    assert_eq!(log.progress(), before);
+    let next = save(&mut log, "api/independent", b"separate")?;
+    let saved = log.save(&next)?;
+    assert_ne!(saved.writer, local.writer);
+    assert_eq!(saved.seq, 1);
+    assert!(log.matches_entry(&own, "api/text", b"another second"));
+    Ok(())
+}
+
+#[test]
+fn source_comparison_checks_length_bytes_and_io_failures() -> io::Result<()> {
+    let dir = tempdir()?;
+    let mut j = open(dir.path())?;
+    let data = vec![42u8; (64 << 10) + 5];
+    let id = save(&mut j, "epub", &data)?;
+    assert!(j.verify_source(&id, "epub", data.as_slice())?);
+    assert!(!j.verify_source(&id, "epub", &data[..data.len() - 1])?);
+    assert!(!j.verify_source(&id, "epub", std::io::repeat(42))?);
+    assert!(!j.verify_source(&id, "pdf", data.as_slice())?);
+    assert!(!j.verify_source(&id, "epub", std::io::repeat(9))?);
+    let mut copy = Vec::new();
+    assert!(j.copy_file(&id, "epub", &mut copy)?);
+    assert_eq!(copy, data);
+    assert_eq!(
+        j.copy_file(&id, "epub", &mut [0u8; 10][..])
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WriteZero
+    );
+    Ok(())
 }

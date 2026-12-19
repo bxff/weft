@@ -1,7 +1,7 @@
 // A script uses ordinary HTTP locally. Only the SDK talks to the relay.
-import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs'
+import { readSecret } from './key-file'
 import { timingSafeEqual } from 'node:crypto'
-import { apiAccess, init, Library, MemoryStorage, readRecoveryFile } from '../client'
+import { apiAccess, init, Library, ScriptSession, readRecoveryFile } from '../client'
 
 const headers = { 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' }
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers })
@@ -129,7 +129,7 @@ export function serve(relay: string, keyFile: string, port = 0) {
 function listen(port: number, authenticate: (token: string) => ReturnType<typeof apiAccess> | undefined) {
     // Keep the directory and at most the last book's encrypted packets
     // between calls. Even a cache hit needs a fresh authenticated pull.
-    let cache = { id: '', token: '', store: new MemoryStorage() }
+    let cache = { token: '', session: new ScriptSession() }
     return Bun.serve({
         hostname: '127.0.0.1', port, maxRequestBodySize: 256 * 1024,
         async fetch(req, server) {
@@ -141,11 +141,13 @@ function listen(port: number, authenticate: (token: string) => ReturnType<typeof
             const open = token && authenticate(token)
             if (!token || !open) return json({ error: 'Use an encrypted API key' }, 401)
             const id = url.pathname.split('/')[3] ?? ''
-            if (token !== cache.token || id === 'new' || id && id !== cache.id) cache = { id, token, store: new MemoryStorage() }
+            if (token !== cache.token) cache = { token, session: new ScriptSession() }
             try {
-                const library = await open(cache.store, req.signal)
-                try { return await handle(req, url, library) }
-                finally { library.close() }
+                return await cache.session.use(id, async store => {
+                    const library = await open(store, req.signal)
+                    try { return await handle(req, url, library) }
+                    finally { library.close() }
+                })
             } catch (error) {
                 const status = (error as { status?: number })?.status
                 if (status === 423) return json({ error: 'Open this item on your tablet to sync it' }, status)
@@ -158,27 +160,6 @@ function listen(port: number, authenticate: (token: string) => ReturnType<typeof
             }
         },
     })
-}
-
-function readSecret(path: string) {
-    const stdin = path === '-'
-    let fd = 0
-    try {
-        fd = stdin ? 0 : openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-        const meta = fstatSync(fd)
-        if (meta.isFile() ? meta.mode & 0o077 : !stdin || process.stdin.isTTY)
-            throw Error()
-        let value = ''
-        const bytes = Buffer.alloc(8192)
-        for (;;) {
-            const n = readSync(fd, bytes)
-            if (!n) return value.replace(/\r?\n$/, '')
-            value += bytes.toString('latin1', 0, n)
-            if (value.length > (8 << 20) + 2) throw Error('Invalid API key')
-        }
-    } catch {
-        throw Error('Use a private API key file or pipe')
-    } finally { if (!stdin && fd) closeSync(fd) }
 }
 
 if (import.meta.main) {

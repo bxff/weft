@@ -1,3 +1,4 @@
+import { directoryId, notebookAppend } from './v3'
 import { readFile } from 'node:fs/promises'
 import { randomFillSync } from 'node:crypto'
 import { expect } from '@playwright/test'
@@ -35,6 +36,7 @@ test('a saved edit survives an offline reload and reaches another browser from t
     const key = await createLibrary(page)
     await createItem(page, 'Offline notebook')
     await openNotebook(page, 'Offline notebook')
+    const directory = directoryId(page)
     await page.evaluate(async () => { await navigator.serviceWorker.ready })
     await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true)
 
@@ -46,7 +48,7 @@ test('a saved edit survives an offline reload and reaches another browser from t
     await expect(page.locator('.tl-shape[data-shape-type=text]')).toContainText('Written offline')
     await button(page, 'Close').click()
     await expect(button(page, 'Offline notebook')).toBeVisible()
-    const upload = page.waitForResponse(r => r.request().method() === 'PUT' && r.ok())
+    const upload = page.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok())
     await context.setOffline(false)
     await upload
     await expect(page.getByText('Edits saved on this device.', { exact: false })).toBeHidden()
@@ -69,6 +71,7 @@ for (const otherBook of ['Open', 'Other']) {
         const key = await createLibrary(page)
         await createItem(page, 'Open')
         await openNotebook(page, 'Open')
+        const directory = directoryId(page)
         const second = await context.newPage()
         await second.goto('/library')
         await expect(button(second, 'Sort documents')).toBeVisible()
@@ -79,7 +82,7 @@ for (const otherBook of ['Open', 'Other']) {
         await expect(second.getByText('Saved in this browser.', { exact: true })).toBeVisible()
         await second.close()
         await page.bringToFront()
-        const upload = page.waitForResponse(r => r.request().method() === 'PUT' && r.ok())
+        const upload = page.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok())
         await context.setOffline(false)
         await upload
 
@@ -167,8 +170,15 @@ test.describe('storage', () => {
         await context.setOffline(true)
         await read('Recent')
         await context.setOffline(false)
-        await page.route('**/*?verify=1', route => route.abort(), { times: 1 })
+        let verified = 0
+        await page.route('**/api/encrypted/v3/*/read', route => {
+            if (route.request().postDataJSON()?.headers && ++verified === 1) return route.abort()
+            return route.continue()
+        })
         await importPdf('Latest')
+        expect(verified).toBeGreaterThan(1)
+        // Leave the browser cache enabled for offline PDF.js worker loads.
+        await page.unroute('**/api/encrypted/v3/*/read')
         await context.setOffline(true)
         await read('Recent')
         await read('Latest')
@@ -183,6 +193,7 @@ test('a cold offline tab can edit on a remembered browser after sign-in expires'
     await createLibrary(page)
     await createItem(page, 'Train')
     await openNotebook(page, 'Train')
+    const directory = directoryId(page)
     await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true)
     await page.close()
     await context.setOffline(true)
@@ -208,7 +219,7 @@ test('a cold offline tab can edit on a remembered browser after sign-in expires'
     await offline.clock.setSystemTime(new Date())
     await offline.close()
     const online = await context.newPage()
-    const upload = online.waitForResponse(r => r.request().method() === 'PUT' && r.ok())
+    const upload = online.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok())
     await login(online)
     await upload
     await openNotebook(online, 'Train')
