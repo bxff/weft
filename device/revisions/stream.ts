@@ -16,7 +16,12 @@ export type StreamKey = { library: string; relay: string; key: string }
 type Units = ReadonlyMap<string, Uint8Array>
 type Tx = { batch: EditSet; native?: Record<string, number>; modified?: number }
 type Input = { from?: string; kind?: string; guard?: Guard }
+export type ReplayProgress = {
+    verified?(stream: string, count: number): void
+    object?(id: string): void
+}
 export type Connection = {
+    replayProgress?: ReplayProgress | undefined
     store: KeyValueStorage
     token: (signal: AbortSignal) => Promise<string>
     signal?: AbortSignal | undefined
@@ -252,6 +257,7 @@ export class Stream {
                 const response = await source.request(source.path + 'objects/' + id, { signal: signal ?? null })
                 value = new Uint8Array(await network(() => response.arrayBuffer(), signal))
                 if (Vault.id(value) !== id) throw Error('Incorrect attachment')
+                if (value.byteLength) this.connection.replayProgress?.object?.(id)
                 // A save and all its objects are cached atomically by receive.
                 // Partial downloads must not displace a working offline book.
                 if (cache === true) await source.cache.cache(id, value).catch(() => {})
@@ -287,6 +293,7 @@ export class Stream {
             await this.cache.receive([save], objects, { repair })
             this.unsaved.delete(save.commitment)
         }
+        if (fresh) this.connection.replayProgress?.verified?.(this.scope, this.log.count())
     }
 
     private async resume(ids: string[], remote: boolean, signal?: AbortSignal) {
@@ -308,6 +315,7 @@ export class Stream {
                 this.sealedSinceCheckpoint = 0
                 if (remote && epoch !== undefined)
                     await this.cache.checkpoint(id, manifest, parts, null, epoch).catch(() => {})
+                this.connection.replayProgress?.verified?.(this.scope, this.checkpoints)
                 return
             } catch {
                 signal?.throwIfAborted()

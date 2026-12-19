@@ -33,7 +33,7 @@
     import { pushState, replaceState } from '$app/navigation'
     import { place } from '$lib/library-link'
     import { reachesRestoreLimit } from '$lib/restore-text'
-    import { openWithDeadline } from '$lib/open-deadline'
+    import { openNotebookWithDeadline, type ReplayProgress } from '$lib/open-deadline'
 
     type Client = typeof import('../../../../../device/revisions/client')
     type Library = Awaited<ReturnType<Client['Library']['recover']>>
@@ -534,7 +534,7 @@
     let visited = false
     let readyPage: NotebookPage | undefined
     function viewed() {
-        if (branch || !canvas || canvas !== readyPage || canvas.preview || !session || excluded || active?.availability ||
+        if (opening || branch || !canvas || canvas !== readyPage || canvas.preview || !session || excluded || active?.availability ||
             document.hidden || pendingLink || !access.current() || visited) return
         const current = session
         visited = true
@@ -678,7 +678,8 @@
         if (opening === attempt) attempt.stop.abort(Error(message))
     }
 
-    async function readPage(requested?: number | string, history?: PageHistory, choice?: string | RemovedPage): Promise<void> {
+    async function readPage(requested?: number | string, history?: PageHistory, choice?: string | RemovedPage,
+        progress?: () => void): Promise<void> {
         const book = session!.book
         const repair = book.editorRepair
         const attempt = opening, sheet = pdf
@@ -697,6 +698,8 @@
         // journal and its assets use the removed page's identity.
         const page = selected?.page ?? order[next]
         if (!page) throw Error('Page link unavailable')
+        // Recursive repair retries do not repeat these milestones.
+        progress?.()
         if (update) await book.adoptEditor(parent, update, repair)
         const saved = version ?? book.editorTip()
         const journal = await book.editorPage(page, version).catch(async cause => {
@@ -708,6 +711,7 @@
         })
         const { source, revision } = journal
         attempt?.signal.throwIfAborted()
+        progress?.()
         const paper = source && source.fileIndex !== null
             ? await sheet.render(source.pdfId!, source.fileIndex, () => book.read(revision, 'pdf'), attempt?.signal ?? access.signal)
             : undefined
@@ -1165,9 +1169,9 @@
             let ready!: () => void
             const painted = new Promise<void>(resolve => { ready = resolve })
             opening = { name: item.metadata.visibleName, signal, ready, stop }
-            const load = async () => {
+            const load = async (progress: () => void, replay: ReplayProgress) => {
                 const open = (source: ReturnType<typeof mode>) =>
-                    library!.open(item.document, item.kind === 'pdf' ? { pdf: source } : source, stop.signal)
+                    library!.open(item.document, item.kind === 'pdf' ? { pdf: source } : source, stop.signal, replay)
                 const local = async () => {
                     const saved = await open('local')
                     if (!page) return saved
@@ -1177,7 +1181,7 @@
                         return saved
                     } catch (cause) { saved.book.close(); throw cause }
                 }
-                const opened = item.trashed ? await library!.previewTrash(item.document, mode(), stop.signal)
+                const opened = item.trashed ? await library!.previewTrash(item.document, mode(), stop.signal, replay)
                     : mode() === 'local' ? await open('local')
                     : await local().catch(() => {
                         signal.throwIfAborted()
@@ -1186,16 +1190,21 @@
                 if (signal.aborted || !access.current()) return opened.book.close()
                 inspecting = !!item.trashed
                 session = opened
+                progress()
                 await openBranch(branchId)
                 signal.throwIfAborted()
-                await readPage(page)
+                if (branchId) progress()
+                await readPage(page, undefined, undefined, progress)
+                progress()
                 await painted
             }
-            try { await openWithDeadline(stop, signal, load) }
+            try { await openNotebookWithDeadline(stop, signal, load) }
             catch (cause) {
                 closeBook()
                 throw cause
             } finally { opening = undefined }
+            // The first paint must also have won the deadline and cancellation race.
+            viewed()
         }, () => mode() === 'local' ? 'Reconnect to open notes that aren’t on this device.'
             : 'Couldn’t open this notebook. Check your connection and the notebook format.', { item, page, branch: branchId })
     }

@@ -1,0 +1,126 @@
+import { afterEach, beforeEach, expect, test, vi } from 'bun:test'
+import { openNotebookWithDeadline, openWithDeadline, type ReplayProgress } from './open-deadline'
+
+beforeEach(() => { vi.useFakeTimers() })
+afterEach(() => { vi.useRealTimers() })
+
+function pending() {
+    const stop = new AbortController()
+    let progress!: () => void, finish!: () => void
+    let replay!: ReplayProgress
+    const verified = (count: number, stream = 'main') => replay.verified?.(stream, count)
+    const open = openNotebookWithDeadline(stop, stop.signal, (step, observer) => {
+        progress = step
+        replay = observer
+        return new Promise<void>(resolve => { finish = resolve })
+    })
+    return { stop, progress, verified, finish, open, replay }
+}
+
+test('verified replay and completed editor work extend a cold open without retaining a timer', async () => {
+    const { stop, progress, verified, finish, open, replay } = pending()
+    vi.advanceTimersByTime(19_000)
+    for (let n = 1; n <= 10_000; n++) verified(n)
+    expect(vi.getTimerCount()).toBe(1)
+    vi.advanceTimersByTime(19_000)
+    verified(1, 'catalogue')
+    vi.advanceTimersByTime(19_000)
+    verified(1, 'branch')
+    vi.advanceTimersByTime(19_000)
+    progress()
+    vi.advanceTimersByTime(19_000)
+    finish()
+    await open
+    expect(replay.verified).toBeUndefined()
+    expect(replay.object).toBeUndefined()
+    progress()
+    verified(10_001)
+    expect(vi.getTimerCount()).toBe(0)
+    vi.advanceTimersByTime(130_000)
+    expect(stop.signal.aborted).toBe(false)
+})
+
+test('replaying the same local prefix on fallback does not renew a stalled open', async () => {
+    const { stop, verified, open } = pending()
+    vi.advanceTimersByTime(10_000)
+    verified(10)
+    vi.advanceTimersByTime(19_999)
+    verified(2)
+    verified(10)
+    expect(stop.signal.aborted).toBe(false)
+    vi.advanceTimersByTime(1)
+    await expect(open).rejects.toMatchObject({ name: 'TimeoutError' })
+    expect(vi.getTimerCount()).toBe(0)
+})
+
+test('progress cannot extend a notebook attempt past two minutes', async () => {
+    const { stop, verified, open } = pending()
+    for (let n = 1; n < 12; n++) {
+        vi.advanceTimersByTime(10_000)
+        verified(n)
+    }
+    expect(stop.signal.aborted).toBe(false)
+    vi.advanceTimersByTime(10_000)
+    await expect(open).rejects.toMatchObject({ name: 'TimeoutError' })
+    expect(vi.getTimerCount()).toBe(0)
+})
+
+test('no progress times out and cancelled work stays cancelled', async () => {
+    const stalled = pending()
+    vi.advanceTimersByTime(20_000)
+    await expect(stalled.open).rejects.toMatchObject({ name: 'TimeoutError' })
+    const next = pending()
+    next.stop.abort('cancelled')
+    next.progress()
+    await expect(next.open).rejects.toBe('cancelled')
+    next.verified(1)
+    expect(vi.getTimerCount()).toBe(0)
+})
+
+test('active account conversion is not subject to the notebook ceiling', async () => {
+    const stop = new AbortController()
+    await openWithDeadline(stop, stop.signal, async progress => {
+        for (let n = 0; n < 15; n++) {
+            vi.advanceTimersByTime(10_000)
+            progress()
+        }
+    })
+    expect(stop.signal.aborted).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
+})
+
+test('synchronous work that overruns a deadline cannot win a race with a delayed timer', async () => {
+    let clock = 0
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => clock)
+    try {
+        for (const n of [0, 11]) {
+            const stop = new AbortController()
+            const open = openNotebookWithDeadline(stop, stop.signal, async progress => {
+                for (let i = 0; i < n; i++) {
+                    clock += 10_000
+                    progress()
+                }
+                clock += n ? 10_001 : 20_001
+                if (!n) progress()
+                return 'opened'
+            })
+            await expect(open).rejects.toMatchObject({ name: 'TimeoutError' })
+            expect(vi.getTimerCount()).toBe(0)
+        }
+    } finally { now.mockRestore() }
+})
+
+test('separate verified PDF chunks extend an open once each, even before the first save', async () => {
+    const { stop, replay, open } = pending()
+    for (const id of ['first', 'second']) {
+        vi.advanceTimersByTime(19_000)
+        replay.object?.(id)
+    }
+    vi.advanceTimersByTime(19_999)
+    replay.object?.('first')
+    expect(stop.signal.aborted).toBe(false)
+    vi.advanceTimersByTime(1)
+    await expect(open).rejects.toMatchObject({ name: 'TimeoutError' })
+    expect(replay.object).toBeUndefined()
+    expect(vi.getTimerCount()).toBe(0)
+})
