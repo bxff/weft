@@ -55,6 +55,30 @@ test('equivalent restores share native record IDs even when one copy saw an unre
     }
     const marks = async (s: Stream) => (await read(s)).blocks.flatMap(block =>
         block.type === 'sceneLineItem' && block.line ? [block.line.points[0]!.x] : [])
+    for (const textFirst of [false,true]) {
+        const a = open(), b = open()
+        try {
+            const original = await put(a,[['content',sheet()],[ink,blank(p)],[q+'/ink',blank(q)]])
+            const first = textFirst ? await put(a,[[ink,annotated(p,'A🌱B')]]) : await stroke(a,20)
+            const doc = parseTextPage((await a.read(a.version(),ink))!)
+            if (!textFirst) editPageText(await read(a),doc,'A🌱B',crypto.randomUUID())
+            const second = textFirst ? await stroke(a,20) : await put(a,[[ink,doc.serialize()]])
+            const target = await stroke(a,44)
+            // Either the text or the first line survives on just one copy.
+            const gone = restore(a,first)
+            for (const save of [original,first,second,target,gone]) accept(b,save)
+            const blanked = restore(a,original)
+            const x = restore(a,target), y = restore(b,target)
+            accept(a,y)
+            for (const save of [x,blanked,x]) accept(b,save)
+            for (const s of [a,b]) {
+                expect(await marks(s)).toEqual([20,44])
+                expect(pageText(await read(s))).toBe('A🌱B')
+                expect(s.log.pending()).toHaveLength(0)
+            }
+            expect(a.log.state_hash()).toBe(b.log.state_hash())
+        } finally { a.close(); b.close() }
+    }
     for (const eraseFirst of [false,true]) {
         const a = open(), b = open(), other = open()
         try {

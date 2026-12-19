@@ -78,7 +78,6 @@ impl Restore {
         // every target position, including those this writer retains.
         let mut anchored = BTreeMap::new();
         if self.anchored {
-            require(self.remapped.is_empty())?;
             let (slot, base) = self.records?;
             let mut positions = order.clone();
             positions.sort_unstable_by_key(|&(slot, clock)| resolved((slot, clock), table));
@@ -263,13 +262,44 @@ pub(crate) fn recorded_restore(
         .chain_update(b"weft/restore-strokes/3")
         .chain_update(source)
         .finalize();
+    // Keep text runs independent from restored strokes, including when
+    // one replica already has all of the target's text.
+    let names = authors(desired)?;
+    let target = Page::view(desired, &Slots::new(&names, &names)?, &names)?;
+    let mut marks = BTreeSet::new();
+    for &(slot, clock) in target.items.keys() {
+        let name = if slot == 0 {
+            SYSTEM
+        } else {
+            *names.get(&slot)?
+        };
+        marks.insert((uuid(name), clock));
+    }
+    drop(target);
+    let mut text = Sha256::new()
+        .chain_update(b"weft/restore-records/3")
+        .chain_update(source);
+    let mut count = 0;
+    for ((writer, clock), _) in &order {
+        if !marks.contains(&(*writer, *clock)) {
+            text.update(writer);
+            text.update(clock.to_be_bytes());
+            count += 1;
+        }
+    }
+    let strokes = fresh(&strokes)?;
+    let records = if count > 0 {
+        fresh(&text.finalize())?
+    } else {
+        strokes
+    };
     let (bytes, ids) = restore(
         current,
         desired,
         author,
         0,
         mode,
-        Some((fresh(&strokes)?, true)),
+        Some((records, (count < order.len()).then_some(strokes))),
     )
     .or_else(|| {
         restore(
@@ -278,7 +308,7 @@ pub(crate) fn recorded_restore(
             author,
             0,
             mode,
-            Some((fresh(&lineage)?, false)),
+            Some((fresh(&lineage)?, None)),
         )
     })?;
     require(ids.len() == order.len() && order.iter().all(|(from, _)| ids.contains_key(from)))?;
@@ -421,7 +451,7 @@ fn restore(
     author: Uuid,
     clock_floor: u64,
     mode: Mode,
-    records: Option<(Uuid, bool)>,
+    records: Option<(Uuid, Option<Uuid>)>,
 ) -> Option<(Vec<u8>, BTreeMap<Portable, Portable>)> {
     require(author != SYSTEM && clock_floor < LIMIT)?;
     let live = authors(current)?;
@@ -459,7 +489,7 @@ fn restore(
     let mut state = Restore {
         author: slot,
         imported: mode == Mode::Import,
-        anchored: records.is_some_and(|(_, anchored)| anchored),
+        anchored: records.is_some_and(|(_, anchored)| anchored.is_some()),
         records: record_slot.map(|slot| (slot, target.max_clock(&b))),
         clock: clock_floor
             .max(page.max_clock(&a))
@@ -502,6 +532,14 @@ fn restore(
     }
     if page.images != target.images {
         page.restore_images(&target, &mut state)?;
+    }
+    if let Some((writer, Some(strokes))) = records {
+        if writer != strokes {
+            let slot = assign(&mut table, [strokes], &BTreeSet::new())?.first()?.0;
+            state.records = Some((slot, target.max_clock(&b)));
+        } else {
+            require(state.remapped.is_empty())?;
+        }
     }
     state.restore_items(&mut page, &target, &table)?;
     page.valid_ranges()?;
