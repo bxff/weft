@@ -13,7 +13,7 @@
 
 import { type CrdtId, type LwwValue, crdtId, crdtIdKey, END_MARKER, isEndMarker } from './crdt-id.js'
 import { HEADER_V6 } from './bytes.js'
-import { EMPTY, transfer } from './codec.js'
+import { EMPTY, effectiveRootTextWidth, transfer } from './codec.js'
 import type { TaggedBlockWriter } from './tagged-block.js'
 import { type CrdtSequenceItem, CrdtSequence, sequenceAuthors } from './crdt-sequence.js'
 import {
@@ -184,11 +184,6 @@ export interface RootTextBlock extends BlockBase {
     }
 }
 
-export function effectiveRootTextWidth(legacyWidth: number, registeredWidth = 0): number {
-    if (registeredWidth > 0) return registeredWidth
-    return legacyWidth > 0 ? legacyWidth : 0
-}
-
 export interface TextItem {
     itemId: CrdtId
     leftId: CrdtId
@@ -251,17 +246,34 @@ export function canonicalAuthor(uuid: string): string {
     return value
 }
 
-/** A fresh native reader integrates chronological operations. A clock inversion
- * identifies a materialized snapshot whose list already carries display order. */
-export function usesStoredTextOrder(items: readonly TextItem[], authors: ReadonlyMap<number, string>): boolean {
-    for (let i = 1; i < items.length; i++) {
-        const prev = items[i - 1]!.itemId
-        const next = items[i]!.itemId
-        if (next.part2 !== prev.part2) {
-            if (next.part2 < prev.part2) return true
-        } else if (compareAuthors(authors, next.part1, prev.part1) < 0) return true
+/** Encode only referenced authors. Many small physical roots may share
+ * a single large, sparse author table. Dense index zero is the system UUID. */
+export function textActors(authors: ReadonlyMap<number, string>, limit = authors.size) {
+    const table = new Uint8Array((Math.min(limit, authors.size) + 1) * 16)
+    const actors = new Map([[0, 0]])
+    const actor = (slot: number) => {
+        const cached = actors.get(slot)
+        if (cached !== undefined) return cached
+        const uuid = authors.get(slot)
+        if (uuid === undefined) return undefined
+        const index = actors.size
+        table.set(uuidToBytesLE(uuid), index * 16)
+        actors.set(slot, index)
+        return index
     }
-    return false
+    return { table, actor }
+}
+
+export function usesStoredTextOrder(items: readonly TextItem[], authors: ReadonlyMap<number, string>): boolean {
+    if (items.length < 2) return false
+    const { table, actor } = textActors(authors, items.length)
+    const ids = new Float64Array(items.length * 2)
+    let cursor = 0
+    for (const { itemId } of items) {
+        ids[cursor++] = actor(itemId.part1) ?? 0
+        ids[cursor++] = itemId.part2
+    }
+    return !!transfer(table, ids, api => api.stored_text_order()).numbers[0]
 }
 
 /** Construct the display sequence without rewriting saved origins or payloads. */
