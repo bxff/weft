@@ -440,6 +440,82 @@ unlock_setup() {
 }
 trap unlock_setup 0`
 
+// The new daemon can convert the root journal before it claims D-Bus.
+// The old reader rejects v3 files. While both writers are stopped, note
+// which roots can be rolled back without moving any prior history.
+const setupJournals = `journal_guard=''
+journals_ready=0
+stop_weft() {
+    systemctl stop weft.service || return 1
+    state=$(systemctl show -p ActiveState -p ControlPID -p MainPID weft.service) || return 1
+    test "$(printf '%s\\n' "$state" | sort)" = "$(printf 'ActiveState=inactive\\nControlPID=0\\nMainPID=0')"
+}
+visit_journals() {
+    for tree in ${histories}; do
+        label=\${tree##*/history-}
+        case "$label" in *[!a-f0-9-]*) continue ;; esac
+        for dir in "$tree" "$tree/directory"; do
+            marker="$journal_guard/before/$label"
+            saved="$journal_guard/saved/$label"
+            # Never follow a directory symlink, including a dangling one.
+            if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+                if [ "$1" = before ] && { [ -e "$dir" ] || [ -L "$dir" ]; }; then
+                    : > "$marker" || return 1
+                elif [ "$1" = restore ] && [ -s "$marker" ]; then
+                    return 1
+                fi
+                break
+            fi
+            identity=$(stat -c '%d:%i' "$dir") && test -n "$identity" || return 1
+            if [ "$1" = before ]; then
+                printf '%s\\n' "$identity" > "$marker" || return 1
+                for item in "$dir/journal.v3" "$dir/saves.v3" "$dir"/object-*; do
+                    if [ -e "$item" ] || [ -L "$item" ]; then
+                        # Mixed and interrupted v3 journals stay in place.
+                        : > "$marker.v3" || return 1
+                        break
+                    fi
+                done
+            elif [ ! -f "$marker" ]; then
+                # A fresh attempt may already contain a full root journal.
+                mkdir -p "$journal_guard/saved" && mv "$dir" "$saved" || return 1
+                break
+            else
+                original=$(cat "$marker") && test "$identity" = "$original" || return 1
+                if [ ! -f "$marker.v3" ]; then
+                    for item in "$dir/journal.v3" "$dir/saves.v3" "$dir"/object-${'?'.repeat(64)}; do
+                        if [ ! -f "$item" ] || [ -L "$item" ]; then continue; fi
+                        case "$item" in
+                            */object-*) case "\${item##*/object-}" in *[!a-f0-9]*) continue ;; esac ;;
+                        esac
+                        mkdir -p "$saved" && mv "$item" "$saved/" || return 1
+                    done
+                fi
+            fi
+            label="$label-directory"
+        done
+    done
+}
+remember_journals() {
+    journal_guard=$(mktemp -d "${INSTALL_DIR}/setup-history.XXXXXX")
+    mkdir "$journal_guard/before"
+    visit_journals before
+    journals_ready=1
+}
+restore_journals() {
+    if [ "$journals_ready" = 1 ]; then visit_journals restore || return 1; fi
+}
+finish_journals() {
+    if [ -n "$journal_guard" ]; then
+        rm -rf "$journal_guard/before"
+        if [ -d "$journal_guard/saved" ]; then
+            echo "The interrupted journal conversion is preserved in $journal_guard." >&2
+        else
+            rmdir "$journal_guard" || :
+        fi
+    fi
+}`
+
 // Parse the entire activation, including its final health checks, before
 // stopping a service. EOF on an SSH stream can otherwise look like success.
 function activationScript(script: string) {
@@ -458,6 +534,7 @@ function activateSetup(
     const digest = config && createHash('sha256').update(config).digest('hex')
     const activate = `set -e
 ${setupActivationLock}
+${setupJournals}
 ${requireWeftOnly}
 ${encryptedState}
 ${autoReinstall ? `if [ -e ${PAIRED_GENERATOR} ]; then
@@ -558,6 +635,7 @@ rollback() {
     trap - 0
     trap '' HUP INT TERM
     if [ "$activated" -eq 1 ] && [ "$result" -eq 0 ]; then
+        finish_journals
         rm -rf "$backup"
         unlock_setup
         return
@@ -565,18 +643,13 @@ rollback() {
     if [ "$result" -eq 0 ]; then result=1; fi
     set +e
     failed=0
-    if [ "$weft_attempted" -eq 1 ]; then systemctl stop weft.service || failed=1; fi
-${config ? `    # A first launch opens empty journals while setup still holds the lock.
-    # Never remove an existing history, a symlink or a file.
-    if [ "$encrypted:$weft_attempted:$failed" = 0:1:0 ]; then
-        for journal in ${histories}; do
-            if [ -d "$journal" ] && [ ! -L "$journal" ]; then
-                rmdir "$journal/directory" 2>/dev/null || :
-                rmdir "$journal" || failed=1
-            fi
-        done
+    if [ "$weft_attempted" -eq 1 ] && { ! stop_weft || ! restore_journals; }; then
+        echo "Could not safely restore the previous service. Backups remain at $backup and $journal_guard." >&2
+        unlock_setup
+        exit "$result"
     fi
-` : ''}    if [ "$files_changed" -eq 1 ]; then
+    finish_journals
+    if [ "$files_changed" -eq 1 ]; then
         index=0
         for file in $paths; do
             index=$((index + 1))
@@ -627,9 +700,12 @@ if [ "$stock_active" = failed ]; then
     systemctl reset-failed rm-sync.service
 fi
 
-${migration ? `weft_attempted=1
-systemctl stop weft.service
-` : ''}files_changed=1
+if [ "$weft_active" != inactive ] || [ "${migration ? 1 : 0}" = 1 ]; then
+    weft_attempted=1
+    stop_weft
+fi
+remember_journals
+files_changed=1
 test ! -d ${INSTALL_DIR}/rmsyncd
 mv -f ${stageDir}/rmsyncd.new ${INSTALL_DIR}/rmsyncd
 chmod +x ${INSTALL_DIR}/rmsyncd
@@ -655,8 +731,14 @@ systemctl daemon-reload
 weft_attempted=1
 systemctl restart weft.service
 sleep 3
-systemctl is-active --quiet weft.service
-wget -q -O- http://127.0.0.1:9000/api/health
+# On an upgrade the directory must authenticate before health is available.
+attempt=0
+until systemctl is-active --quiet weft.service &&
+    wget -q -T 2 -O- http://127.0.0.1:9000/api/health; do
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 30 ]; then echo 'Weft did not become ready.' >&2; exit 1; fi
+    sleep 1
+done
 # A loopback health response alone does not identify the editor's sync service.
 for attempt in 1 2 3 4 5; do
     if ${ownsSyncName('weft')} 2>/dev/null; then break; fi
@@ -672,7 +754,7 @@ ${release ? `printf '%s %s %s\n' '${release.tag}' '${release.commit}' '${release
 mv ${stageDir}/receipt.new ${receipt}
 ` : ''}activated=1
 `
-    setupStep('activate setup', run([...sshBase(), 'sh -s'], activationScript(activate)))
+    setupStep('activate setup', run([...sshBase(), 'sh -s'], activationScript(activate), 300_000))
 }
 
 function setupStep(label: string, result: { ok: boolean; out: string }): void {
@@ -818,6 +900,7 @@ async function switchPairedService(paired?: { deployment: string; config: string
     const generator = pairedGenerator(PAIRED_GENERATOR, setupActivationLock, STORE_TIMEOUT, paired)
     const activate = `set -eu
 ${setupActivationLock}
+${setupJournals}
 generator=${PAIRED_GENERATOR}
 if [ -L "$generator" ] || { [ -e "$generator" ] &&
     { [ ! -f "$generator" ] || ! grep -qxE '# weft-sync-mode=(paired|weft-only)' "$generator"; }; }; then
@@ -856,6 +939,13 @@ if grep -qxF '# weft-sync-mode=paired' "$generator" 2>/dev/null; then
     fi
     seed=
 fi
+for binary in ${INSTALL_DIR}/rmsyncd ${paired.deployment}/rmsyncd; do
+    if ! ${supports('"$binary"', 'weft-journal=v3')} ||
+       [ "$("$binary" --check-journal-format)" != weft-journal=v3 ]; then
+        echo 'Both companions must use the current journal format. If already paired, run weft setup --weft-only first. Update the installed companion with weft setup --no-auto-reinstall using the same current build or release, then retry paired setup.' >&2
+        exit 1
+    fi
+done
 if ! ${supports(paired.deployment + '/rmsyncd', 'weft-paired-profile=v2')}; then
     echo 'The paired companion must support encrypted sync.' >&2
     exit 1
@@ -872,7 +962,7 @@ restore() {
     trap '' HUP INT TERM
     if [ "$result" -ne 0 ] && [ "$changed" -eq 1 ]; then
         if ! (
-            systemctl stop weft.service || exit 1
+            stop_weft && restore_journals || exit 1
             if [ "$published" -eq 1 ]; then
                 if [ -f "$stage/previous" ]; then mv -f "$stage/previous" "$generator" || exit 1
                 elif [ -e "$generator" ]; then unlink "$generator" || exit 1
@@ -886,6 +976,7 @@ restore() {
             exit "$result"
         fi
     fi
+    finish_journals
     for file in "$stage/next" "$stage/previous"; do
         if [ -f "$file" ]; then unlink "$file"; fi
     done
@@ -901,7 +992,8 @@ ${generator}WEFT_GENERATOR
 chmod 755 "$stage/next"
 sync
 changed=1
-systemctl stop weft.service
+stop_weft
+remember_journals
 ${paired ? `# Preflight needs the writer lease and the directory journal.
 if [ "$(${paired.deployment}/rmsyncd --check-paired-profile ${paired.deployment}/profile.json --cloud-config ${paired.config} $seed)" != weft-paired-profile=v2 ]; then
     echo 'The companion could not verify the paired profile.' >&2

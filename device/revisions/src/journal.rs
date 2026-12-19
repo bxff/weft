@@ -150,7 +150,7 @@ pub struct Journal {
 impl Journal {
     pub fn open(dir: &Path, vault: Vault) -> io::Result<Self> {
         let mut disk = Disk::open(dir)?;
-        let prior = disk.load(&vault)?;
+        let (prior, opened_prefix) = disk.load(&vault)?;
         let mut log = Log::new(vault);
         let home = disk.identity()?;
         let mut state = match prior {
@@ -213,7 +213,11 @@ impl Journal {
         if home != state.home || state.issued != next {
             state.renew_writer()?;
             state.home = home;
-            disk.commit(log.vault(), &state)?;
+            // Setup can still roll back the profile. Renew the writer
+            // under exactly the key that authenticated the prior state.
+            let mut sealing = proposed.as_ref().unwrap_or(log.vault()).clone();
+            sealing.keys.truncate(opened_prefix);
+            disk.commit(&sealing, &state)?;
         }
         let mut journal = Self {
             disk,
@@ -984,10 +988,28 @@ impl Journal {
     }
 
     #[cfg(feature = "relay")]
-    pub(crate) fn needs_import(&self, pin: Option<&str>) -> bool {
-        self.archive_pending()
+    pub(crate) fn check_import(&mut self, pin: Option<&str>, retired: bool) -> io::Result<bool> {
+        let needed = self.archive_pending()
             || !self.state.migrated
-                && pin.map_or(self.rows.is_empty(), |id| !self.rows.contains_key(id))
+                && pin.map_or(self.rows.is_empty(), |id| !self.rows.contains_key(id));
+        if !needed || !retired {
+            return Ok(needed);
+        }
+        // A converted directory keeps each notebook's original v2 pin.
+        // After the relay explicitly retires import, a new cache may use
+        // the signed closing alias of a fully verified save. A local v2
+        // conversion still needs the archive, even with an equal receipt.
+        self.require_agreement()?;
+        let pin = pin.ok_or_else(stale)?;
+        if !self.fully_confirmed()
+            || self.awaiting_key()
+            || !self.is_confirmed(pin)
+            || self.commitment(pin).and_then(|id| self.log.legacy_pin(id)) != Some(pin)
+        {
+            return Err(stale());
+        }
+        self.migrated()?;
+        Ok(false)
     }
 
     #[cfg(feature = "relay")]

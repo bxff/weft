@@ -78,6 +78,12 @@ async fn main() {
         eprintln!("rmsyncd: panic in a task; exiting for systemd relaunch");
         std::process::exit(101);
     }));
+    // Paired and Weft-only binaries share one journal. The profile format
+    // alone cannot tell setup whether switching back will still work.
+    if std::env::args_os().len() == 2 && flag("--check-journal-format") {
+        println!("weft-journal=v3");
+        return;
+    }
     if std::env::args_os().any(|arg| {
         let flag = arg.as_encoded_bytes();
         flag == b"--check-encrypted-profile" || flag.starts_with(b"--check-encrypted-profile=")

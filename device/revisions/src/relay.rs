@@ -243,6 +243,22 @@ struct Feed {
     directory: Option<Box<dyn Fn() -> io::Result<String> + Send + Sync>>,
 }
 
+struct InventoryFlags {
+    window: bool,
+    import_retired: bool,
+}
+
+impl InventoryFlags {
+    fn read(headers: &reqwest::header::HeaderMap) -> Self {
+        let mut values = headers.get_all("x-weft-legacy-import").iter();
+        Self {
+            window: headers.get("x-weft-window").is_some_and(|v| v == "1"),
+            import_retired: values.next().is_some_and(|v| v == "retired")
+                && values.next().is_none(),
+        }
+    }
+}
+
 // The companion shares its journal with the file watcher. SDK callers
 // own theirs outright. Neither holds a lock across an HTTP request.
 enum Storage<'a> {
@@ -348,7 +364,11 @@ impl Feed {
         Ok(bytes)
     }
 
-    async fn response(&self, request: RequestBuilder, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+    async fn response(
+        &self,
+        request: RequestBuilder,
+        limit: usize,
+    ) -> io::Result<(Vec<u8>, InventoryFlags)> {
         let request = request.header("accept", "application/json");
         let request = match &self.auth {
             Auth::Device(token) => request.header("x-device-token", token),
@@ -409,16 +429,12 @@ impl Feed {
             return Err(io::Error::new(kind, response.status().to_string()));
         }
         let bytes = Self::body(&mut response, limit).await?;
-        let window = response
-            .headers()
-            .get("x-weft-window")
-            .is_some_and(|v| v == "1");
-        Ok((bytes, window))
+        Ok((bytes, InventoryFlags::read(response.headers())))
     }
 
-    async fn inventory(&self) -> io::Result<(Inventory, bool)> {
+    async fn inventory(&self) -> io::Result<(Inventory, InventoryFlags)> {
         let request = self.client.get(format!("{}/inventory", self.url));
-        let (raw, window) = self.response(request, 4 << 20).await?;
+        let (raw, flags) = self.response(request, 4 << 20).await?;
         let inv: Inventory = serde_json::from_slice(&raw)?;
         if inv.version != 3 {
             return Err(io::ErrorKind::Unsupported.into());
@@ -435,7 +451,7 @@ impl Feed {
         }
         log::missing(&inv.have, &[]).map_err(io::Error::other)?;
         self.generation.fetch_max(inv.generation, Ordering::Release);
-        Ok((inv, window))
+        Ok((inv, flags))
     }
 
     async fn page<T: serde::de::DeserializeOwned>(
@@ -565,8 +581,8 @@ impl Feed {
         Ok(arrived)
     }
 
-    async fn pull(&self, disk: &mut Storage<'_>) -> io::Result<(Inventory, bool)> {
-        let (inventory, window) = self.inventory().await?;
+    async fn pull(&self, disk: &mut Storage<'_>) -> io::Result<(Inventory, InventoryFlags)> {
+        let (inventory, flags) = self.inventory().await?;
         let mut want = disk.with(|j| {
             if j.log().scope() != self.live {
                 return Err(invalid());
@@ -613,7 +629,7 @@ impl Feed {
             }
             return Err(error);
         }
-        Ok((inventory, window))
+        Ok((inventory, flags))
     }
 
     /// A recovery pin can be an original v2 address. Convert only the
@@ -623,7 +639,7 @@ impl Feed {
         &self,
         disk: &mut Storage<'_>,
         pin: Option<&str>,
-    ) -> io::Result<(Inventory, bool)> {
+    ) -> io::Result<(Inventory, InventoryFlags)> {
         let verified = if let Some(vault) = disk.with(|j| Ok(j.proposed()))? {
             let archive = self
                 .originals(&vault)
@@ -634,9 +650,9 @@ impl Feed {
         } else {
             None
         };
-        let (mut current, mut window) = self.pull(disk).await?;
-        if !disk.with(|j| Ok(j.needs_import(pin)))? {
-            return Ok((current, window));
+        let (mut current, mut flags) = self.pull(disk).await?;
+        if !disk.with(|j| j.check_import(pin, flags.import_retired))? {
+            return Ok((current, flags));
         }
         let vault = disk.with(|j| Ok(j.log().vault().clone()))?;
         let importer = match verified {
@@ -651,7 +667,7 @@ impl Feed {
                     Ok(())
                 }
             })?;
-            return Ok((current, window));
+            return Ok((current, flags));
         };
         if let Some(pin) = pin {
             if !disk.with(|j| Ok(j.contains(pin)))?
@@ -677,7 +693,7 @@ impl Feed {
                     return Err(e);
                 }
             }
-            (current, window) = self.pull(disk).await?;
+            (current, flags) = self.pull(disk).await?;
         }
         disk.with(|j| {
             if !log::missing(&migration.have, j.receipt())
@@ -692,7 +708,7 @@ impl Feed {
             }
             j.migrated()
         })?;
-        Ok((current, window))
+        Ok((current, flags))
     }
 
     async fn originals(&self, vault: &Vault) -> io::Result<Option<crate::legacy::Importer>> {
@@ -824,7 +840,7 @@ impl Feed {
     /// Pin the outgoing inventory before the first upload. A pen capture
     /// during HTTP remains queued for the next pass.
     async fn sync(&self, mut disk: Storage<'_>, limit: Option<Vec<Have>>) -> io::Result<bool> {
-        let (inventory, window) = if disk.with(|j| Ok(j.archive_pending()))? {
+        let (inventory, flags) = if disk.with(|j| Ok(j.archive_pending()))? {
             self.recover(&mut disk, None).await?
         } else {
             self.pull(&mut disk).await?
@@ -835,23 +851,23 @@ impl Feed {
         };
         let wanted = log::missing(&selected, &inventory.have).map_err(io::Error::other)?;
         if wanted.is_empty() {
-            return Ok(window);
+            return Ok(flags.window);
         }
         let result = self.push(&mut disk, &inventory, &wanted).await;
         if result
             .as_ref()
             .is_err_and(|e| e.kind() != io::ErrorKind::ConnectionAborted)
         {
-            return result.map(|_| window);
+            return result.map(|_| flags.window);
         }
-        let (after, window) = self.pull(&mut disk).await?;
+        let (after, flags) = self.pull(&mut disk).await?;
         if !log::missing(&selected, &after.have)
             .map_err(io::Error::other)?
             .is_empty()
         {
             return Err(result.err().unwrap_or_else(invalid));
         }
-        Ok(window)
+        Ok(flags.window)
     }
 }
 
@@ -954,7 +970,7 @@ impl Relay {
 
     pub async fn pull_pinned(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
         let mut storage = Storage::Tablet(disk);
-        self.window_enabled = self.feed.recover(&mut storage, Some(pin)).await?.1;
+        self.window_enabled = self.feed.recover(&mut storage, Some(pin)).await?.1.window;
         if !storage.with(|j| Ok(j.is_confirmed(pin)))? {
             return Err(invalid());
         }
@@ -963,8 +979,8 @@ impl Relay {
 
     pub async fn bootstrap(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
         let mut storage = Storage::Tablet(disk);
-        let (_, window) = self.feed.recover(&mut storage, Some(pin)).await?;
-        self.window_enabled = window;
+        let (_, flags) = self.feed.recover(&mut storage, Some(pin)).await?;
+        self.window_enabled = flags.window;
         let (known, pending) = storage.with(|j| Ok((j.contains(pin), !j.fully_confirmed())))?;
         if !known {
             return Err(invalid());
@@ -1114,6 +1130,95 @@ impl Relay {
         if !disk.lock().map_err(|_| invalid())?.is_confirmed(&save.id) {
             return Err(invalid());
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod retirement {
+    use super::*;
+    use reqwest::header::HeaderMap;
+
+    #[test]
+    fn only_an_explicit_inventory_header_retires_import() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-weft-window", "1".parse().unwrap());
+        let flags = InventoryFlags::read(&headers);
+        assert!(flags.window);
+        assert!(!flags.import_retired);
+        let key = "x-weft-legacy-import";
+        headers.insert(key, "retired".parse().unwrap());
+        assert!(InventoryFlags::read(&headers).import_retired);
+        headers.append(key, "active".parse().unwrap());
+        assert!(!InventoryFlags::read(&headers).import_retired);
+        headers.insert(key, "0".parse().unwrap());
+        assert!(!InventoryFlags::read(&headers).import_retired);
+    }
+
+    #[test]
+    fn only_a_fully_confirmed_replacement_can_use_retired_aliases() -> io::Result<()> {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/offline-v2.json"))?;
+        let dir = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let vault = Vault::from_hex(
+            fixture["library"].as_str().unwrap(),
+            fixture["key"].as_str().unwrap(),
+        )
+        .unwrap();
+        let rows = fixture["rows"].as_array().unwrap();
+        let pin = rows[0][0].as_str().unwrap();
+        for (i, row) in rows.iter().enumerate() {
+            let bytes = STANDARD.decode(row[1].as_str().unwrap()).unwrap();
+            let name = format!("{i:016x}.{}", row[0].as_str().unwrap());
+            std::fs::write(dir.path().join(name), bytes)?;
+        }
+        let mut old = Journal::open(dir.path(), vault.clone())?;
+        let mut fresh = Journal::open(cache.path(), vault.clone())?;
+        let inventory = old.inventory();
+        let mut prefix = None;
+        for id in old.ids() {
+            let (save, objects) = old.package(id)?;
+            fresh.receive(&save, &objects)?;
+            prefix.get_or_insert_with(|| fresh.inventory());
+        }
+        assert!(fresh.check_import(Some(pin), true).is_err());
+        // A confirmed first pin cannot hide subsequent offline edits.
+        let prefix = prefix.unwrap();
+        for log in [&mut fresh, &mut old] {
+            log.confirm(&prefix)?;
+            assert!(log.is_confirmed(pin));
+            assert!(!log.fully_confirmed());
+            assert!(log.check_import(Some(pin), true).is_err());
+            assert!(log.check_import(Some(pin), false)?);
+        }
+        fresh.confirm(&inventory)?;
+        // Even an identical v3 inventory does not prove a local upgrade
+        // has seen the last v2 peer edit.
+        old.confirm(&inventory)?;
+        assert!(old.is_confirmed(pin));
+        assert!(old.check_import(Some(pin), true).is_err());
+        assert!(old.check_import(None, true).is_err());
+        assert!(old.check_import(Some(pin), false)?);
+        assert!(old.archive_pending());
+        let canonical = fresh.commitment(pin).unwrap().to_owned();
+        assert_ne!(canonical, pin);
+        assert!(fresh.check_import(Some(pin), false)?);
+        assert!(fresh.check_import(Some(&"f".repeat(64)), true).is_err());
+        fresh.rewind()?;
+        assert!(fresh.check_import(Some(pin), true).is_err());
+        fresh.confirm(&inventory)?;
+        fresh.verdict(true, None)?;
+        assert!(fresh.check_import(Some(pin), true).is_err());
+        fresh.verdict(false, None)?;
+        assert!(!fresh.check_import(Some(pin), true)?);
+        drop(fresh);
+        let mut fresh = Journal::open(cache.path(), vault)?;
+        assert!(!fresh.check_import(Some(pin), false)?);
+        assert!(fresh.is_confirmed(pin));
+        let ink = format!("{}/ink", fixture["page"].as_str().unwrap());
+        assert_eq!(fresh.read("", &ink)?, old.read("", &ink)?);
+        assert_eq!(fresh.read(pin, &ink)?, old.read(pin, &ink)?);
         Ok(())
     }
 }

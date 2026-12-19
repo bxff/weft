@@ -197,11 +197,11 @@ impl Disk {
         self.write(name, &sealed, true)
     }
 
-    pub(super) fn load(&mut self, vault: &Vault) -> io::Result<Option<State>> {
+    pub(super) fn load(&mut self, vault: &Vault) -> io::Result<(Option<State>, usize)> {
         let bytes = match bounded(&self.root.join(STATE), FILE_LIMIT) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound && self.data.metadata()?.len() == 0 => {
-                return Ok(None)
+                return Ok((None, vault.keys.len()))
             }
             Err(e) => return Err(e),
         };
@@ -210,8 +210,9 @@ impl Disk {
             .decrypt(Kind::Data, &bytes, "journal/3")
             .map_err(io::Error::other)?;
         let state = postcard::from_bytes(&plain).map_err(|_| invalid())?;
+        let prefix = vault.generation(&bytes).map_err(io::Error::other)? + 1;
         self.lock.sync_all()?;
-        Ok(Some(state))
+        Ok((Some(state), prefix))
     }
 
     pub(super) fn commit(&mut self, vault: &Vault, state: &State) -> io::Result<()> {

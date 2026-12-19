@@ -97,6 +97,38 @@ fn restart_reuses_the_writer_but_restoring_a_copy_does_not() -> io::Result<()> {
 }
 
 #[test]
+fn a_copied_journal_can_reopen_with_its_prior_profile_after_failed_setup() -> io::Result<()> {
+    let first = "02".repeat(32);
+    let rotated = format!("{first}.{}{}", "03".repeat(32), "04".repeat(32));
+    for prior in [first.as_str(), rotated.as_str()] {
+        let dir = tempdir()?;
+        let copy = tempdir()?;
+        let vault = Vault::from_hex(SCOPE, prior).unwrap();
+        let mut source = Journal::open(dir.path(), vault.clone())?;
+        let id = save(&mut source, "api/text", b"offline")?;
+        let writer = source.save(&id)?.writer;
+        drop(source);
+        for entry in fs::read_dir(dir.path())? {
+            let entry = entry?;
+            fs::copy(entry.path(), copy.path().join(entry.file_name()))?;
+        }
+        let proposed = format!("{prior}.{}{}", "05".repeat(32), "06".repeat(32));
+        let candidate = Journal::open(copy.path(), Vault::from_hex(SCOPE, &proposed).unwrap())?;
+        assert!(candidate.awaiting_key());
+        drop(candidate);
+        if prior == rotated {
+            assert!(open(copy.path()).is_err());
+        }
+        let mut restored = Journal::open(copy.path(), vault)?;
+        assert!(!restored.awaiting_key());
+        assert!(restored.verify_entry(&id, "api/text", b"offline")?);
+        let next = save(&mut restored, "api/text", b"continued")?;
+        assert_ne!(restored.save(&next)?.writer, writer);
+    }
+    Ok(())
+}
+
+#[test]
 fn an_interrupted_append_or_replaced_file_never_advances_the_boundary() -> io::Result<()> {
     let dir = tempdir()?;
     let path = dir.path();
