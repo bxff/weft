@@ -13,6 +13,8 @@ interface Native {
     split_lines(): number
     convert(width: number, height: number, landscape: boolean): number
     encode(): number
+    blank(): number
+    layer(): number
     roots(): number
     text_width(legacy: number, registered: number): number
     stored_text_order(): number

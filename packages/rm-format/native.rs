@@ -72,6 +72,28 @@ pub fn encode() -> bool {
 }
 
 #[no_mangle]
+pub fn blank() -> bool {
+    run(|input, output| {
+        let name = input.bytes[..]
+            .try_into()
+            .map_err(|_| "Invalid author UUID")?;
+        output.blank(&[name], None);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub fn layer() -> bool {
+    run(|input, output| {
+        let [slot, id, left_slot, left_clock] = input.numbers[..] else {
+            return Err("Invalid layer IDs");
+        };
+        output.layer((slot, id), (left_slot, left_clock), false);
+        Ok(())
+    })
+}
+
+#[no_mangle]
 pub fn image_corners() -> bool {
     run(|input, output| {
         let Some((coords, triangles)) = input.numbers.split_at_checked(16) else {

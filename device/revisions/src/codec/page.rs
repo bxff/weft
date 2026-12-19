@@ -29,6 +29,77 @@ impl Fields {
         self.numbers.push(bytes.len() as f64);
         self.bytes.extend(bytes);
     }
+
+    pub(super) fn record(&mut self, kind: u8, min: u8, current: u8) {
+        self.numbers
+            .extend([kind as f64, min as f64, current as f64, 0., 0.]);
+    }
+
+    // New records have no header extensions or trailing fields.
+    fn plain(&mut self, kind: u8, min: u8, current: u8, fields: &[f64]) {
+        self.record(kind, min, current);
+        self.numbers.extend(fields);
+        self.blob(&[]);
+    }
+
+    /// New pages, including the virtual first annotation of a PDF or EPUB,
+    /// share the same registration, migration identity and system layer.
+    pub(crate) fn blank(&mut self, names: &[[u8; 16]], migration: Option<([u8; 4], &[u8])>) {
+        self.clear();
+        self.record(9, 0, 0);
+        self.numbers.push(names.len() as f64);
+        for (i, name) in names.iter().enumerate() {
+            self.numbers.push((i + 1) as f64);
+            self.bytes.extend(name);
+        }
+        self.blob(&[]);
+
+        if let Some(([_, min, current, tag], flags)) = migration {
+            // Restoring a first annotation must retain its source migration
+            // flags byte for byte, including fields a newer reader added.
+            self.numbers
+                .extend([tag as f64, min as f64, current as f64, 0., 1.]);
+            self.numbers.push((3 + flags.len()) as f64);
+            self.bytes.extend([0x1f, 1, 1]);
+            self.bytes.extend(flags);
+            self.blob(&[]);
+        } else {
+            self.plain(0, 1, 1, &[1., 1., 1., 1., 0.]); // migration 1:1, device, current
+        }
+        self.plain(10, 0, 1, &[1., 0., 0., 0., 1., 0.]); // one load
+        self.layer((0., 11.), (0., 0.), true);
+    }
+
+    fn node(&mut self, slot: f64, id: f64, stamp: f64, name: &[u8]) {
+        // The name is stamped independently. Visibility defaults to true.
+        self.plain(
+            2,
+            1,
+            2,
+            &[slot, id, slot, stamp, name.len() as f64, 0., 0., 1., 0.],
+        );
+        self.bytes.extend(name);
+    }
+
+    /// Consecutive IDs name the layer, its label, its membership and, for
+    /// an added layer, the selected-layer register. The SDK supplies the
+    /// mutable label value without converting a JS string before save.
+    pub(crate) fn layer(&mut self, (slot, id): (f64, f64), left: (f64, f64), initial: bool) {
+        self.plain(1, 1, 1, &[slot, id, 0., 0., 1., 0., 1.]);
+        if initial {
+            self.node(0., 1., 0., b"");
+        }
+        self.node(slot, id, id + 1., if initial { b"Layer 1" } else { b"" });
+        self.record(4, 1, 1);
+        self.numbers.extend([0., 1., slot, id + 2.]); // parent, item ID
+        self.numbers.extend([left.0, left.1, 0., 0.]); // adjacent origins
+        self.numbers.extend([0., 1., slot, id]); // live membership and target
+        self.blob(&[]);
+        self.blob(&[]);
+        if !initial {
+            self.plain(13, 0, 1, &[slot, id + 3., slot, id, 0., 0., 0.]);
+        }
+    }
 }
 
 /// Decode the complete page before exposing any records. A newer required

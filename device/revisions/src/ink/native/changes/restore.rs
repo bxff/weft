@@ -363,8 +363,8 @@ pub(crate) fn restore_annotation(
             return None;
         };
         require(ordinary_native(&target) && header[0] == 0)?;
-        let basis = blank_with_migration(&[*names.get(slot)?], *header, flags);
-        return restore(&basis.data, desired, author, clock_floor, Mode::Live, None);
+        let basis = new_page(&[*names.get(slot)?], Some((*header, flags)))?;
+        return restore(&basis, desired, author, clock_floor, Mode::Live, None);
     }
     restore(
         current,
