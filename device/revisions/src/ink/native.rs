@@ -1078,12 +1078,7 @@ impl<'a> Register<'a> {
             return Some(true);
         };
         require(self.stamp != current.stamp)?;
-        // Equal clocks prefer the smaller UUID in native byte order.
-        Some(if self.stamp.1 == current.stamp.1 {
-            table[&self.stamp.0] < table[&current.stamp.0]
-        } else {
-            self.stamp.1 > current.stamp.1
-        })
+        Some(changes::prefer(self.stamp, current.stamp, table))
     }
 }
 

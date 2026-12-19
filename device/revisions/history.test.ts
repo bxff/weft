@@ -1,8 +1,9 @@
 import { beforeAll, expect, test } from 'bun:test'
 import { testDatabase } from '../../apps/cloud/test/postgres'
 import { startCloud } from '../../apps/cloud/src/server'
-import { RmDocument } from '../../packages/rm-format/src/index'
-import { editPageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
+import { RmDocument, crdtId, Pen, PenColor } from '../../packages/rm-format/src/index'
+import { polylineToPoints } from '../../packages/rm-ink/src/points'
+import { editPageText, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import type { Save } from './browser'
 import { blankNotebook, init, MemoryStorage, newNotebookKey, Notebook, EditSet, ScriptSession } from './client'
 import { collect, randomKey, Stream, unpack, withBlobs } from './stream'
@@ -24,6 +25,62 @@ function annotated(id: string, text: string) {
     editPageText(parseTextPage(blank(id)),page,text,crypto.randomUUID())
     return page.serialize()
 }
+
+test('equivalent restores share native record IDs even when one copy saw an unrelated mark', async () => {
+    const profile = newNotebookKey('http://127.0.0.1:1')
+    const open = (key = profile) => new Stream(key, {
+        store: new MemoryStorage(), token: async () => { throw Error('offline') }, generation: 1,
+    })
+    const ink = p + '/ink'
+    const accept = (s: Stream, save: Save) =>
+        withBlobs(new Map(), b => s.log.receive(JSON.stringify(save),b))
+    const write = (s: Stream, changes: EditSet, kind: string) => {
+        const {save} = s.prepare(changes,kind)
+        accept(s,save)
+        return save
+    }
+    const put = async (s: Stream, files: [string,Uint8Array][]) =>
+        write(s,(await s.edits(new Map(files)))(),'edit')
+    const restore = (s: Stream, from: Save) =>
+        write(s,withBlobs(new Map(), b => s.log.restore(from.commitment,p,b)),'restore')
+    const read = async (s: Stream) => RmDocument.parse((await s.read(s.version(),ink))!)
+    const stroke = async (s: Stream, x: number) => {
+        const doc = await read(s)
+        doc.appendLine({
+            kind:'line', tool:Pen.MARKER_2, color:PenColor.BLACK, thicknessScale:2, startingLength:0,
+            timestamp:crdtId(0,1), moveId:null,
+            points:polylineToPoints([{x,y:0},{x:x+10,y:10}],{width:40}),
+        },{authorUuid:crypto.randomUUID()})
+        return put(s,[[ink,doc.serialize()]])
+    }
+    const marks = async (s: Stream) => (await read(s)).blocks.flatMap(block =>
+        block.type === 'sceneLineItem' && block.line ? [block.line.points[0]!.x] : [])
+    for (const eraseFirst of [false,true]) {
+        const a = open(), b = open()
+        try {
+            const original = await put(a,[['content',sheet()],[ink,blank(p)],[q+'/ink',blank(q)]])
+            const text = await put(a,[[ink,annotated(p,'A🌱B')]])
+            const one = await stroke(a,20), two = await stroke(a,20), target = await stroke(a,44)
+            const gone = restore(a,original)
+            for (const save of [original,text,one,two,target,gone]) accept(b,save)
+            const extra = await stroke(a,90)
+            const x = restore(a,target), y = restore(b,target)
+            const erased = eraseFirst && restore(a,original)
+            accept(a,y)
+            if (erased) accept(b,erased)
+            for (const save of [x,extra,x]) accept(b,save)
+            expect(a.log.state_hash()).toBe(b.log.state_hash())
+            for (const s of [a,b]) {
+                expect(await marks(s)).toEqual(eraseFirst ? [] : [20,20,44])
+                expect(pageText(await read(s))).toBe(eraseFirst ? '' : 'A🌱B')
+            }
+            if (!eraseFirst) accept(b,restore(a,original))
+            accept(a,restore(b,target))
+            expect(await marks(a)).toEqual([20,20,44])
+            expect(a.log.state_hash()).toBe(b.log.state_hash())
+        } finally { a.close(); b.close() }
+    }
+})
 
 test('stale text and layout edits cannot follow a reused page ID into its replacement', async () => {
     for (const kind of ['ink', 'catalogue', 'both', 'unchanged']) {

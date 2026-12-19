@@ -37,6 +37,10 @@ export function roundTrip(bytes: Uint8Array): Uint8Array {
         import assert from 'node:assert/strict'
         import { readFileSync } from 'node:fs'
         import { roundTrip } from './consumer.js'
+        import * as codec from '@bxff/rm-format'
+        for (const helper of ['mergeRootTextInto', 'mergeLegacyRootTextInto', 'rootTextUnresolvedMergeSlots',
+            'verifyOpaqueRootText', 'rootTextStateKey']) assert.equal(helper in codec, false)
+        assert.equal(typeof codec.insertText, 'function')
         const page = readFileSync(process.argv[1])
         assert.ok(page.equals(roundTrip(page)))
     `, fixture])

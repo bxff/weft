@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
 import { Library, MemoryStorage } from './client'
+import { sendConverted } from './convert'
 import { startCloud } from '../../apps/cloud/src/server'
 import { CloudStore } from '../../apps/cloud/src/store'
 import { verifiedFixture } from '../../apps/cloud/test/relay-fixture'
@@ -15,6 +16,32 @@ import init, { Blobs, ClientLog, EditSet, missing_ranges, PreviousLog, Vault } f
 
 beforeAll(async () => {
     await init({ module_or_path: await Bun.file(new URL('../target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
+})
+
+test('a verified import publishes bounded prefixes and reuses committed objects', async () => {
+    const objects = new Map(Array.from({ length: 17001 }, (_, i) => [String(i), new Uint8Array(1)] as const))
+    const saves = Array.from({ length: 1700 }, (_, i) => ({
+        writer: 'test', seq: i + 1, signature: '', commitment: '', generation: 0, sealer: '', seal: '', header: '', body: '',
+        objects: ['0', ...Array.from({ length: 10 }, (_, j) => String(i * 10 + j + 1))],
+    }))
+    const stored = new Set<string>()
+    let through = 0
+    await sendConverted({
+        async stage(batch) {
+            expect(batch.objects!.size).toBeLessThanOrEqual(1024)
+            for (const id of batch.objects!.keys()) {
+                if (stored.has(id)) throw Error('Duplicate upload')
+                stored.add(id)
+            }
+        },
+        async send(batch) {
+            for (const row of batch) {
+                if (row.seq !== ++through || row.objects.some(id => !stored.has(id))) throw Error('Incomplete prefix')
+            }
+        },
+    }, saves, objects)
+    expect(through).toBe(saves.length)
+    expect(stored.size).toBe(17001)
 })
 
 type Cloud = Awaited<ReturnType<typeof startCloud>>

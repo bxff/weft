@@ -1,7 +1,7 @@
 //! One 3.29 text column can span several root records. Keep the payloads
 //! with their readers: these selections refer back to the original rows.
 //! Neither the SDK nor the native merger needs to expand all deleted clocks.
-use crate::order::{sequence_runs, Id, Item, Run};
+use crate::order::{register_rank, sequence_runs, Id, Item, Run};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -22,8 +22,8 @@ pub struct Projection {
     pub center: bool,
 }
 
-fn wins(next: Id, current: Id) -> bool {
-    next.1 > current.1 || (next.1 == current.1 && next.0 <= current.0)
+fn wins(Id(a, next): Id, Id(b, current): Id) -> bool {
+    register_rank((a, next)) >= register_rank((b, current))
 }
 
 pub fn assemble(frames: &[Frame]) -> Result<Projection, &'static str> {

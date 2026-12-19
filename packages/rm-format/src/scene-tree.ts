@@ -7,7 +7,7 @@
 
 import { type CrdtId, type LwwValue, crdtId, crdtIdKey, isEndMarker } from './crdt-id.js'
 import { CrdtSequence, sequenceAuthors, type AuthorMap, type CrdtSequenceItem } from './crdt-sequence.js'
-import { imageMoveOrigin } from './codec.js'
+import { imageMoveOrigin, membershipWins, stampWins } from './codec.js'
 import { displayedRootTextBlock } from './root-text.js'
 import { type Group, type Text, type Image, type SceneItem, isGroup } from './scene-items.js'
 import { type ImageInfoEntry, type RmBlock, type TreeNodeBlock, toSequenceItem, bytesToUuidLE, compareAuthors } from './blocks.js'
@@ -50,11 +50,39 @@ export class SceneTree {
     }
 }
 
+/** Resolve competing memberships only within this parent, after exact
+ * and compact erasures. Keep every link as a sequence anchor and on disk. */
+export class SceneSequence<T> extends CrdtSequence<T> {
+    constructor(authors: AuthorMap | undefined, private readonly groupId: (value: T) => CrdtId | null) {
+        super(undefined, authors, true)
+    }
+
+    override entries(): [CrdtId, T][] {
+        const entries = super.entries()
+        const selected = new Map<string, CrdtId>()
+        const hidden = new Set<CrdtId>()
+        for (const [id, value] of entries) {
+            const target = this.groupId(value)
+            if (!target) continue
+            const key = crdtIdKey(target)
+            const prior = selected.get(key)
+            if (prior) {
+                const order = this.authors && id.part2 === prior.part2 ? compareAuthors(this.authors, id.part1, prior.part1) : 0
+                const wins = membershipWins(id.part2, prior.part2, order)
+                hidden.add(wins ? prior : id)
+                if (!wins) continue
+            }
+            selected.set(key, id)
+        }
+        return hidden.size ? entries.filter(([id]) => !hidden.has(id)) : entries
+    }
+}
+
 function emptyGroup(nodeId: CrdtId, authors?: AuthorMap): Group {
     return {
         kind: 'group',
         nodeId,
-        children: new CrdtSequence<SceneItem>(undefined, authors, true),
+        children: new SceneSequence<SceneItem>(authors, item => isGroup(item) ? item.nodeId : null),
         label: null,
         visible: null,
         anchorId: null,
@@ -66,10 +94,10 @@ function emptyGroup(nodeId: CrdtId, authors?: AuthorMap): Group {
 
 export { displayedRootTextBlock }
 
-/** At equal clocks, prefer the smaller wire UUID. An identical stamp
- * takes the later value. The absence of a field leaves its value intact. */
+/** Resolve file-local slots only for a tie. Rust ranks the register
+ * identically to text fields and linked moves in the native journal. */
 function newer(authors: AuthorMap, a: CrdtId, b: CrdtId) {
-    return a.part2 !== b.part2 ? a.part2 > b.part2 : compareAuthors(authors, a.part1, b.part1) <= 0
+    return stampWins(a.part2, b.part2, a.part2 === b.part2 ? compareAuthors(authors, a.part1, b.part1) : 0)
 }
 
 function latest<T extends LwwValue<unknown> | null>(authors: AuthorMap, current: T, incoming: T): T {

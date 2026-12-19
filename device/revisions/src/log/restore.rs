@@ -154,26 +154,33 @@ impl Log {
         let mut mapping = BTreeMap::new();
         if target != current {
             let live = current.as_deref().unwrap_or(&blank);
-            // Equal restore intents in two tabs must reserve identical
-            // replacements for the same deleted rows. Derive a private author
-            // from this exact pair, page and lineage, never from arrival time.
+            // Live property assignments use a private writer bound to the
+            // exact edit. Recreated records must be stable across other edits.
+            let desired_hash = ink::native_hash(desired).ok_or(UNREADABLE)?;
             let author: [u8; 16] = Sha256::new()
                 .chain_update(b"weft/restore/3")
                 .chain_update(self.vault.scope)
                 .chain_update(page)
                 .chain_update(ink::native_hash(live).ok_or(UNREADABLE)?)
-                .chain_update(ink::native_hash(desired).ok_or(UNREADABLE)?)
+                .chain_update(desired_hash)
                 .finalize()[..16]
                 .try_into()
                 .unwrap();
-            // A sheet with no .rm file represents an unannotated source
-            // page. Its synthetic blank has no migration provenance.
-            let (after, aliases) = if annotation && (current.is_none() || target.is_none()) {
-                ink::restore_annotation(live, desired, author, 0, current.is_none())
-            } else {
-                ink::native_restore(live, desired, author, 0)
-            }
-            .ok_or(UNREADABLE)?;
+            // A private draft and its original page share a lineage.
+            let source = Sha256::new()
+                .chain_update(
+                    self.basis()
+                        .map(|b| b.stream.clone())
+                        .unwrap_or_else(|| self.scope()),
+                )
+                .chain_update(page)
+                .chain_update(desired_hash)
+                .finalize()
+                .into();
+            let absent = (annotation && (current.is_none() || target.is_none()))
+                .then_some(current.is_none());
+            let (after, aliases) =
+                ink::recorded_restore(live, desired, author, source, absent).ok_or(UNREADABLE)?;
             changes.put(key, current, Some(after))?;
             mapping = aliases;
         }

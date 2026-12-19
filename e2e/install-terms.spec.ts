@@ -72,6 +72,7 @@ test('self-hosted setup uses the signed-in library and rejects an incomplete pro
         await device.click()
         await page.getByTestId('revoke-confirm').click()
         await expect(device).toHaveCount(0)
+        await expect(page.getByTestId('revoked-device')).toContainText('change the library key')
         await page.goto(relay.origin + '/settings')
         await reconnect(original)
         const replacement = await downloadProfile('updated-tablet.json')

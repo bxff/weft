@@ -104,11 +104,9 @@ export class CrdtSequence<T> {
 export function toposortItems<T>(
     items: readonly CrdtSequenceItem<T>[],
     authors?: AuthorMap | Precedes,
-    { rejectCycles = false, clockOf, scene = false }: {
+    { rejectCycles = false, scene = false }: {
         scene?: boolean
         rejectCycles?: boolean
-        /** Logical clock before a text projection had to renumber a run. */
-        clockOf?: (id: CrdtId) => number
     } = {},
 ): CrdtId[] {
     if (!items.length) return []
@@ -140,7 +138,7 @@ export function toposortItems<T>(
             rows[cursor++] = ranks.get(crdtIdKey(id)) ?? 0
             return
         }
-        const clock = clockOf ? clockOf(id) : id.part2
+        const clock = id.part2
         if (id.part1 !== (id.part1 & 0xffff) || !Number.isSafeInteger(clock) || clock < 0 || clock >= 2 ** 48) {
             throw new Error('Invalid native sequence ID')
         }

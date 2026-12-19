@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte'
+    import { setupCommand, weftCli } from '$lib/installer'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     import ShellCommand from '$lib/components/ShellCommand.svelte'
@@ -8,21 +9,11 @@
     let copied = $state(false)
     let backupConfirmed = $state(false)
     let legacyTablet = $state(false)
-    // Setup parameters (map 1:1 to weft CLI flags).
-    let autoUpdate = $state(true) //   --no-auto-reinstall when off: boot-guard self-heal after OTA
-    // --store-timeout -> XOCHITL_STORE_TIMEOUT (xochitl.service drop-in): how
-    // long xochitl buffers strokes before writing the .rm to disk. Lower =
-    // faster tablet->web sync (daemon sees the write sooner). Default 1000ms.
+    let autoUpdate = $state(false)
     let storeTimeout = $state(500)
-
     let origin = $state('https://weft.page')
     onMount(() => { origin = location.origin })
-    const command = $derived(
-        'bun apps/cli/src/cli.ts setup' + (legacyTablet ? ' --experimental-rm2' : '') +
-            ' --connect ' + origin +
-            (storeTimeout && storeTimeout > 500 ? ' --store-timeout ' + Math.round(storeTimeout) : '') +
-            (autoUpdate ? '' : ' --no-auto-reinstall'),
-    )
+    const command = $derived(setupCommand(origin, { legacyTablet, autoUpdate, storeTimeout }))
 
     async function copy() {
         try {
@@ -63,12 +54,11 @@
 
         <h2 id="prepare" class="setup-step">1. Get ready on your computer.</h2>
         <p class="mt-2 mb-4">
-            Install <a href="https://bun.sh/docs/installation" class="wf-link">Bun</a>
-            and make sure OpenSSH is available. <a href="/docs/self-hosting#build-the-tablet-companion" class="wf-link">Build the tablet companion</a>
-            from the same checkout you’ll use for setup.
-            {#if legacyTablet}
-                For reMarkable 1 or 2, build for <code>armv7-unknown-linux-musleabihf</code>.
-            {/if}
+            Install <a href="https://bun.sh/docs/installation" class="wf-link">Bun</a>,
+            <a href="https://nodejs.org/" class="wf-link">Node.js</a> 22.2 or later and OpenSSH.
+            For the verified release, install a recent <a href="https://cli.github.com/" class="wf-link">GitHub CLI</a>
+            and run <code class="wf-icode">gh auth login</code> for GitHub.com.
+            You can also <a class="wf-link" href="/docs/tools#build-from-source">build from source</a>.
         </p>
         <p class="my-4">
             Sign in to <a href="/library" class="wf-link" target="_blank" rel="noopener">Library</a>.
@@ -76,8 +66,8 @@
             <strong>Use the same installer for a new or reset tablet.</strong> You can sign in on this computer without your old tablet.
         </p>
         <p class="my-4">
-            Already syncing with Weft? <a class="wf-link" href="/docs/self-hosting#install-an-encrypted-profile">Update your installation</a>
-            instead of adding the tablet again.
+            Already syncing with Weft? <a class="wf-link" href="/docs/tools#update-an-encrypted-tablet">Update your installation</a>
+            to keep this tablet’s profile and offline edits. Skip the reset and the new connection below.
         </p>
 
         {#if !legacyTablet}
@@ -126,7 +116,7 @@
             Recreate the folders on the tablet with the names they had before the reset.
             Use the backup folder on your computer as the input.
         </p>
-        <ShellCommand command={'bun apps/cli/src/cli.ts restore --input "$HOME/reMarkable backup"'} />
+        <ShellCommand command={weftCli + ' restore --input "$HOME/reMarkable backup"'} />
         <p class="my-2">
             Confirm when prompted. Weft checks the restored files and native ink.
             Adding <code class="wf-icode">--to-root</code> discards the folder layout and puts all documents in My files.
@@ -170,12 +160,13 @@
 
         <h2 id="install" class="setup-step">{legacyTablet ? '3. Run the installer.' : '6. Run the installer.'}</h2>
         <p class="mt-2 mb-4">
-            This pauses reMarkable Cloud sync. Run the command from the Weft repository.
+            This pauses reMarkable Cloud sync. Run the command in Terminal.
             Enter the tablet’s SSH password when asked. Open the private link printed in your terminal
             on this computer. Sign in, unlock your library and choose <strong>Connect tablet</strong>.
             If your browser blocks the connection, save the profile it offers. You can also get a file from
             <a class="wf-link" href="/settings#tablet" target="_blank" rel="noopener">Settings → Add tablet → Save tablet profile</a>.
-            Follow the <a class="wf-link" href="/docs/self-hosting#install-an-encrypted-profile">file instructions</a>.
+            Replace <code class="wf-icode">--connect {origin}</code> in the command with
+            <code class="wf-icode">--profile ~/Downloads/tablet.json</code> to use the saved file.
         </p>
 
         <div class="my-3 flex flex-col gap-2 text-[14px]">
@@ -183,6 +174,16 @@
                 <input type="checkbox" bind:checked={autoUpdate} class="accent-[var(--blue)]" />
                 <span style="color: var(--gray-b)">Try to keep Weft after firmware updates</span>
             </label>
+            {#if autoUpdate}
+                <p>
+                    Automatic reinstall requires a source build. Use Rust, Zig and <code>cargo-zigbuild</code> to
+                    <a class="wf-link" href="/docs/self-hosting#build-the-tablet-companion">build the tablet companion</a>
+                    for {legacyTablet ? 'reMarkable 1 or 2' : 'Paper Pro'}.
+                    Run setup from the root of the same checkout.
+                </p>
+            {:else}
+                <p>Setup verifies the tablet release with GitHub CLI. After a firmware update, you may need to run setup again.</p>
+            {/if}
             <label class="flex flex-wrap items-center gap-2.5">
                 <span style="color: var(--gray-b)">Tablet → web delay</span>
                 <input
@@ -215,7 +216,7 @@
         <h2 id="firmware-updates" class="setup-step">Automatic firmware updates</h2>
         <p class="my-4">
             A firmware update can pause Weft or restart reMarkable Cloud sync. Check the tablet’s sync settings
-            before editing. Connect over USB and run <code class="wf-icode">bun apps/cli/src/cli.ts doctor</code>
+            before editing. Connect over USB and run <code class="wf-icode">{weftCli} doctor</code>
             to check the companion.
         </p>
     </main>

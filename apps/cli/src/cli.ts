@@ -338,6 +338,12 @@ const migration = flags['from-v1']
 const supports = (binary: string, text: string) =>
     `LC_ALL=C tr '\\000' '\\n' < ${binary} | LC_ALL=C grep -qF -- '${text}'`
 
+// The previous journal reader also advertises encrypted-profile=v1.
+const incompatibleJournal = (binary: string) =>
+    `! ${supports(binary, 'weft-journal=v3')} ||
+       ! format=$(${binary} --check-journal-format) ||
+       [ "$format" != weft-journal=v3 ]`
+
 const firmwarePreflight = (binary: string): string => `check_sync_profile() {
     if ! ${supports(binary, 'weft-dbus-profile=')}; then
         echo 'FIRMWARE MISMATCH: this Weft daemon lacks the D-Bus profile check' >&2
@@ -572,6 +578,10 @@ if [ "$encrypted" = 0 ] && [ "${config ? 1 : 0}" = 0 ]; then
 fi
 if ! ${supports(binary, 'weft-encrypted-profile=v1')}; then
     echo 'This build cannot install an encrypted tablet profile.' >&2
+    exit 1
+fi
+if ${incompatibleJournal(binary)}; then
+    echo 'This companion cannot use the current journal format. Rebuild it from the same checkout as the installer or select a current tablet release.' >&2
     exit 1
 fi
 set -- ${config ? incoming : installed}
@@ -940,8 +950,7 @@ if grep -qxF '# weft-sync-mode=paired' "$generator" 2>/dev/null; then
     seed=
 fi
 for binary in ${INSTALL_DIR}/rmsyncd ${paired.deployment}/rmsyncd; do
-    if ! ${supports('"$binary"', 'weft-journal=v3')} ||
-       [ "$("$binary" --check-journal-format)" != weft-journal=v3 ]; then
+    if ${incompatibleJournal('"$binary"')}; then
         echo 'Both companions must use the current journal format. If already paired, run weft setup --weft-only first. Update the installed companion with weft setup --no-auto-reinstall using the same current build or release, then retry paired setup.' >&2
         exit 1
     fi

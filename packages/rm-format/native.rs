@@ -123,6 +123,20 @@ pub fn varuint() -> bool {
 #[path = "../../device/revisions/src/order.rs"]
 pub mod order;
 
+/// Compare two physical records without transferring a page or allocating
+/// a second author table. The SDK supplies the incoming wire UUID's ordering
+/// relative to the current one. All native clocks fit exactly in a JS number.
+#[no_mangle]
+pub fn stamp_wins(next: f64, current: f64, author_order: i32) -> bool {
+    order::register_rank((author_order, next as u64)) >= order::register_rank((0, current as u64))
+}
+
+#[no_mangle]
+pub fn membership_wins(next: f64, current: f64, author_order: i32) -> bool {
+    order::membership_rank((author_order, next as u64))
+        > order::membership_rank((0, current as u64))
+}
+
 #[no_mangle]
 pub fn sequence_order(reject_cycles: bool, ranked: bool, scene: bool) -> bool {
     run(|input, output| {

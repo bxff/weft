@@ -174,6 +174,9 @@ test('repeated image registries choose the last row per block and compare fields
     const other = 'ff000001-0000-4000-8000-000000000000'
     for (const [a, x, b, y, firstWins] of [
         [1, 25, 2, 24, true], [1, 24, 2, 25, false],
+        // The WASM bridge must not truncate native clocks to 32 bits.
+        [1, 2 ** 40 + 25, 2, 25, true], [2, 25, 1, 2 ** 40 + 25, false],
+        [1, 2 ** 48 - 4096, 2, 2 ** 48 - 4096, false],
         [1, 25, 2, 25, false], [2, 25, 1, 25, true], [1, 25, 1, 25, false],
         [0, 0, 0, 0, false], [0, 25, 2, 25, true], [2, 25, 0, 25, false],
         [4, 25, 2, 25, true], [2, 25, 4, 25, false], [4, 25, 5, 25, false],

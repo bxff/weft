@@ -104,3 +104,46 @@ describe('layers', () => {
         expect(lineParents).toHaveLength(2)
     })
 })
+
+test('competing live group links display once per parent and keep their physical anchors', () => {
+    // The larger wire UUID wins an equal clock, opposite to a field register.
+    const a = '00000100-0000-4000-a000-000000000001'
+    const b = '00000001-0000-4000-a000-000000000001'
+    for (const reverse of [false, true]) for (const clock of [45, 46, 47]) {
+        const doc = RmDocument.empty(a)
+        const original = doc.blocks.find(block => block.type === 'sceneGroupItem')!
+        const first = { ...original, itemId: crdtId(1, 46) }
+        const second = { ...original, itemId: crdtId(doc.resolveAuthor(b), clock) }
+        original.deletedLength = 1
+        original.nodeId = null
+        doc.blocks.push(...(reverse ? [second, first] : [first, second]))
+        doc.appendLine(stroke(), { authorUuid: a })
+        const bytes = doc.serialize()
+        const page = RmDocument.parse(bytes)
+        const tree = page.tree()
+        const winner = clock < 46 ? first.itemId : second.itemId
+        expect(page.layers().map(layer => layer.itemId)).toEqual([winner])
+        expect(tree.root.children.entries().map(([id]) => id)).toEqual([winner])
+        expect(tree.root.children.orderedIds()).toHaveLength(3)
+        expect([...tree.walk()].map(([, item]) => item.kind)).toEqual(['group', 'line'])
+        expect(page.serialize()).toEqual(bytes)
+    }
+})
+
+test('an erased membership cannot hide a live link or one under a different parent', () => {
+    const doc = RmDocument.empty(AUTHOR)
+    const layer = doc.blocks.find(block => block.type === 'sceneGroupItem')!
+    const parent = doc.createLayer('Other', { authorUuid: AUTHOR })
+    doc.blocks.push(
+        { ...layer, itemId: crdtId(1, 55) },
+        { ...layer, nodeId: null, itemId: crdtId(1, 54), deletedLength: 2 },
+        { ...layer, parentId: parent, itemId: crdtId(1, 60) },
+        { ...layer, parentId: parent, itemId: crdtId(1, 61) },
+    )
+    const bytes = doc.serialize()
+    const page = RmDocument.parse(bytes)
+    expect(page.layers().map(row => row.itemId)).toContainEqual(layer.itemId)
+    expect(page.layers()).toHaveLength(2)
+    expect(page.tree().get(parent)!.children.entries().map(([id]) => id)).toEqual([crdtId(1, 61)])
+    expect(page.serialize()).toEqual(bytes)
+})

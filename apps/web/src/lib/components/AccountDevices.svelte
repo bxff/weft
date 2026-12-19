@@ -3,13 +3,15 @@
     import type { Access, AccessEntry } from '$lib/keys'
     import type { LibraryAccess } from '$lib/library-access'
 
-    let { access, account, disabled = false }: {
+    let { access, account, manage, disabled = false }: {
         access: Access
         account: LibraryAccess | undefined
         disabled?: boolean
+        manage?: () => void
     } = $props()
 
     let error = $state<string | null>(null)
+    let revokedDevice = $state(false)
     let devices = $state<AccessEntry[]>([])
     let keys = $state<AccessEntry[]>([])
 
@@ -73,6 +75,7 @@
         try {
             await session.revoke(kind, id)
             if (!session.current()) return
+            if (kind === 'device') revokedDevice = true
             if (fresh?.id === id) fresh = null
             await refresh()
         } catch (e) {
@@ -139,6 +142,16 @@
 <section id="devices" tabindex="-1">
     <h2>Devices and API keys</h2>
     {#if error}<p class="wrap-anywhere text-red" role="alert" data-testid="access-error">{error}</p>{/if}
+    {#if revokedDevice}
+        <p role="status" data-testid="revoked-device">
+            Device access revoked. If someone else has its profile, change the library key to protect future edits.
+            {#if manage && typeof navigator !== 'undefined' && navigator.locks}
+                <button class="wf-link cursor-pointer" {disabled} onclick={manage}>Review key change</button>
+            {:else}
+                Unlock your library and open Advanced recovery in Settings.
+            {/if}
+        </p>
+    {/if}
     {#if all.length}
         <ul class="mt-1 divide-y divide-gray-2">
             {#each all as r (r.id)}{@render row(r.kind, r.id, r.label, r.preview, r.lastUsedAt)}{/each}

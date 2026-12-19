@@ -47,6 +47,12 @@ Keep the original bytes. Save and reuse the converted page across clients so eac
 
 For an original combined `.lines` document, `splitLines(bytes)` returns an array of v5 pages in document order. It throws if any page is incomplete.
 
+## Upgrading from 0.0.4
+
+Version 0.1.0 removes the TypeScript text mergers (`mergeRootTextInto` and `mergeLegacyRootTextInto`), their helpers (`rootTextUnresolvedMergeSlots`, `verifyOpaqueRootText`, `rootTextStateKey`) and the types `RootTextLineage` and `RootTextMergeLineage`.
+
+Standalone page editing still works. Weft merges entire pages in Rust through its [encrypted notebook SDK](https://weft.page/docs/api#sdk). If you call a retired helper, pin `@bxff/rm-format@0.0.4` until you can switch to notebook synchronization.
+
 ## WebAssembly
 
 The first codec operation instantiates the bundled module. Browsers with a restrictive content security policy need WebAssembly compilation enabled through `'wasm-unsafe-eval'` in `script-src`.

@@ -11,7 +11,6 @@ import {
     deleteText,
     setParagraphStyle,
     linearizeRootText,
-    mergeRootTextInto,
     rootTextCharPositions,
     crdtId,
     crdtIdKey,
@@ -117,20 +116,6 @@ test('astral text uses two native clocks and one editor position per scalar', ()
         expect(copy.rootTextBlock!.textItems.find(item => item.deletedLength))
             .toMatchObject({ itemId: id(1), deletedLength: 2, value: null })
     }
-})
-
-test('concurrent insertion and erasure retain the native clocks of astral text', () => {
-    const doc = RmDocument.empty(WEB)
-    createRootText(doc)
-    const first = insertText(doc, null, '🌱b', { authorUuid: WEB })
-    const incoming = roundtrip(doc)
-    insertText(incoming, first, '𠀀', { authorUuid: TABLET })
-    deleteText(doc, [first])
-    const reversed = roundtrip(incoming)
-    mergeRootTextInto(reversed, roundtrip(doc))
-    mergeRootTextInto(doc, incoming)
-    expect(textOf(roundtrip(doc))).toBe('𠀀b')
-    expect(textOf(roundtrip(reversed))).toBe('𠀀b')
 })
 
 test('overlapping IDs from a scalar-counting writer remain readable without destructive edits', () => {
@@ -401,90 +386,6 @@ describe('inline format codes (bold/italic)', () => {
         applyPlan(back, T('one  three', '..........'))
         expect(spansOf(back)[0]!.every((s) => !s.bold && !s.italic)).toBe(true)
     })
-})
-
-test('equal paragraph style clocks prefer the smaller wire author UUID in either merge order', () => {
-    // These UUIDs are deliberately ordered differently as strings and on wire.
-    const canonicalFirst = '00000001-0000-4000-a000-000000000001'
-    const wireFirst = '00000100-0000-4000-a000-000000000001'
-    const doc = RmDocument.empty(TABLET)
-    createRootText(doc)
-    insertText(doc, null, 'Styled paragraph', { authorUuid: TABLET })
-
-    const style = (authorUuid: string, value: ParagraphStyle, clock: number) => {
-        const copy = roundtrip(doc)
-        const author = copy.resolveAuthor(authorUuid)
-        copy.rootTextBlock!.text.styles.set('0:0', { timestamp: crdtId(author, clock), value })
-        return copy
-    }
-    const winner = style(wireFirst, ParagraphStyle.HEADING, 100)
-    const loser = style(canonicalFirst, ParagraphStyle.PLAIN, 100)
-    for (const [source, incoming] of [[winner, loser], [loser, winner]] as const) {
-        const head = roundtrip(source)
-        mergeRootTextInto(head, incoming)
-        const merged = roundtrip(head)
-        const result = merged.rootTextBlock!.text.styles.get('0:0')!
-        expect(result.value).toBe(ParagraphStyle.HEADING)
-        expect(result.timestamp.part2).toBe(100)
-        expect(merged.authorTable().get(result.timestamp.part1)).toBe(wireFirst)
-    }
-
-    const later = style(canonicalFirst, ParagraphStyle.PLAIN, 101)
-    mergeRootTextInto(winner, later)
-    expect(roundtrip(winner).rootTextBlock!.text.styles.get('0:0')!.value).toBe(ParagraphStyle.PLAIN)
-})
-
-test('an unresolved non-system author does not win an equal paragraph style clock', () => {
-    const doc = RmDocument.empty(TABLET)
-    createRootText(doc)
-    insertText(doc, null, 'Styled paragraph', { authorUuid: TABLET })
-    const unresolved = roundtrip(doc)
-    unresolved.rootTextBlock!.text.styles.set('0:0', {
-        timestamp: crdtId(40, 100), value: ParagraphStyle.HEADING,
-    })
-    expect(unresolved.authorTable().has(40)).toBe(false)
-    const resolved = roundtrip(doc)
-    resolved.rootTextBlock!.text.styles.set('0:0', {
-        timestamp: crdtId(resolved.resolveAuthor(TABLET), 100), value: ParagraphStyle.BOLD,
-    })
-
-    for (const [source, incoming] of [[unresolved, resolved], [resolved, unresolved]] as const) {
-        const head = roundtrip(source)
-        mergeRootTextInto(head, incoming)
-        const actual = roundtrip(head).rootTextBlock!.text.styles.get('0:0')!
-        expect(actual.value).toBe(ParagraphStyle.BOLD)
-    }
-})
-
-
-test('an incoming paragraph style replaces the identical author and clock register', () => {
-    const local = RmDocument.empty(TABLET)
-    createRootText(local)
-    insertText(local, null, 'Styled paragraph', { authorUuid: TABLET })
-    const stamp = crdtId(local.resolveAuthor(TABLET), 100)
-    local.rootTextBlock!.text.styles.set('0:0', { timestamp: stamp, value: ParagraphStyle.HEADING })
-    const incoming = roundtrip(local)
-    incoming.rootTextBlock!.text.styles.set('0:0', { timestamp: stamp, value: ParagraphStyle.BOLD })
-    mergeRootTextInto(local, incoming)
-    expect(roundtrip(local).rootTextBlock!.text.styles.get('0:0')).toEqual({
-        timestamp: stamp,
-        value: ParagraphStyle.BOLD,
-    })
-})
-
-test('an incoming text author cannot acquire an unresolved origin slot', () => {
-    const baseAuthor = 'a0000000-0000-4000-a000-000000000001'
-    const newAuthor = 'a0000000-0000-4000-a000-000000000002'
-    const base = RmDocument.empty(baseAuthor)
-    createRootText(base)
-    const incoming = RmDocument.empty(newAuthor)
-    createRootText(incoming)
-    insertText(incoming, null, 'Text', { authorUuid: newAuthor })
-    incoming.rootTextBlock!.textItems[0]!.leftId = crdtId(2, 27)
-    mergeRootTextInto(base, incoming)
-    expect(base.authorTable().has(2)).toBe(false)
-    expect(base.authorTable().get(3)).toBe(newAuthor)
-    expect(base.rootTextBlock!.textItems[0]!.leftId).toEqual(crdtId(2, 27))
 })
 
 test('browser paragraph size changes preserve native indent and opaque properties', () => {

@@ -6,6 +6,7 @@
 //! signed originals and leave the installed page alone in that case.
 use super::*;
 use crate::codec::read_block;
+use crate::order::register_rank as rank;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
@@ -13,8 +14,10 @@ use std::cmp::Reverse;
 mod items;
 mod restore;
 pub use restore::native_restore;
+#[cfg(test)]
+pub(crate) use restore::restore_annotation;
 pub(super) use restore::Restore;
-pub(crate) use restore::{import_snapshot, rebind_snapshot, restore_annotation};
+pub(crate) use restore::{import_snapshot, rebind_snapshot, recorded_restore};
 mod materialize;
 pub(super) use materialize::sequence_item;
 
@@ -142,10 +145,6 @@ impl NativeCheckpoint {
 
 fn resolved((slot, clock): Key, table: &Table) -> Id {
     (if slot == 0 { SYSTEM } else { table[&slot] }, clock)
-}
-
-fn rank((uuid, clock): Id) -> (u64, Reverse<Uuid>) {
-    (clock, Reverse(uuid))
 }
 
 pub(super) fn prefer(a: Key, b: Key, table: &Table) -> bool {

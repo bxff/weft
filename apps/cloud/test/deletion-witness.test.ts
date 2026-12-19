@@ -20,9 +20,11 @@ const peer = "user_fixturePeer";
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const jwtKey = publicKey.export({ type: "spki", format: "pem" }).toString();
 const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+// The verifier caches by key ID across in-process fixture reruns.
+const fixtureKid = "weft-witness-" + crypto.randomUUID();
 function token(user = owner) {
   const now = Math.floor(Date.now() / 1000);
-  const body = b64({ alg: "RS256", typ: "JWT", kid: "weft-witness-integration-fixture" }) + "." + b64({ sub: user, azp: origin, iss: issuer,
+  const body = b64({ alg: "RS256", typ: "JWT", kid: fixtureKid }) + "." + b64({ sub: user, azp: origin, iss: issuer,
     sid: "sess_test_fixture", fva: [0, -1], iat: now, nbf: now - 5, exp: now + 60 });
   return body + "." + sign("RSA-SHA256", Buffer.from(body), privateKey).toString("base64url");
 }

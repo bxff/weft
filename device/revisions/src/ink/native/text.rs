@@ -681,7 +681,7 @@ impl<'a> Text<'a> {
     ) -> Option<Option<Self>> {
         let Some(best) = texts.iter().map(|t| &t.shell).max_by_key(|s| {
             s.stamp
-                .map(|(slot, clock)| (clock, std::cmp::Reverse(table[&slot])))
+                .map(|(slot, clock)| crate::order::register_rank((table[&slot], clock)))
         }) else {
             return Some(None);
         };

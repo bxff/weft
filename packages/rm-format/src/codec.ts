@@ -20,6 +20,8 @@ interface Native {
     frame(): number
     text_value(read: boolean): number
     style(requireKnown?: boolean): number
+    membership_wins(next: number, current: number, authorOrder: number): number
+    stamp_wins(next: number, current: number, authorOrder: number): number
     sequence_order(rejectCycles: boolean, ranked: boolean, scene: boolean): number
 }
 
@@ -64,6 +66,14 @@ export function imageMoveOrigin(extraValueData: Uint8Array): CrdtId | null {
 export function withImageMoveOrigin(extraValueData: Uint8Array, firstPlacement: CrdtId): Uint8Array {
     const { part1, part2 } = firstPlacement
     return transfer(extraValueData, [part1, part2], api => api.image_origin()).data.slice()
+}
+
+export function membershipWins(next: number, current: number, authorOrder: number): boolean {
+    return !!native().membership_wins(next, current, authorOrder)
+}
+
+export function stampWins(next: number, current: number, authorOrder: number): boolean {
+    return !!native().stamp_wins(next, current, authorOrder)
 }
 
 export function sequence_order(rows: Uint32Array, authors: Uint8Array, rejectCycles: boolean, ranked: boolean, scene: boolean): Uint32Array {

@@ -1,3 +1,4 @@
+import { nativePage, widthPage } from '../../packages/rm-format/test/column-fixtures'
 import { beforeAll, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import init, { Blobs, ClientLog, EditSet, merge_scene, Vault } from '../target/revisions/weft_revisions.js'
@@ -686,4 +687,117 @@ test('a new item colliding with a head-only tombstone defers instead of silently
     const erased = head.appendLine(line(20), { authorUuid: tablet })
     head.tombstone(erased.itemId)
     expect(resolve(base, local, head)).toBeUndefined()
+})
+
+test('simultaneous edits keep both copies of a repeated column in one text sequence', () => {
+    const initial = RmDocument.empty(owner)
+    createRootText(initial)
+    const shared = insertText(initial, null, 'A', { authorUuid: owner })
+    initial.rootTextBlock!.blockId = crdtId(1, 37)
+    const next = RmDocument.empty(owner)
+    createRootText(next, { width: 200 })
+    next.reserveThrough(initial.maxClock())
+    insertText(next, null, 'Z', { authorUuid: owner })
+    initial.blocks.push(next.rootTextBlock!)
+    const { base, local, head } = branches(initial)
+    insertText(local, shared, ' browser', { authorUuid: tablet })
+    insertText(head, shared, ' tablet', { authorUuid: owner })
+    const result = replay(base, [local, head]).page!
+    const display = (doc: RmDocument) => linearizeRootText(doc.rootTextBlock!.text)
+        .flatMap(p => p.spans.map(s => s.text)).join('')
+    expect(display(result)).toBe('A browser tabletZ')
+    const id = result.rootTextBlock!.blockId
+    expect([result.authorTable().get(id.part1), id.part2]).toEqual([owner, 37])
+    expect(display(merge(base, local, result))).toBe(display(result))
+})
+
+test('the journal splits protected native text only for an observed edit', () => {
+    const base = nativePage('\uFEFFNotebook')
+    const original = RmDocument.parse(base)
+    const local = RmDocument.parse(base)
+    deleteText(local, [crdtId(1, 20)])
+    const erased = replay(base, [local, original]).page!
+    expect(erased.rootTextBlock!.textItems.some(i => i.valueWire)).toBe(false)
+    const display = (doc: RmDocument) => linearizeRootText(doc.rootTextBlock!.text)
+        .flatMap(p => p.spans.map(s => s.text)).join('')
+    expect(display(erased)).toBe('otebook')
+
+    const left = RmDocument.parse(base), right = RmDocument.parse(base)
+    insertText(left, crdtId(1, 27), '[WEB]', { authorUuid: tablet })
+    insertText(right, crdtId(1, 27), '[PEER]', { authorUuid: relay })
+    const saved = replay(base, [left, right]).page!
+    expect(display(saved)).toBe('Notebook[WEB][PEER]')
+    expect(saved.rootTextBlock!.textItems[0]!.valueWire?.bytes)
+        .toEqual(original.rootTextBlock!.textItems[0]!.valueWire!.bytes)
+    const unrelated = RmDocument.empty(owner).serialize()
+    const different = RmDocument.parse(nativePage('Notebook'))
+    expect(replay(unrelated, [original, different]).pending.length).toBeGreaterThan(0)
+    expect(original.serialize()).toEqual(base)
+})
+
+test('paragraph styles compare wire UUIDs and refuse an ambiguous stamp', () => {
+    const initial = RmDocument.empty(owner)
+    createRootText(initial)
+    insertText(initial, null, 'Title', { authorUuid: owner })
+    const base = initial.serialize()
+    const style = (author: string, value: ParagraphStyle, clock: number, slot?: number) => {
+        const page = RmDocument.parse(base)
+        page.rootTextBlock!.text.styles.set('0:0', { timestamp: crdtId(slot ?? page.resolveAuthor(author), clock), value })
+        return page
+    }
+    const wire = '00000100-0000-4000-a000-000000000001'
+    const other = '00000001-0000-4000-a000-000000000001'
+    const winner = style(wire, ParagraphStyle.HEADING, 100)
+    const saved = replay(base, [winner, style(other, ParagraphStyle.BOLD, 100)]).page!
+    const stamp = saved.rootTextBlock!.text.styles.get('0:0')!
+    expect(stamp.value).toBe(ParagraphStyle.HEADING)
+    expect(saved.authorTable().get(stamp.timestamp.part1)).toBe(wire)
+    expect(replay(base, [winner, style(other, ParagraphStyle.BOLD, 101)]).page!
+        .rootTextBlock!.text.styles.get('0:0')!.value).toBe(ParagraphStyle.BOLD)
+    for (const collision of [style(wire, ParagraphStyle.BOLD, 100), style(other, ParagraphStyle.BOLD, 100, 40)]) {
+        expect(replay(base, [winner, collision]).pending.length).toBeGreaterThan(0)
+        expect(resolve(base, winner, collision)).toBeUndefined()
+        expect(resolve(base, collision, winner)).toBeUndefined()
+    }
+})
+
+test('a foreign author cannot take over the missing origin of another text run', () => {
+    const { base, local, head } = branches()
+    createRootText(local)
+    insertText(local, null, 'Text', { authorUuid: owner })
+    local.rootTextBlock!.textItems[0]!.leftId = crdtId(2, 27)
+    createRootText(head)
+    insertText(head, null, 'Other', { authorUuid: tablet })
+    const before = local.serialize()
+    expect(replay(base, [local, head]).pending.length).toBeGreaterThan(0)
+    expect(local.serialize()).toEqual(before)
+})
+
+test('typed width registers agree across writers and preserve incompatible extensions', () => {
+    const a = '00000001-0000-4000-a000-000000000001'
+    const b = '00000100-0000-4000-a000-000000000001'
+    const base = RmDocument.empty(a).serialize()
+    const width = (writer: string, value: number, clock: number, extended = false, slot = 1) => {
+        const doc = RmDocument.parse(widthPage(writer, value, clock, slot))
+        if (!extended) {
+            const block = doc.rootTextBlock!
+            block.extraData = block.widthData!.extraData = block.widthData!.register!.extraData = new Uint8Array()
+        }
+        return doc
+    }
+    for (const [clock, effective, author] of [[99, 936, a], [100, 700, b], [101, 700, b]] as const) {
+        const merged = replay(base, [width(a, 936, 100), width(b, 700, clock)]).page!
+        const column = merged.rootTextBlock!
+        expect(column.text.width).toBe(effective)
+        const stamp = column.widthData!.register!.timestamp
+        expect(merged.authorTable().get(stamp.part1)).toBe(author)
+        expect(stamp.part2).toBe(Math.max(clock, 100))
+    }
+    // Unresolved stamps or differing opaque fields cannot be replaced silently.
+    for (const other of [width(b, 700, 101, true), width(b, 700, 101, false, 2), width(a, 750, 100)]) {
+        const first = width(a, 936, 100)
+        const before = other.serialize()
+        expect(replay(base, [first, other]).pending.length).toBeGreaterThan(0)
+        expect(other.serialize()).toEqual(before)
+    }
 })

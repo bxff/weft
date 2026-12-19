@@ -71,7 +71,9 @@ fn pen_payload(data: &mut &[u8], version: u8, native: bool) -> Option<()> {
 }
 
 mod native;
-pub(crate) use native::changes::{import_snapshot, rebind_snapshot, restore_annotation};
+#[cfg(test)]
+pub(crate) use native::changes::restore_annotation;
+pub(crate) use native::changes::{import_snapshot, rebind_snapshot, recorded_restore};
 pub use native::changes::{
     native_apply, native_changes, native_hash, native_merge, native_restore, NativeChange,
     NativeCheckpoint,

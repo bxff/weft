@@ -7,6 +7,19 @@ use std::collections::{BTreeMap, BinaryHeap};
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Id(pub [u8; 16], pub u64);
 
+/// Native field registers and linked pen/photo placements prefer the largest
+/// clock, then the smallest wire UUID. This differs from sequence priority.
+/// Callers decide whether an identical stamp is a physical repeat or a conflict.
+pub(crate) fn register_rank<A>((author, clock): (A, u64)) -> (u64, Reverse<A>) {
+    (clock, Reverse(author))
+}
+
+/// Concurrent memberships of one group in a parent prefer the larger
+/// wire UUID at equal clocks, unlike field registers.
+pub(crate) fn membership_rank<A>((author, clock): (A, u64)) -> (u64, A) {
+    (clock, author)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Item {
     pub id: Id,

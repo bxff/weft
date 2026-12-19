@@ -4,7 +4,7 @@
  * P-stroke page O(P^2). appendLines computes both once per batch.
  */
 import { describe, expect, test } from 'bun:test'
-import { RmDocument, crdtId, crdtIdKey, END_MARKER, Pen, PenColor, isLine, createRootText, insertText, lww, mergeRootTextInto, mergeLegacyRootTextInto } from '../src/index'
+import { RmDocument, crdtId, crdtIdKey, END_MARKER, Pen, PenColor, isLine, createRootText, insertText, lww } from '../src/index'
 import { RESERVED_CLOCK_FLOOR } from '../src/crdt-id'
 import { polylineToPoints } from '../../rm-ink/src/points'
 
@@ -108,21 +108,6 @@ describe('appendLines', () => {
         expect(doc.serialize()).toEqual(before)
         expect(insertText(doc, null, 'A', { authorUuid }).part2).toBe(RESERVED_CLOCK_FLOOR - 1)
         expect(() => doc.appendLine(mkLine(4), { authorUuid })).toThrow(/clock/)
-    })
-
-    test('a failed text merge leaves earlier runs and authors untouched', () => {
-        const other = RmDocument.empty(A)
-        createRootText(other)
-        const first = insertText(other, null, 'a', { authorUuid: A })
-        insertText(other, first, 'b', { authorUuid: A })
-        const doc = RmDocument.empty('b0000000-0000-4000-a000-000000000002')
-        createRootText(doc)
-        doc.rootTextBlock!.text.styles.set('0:0', lww(crdtId(1, RESERVED_CLOCK_FLOOR - 2), 1))
-        const before = doc.serialize()
-        for (const merge of [mergeRootTextInto, mergeLegacyRootTextInto]) {
-            expect(() => merge(doc, other)).toThrow(/clock/)
-            expect(doc.serialize()).toEqual(before)
-        }
     })
 
     test('a new author cannot take an undeclared ink or image timestamp slot', () => {

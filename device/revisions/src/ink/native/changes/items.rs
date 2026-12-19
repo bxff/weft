@@ -1,6 +1,7 @@
 //! Keep original insertions separate from observed erases and from the
 //! deletions generated while resolving rival moves for native display.
 use super::*;
+use crate::order::membership_rank;
 use std::borrow::Cow;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -14,12 +15,6 @@ pub(super) struct Detached {
 pub(super) fn bounded(links: &[Detached]) -> bool {
     links.len() <= MAX_RECORDS
         && links.iter().map(|d| d.covered.len()).sum::<usize>() <= MAX_RECORDS
-}
-
-// Concurrent links to one group in the same parent follow the 3.29
-// reader's ordering by clock, then larger author UUID in wire order.
-fn membership_rank((author, clock): Id) -> (u64, Uuid) {
-    (clock, author)
 }
 
 fn origin(item: &Item) -> Option<Key> {

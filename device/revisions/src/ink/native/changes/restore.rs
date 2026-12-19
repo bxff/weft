@@ -5,6 +5,7 @@ use super::*;
 pub(in crate::ink::native) struct Restore {
     author: Slot,
     clock: u64,
+    records: Option<Key>,
     pub(in crate::ink::native) imported: bool,
     pub(super) remapped: BTreeMap<Key, Key>,
 }
@@ -16,12 +17,18 @@ impl Restore {
     }
 
     pub(in crate::ink::native) fn allocate(&mut self, old: Key, len: u64) -> Option<Key> {
-        let id = self.next()?;
-        self.clock = self.clock.checked_add(len.checked_sub(1)?)?;
-        require(self.clock < LIMIT)?;
+        let (slot, clock) = self
+            .records
+            .as_mut()
+            .map_or((self.author, &mut self.clock), |(slot, clock)| {
+                (*slot, clock)
+            });
+        let id = (slot, clock.checked_add(1)?);
+        *clock = clock.checked_add(len)?;
+        require(len > 0 && *clock < LIMIT)?;
         for offset in 0..len {
             let prior = (old.0, old.1 + offset);
-            let new = (self.author, id.1 + offset);
+            let new = (id.0, id.1 + offset);
             require(self.remapped.insert(prior, new).is_none())?;
         }
         Some(id)
@@ -157,10 +164,64 @@ pub fn native_restore(
     author: Uuid,
     clock_floor: u64,
 ) -> Option<(Vec<u8>, BTreeMap<Portable, Portable>)> {
-    restore(current, desired, author, clock_floor, Mode::Live)
+    restore(current, desired, author, clock_floor, Mode::Live, None)
 }
 
-#[derive(PartialEq)]
+/// Concurrent restores of the same erased source records need identical
+/// native IDs. Plan with the normal allocator, then bind only the IDs of
+/// records being recreated. Property timestamps still advance above the
+/// live clocks, including any unrelated strokes made on this copy.
+pub(crate) fn recorded_restore(
+    current: &[u8],
+    desired: &[u8],
+    author: Uuid,
+    source: [u8; 32],
+    annotation: Option<bool>,
+) -> Option<(Vec<u8>, BTreeMap<Portable, Portable>)> {
+    if annotation == Some(true) {
+        return restore_annotation(current, desired, author, 0, true);
+    }
+    let mode = if annotation == Some(false) {
+        Mode::Annotation
+    } else {
+        Mode::Live
+    };
+    let (first, aliases) = restore(current, desired, author, 0, mode, None)?;
+    if aliases.is_empty() {
+        return Some((first, aliases));
+    }
+    drop(first);
+    let mut order = aliases.into_iter().collect::<Vec<_>>();
+    order.sort_unstable_by_key(|(_, to)| to.1);
+    let mut lineage = Sha256::new()
+        .chain_update(b"weft/restore-records/3")
+        .chain_update(source);
+    for ((writer, clock), _) in &order {
+        lineage.update(writer);
+        lineage.update(clock.to_be_bytes());
+    }
+    let lineage = lineage.finalize();
+    // A later, deliberate revival following another erasure must not reuse
+    // the tombstoned slot. The same prior revivals produce the same next ID.
+    let mut occupied: BTreeSet<_> = authors(current)?
+        .into_values()
+        .chain(authors(desired)?.into_values())
+        .collect();
+    occupied.extend([SYSTEM, uuid(author)]);
+    let fresh = (0..=Slot::MAX).find_map(|generation| {
+        let digest = Sha256::new()
+            .chain_update(lineage)
+            .chain_update(generation.to_be_bytes())
+            .finalize();
+        let candidate: Uuid = digest[..16].try_into().ok()?;
+        (!occupied.contains(&candidate)).then_some(candidate)
+    })?;
+    let (bytes, ids) = restore(current, desired, author, 0, mode, Some(fresh))?;
+    require(ids.len() == order.len() && order.iter().all(|(from, _)| ids.contains_key(from)))?;
+    Some((bytes, ids))
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Live,
     Annotation,
@@ -187,9 +248,16 @@ pub(crate) fn restore_annotation(
         };
         require(ordinary_native(&target) && header[0] == 0)?;
         let basis = blank_with_migration(&[*names.get(slot)?], *header, flags);
-        return restore(&basis.data, desired, author, clock_floor, Mode::Live);
+        return restore(&basis.data, desired, author, clock_floor, Mode::Live, None);
     }
-    restore(current, desired, author, clock_floor, Mode::Annotation)
+    restore(
+        current,
+        desired,
+        author,
+        clock_floor,
+        Mode::Annotation,
+        None,
+    )
 }
 
 /// Authenticated v1/v2 snapshots alone can prove replacement at a reused
@@ -200,7 +268,7 @@ pub(crate) fn import_snapshot(
     desired: &[u8],
     author: Uuid,
 ) -> Option<(Vec<u8>, BTreeMap<Portable, Portable>)> {
-    restore(current, desired, author, 0, Mode::Import)
+    restore(current, desired, author, 0, Mode::Import, None)
 }
 
 fn ordinary_native(page: &Page<'_>) -> bool {
@@ -289,6 +357,7 @@ fn restore(
     author: Uuid,
     clock_floor: u64,
     mode: Mode,
+    records: Option<Uuid>,
 ) -> Option<(Vec<u8>, BTreeMap<Portable, Portable>)> {
     require(author != SYSTEM && clock_floor < LIMIT)?;
     let live = authors(current)?;
@@ -299,6 +368,11 @@ fn restore(
     let wire = uuid(author);
     assign(&mut table, [wire], &BTreeSet::new())?;
     let slot = *table.iter().find(|(_, id)| **id == wire)?.0;
+    let record_slot = if let Some(writer) = records {
+        Some(assign(&mut table, [writer], &BTreeSet::new())?.first()?.0)
+    } else {
+        None
+    };
     let a = Slots::new(&live, &table)?;
     let b = Slots::new(&before, &table)?;
     let mut page = Page::view(current, &a, &table)?;
@@ -321,6 +395,7 @@ fn restore(
     let mut state = Restore {
         author: slot,
         imported: mode == Mode::Import,
+        records: record_slot.map(|slot| (slot, target.max_clock(&b))),
         clock: clock_floor
             .max(page.max_clock(&a))
             .max(target.max_clock(&b)),

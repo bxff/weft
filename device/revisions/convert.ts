@@ -55,6 +55,35 @@ async function legacy(stream: Stream, input: PreviousLog) {
     return { seen, pending }
 }
 
+// The relay limits uncommitted objects per account. Verify the complete
+// conversion first, then commit bounded prefixes so each append releases
+// its temporary storage before we start the next upload. A lost response
+// retries the same signed saves and content-addressed objects.
+export async function sendConverted(stream: Pick<Stream, 'stage' | 'send'>, saves: Save[], objects: Map<string, Uint8Array>) {
+    let batch: Save[] = []
+    const refs = new Map<string, Uint8Array>()
+    let bytes = 0
+    async function flush() {
+        if (refs.size) await stream.stage({ objects: refs })
+        await stream.send(batch)
+        for (const id of refs.keys()) objects.delete(id)
+        batch = []
+        refs.clear()
+        bytes = 0
+    }
+    for (const save of saves) {
+        const added = save.objects.filter(id => !refs.has(id) && objects.has(id))
+        const size = added.reduce((n, id) => n + objects.get(id)!.byteLength, 0)
+        if (batch.length && (batch.length >= 500 || refs.size + added.length > 1024 || bytes + size > (64 << 20))) {
+            await flush()
+        }
+        for (const id of added) refs.set(id, objects.get(id)!)
+        bytes += size
+        batch.push(save)
+    }
+    if (batch.length) await flush()
+}
+
 // Each notebook is independent. An acknowledged conversion is checked
 // against the local signed receipt, so the whole sequence is retryable.
 export async function convert(stream: Stream, anchor: string, offline = false) {
@@ -104,7 +133,6 @@ export async function convert(stream: Stream, anchor: string, offline = false) {
                 }))
                 withBlobs(refs, data => check.receive(raw, data))
                 if (stream.log.eligible(raw) || !stream.confirmed(save.commitment)) {
-                    await stream.stage({ objects: refs })
                     uploads.push(save)
                 }
                 commitments.push(save.commitment)
@@ -113,7 +141,7 @@ export async function convert(stream: Stream, anchor: string, offline = false) {
                 throw Error('Incomplete notebook history')
             }
         } finally { check.free() }
-        await stream.send(uploads)
+        await sendConverted(stream, uploads, staged)
         await stream.pull()
         if (commitments.some(id => !stream.confirmed(id)) || !stream.log.contains(anchor))
             throw Error('One or more saves still need verification')

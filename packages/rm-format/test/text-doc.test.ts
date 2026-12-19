@@ -7,7 +7,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { CrdtSequence, crdtId, crdtIdKey, lww, ParagraphStyle, RmDocument, createRootText, insertText, insertFormatCode, deleteText, mergeRootTextInto, setParagraphStyle, writeBlocks, linearizeRootText, rootTextCharPositions, firstParagraphStyleShadows, paragraphStyleShadows } from '../src/index'
+import { CrdtSequence, crdtId, crdtIdKey, lww, ParagraphStyle, RmDocument, createRootText, insertText, insertFormatCode, deleteText, setParagraphStyle, writeBlocks, linearizeRootText, rootTextCharPositions, firstParagraphStyleShadows, paragraphStyleShadows } from '../src/index'
 import type { Text } from '../src/index'
 
 const E = crdtId(0, 0)
@@ -184,39 +184,6 @@ test('direct text edits consolidate repeated roots while retaining the first rec
     expect(loaded.rootTextBlock?.text.styles.get('0:0')?.value).toBe(ParagraphStyle.HEADING)
     expect(loaded.blocks.filter(block => block.type === 'rootText')).toHaveLength(1)
     expect(loaded.rootTextBlock?.blockId).toEqual(earlier.blockId)
-})
-
-test('concurrent edits merge all native root records without dropping the first run', () => {
-    const tablet = '13370000-0000-4000-8000-000000000001'
-    const browser = '13370000-0000-4000-8000-000000000002'
-    const base = RmDocument.empty(tablet)
-    createRootText(base, { width: 100 })
-    const shared = insertText(base, null, 'A', { authorUuid: tablet })
-    const earlier = base.rootTextBlock!
-    earlier.blockId = crdtId(1, 37)
-    const earlierBytes = base.serialize()
-    const displayed = RmDocument.empty(tablet)
-    createRootText(displayed, { width: 200 })
-    displayed.reserveThrough(base.maxClock())
-    insertText(displayed, null, 'Z', { authorUuid: tablet })
-    base.blocks.push(displayed.rootTextBlock!)
-    const local = RmDocument.parse(base.serialize())
-    const remote = RmDocument.parse(base.serialize())
-
-    insertText(local, shared, ' browser', { authorUuid: browser })
-    insertText(remote, shared, ' tablet', { authorUuid: tablet })
-    mergeRootTextInto(local, remote)
-    const merged = RmDocument.parse(local.serialize())
-    const text = linearizeRootText(merged.tree().rootText!).flatMap(p => p.spans.map(s => s.text)).join('')
-    expect(text).toContain('browser')
-    expect(text).toContain('tablet')
-    expect(text.startsWith('A')).toBeTrue()
-    expect(text.endsWith('Z')).toBeTrue()
-    expect(merged.rootTextBlock?.blockId).toEqual(earlier.blockId)
-    const untouched = RmDocument.parse(base.serialize())
-    mergeRootTextInto(untouched, merged)
-    expect(linearizeRootText(RmDocument.parse(untouched.serialize()).tree().rootText!)).toEqual(linearizeRootText(merged.tree().rootText!))
-    expect(base.serialize().subarray(0, earlierBytes.length)).toEqual(earlierBytes)
 })
 
 test('DEVICE FIXTURE: firmware-2026 rootText (sizes + numbered lists) parses and round-trips', () => {

@@ -159,7 +159,11 @@ async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness)
   const store = await CloudStore.open(address, !witness && !process.env.WEFT_DELETION_DEPLOYMENT);
   const serving = await store.sql.reserve();
   const shutdown = async () => {
-    // Closing the pool releases the session lock even on backend loss.
+    // Pool shutdown can return before PostgreSQL observes the disconnect.
+    // A failed startup or a stopped listener must finish unlocking before
+    // an immediately following offline command checks for a serving relay.
+    try { await serving`SELECT pg_advisory_unlock_shared(1877,3)`; }
+    catch { /* Disconnected sessions release their locks on backend exit. */ }
     try { await serving.release(); } catch { /* a shutdown backend has already dropped the lock */ }
     await store.close();
   };

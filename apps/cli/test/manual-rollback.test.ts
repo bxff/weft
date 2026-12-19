@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test.each(['truncated', 'profile', 'profile-update', 'profile-refused', 'profile-health', 'release-profile', 'success', 'mask', 'stop', 'restart', 'health', 'writer-not-stopped-health', 'stock-failed-health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-replaced-binary', 'release-same', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
+test.each(['truncated', 'profile', 'profile-update', 'profile-refused', 'profile-health', 'release-profile', 'release-old-journal', 'auto-old-journal', 'auto-wrong-journal', 'release-failed-journal', 'success', 'mask', 'stop', 'restart', 'health', 'writer-not-stopped-health', 'stock-failed-health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-replaced-binary', 'release-same', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-manual-rollback-'))
     const path = (name: string) => join(dir, name)
     try {
@@ -60,12 +60,14 @@ test.each(['truncated', 'profile', 'profile-update', 'profile-refused', 'profile
         symlinkSync('/previous/weft.service', path('usr/lib/systemd/system/multi-user.target.wants/weft.service'))
         const verified = failure.startsWith('release')
         const commit = 'a'.repeat(40)
-        const binary = Buffer.alloc(128)
+        const oldJournal = failure.endsWith('-old-journal')
+        const binary = Buffer.alloc(160)
         binary.writeUInt32BE(0x7f454c46, 0)
         binary[4] = failure === 'release-wrong-arch' ? 1 : 2
         binary[5] = binary[6] = 1
         binary.writeUInt16LE(183, 18)
         binary.write(' weft-dbus-profile=current weft-encrypted-profile=v1 ', 64)
+        if (!oldJournal) binary.write(' weft-journal=v3 ', 128)
         const sha256 = createHash('sha256').update(binary).digest('hex')
         const installedReceipt = failure === 'release-downgrade' ? `tablet-v3.0.0 ${commit} ${sha256}\n`
             : failure === 'release-retag' ? `tablet-v2.10.0 ${'b'.repeat(40)} ${sha256}\n`
@@ -159,6 +161,14 @@ esac
 echo '  uint32 111'
 `)
         mock('weft-test-profile', `
+if [ "$1" = --check-journal-format ]; then
+    touch "$TABLET/journal-probe"
+    ${oldJournal ? 'exit 2' : `
+    if [ "$FAILURE" = auto-wrong-journal ]; then echo weft-journal=v2; exit 0; fi
+    echo weft-journal=v3
+    if [ "$FAILURE" = release-failed-journal ]; then exit 78; fi
+    exit 0`}
+fi
 if [ "$1" = --check-encrypted-profile ]; then
     if [ -n "$WEFT_RMSYNCD" ]; then exec "$WEFT_RMSYNCD" "$@"; fi
     if [ "$#" = 4 ]; then cmp "$2" "$4" >/dev/null || exit 78; fi
@@ -187,7 +197,7 @@ esac
 case "$1" in -fNM|-O) exit 0 ;; esac
 for arg do remote=$arg; done
 rewrite() {
-    sed -e 's|result=$(.* --check-encrypted-profile|result=$(weft-test-profile --check-encrypted-profile|' -e 's|profile=$(.* --check-dbus-profile)|profile=$(weft-test-profile --check-dbus-profile)|' -e "s|/usr/|$TABLET/usr/|g" -e "s|/etc/|$TABLET/etc/|g" -e "s|/home/root/|$TABLET/home/root/|g" -e "s|/run/weft-setup-activation|$TABLET/run/weft-setup-activation|g"
+    sed -e 's|format=$(.* --check-journal-format)|format=$(weft-test-profile --check-journal-format)|' -e 's|result=$(.* --check-encrypted-profile|result=$(weft-test-profile --check-encrypted-profile|' -e 's|profile=$(.* --check-dbus-profile)|profile=$(weft-test-profile --check-dbus-profile)|' -e "s|/usr/|$TABLET/usr/|g" -e "s|/etc/|$TABLET/etc/|g" -e "s|/home/root/|$TABLET/home/root/|g" -e "s|/run/weft-setup-activation|$TABLET/run/weft-setup-activation|g"
 }
 case "$remote" in
     "uname -m"*) echo aarch64; exit 0 ;;
@@ -326,6 +336,12 @@ esac
             expect(calls).not.toContain('unmask rm-sync.service')
             expect(existsSync(path('stock-mask'))).toBe(true)
             return
+        }
+        if (failure.endsWith('-journal')) {
+            expect(calls).toBe('')
+            expect(existsSync(path('mount.log'))).toBe(false)
+            expect(existsSync(path('journal-probe'))).toBe(!oldJournal)
+            expect(run.stderr.toString()).toContain('current journal format')
         }
         if (failure === 'profile-refused') expect(calls).toBe('')
         if (['profile', 'profile-update', 'release-profile'].includes(failure) || failure === 'success' || failure === 'auto-success' || failure === 'delayed-owner' || failure === 'release' || failure === 'release-same' || failure.includes('-vs-') || staleActivation) {

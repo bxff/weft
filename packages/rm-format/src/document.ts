@@ -21,8 +21,8 @@ import {
 } from './blocks.js'
 import { type Line, type Image } from './scene-items.js'
 import { lww, type LwwValue } from './crdt-id.js'
-import { ROOT_ID, SceneTree, buildTree, displayedRootTextBlock, resolvedNodes } from './scene-tree.js'
-import { CrdtSequence, sequenceAuthors } from './crdt-sequence.js'
+import { ROOT_ID, SceneSequence, SceneTree, buildTree, displayedRootTextBlock, resolvedNodes } from './scene-tree.js'
+import { sequenceAuthors } from './crdt-sequence.js'
 import { imageMoveOrigin, sceneStamps } from './codec.js'
 
 /** Check a whole edit before allocating its first ID. */
@@ -266,7 +266,7 @@ export class RmDocument {
 
     /** Resolve just the root sequence without building an entire stroke tree. */
     private rootItems(authors = this.authorTable()): [CrdtId, CrdtId | null][] {
-        const sequence = new CrdtSequence<CrdtId | null>(undefined, authors, true)
+        const sequence = new SceneSequence<CrdtId | null>(authors, id => id)
         for (const block of this.blocks) {
             if ('itemId' in block && crdtIdEquals(block.parentId, ROOT_ID)) {
                 sequence.merge(toSequenceItem(block, block.type === 'sceneGroupItem' ? block.nodeId : null))
