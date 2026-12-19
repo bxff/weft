@@ -19,7 +19,7 @@ pub(crate) use restore::rebind_physical;
 #[cfg(test)]
 pub(crate) use restore::restore_annotation;
 pub(super) use restore::Restore;
-pub(crate) use restore::{import_snapshot, rebind_snapshot, recorded_restore};
+pub(crate) use restore::{covered_tail, import_snapshot, rebind_snapshot, recorded_restore};
 mod materialize;
 pub(super) use materialize::sequence_item;
 
@@ -69,6 +69,48 @@ impl NativeChange {
     /// Exact source bytes are available for an initial enrollment only.
     pub fn original(&self) -> Option<&[u8]> {
         self.initial.then_some(self.records.bytes.as_slice())
+    }
+
+    // A first observation contains the original. A chain of pen appends
+    // also has to match an independently authenticated full-file digest:
+    // the old archive at selection or the replacement's signed predecessor.
+    // Never expose an inferred concatenation as an original.
+    pub(crate) fn held_original(edits: &[&Self], expected: Option<[u8; 32]>) -> Option<Vec<u8>> {
+        let (&first, tail) = edits.split_first()?;
+        let raw = first.original()?;
+        if tail.is_empty() {
+            require(expected.is_none_or(|hash| <[u8; 32]>::from(Sha256::digest(raw)) == hash))?;
+            require(observe(None, raw, |p| p.unattached_ink())? == *first)?;
+            return Some(raw.to_vec());
+        }
+        let expected = expected?;
+        require(native_changes(None, raw)? == *first)?;
+        // A pen-only delta repeats the initial author and migration records.
+        let mut data = raw.strip_prefix(HEADER)?;
+        let mut prefix = HEADER.to_vec();
+        while !data.is_empty() {
+            let before = data;
+            if matches!(read_block(&mut data)?.header[3], 0 | 9) {
+                prefix.extend_from_slice(&before[..before.len() - data.len()]);
+            }
+        }
+        let mut original = raw.to_vec();
+        let mut budget = MAX_INPUT;
+        for &edit in tail {
+            let mut extra = edit.records.bytes.strip_prefix(prefix.as_slice())?;
+            let end = original.len().checked_add(extra.len())?;
+            budget = budget.checked_sub(end)?;
+            require(!edit.initial && !extra.is_empty() && end <= MAX_BYTES)?;
+            let start = original.len();
+            original.extend_from_slice(extra);
+            while !extra.is_empty() {
+                require(read_block(&mut extra)?.header[3] == 5)?;
+            }
+            require(native_changes(Some(&original[..start]), &original)? == *edit)?;
+        }
+        require(<[u8; 32]>::from(Sha256::digest(&original)) == expected)?;
+        observe(None, &original, |p| p.unattached_ink())?;
+        Some(original)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -340,6 +382,46 @@ fn combined_table(sources: &[Source]) -> Option<Dictionary> {
 }
 
 impl<'a> Page<'a> {
+    // A pen can reference a layer never declared in this complete file.
+    // The reader tries both the node and tree dictionaries before it stops.
+    // There is no authoritative layer to attach these strokes to. Keep this
+    // distinct from a retired layer, or a sparse edit omitting its parent.
+    fn unattached_ink(&self) -> bool {
+        let mut missing = None;
+        for item in self.items.values() {
+            let parent = item.parent;
+            if item.header[3] == 6 || self.declared_parent(parent) {
+                continue;
+            }
+            if missing.replace(parent).is_some_and(|old| old != parent)
+                || item.header[0] != 0
+                || item.links.id.0 != parent.0
+                || !matches!(item.value, Value::Line(..))
+            {
+                return false;
+            }
+        }
+        let Some(id) = missing else { return false };
+        id.0 != 0
+            && id.1 != 0
+            && !self.trees.is_empty()
+            && !self.items.contains_key(&id)
+            && !self.trees.values().any(|node| node.parent == id)
+            && !self
+                .items
+                .values()
+                .any(|item| matches!(item.value, Value::Group(node) if node == id))
+            && self.info.as_ref().and_then(|i| i.target(0x1c)) != Some(id)
+            && !self.text.as_ref().is_some_and(|t| {
+                t.spans()
+                    .any(|((s, c), end)| s == id.0 && (c..end).contains(&id.1))
+            })
+    }
+
+    fn declared_parent(&self, id: Key) -> bool {
+        id == ROOT || self.layers.contains_key(&id) || self.trees.contains_key(&id)
+    }
+
     fn max_clock(&self, slots: &Slots) -> u64 {
         self.items
             .values()
@@ -452,6 +534,24 @@ impl<'a> Page<'a> {
 /// Missing native records alone never prove erasure. A rewritten author
 /// table does not turn an echo into a new user edit.
 pub fn native_changes(installed: Option<&[u8]>, observed: &[u8]) -> Option<NativeChange> {
+    observe(installed, observed, |_| true)
+}
+
+pub(crate) fn unattached_ink(raw: &[u8]) -> bool {
+    observe(None, raw, |page| page.unattached_ink()).is_some()
+}
+
+// Both arguments are complete files here. Never turn an unsupported
+// snapshot into a sparse edit which no longer contains its original bytes.
+pub(crate) fn snapshot_changes(installed: Option<&[u8]>, observed: &[u8]) -> Option<NativeChange> {
+    observe(installed, observed, |p| !p.unattached_ink())
+}
+
+fn observe(
+    installed: Option<&[u8]>,
+    observed: &[u8],
+    accept: fn(&Page) -> bool,
+) -> Option<NativeChange> {
     let names = authors(observed)?;
     let mut table = names.clone();
     table.insert(0, SYSTEM);
@@ -460,6 +560,7 @@ pub fn native_changes(installed: Option<&[u8]>, observed: &[u8]) -> Option<Nativ
         extend_authors(&mut table, &old)?;
         let page = Page::view(data, &Slots::new(&old, &table)?, &table)?;
         page.source_placements()?;
+        require(accept(&page))?;
         Some((old, page))
     } else {
         None
@@ -467,6 +568,7 @@ pub fn native_changes(installed: Option<&[u8]>, observed: &[u8]) -> Option<Nativ
     let slots = Slots::new(&names, &table)?;
     let page = Page::view(observed, &slots, &table)?;
     page.source_placements()?;
+    require(accept(&page))?;
     let mut change = NativeChange {
         rules: RULES,
         initial: true,

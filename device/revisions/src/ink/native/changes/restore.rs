@@ -420,6 +420,78 @@ pub(crate) fn rebind_snapshot(
     rebind(bytes, aliases, false)
 }
 
+// On a v6 file read, CC14B0 finds an earlier same-layer erase by the
+// incoming ID, before resolving either origin. CC3E48 treats its final
+// clock as already deleted too. File order matters: the reverse order can
+// retain the pen. Inspect the archived records before rebinding the left
+// origin. Leave every erase and the physical receipt intact.
+pub(crate) fn covered_tail(
+    bytes: &[u8],
+    aliases: &BTreeMap<Portable, Portable>,
+) -> Option<(Vec<u8>, Portable)> {
+    let names = authors(bytes)?;
+    let mut page = Page::read(bytes, &Slots::new(&names, &names)?)?;
+    require(page.text.is_none() && !page.opaque_bytes() && page.unbound.is_empty())?;
+    page.source_placements()?;
+    let mut covered = None;
+    for (&start, erase) in &page.items {
+        if start.0 == 0 || erase.header[3] != 5 || erase.links.deleted <= 1 {
+            continue;
+        }
+        let key = (start.0, erase.end() - 1);
+        let Some(pen) = page.items.get(&key) else {
+            continue;
+        };
+        if !matches!(pen.value, Value::Line(..)) {
+            continue;
+        }
+        require(
+            erase.parent != ROOT
+                && erase.parent == pen.parent
+                && erase.links.left.1 < start.1
+                && erase.links.right == END
+                && pen.links.left == (key.0, key.1 - 1)
+                && pen.links.right == END
+                && matches!(pen.value, Value::Line(_, time, None) if time == key)
+                && page.items.get_index_of(&start)? < page.items.get_index_of(&key)?
+                && covered.replace(key).is_none(),
+        )?;
+    }
+    let key = covered?;
+    let parent = page.items.get(&key)?.parent;
+    require(page.attached([parent])?.get(&parent) == Some(&true))?;
+    let id = (uuid(*names.get(&key.0)?), key.1);
+    require(!aliases.contains_key(&id) && !aliases.values().any(|&value| value == id))?;
+    for item in page.items.values() {
+        require(item.parent != key && item.links.left != key && item.links.right != key)?;
+        match item.value {
+            Value::Group(node) => require(node != key)?,
+            Value::Line(_, _, origin) => require(origin != Some(key))?,
+            Value::Image(p) => require(p.origin() != Some(key))?,
+            _ => (),
+        }
+    }
+    for tree in page.trees.values() {
+        require(tree.node != key && tree.parent != key)?;
+    }
+    for node in page.layers.values().chain(page.info.iter()) {
+        for value in node.fields.values() {
+            require(!matches!(value.value, Field::Ref(target) if target == key))?;
+        }
+    }
+    page.items.shift_remove(&key)?;
+    page.distinct(ranges(&page.items)?)?;
+    let mut rest = bytes.strip_prefix(HEADER)?;
+    for record in page.order {
+        let offset = bytes.len() - rest.len();
+        read_block(&mut rest)?;
+        if record == Record::Item(key) {
+            return Some(([&bytes[..offset], rest].concat(), id));
+        }
+    }
+    None
+}
+
 #[cfg(unix)]
 pub(crate) fn rebind_physical(
     bytes: &[u8],

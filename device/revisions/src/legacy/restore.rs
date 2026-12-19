@@ -7,20 +7,32 @@ use std::rc::Rc;
 
 type Aliases = BTreeMap<Portable, Portable>;
 
+#[derive(Default, Clone)]
+struct Projection {
+    ids: Rc<Aliases>,
+    // Only newly recovered opaque selections need a digest-checked
+    // replacement. Previously signed opaque transitions stay unchanged.
+    held: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Pages {
     // A rewritten page can include new tombstones without needing
     // aliases. Many later edits share one mapping.
-    projected: BTreeMap<String, BTreeMap<String, Rc<Aliases>>>,
+    projected: BTreeMap<String, BTreeMap<String, Projection>>,
 }
 
 impl Pages {
-    pub(super) fn bindings(&self, old: &History, tip: &str, key: &str) -> Option<Rc<Aliases>> {
+    fn projection(&self, old: &History, tip: &str, key: &str) -> Option<Projection> {
         if self.projected.is_empty() {
             return None;
         }
         let owner = old.file_saves_since(tip, ROOT, key).next()?;
         self.projected.get(owner)?.get(key).cloned()
+    }
+
+    pub(super) fn bindings(&self, old: &History, tip: &str, key: &str) -> Option<Rc<Aliases>> {
+        Some(self.projection(old, tip, key)?.ids)
     }
 
     pub(super) fn capture(
@@ -44,9 +56,12 @@ impl Pages {
             .collect::<BTreeSet<_>>();
         for group in groups {
             let key = format!("{group}/ink");
-            let projection = self.bindings(old, previous, &key);
+            let projection = self.projection(old, previous, &key);
             let clean = projection.is_none();
-            let prior = projection.unwrap_or_default();
+            let Projection {
+                ids: prior,
+                mut held,
+            } = projection.unwrap_or_default();
             let mut ids = prior.clone();
             if let Some(file) = entry.files.get(&key) {
                 let mut before = input.read(previous, &key)?;
@@ -68,18 +83,39 @@ impl Pages {
                 let inherited = matches!(h.action, Action::Merge | Action::Adopt)
                     && file.value == old.version(&h.source, &key);
                 if inherited || before.is_some() && verified.is_none() {
-                    before = selected(log, previous, &key, before)?;
+                    let mut recovered = held;
+                    let mut covered = None;
+                    before = selected(log, previous, &key, before, &mut recovered)?;
                     if inherited {
-                        ids = self.bindings(old, &h.source, &key).unwrap_or_default();
-                        after = selected(log, &h.source, &key, after)?;
+                        let source = self.projection(old, &h.source, &key).unwrap_or_default();
+                        recovered |= source.held;
+                        ids = source.ids;
+                        after = selected(log, &h.source, &key, after, &mut recovered)?;
                     } else if let (Some(live), Some(next)) = (&before, &mut after) {
                         if !ids.is_empty() {
                             if let Some(bound) = ink::rebind_snapshot(next, &ids) {
                                 *next = bound;
                             } else if ink::native_changes(Some(live), next).is_none() {
                                 ids = Rc::default();
+                            } else if ink::unattached_ink(next) {
+                                recovered = true;
                             } else {
-                                return Err(INVALID);
+                                // Only previously rejected edits can take this path.
+                                // Keep all accepted native and opaque receipts intact.
+                                if recovered || h.action != Action::Edit {
+                                    return Err(INVALID);
+                                }
+                                let (projected, pen) =
+                                    ink::covered_tail(next, &ids).ok_or(INVALID)?;
+                                let overlay = format!("{group}/overlay");
+                                let raw = input.read(id, &overlay)?;
+                                crate::overlay::excludes_pen(raw.as_deref(), pen, Some(&projected))
+                                    .ok_or(INVALID)?;
+                                let prior = input.read(previous, &overlay)?;
+                                crate::overlay::excludes_pen(prior.as_deref(), pen, None)
+                                    .ok_or(INVALID)?;
+                                *next = ink::rebind_snapshot(&projected, &ids).ok_or(INVALID)?;
+                                covered = Some((pen, raw));
                             }
                         }
                     } else {
@@ -88,20 +124,62 @@ impl Pages {
                     if let Some(target) = &mut after {
                         if let Some(live) = &before {
                             if live != target {
-                                match replay(&old.vault, group, live, target)? {
-                                    Replay::Direct(edit) => verified = Some(edit),
-                                    Replay::Opaque => (),
-                                    Replay::Restore(page, remap) => {
-                                        compose(&mut ids, remap);
-                                        *target = page;
+                                // Always preserve a previously successful replay, including
+                                // its original opaque fallback and any rebound identities.
+                                if !recovered {
+                                    match replay(&old.vault, group, live, target) {
+                                        Ok(Replay::Direct(edit)) => verified = Some(edit),
+                                        Ok(Replay::Opaque) => (),
+                                        Ok(Replay::Restore(page, remap)) => {
+                                            compose(&mut ids, remap);
+                                            *target = page;
+                                        }
+                                        Err(INVALID) => recovered = true,
+                                        Err(error) => return Err(error),
                                     }
+                                }
+                                if recovered {
+                                    // Test the authenticated file, not an alias rewrite.
+                                    let original = if !inherited && !ids.is_empty() {
+                                        input.read(id, &key)?
+                                    } else {
+                                        None
+                                    };
+                                    held =
+                                        ink::unattached_ink(original.as_deref().unwrap_or(target));
+                                    if held {
+                                        if let Some(raw) = original {
+                                            *target = raw;
+                                            ids = Rc::default();
+                                        }
+                                    } else if !ink::unattached_ink(live) {
+                                        return Err(INVALID);
+                                    }
+                                    batch.hold_ink(&key)?;
                                 }
                             }
                         }
-                        self.projected
-                            .entry(id.into())
-                            .or_default()
-                            .insert(key.clone(), ids.clone());
+                        if let Some((pen, raw)) = covered {
+                            if let Some(bytes) = raw {
+                                let bound =
+                                    crate::overlay::restore_refs(&bytes, &ids).ok_or(INVALID)?;
+                                crate::overlay::excludes_pen(Some(&bound), pen, Some(target))
+                                    .ok_or(INVALID)?;
+                            }
+                            // A repeated or equivalent overlay update can be a no-op.
+                            // Require even the previous signed claims to remain sound.
+                            let overlay = format!("{group}/overlay");
+                            let selected = log.read(previous, &overlay, |_| Err(INVALID))?;
+                            crate::overlay::excludes_pen(selected.as_deref(), pen, Some(target))
+                                .ok_or(INVALID)?;
+                        }
+                        self.projected.entry(id.into()).or_default().insert(
+                            key.clone(),
+                            Projection {
+                                ids: ids.clone(),
+                                held,
+                            },
+                        );
                     }
                 }
                 if let Some(edit) = verified.filter(|_| before != after) {
@@ -174,9 +252,15 @@ fn compose(ids: &mut Rc<Aliases>, mut remap: Aliases) {
     ids.extend(remap);
 }
 
-fn selected(log: &Log, tip: &str, key: &str, raw: Option<Vec<u8>>) -> Result3<Option<Vec<u8>>> {
+fn selected(
+    log: &Log,
+    tip: &str,
+    key: &str,
+    raw: Option<Vec<u8>>,
+    recovered: &mut bool,
+) -> Result3<Option<Vec<u8>>> {
     let Some(bytes) = raw else { return Ok(None) };
-    log.read(tip, key, |_| Err(INVALID)).or_else(|e| {
+    log.read_archived(tip, key, &bytes, recovered).or_else(|e| {
         // An opaque page may already have been handed to the caller as
         // encrypted chunks. Its authenticated original is still available.
         if log.file_hash(tip, key)? == Some(hex::encode(Sha256::digest(&bytes))) {

@@ -112,11 +112,7 @@ impl<'a> Page<'a> {
         }
         let mut out = Vec::with_capacity(self.items.len());
         for (parent, group) in groups {
-            require(
-                parent == ROOT
-                    || self.layers.contains_key(&parent)
-                    || self.trees.contains_key(&parent),
-            )?;
+            require(self.declared_parent(parent))?;
             let sequence_items = group
                 .iter()
                 .map(|item| sequence_item(item.links, u64::from(item.links.deleted.max(1)), table))

@@ -454,6 +454,56 @@ impl Shape {
     }
 }
 
+// An old detached shape, group or arrow can retain a reference to a pen
+// absent from the display. Never drop a row that an overlay still uses.
+pub(crate) fn excludes_pen(
+    bytes: Option<&[u8]>,
+    pen: Portable,
+    projected: Option<&[u8]>,
+) -> Option<()> {
+    let page = Overlay::read(bytes)?;
+    if page.shapes.is_empty() {
+        return Some(());
+    }
+    let visible = if let Some(ink) = projected {
+        Some((
+            crate::ink::live_lines(ink)?,
+            crate::ink::live_placements(ink)?,
+        ))
+    } else {
+        None
+    };
+    for shape in &page.shapes {
+        let mut layer = shape.layer();
+        if layer == Some(pen) {
+            return None;
+        }
+        shape.projections(|id| {
+            id != pen
+                && visible.as_ref().is_none_or(|(lines, _)| {
+                    lines
+                        .get(&id)
+                        .is_some_and(|line| *layer.get_or_insert(line.1) == line.1)
+                })
+        })?;
+        for field in ["inkChildren", "inkTargets"] {
+            if let Some(links) = shape.data.get(field) {
+                for link in links.as_array()? {
+                    let id = reference(&link["item"])?;
+                    if id == pen
+                        || visible
+                            .as_ref()
+                            .is_some_and(|(_, items)| !items.contains(&id))
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(())
+}
+
 fn reference(item: &Value) -> Option<Portable> {
     let id = item["authorUuid"].as_str()?;
     let clock = item["clock"].as_u64()?;
@@ -1125,4 +1175,43 @@ fn overlapping_glyphs_and_invalid_portable_claims_are_rejected() {
     assert!(!valid(&sheet));
     sheet["shapes"][0]["layer"] = json!({"clock":11,"authorUuid":null});
     assert!(valid(&sheet));
+}
+
+#[test]
+fn covered_pen_guard_checks_detached_and_rebound_claims() {
+    use serde_json::json;
+    let page = include_bytes!("../../../fixtures/ferrari-bridge-real-page.rm");
+    let lines = crate::ink::live_lines(page).unwrap();
+    let &pen = lines.keys().min().unwrap();
+    let other = (pen.0, (1 << 48) - 1);
+    assert!(!lines.contains_key(&other));
+    let link = |(author, clock): Portable| json!({"authorUuid":crate::ink::uuid_string(author),"clock":clock});
+    let accepts = |shape: &Value, id| {
+        let bytes = serde_json::to_vec(&json!({"shapes":[shape]})).unwrap();
+        excludes_pen(Some(&bytes), id, Some(page)).is_some()
+    };
+    let base = json!({"shapeId":"a","kind":"geo","props":{},"state":"detached",
+        "x":1,"y":0,"rotation":0,"renderRevision":"a","version":{"ts":1,"actor":"a"},
+        "rendered":[]});
+    let mut shape = base.clone();
+    shape["rendered"] = json!([{"partKey":"a","contentHash":"x","items":[link(pen)]}]);
+    assert!(accepts(&shape, other));
+    assert!(!accepts(&shape, pen));
+    // The original claim is sound, but applying an unrelated alias may
+    // move it to a missing placement or the wrong layer.
+    let bytes = serde_json::to_vec(&json!({"shapes":[shape]})).unwrap();
+    let rebound = restore_refs(&bytes, &BTreeMap::from([(pen, other)])).unwrap();
+    assert!(excludes_pen(Some(&rebound), pen, Some(page)).is_none());
+    let unrelated = (pen.0, other.1 - 1);
+    shape["layer"] = link(other);
+    assert!(!accepts(&shape, unrelated));
+    for (kind, field) in [("group", "inkChildren"), ("arrow", "inkTargets")] {
+        let mut shape = base.clone();
+        shape["kind"] = kind.into();
+        shape[field] = json!([{"shapeId":"b","index":"0","item":link(pen)}]);
+        assert!(accepts(&shape, other));
+        assert!(!accepts(&shape, pen));
+        shape[field][0]["item"] = link(other);
+        assert!(!accepts(&shape, pen));
+    }
 }
