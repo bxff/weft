@@ -81,6 +81,10 @@
         return controller?.idleNotebook
     }
 
+    export function guestTextDraft() {
+        return controller?.guestTextDraft
+    }
+
     export function resumeInput() {
         controller?.restoreNavigationFocus()
     }

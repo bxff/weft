@@ -2243,6 +2243,14 @@ export class StudioController {
             !this.textCommands.length && !this.deviceTextWork && !this.deviceTextConflict
     }
 
+    // Match the mounted Copy draft panel exactly, never a stored page or a
+    // queued text command. A revoked guest cannot interact with that panel.
+    get guestTextDraft() {
+        const { notebook } = this.opts
+        if (!this.disposed && notebook.sharedEditor && !notebook.preview && notebook.current())
+            return this.deviceTextConflict?.text
+    }
+
     private setDeviceTextConflict(conflict: StudioController['deviceTextConflict']): void {
         this.deviceTextConflict = conflict
         if (!this.disposed) this.opts.onDeviceTextConflict?.(conflict)

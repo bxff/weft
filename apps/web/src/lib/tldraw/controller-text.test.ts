@@ -5,6 +5,7 @@
  */
 
 import { expect, test } from 'bun:test'
+import { StudioController } from './controller'
 import { textFromNode } from './richtext-plain'
 
 const p = (text?: string) => ({
@@ -12,6 +13,25 @@ const p = (text?: string) => ({
     ...(text ? { content: [{ type: 'text', text }] } : {}),
 })
 const doc = (...content: object[]) => ({ type: 'doc', content })
+
+test('only a mounted guest editor exposes its unresolved device text for local copying', () => {
+    const notebook = { sharedEditor: true, preview: false, current: () => true }
+    const controller = Object.assign(Object.create(StudioController.prototype), { opts: { notebook } })
+    expect(controller.guestTextDraft).toBeUndefined()
+    controller.deviceTextConflict = { text: 'one\ntwo' }
+    expect(controller.guestTextDraft).toBe('one\ntwo')
+    notebook.preview = true
+    expect(controller.guestTextDraft).toBeUndefined()
+    notebook.preview = false
+    notebook.sharedEditor = false
+    expect(controller.guestTextDraft).toBeUndefined()
+    notebook.sharedEditor = true
+    notebook.current = () => false
+    expect(controller.guestTextDraft).toBeUndefined()
+    notebook.current = () => true
+    controller.disposed = true
+    expect(controller.guestTextDraft).toBeUndefined()
+})
 
 test('single paragraph has no trailing newline', () => {
     expect(textFromNode(doc(p('tldraw')))).toBe('tldraw')

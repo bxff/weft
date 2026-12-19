@@ -9,6 +9,7 @@
     import NotebookHeader from '../components/NotebookHeader.svelte'
     import { pageView } from './page'
     import GuestDownloads from './GuestDownloads.svelte'
+    import { downloadBytes } from '../download'
     import { recoverOnDenial, type GuestRecovery, type GuestEdit } from '../../../../../device/revisions/guest-recovery'
 
     let props: {
@@ -35,6 +36,7 @@
     let blocked = $state(false)
     let closing = $state.raw<AbortController>()
     let recovery = $state.raw<GuestRecovery>([])
+    let draftText = $state<string>()
     let ready = $state(false)
     let status = $state('')
     let warning = $state('')
@@ -132,13 +134,14 @@
     export function forgetCopies() {
         closing?.abort()
         closing = undefined
+        draftText = undefined
         recovery = []
     }
 
     async function retire() {
         if (closing || signal.aborted) return
         blocked = true
-        recovery = []
+        forgetCopies()
         const attempt = closing = new AbortController()
         clearTimeout(timer)
         clearTimeout(opening)
@@ -146,6 +149,7 @@
         const result = await recoverOnDenial(book, edited, active, save)
         if (!result || active.aborted) return
         if (result.saved) return failed('denied', result.copies)
+        if (!viewer) draftText = editor?.guestTextDraft()
         recovery = result.copies
         closing = undefined
     }
@@ -214,7 +218,16 @@
                 {#if closing}
                     <p role="status">Closing this branch…</p>
                 {:else}
-                    <p role="alert">Access ended before this browser could save your last edit. Downloads exclude that edit. Keep this tab open and retry.</p>
+                    {#if draftText}
+                        <p role="alert">Access ended with an unresolved text draft. Page downloads exclude it. Copy the full draft or save it as plain text before leaving.</p>
+                        <textarea class="wf-dialog-input mt-3 w-full" rows="4" readonly spellcheck="false" autocomplete="off"
+                            aria-label="Unsaved text draft" value={draftText} onfocus={event => event.currentTarget.select()}></textarea>
+                        <button class="wf-dialog-button mt-2" onclick={() => {
+                            if (draftText && !signal.aborted) downloadBytes(new TextEncoder().encode(draftText), 'unsaved-text.txt', 'text/plain;charset=utf-8')
+                        }}>Download unsaved text (.txt)</button>
+                    {:else}
+                        <p role="alert">Access ended before this browser could save your last edit. Downloads exclude that edit. Keep this tab open and retry.</p>
+                    {/if}
                     <button class="wf-dialog-button mt-4" onclick={retire}>Retry local save</button>
                     <GuestDownloads {recovery} />
                 {/if}
