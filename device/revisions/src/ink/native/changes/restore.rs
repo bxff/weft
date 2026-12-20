@@ -3,6 +3,9 @@
 use super::*;
 use crate::codec::reserve_clock;
 
+mod append;
+pub(crate) use append::append_projected;
+
 // Restore generations belong to individual positions. Earlier revivals of
 // some other character must not advance the generation of this character.
 type Writer = (Uuid, Vec<Slot>);
@@ -417,7 +420,7 @@ pub(crate) fn rebind_snapshot(
     bytes: &[u8],
     aliases: &BTreeMap<Portable, Portable>,
 ) -> Option<Vec<u8>> {
-    rebind(bytes, aliases, false)
+    rebind(bytes, aliases, false, |_, _, _| Some(()))
 }
 
 // On a v6 file read, CC14B0 finds an earlier same-layer erase by the
@@ -493,14 +496,16 @@ pub(crate) fn covered_tail(
 }
 
 #[cfg(unix)]
-pub(crate) fn rebind_physical(
-    bytes: &[u8],
-    aliases: &BTreeMap<Portable, Portable>,
-) -> Option<Vec<u8>> {
-    rebind(bytes, aliases, true)
-}
+mod physical;
+#[cfg(unix)]
+pub(crate) use physical::rebind_physical;
 
-fn rebind(bytes: &[u8], aliases: &BTreeMap<Portable, Portable>, physical: bool) -> Option<Vec<u8>> {
+fn rebind<'a>(
+    bytes: &'a [u8],
+    aliases: &BTreeMap<Portable, Portable>,
+    physical: bool,
+    mut check: impl FnMut(Item<'a>, &mut Item<'a>, &mut Table) -> Option<()>,
+) -> Option<Vec<u8>> {
     let original = authors(bytes)?;
     let mut table = original.clone();
     table.insert(0, SYSTEM);
@@ -539,7 +544,8 @@ fn rebind(bytes: &[u8], aliases: &BTreeMap<Portable, Portable>, physical: bool) 
     let mut items = Items::new();
     for record in &mut page.order {
         let Record::Item(key) = record else { continue };
-        let mut item = page.items[&*key];
+        let raw = page.items[&*key];
+        let mut item = raw;
         item.links.left = map(item.links.left);
         item.links.right = map(item.links.right);
         // A physical delta cannot infer omission as an erasure. Hold a
@@ -566,6 +572,7 @@ fn rebind(bytes: &[u8], aliases: &BTreeMap<Portable, Portable>, physical: bool) 
                 _ => (),
             }
         }
+        check(raw, &mut item, &mut table)?;
         require(items.insert(*key, item).is_none())?;
     }
     page.items = items;

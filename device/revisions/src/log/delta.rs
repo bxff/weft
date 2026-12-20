@@ -75,14 +75,25 @@ impl Change {
         before: Option<&[u8]>,
         after: Option<Vec<u8>>,
         force: bool,
-        held: bool,
+        held: Option<HeldInk>,
         objects: &mut Objects,
     ) -> R<Option<Self>> {
         let Some(next) = after else {
             return Ok(Some(Self::Remove));
         };
         let change = if key.ends_with("/ink") {
-            let observe = if held {
+            // The browser may still add ink to the page. Keep a complete
+            // replacement pending against its exact predecessor, even if
+            // an external writer has rewritten the text into readable runs.
+            if matches!(held, Some(HeldInk::SplitText)) {
+                // Overlay claims need these bytes during replay without an
+                // asset fetcher. The signed frame already chunks large pages.
+                return Ok(Some(Self::Opaque(
+                    Some(Sha256::digest(before.ok_or(INVALID)?).into()),
+                    File::Inline(next),
+                )));
+            }
+            let observe = if held.is_some() {
                 ink::snapshot_changes
             } else {
                 ink::native_changes
@@ -181,7 +192,7 @@ impl Change {
         };
         Ok(match self {
             Self::File(f) => Self::File(file(f, objects)?),
-            Self::Opaque(b, f) => Self::Opaque(*b, file(f, objects)?),
+            Self::Opaque(b, f @ File::External(_)) => Self::Opaque(*b, file(f, objects)?),
             other => other.clone(),
         })
     }
@@ -322,7 +333,28 @@ pub(super) fn fold(
             let mut conversion = None;
             let mut edits = vec![];
             let mut state = None;
+            // A sole, authenticated split enrollment stays opaque. Only
+            // complete replacements with the exact prior digest may follow.
+            let split_original = || {
+                if archive.is_some() || log.base(name).is_some() {
+                    return None;
+                }
+                let mut entries = active();
+                let Change::Native(first) = &entries.next()?.1.data else {
+                    return None;
+                };
+                if !entries.all(|(_, v)| matches!(v.data, Change::Opaque(Some(_), _))) {
+                    return None;
+                }
+                first.split_original()
+            };
             for (_, v) in active() {
+                if edits.len() == 1 && matches!(v.data, Change::Opaque(Some(_), _)) {
+                    if let Some(raw) = split_original() {
+                        opaque = Some(File::Inline(raw.to_vec()));
+                        edits.clear();
+                    }
+                }
                 // Converting or replacing an older held enrollment still
                 // requires its exact signed predecessor fingerprint.
                 if initial.is_none() && opaque.is_none() {
@@ -385,6 +417,9 @@ pub(super) fn fold(
             }
             let Some(page) = ink::apply_borrowed(initial, &edits) else {
                 if initial.is_none() {
+                    if let Some(raw) = split_original() {
+                        return Ok(Cached::Opaque(File::Inline(raw.to_vec())));
+                    }
                     let expected = archive.as_ref().map(|(raw, _)| Sha256::digest(raw).into());
                     if let Some(raw) = ink::NativeChange::held_original(&edits, expected) {
                         if let Some((_, recovered)) = archive {

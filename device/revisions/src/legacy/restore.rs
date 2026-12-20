@@ -134,6 +134,41 @@ impl Pages {
                                             compose(&mut ids, remap);
                                             *target = page;
                                         }
+                                        Err(INVALID)
+                                            if file.appended
+                                                && h.action == Action::Edit
+                                                && !ids.is_empty()
+                                                && covered.is_none() =>
+                                        {
+                                            let raw = input.read(id, &key)?.ok_or(INVALID)?;
+                                            if ink::unattached_ink(&raw)
+                                                || ink::unattached_ink(live)
+                                            {
+                                                recovered = true;
+                                            } else {
+                                                let parent =
+                                                    input.read(previous, &key)?.ok_or(INVALID)?;
+                                                let cp = log.archived_ink(previous, &key)?;
+                                                if cp.page() != live {
+                                                    return Err(INVALID);
+                                                }
+                                                let (edit, page, pen) =
+                                                    ink::append_projected(&parent, &raw, &cp, &ids)
+                                                        .ok_or(INVALID)?;
+                                                let overlay = format!("{group}/overlay");
+                                                let next = input.read(id, &overlay)?;
+                                                let previous = input.read(previous, &overlay)?;
+                                                crate::overlay::excludes_pen(
+                                                    previous.as_deref(),
+                                                    pen,
+                                                    None,
+                                                )
+                                                .ok_or(INVALID)?;
+                                                covered = Some((pen, next));
+                                                verified = Some(edit);
+                                                *target = page;
+                                            }
+                                        }
                                         Err(INVALID) => recovered = true,
                                         Err(error) => return Err(error),
                                     }

@@ -1,27 +1,56 @@
 import {
     type RmBlock, type RootTextBlock, type TextItem, storedTextSequence, textActors,
 } from './blocks.js'
-import { type CrdtId, crdtId } from './crdt-id.js'
+import { type CrdtId, crdtId, END_MARKER } from './crdt-id.js'
 import { runLength, sequenceAuthors } from './crdt-sequence.js'
 import { EMPTY, transfer } from './codec.js'
 import { DataStream } from './bytes.js'
 
 const encoder = new TextEncoder()
 
-function slice(item: TextItem, offset: number, size: number): TextItem {
-    if (!offset && runLength(item) === size) return item
+export class RootTextAuthorConflict extends Error {}
+
+export class RootTextIdentityConflict extends RootTextAuthorConflict {}
+
+export class RootTextWireConflict extends Error {}
+
+/** The native UTF-8 reader strips one leading byte-order mark on each
+ * open. Prepending another only postpones the loss until the next save.
+ * Interior U+FEFF is ordinary text until an edit would expose it. */
+export function checkTextBoundary(value: string, start: number): void {
+    if (value.charCodeAt(start) === 0xfeff) {
+        throw new RootTextWireConflict('The tablet would drop U+FEFF at the start of this text run')
+    }
+}
+
+/** Project a stored UTF-16 run for display or editing. As in Runs::align,
+ * only the final piece keeps its right origin. The initial piece owns any
+ * UTF-8 signature. A deletion has no value subblock, even an empty one. */
+export function sliceStoredText(item: TextItem, lo: number, hi: number, erase = false): TextItem {
+    const last = hi === runLength(item, 1)
+    if (!lo && last && !erase) return item
     const { part1, part2 } = item.itemId
-    const value = typeof item.value === 'string' ? item.value.slice(offset, offset + size) : null
-    // A string slice beginning with a BOM loses its first character on a
-    // native reopen. Never substitute U+FFFD for half a surrogate, either.
-    if (value && /^\uFEFF|[\ud800-\udfff]/u.test(value)) {
-        throw new Error('Cannot safely split a native text value')
+    const deleted = erase || item.deletedLength > 0
+    const value = !deleted && typeof item.value === 'string' ? item.value.slice(lo, hi) : null
+    if (value) {
+        if (/[\ud800-\udfff]/u.test(value)) {
+            throw new RootTextIdentityConflict('The split would divide a native Unicode character')
+        }
+        checkTextBoundary(value, 0)
     }
-    return {
-        itemId: crdtId(part1, part2 + offset),
-        leftId: offset ? crdtId(part1, part2 + offset - 1) : item.leftId,
-        rightId: item.rightId, deletedLength: item.deletedLength ? size : 0, value,
+    const piece: TextItem = {
+        itemId: lo ? crdtId(part1, part2 + lo) : item.itemId,
+        leftId: lo ? crdtId(part1, part2 + lo - 1) : item.leftId,
+        rightId: last ? item.rightId : END_MARKER,
+        deletedLength: deleted ? hi - lo : 0,
+        value,
     }
+    if (!lo && value && item.valueWire?.decoded === item.value) {
+        const payload = encoder.encode('\uFEFF' + value)
+        const bytes = transfer(payload, [], api => api.text_value(false)).data.slice()
+        piece.valueWire = { decoded: value, bytes }
+    }
+    return piece
 }
 
 /** Repeated root records describe a single column. Project the rows selected
@@ -66,7 +95,7 @@ export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBloc
             }
             const bytes = typeof row.value === 'string' ? encoder.encode(row.value) : EMPTY
             contents.writeBytes(bytes)
-            numbers.push(row.deletedLength ? -row.deletedLength : runLength(row), bytes.length)
+            numbers.push(row.deletedLength ? -row.deletedLength : runLength(row, 1), bytes.length)
         }
         for (const [target, style] of paragraphs[i]!) {
             if (style.extra?.length) transfer(style.extra, [], api => api.style(true))
@@ -91,7 +120,11 @@ export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBloc
     const textItems: TextItem[] = []
     while (cursor < selected.length) {
         const row = roots[next()]!.textItems[next()]!
-        textItems.push(slice(row, next(), next()))
+        const lo = next(), hi = lo + next()
+        // Native repeated-root assembly partitions every source, including
+        // a cut where the winning row comes from another root.
+        if (typeof row.value === 'string') checkTextBoundary(row.value, hi)
+        textItems.push(sliceStoredText(row, lo, hi))
     }
     const text = { ...first.text, styles, posX, posY, width, items: storedTextSequence(textItems, authors) }
     const result: RootTextBlock = { ...first, version, textItems, text, storedTextOrder: true }

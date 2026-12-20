@@ -200,12 +200,9 @@ impl Fields {
         self.numbers.extend([0., 1.]); // not deleted, value present
     }
 
-    fn scene(&mut self, mut uuid: [u8; 16], layers: &[Layer]) -> Result<()> {
+    fn scene(&mut self, uuid: [u8; 16], layers: &[Layer]) -> Result<()> {
         self.record(9, 1, 1);
-        uuid[..4].reverse();
-        uuid[4..6].reverse();
-        uuid[6..8].reverse();
-        self.bytes.extend(uuid);
+        self.bytes.extend(super::uuid_bytes(uuid));
         self.numbers.extend([1., 1., 0.]); // one author in slot 1
 
         self.record(0, 1, 1);

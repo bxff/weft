@@ -16,8 +16,8 @@ mod text;
 
 use super::{block, field, number, pen_payload, require, tag, HEADER};
 use crate::codec::{
-    clock_end, next_author_slot, prelude_frame, read_id, read_var as var, write_var,
-    CLOCK_LIMIT as LIMIT,
+    clock_end, next_author_slot, prelude_frame, read_id, read_var as var, uuid_bytes as uuid,
+    write_var, CLOCK_LIMIT as LIMIT,
 };
 use images::{Placement, Registry};
 use indexmap::{IndexMap, IndexSet};
@@ -41,13 +41,6 @@ fn count(data: &mut &[u8], remaining: &mut usize) -> Option<usize> {
     let n = usize::try_from(var(data)?).ok()?;
     *remaining = remaining.checked_sub(n)?;
     Some(n)
-}
-
-fn uuid(mut wire: Uuid) -> Uuid {
-    wire[..4].reverse();
-    wire[4..6].reverse();
-    wire[6..8].reverse();
-    wire
 }
 
 pub(crate) fn uuid_string(id: Uuid) -> String {

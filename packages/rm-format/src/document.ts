@@ -23,9 +23,14 @@ import {
 } from './blocks.js'
 import { type Line, type Image } from './scene-items.js'
 import { lww, type LwwValue } from './crdt-id.js'
-import { ROOT_ID, SceneSequence, SceneTree, buildTree, displayedRootTextBlock, resolvedNodes } from './scene-tree.js'
+import { ROOT_ID, SceneSequence, SceneTree, buildTree, displayedRootTextBlock, isSceneChild, resolvedNodes } from './scene-tree.js'
 import { sequenceAuthors } from './crdt-sequence.js'
 import { clockReader, freeSlot, nextClock } from './codec.js'
+
+function lastSceneId({ itemId, deletedLength }: { itemId: CrdtId; deletedLength: number }): CrdtId {
+    if (deletedLength <= 1) return itemId
+    return crdtId(itemId.part1, clockReader()(itemId.part1, itemId.part2, deletedLength))
+}
 
 export class RmDocument {
     readonly blocks: RmBlock[]
@@ -137,7 +142,7 @@ export class RmDocument {
     private rootItems(authors = this.authorTable()): [CrdtId, CrdtId | null][] {
         const sequence = new SceneSequence<CrdtId | null>(authors, id => id)
         for (const block of this.blocks) {
-            if ('itemId' in block && crdtIdEquals(block.parentId, ROOT_ID)) {
+            if (isSceneChild(block) && crdtIdEquals(block.parentId, ROOT_ID)) {
                 sequence.merge(toSequenceItem(block, block.type === 'sceneGroupItem' ? block.nodeId : null))
             }
         }
@@ -246,29 +251,11 @@ export class RmDocument {
      * order only.
      */
     appendFrontier(parentId: CrdtId): CrdtId {
-        let last: CrdtId = END_MARKER
-        const parentKey = crdtIdKey(parentId)
-        for (const block of this.blocks) {
-            switch (block.type) {
-                case 'sceneLineItem':
-                case 'sceneGlyphItem':
-                case 'sceneTombstoneItem':
-                // image AND group items share their parent's sequence:
-                // skipping either hands out a non-adjacent leftId (see the
-                // device-hang warning on appendFrontier above). Group items
-                // matter for the ROOT's child sequence (layers).
-                case 'sceneImageItem':
-                case 'sceneGroupItem':
-                    if (crdtIdKey(block.parentId) === parentKey) {
-                        const { itemId, deletedLength } = block
-                        last = deletedLength > 1 ? crdtId(itemId.part1, itemId.part2 + deletedLength - 1) : itemId
-                    }
-                    break
-                default:
-                    break
-            }
+        for (let i = this.blocks.length - 1; i >= 0; i--) {
+            const block = this.blocks[i]!
+            if (isSceneChild(block) && crdtIdEquals(block.parentId, parentId)) return lastSceneId(block)
         }
-        return last
+        return END_MARKER
     }
 
     /**
@@ -341,12 +328,11 @@ export class RmDocument {
         }
     }
 
-    private pushLine(line: Line, parentId: CrdtId, itemId: CrdtId, leftId: CrdtId): SceneLineItemBlock {
+    private pushLine(line: Line, parentId: CrdtId, itemId: CrdtId, leftId: CrdtId, rightId = END_MARKER): SceneLineItemBlock {
         const block: SceneLineItemBlock = {
             type: 'sceneLineItem', version: { min: 0, current: 2 },
             extraData: EMPTY, extraValueData: EMPTY,
-            parentId, itemId, leftId,
-            rightId: END_MARKER,
+            parentId, itemId, leftId, rightId,
             deletedLength: 0,
             line: { ...line, timestamp: itemId },
         }
@@ -365,17 +351,14 @@ export class RmDocument {
      * (equivalent to a frontier append).
      */
     originsAt(parentId: CrdtId, beforeIndex: number): { leftId: CrdtId; rightId: CrdtId } {
-        const tree = this.tree()
-        const parent = tree.get(parentId)
-        if (!parent) return { leftId: this.appendFrontier(parentId), rightId: END_MARKER }
-        let leftId = END_MARKER
-        let live = 0
-        for (const id of parent.children.orderedIds()) {
-            const { deletedLength } = parent.children.getItem(id)!
-            if (!deletedLength && live++ >= beforeIndex) return { leftId, rightId: id }
-            leftId = deletedLength > 1 ? crdtId(id.part1, id.part2 + deletedLength - 1) : id
-        }
-        return { leftId, rightId: END_MARKER }
+        const children = this.tree().get(parentId)?.children
+        // Only visible placements count toward the index. A superseded group
+        // link can still be the immediate sequence anchor on the left.
+        const rightId = children?.entries()[Math.max(0, Math.ceil(beforeIndex))]?.[0]
+        if (!children || !rightId) return { leftId: this.appendFrontier(parentId), rightId: END_MARKER }
+        const ids = children.orderedIds()
+        const previous = ids[ids.findIndex(id => crdtIdEquals(id, rightId)) - 1]
+        return { leftId: previous ? lastSceneId(children.getItem(previous)!) : END_MARKER, rightId }
     }
 
     /**
@@ -391,16 +374,7 @@ export class RmDocument {
         const parentId = opts.parentId ?? this.defaultLayerId()
         if (!parentId) throw new Error('document has no layer group to insert into')
         const { leftId, rightId } = this.originsAt(parentId, opts.beforeIndex)
-        const itemId = this.nextId(opts.authorUuid)
-        const block: SceneLineItemBlock = {
-            type: 'sceneLineItem', version: { min: 0, current: 2 },
-            extraData: EMPTY, extraValueData: EMPTY,
-            parentId, itemId, leftId, rightId,
-            deletedLength: 0,
-            line: { ...line, timestamp: itemId },
-        }
-        this.blocks.push(block)
-        return block
+        return this.pushLine(line, parentId, this.nextId(opts.authorUuid), leftId, rightId)
     }
 
     /**
@@ -460,11 +434,7 @@ export class RmDocument {
      * (author, clock). Optional — files are valid either way.
      */
     normalizeLayout(): void {
-        const isItem = (b: RmBlock) =>
-            b.type === 'sceneLineItem' ||
-            b.type === 'sceneGlyphItem' ||
-            b.type === 'sceneTombstoneItem' ||
-            b.type === 'sceneImageItem'
+        const isItem = (b: RmBlock) => isSceneChild(b) && b.type !== 'sceneGroupItem'
         const meta = this.blocks.filter((b) => !isItem(b))
         const items = this.blocks.filter(isItem) as Extract<
             RmBlock,

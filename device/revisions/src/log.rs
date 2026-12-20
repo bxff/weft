@@ -69,6 +69,12 @@ impl<'a> WriteContext<'a> {
 
 type FileChange = (Option<Vec<u8>>, Option<Vec<u8>>);
 
+#[derive(Clone, Copy)]
+enum HeldInk {
+    Orphan,
+    SplitText,
+}
+
 #[derive(Default, Clone)]
 pub struct Batch {
     entries: BTreeMap<String, FileChange>,
@@ -78,7 +84,7 @@ pub struct Batch {
     imported_ink: BTreeMap<String, ink::NativeChange>,
     // Newly recovered archive selections and edits to their exact held bytes
     // use digest-checked replacements. Prior signed imports never opt in.
-    held_ink: BTreeSet<String>,
+    held_ink: BTreeMap<String, HeldInk>,
     // Resolutions have to be written even when choosing the value that the
     // publishing client already sees.
     force: BTreeSet<String>,
@@ -126,7 +132,7 @@ impl Batch {
         if self.migration.is_none() || !key.ends_with("/ink") || !self.accepts(key) {
             return Err(INVALID);
         }
-        self.held_ink.insert(key.to_owned());
+        self.held_ink.insert(key.to_owned(), HeldInk::Orphan);
         Ok(())
     }
 
@@ -512,7 +518,7 @@ impl Log {
                 before.as_deref(),
                 after,
                 changes.force.contains(&key),
-                changes.held_ink.contains(&key),
+                changes.held_ink.get(&key).copied(),
                 &mut objects,
             )? {
                 if let Change::Fields(update) = &mut change {
@@ -1141,6 +1147,14 @@ impl Log {
 
     fn view(&self, name: &str, have: Option<&[Have]>) -> R<delta::Cached> {
         self.view_with_archive(name, have, None)
+    }
+
+    pub(crate) fn archived_ink(&self, version: &str, key: &str) -> R<ink::NativeCheckpoint> {
+        let have = self.selected(version)?;
+        match self.view(key, have.as_deref())? {
+            delta::Cached::Page(page) => Ok(page),
+            _ => Err(INVALID),
+        }
     }
 
     pub(crate) fn read_archived(

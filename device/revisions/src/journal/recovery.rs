@@ -36,6 +36,32 @@ impl Journal {
         ))
     }
 
+    fn installed_pin(&self, writer: &str, copy: &CopyState) -> Option<&str> {
+        let author = crate::legacy::disk::converted_writer(self.log.vault(), writer);
+        self.rows
+            .iter()
+            .filter(|(_, row)| {
+                row.writer == author && log::includes(&copy.view.basis.have, &author, row.seq)
+            })
+            .max_by_key(|(_, row)| row.seq)
+            .and_then(|(id, _)| self.log.legacy_pin(id))
+    }
+
+    pub(super) fn installed_ink(
+        &self,
+        writer: &str,
+        key: &str,
+    ) -> Option<crate::ink::NativeCheckpoint> {
+        let copy = self.state.copies.get(writer)?;
+        let pin = self.installed_pin(writer, copy)?;
+        // A partial delivery can advance the overall selection while
+        // retaining a page. Never use that later join as an installation.
+        if self.selection(pin).ok()? != copy.view.basis {
+            return None;
+        }
+        self.log.archived_ink(pin, key).ok()
+    }
+
     // 0.3.0 remembered the selected version but not restored native ID aliases.
     // Reconstruct local receipts only while that exact v2 selection remains
     // the physical installation. A later delivery is already in v3 IDs.
@@ -53,15 +79,7 @@ impl Journal {
             {
                 continue;
             }
-            let author = crate::legacy::disk::converted_writer(self.log.vault(), writer);
-            let pin = self
-                .rows
-                .iter()
-                .filter(|(_, row)| {
-                    row.writer == author && log::includes(&copy.view.basis.have, &author, row.seq)
-                })
-                .max_by_key(|(_, row)| row.seq)
-                .and_then(|(id, _)| self.log.legacy_pin(id));
+            let pin = self.installed_pin(writer, copy);
             if let Some(pin) = pin {
                 // A newly attached v3 copy can use the commitment for the
                 // old registration and already have its own later edit.
