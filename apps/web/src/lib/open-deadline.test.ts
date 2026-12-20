@@ -156,3 +156,76 @@ test('separate verified PDF chunks extend an open once each, even before the fir
     expect(replay.object).toBeUndefined()
     expect(vi.getTimerCount()).toBe(0)
 })
+
+test('a synchronous conversion or signed replay can outlast the library idle window', async () => {
+    let clock = 0
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => clock)
+    try {
+        const stop = new AbortController()
+        const access = new AbortController()
+        const signal = AbortSignal.any([access.signal, stop.signal])
+        let observer!: ReplayProgress
+        const opened = await openLibraryWithDeadline(stop, signal, async (_, replay) => {
+            observer = replay
+            clock += 19_000
+            const count = replay.synchronous!(() => { clock += 90_000; return 403 })
+            replay.transferred?.()
+            clock += 19_000
+            replay.synchronous!(() => { clock += 35_000 })
+            replay.verified?.('book', count)
+            clock += 19_999
+            return count
+        })
+        expect(opened).toBe(403)
+        expect(signal.aborted).toBe(false)
+        expect(observer).toEqual({})
+        expect(vi.getTimerCount()).toBe(0)
+    } finally { now.mockRestore() }
+})
+
+test('synchronous replay cannot revive an idle library or award time to repeated evidence', async () => {
+    let clock = 0
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => clock)
+    try {
+        for (const overdue of [false, true]) {
+            const stop = new AbortController()
+            let ran = false
+            const open = openLibraryWithDeadline(stop, stop.signal, async (_, replay) => {
+                replay.verified?.('book', 1)
+                clock += overdue ? 20_000 : 19_000
+                replay.synchronous!(() => { ran = true; clock += 60_000 })
+                replay.verified?.('book', 1)
+                clock += 1_000
+                replay.transferred?.()
+            })
+            await expect(open).rejects.toMatchObject({ name: 'TimeoutError' })
+            expect(ran).toBe(!overdue)
+            expect(vi.getTimerCount()).toBe(0)
+        }
+    } finally { now.mockRestore() }
+})
+
+test('waiting after replay still times out, cancellation wins and a fresh attempt can succeed', async () => {
+    for (const cancel of [false, true]) {
+        const stop = new AbortController()
+        const access = new AbortController()
+        const signal = AbortSignal.any([access.signal, stop.signal])
+        let observer!: ReplayProgress
+        const open = openLibraryWithDeadline(stop, signal, (_, replay) => {
+            observer = replay
+            return replay.synchronous!(() => new Promise<void>(() => {}))
+        })
+        if (cancel) access.abort()
+        else vi.advanceTimersByTime(20_000)
+        await expect(open).rejects.toMatchObject({ name: cancel ? 'AbortError' : 'TimeoutError' })
+        expect(observer).toEqual({})
+        expect(vi.getTimerCount()).toBe(0)
+    }
+    const retry = new AbortController()
+    await expect(openLibraryWithDeadline(retry, retry.signal, async (_, replay) => replay.synchronous!(() => 49)))
+        .resolves.toBe(49)
+    const book = new AbortController()
+    await openNotebookWithDeadline(book, book.signal, async (_, replay) => {
+        expect(replay.synchronous).toBeUndefined()
+    })
+})

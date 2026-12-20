@@ -15,7 +15,7 @@ export function openLibraryWithDeadline<T>(stop: AbortController, signal: AbortS
 async function openWithReplay<T>(stop: AbortController, signal: AbortSignal, load: Open<T>, maximum: number) {
     const replay: ReplayProgress = {}
     try {
-        return await openWithDeadline(stop, signal, progress => {
+        return await openWithDeadline(stop, signal, (progress, synchronous) => {
             // One PDF save can require many separate hash-checked chunks.
             const objects = new Set<string>()
             replay.object = id => {
@@ -29,13 +29,17 @@ async function openWithReplay<T>(stop: AbortController, signal: AbortSignal, loa
                 counts.set(stream, count)
                 progress()
             }
-            if (maximum === Infinity) replay.transferred = progress
+            if (maximum === Infinity) {
+                replay.transferred = progress
+                replay.synchronous = synchronous
+            }
             return load(progress, replay)
         }, maximum)
     } finally {
         delete replay.verified
         delete replay.object
         delete replay.transferred
+        delete replay.synchronous
     }
 }
 
@@ -43,7 +47,7 @@ async function openWithReplay<T>(stop: AbortController, signal: AbortSignal, loa
 // Release the UI even if a dependency cannot be interrupted. The caller
 // keeps the successful journal alive and fences any late result by signal.
 async function openWithDeadline<T>(stop: AbortController, signal: AbortSignal,
-    load: (progress: () => void) => Promise<T>, maximum = Infinity) {
+    load: (progress: () => void, synchronous: NonNullable<ReplayProgress['synchronous']>) => Promise<T>, maximum = Infinity) {
     signal.throwIfAborted()
     const start = performance.now()
     const idle = Math.min(20_000, maximum)
@@ -55,6 +59,16 @@ async function openWithDeadline<T>(stop: AbortController, signal: AbortSignal,
         const now = performance.now()
         if (now >= expires) return timeout()
         expires = Math.min(start + maximum, now + idle)
+    }
+    // A single WASM call can occupy the event loop longer than the idle
+    // window. Preserve the remaining budget across that call only. Storage
+    // and network waits still expire, even if the timer itself runs late.
+    function synchronous<R>(work: () => R) {
+        const before = performance.now()
+        if (active && !signal.aborted && before >= expires) timeout()
+        signal.throwIfAborted()
+        try { return work() }
+        finally { expires += performance.now() - before }
     }
     // One timer, even while replaying thousands of saved edits.
     function check() {
@@ -69,7 +83,7 @@ async function openWithDeadline<T>(stop: AbortController, signal: AbortSignal,
     const cancel = () => reject(signal.reason)
     signal.addEventListener('abort', cancel, { once: true })
     try {
-        const value = await Promise.race([load(progress), interrupted])
+        const value = await Promise.race([load(progress, synchronous), interrupted])
         // Synchronous rendering can finish in a microtask before a
         // previously due timer gets its turn.
         if (performance.now() >= expires) timeout()

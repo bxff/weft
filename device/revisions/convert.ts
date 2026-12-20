@@ -193,7 +193,7 @@ export async function convert(stream: Stream, anchor: string) {
             if (stream.log.contains(anchor)) return pending
             throw new ImportFailure('Missing notebook history')
         }
-        validate(() => input.convert(stream.generation))
+        stream.replayStep(() => validate(() => input.convert(stream.generation)))
         // Verify every converted edit and its resources locally before the
         // first append. Other browsers derive the same logical commitments.
         const check = new ClientLog(stream.vault)
@@ -211,7 +211,7 @@ export async function convert(stream: Stream, anchor: string) {
                     if (!bytes) throw new ImportFailure('Missing resource in converted notebook')
                     return [id, bytes]
                 }))
-                validate(() => withBlobs(refs, data => check.receive(raw, data)))
+                stream.replayStep(() => validate(() => withBlobs(refs, data => check.receive(raw, data))))
                 stream.connection.replayProgress?.transferred?.()
                 if (stream.log.eligible(raw) || !stream.confirmed(save.commitment)) {
                     uploads.push(save)

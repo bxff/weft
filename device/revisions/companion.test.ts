@@ -1,6 +1,6 @@
 // Exercise the shipped companion against a disposable relay and simulated
 // xochitl directories. A separate WASM peer verifies actual signed saves.
-import { beforeAll, expect, test } from 'bun:test'
+import { beforeAll, expect, spyOn, test } from 'bun:test'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,7 +11,8 @@ import type { OverlayDocument } from '../../packages/sync-engine/src/types'
 import { auditOverlay } from '../../packages/sync-engine/test/audit-overlay'
 import { shapeEdit } from '../../apps/cli/src/shapes'
 import { Library, MemoryStorage } from './client'
-import { checkpoint, sendConverted } from './convert'
+import { openLibraryWithDeadline } from '../../apps/web/src/lib/open-deadline'
+import { checkpoint, convert, sendConverted } from './convert'
 import { json, Stream } from './stream'
 import { startCloud } from '../../apps/cloud/src/server'
 import { CloudStore } from '../../apps/cloud/src/store'
@@ -1414,6 +1415,78 @@ test('a deferred tablet book never receives a browser receipt and old pointers s
             source.close()
         }
     }), 60_000)
+
+test('a long synchronous v2 conversion and signed browser replay keep their idle budget', async () => {
+    const library = '01'.repeat(16), replica = '02'.repeat(16), key = '02'.repeat(32)
+    const packets = previous.slice(0, 3)
+    const ids = packets.map(packet => Vault.id(packet))
+    const rows = packets.map((packet, i) => ({
+        library, id: ids[i], bytes: packet.toString('base64'),
+        branch: i === 1 ? replica : library, parent: i ? ids[0] : 'new',
+    }))
+    const store = new MemoryStorage()
+    const token = async () => { throw Error('Unexpected network request') }
+    using vault = Vault.from_hex(library, key)
+    using remote = new ClientLog(vault)
+    using blobs = new Blobs()
+    const saves: unknown[] = []
+    // Run the actual WASM calls. Advance only the monotonic clock, as if
+    // the browser could not run a due timer until the call returned.
+    let clock = 0
+    const originalConvert = PreviousLog.prototype.convert
+    const originalReceive = ClientLog.prototype.receive
+    const now = spyOn(performance, 'now').mockImplementation(() => clock)
+    const migration = spyOn(PreviousLog.prototype, 'convert').mockImplementation(function (this: PreviousLog, generation) {
+        originalConvert.call(this, generation)
+        clock += 62_000
+    })
+    const verified = spyOn(ClientLog.prototype, 'receive').mockImplementation(function (this: ClientLog, save, objects) {
+        const result = originalReceive.call(this, save, objects)
+        clock += 31_000
+        return result
+    })
+    try {
+        for (const reload of [false, true]) {
+            const stop = new AbortController()
+            const { signal } = stop
+            await openLibraryWithDeadline(stop, signal, async (_, replayProgress) => {
+                const stream = new Stream({ library, key, relay: 'https://offline.invalid' }, { store, token, signal, replayProgress })
+                stream.request = async (path, init) => {
+                    if (path.includes('/import?')) return Response.json({ rows, next: null })
+                    if (path.endsWith('/append')) {
+                        for (const save of JSON.parse(String(init?.body)).saves) {
+                            expect(originalReceive.call(remote, JSON.stringify(save), blobs)).toBe(true)
+                            saves.push(save)
+                        }
+                        return Response.json({ ok: true })
+                    }
+                    if (path.endsWith('/inventory')) return Response.json({
+                        version: 3, generation: 0, have: JSON.parse(remote.have()), tag: remote.tag(), checkpoints: [],
+                    })
+                    if (!reload && path.endsWith('/read')) return Response.json({ saves })
+                    throw Error('Unexpected request ' + path)
+                }
+                try {
+                    if (reload) {
+                        await stream.local()
+                        expect(stream.log.count()).toBe(rows.length)
+                        await stream.pull()
+                    } else await convert(stream, ids[0]!)
+                    expect(stream.log.count()).toBe(rows.length)
+                    expect(stream.log.held()).toBe(false)
+                    expect(ids.every(id => stream.confirmed(id) && stream.log.canonical(id) !== id)).toBe(true)
+                } finally { stream.close() }
+            })
+            expect(signal.aborted).toBe(false)
+        }
+        expect(migration).toHaveBeenCalledTimes(1)
+        expect(verified.mock.calls.length).toBeGreaterThanOrEqual(rows.length * 2)
+    } finally {
+        verified.mockRestore()
+        migration.mockRestore()
+        now.mockRestore()
+    }
+})
 
 test('an import renews the open deadline on substantial streamed download progress', async () => {
     const packet = 'a'.repeat(64 << 10)
