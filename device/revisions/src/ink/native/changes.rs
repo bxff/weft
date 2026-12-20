@@ -19,7 +19,9 @@ pub(crate) use restore::rebind_physical;
 #[cfg(test)]
 pub(crate) use restore::restore_annotation;
 pub(super) use restore::Restore;
-pub(crate) use restore::{covered_tail, import_snapshot, rebind_snapshot, recorded_restore};
+pub(crate) use restore::{
+    append_projected, covered_tail, import_snapshot, rebind_snapshot, recorded_restore,
+};
 mod materialize;
 pub(super) use materialize::sequence_item;
 

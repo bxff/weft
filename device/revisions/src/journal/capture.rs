@@ -330,18 +330,20 @@ impl Journal {
             // identifiers before the first verified installation. Translate
             // both sides of the observation, never the physical receipt.
             let physical = after;
-            let (before, after) = if let Some(Value::Legacy(_, ids)) =
-                copy.and_then(|c| c.view.files.get(&key))
-            {
+            let receipt = copy.and_then(|c| c.view.files.get(&key));
+            let (before, after) = if let Some(Value::Legacy(_, ids)) = receipt {
                 let mut encoded = Vec::new();
                 self.visit_chunks(&format!("revivals/{key}"), ids, |part| {
                     encoded.extend_from_slice(part);
                     Ok(())
                 })?;
                 let aliases = postcard::from_bytes(&encoded).map_err(|_| invalid())?;
-                let bound = |bytes: &[u8]| crate::ink::rebind_physical(bytes, &aliases);
-                let (Some(old), Some(new)) = (before.as_deref().and_then(bound), bound(&physical))
-                else {
+                let bound = |old: &[u8]| {
+                    crate::ink::rebind_physical(old, &physical, &aliases, || {
+                        self.installed_ink(writer, &key)
+                    })
+                };
+                let Some((old, new)) = before.as_deref().and_then(bound) else {
                     held.insert(key.clone());
                     actual.insert(key, physical);
                     continue;

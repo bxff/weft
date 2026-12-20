@@ -336,6 +336,13 @@ fn replay(
     Ok(out)
 }
 
+/// Check the physical record order as xochitl would read it, without the
+/// chronological sort used when joining independently received records.
+pub(crate) fn file_sequence(items: Vec<Item>) -> Result<Vec<usize>, &'static str> {
+    let mut indices: Vec<_> = (0..items.len()).collect();
+    replay(items, &mut indices, None, false, true)
+}
+
 /// Ordered input indices, tombstones included. Valid native operations have
 /// strictly older origins. Replay by clock then mapped UUID so a divergent
 /// native arrival order cannot change the result after sync or reopening.

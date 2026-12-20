@@ -1143,6 +1143,14 @@ impl Log {
         self.view_with_archive(name, have, None)
     }
 
+    pub(crate) fn archived_ink(&self, version: &str, key: &str) -> R<ink::NativeCheckpoint> {
+        let have = self.selected(version)?;
+        match self.view(key, have.as_deref())? {
+            delta::Cached::Page(page) => Ok(page),
+            _ => Err(INVALID),
+        }
+    }
+
     pub(crate) fn read_archived(
         &self,
         version: &str,
