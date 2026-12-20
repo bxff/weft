@@ -18,9 +18,16 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  check:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [host, aarch64-unknown-linux-musl, armv7-unknown-linux-musleabihf]
+    env:
+      RUST: 1.97.1
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -34,42 +41,102 @@ jobs:
           [[ "$GITHUB_REF_NAME" =~ ^tablet-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           git merge-base --is-ancestor HEAD origin/main
 
+      # Tag builds and attestation rehearsals always start from clean inputs.
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        if: github.event_name == 'pull_request'
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            device/target
+          key: tablet-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('device/Cargo.lock', 'device/**/Cargo.toml', '.github/workflows/release-tablet.yml') }}
+
+      - name: Run the full host test suite
+        if: matrix.target == 'host'
+        working-directory: device
+        env:
+          CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST" --profile minimal
+          cargo "+$RUST" test --locked --no-default-features
+
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: matrix.target != 'host'
         with:
           version: 0.15.2
+          use-cache: ${{ github.event_name == 'pull_request' }}
+          cache-key: ${{ matrix.target }}
 
-      - name: Build and check both ARM executables
+      - name: Build and check ARM executable
+        if: matrix.target != 'host'
         working-directory: device
         run: |
           set -euo pipefail
-          rust=1.97.1
-          targets=(aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf)
-          rustup toolchain install "$rust" --profile minimal --target "${targets[0]}" --target "${targets[1]}"
-          cargo "+$rust" install --locked cargo-zigbuild --version 0.20.1
-          cargo "+$rust" test --locked --no-default-features
-          mkdir -p release
-          for target in "${targets[@]}"; do
-            cargo "+$rust" zigbuild --locked --no-default-features --release --target "$target"
-            binary="release/rmsyncd-${target%%-*}"
-            cp "target/$target/release/rmsyncd" "$binary"
-            header="$(readelf -h "$binary")"
-            case "$target" in
-              aarch64-*) grep -q 'Machine:.*AArch64' <<< "$header" ;;
-              armv7-*) grep -q 'Machine:.*ARM' <<< "$header"
-                       grep -q 'hard-float ABI' <<< "$header" ;;
-            esac
-            headers="$(readelf -l "$binary")"
-            if grep -q INTERP <<< "$headers"; then
-              echo "Unexpected dynamic interpreter in $binary" >&2
-              exit 1
-            fi
-          done
-          (cd release; sha256sum rmsyncd-aarch64 rmsyncd-armv7 > SHA256SUMS)
+          rustup toolchain install "$RUST" --profile minimal --target "$TARGET"
+          cargo "+$RUST" install --locked cargo-zigbuild --version 0.20.1
+          cargo "+$RUST" zigbuild --locked --no-default-features --release --target "$TARGET"
+          arch="${TARGET%%-*}"
+          binary="rmsyncd-$arch"
+          mkdir release
+          cp "target/$TARGET/release/rmsyncd" "release/$binary"
+          cd release
+          header="$(readelf -h "$binary")"
+          case "$arch" in
+            aarch64) grep -q 'Machine:.*AArch64' <<< "$header" ;;
+            armv7) grep -q 'Machine:.*ARM' <<< "$header"
+                   grep -q 'hard-float ABI' <<< "$header" ;;
+            *) exit 1 ;;
+          esac
+          headers="$(readelf -l "$binary")"
+          if grep -q INTERP <<< "$headers"; then
+            echo "Unexpected dynamic interpreter in $binary" >&2
+            exit 1
+          fi
+          sha256sum "$binary" > "$arch.sha256"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: matrix.target != 'host'
+        with:
+          name: weft-tablet-part-${{ matrix.target }}
+          path: device/release/
+          if-no-files-found: error
+
+  build:
+    needs: check
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Preserve the existing build check on failed matrix runs.
+      - name: Require all tests and both builds
+        if: needs.check.result != 'success'
+        run: exit 1
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: weft-tablet-part-aarch64-unknown-linux-musl
+          path: aarch64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: weft-tablet-part-armv7-unknown-linux-musleabihf
+          path: armv7
+
+      - name: Verify both executables against their build digests
+        run: |
+          set -euo pipefail
+          mkdir release
+          cp aarch64/rmsyncd-aarch64 armv7/rmsyncd-armv7 release/
+          cd release
+          sha256sum rmsyncd-aarch64 rmsyncd-armv7 > SHA256SUMS
+          cat ../aarch64/aarch64.sha256 ../armv7/armv7.sha256 | cmp - SHA256SUMS
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: weft-tablet-binaries
-          path: device/release/
+          path: release/
           if-no-files-found: error
 
   attest:
