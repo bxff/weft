@@ -626,7 +626,9 @@ export class Stream {
             do {
                 const next = rows[at++]!
                 size += string(next).length + 1
-                if (size > (8 << 20) - 128 && saves.length) { at--; break }
+                // Each receipt advances a resumable prefix. Leave a single
+                // large signed save intact up to the relay's 8 MiB limit.
+                if (size > (1 << 20) - 128 && saves.length) { at--; break }
                 saves.push(next)
             } while (at < rows.length && saves.length < 500)
             const request = await json<{ ok: true }>(await this.request(this.path + 'append', post({ saves }, signal)))

@@ -35,6 +35,12 @@ pub mod window;
 
 pub const MAX_TRANSFERS: usize = 4;
 
+// Keep the retry unit small on slow uplinks. A single signed save can
+// still use the relay's full request allowance.
+fn flush_before(count: usize, bytes: usize, next: usize) -> bool {
+    count != 0 && (count >= 500 || bytes + next > 1 << 20)
+}
+
 /// The relay refused an upload. The client's local disk is unaffected.
 #[derive(Clone, Copy, Debug, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -660,15 +666,29 @@ impl Feed {
         let wanted = log::missing(&migration.have, &current.have).map_err(io::Error::other)?;
         if !wanted.is_empty() {
             disk.preflight_import(&old, &migration, &wanted)?;
-            let result = self
-                .push(&mut Storage::Local(&mut old), &current, &wanted)
-                .await;
-            if let Err(e) = result {
-                if e.kind() != io::ErrorKind::ConnectionAborted {
-                    return Err(e);
+            let mut pending = wanted;
+            // Losing the response does not establish whether the append
+            // committed. Refresh signed receipts before retrying the gap.
+            for attempt in 0..=2 {
+                let result = self
+                    .push(&mut Storage::Local(&mut old), &current, &pending)
+                    .await;
+                let interrupted = match result {
+                    Ok(()) => None,
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => Some(e),
+                    Err(e) => return Err(e),
+                };
+                (current, flags) = self.pull(disk).await?;
+                pending = log::missing(&migration.have, &current.have).map_err(io::Error::other)?;
+                if pending.is_empty() {
+                    break;
                 }
+                let error = interrupted.ok_or_else(invalid)?;
+                if attempt == 2 || current.generation != migration.generation {
+                    return Err(error);
+                }
+                disk.preflight_import(&old, &migration, &pending)?;
             }
-            (current, flags) = self.pull(disk).await?;
         }
         disk.with(|j| {
             if !log::missing(&migration.have, j.receipt())
@@ -791,7 +811,7 @@ impl Feed {
         for id in ids {
             let save = disk.with(|j| j.upload(&id, inventory.generation))?;
             let n = serde_json::to_vec(&save)?.len() + 1;
-            if !batch.is_empty() && (size + n > 8 << 20 || batch.len() == 500) {
+            if flush_before(batch.len(), size, n) {
                 self.append(&mut batch).await?;
                 size = 16;
             }
@@ -1113,6 +1133,15 @@ impl Relay {
 mod retirement {
     use super::*;
     use reqwest::header::HeaderMap;
+
+    #[test]
+    fn split_at_receipt_boundaries_without_splitting_saves() {
+        assert!(!flush_before(0, 16, 2 << 20));
+        assert!(!flush_before(499, 16, (1 << 20) - 16));
+        assert!(flush_before(499, 16, (1 << 20) - 15));
+        assert!(flush_before(500, 16, 1));
+        assert!(flush_before(1, 2 << 20, 1));
+    }
 
     #[test]
     fn only_an_explicit_inventory_header_retires_import() {

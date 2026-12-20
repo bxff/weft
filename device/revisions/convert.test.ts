@@ -81,3 +81,24 @@ for (const scenario of ['conflict before upload', 'conflict on retry', 'conflict
         } finally { stream.close() }
     })
 }
+
+test('a large transfer acknowledges small prefixes without splitting a signed save', async () => {
+    const stream = new Stream({ library, key, relay: 'https://relay.invalid' }, {
+        store: new MemoryStorage(), token: async () => 'unused', generation: 0,
+    })
+    const batches: number[][] = []
+    stream.request = async (path, init) => {
+        expect(path).toBe(stream.path + 'append')
+        const { saves }: { saves: Save[] } = JSON.parse(String(init?.body))
+        batches.push(saves.map(s => s.seq))
+        return Response.json({ ok: true })
+    }
+    try {
+        const rows: Save[] = [400, 400, 400, 1200, 1].map((kb, i) => ({
+            writer: key, seq: i + 1, generation: 0, commitment: key, signature: '', sealer: key,
+            seal: '', header: '', body: 'A'.repeat(kb * 1024), objects: [],
+        }))
+        await stream.send(rows)
+        expect(batches).toEqual([[1, 2], [3], [4], [5]])
+    } finally { stream.close() }
+})
