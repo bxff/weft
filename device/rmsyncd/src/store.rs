@@ -306,7 +306,7 @@ impl Store {
         &self,
         doc: &str,
         page: &str,
-        previous: Option<&str>,
+        previous: &[String],
         revision: &str,
     ) -> io::Result<()> {
         let lock = self.page_lock(doc, page).await;
@@ -325,12 +325,15 @@ impl Store {
             verify_installed_page_path(&path, &stamp)
         };
         verify_page()?;
-        let previous = previous.and_then(|value| {
-            let mut bytes = [0; 32];
-            hex::decode_to_slice(value, &mut bytes).ok()?;
-            Some(bytes)
-        });
-        match self.patch_tree(doc, page, previous.as_ref(), &hash, verify_page) {
+        let previous = previous
+            .iter()
+            .map(|value| {
+                let mut bytes = [0; 32];
+                hex::decode_to_slice(value, &mut bytes).map_err(io::Error::other)?;
+                Ok(bytes)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        match self.patch_tree(doc, page, &previous, &hash, verify_page) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 // A page without an indexed hash still uses the same refresh
@@ -595,7 +598,7 @@ impl Store {
         &self,
         doc: &str,
         page: &str,
-        old_hash: Option<&[u8; 32]>,
+        predecessors: &[[u8; 32]],
         new_hash: &[u8; 32],
         check_installed_page: impl FnOnce() -> io::Result<()>,
     ) -> std::io::Result<()> {
@@ -624,7 +627,7 @@ impl Store {
         if stored == new_hash.as_slice() {
             return Ok(()); // already current (a prior patch or xochitl's own save)
         }
-        if !old_hash.is_some_and(|old| stored == old.as_slice()) {
+        if !predecessors.iter().any(|old| stored == old.as_slice()) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 ".tree does not match this install's predecessor",
@@ -793,7 +796,7 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         let result = store
-            .certify_page_for_refresh(doc, page, None, &sha256_hex(b"old page"))
+            .certify_page_for_refresh(doc, page, &[], &sha256_hex(b"old page"))
             .await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(std::fs::read(path).unwrap(), b"old page");
@@ -809,11 +812,22 @@ mod tests {
         let ink = sha256_hex(b"ink");
         let tree = |data: &[u8]| [b"doc/page.rm\0\0 ".as_slice(), &Sha256::digest(data)].concat();
         std::fs::write(store.tree_path(), tree(b"old")).unwrap();
-        let refresh = |prior| store.certify_page_for_refresh("doc", "page", prior, &ink);
-        assert!(refresh(None).await.is_err());
+        let unrelated = [sha256_hex(b"wrong")];
+        let err = store
+            .certify_page_for_refresh("doc", "page", &unrelated, &ink)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(std::fs::read(store.tree_path()).unwrap(), tree(b"old"));
-        refresh(Some(&old)).await.unwrap();
-        refresh(None).await.unwrap();
+        let prior = [sha256_hex(b"v3 rendering"), old];
+        store
+            .certify_page_for_refresh("doc", "page", &prior, &ink)
+            .await
+            .unwrap();
+        store
+            .certify_page_for_refresh("doc", "page", &[], &ink)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(store.tree_path()).unwrap(), tree(b"ink"));
     }
 

@@ -10,6 +10,7 @@ use weft_revisions::catalogue::{document_order, metadata_parent, valid_image, Pa
 use weft_revisions::{
     codec::Reader,
     ink::{framed, framed_for},
+    journal::OriginalInk,
     Delivery,
 };
 
@@ -425,7 +426,7 @@ impl Notebook {
         local.verify_document(&self.document)?;
         if delivery.committed {
             return self
-                .finish(local, &delivery, &changes)
+                .finish(local, &delivery, &changes, None)
                 .map(|_| !changes.is_empty());
         }
         if !resume {
@@ -435,8 +436,11 @@ impl Notebook {
                 }
             }
         }
-        let cancel =
-            resume && local.stock.is_none() && self.resume_edits(&delivery, &mut changes)?;
+        let (cancel, original) = if resume && local.stock.is_none() {
+            self.resume_edits(&delivery, &mut changes)?
+        } else {
+            (false, None)
+        };
         drop(replay);
         let install = crate::timing::INSTALL.start();
         let check = |ack_only| {
@@ -703,22 +707,16 @@ impl Notebook {
         for c in &changes {
             match c.target_file {
                 Target::Ink(page) => {
-                    let certify = |old| store.certify_page_for_refresh(doc, page, old, &c.target);
-                    // The interrupted pass may already have refreshed the tree.
-                    if let Err(e) = certify(c.prior.as_deref()).await {
-                        if e.kind() == io::ErrorKind::WouldBlock {
-                            return Err(e);
-                        }
-                        certify(Some(c.continued.as_deref().ok_or_else(invalid)?))
-                            .await
-                            .map_err(|e| {
-                                if e.kind() == io::ErrorKind::WouldBlock {
-                                    e
-                                } else {
-                                    invalid()
-                                }
-                            })?;
-                    }
+                    // A crash can leave the index on either side of the
+                    // rename. Compare every verified predecessor under one
+                    // tree lock, without retrying a failed lock or file check.
+                    let prior = match &original {
+                        Some(proof) => proof.predecessor_hashes().to_vec(),
+                        None => c.prior.iter().chain(&c.continued).cloned().collect(),
+                    };
+                    store
+                        .certify_page_for_refresh(doc, page, &prior, &c.target)
+                        .await?;
                 }
                 Target::Asset(page, _) => store.certify_initial_asset(doc, page, &c.path)?,
                 Target::RetireAsset(..)
@@ -769,14 +767,19 @@ impl Notebook {
             self.journal.lock().unwrap().cancel_delivery(&delivery)?;
             return Ok(false);
         }
-        self.finish(local, &delivery, &changes)
+        self.finish(local, &delivery, &changes, original)
             .map(|_| !paths.is_empty())
     }
 
     // A pen save can land after any file in a delivery. Prove each continuation
     // separately and pin its hash for the ordinary group checks. Never install
     // over a later save. The next capture records it against the sealed receipt.
-    fn resume_edits(&self, delivery: &Delivery, changes: &mut [Change]) -> io::Result<bool> {
+    fn resume_edits(
+        &self,
+        delivery: &Delivery,
+        changes: &mut [Change],
+    ) -> io::Result<(bool, Option<OriginalInk>)> {
+        let mut original = None;
         let single = changes.len() == 1;
         let mut cancel = false;
         let mut ink = BTreeMap::new();
@@ -797,12 +800,15 @@ impl Notebook {
             }
             let log = self.journal.lock().unwrap();
             if let Target::Ink(page) = c.target_file {
-                if !log.continued_ink(delivery, c.key, &bytes)? {
+                match log.continued_ink(delivery, c.key, &bytes) {
+                    Ok(true) => (),
                     // Only a single-page delivery can be withdrawn as a unit.
-                    if !single {
-                        return Err(invalid());
+                    Ok(false) if single => cancel = true,
+                    Ok(false) => return Err(invalid()),
+                    Err(e) if single && e.kind() == io::ErrorKind::InvalidData => {
+                        original = Some(log.original_ink(delivery, c.key, &bytes)?);
                     }
-                    cancel = true;
+                    Err(e) => return Err(e),
                 }
                 ink.insert(page, hash.clone());
             } else if !log.independent_file(&delivery.source, c.key, &bytes)? {
@@ -817,10 +823,16 @@ impl Notebook {
                 }
             }
         }
-        Ok(cancel)
+        Ok((cancel, original))
     }
 
-    fn finish(&self, local: Local<'_>, delivery: &Delivery, changes: &[Change]) -> io::Result<()> {
+    fn finish(
+        &self,
+        local: Local<'_>,
+        delivery: &Delivery,
+        changes: &[Change],
+        original: Option<OriginalInk>,
+    ) -> io::Result<()> {
         let mut displaced = Vec::new();
         for c in changes {
             if matches!(c.target_file, Target::Source) {
@@ -829,7 +841,7 @@ impl Notebook {
         }
         let mut log = self.journal.lock().unwrap();
         local.verify_document(&self.document)?;
-        log.finish_delivery(delivery, || {
+        log.finish_install(delivery, original, || {
             for file in displaced {
                 local.verify_document(&self.document)?;
                 fs::remove_file(&file)?;

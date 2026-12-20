@@ -16,6 +16,26 @@ pub struct Delivery {
     pub(super) held: BTreeSet<String>,
 }
 
+/// The actual .rm installed before an upgrade, bound to one pending delivery.
+/// Keep its spelling local so the next capture sends only the new strokes.
+pub struct OriginalInk {
+    delivery: Delivery,
+    key: String,
+    bytes: Vec<u8>,
+    prior_hash: String,
+    verified_at: String,
+}
+
+impl OriginalInk {
+    /// Only the two authenticated physical files can precede the new ink.
+    pub fn predecessor_hashes(&self) -> [String; 2] {
+        [
+            self.prior_hash.clone(),
+            hex::encode(Sha256::digest(&self.bytes)),
+        ]
+    }
+}
+
 // Older receipts could acknowledge a complete selection while retaining
 // its old catalogue or paper because the local marker was pending. An
 // initial spelling or a formatting-only observation is not such a hold.
@@ -232,10 +252,31 @@ impl Journal {
         d: &Delivery,
         cleanup: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
+        self.finish_install(d, None, cleanup)
+    }
+
+    /// Consume a verified original only after the tablet's final file checks.
+    pub fn finish_install(
+        &mut self,
+        d: &Delivery,
+        original: Option<OriginalInk>,
+        cleanup: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         self.require_agreement()?;
         self.verify_delivery(d)?;
         if !d.committed {
             let mut files = BTreeMap::new();
+            let resumed = original.is_some();
+            if let Some(proof) = original {
+                if proof.delivery != *d
+                    || self.log.tag() != proof.verified_at
+                    || !self.fully_confirmed()
+                {
+                    return Err(stale());
+                }
+                let chunks = self.physical_chunks(&proof.key, &proof.bytes)?;
+                files.insert(proof.key, Value::Exact(chunks));
+            }
             let keys = self.keys(&d.parent);
             for key in &d.held {
                 let value = d.previous.files.get(key).cloned().unwrap_or_else(|| {
@@ -253,6 +294,11 @@ impl Journal {
             } else {
                 observation(&d.writer, &d.source)
             };
+            if resumed {
+                // The replica's last save can be outside the source selection.
+                // The next pen delta extends the page actually installed.
+                copy.latest = Some(d.source.clone());
+            }
             copy.view = View {
                 id,
                 basis: d.selection.clone(),
@@ -270,20 +316,10 @@ impl Journal {
     /// A pen save can race a partially installed page. Determine which
     /// exact physical predecessor it extends before completing or cancelling.
     pub fn continued_ink(&self, d: &Delivery, key: &str, after: &[u8]) -> io::Result<bool> {
-        self.verify_delivery(d)?;
-        let page = key.strip_suffix("/ink").ok_or_else(invalid)?;
-        if d.committed
-            || !d.keys.iter().any(|k| k == key)
-            || self
-                .file_saves_since(&d.source, &d.parent, key)
-                .iter()
-                .any(|id| self.log.kind(id) == Some("restore"))
-        {
-            return Err(invalid());
-        }
+        self.verify_continuation(d, key)?;
         let parent = self.read(&d.parent, key)?;
         let installed = self.read(&d.source, key)?.ok_or_else(invalid)?;
-        let overlay = format!("{page}/overlay");
+        let overlay = format!("{}/overlay", page(key));
         let shapes = self.read(&d.source, &overlay)?;
         if ink::appended_to(parent.as_deref(), &installed, after).is_none() {
             let prior = parent.as_deref().ok_or_else(invalid)?;
@@ -299,6 +335,100 @@ impl Journal {
             crate::overlay::reconcile_overlay(&installed, after, &shapes).ok_or_else(invalid)?;
         }
         Ok(true)
+    }
+
+    fn verify_continuation(&self, d: &Delivery, key: &str) -> io::Result<()> {
+        self.verify_delivery(d)?;
+        key.strip_suffix("/ink").ok_or_else(invalid)?;
+        if d.committed
+            || !d.keys.iter().any(|k| k == key)
+            || self
+                .file_saves_since(&d.source, &d.parent, key)
+                .iter()
+                .any(|id| self.log.kind(id) == Some("restore"))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// Resume a single-page v2 install interrupted before acknowledgment.
+    /// Authenticate the exact on-disk predecessor separately from its v3
+    /// rendering. Never use a matching picture to infer a completed write.
+    pub fn original_ink(&self, d: &Delivery, key: &str, after: &[u8]) -> io::Result<OriginalInk> {
+        self.verify_continuation(d, key)?;
+        let overlay = format!("{}/overlay", page(key));
+        let copy = self.state.copies.get(&d.writer).ok_or_else(invalid)?;
+        if !self.fully_confirmed()
+            || copy.provenance != Provenance::Editor
+            || copy.latest.as_ref() != Some(&d.parent)
+            || copy.view.basis != d.previous.basis
+            || copy.view.files.keys().any(|k| k != key)
+            || d.previous.id != d.parent
+            || !d.held.is_empty()
+            || d.keys.iter().any(|k| k != key && k != &overlay)
+            || !self.stale_keys(&d.writer).is_empty()
+            || !self.log.same_lifetime(key, &d.selection.have)
+            || [&d.parent, &d.source].iter().any(|pin| {
+                self.commitment(pin).and_then(|c| self.log.legacy_pin(c)) != Some(pin.as_str())
+            })
+            || self.selection(&d.source)? != d.selection
+            || self.selection(&d.parent)? != d.previous.basis
+        {
+            return Err(invalid());
+        }
+        let observed = self.read(&copy.view.id, key)?.ok_or_else(invalid)?;
+        let bytes =
+            crate::legacy::disk::installed_before_upgrade(self, &d.writer, d, key, &observed)?;
+        let signed = self
+            .log
+            .archived_ink(&d.source, key)
+            .map_err(io::Error::other)?;
+        let current = self.log.archived_ink("", key).map_err(io::Error::other)?;
+        let prior = self.read(&d.parent, key)?.ok_or_else(invalid)?;
+        let tail = ink::installed_tail(&bytes, after, &signed, &current, [&observed, &prior])
+            .ok_or_else(invalid)?;
+        for version in [&d.parent[..], &d.source, ""] {
+            let shapes = self.read(version, &overlay)?;
+            crate::overlay::excludes_pens(shapes.as_deref(), &tail.ids, None, None)
+                .ok_or_else(invalid)?;
+            if version == d.source {
+                if let Some(binding) = shapes {
+                    for prior in [&bytes[..], signed.page()] {
+                        if crate::overlay::reconcile_overlay(prior, after, &binding).as_ref()
+                            != Some(&binding)
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                }
+            }
+        }
+        // Exercise the same projection used by capture. A historical
+        // binding can retire a pen even when today's overlay omits it.
+        let mut batch = Batch::default();
+        batch
+            .put(key.into(), Some(bytes.clone()), Some(after.to_vec()))
+            .map_err(io::Error::other)?;
+        let edit = self.prepare_at("tablet", batch, &d.selection.have)?;
+        let mut preview = self.log.clone();
+        preview
+            .receive(&edit.save, &edit.objects)
+            .map_err(io::Error::other)?;
+        let id = &edit.save.commitment;
+        if preview.changed(id).map_err(io::Error::other)? != [key]
+            || preview.archived_ink(id, key).map_err(io::Error::other)? != tail.saved
+            || preview.archived_ink("", key).map_err(io::Error::other)? != tail.merged
+        {
+            return Err(invalid());
+        }
+        Ok(OriginalInk {
+            delivery: d.clone(),
+            key: key.into(),
+            bytes,
+            prior_hash: hex::encode(Sha256::digest(&observed)),
+            verified_at: self.log.tag(),
+        })
     }
 }
 

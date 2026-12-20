@@ -92,7 +92,7 @@ pub(crate) use native::changes::{
     recorded_restore, recovered_pen, selected_snapshot, snapshot_changes, unattached_ink,
 };
 #[cfg(unix)]
-pub(crate) use native::changes::{covered_append, rebind_physical};
+pub(crate) use native::changes::{covered_append, installed_tail, rebind_physical};
 pub use native::changes::{
     native_apply, native_changes, native_hash, native_merge, native_restore, NativeChange,
     NativeCheckpoint,

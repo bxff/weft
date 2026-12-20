@@ -847,6 +847,65 @@ fn same_author_may_replay_but_cannot_reuse_a_clock() {
 
 #[cfg(unix)]
 #[test]
+fn interrupted_ink_accepts_only_an_independent_pen_chain() {
+    use changes::{installed_tail, native_apply, native_changes};
+
+    let mut installed = page(2);
+    stroke(&mut installed, (1, 14), END, 0, false);
+    let before = installed.data.clone();
+    let checkpoint = |bytes| native_apply(None, &[native_changes(None, bytes).unwrap()]).unwrap();
+    let signed = checkpoint(&before);
+    let tail = |actor, first, deleted| {
+        let mut w = Writer {
+            data: before.clone(),
+            ..Writer::default()
+        };
+        Item {
+            header: [0, 0, 2, 5],
+            parent: (0, 11),
+            links: Links {
+                id: (2, first),
+                left: (1, 14),
+                right: END,
+                deleted,
+            },
+            value: Value::Empty,
+        }
+        .write(&mut w);
+        let end = first + u64::from(deleted);
+        stroke(&mut w, (actor, end), (2, end - 1), 1, false);
+        w.data
+    };
+    let mut saved = tail(2, 15, 3);
+    let test =
+        |observed: &[u8]| installed_tail(&before, observed, &signed, &signed, [&before, &before]);
+    let proof = test(&saved).unwrap();
+    assert_eq!(proof.ids.len(), 4);
+    assert_eq!(live_lines(proof.merged.page()).unwrap().len(), 2);
+    assert!(test(&before).is_none());
+    assert!(test(&saved[..saved.len() - 1]).is_none());
+    assert!(test(&tail(1, 15, 3)).is_none());
+    // A live mark inside the compact run may occur only on the old
+    // physical copy or in intervening changes, hidden from the target.
+    stroke(&mut installed, (2, 16), (1, 14), 1, false);
+    let occupied = &installed.data;
+    assert!(installed_tail(&before, &saved, &signed, &signed, [occupied, &before]).is_none());
+    assert!(installed_tail(
+        &before,
+        &saved,
+        &signed,
+        &checkpoint(occupied),
+        [&before, &before]
+    )
+    .is_none());
+    let mut other = page(2);
+    stroke(&mut other, (1, 14), END, 2, false);
+    saved[..before.len()].copy_from_slice(&other.data);
+    assert!(test(&saved).is_none());
+}
+
+#[cfg(unix)]
+#[test]
 fn only_an_erase_of_new_ink_identifies_the_installed_page() {
     let draw = |old, new| {
         let mut w = page(2);

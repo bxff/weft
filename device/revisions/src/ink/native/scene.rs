@@ -311,7 +311,7 @@ fn reanchored<'a>(
     Some(())
 }
 
-fn rows(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn rows(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = &data[HEADER.len()..];
     std::iter::from_fn(move || {
         let row = rest;
