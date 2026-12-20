@@ -1,6 +1,44 @@
 # Weft developer tools for private tablet testing
 
-Use `weft-tablet` to give a coding agent or CI job control of a physical test tablet. It can capture the stock reMarkable screen, tap a button, or draw with the pen. The examples below assume you have built the tool and set up SSH. On Paper Pro you need Developer Mode and an existing root SSH key.
+`weft-tablet` is an optional command for screen capture, gestures and PDF export. You can use it without installing the Weft sync service. Weft setup, updates, automatic firmware repair and `weft uninstall` leave this tool alone.
+
+## Install over Wi-Fi
+
+Use a tablet you control. You need an awake tablet on a trusted network, a working root SSH key and a verified tablet host key. On Paper Pro you also need Developer Mode. **Enabling Developer Mode erases a Paper Pro.** Follow the [backup and setup guide](https://weft.page/install) first if it’s off.
+
+1. On your Mac or Linux computer, install stable Rust with rustup, Zig, `cargo-zigbuild` and OpenSSH. Open the `tools/weft-tablet` directory of your Weft checkout. Build and install the command on this computer.
+
+   ```sh
+   cargo install --locked --path .
+   weft-tablet version
+   ```
+
+2. Replace `192.0.2.11` below with your tablet’s Wi-Fi address. You can also use an existing SSH alias. The default alias is `weft-tablet`. Put `--host root@ADDRESS` before the command to override it once.
+
+   ```sh
+   export WEFT_TABLET_HOST=root@192.0.2.11
+   weft-tablet status
+   weft-tablet doctor
+   ```
+
+   Look for `"reachable":true`. That checks SSH. The last line of `doctor` reports the installed helper version or `missing`. The tool requires noninteractive authentication and strict host-key checking. It refuses the USB address `10.11.99.1`. If the check fails, verify the Wi-Fi address, SSH key and host fingerprint before continuing.
+
+3. Build the helper for the tablet and upload it. For a Paper Pro use these commands.
+
+   ```sh
+   rustup target add aarch64-unknown-linux-musl
+   cargo zigbuild --locked --release --target aarch64-unknown-linux-musl
+   weft-tablet install target/aarch64-unknown-linux-musl/release/weft-tablet
+   weft-tablet doctor
+   weft-tablet orientation
+   weft-tablet screenshot tablet.png
+   ```
+
+   For an experimental reMarkable 2 build replace `aarch64-unknown-linux-musl` in all three places with `armv7-unknown-linux-musleabihf`. See [Build](#build) for the tested hardware and firmware.
+
+The upload runs a model check before replacing `/home/root/.local/bin/weft-tablet`. Only install a binary you trust. This command installs no background service. A direct Wi-Fi connection needs no VPS. Check the screenshot before sending input. A tap can trigger a real action and a pen gesture can edit a notebook.
+
+## Examples
 
 ```sh
 weft-tablet wake
@@ -56,6 +94,22 @@ cargo test --locked
 The Linux ARM binaries are the tablet helpers. Use the one for your model. The Paper Pro provisioner targets Ferrari and requires Dropbear 2024.84 or later for batch mode and strict host-key checking. It was exercised on firmware 3.29.1.0 with Dropbear 2025.89. Firmware outside the tested Paper Pro configuration or a new reMarkable 2 build needs hardware validation. The helper rejects unknown models and unrecognized framebuffer layouts.
 
 Once the VPS route is up, `weft-tablet install dist/weft-tablet-paper-pro` updates the tablet helper through it. The build above strips debug symbols to reduce the upload size. The installer allows 90 seconds and checks the uploaded executable on the tablet before replacing the current helper.
+
+## Update or remove the helper
+
+To update, repeat the host and tablet install steps from the newer checkout. A failed model check leaves the old copy in place. The helper lives under `/home/root` and may survive a firmware update. Run `weft-tablet doctor` and check a screenshot before using gestures again. Weft never reinstalls or enables it automatically. Firmware can replace the separate VPS service files.
+
+Let timed wake locks expire or release each one with `weft-tablet allow-suspend ID`. If you provisioned the optional VPS services, [remove those services first](#remove-the-vps-services) from an independent Wi-Fi connection.
+
+Run these commands on your computer, with the same `WEFT_TABLET_HOST` or SSH alias you used to install.
+
+```sh
+weft-tablet uninstall
+weft-tablet doctor
+cargo uninstall weft-tablet
+```
+
+The first command removes only the tablet helper. It refuses unfamiliar files, symbolic links and private service installations. Check for `Screen and input helper: missing` before removing the host command. The sync daemon, notebooks and SSH keys stay in place.
 
 ## VPS setup
 
@@ -128,6 +182,8 @@ sh compare-pdf.sh expected.pdf actual.pdf diffs
 `export-pdf` calls Xochitl's own document exporter from inside the tablet and transfers the PDF through SSH. Enable the stock USB web interface in the tablet's Storage settings if its renderer is unavailable. The HTTP request travels to the tablet's own local address. Keep that interface private. `compare-pdf.sh` uses Poppler and ImageMagick to compare rendered pixels at 144 DPI and returns a nonzero exit status for differences.
 
 Run the module checks with `cargo test --locked` and `bun test notebook.test.ts`. Build the [Bun SDK](../../device/revisions/README.md#try-it-locally) first. The notebook test starts a local relay with a synthetic fixture.
+
+## Remove the VPS services
 
 To remove the deployed services, use a trusted tablet SSH session that can stay connected while the tunnel stops. Stop `weft-tablet-private-wake.timer` first, then stop `weft-tablet-private-resume.service`. Stop `weft-tablet-private-recovery.service`, `weft-tablet-private-wake.service`, `weft-tablet-private-tunnel.service` and `weft-tablet-private-ssh.service`. Remove their unit files from `/usr/lib/systemd/system` and their symlinks from its `multi-user.target.wants` and `sleep.target.wants` directories, then run `systemctl daemon-reload`. Remove the matching forced-command entry from the VPS authorized keys to revoke access. The helper lives at `/home/root/.local/bin/weft-tablet`.
 

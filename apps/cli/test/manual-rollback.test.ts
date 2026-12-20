@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test.each(['truncated', 'profile', 'profile-update', 'profile-refused', 'profile-health', 'release-profile', 'release-old-journal', 'auto-old-journal', 'auto-wrong-journal', 'release-failed-journal', 'success', 'mask', 'stop', 'restart', 'health', 'writer-not-stopped-health', 'stock-failed-health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-replaced-binary', 'release-same', 'release-untrusted', 'release-no-attestation', 'release-rate-limit', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
+test.each(['truncated', 'profile', 'profile-update', 'profile-refused', 'profile-health', 'release-profile', 'release-old-journal', 'auto-old-journal', 'auto-wrong-journal', 'release-failed-journal', 'success', 'mask', 'stop', 'restart', 'health', 'writer-not-stopped-health', 'stock-failed-health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-replaced-binary', 'release-same', 'release-untrusted', 'release-no-attestation', 'release-reinstall', 'release-rate-limit', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-manual-rollback-'))
     const path = (name: string) => join(dir, name)
     try {
@@ -39,7 +39,16 @@ test.each(['truncated', 'profile', 'profile-update', 'profile-refused', 'profile
             symlinkSync('nonexistent', join(root, 'private'))
         }
         const originalFiles = legacyUpgrade ? readdirSync(root).sort() : []
-        const priorV3 = failure === 'profile-update' || failure === 'release-health'
+        const reconnect = failure === 'release-reinstall'
+        const helper = path('home/root/.local/bin/weft-tablet')
+        const helperUnit = path('usr/lib/systemd/system/weft-tablet-private-tunnel.service')
+        const optional = reconnect || failure === 'auto-success'
+        if (optional) {
+            mkdirSync(path('home/root/.local/bin'), { recursive: true })
+            writeFileSync(helper, 'separate helper')
+            writeFileSync(helperUnit, 'private service')
+        }
+        const priorV3 = reconnect || failure === 'profile-update' || failure === 'release-health'
         if (priorV3) {
             mkdirSync(root)
             writeFileSync(join(root, 'journal.v3'), 'prior boundary')
@@ -230,8 +239,13 @@ esac
         mock('systemctl', `
 printf '%s\\n' "$*" >> "$TABLET/systemctl.log"
 case "$*" in
-    "show --property=MainPID --value weft.service") echo 111 ;;
+    "show --property=MainPID --value weft.service"|"show --property=MainPID --value rm-sync.service") echo 111 ;;
+    "stop weft.service") rm -f "$TABLET/running" ;;
     "show -p ActiveState -p ControlPID -p MainPID weft.service")
+        if [ -f "$TABLET/running" ]; then
+            printf 'ActiveState=active\\nMainPID=111\\nControlPID=0\\n'
+            exit 0
+        fi
         if [ "$FAILURE" = writer-not-stopped-health ]; then
             printf 'ActiveState=inactive\\nMainPID=111\\nControlPID=0\\n'
             exit 0
@@ -294,11 +308,11 @@ esac
         // The verified path can run from the packed npm entry. Legacy setup
         // uses the local daemon fixture laid out relative to the source entry.
         const packedCli = process.env.PACKED_CLI ?? cli
-        const install = (scenario: string) => Bun.spawnSync([
+        const install = (scenario: string, retained = false) => Bun.spawnSync([
             process.execPath, '--preload', publicGitHub, verified ? packedCli : cli, 'setup',
             ...(auto ? [] : ['--no-auto-reinstall']),
             ...(verified ? ['--release', 'tablet-v2.10.0'] : []),
-            ...(failure === 'auto-no-config-health' || failure === 'profile-update' ? []
+            ...(retained || failure === 'auto-no-config-health' || failure === 'profile-update' ? []
                 : ['--profile', path('tablet.json')]),
         ], {
             env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: scenario, GH_CONFIG_DIR: path('empty-gh-config'), GH_TOKEN: 'unused-test-token', RM_SSH_PASS: '', CLI_BUN: process.execPath, CLI_ENTRY: failure === 'auto-vs-release' ? packedCli : cli },
@@ -314,7 +328,53 @@ esac
             expect(install(failure).exitCode).toBe(1)
             expect(readdirSync(root).sort()).toEqual(originalFiles)
         }
-        const run = install(failure)
+        const run = (() => {
+            if (!reconnect) return install(failure)
+            const live = path('home/root/.local/share/remarkable/xochitl')
+            mkdirSync(join(live, 'design'), { recursive: true })
+            writeFileSync(join(live, 'design.metadata'), 'stock metadata')
+            writeFileSync(join(live, 'design/page.rm'), 'pending pen')
+            const retention = () => {
+                expect(readFileSync(join(live, 'design/page.rm'), 'utf8')).toBe('pending pen')
+                expect(readFileSync(join(live, 'design.metadata'), 'utf8')).toBe('stock metadata')
+                expect(readFileSync(path('home/root/weft/cloud.json'), 'utf8')).toBe(config)
+                expect(readFileSync(path('home/root/weft/verified-release'), 'utf8')).toBe(`tablet-v2.10.0 ${commit} ${sha256}\n`)
+                expect(readFileSync(join(root, 'journal.v3'), 'utf8')).toBe('prior boundary')
+                expect(readFileSync(join(root, 'saves.v3'), 'utf8')).toBe('prior offline work')
+                expect(readFileSync(join(root, 'object-' + 'f'.repeat(64)), 'utf8')).toBe('original resource')
+                expect(readFileSync(helper, 'utf8')).toBe('separate helper')
+                expect(readFileSync(helperUnit, 'utf8')).toBe('private service')
+            }
+            const first = install(failure)
+            expect(first.exitCode, first.stderr.toString()).toBe(0)
+            retention()
+            writeFileSync(path('running'), '')
+            const tablet = (...args: string[]) => Bun.spawnSync([process.execPath, packedCli, ...args], {
+                env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: failure, RM_SSH_PASS: '' },
+            })
+            const remove = tablet('uninstall')
+            expect(remove.exitCode, remove.stderr.toString()).toBe(0)
+            expect(remove.stdout.toString()).toContain('unsent changes')
+            expect(existsSync(path('stock-active'))).toBe(true)
+            expect(existsSync(path('running'))).toBe(false)
+            expect(existsSync(path('usr/lib/systemd/system/weft.service'))).toBe(false)
+            const staged = Bun.spawnSync([path('home/root/weft/boot-guard.sh'), '--repair'], { env: { PATH: dir } })
+            expect(staged.exitCode).toBe(1)
+            const refusal = tablet('setup', '--connect', 'https://fixture.invalid')
+            expect(refusal.exitCode).toBe(1)
+            expect(refusal.stderr.toString()).toContain('without --connect')
+            expect(existsSync(path('stock-active'))).toBe(true)
+            retention()
+            const reinstalled = install(failure, true)
+            retention()
+            return reinstalled
+        })()
+        expect(existsSync(helper)).toBe(optional)
+        expect(existsSync(helperUnit)).toBe(optional)
+        if (optional) {
+            expect(readFileSync(helper, 'utf8')).toBe('separate helper')
+            expect(readFileSync(helperUnit, 'utf8')).toBe('private service')
+        }
         if (priorV3) {
             expect(readFileSync(join(root, 'journal.v3'), 'utf8')).toBe('prior boundary')
             expect(readFileSync(join(root, 'saves.v3'), 'utf8')).toBe('prior offline work')
@@ -339,6 +399,7 @@ esac
             }
         }
         const calls = existsSync(path('systemctl.log')) ? readFileSync(path('systemctl.log'), 'utf8') : ''
+        expect(calls).not.toContain('weft-tablet')
         expect(run.stdout.toString() + run.stderr.toString()).not.toMatch(/che_|22222222/)
         if (failure === 'profile') expect(existsSync(join(journal, 'directory'))).toBe(true)
         else expect(readFileSync(join(journal, 'entry'), 'utf8')).toBe('offline')
@@ -358,7 +419,7 @@ esac
             expect(run.stderr.toString()).toContain('current journal format')
         }
         if (failure === 'profile-refused') expect(calls).toBe('')
-        if (['profile', 'profile-update', 'release-profile'].includes(failure) || failure === 'success' || failure === 'auto-success' || failure === 'delayed-owner' || failure === 'release' || failure === 'release-same' || failure.includes('-vs-') || staleActivation) {
+        if (reconnect || ['profile', 'profile-update', 'release-profile'].includes(failure) || failure === 'success' || failure === 'auto-success' || failure === 'delayed-owner' || failure === 'release' || failure === 'release-same' || failure.includes('-vs-') || staleActivation) {
             expect(run.exitCode, run.stderr.toString()).toBe(0)
             expect(existsSync(path('stock-mask'))).toBe(true)
             expect(existsSync(path('stock-active'))).toBe(false)
