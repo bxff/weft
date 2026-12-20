@@ -26,11 +26,13 @@ Open **Main → Create branch** to try a change without sending it to your table
 Open the branch menu to compare pages.
 
 - **Update from Main** brings recent edits into the branch. Check the preview, choose **Use Main** or **Use branch** where the edits overlap, then choose **Update branch**.
-- **Review changes** shows what will reach your tablet. Confirm any page or background changes, then choose **Merge into Main**. Weft archives the branch and closes its public links.
+- **Review changes** shows what will reach your tablet. If you choose **Keep page** and the PDF has changed, check that the marks still line up. Confirm the changes, then choose **Merge into Main**. Weft archives the branch and closes its public links.
 
 To invite someone, open **Share** on the branch. **Create view link** lets anyone with the link read and copy all pages, including future edits. **Create edit link** also lets them draw, erase and change existing pages. Guest edits can use up to 64 MiB of your storage.
 
-Both links include original PDFs and photos with their embedded information. Page names, Main and earlier private history stay private. Open the branch to pass edits between links. Revoking a link stops future access. People keep any copies they saved.
+Both links include original PDFs and photos with their embedded information. Guests see a picture of each available notebook background. Guests can’t see page names, unused templates, Main or its history.
+
+Open the branch to pass edits between links. Revoking a link stops future access. People keep any copies they saved.
 
 ## When edits overlap
 

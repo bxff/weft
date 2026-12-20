@@ -203,19 +203,48 @@ export class LocalLog {
         return committed
     }
 
+    async disputedReceipt(slot: Receipt) {
+        const id = location(slot)
+        const [seen, kept] = await this.store.getPair(this.root + 'seen/' + id, this.root + 'conflict/' + id)
+        return seen && !kept ? proof(id, seen) : undefined
+    }
+
+    // The caller verified both signatures and every referenced object.
+    // Commit the evidence outside replay, eviction and the outbox together
+    // with any writer retirement. A failed write must leave the key intact.
+    async isolate(prior: Receipt, packet: Save, objects: ReadonlyMap<string, Uint8Array>, active: () => boolean) {
+        const id = checkSave(packet)
+        if (id !== location(prior) || prior.commitment === packet.commitment ||
+            objects.size !== packet.objects.length || packet.objects.some(ref => !objects.has(ref)))
+            throw Error('Invalid conflict evidence')
+        const key = this.root + 'conflict/' + id
+        const keys = [this.root + 'seen/' + id, key, this.root + 'writer']
+        const changed = await this.store.update(keys, ([seen, existing, writer]) => {
+            if (!active() || existing || !seen || !sameBytes(seen, receipt(prior))) return { result: false }
+            const retire = this.retirement(packet.writer, writer)
+            const insert: [string, Uint8Array][] = [[key, encode({ prior, packet })], ...retire.insert]
+            for (const [ref, bytes] of objects) insert.push([key + '/' + ref, bytes])
+            return { ...retire, insert }
+        }, { evict: false })
+        if (changed) await this.forgetRetired(packet.writer)
+    }
+
+    private retirement(writer: string, bytes: Uint8Array | null | undefined, expectedSeq?: number) {
+        const current = bytes && this.writerState(bytes)
+        if (!bytes || current?.writer !== writer || expectedSeq !== undefined && current.seq !== expectedSeq)
+            return { result: false, insert: [] }
+        // Pending pre-rotation saves must still be signed by the original
+        // writer, even after this profile starts a different writer.
+        return {
+            result: true, insert: [[this.root + 'retired/' + writer, bytes] as [string, Uint8Array]],
+            writes: [[this.root + 'writer', null], [this.authorKey, null]] as Write[],
+        }
+    }
+
     // Never clear pending work, even after a cloned profile reused an ID.
     async retireWriter(writer: string, expectedSeq?: number): Promise<void> {
         if (!digest.test(writer)) throw Error('Invalid writer')
-        const key = this.root + 'writer'
-        const retired = this.root + 'retired/' + writer
-        const changed = await this.store.update([key], ([bytes]) => {
-            const current = bytes && this.writerState(bytes)
-            if (!bytes || current?.writer !== writer || expectedSeq !== undefined && current.seq !== expectedSeq)
-                return { result: false }
-            // Pending pre-rotation saves must still be signed by the original
-            // writer, even after this profile starts a different writer.
-            return { result: true, insert: [[retired, bytes]], writes: [[key, null], [this.authorKey, null]] }
-        })
+        const changed = await this.store.update([this.root + 'writer'], ([bytes]) => this.retirement(writer, bytes, expectedSeq))
         if (changed) await this.forgetRetired(writer)
     }
 

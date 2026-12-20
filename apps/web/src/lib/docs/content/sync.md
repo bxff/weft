@@ -160,6 +160,8 @@ Updating from Main brings in later changes. Publishing sends the reviewed work b
 
 A public link uses a separate key and stream. Anyone with a view link can read the shared copy. Anyone with an edit link can contribute to it. Revoking a link stops future access through the relay. A reader may already have saved a copy.
 
-If you edit through a link while offline, keep the tab open until it says **Synced**. If access ends first, download any available pages before leaving that screen. Each unencrypted `.rm` file contains everyone’s ink and text at your last edit, without photos or backgrounds. Reopening the link won’t bring back the downloads. A new link can’t send edits made through the old one.
+If you edit through a link offline, keep the tab open until it says **Synced**. If you still have edit access, reopen the same page in that browser. When Weft finds a local draft, it offers **Download unsaved text (.txt)**.
+
+If access ends first, download the available pages and any unsaved text before leaving. Each unencrypted `.rm` file contains everyone’s ink and saved text at your last edit. It excludes photos, backgrounds and unsaved drafts. Reopening the link won’t bring back those page downloads. A new link can’t send edits made through the old one.
 
 If a guest marks up a PDF while you replace it, Weft keeps their ink with the version they saw. Revoke the edit link to keep working. To bring the ink back, restore the original pages and backgrounds, then choose **Retry saved edits** in Share.

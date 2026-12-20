@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { syncUpdate } from '../../../../../device/revisions/offline'
     import { onMount, untrack } from 'svelte'
     import { Cloud, Eye, Pencil } from '@lucide/svelte'
     import type { ShareKey } from '../../../../../device/revisions/branches'
@@ -37,6 +38,8 @@
     let closing = $state.raw<AbortController>()
     let recovery = $state.raw<GuestRecovery>([])
     let draftText = $state<string>()
+    let priorText = $state.raw<{ text: string; remove(): Promise<void> }[]>([])
+    let copiesEpoch = 0
     let ready = $state(false)
     let status = $state('')
     let warning = $state('')
@@ -63,6 +66,7 @@
     }
 
     async function read(id?: string, tip = viewer && displayed || book.editorTip()) {
+        const epoch = copiesEpoch
         const nav = await book.navigation(tip)
         const selected = id && nav.pages.includes(id) ? id : nav.pages[0]
         if (!selected) throw Error('No shared pages')
@@ -74,18 +78,26 @@
         const view = await pageView(selected, journal, load, pdf, active, viewer,
             () => load('templates'))
         if (signal.aborted || blocked) return
+        const draft = viewer ? undefined : book.localText(selected)
+        // A link change or pagehide may clear copies before the local read
+        // resolves. A later mount must check its own page and authorization.
+        const current = () => !active.aborted && !blocked && epoch === copiesEpoch && canvas === view
         view.ready = () => {
             if (!active.aborted) {
                 clearTimeout(opening)
                 ready = true
                 schedule(0)
+                if (draft && current()) void draft.prior().then(copies => {
+                    if (current()) priorText = copies
+                }).catch(() => {
+                    if (current()) warning = 'Couldn’t check this browser for unsaved text.'
+                })
             }
         }
         view.hiddenShapes = shapes => {
             if (!active.aborted && shapes.length) warning = 'Some shapes can’t be displayed.'
         }
-        if (!viewer) {
-            const draft = book.localText(selected)
+        if (draft) {
             view.sharedEditor = true
             view.tools = tools
             view.camera = nav.camera(selected)
@@ -112,6 +124,7 @@
         pages = nav.pages
         names = nav.names
         index = pages.indexOf(selected)
+        priorText = []
         warning = ''
         ready = false
         canvas = view
@@ -132,10 +145,27 @@
     }
 
     export function forgetCopies() {
+        copiesEpoch++
+        priorText = []
         closing?.abort()
         closing = undefined
         draftText = undefined
         recovery = []
+    }
+
+    function downloadText(text?: string) {
+        if (text && !signal.aborted) downloadBytes(new TextEncoder().encode(text), 'unsaved-text.txt', 'text/plain;charset=utf-8')
+    }
+
+    async function forgetText() {
+        if (blocked || signal.aborted || !confirm('Delete unsaved text for this page from this browser?')) return
+        const copies = priorText
+        try {
+            await Promise.all(copies.map(copy => copy.remove()))
+            if (copies === priorText) priorText = []
+        } catch {
+            if (copies === priorText) warning = 'Couldn’t remove the local copy.'
+        }
     }
 
     async function retire() {
@@ -182,7 +212,8 @@
             if (signal.aborted) return
             const code = (cause as { status?: number })?.status
             if (code === 401 || code === 403 || code === 404) return retire()
-            status = code === 507 ? 'Shared storage is full. Your changes stay in this browser.'
+            status = code === 426 ? syncUpdate
+                : code === 507 ? 'Shared storage is full. Your changes stay in this browser.'
                 : viewer ? 'Waiting to reconnect.' : 'Sync paused. Saved changes stay in this browser.'
         }
     }
@@ -222,9 +253,7 @@
                         <p role="alert">Access ended with an unresolved text draft. Page downloads exclude it. Copy the full draft or save it as plain text before leaving.</p>
                         <textarea class="wf-dialog-input mt-3 w-full" rows="4" readonly spellcheck="false" autocomplete="off"
                             aria-label="Unsaved text draft" value={draftText} onfocus={event => event.currentTarget.select()}></textarea>
-                        <button class="wf-dialog-button mt-2" onclick={() => {
-                            if (draftText && !signal.aborted) downloadBytes(new TextEncoder().encode(draftText), 'unsaved-text.txt', 'text/plain;charset=utf-8')
-                        }}>Download unsaved text (.txt)</button>
+                        <button class="wf-dialog-button mt-2" onclick={() => downloadText(draftText)}>Download unsaved text (.txt)</button>
                     {:else}
                         <p role="alert">Access ended before this browser could save your last edit. Downloads exclude that edit. Keep this tab open and retry.</p>
                     {/if}
@@ -247,6 +276,11 @@
             </button>
         {/if}
         <span class="max-sm:fixed max-sm:top-14 max-sm:left-3 px-2 text-xs text-gray-7" aria-live="polite">
+            {#if !viewer && !blocked && priorText.length}
+                <button class="wf-link" disabled={busy || !ready}
+                    onclick={() => downloadText(priorText.map(copy => copy.text).join('\n\n'))}>Download unsaved text (.txt)</button>
+                <button class="wf-link mx-2" disabled={busy || !ready} onclick={forgetText}>Delete local copy</button>
+            {/if}
             {status} {warning}
         </span>
     </header>

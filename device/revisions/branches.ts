@@ -15,12 +15,17 @@ export type PageChange = {
     needsSurvivor?: boolean
     differentPaper?: boolean
 }
-export function needsPage(pages: PageChange[], choices: ReadonlyMap<string, Resolution['choice']>) {
-    return pages.some(page => page.needsSurvivor) && !pages.some(page => page.needsSurvivor &&
-        page.conflicts.some(item => {
-            const side = choices.get(item.id)
-            return item.path[3] === 'deleted' && side && page[side]
-        }))
+type Choices = ReadonlyMap<string, Resolution['choice']>
+function keepsPage(page: PageChange, choices: Choices) {
+    const removal = page.conflicts.find(item => item.path[3] === 'deleted')
+    const side = removal && choices.get(removal.id)
+    return side && page[side]
+}
+export function needsPage(pages: PageChange[], choices: Choices) {
+    return pages.some(page => page.needsSurvivor) && !pages.some(page => page.needsSurvivor && keepsPage(page, choices))
+}
+export function needsPaper(page: PageChange, choices: Choices) {
+    return !!page.differentPaper && (page.main && page.branch || !!keepsPage(page, choices))
 }
 export type BranchPlan = { base: Frozen; main: Frozen; branch: Frozen; pages: PageChange[] }
 export type Guard = {
@@ -236,6 +241,7 @@ export class Branches {
     async resumePending(pending: ReadonlySet<string>, signal: AbortSignal) {
         if (!pending.size) return 0
         let unresolved = pending.size
+        let upgrade: unknown
         const { records } = await this.selection(false, signal)
         for (const row of records) {
             if (row.state !== 'active' || !pending.has(row.stream)) continue
@@ -244,10 +250,12 @@ export class Branches {
                 const draft = await this.log.open(keyOf(row), false)
                 await draft.sync(signal)
                 if (!(await draft.cache.pending()).length) unresolved--
-            } catch {
+            } catch (cause) {
                 signal.throwIfAborted()
+                if ((cause as { status?: number })?.status === 426) upgrade = cause
             }
         }
+        if (upgrade) throw upgrade
         return unresolved
     }
 
@@ -527,7 +535,7 @@ export class Branches {
         }))
         if (choices.size !== decisions.length) throw stale()
         if (needsPage(plan.pages, choices)) throw Error('Keep at least one page')
-        const backgrounds = plan.pages.filter(page => page.differentPaper).map(page => page.id)
+        const backgrounds = plan.pages.filter(page => needsPaper(page, choices)).map(page => page.id)
         if (backgrounds.some(id => !confirmedPaper.has(id))) throw Error('Check annotations against the changed background')
         const signature = JSON.stringify([decisions, backgrounds])
         const merging = action === 'merge'

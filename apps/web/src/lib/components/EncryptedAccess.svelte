@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { syncUpdate } from '../../../../../device/revisions/offline'
     import { formatBytes } from '$lib/utils'
     import type { Access } from '$lib/keys'
     import SiteHeader from './SiteHeader.svelte'
@@ -99,6 +100,7 @@
     }
 
     let paused = $state(false)
+    let needsUpdate = $state(false)
     let waiting = $state(false)
     let heldEdits = $state.raw<Library['heldEdits']>({ paused: [], trash: [] })
     let connected = $state(navigator.onLine)
@@ -157,6 +159,12 @@
         if (field === 'content' || field === 'lastModified' || field === 'lastOpened') schedule(650, true)
         if (document.hidden) return
         if (field === 'directory') schedule(0)
+        // Another tab may have delivered our last edit. A receipt can
+        // prompt a check, but only exchange() can confirm this canvas.
+        if (field === 'size' && canvas && !canvas.preview && !access.localOnly && (background || awaitingReceipt())) {
+            receiptView = canvas
+            if (!background) hint()
+        }
         if (canvas) return
         if (field === sortMode || field === 'content') captions++
         if (field === 'content' || field === 'lastModified' || field === 'size') searchRevision++
@@ -346,6 +354,7 @@
     })
 
     async function poll(signal: AbortSignal) {
+        let update = false
         // Firefox can recover connectivity after an offline reload without
         // dispatching an online event to the new document.
         connected = navigator.onLine
@@ -367,25 +376,33 @@
                     if (!current() || access.localOnly || !canvas || displayed !== parent) return
                     deferred = true
                     const code = (cause as { status?: number })?.status
-                    if (code === 409 || code === 423) {
+                    if (code === 426) update = true
+                    else if (code === 409 || code === 423) {
                         if (status === 'synced') status = ''
                         if (await open?.refresh(signal) && current()) list()
                     } else if (editor?.idleNotebook()) status = code === 507
                         ? 'Waiting for storage space. Weft will retry.' : 'Sync paused. Weft will retry.'
                 }
             }
-            if (!open || !current()) return
+            if (!current()) return
+            needsUpdate = update
+            if (!open) return
             const retrying = await open.resumeEdits(signal, session, true)
             if (!current()) return
             heldEdits = open.heldEdits
             if (policy && (session || selected?.availability || [...entries.values()].some(i => i.availability))) list()
             paused = false
             waiting = retrying > heldEdits.paused.length + heldEdits.trash.length
-        } catch {
-            if (current()) paused = true
+        } catch (cause) {
+            if (current()) {
+                paused = true
+                needsUpdate = update || (cause as { status?: number })?.status === 426
+            }
         }
     }
 
+    let receiptView: NotebookPage | undefined
+    const awaitingReceipt = () => status === 'saved' || paused || deferred
     let outgoing = false
     function interval() {
         // Sharing, a deferred canvas handoff and unconfirmed uploads can
@@ -414,6 +431,11 @@
             const task = poll(AbortSignal.any([stop.signal, AbortSignal.timeout(20_000)])).finally(() => {
                 if (background?.stop !== stop) return
                 background = undefined
+                // A busy editor may have deferred the handoff. Allow one
+                // prompt follow-up per burst, even after an early receipt.
+                const receipt = receiptView
+                receiptView = undefined
+                if (receipt && receipt === canvas && !access.localOnly && awaitingReceipt()) hint()
                 const changed = outgoing
                 outgoing ||= waiting || sending && paused
                 schedule(pendingHint ? 180 : changed ? 650 : interval())
@@ -649,6 +671,7 @@
         session?.book.close()
         inspecting = branchDialog = false
         branches = branch = undefined
+        receiptView = undefined
         session = canvas = preview = retained = undefined
         tools = {}
         recovered = []
@@ -892,6 +915,7 @@
             const reason = cause instanceof Error ? cause.message : undefined
             if (initial && options.item) retryOpen = { document: options.item.document, page: options.page, branch: options.branch }
             error = pageFiles ? 'Weft can’t open this page. You can download its files.'
+                : code === 426 ? syncUpdate
                 : code === 423 ? 'Open this item on your tablet while it’s online to sync it.'
                 : initial && (cause as Error)?.name === 'TimeoutError' ? 'Opening this notebook took too long. Check your connection and try again.'
                 : initial && reason === 'Could not load the editor.' ? reason
@@ -1582,6 +1606,7 @@
                         : excluded && trash.has(session.document) ? 'Moved to Trash. Unsynced edits stay in this browser.'
                         : excluded ? 'Sync is off. Edits stay in this browser.'
                         : notice === 'saving' ? 'Saving…' : notice?.error || (access.localOnly && status !== 'saved' ? 'Editing offline.'
+                            : needsUpdate ? syncUpdate
                             : active?.availability && status === 'synced' ? '' : message)}
                     {#if active?.availability && !typing && !pendingText && !error && !notice}
                         <span class="sm:hidden bg-gray-0">{syncLabel(active)}</span>
@@ -1820,9 +1845,9 @@
                 {/if}
                 {#if limited && !access.localOnly && connected}
                     <p class="mb-3 text-gray-7" role="status">{limited}</p>
-                {:else if !access.localOnly && (paused || waiting)}
+                {:else if !access.localOnly && (needsUpdate || paused || waiting)}
                     <p class="mb-3 text-gray-7" role="status">
-                        {paused ? 'Can’t refresh the library. Retrying…' : 'Edits saved on this device. Weft will retry sync.'}
+                        {needsUpdate ? syncUpdate : paused ? 'Can’t refresh the library. Retrying…' : 'Edits saved on this device. Weft will retry sync.'}
                     </p>
                 {/if}
                 {#if inTrash && visible.length}

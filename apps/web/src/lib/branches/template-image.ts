@@ -1,12 +1,28 @@
-import { renderTemplateSvg } from '@weft/rm-ink'
+import { renderTemplateSvg } from '@weft/rm-ink/pure'
 
-type Sheet = [string, 'svg' | 'png', string]
+type Sheet = [string, 'png', string]
+
+async function bitmap(kind: unknown, data: unknown) {
+    if (kind !== 'png' && kind !== 'svg' || typeof data !== 'string' || data.length > 700_000) return
+    if (kind === 'svg' && /<!DOCTYPE|<\s*(?:script|foreignObject|image|use)\b|\bon\w+\s*=|href\s*=|@import|url\s*\(/i.test(atob(data))) return
+    const img = new Image()
+    img.src = 'data:image/' + (kind === 'svg' ? 'svg+xml' : 'png') + ';base64,' + data
+    await img.decode()
+    if (img.width && img.height && img.width * img.height <= 16_000_000) return img
+}
+
+// Readers check the actual bytes instead of re-encoding them. Different
+// browsers produce different PNG sizes for the same visible image.
+export async function validTemplateImage(kind: unknown, data: unknown) {
+    try { return !!await bitmap(kind, data) }
+    catch { return false }
+}
 
 // Send what the page renderer draws. A source file may carry a device ID,
 // custom name, unused DSL constants, SVG metadata or image comments.
 export async function templateImage(file: unknown): Promise<Sheet | undefined> {
     if (!Array.isArray(file) || typeof file[2] !== 'string' || file[2].length > 700_000) return
-    const [, kind, data] = file
+    let [, kind, data] = file
     try {
         if (kind === 'template') {
             const template = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(
@@ -17,14 +33,13 @@ export async function templateImage(file: unknown): Promise<Sheet | undefined> {
             if (svg.length > 512 << 10) return
             let binary = ''
             for (const byte of new TextEncoder().encode(svg)) binary += String.fromCharCode(byte)
-            return ['', 'svg', btoa(binary)]
+            // SVG text outside the page is still readable in the file.
+            // Publish the clipped pixels only, just like a custom SVG.
+            kind = 'svg'
+            data = btoa(binary)
         }
-        if (kind !== 'png' && kind !== 'svg') return
-        if (kind === 'svg' && /<!DOCTYPE|<\s*(?:script|foreignObject|image|use)\b|\bon\w+\s*=|href\s*=|@import|url\s*\(/i.test(atob(data))) return
-        const img = new Image()
-        img.src = 'data:image/' + (kind === 'svg' ? 'svg+xml' : 'png') + ';base64,' + data
-        await img.decode()
-        if (img.width * img.height > 16_000_000) return
+        const img = await bitmap(kind, data)
+        if (!img) return
         const canvas = document.createElement('canvas')
         canvas.width = img.width
         canvas.height = img.height

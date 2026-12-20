@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { syncUpdate } from '../../../../../device/revisions/offline'
     import { onMount } from 'svelte'
     import AccountDevices from './AccountDevices.svelte'
     import CreemBilling from './CreemBilling.svelte'
@@ -150,13 +151,14 @@
             const { name, status } = cause as { name?: string; status?: number }
             error = name === 'PreviousEdits' ? (cause as Error).message
                 : name === 'QuotaExceededError' ? 'This browser ran out of space. Free up disk space and try again.'
+                : status === 426 ? syncUpdate
                 : status === 401 || status === 403 ? 'Sign in again to continue with this account.'
                 : statusUnknown ? 'Couldn’t check your sign-in settings. Check your connection and try again.'
                 : stage === 'browser' ? 'Couldn’t read the saved key in this browser. Keep your site data and try again.'
                 : conversion ? 'Import paused. Keep your browser data and reconnect to resume.'
                 : checking ? 'Your key has changed. Resume to finish verifying your notebooks.'
                 : 'Couldn’t verify the library directory. Try again without clearing your browser data.'
-            if (status) error += ' (HTTP ' + status + ')'
+            if (status && status !== 426) error += ' (HTTP ' + status + ')'
         } finally { busy = false }
     }
 
@@ -208,6 +210,7 @@
             }
             const { status, capacity } = cause as { status?: number; capacity?: boolean }
             error = (cause as Error).name === 'QuotaExceededError' ? 'This browser ran out of space. Free up disk space and resume setup.'
+                : status === 426 ? syncUpdate
                 : !prepared ? method === 'passkey' ? 'Couldn’t save a passkey. Try again or use a recovery code.'
                 : 'Couldn’t set up encryption in this browser. Try again.'
                 : account.transferring && status === 403 ? 'Sign out and sign back in to confirm this transfer.'
@@ -240,6 +243,7 @@
             await reopen(await account.connect(method, key))
         } catch (cause) {
             error = cause instanceof Error && cause.name === 'PreviousEdits' ? cause.message
+                : (cause as { status?: number })?.status === 426 ? syncUpdate
                 : account?.recognized ? 'Couldn’t open your library. Check your connection and try again.'
                 : method === 'passkey' ? 'Couldn’t use that passkey. Try again or use a code.'
                 : method === 'password' ? 'Couldn’t open your library. Check your Weft password and try again.'
@@ -268,6 +272,7 @@
             else opened.close()
         } catch (cause) {
             error = cause instanceof Error && cause.name === 'PreviousEdits' ? cause.message
+                : (cause as { status?: number })?.status === 426 ? syncUpdate
                 : (cause as { status?: number }).status === 423 ? 'Sync the missing notebooks on your tablet and try again.'
                 : 'Couldn’t verify this key with the current account.'
         }

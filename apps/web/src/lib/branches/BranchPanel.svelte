@@ -1,5 +1,6 @@
 <script lang="ts">
     import { tick } from 'svelte'
+    import { syncUpdate } from '../../../../../device/revisions/offline'
     import { Archive, ArrowLeft, Check, ChevronDown, GitBranch, History, Pencil, Plus, RefreshCw, Share2, X } from '@lucide/svelte'
     import type { Branches, BranchSummary, Review, Resolution, ShareKey } from '../../../../../device/revisions/branches'
     import { shareUrl } from './link'
@@ -63,6 +64,7 @@
     function explain(cause: unknown) {
         const status = (cause as { status?: number })?.status
         stale = status === 412
+        if (status === 426) return syncUpdate
         const sharing = (cause as { sharing?: string })?.sharing
         if (sharing === 'source') return 'Sharing requires a notebook or a PDF with all original pages visible. Hidden layers, attachments, scripts and EPUB files aren’t supported.'
         if (sharing === 'ink') return 'A page contains hidden layers or unsupported ink. Make the layers visible before sharing.'
@@ -214,7 +216,7 @@
         <h3>{active.name}</h3>
         <p>Anyone with a link can see all pages and future edits. They can download original photos and PDFs,
             including embedded file information. Main and earlier private history stay private.</p>
-        <p class="mt-2">Unavailable templates appear as blank paper. Page names stay private.</p>
+        <p class="mt-2">Notebook templates are shared as images and may be scaled. Unavailable templates appear as blank paper. Page names stay private.</p>
         {#if active.retained}
             <p class="mt-3" role="alert">A revoked link has edits that couldn’t be verified or synced.
                 They’re saved separately and won’t be merged. Retry with the original pages and backgrounds.</p>

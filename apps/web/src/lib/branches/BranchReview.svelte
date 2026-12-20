@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { needsPage, type Branches, type Review, type Resolution } from '../../../../../device/revisions/branches'
+    import { needsPage, needsPaper, type Branches, type Review, type Resolution } from '../../../../../device/revisions/branches'
     import { SvelteMap, SvelteSet } from 'svelte/reactivity'
     import { ArrowRight, GitMerge, RefreshCw } from '@lucide/svelte'
     import ReviewPage from './ReviewPage.svelte'
@@ -29,7 +29,14 @@
     const conflicts = $derived(review.pages.flatMap(row => row.conflicts))
     const pending = $derived(conflicts.length - choices.size)
     const empty = $derived(needsPage(review.pages, choices))
-    const unchecked = $derived(review.pages.some(row => row.differentPaper && !checked.has(row.id)))
+    const unchecked = $derived(review.pages.some(row => needsPaper(row, choices) && !checked.has(row.id)))
+    const compare = $derived(page && needsPaper(page, choices))
+    // On Keep, compare the surviving annotations with their actual
+    // destination, even when that destination had removed the page.
+    const beforeSide = $derived.by(() => {
+        if (compare && page && page.main !== page.branch) return page.main ? 'main' : 'branch'
+        return merging !== showIncoming ? 'main' : 'branch'
+    })
     const choosing = $derived(empty || page?.conflicts.some(c => !choices.has(c.id)))
     const allowed = $derived(!busy && !stale && !pending && !empty && !unchecked && !failures.size && before === 'ready' && after === 'ready')
 
@@ -72,7 +79,7 @@
                     <span>{row.name}</span>
                     <small>{row.kind === 'added' ? 'Added' : row.kind === 'removed' ? 'Removed' : 'Edited'}
                         {#if remaining} · {remaining} {remaining === 1 ? 'choice' : 'choices'}{/if}
-                        {#if row.differentPaper && !checked.has(row.id)} · Check background{/if}
+                        {#if needsPaper(row, choices) && !checked.has(row.id)} · Check background{/if}
                     </small>
                 </button>
             {/each}
@@ -81,10 +88,10 @@
             {#key page}
                 <div class="previews">
                     <section>
-                        <h4>Before · {merging !== showIncoming ? 'Main' : review.branch.name}</h4>
-                        {#key showIncoming}
+                        <h4>Before · {beforeSide === 'main' ? 'Main' : review.branch.name}</h4>
+                        {#key beforeSide}
                             <ReviewPage {manager} {review} {page} {templates} {choices}
-                                side={merging !== showIncoming ? 'main' : 'branch'} status={state => report('before', state)} />
+                                side={beforeSide} status={state => report('before', state)} />
                         {/key}
                     </section>
                     <ArrowRight size={16} aria-hidden="true" />
@@ -109,12 +116,14 @@
                         {/each}
                     </fieldset>
                 {/each}
-                {#if page.differentPaper}
+                {#if compare}
                     <div class="paper">
                         <p>The source document or page mapping changed. Annotations may land on different content.</p>
-                        <button class="wf-link" disabled={busy} onclick={() => { before = 'loading'; showIncoming = !showIncoming }}>
-                            Show {merging === showIncoming ? 'Main' : review.branch.name} before {merging ? 'merge' : 'update'}
-                        </button>
+                        {#if page.main && page.branch}
+                            <button class="wf-link" disabled={busy} onclick={() => { before = 'loading'; showIncoming = !showIncoming }}>
+                                Show {merging === showIncoming ? 'Main' : review.branch.name} before {merging ? 'merge' : 'update'}
+                            </button>
+                        {/if}
                         <label class:chosen={checked.has(page.id)}>
                             <input type="checkbox" disabled={busy || stale || choosing || before !== 'ready' || after !== 'ready'}
                                 checked={checked.has(page.id)}
