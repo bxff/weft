@@ -81,6 +81,7 @@ class HistoryBatches(unittest.TestCase):
         self.assertEqual([(r["first"], r["count"]) for r in rows], [(first, 2), ("0", 3), ("3", 1)])
         self.assertEqual(rows[-1]["next"], "4")
         self.assertEqual(rows[-1]["installs"], 6)
+        self.assertEqual(rows[-1]["exits"], 6)
         self.assertFalse(rows[-1]["compared"])
         self.call("--seed", "340", "--count", "1", failed=True)
         resumed = json.loads(self.call("--count", "1").stdout)
@@ -90,9 +91,18 @@ class HistoryBatches(unittest.TestCase):
         self.call("--seed", "732", "--count", "1")
         state = self.progress()
         del state["installs"]
+        del state["exits"]
         (self.work / "progress.json").write_text(json.dumps(state))
         resumed = json.loads(self.call("--count", "1").stdout)
         self.assertEqual((resumed["checked"], resumed["installs"]), (2, 1))
+
+    def test_reconstructed_installs_are_not_counted_as_process_exits(self):
+        self.call("--seed", "41", "--count", "2")
+        state = self.progress()
+        del state["exits"]
+        (self.work / "progress.json").write_text(json.dumps(state))
+        resumed = json.loads(self.call("--count", "1").stdout)
+        self.assertEqual((resumed["checked"], resumed["installs"], resumed["exits"]), (3, 3, 1))
 
     def test_failed_install_retries_the_same_history_before_comparison(self):
         daemon = self.work.parent / "dbus-daemon"
@@ -104,6 +114,7 @@ class HistoryBatches(unittest.TestCase):
         self.assertFalse(self.marker.exists())
         state = self.progress()
         self.assertEqual((state["checked"], state["installs"], state["pending"]), (0, 0, 1))
+        self.assertEqual(state["exits"], 0)
         self.assertEqual(state["next"], "341")
         retry = json.loads(self.call("--count", "1", *self.compare).stdout)
         self.assertEqual((retry["sha256"], retry["next"]), (state["digest"], "342"))
@@ -135,6 +146,7 @@ class HistoryBatches(unittest.TestCase):
         state = self.progress()
         self.assertEqual((state["next"], state["checked"], state["pending"]), ("341", 2, 2))
         self.assertEqual(state["installs"], 2)
+        self.assertEqual(state["exits"], 2)
         self.call("--count", "2", failed=True)
         self.call("--count", "1", *self.compare, failed=True)
         for mode in ("skip", "partial"):

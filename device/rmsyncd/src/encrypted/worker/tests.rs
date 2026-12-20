@@ -22,6 +22,20 @@ impl Fixture {
     }
 
     fn with_kind(kind: &str) -> io::Result<Self> {
+        Self::with_install(
+            kind,
+            &weft_revisions::ink::empty_page(PAGE).unwrap(),
+            INSTALLED,
+            None,
+        )
+    }
+
+    fn with_install(
+        kind: &str,
+        initial: &[u8],
+        page: &[u8],
+        metadata: Option<&[u8]>,
+    ) -> io::Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir()?;
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
@@ -53,7 +67,7 @@ impl Fixture {
             fs::write(native.join(format!("{DOC}.{kind}")), b"original")?;
         }
         let path = state.store.page_path(DOC, PAGE);
-        fs::write(&path, weft_revisions::ink::empty_page(PAGE).unwrap())?;
+        fs::write(&path, initial)?;
         let files = inventory(&state.store, DOC)?;
         log.capture(
             &scope,
@@ -69,7 +83,8 @@ impl Fixture {
         log.attach(&writer, Provenance::Editor, Some(&first))?;
         log.capture(
             &scope,
-            [Ok((format!("{PAGE}/ink"), INSTALLED.to_vec()))],
+            std::iter::once(Ok((format!("{PAGE}/ink"), page.to_vec())))
+                .chain(metadata.map(|m| Ok(("metadata".into(), m.to_vec())))),
             || Ok(()),
         )?;
         log.confirm(&log.inventory())?;
@@ -77,7 +92,7 @@ impl Fixture {
             &log,
             &log.head(&scope).unwrap(),
             &format!("{PAGE}/ink"),
-            &[&fs::read(path)?, INSTALLED],
+            &[&fs::read(path)?, page],
         );
         let signal = relay::Signal::new(&log);
         let book = Notebook {
@@ -432,6 +447,78 @@ async fn equivalent_ink_requires_exact_bytes_for_delivery_and_resume() -> io::Re
     assert!(f.book.deliver(local, None).await?);
     let log = f.book.journal.lock().unwrap();
     assert!(log.verify_entry("", &key, &fs::read(f.page())?)?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_pen_install_journals_the_newer_view_without_writing() -> io::Result<()> {
+    use weft_revisions::codec::{encode_page, Fields, HEADER};
+
+    let mut f = Fixture::new()?;
+    let key = format!("{PAGE}/ink");
+    let root = &f.state.store.xochitl_dir;
+    let content = root.join(format!("{DOC}.content"));
+    let metadata = root.join(format!("{DOC}.metadata"));
+    let mut view: serde_json::Value = serde_json::from_slice(&fs::read(&content)?)?;
+    let mut listing: serde_json::Value = serde_json::from_slice(&fs::read(&metadata)?)?;
+    listing["lastOpened"] = "200".into();
+    view["sizeInBytes"] = "200".into();
+    let newer = serde_json::to_vec(&view)?;
+    let opened = serde_json::to_vec(&listing)?;
+    // One new pen on the editor's original blank page.
+    let mut local = fs::read(f.page())?;
+    let mut encoded = Fields::default();
+    let pen = Fields {
+        numbers: vec![
+            5., 0., 2., 0., 0., // pen frame
+            0., 11., 1., 55., 0., 0., 0., 0., 0., 1., // layer, ID and insertion links
+            2., 0., 1., 0., 1., // pen and one sample
+            12., 7., 0., 1., 1., 10., 1., 55., 0., 0., 0., // timestamp, no move
+        ],
+        bytes: vec![],
+    };
+    encode_page(&pen, &mut encoded).unwrap();
+    local.extend_from_slice(&encoded.bytes[HEADER.len()..]);
+    let (pending, count) = {
+        let mut log = f.book.journal.lock().unwrap();
+        let pending = log.delivery(&f.writer, false)?.unwrap();
+        log.stage_delivery(&pending)?;
+        assert!(!log.continued_ink(&pending, &key, &local)?);
+        let n = log.ids().len();
+        (pending, n)
+    };
+    fs::write(f.page(), &local)?;
+    fs::write(&metadata, &opened)?;
+    view["pages"] = serde_json::json!([PAGE, DOC]);
+    fs::write(&content, serde_json::to_vec(&view)?)?;
+    let mut worker = Worker::default();
+    assert!(f.step(&mut worker).await.is_err());
+    assert!(
+        f.book
+            .journal
+            .lock()
+            .unwrap()
+            .delivery(&f.writer, true)?
+            .as_ref()
+            == Some(&pending)
+    );
+    assert!(fs::read(f.page())? == local);
+    fs::write(&content, &newer)?;
+    for _ in 0..2 {
+        f.step(&mut worker).await?;
+        let log = f.book.journal.lock().unwrap();
+        assert!(log.delivery(&f.writer, true)?.is_none());
+        assert_eq!(log.ids().len(), count + 1);
+        let pin = log.head(&f.writer).unwrap();
+        for (key, path, bytes) in [
+            (key.as_str(), f.page(), &local),
+            ("content", content.clone(), &newer),
+            ("metadata", metadata.clone(), &opened),
+        ] {
+            assert!(fs::read(path)? == *bytes);
+            assert!(log.verify_entry(&pin, key, bytes)?);
+        }
+    }
     Ok(())
 }
 

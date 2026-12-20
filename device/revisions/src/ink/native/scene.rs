@@ -148,7 +148,7 @@ pub(super) fn isolate_erasures<'a>(
     // A retry may extend or repeat an author's chain, never fork it.
     let mut chains = HashMap::new();
     for (page, data, authors) in [(&*local, incoming, names), (&*live, current, head)] {
-        let start = pen_tail((old, previous), (page, data, authors))?;
+        let start = pen_tail((old, previous), (page, data, authors), false)?;
         require(start == base.items.len())?;
         let mut ends = HashMap::new();
         for (&id, pen) in page.items.iter().skip(start) {
@@ -186,8 +186,15 @@ pub(super) fn isolate_erasures<'a>(
 fn pen_tail(
     (before, old): (&[u8], &Table),
     (scene, after, names): (&Page, &[u8], &Table),
+    installed_continuation: bool,
 ) -> Option<usize> {
     require(old.iter().all(|(k, v)| names.get(k) == Some(v)))?;
+    // Adding a previously absent author can silently change an old stroke's
+    // timestamp even if the stroke's bytes stayed exactly the same.
+    if old.len() < names.len() {
+        let previous = Page::read(before, &Slots::new(old, names)?)?;
+        require(scene.same_unbound(&previous))?;
+    }
     let records = |bytes| rows(bytes).filter(|row| row[7] != 9);
     let mut input = records(after);
     require(records(before).all(|row| Some(row) == input.next()))?;
@@ -201,7 +208,12 @@ fn pen_tail(
         let Value::Line((mut payload, _), time, None) = pen.value else {
             return None;
         };
-        require(id.0 != 0 && time == id && !scene.unbound.contains_key(&id))?;
+        // On a delivered page the editor can leave a new pen's time at
+        // (0, 1). Its identity still comes from its own links. Only accept
+        // that spelling when both the installed prefix and the earlier
+        // page's occupied IDs can be checked below.
+        require(id.0 != 0 && !scene.unbound.contains_key(&id))?;
+        require(time == id || installed_continuation && time == ROOT)?;
         pen_payload(&mut payload, pen.header[2], false)?;
     }
     Some(start)
@@ -214,7 +226,7 @@ fn pen_tail(
 pub(crate) fn extended_parent(parent: &[u8], installed: &[u8], after: &[u8]) -> Option<()> {
     let names = authors(after)?;
     let scene = Page::read(after, &Slots::new(&names, &names)?)?;
-    let first = pen_tail((parent, &authors(parent)?), (&scene, after, &names))?;
+    let first = pen_tail((parent, &authors(parent)?), (&scene, after, &names), false)?;
     let pens: Vec<_> = scene
         .items
         .keys()
@@ -233,18 +245,22 @@ pub(crate) fn appended_to(parent: Option<&[u8]>, target: &[u8], after: &[u8]) ->
     let names = authors(after)?;
     let old = authors(target)?;
     let scene = Page::read(after, &Slots::new(&names, &names)?)?;
-    let Some(start) = pen_tail((target, &old), (&scene, after, &names)) else {
+    let Some(start) = pen_tail((target, &old), (&scene, after, &names), parent.is_some()) else {
         return reanchored(parent?, target, &old, scene, &names);
     };
-    let occupied = if let Some(parent) = parent {
-        let page = Page::read(parent, &Slots::new(&authors(parent)?, &names)?)?;
-        Some(ranges(&page.items)?)
-    } else {
-        None
-    };
     let fresh: Vec<_> = scene.items.keys().skip(start).copied().collect();
-    if let Some(prior) = occupied {
+    if let Some(parent) = parent {
+        let page = Page::read(parent, &Slots::new(&authors(parent)?, &names)?)?;
+        let prior = ranges(&page.items)?;
         require(fresh.iter().all(|&id| covering(&prior, id).is_none()))?;
+        // A layer or text run can disappear from the installed scene. Its
+        // identifiers still belong to the previous version of this page.
+        page.distinct(
+            fresh
+                .iter()
+                .map(|&id| (id, scene.items[&id].end()))
+                .collect(),
+        )?;
     }
     scene.distinct(ranges(&scene.items)?)?;
     scene.verify(&fresh, HashSet::new())
@@ -262,7 +278,7 @@ fn reanchored<'a>(
     // accept this when the delivery added pens and each previous record
     // is intact or has a unique, explicit successor in the saved page.
     let installed = Page::read(target, &Slots::new(old, names)?)?;
-    pen_tail((prior, &authors(prior)?), (&installed, target, old))?;
+    pen_tail((prior, &authors(prior)?), (&installed, target, old), false)?;
     let moves = scene.translations(&installed)?;
     require(
         !moves.verified.is_empty()

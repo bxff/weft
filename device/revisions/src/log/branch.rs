@@ -151,6 +151,7 @@ impl Log {
         self.page_order.take();
         self.paper.take();
         self.point_groups = None;
+        self.photos.take();
         self.cache.get_mut().clear();
         Ok(())
     }

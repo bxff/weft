@@ -1134,6 +1134,75 @@ fn width_stamp_carries_the_native_layout_across_wide_author_slots_and_restore() 
 }
 
 #[test]
+fn split_pair_keeps_the_signed_original_and_complete_replacements() {
+    use crate::{
+        log::{Batch, Log, WriteContext},
+        Vault,
+    };
+    let key = "00000000-0000-0000-0000-000000000001/ink";
+    let vault = || Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let read = |log: &Log, pin: &str| log.read(pin, key, |_| unreachable!()).unwrap();
+    // The insertion separates two UTF-16 units of one scalar. No pair
+    // of UTF-8 rows could encode that order without changing the payload.
+    let original = runs(
+        2,
+        &[(40, END, END, 0, "A🌱B"), (60, (2, 41), (2, 42), 0, "X")],
+        500.,
+        None,
+    );
+    assert_eq!(
+        initial(&original).split_original(),
+        Some(original.as_slice())
+    );
+    assert!(native_hash(&original).is_none());
+
+    let pen = |data| {
+        let mut w = Writer {
+            data,
+            ..Default::default()
+        };
+        stroke(&mut w, (1, 70), END, 0, false);
+        w.data
+    };
+    let annotated = pen(original.clone());
+    // A later full rewrite can be independently readable without
+    // proving how its fresh text IDs relate to the earlier assignments.
+    let rewrite = pen(runs(2, &[(80, END, END, 0, "new")], 500., None));
+    assert!(native_hash(&rewrite).is_some());
+    let pages = [&original, &annotated, &rewrite];
+    let mut log = Log::new(vault());
+    let mut saves = Vec::new();
+    for (writer, bytes) in (3..).zip(pages) {
+        let mut batch = Batch::default();
+        batch
+            .put(key.into(), read(&log, ""), Some(bytes.clone()))
+            .unwrap();
+        let seed = [writer; 32];
+        let ctx = WriteContext::new(&seed, 1, (0, 0), u64::from(writer), 0);
+        let pkg = log.prepare(ctx, "edit", batch).unwrap();
+        log.receive(&pkg.save, &pkg.objects).unwrap();
+        saves.push(pkg);
+        assert_eq!(log.pending(), [key]);
+        assert_eq!(log.file_hash("", key).unwrap(), Some(Vault::id(bytes)));
+        assert_eq!(read(&log, "").as_ref(), Some(bytes));
+    }
+    let mut reversed = Log::new(vault());
+    for pkg in saves.iter().rev() {
+        reversed.receive(&pkg.save, &pkg.objects).unwrap();
+    }
+    let (snapshot, objects) = log.checkpoint(&[7; 32], 0).unwrap();
+    let mut resumed = Log::new(vault());
+    resumed.resume(&snapshot.id, &objects).unwrap();
+    for replica in [reversed, resumed] {
+        assert_eq!(replica.pending(), [key]);
+        assert_eq!(replica.state_hash().unwrap(), log.state_hash().unwrap());
+        for (pkg, bytes) in saves.iter().zip(pages) {
+            assert_eq!(read(&replica, &pkg.save.commitment).as_ref(), Some(bytes));
+        }
+    }
+}
+
+#[test]
 fn text_split_erase_and_restore_respect_surrogate_pairs() {
     let full = runs(2, &[(40, END, END, 0, "A🌱B")], 500., None);
     let edited = runs(

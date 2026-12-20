@@ -14,6 +14,18 @@ use weft_revisions::{
     Delivery,
 };
 
+// Only the isolated test subprocess arms a stop. Exit without unwinding
+// the worker or running the journal's cleanup.
+#[cfg(test)]
+pub(super) static INSTALL_EXIT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn exit_after(point: &str) {
+    if INSTALL_EXIT.get().is_some_and(|at| at == point) {
+        std::process::exit(86);
+    }
+}
+
 pub(super) const READER_UPDATE: &str = "Incompatible native page reader";
 
 // The D-Bus interface alone does not identify the native page reader.
@@ -508,17 +520,22 @@ impl Notebook {
                 }
                 Ok::<_, io::Error>(())
             };
-            // A completed receipt may have been followed by a page turn.
-            // Keep this path read-only. Partial installs still need the exact parent.
-            let complete =
-                resume && !cancel && changes.iter().all(|c| matches!(c.installed(), Ok(true)));
-            let mut catalogue = check(complete)?;
+            // A verified cancellation pins the editor's exact newer file.
+            // Never enter the remote write path if that file changed again.
+            let complete = resume && changes.iter().all(|c| matches!(c.installed(), Ok(true)));
+            if cancel && !complete {
+                return Err(invalid());
+            }
+            // A page turn may follow an install or an independent pen save.
+            // The next capture records it after the read-only receipt check.
+            let ack_only = complete && (!cancel || delivery.keys == [changes[0].key]);
+            let mut catalogue = check(ack_only)?;
             if complete {
                 verify_session()?;
                 for c in &changes {
                     sync_directory(c.path.parent().ok_or_else(invalid)?)?;
                 }
-                return Ok::<_, io::Error>((catalogue, true));
+                return Ok::<_, io::Error>((catalogue, ack_only));
             }
             // Two filenames can share an image. Give the link its own bytes
             // before replacing or removing either name, even across a restart.
@@ -623,6 +640,8 @@ impl Notebook {
                     verify_session()?;
                 }
                 self.journal.lock().unwrap().stage_delivery(&delivery)?;
+                #[cfg(test)]
+                exit_after("stage");
             }
             for (link, (path, stamp)) in links {
                 atomic_write_checked(&link, &read_stamped(&path, &stamp)?, || {
@@ -699,6 +718,8 @@ impl Notebook {
                 ) {
                     add(&mut catalogue, c.key.into(), c.path.clone())?;
                 }
+                #[cfg(test)]
+                exit_after(c.key);
             }
             Ok((catalogue, false))
         })?;
@@ -714,9 +735,13 @@ impl Notebook {
                         Some(proof) => proof.index_hashes(),
                         None => c.prior.iter().chain(&c.continued).cloned().collect(),
                     };
+                    #[cfg(test)]
+                    exit_after("before-index");
                     store
                         .certify_page_for_refresh(doc, page, &prior, &c.target)
                         .await?;
+                    #[cfg(test)]
+                    exit_after("after-index");
                 }
                 Target::Asset(page, _) => store.certify_initial_asset(doc, page, &c.path)?,
                 Target::RetireAsset(..)
@@ -750,6 +775,8 @@ impl Notebook {
                     "Editor reload pending",
                 ));
             }
+            #[cfg(test)]
+            exit_after("reload");
         }
         #[cfg(target_os = "linux")]
         let _lock = store.lock_editor_page(doc)?;
@@ -763,8 +790,18 @@ impl Notebook {
             }
         }
         if cancel {
+            let [c] = changes.as_slice() else {
+                return Err(invalid());
+            };
+            let stamp =
+                FileStamp::from_metadata(&c.path.symlink_metadata()?).ok_or_else(invalid)?;
+            let bytes = read_stamped(&c.path, &stamp)?;
+            if sha256_hex(&bytes) != c.target {
+                return Err(invalid());
+            }
+            let mut log = self.journal.lock().unwrap();
             local.verify_document(&self.document)?;
-            self.journal.lock().unwrap().cancel_delivery(&delivery)?;
+            log.cancel_continued_ink(&delivery, c.key, &bytes)?;
             return Ok(false);
         }
         self.finish(local, &delivery, &changes, original)
@@ -842,6 +879,8 @@ impl Notebook {
         let mut log = self.journal.lock().unwrap();
         local.verify_document(&self.document)?;
         log.finish_install(delivery, original, || {
+            #[cfg(test)]
+            exit_after("committed");
             for file in displaced {
                 local.verify_document(&self.document)?;
                 fs::remove_file(&file)?;

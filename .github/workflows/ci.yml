@@ -357,6 +357,48 @@ jobs:
       - name: Upgrade a running self-host install with pending browser edits
         run: bash scripts/test-selfhost-upgrade.sh
 
+  tablet-delivery:
+    needs: [prepare-e2e, daemon-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      WEFT_E2E_FULL_CHROMIUM: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/postgres
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: e2e-inputs
+          path: ${{ runner.temp }}
+      - run: tar -xf "$RUNNER_TEMP/e2e-inputs.tar"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: daemon-server
+          path: ${{ runner.temp }}
+      - name: Restore the release companion
+        run: |
+          tar -xf "$RUNNER_TEMP/server.tar" -C device
+          test -x device/target/release/rmsyncd
+          for tool in dbus-monitor dbus-daemon; do command -v "$tool"; done
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.3"
+      - run: bun install --frozen-lockfile
+      - name: Install Chromium
+        run: |
+          # Playwright only needs Ubuntu packages. A failed Microsoft feed can block apt update.
+          for feed in /etc/apt/sources.list.d/*.{list,sources}; do
+            if grep -qsF 'packages.microsoft.com/ubuntu/' "$feed"; then
+              sudo mv "$feed" "$feed.disabled"
+            fi
+          done
+          node node_modules/@playwright/test/cli.js install --with-deps --no-shell chromium
+      - name: Follow a browser edit to the tablet and a pen stroke back to both browsers
+        run: node node_modules/@playwright/test/cli.js test --config=playwright.delivery.config.ts --workers=1 --reporter=list
+
   e2e:
     needs: prepare-e2e
     runs-on: ubuntu-24.04

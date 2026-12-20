@@ -2,6 +2,8 @@
 
 The tablet, browser and scripts use the same Rust code to read and merge notebooks. The browser runs it as WebAssembly. The [illustrated guide](../../apps/web/src/lib/docs/content/sync.md) follows a save through the encrypted relay.
 
+The [verification guide](../../docs/sync-verification.md) shows how to reproduce an interrupted install, check the signed receipts and follow an edit from a browser to the tablet and back.
+
 ## Try it locally
 
 Install Bun, Rust and PostgreSQL 18. From the repository root, run the tests as a regular user. The tests start a disposable database and use copies of notebooks. You don’t need a tablet.

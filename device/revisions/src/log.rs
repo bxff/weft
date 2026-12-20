@@ -295,6 +295,13 @@ struct Located {
 
 type Path = BTreeMap<Rank, Located>;
 
+#[derive(Clone, Default)]
+struct PhotoMarkers {
+    local: BTreeSet<String>,
+    retained: BTreeMap<String, String>,
+    evidence: BTreeSet<String>,
+}
+
 #[derive(Clone)]
 pub struct Log {
     vault: Vault,
@@ -322,6 +329,7 @@ pub struct Log {
     archive_cut: std::cell::RefCell<Option<delta::ArchiveCut>>,
     page_order: std::cell::OnceCell<std::sync::Arc<[String]>>,
     paper: std::cell::OnceCell<std::sync::Arc<paper::Scope>>,
+    photos: std::cell::OnceCell<PhotoMarkers>,
 }
 
 impl Log {
@@ -348,6 +356,7 @@ impl Log {
             inherited_assets: BTreeSet::new(),
             page_order: Default::default(),
             paper: Default::default(),
+            photos: Default::default(),
             cache: Default::default(),
             archive_cut: Default::default(),
         }
@@ -949,6 +958,7 @@ impl Log {
     }
 
     fn invalidate(&mut self, keys: &BTreeSet<String>, removed: &BTreeSet<String>) {
+        self.photos.take();
         let cache = self.cache.get_mut();
         if keys.contains("content")
             || keys.contains("pdf")
@@ -1162,6 +1172,152 @@ impl Log {
             .is_none_or(|(_, p)| p.visible(Some(observed)))
     }
 
+    fn photo_page(&self, doc: &[u8], page: &str, name: &str, have: Option<&[Have]>) -> bool {
+        use delta::{Cached, File};
+        if !matches!(self.view("document", have), Ok(Cached::File(File::Inline(id))) if id == doc) {
+            return false;
+        }
+        let Ok(Cached::File(File::Inline(content))) = self.view("content", have) else {
+            return false;
+        };
+        let scene = self.view(&format!("{page}/ink"), have);
+        let bytes = match &scene {
+            Ok(Cached::Page(page)) => page.page(),
+            Ok(Cached::Original(bytes, _)) => bytes,
+            _ => return false,
+        };
+        crate::catalogue::unreferenced_photo(page, name, &content, bytes)
+    }
+
+    // An unreferenced PNG can remain in the journal. Accept
+    // only a single earlier assignment observed by the marker's author. A
+    // concurrent upload, replacement or removal is a separate decision.
+    fn retained_photo(
+        &self,
+        asset: &str,
+        ink: &str,
+        marker: &Receipt,
+        selected: Option<&[Have]>,
+    ) -> bool {
+        use delta::{Cached, File};
+        let Some(path) = self.paths.get(asset) else {
+            return true;
+        };
+        let Some((at, row)) = path.first_key_value() else {
+            return false;
+        };
+        let Change::File(file) = &row.data else {
+            return false;
+        };
+        if path.len() != 1
+            || self.base(asset).is_some()
+            || row.publications.len() != 1
+            || !row.publications.contains(at)
+            || self.waiting.contains(at)
+            || !at.in_set(&marker.seen)
+            || !row.visible(None)
+        {
+            return false;
+        }
+        let valid = match file {
+            File::Inline(bytes) => asset
+                .split_once('/')
+                .is_some_and(|(_, name)| crate::catalogue::valid_image(name, bytes)),
+            File::External(chunks) => {
+                (46..=crate::catalogue::MAX_ASSET_BYTES).contains(&chunks.len)
+            }
+        };
+        let matches = |have| matches!(self.view(asset, have), Ok(Cached::File(ref current)) if current == file);
+        valid
+            && matches(None)
+            && matches(selected)
+            && self.timeline.get(at).is_some_and(|source| {
+                self.selection(&source.id)
+                    .is_ok_and(|observed| self.same_lifetime(ink, &observed))
+            })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn retained_photos(&self) -> &BTreeMap<String, String> {
+        &self.photo_markers().retained
+    }
+
+    // Keep the proof per log selection. Replaying historical ink on every
+    // tablet poll can cost more than installing the document.
+    fn photo_markers(&self) -> &PhotoMarkers {
+        self.photos.get_or_init(|| {
+            use delta::{Cached, File};
+            let mut result = PhotoMarkers::default();
+            let Ok(Cached::File(File::Inline(document))) = self.view("document", None) else {
+                return result;
+            };
+            let Ok(doc) = std::str::from_utf8(&document) else {
+                return result;
+            };
+            for (key, path) in self
+                .paths
+                .range("native/".to_owned()..)
+                .take_while(|(key, _)| key.starts_with("native/"))
+            {
+                let active = || path.iter().filter(|(_, row)| row.visible(None));
+                let Some((_, first)) = active().next() else {
+                    continue;
+                };
+                let Change::File(File::Inline(raw)) = &first.data else {
+                    continue;
+                };
+                let Some((page, name)) = crate::catalogue::photo_marker(key, raw, doc) else {
+                    continue;
+                };
+
+                // A newer marker cannot clear an older unknown value. An
+                // inherited row without its own receipt lacks an exact basis.
+                let asset = format!("{page}/{name}");
+                let opaque = format!("native/{}", Vault::id(format!("{doc}/{asset}").as_bytes()));
+                if self.base(key).is_some()
+                    || self.paths.contains_key(&opaque)
+                    || self
+                        .paths
+                        .keys()
+                        .any(|k| k != &asset && k.eq_ignore_ascii_case(&asset))
+                    || active().any(|(at, row)| {
+                        !matches!(&row.data, Change::File(File::Inline(value)) if value == raw)
+                            || !row.publications.contains(at)
+                            || self.waiting.contains(at)
+                    })
+                    || !self.photo_page(&document, page, name, None)
+                {
+                    continue;
+                }
+
+                let ink = format!("{page}/ink");
+                result.evidence.insert("document".into());
+                result.evidence.insert(ink.clone());
+                if self.paths.contains_key(&asset) {
+                    result.evidence.insert(asset.clone());
+                }
+                if active().all(|(at, _)| {
+                    let Some(receipt) = self.timeline.get(at) else {
+                        return false;
+                    };
+                    self.selected(&receipt.id).is_ok_and(|selected| {
+                        self.retained_photo(&asset, &ink, receipt, selected.as_deref())
+                            && selected.is_none_or(|have| {
+                                self.same_lifetime(&ink, &have)
+                                    && self.photo_page(&document, page, name, Some(&have))
+                            })
+                    })
+                }) {
+                    if self.paths.contains_key(&asset) {
+                        result.retained.insert(key.clone(), asset);
+                    }
+                    result.local.insert(key.clone());
+                }
+            }
+            result
+        })
+    }
+
     // A newly observed format marker from an older peer must not mask
     // an unknown file at the same path. Inspect the original assignments,
     // leaving the signed file winner and its state hash unchanged.
@@ -1211,7 +1367,31 @@ impl Log {
                 ),
             );
         }
+        markers.extend(
+            self.photo_markers()
+                .local
+                .iter()
+                .map(|k| (k.as_str(), true)),
+        );
         markers
+    }
+
+    // A photo marker can arrive in the checkpoint or in a later save.
+    // In both cases the page, document and asset must still have their
+    // signed origins before we can decide the marker is harmless.
+    fn folded_photo_evidence(&self) -> bool {
+        self.prefix.is_some()
+            && self
+                .photo_markers()
+                .evidence
+                .iter()
+                .any(|key| self.base(key).is_some())
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn needs_originals(&self) -> R<bool> {
+        Ok(self.folded_photo_evidence()
+            || self.prefix.is_some() && !self.paper_scope(None)?.expand.is_empty())
     }
 
     pub fn pending(&self) -> Vec<String> {

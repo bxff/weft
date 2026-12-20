@@ -88,9 +88,7 @@ async fn main() {
         let flag = arg.as_encoded_bytes();
         flag == b"--check-encrypted-profile" || flag.starts_with(b"--check-encrypted-profile=")
     }) {
-        if encrypted::preflight(&std::env::args_os().skip(1).collect::<Vec<_>>())
-            .is_err()
-        {
+        if encrypted::preflight(&std::env::args_os().skip(1).collect::<Vec<_>>()).is_err() {
             eprintln!("Invalid encrypted profile or a different tablet pairing");
             std::process::exit(78);
         }
@@ -472,13 +470,14 @@ async fn main() {
     // Loopback only: health endpoint for `weft doctor`.
     let app = server::health_router(state, offline);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    eprintln!("rmsyncd health on http://{addr} (sync agent; no app/API server)");
     // The health endpoint must never kill the daemon: a bind failure (stale
     // instance holding the port) or serve error previously panicked the whole
     // process, taking the sync + watch tasks down with it. Log and keep running;
     // sync is the daemon's real job.
     match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => {
+            let bound = listener.local_addr().unwrap_or(addr);
+            eprintln!("rmsyncd health on http://{bound} (sync agent; no app/API server)");
             if let Err(e) = axum::serve(listener, app).await {
                 eprintln!("rmsyncd: health server exited ({e}); sync continues");
             }

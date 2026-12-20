@@ -1307,6 +1307,71 @@ fn stale_index_belongs_to_both_ink_paths() -> Result3<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn imported_photo_marker_keeps_signed_bytes_and_delivers_only_ink() -> std::io::Result<()> {
+    use crate::{Journal, Provenance};
+    let doc = "11111111-1111-4111-8111-111111111111";
+    let page = "22222222-2222-4222-8222-222222222222";
+    let ink = format!("{page}/ink");
+    let content = format!(r#"{{"fileType":"notebook","pages":["{page}"]}}"#);
+    let path = format!("{doc}/{page}/33333333-3333-4333-8333-333333333333.png.tombstone");
+    let key = format!("native/{}", Vault::id(path.as_bytes()));
+    let mut value = vec![1];
+    value.extend((path.len() as u32).to_le_bytes());
+    value.extend(Sha256::digest([]));
+    value.extend(path.as_bytes());
+    let raw = include_bytes!("../../../../fixtures/ferrari-poc-append-history.rm");
+    let mut input = Importer::new(vault());
+    let root = receive(
+        &mut input,
+        &packet(
+            (LIVE, ROOT, 0, ""),
+            [
+                (ink.as_str(), None, &raw[..2450]),
+                ("content", None, content.as_bytes()),
+                ("document", None, doc.as_bytes()),
+            ],
+        ),
+    )
+    .unwrap();
+    receive(
+        &mut input,
+        &packet(
+            (LIVE, &root, 0, ""),
+            [
+                (ink.as_str(), Some(&raw[..2450]), &raw[..3437]),
+                (&key, None, &value),
+            ],
+        ),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir()?;
+    let mut j = Journal::open(dir.path(), vault())?;
+    input
+        .finish(0, |p| j.receive(&p.save, &p.objects).map_err(|_| INVALID))
+        .unwrap();
+    j.confirm(&j.inventory())?;
+    let first = j.initial().unwrap().to_owned();
+    j.attach(WRITER, Provenance::Editor, Some(&first))?;
+    let signed = j.inventory().tag;
+    let state = j.log().state_hash().unwrap();
+    assert!(j.pending_keys().is_empty());
+    let delivery = j.delivery(WRITER, false)?.unwrap();
+    assert_eq!(delivery.keys, [ink.as_str()]);
+    j.stage_delivery(&delivery)?;
+    j.finish_delivery(&delivery, || Ok(()))?;
+    drop(j);
+    let j = Journal::open(dir.path(), vault())?;
+    assert_eq!(j.inventory().tag, signed);
+    assert_eq!(j.log().state_hash().unwrap(), state);
+    assert_eq!(j.read("", &key)?, Some(value));
+    let installed = j.read(&j.head(WRITER).unwrap(), &ink)?.unwrap();
+    assert!(ink::live_lines(&installed).unwrap() == ink::live_lines(&raw[..3437]).unwrap());
+    assert!(j.pending_keys().is_empty());
+    Ok(())
+}
+
 #[cfg(all(unix, feature = "relay"))]
 #[test]
 fn interrupted_v2_install_keeps_the_physical_predecessor_across_restart() -> std::io::Result<()> {

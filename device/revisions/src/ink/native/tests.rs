@@ -39,6 +39,81 @@ fn read(bytes: &[u8]) -> Page<'_> {
     Page::read(bytes, &Slots::new(&t, &t).unwrap()).unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn adding_an_author_cannot_rebind_a_prior_pen_time() {
+    let prior = page(2);
+    let mut template = page(2);
+    stroke(&mut template, (2, 14), END, 0, false);
+    let original = read(&template.data).items[&(2, 14)];
+    let Value::Line(data, _, None) = original.value else {
+        unreachable!()
+    };
+    let pen = Item {
+        value: Value::Line(data, (3, 10), None),
+        ..original
+    };
+    let mut delivered = page(2);
+    pen.write(&mut delivered);
+    assert!(!read(&delivered.data).unbound.is_empty());
+    let mut after = blank(&[[1; 16], [2; 16], [3; 16]]);
+    pen.write(&mut after);
+    stroke(&mut after, (3, 15), (2, 14), 0, false);
+    assert!(read(&after.data).unbound.is_empty());
+    assert!(crate::ink::native_changes(Some(&delivered.data), &after.data).is_none());
+    assert!(appended_to(Some(&prior.data), &delivered.data, &after.data).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_default_pen_time_does_not_authorize_reused_ids_or_moves() {
+    let prior = page(2);
+    let mut delivered = page(2);
+    stroke(&mut delivered, (2, 14), END, 0, false);
+    let mut both = page(2);
+    stroke(&mut both, (2, 14), END, 0, false);
+    stroke(&mut both, (2, 15), (2, 14), 0, false);
+    let line = read(&both.data).items[&(2, 15)];
+    let Value::Line(data, _, None) = line.value else {
+        unreachable!()
+    };
+    let append = |time, origin| {
+        let mut w = page(2);
+        stroke(&mut w, (2, 14), END, 0, false);
+        Item {
+            value: Value::Line(data, time, origin),
+            ..line
+        }
+        .write(&mut w);
+        w.data
+    };
+    let added = append(ROOT, None);
+    assert!(appended_to(Some(&prior.data), &delivered.data, &added).is_some());
+    assert!(appended_to(None, &delivered.data, &added).is_none());
+    assert!(appended_to(Some(&prior.data), &delivered.data, &append((2, 14), None)).is_none());
+    assert!(appended_to(
+        Some(&prior.data),
+        &delivered.data,
+        &append(ROOT, Some((2, 14)))
+    )
+    .is_none());
+    let mut erased = page(2);
+    stroke(&mut erased, (2, 15), END, 0, true);
+    assert!(appended_to(Some(&erased.data), &delivered.data, &added).is_none());
+    // This scene item is new to the installed page but its ID was the
+    // layer on the preceding page (membership uses a different ID).
+    let mut old = crate::codec::Fields::default();
+    old.blank(&[[1; 16], [2; 16]], None);
+    old.layer((2., 15.), (0., 13.), false);
+    let mut encoded = crate::codec::Fields::default();
+    crate::codec::encode_page(&old, &mut encoded).unwrap();
+    let old_page = read(&encoded.bytes);
+    assert!(old_page.layers.contains_key(&(2, 15)));
+    assert!(!old_page.items.contains_key(&(2, 15)));
+    assert!(appended_to(Some(&encoded.bytes), &delivered.data, &added).is_none());
+    assert!(extended_parent(&delivered.data, &prior.data, &added).is_none());
+}
+
 #[test]
 fn a_new_text_glyph_can_collide_with_an_old_compact_erase() {
     use serde_json::json;
@@ -847,6 +922,176 @@ fn same_author_may_replay_but_cannot_reuse_a_clock() {
 
 #[cfg(unix)]
 #[test]
+fn interrupted_compact_erase_keeps_subsequent_tablet_pens() -> std::io::Result<()> {
+    use crate::{Journal, Provenance, Vault};
+
+    let dir = tempfile::tempdir()?;
+    let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let (scope, writer) = ("01".repeat(16), "02".repeat(16));
+    let key = "00000000-0000-0000-0000-000000000001/ink";
+    let capture = |log: &mut Journal, who: &str, page: &[u8]| {
+        log.capture(who, [Ok((key.into(), page.to_vec()))], || Ok(()))
+    };
+    let mut draws = page(2);
+    for t in 14..=18 {
+        stroke(
+            &mut draws,
+            (2, t),
+            if t == 14 { END } else { (2, t - 1) },
+            1,
+            false,
+        );
+    }
+    let pen = read(&draws.data).items[&(2, 14)];
+    let erase = |w: &mut Writer, kind, id, left, right, deleted| {
+        Item {
+            header: [0, 0, 2, kind],
+            parent: pen.parent,
+            links: Links {
+                id: (2, id),
+                left,
+                right,
+                deleted,
+            },
+            value: Value::Empty,
+        }
+        .write(w)
+    };
+    let erased = |n, left| {
+        let mut w = page(2);
+        erase(&mut w, 5, 14, END, END, 4);
+        erase(&mut w, 5, 18, left, END, n);
+        w
+    };
+    let prior = erased(1, (2, 17)).data;
+    let write = |mut w: Writer, author, count: u64| {
+        erase(&mut w, 8, 22, (2, 21), END, 2);
+        erase(&mut w, 5, 24, (2, 23), END, 2);
+        erase(&mut w, 5, 26, (2, 21), (2, 22), 1);
+        let mut left = (2, 25);
+        let Value::Line(data, ..) = pen.value else {
+            unreachable!()
+        };
+        for t in 27..27 + count {
+            let id = (author, t);
+            Item {
+                links: Links {
+                    id,
+                    left,
+                    ..pen.links
+                },
+                value: Value::Line(data, ROOT, None),
+                ..pen
+            }
+            .write(&mut w);
+            left = id;
+        }
+        erase(&mut w, 5, 27 + count, left, END, 1);
+        w.data
+    };
+    let new = || erased(4, (2, 17));
+    let after = write(new(), 2, 6);
+    let stage = |dir: &std::path::Path| -> std::io::Result<_> {
+        let mut log = Journal::open(dir, vault.clone())?;
+        capture(&mut log, &scope, &page(2).data)?;
+        let root = log.initial().unwrap().to_owned();
+        log.attach(&writer, Provenance::Editor, Some(&root))?;
+        capture(&mut log, &writer, &draws.data)?;
+        capture(&mut log, &writer, &prior)?;
+        log.confirm(&log.inventory())?;
+        let pending = log.delivery(&writer, false)?.unwrap();
+        let target = log.read(&pending.source, key)?.unwrap();
+        assert_ne!(prior, target);
+        assert!(log.verify_entry(&pending.parent, key, &prior)?);
+        log.stage_delivery(&pending)?;
+        Ok((pending, target))
+    };
+    let (pending, target) = stage(dir.path())?;
+    let mut log = Journal::open(dir.path(), vault.clone())?;
+    let receipt = log.delivery(&writer, true)?.unwrap();
+    assert!(receipt == pending);
+    assert!(extended_parent(&prior, &target, &after).is_none());
+    // A layer definition and its tree entry can outlive membership in the
+    // visible drawing. Counting records alone would accept six hidden pens.
+    let detach = |bytes: &[u8]| {
+        let mut without = HEADER.to_vec();
+        for row in scene::rows(bytes).filter(|row| row[7] != 4) {
+            without.extend(row);
+        }
+        without
+    };
+    let detached = detach(&target);
+    let checkpoint =
+        changes::native_apply(None, &[changes::native_changes(None, &detached).unwrap()]).unwrap();
+    assert_eq!(live_lines(&after).unwrap().len(), 6);
+    assert!(live_lines(&detach(&after)).unwrap().is_empty());
+    assert!(checkpoint
+        .coalesced_parent(&detach(&prior), &detach(&after))
+        .is_none());
+
+    assert!(!log.continued_ink(&receipt, key, &after)?);
+    let mut renamed = after.clone();
+    let name = renamed.windows(7).position(|r| r == b"Layer 1").unwrap();
+    renamed[name + 6] = b'2';
+    let mut changed_info = after.clone();
+    let info = scene::rows(&after).find(|row| row[7] == 10).unwrap();
+    let offset = after
+        .windows(info.len())
+        .position(|row| row == info)
+        .unwrap();
+    changed_info[offset + 9] += 1;
+    assert!(changes::native_hash(&changed_info).is_some());
+    for other in [
+        changed_info,
+        renamed,
+        write(erased(4, (2, 16)), 2, 6),
+        write(new(), 1, 6),
+        write(new(), 2, 0),
+        draws.data.clone(),
+    ] {
+        assert!(log.continued_ink(&receipt, key, &other).is_err());
+    }
+    assert!(log.delivery(&writer, true)?.as_ref() == Some(&receipt));
+    log.cancel_continued_ink(&receipt, key, &after)?;
+    assert!(log.continued_ink(&receipt, key, &after).is_err());
+    capture(&mut log, &writer, &after)?;
+    let latest = log.ids().last().unwrap().clone();
+    assert!(log.live_range(&scope, &pending.source, &latest));
+    assert!(log.verify_entry(&log.head(&writer).unwrap(), key, &after)?);
+    let expected = live_lines(&after).unwrap();
+    assert_eq!(expected.len(), 6);
+    for pin in [latest.as_str(), ""] {
+        let projected = log.read(pin, key)?.unwrap();
+        assert_eq!(live_lines(&projected).unwrap(), expected);
+        assert_eq!(live_line_origins(&projected), live_line_origins(&after));
+    }
+
+    // A competing save with a pen in the physical erase range invalidates
+    // the old proof, even after the newer history is fully confirmed.
+    let other = tempfile::tempdir()?;
+    let (pending, target) = stage(other.path())?;
+    let mut log = Journal::open(other.path(), vault.clone())?;
+    // This proof was valid before the worker released the journal lock.
+    assert!(!log.continued_ink(&pending, key, &after)?);
+    let mut rival = Writer {
+        data: target,
+        ..Writer::default()
+    };
+    stroke(&mut rival, (2, 20), (2, 18), 2, false);
+    capture(&mut log, &scope, &rival.data)?;
+    log.confirm(&log.inventory())?;
+    assert!(log.fully_confirmed());
+    assert!(log.continued_ink(&pending, key, &after).is_err());
+    assert!(log.cancel_continued_ink(&pending, key, &after).is_err());
+    assert!(log.delivery(&writer, true)?.as_ref() == Some(&pending));
+    assert!(live_lines(&log.read("", key)?.unwrap())
+        .unwrap()
+        .contains_key(&([2; 16], 20)));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn interrupted_ink_accepts_only_an_independent_pen_chain() {
     use changes::{installed_tail, native_apply, native_changes};
 
@@ -1227,6 +1472,256 @@ fn photo() -> Vec<u8> {
         "4c1900000006000000000100000002000000020000000300000000000000"
     )).unwrap());
     w.data
+}
+
+#[cfg(unix)]
+#[test]
+fn photo_marker_requires_its_original_page_and_no_conflicting_image() -> std::io::Result<()> {
+    use crate::{log::Batch, Journal, Vault};
+    use sha2::{Digest, Sha256};
+    const DOC: &str = "11111111-1111-4111-8111-111111111111";
+    const PAGE: &str = "22222222-2222-4222-8222-222222222222";
+    const NAME: &str = "de000000-0000-4000-a000-000000000001.png";
+    let ink = format!("{PAGE}/ink");
+    let content = format!(r#"{{"fileType":"notebook","pages":["{PAGE}"]}}"#);
+    let path = format!("{DOC}/{PAGE}/{NAME}.tombstone");
+    let key = format!("native/{}", Vault::id(path.as_bytes()));
+    let envelope = |payload: &[u8]| {
+        let mut value = vec![1];
+        value.extend((path.len() as u32).to_le_bytes());
+        value.extend(Sha256::digest(payload));
+        value.extend(path.as_bytes());
+        value.extend(payload);
+        value
+    };
+    let good = envelope(&[]);
+    for case in [
+        "valid",
+        "placement",
+        "asset",
+        "case collision",
+        "missing ink",
+        "bad prior digest",
+        "unknown",
+        "stale",
+        "wrong page",
+        "stale owner",
+        "hidden",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut j = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+        let mut batch = Batch::default();
+        let mut original = page(0);
+        stroke(&mut original, (1, 14), END, 0, false);
+        let scene = if case == "placement" {
+            photo()
+        } else {
+            original.data
+        };
+        let mut value = if case == "unknown" {
+            envelope(b"unknown")
+        } else {
+            good.clone()
+        };
+        if case == "bad prior digest" {
+            value[5] ^= 1;
+        }
+        let catalogue = if case == "wrong page" || case == "stale owner" {
+            content.replace(PAGE, DOC)
+        } else {
+            content.clone()
+        };
+        batch
+            .put("document".into(), None, Some(DOC.as_bytes().to_vec()))
+            .unwrap();
+        batch
+            .put("content".into(), None, Some(catalogue.as_bytes().to_vec()))
+            .unwrap();
+        if case != "missing ink" {
+            batch.put(ink.clone(), None, Some(scene.clone())).unwrap();
+        }
+        if case != "valid" {
+            batch.put(key.clone(), None, Some(value)).unwrap();
+        }
+        if case == "asset" || case == "case collision" {
+            let name = if case == "case collision" {
+                NAME.to_uppercase()
+            } else {
+                NAME.to_owned()
+            };
+            batch
+                .put(format!("{PAGE}/{name}"), None, Some(photo_png()))
+                .unwrap();
+        }
+        j.publish("edit", batch)?;
+        let update = |j: &mut Journal, key: &str, value: Option<Vec<u8>>| -> std::io::Result<()> {
+            let mut batch = Batch::default();
+            batch.put(key.into(), j.read("", key)?, value).unwrap();
+            j.publish("edit", batch)?;
+            Ok(())
+        };
+        match case {
+            "unknown" | "bad prior digest" => update(&mut j, &key, Some(good.clone()))?,
+            "stale" => {
+                update(&mut j, &ink, None)?;
+                update(&mut j, &ink, Some(scene))?;
+            }
+            "stale owner" => update(&mut j, "content", Some(content.as_bytes().to_vec()))?,
+            "hidden" => update(&mut j, &key, Some(envelope(b"new")))?,
+            _ => (),
+        }
+        if case != "valid" {
+            assert!(j.log().pending().contains(&key), "{case}");
+            assert!(j.pending_keys().contains(&key), "{case}");
+        } else {
+            let writer = "03".repeat(16);
+            j.attach(&writer, crate::Provenance::Editor, None)?;
+            j.capture(&writer, [Ok((key.clone(), good.clone()))], || Ok(()))?;
+            assert!(j.pending_keys().is_empty());
+            let mut next = page(0);
+            stroke(&mut next, (1, 14), END, 0, false);
+            stroke(&mut next, (1, 15), (1, 14), 0, false);
+            update(&mut j, &ink, Some(next.data))?;
+            assert!(j.pending_keys().is_empty());
+            let (checkpoint, objects) = j.log().checkpoint(&[4; 32], 0).unwrap();
+            let mut resumed = crate::log::Log::new(Vault::new(&[1; 16], &[2; 32]).unwrap());
+            resumed.resume(&checkpoint.id, &objects).unwrap();
+            assert!(resumed.pending().is_empty());
+            // A fresh assignment must invalidate the cached classification.
+            update(&mut j, &format!("{PAGE}/{NAME}"), Some(photo_png()))?;
+            assert!(j.pending_keys().contains(&key));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn photo_marker_preserves_a_previously_observed_unreferenced_png() -> std::io::Result<()> {
+    use crate::{
+        log::{Batch, Log, WriteContext},
+        Journal, Provenance, Vault,
+    };
+    use sha2::{Digest, Sha256};
+    let doc = "11111111-1111-4111-8111-111111111111";
+    let owner = "22222222-2222-4222-8222-222222222222";
+    let ink = format!("{owner}/ink");
+    let photo_key = format!("{owner}/de000000-0000-4000-a000-000000000001.png");
+    let path = format!("{doc}/{photo_key}.tombstone");
+    let key = format!("native/{}", Vault::id(path.as_bytes()));
+    let mut marker = vec![1];
+    marker.extend((path.len() as u32).to_le_bytes());
+    marker.extend(Sha256::digest([]));
+    marker.extend(path.as_bytes());
+    let writer = "02".repeat(16);
+    let vault = || Vault::new(&[1; 16], &[2; 32]).unwrap();
+    for case in ["external", "inline", "concurrent", "invalid", "removal"] {
+        let dir = tempfile::tempdir()?;
+        let mut j = Journal::open(dir.path(), vault())?;
+        let mut initial = Batch::default();
+        let content = format!(r#"{{"fileType":"notebook","pages":["{owner}"]}}"#);
+        initial
+            .put("document".into(), None, Some(doc.as_bytes().to_vec()))
+            .unwrap();
+        initial
+            .put("content".into(), None, Some(content.into_bytes()))
+            .unwrap();
+        initial.put(ink.clone(), None, Some(page(0).data)).unwrap();
+        let root = j.publish("edit", initial)?;
+
+        let mut png = photo_png();
+        if case != "inline" {
+            // A valid tEXt chunk pushes this image past the inline threshold.
+            let end = png.split_off(png.len() - 12);
+            png.extend(32768u32.to_be_bytes());
+            png.extend(b"tEXtCaption\0");
+            png.extend([b'x'; 32768 - 8]);
+            png.extend(0xe0e0c3c1u32.to_be_bytes());
+            png.extend(end);
+            if case == "invalid" {
+                png[0] ^= 1;
+            }
+        }
+        let mut upload = Batch::default();
+        upload
+            .put(photo_key.clone(), None, Some(png.clone()))
+            .unwrap();
+        let asset = j
+            .log()
+            .prepare(WriteContext::new(&[3; 32], 1, (0, 0), 1, 0), "edit", upload)
+            .unwrap();
+        j.receive(&asset.save, &asset.objects)?;
+        // The marker can arrive after a checkpoint has already folded the
+        // upload. Its signed origin is then only in the original saves.
+        let (before, bodies) = j.log().checkpoint(&[4; 32], 0).unwrap();
+        let mut from_upload = Log::new(vault());
+        from_upload.resume(&before.id, &bodies).unwrap();
+        assert!(!from_upload.needs_originals().unwrap());
+        let previous = j.ids().count();
+        let observed = if case == "concurrent" {
+            &root
+        } else {
+            &asset.save.commitment
+        };
+        j.attach(&writer, Provenance::Editor, Some(observed))?;
+        j.capture(&writer, [Ok((key.clone(), marker.clone()))], || Ok(()))?;
+        for id in j.ids().skip(previous) {
+            let save = j.save(id)?;
+            let objects = save
+                .objects
+                .iter()
+                .map(|id| Ok((id.clone(), j.object(id)?)))
+                .collect::<std::io::Result<_>>()?;
+            from_upload.receive(&save, &objects).unwrap();
+        }
+        assert!(from_upload.needs_originals().unwrap(), "{case}");
+        assert!(!j.log().needs_originals().unwrap());
+        if matches!(case, "invalid" | "concurrent") {
+            assert!(j.pending_keys().contains(&key), "{case}");
+            continue;
+        }
+        j.confirm(&j.inventory())?;
+        assert!(j.pending_keys().is_empty());
+        let delivery = j.delivery(&writer, false)?.unwrap();
+        assert!(delivery.keys.is_empty());
+        j.stage_delivery(&delivery)?;
+        j.finish_delivery(&delivery, || Ok(()))?;
+        drop(j);
+        let mut j = Journal::open(dir.path(), vault())?;
+        assert!(j.pending_keys().is_empty());
+        assert!(j.matches_entry("", &key, &marker));
+        assert!(j.matches_entry("", &photo_key, &png));
+        let (cp, objects) = j.log().checkpoint(&[4; 32], 0).unwrap();
+        let mut resumed = Log::new(vault());
+        resumed.resume(&cp.id, &objects).unwrap();
+        assert!(resumed.pending().is_empty());
+        assert_eq!(resumed.state_hash(), j.log().state_hash());
+        let mut next = Batch::default();
+        if case == "external" {
+            next.put(ink.clone(), j.read("", &ink)?, Some(photo()))
+                .unwrap();
+        } else if case == "removal" {
+            next.put(photo_key.clone(), Some(png.clone()), None)
+                .unwrap();
+        } else {
+            next.put(
+                photo_key.clone(),
+                Some(png.clone()),
+                Some(include_bytes!("../../../../../fixtures/test-photo.png").to_vec()),
+            )
+            .unwrap();
+        }
+        j.publish("edit", next)?;
+        if case == "external" {
+            assert_eq!(
+                crate::ink::images(&j.read("", &ink)?.unwrap()).unwrap(),
+                ["de000000-0000-4000-a000-000000000001.png"]
+            );
+        }
+        assert!(j.pending_keys().contains(&key));
+        assert!(j.matches_entry(&asset.save.commitment, &photo_key, &png));
+    }
+    Ok(())
 }
 
 #[test]

@@ -14,25 +14,7 @@ const PAGE: &str = "11111111-1111-4111-a111-111111111111/22222222-2222-4222-a222
 const META: &str = "11111111-1111-4111-a111-111111111111.metadata";
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-const CURRENT_STOCK: &str = r#"
-  <interface name="no.remarkable.sync.Synchronizer">
-    <method name="execute"><arg type="(asasasb)"/></method>
-    <method name="releaseEntryLock"><arg type="(ay)"/></method>
-    <method name="authTokenChanged"><arg type="(bay(is))"/></method>
-    <method name="networkAvailabilityChanged"><arg type="b"/></method>
-    <method name="setProtocolFlag"><arg type="u"/></method>
-    <method name="setAvailableDiskSpace"><arg type="x"/></method>
-    <method name="requestAbortAndCleanup"/>
-    <signal name="documentFinished"><arg type="(ay)"/><arg type="a(ay)"/><arg type="a(ay)"/></signal>
-    <signal name="syncStatusChanged"><arg type="(i)"/><arg type="s"/></signal>
-    <signal name="syncProgressChanged"><arg type="(iidiibi)"/></signal>
-    <signal name="documentProgress"><arg type="(ay)"/><arg type="d"/><arg type="(i)"/></signal>
-    <signal name="pathsDeleted"><arg type="a(ay)"/></signal>
-    <signal name="inactiveEntriesChanged"><arg type="a(ay)" name="entries"/></signal>
-    <signal name="entryFailed"><arg type="(ay)"/></signal>
-    <signal name="updateRequired"/>
-    <signal name="requestTokenRefresh"/>
-  </interface>"#;
+const CURRENT_STOCK: &str = include_str!("../../tests/current.xml");
 const LEGACY_STOCK: &str = r#"
   <interface name="no.remarkable.sync.Synchronizer">
     <method name="execute"><arg type="s"/><arg type="(asasasb)"/></method>
@@ -233,7 +215,7 @@ fn assert_signature(xml: &str, kind: &str, member: &str, expected: &str) {
     assert_eq!(signature, expected, "{member}");
 }
 
-fn assert_document_finished(message: &zbus::Message, doc: &str, expected: &[&str]) {
+pub(crate) fn assert_document_finished(message: &zbus::Message, doc: &str, expected: &[&str]) {
     assert_eq!(
         message.header().member().unwrap().as_str(),
         "documentFinished"
@@ -261,15 +243,16 @@ pub(crate) struct ReloadProbe {
     _daemon: Child,
 }
 
+pub(crate) async fn on_private_bus(address: &str) -> Bus {
+    start_on(Builder::address(address).unwrap(), Profile::Current)
+        .await
+        .unwrap()
+}
+
 impl ReloadProbe {
     pub(crate) async fn start() -> Option<Self> {
         let (daemon, address) = private_bus().await?;
-        let bus = start_on(
-            Builder::address(address.as_str()).unwrap(),
-            Profile::Current,
-        )
-        .await
-        .unwrap();
+        let bus = on_private_bus(&address).await;
         let client = Builder::address(address.as_str())
             .unwrap()
             .build()

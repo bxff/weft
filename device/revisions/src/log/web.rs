@@ -488,7 +488,7 @@ impl ClientLog {
         self.0.prefix.is_some()
     }
     pub fn needs_originals(&self) -> R<bool> {
-        Ok(self.reduced() && !self.0.paper_scope(None)?.expand.is_empty())
+        self.0.needs_originals()
     }
     pub fn fork(&self, from: &str) -> R<EditSet> {
         self.0.fork(from).map(EditSet)

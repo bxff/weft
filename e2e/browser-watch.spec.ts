@@ -1,11 +1,13 @@
 import { expect, type Page } from '@playwright/test'
+import { flowSeeds } from '../scripts/flow-seeds'
+import { directoryId, notebookAppend } from './v3'
 import { button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
 test.use({ serviceWorkers: 'block', trace: 'off', video: 'off', screenshot: 'off' })
 
 type Probe = {
-    active: number, opened: number, aborted: number, pulls: number, changed: number, unsafe: boolean,
-    hold: boolean, held: boolean, last: number, mock: 'none' | 'wire' | 'deny',
+    active: number, opened: number, aborted: number, pulls: number, changed: number, writes: number, notebookChanges: number, unsafe: boolean,
+    hold: false | 'inventory' | 'append', held: boolean, last: number, mock: 'none' | 'wire' | 'deny',
     send?: (wire: string) => void, release?: () => void
 }
 declare global { interface Window { weftWatch: Probe } }
@@ -15,19 +17,21 @@ declare global { interface Window { weftWatch: Probe } }
 async function observe(page: Page, mock: Probe['mock'] = 'none') {
     await page.addInitScript(mock => {
         const probe: Probe = window.weftWatch = {
-            active: 0, opened: 0, aborted: 0, pulls: 0, changed: 0, unsafe: false,
+            active: 0, opened: 0, aborted: 0, pulls: 0, changed: 0, writes: 0, notebookChanges: 0, unsafe: false,
             hold: false, held: false, last: Date.now(), mock,
         }
         const fetch = window.fetch.bind(window)
         window.fetch = (async (input, init) => {
             const url = new URL(input instanceof Request ? input.url : input, location.href)
-            const match = /^\/api\/encrypted\/v3\/([a-f0-9]{32})\/(events|inventory)$/.exec(url.pathname)
+            const match = /^\/api\/encrypted\/v3\/([a-f0-9]{32})\/(events|inventory|append)$/.exec(url.pathname)
             if (!match) return fetch(input, init)
-            if (match[2] === 'inventory') {
-                probe.last = Date.now()
-                probe.pulls++
+            if (match[2] !== 'events') {
+                if (match[2] === 'inventory') {
+                    probe.last = Date.now()
+                    probe.pulls++
+                }
                 const response = await fetch(input, init)
-                if (probe.hold && match[1] !== location.hash.slice(1).split('/')[0]) {
+                if (response.ok && probe.hold === match[2] && match[1] !== location.hash.slice(1).split('/')[0]) {
                     probe.hold = false
                     probe.held = true
                     await new Promise<void>(resolve => probe.release = resolve)
@@ -51,7 +55,10 @@ async function observe(page: Page, mock: Probe['mock'] = 'none') {
             const decoder = new TextDecoder()
             const body = response.body.pipeThrough(new TransformStream({
                 transform(chunk, output) {
-                    if (decoder.decode(chunk, { stream: true }).includes('changed')) probe.changed++
+                    if (decoder.decode(chunk, { stream: true }).includes('changed')) {
+                        probe.changed++
+                        if (match[1] !== location.hash.slice(1).split('/')[0]) probe.notebookChanges++
+                    }
                     output.enqueue(chunk)
                 },
             }))
@@ -60,7 +67,7 @@ async function observe(page: Page, mock: Probe['mock'] = 'none') {
     }, mock)
 }
 
-const count = (page: Page, name: keyof Pick<Probe, 'active' | 'opened' | 'aborted' | 'pulls' | 'changed'>) =>
+const count = (page: Page, name: keyof Pick<Probe, 'active' | 'opened' | 'aborted' | 'pulls' | 'changed' | 'writes' | 'notebookChanges'>) =>
     page.evaluate(name => window.weftWatch[name], name)
 
 async function feeds(page: Page, total: number) {
@@ -79,15 +86,20 @@ async function show(page: Page, visible: boolean) {
     }, visible)
 }
 
-async function label(page: Page, text: string) {
+async function writeLabel(page: Page, text: string, y: number) {
     await button(page, 'Text — T').click()
     const box = (await canvas(page).boundingBox())!
-    await page.mouse.click(box.x + box.width / 2, box.y + 260)
+    await page.mouse.click(box.x + box.width / 2, box.y + y)
     const shape = page.locator('.tl-shape[data-shape-type=text]')
     await expect(shape.locator('[contenteditable=true]')).toBeFocused()
     await page.keyboard.type(text)
     await canvas(page).click({ position: { x: 210, y: 340 } })
-    await expect(shape).toHaveText(text)
+    await expect(shape.filter({ hasText: text })).toHaveText(text)
+}
+
+async function label(page: Page, text: string) {
+    await writeLabel(page, text, 260)
+    await expect(page.locator('.tl-shape[data-shape-type=text]')).toHaveText(text)
     await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
 }
 
@@ -161,7 +173,7 @@ test('a second profile wakes the editor while an older verified read is stalled'
         await quiet(page)
         const before = await count(page, 'changed')
         await page.evaluate(() => {
-            window.weftWatch.hold = true
+            window.weftWatch.hold = 'inventory'
             window.dispatchEvent(new Event('focus'))
         })
         await expect.poll(() => page.evaluate(() => window.weftWatch.held)).toBe(true)
@@ -314,3 +326,102 @@ test('many visible books leave room for user requests and take over released soc
     await expect.poll(() => count(tabs[3]!, 'active'), { timeout: 12_000 }).toBe(1)
     await feeds(page, 1)
 })
+
+for (const seed of flowSeeds(2)) test(`tab handoff seed ${seed} keeps edits across a delayed receipt and live reconnect`,
+    async ({ page, context, browser }) => {
+        // The low bits choose who disappears, when the network returns and
+        // whether the response races reconnection. Vary the offline suffix
+        // and placement independently, without relying on sleep durations.
+        const loseSender = !!(seed & 1)
+        const reconnectFirst = !!(seed & 2)
+        const late = !!(seed & 4)
+        const local = 2 + (((seed >>> 3) + (loseSender ? 0 : 1)) % 3)
+        const labels = Array.from({ length: local + 1 }, (_, i) => 'Note ' + (i + 1))
+        const y = (i: number) => 165 + (((seed >>> 5) + i) % labels.length) * 84
+        const check = async (tab: Page, n: number) => {
+            const shapes = tab.locator('.tl-shape[data-shape-type=text]')
+            await expect(shapes).toHaveCount(n, { timeout: 12_000 })
+            for (const text of labels.slice(0, n)) await expect(shapes.filter({ hasText: text })).toHaveText(text)
+        }
+
+        await observe(page)
+        const code = await createLibrary(page)
+        await createItem(page, 'Handoff')
+        await openNotebook(page, 'Handoff')
+        await feeds(page, 2)
+        const directory = directoryId(page)
+        const writers = new Set<string>(), saves = new Set<number>(), commitments = new Set<string>()
+        context.on('response', response => {
+            if (!response.ok() || !notebookAppend(response.request(), directory)) return
+            for (const save of response.request().postDataJSON().saves) {
+                writers.add(save.writer)
+                saves.add(save.seq)
+                commitments.add(save.commitment)
+            }
+        })
+
+        // Only delay the successful reply. The relay has the first edit
+        // before the original tab receives its acknowledgement.
+        await page.evaluate(() => { window.weftWatch.hold = 'append' })
+        await writeLabel(page, labels[0]!, y(0))
+        await expect.poll(() => page.evaluate(() => window.weftWatch.held)).toBe(true)
+        const prefix = saves.size
+        expect(prefix).toBeGreaterThan(0)
+        const peer = await context.newPage()
+        await observe(peer)
+        await peer.goto('/library')
+        await openNotebook(peer, 'Handoff')
+        await check(peer, 1)
+        await context.setOffline(true)
+        await feeds(page, 0)
+        await feeds(peer, 0)
+        // Each label needs its own committed outbox entry before we can
+        // terminate this tab. A stale previous status must never count.
+        await peer.evaluate(() => {
+            const add = IDBObjectStore.prototype.add
+            const directory = 'v3/send/' + location.hash.slice(1).split('/')[0] + '/'
+            IDBObjectStore.prototype.add = function (value, key) {
+                if (typeof key === 'string' && key.startsWith('v3/send/') && !key.startsWith(directory))
+                    this.transaction.addEventListener('complete', () => window.weftWatch.writes++)
+                return add.call(this, value, key)
+            }
+        })
+        for (let i = 1; i < local; i++) {
+            const prior = await count(peer, 'writes')
+            await writeLabel(peer, labels[i]!, y(i))
+            await expect(peer.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+            expect(await count(peer, 'writes')).toBeGreaterThan(prior)
+        }
+
+        const [lost, survivor] = loseSender ? [page, peer] : [peer, page]
+        const release = () => page.evaluate(() => window.weftWatch.release!())
+        if (!loseSender && !late) await release()
+        if (!reconnectFirst) await lost.close()
+        await context.setOffline(false)
+        if (reconnectFirst) {
+            await expect.poll(async () => await count(page, 'active') + await count(peer, 'active')).toBe(2)
+            await lost.close()
+        }
+        await survivor.bringToFront()
+        await feeds(survivor, 2)
+        if (!loseSender && late) await release()
+        await check(survivor, local)
+        await expect.poll(() => saves.size, { timeout: 12_000 }).toBeGreaterThan(prefix)
+        expect(writers.size).toBe(1)
+        expect(commitments.size).toBe(saves.size)
+
+        // A separate profile has no local journal to mask a missing upload.
+        const reader = await browser.newPage()
+        try {
+            await login(reader)
+            await unlock(reader, code)
+            await openNotebook(reader, 'Handoff')
+            await check(reader, local)
+            const before = await count(survivor, 'notebookChanges')
+            await writeLabel(reader, labels[local]!, y(local))
+            await expect.poll(() => count(survivor, 'notebookChanges'), { timeout: 8000 }).toBeGreaterThan(before)
+            await check(survivor, labels.length)
+        } finally { await reader.close() }
+        await survivor.reload()
+        await check(survivor, labels.length)
+    })

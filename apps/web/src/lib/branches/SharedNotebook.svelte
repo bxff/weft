@@ -42,6 +42,7 @@
     let copiesEpoch = 0
     let ready = $state(false)
     let status = $state('')
+    let pendingShapes = $state(false)
     let warning = $state('')
     let displayed = ''
     let timer: ReturnType<typeof setTimeout>
@@ -112,6 +113,7 @@
                 status = 'Saved in this browser.'
                 schedule(500)
             }
+            view.pendingShapes = pending => { if (!active.aborted) pendingShapes = pending }
             view.status = update => {
                 if (active.aborted) return
                 status = update === 'saving' ? 'Saving…' : update === 'saved' ? 'Saved in this browser.'
@@ -127,6 +129,7 @@
         priorText = []
         warning = ''
         ready = false
+        pendingShapes = false
         canvas = view
         clearTimeout(opening)
         opening = setTimeout(() => failed('open'), 30_000)
@@ -281,7 +284,7 @@
                     onclick={() => downloadText(priorText.map(copy => copy.text).join('\n\n'))}>Download unsaved text (.txt)</button>
                 <button class="wf-link mx-2" disabled={busy || !ready} onclick={forgetText}>Delete local copy</button>
             {/if}
-            {status} {warning}
+            {pendingShapes && (status === 'Saved in this browser.' || status === 'Synced.') ? 'Saving…' : status} {warning}
         </span>
     </header>
     {#if canvas}

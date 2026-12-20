@@ -1,7 +1,8 @@
+import { flowSeeds } from '../../scripts/flow-seeds'
 import { nativePage, widthPage } from '../../packages/rm-format/test/column-fixtures'
 import { beforeAll, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import init, { Blobs, ClientLog, EditSet, merge_scene, Vault } from '../target/revisions/weft_revisions.js'
+import init, { Blobs, ClientLog, EditSet, guest_ink, merge_scene, new_catalogue, Vault } from '../target/revisions/weft_revisions.js'
 import {
     createRootText, crdtId, deleteText, insertFormatCode, insertText, linearizeRootText, lww, Pen, PenColor, RmDocument, rootTextCharPositions,
     setParagraphStyle, ParagraphStyle, uuidToBytesLE, type Line, type SceneLineItemBlock,
@@ -59,6 +60,132 @@ test('signed replay and checkpoint resume preserve every byte of untouched table
         expect(log.compare(report)).toBe('equal')
         for (const { name, key, hash } of pages)
             expect(Bun.SHA256.hash(log.read(pin, key, objects)!, 'hex'), name).toBe(hash)
+    }
+})
+
+// Use the native log for the entire branch lifetime. The checkpoint and
+// the shuffled replay each receive the same signed saves as the live Main.
+for (const seed of flowSeeds(6)) test(`branch edits converge after repeated publication and checkpoint replay, seed ${seed}`, () => {
+    let state = Math.imul(seed, 0x9e3779b1), writer = 0
+    const random = (limit: number) => {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+        return Math.floor(state / 2 ** 32 * limit)
+    }
+    const key = () => Bun.SHA256.hash(`branches/${seed}/${writer++}`, 'hex')
+    using vault = new Vault(uuidToBytesLE(owner), Vault.generate_key())
+    using fork = new Vault(uuidToBytesLE(relay), Vault.generate_key())
+    using main = new ClientLog(vault)
+    using draft = new ClientLog(fork)
+    using audience = new Vault(uuidToBytesLE(tablet), Vault.generate_key())
+    using shared = new ClientLog(audience)
+    const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
+    const [, content] = JSON.parse(new TextDecoder().decode(new_catalogue(encode({
+        name: 'Notebook', parent: '', createdTime: 1, orientation: 'portrait', pages: [{ id: owner }],
+    }))))
+    using blobs = new Blobs()
+    const history: string[] = []
+    const sign = (log: ClientLog, batch: EditSet, kind: string) => {
+        const reservation = { seed: key(), seq: 1, previous: [0, 0], now: 1 + random(40), generation: 0, kind }
+        const outgoing = log.prepare(JSON.stringify(reservation), batch, '')
+        const save = outgoing.save()
+        using data = outgoing.blobs()
+        for (const id of data.ids()) blobs.add(id, data.take(id))
+        return save
+    }
+    const apply = (log: ClientLog, save: string) => {
+        expect(log.receive(save, blobs)).toBeTrue()
+        if (log === main) history.push(save)
+    }
+    const expected = new Set<number>()
+    const draw = (log: ClientLog, authorUuid: string, erase = false) => {
+        const before = log.read('', inkKey, blobs)
+        const doc = before ? RmDocument.parse(before) : RmDocument.empty(owner)
+        if (erase) {
+            const lines = live(doc)
+            const mark = lines[random(lines.length)]!
+            expected.delete(mark.line!.points[0]!.x)
+            doc.tombstone(mark.itemId)
+        }
+        const x = 20 * writer + random(19)
+        expected.add(x)
+        doc.appendLine(line(x), { authorUuid })
+        const batch = new EditSet()
+        if (!before) batch.put('content', undefined, encode(content))
+        batch.put(inkKey, before, doc.serialize())
+        return sign(log, batch, 'edit')
+    }
+    const visible = (log: ClientLog) => {
+        expect(log.held()).toBeFalse()
+        expect(log.pending()).toEqual([])
+        const doc = RmDocument.parse(log.read('', inkKey, blobs)!)
+        const xs = [...doc.tree().walk()].flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : [])
+        expect(xs.toSorted((a, b) => a - b)).toEqual([...expected].sort((a, b) => a - b))
+        return xs
+    }
+    apply(main, draw(main, owner))
+    apply(main, draw(main, owner))
+    const checkpoint = main.checkpoint(key(), 0), id = JSON.parse(checkpoint.info()).id
+    using parts = checkpoint.blobs()
+    using resumed = new ClientLog(vault)
+    resumed.resume(id, parts)
+    expect(resumed.reduced()).toBeTrue()
+    const cut = history.length
+    expect(resumed.state_hash()).toBe(main.state_hash())
+    apply(draft, sign(draft, main.fork(''), 'branch'))
+    draft.link(main)
+    const transfer = (to: ClientLog, from: ClientLog) => {
+        const batch = new EditSet()
+        to.include(batch, from, '', from === shared, blobs)
+        expect(batch.is_empty()).toBeFalse()
+        apply(to, sign(to, batch, from === shared ? 'guest' : to === main ? 'merge' : 'update'))
+        using repeated = new EditSet()
+        to.include(repeated, from, '', from === shared, blobs)
+        expect(repeated.is_empty()).toBeTrue()
+    }
+    const project = () => {
+        const batch = new EditSet()
+        batch.put('content', shared.read('', 'content', blobs), encode(content))
+        batch.put(inkKey, shared.read('', inkKey, blobs), guest_ink(draft.read('', inkKey, blobs)!))
+        if (batch.is_empty() && draft.current_projection(shared)) { batch.free(); return }
+        draft.projection(batch)
+        apply(shared, sign(shared, batch, 'project'))
+    }
+    const rounds = 1 + random(3)
+    for (let i = 0; i < rounds; i++) {
+        // Neither writer has seen the other save. Both may edit around
+        // the same tombstone while the branch adds an independent line.
+        const pair = [draw(main, owner, !!random(2)), draw(main, tablet)]
+        if (random(2)) pair.reverse()
+        apply(draft, draw(draft, relay, !!random(2)))
+        for (const save of pair) apply(main, save)
+        const [first, second] = random(2) ? [draft, main] as const : [main, draft] as const
+        transfer(first, second)
+        transfer(second, first)
+        expect(visible(draft)).toEqual(visible(main))
+        project()
+        const count = shared.count()
+        project()
+        expect(shared.count()).toBe(count)
+        expect(visible(shared)).toEqual(visible(draft))
+        apply(shared, draw(shared, 'd0000000-0000-4000-a000-000000000004'))
+        expect(draft.guest_edits(shared, '')).toHaveLength(1)
+        transfer(draft, shared)
+        expect(draft.guest_edits(shared, '')).toEqual([])
+        transfer(main, draft)
+        expect(visible(shared)).toEqual(visible(main))
+    }
+    using cold = new ClientLog(vault)
+    for (const log of [cold, resumed]) {
+        const saves = history.slice(log === cold ? 0 : cut)
+        while (saves.length) {
+            const [save] = saves.splice(random(saves.length), 1)
+            expect(log.receive(save!, blobs)).toBeTrue()
+            expect(log.receive(save!, blobs)).toBeFalse()
+        }
+        expect(log.count()).toBe(history.length)
+        expect(log.tag()).toBe(main.tag())
+        expect(log.state_hash()).toBe(main.state_hash())
+        expect(visible(log)).toEqual(visible(main))
     }
 })
 

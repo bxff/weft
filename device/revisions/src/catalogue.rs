@@ -185,6 +185,37 @@ pub fn local_metadata(key: &str, bytes: &[u8], doc: &str, has_epub: bool) -> boo
         && header[5..] == Sha256::digest(payload)[..]
 }
 
+// A native photo marker is evidence about one page, never a deletion
+// request. The caller must still prove its owner and the absence of a photo.
+pub(crate) fn photo_marker<'a>(
+    key: &str,
+    bytes: &'a [u8],
+    doc: &str,
+) -> Option<(&'a str, &'a str)> {
+    use sha2::{Digest, Sha256};
+    const LEN: usize = 3 * 36 + 2 + ".png.tombstone".len();
+    let (header, path) = bytes.split_first_chunk::<37>()?;
+    if header[0] != 1
+        || path.len() != LEN
+        || header[1..5] != (LEN as u32).to_le_bytes()
+        || header[5..] != Sha256::digest([])[..]
+        || key.strip_prefix("native/")? != crate::Vault::id(path)
+    {
+        return None;
+    }
+    let (owner, tail) = std::str::from_utf8(path).ok()?.split_once('/')?;
+    let (page, name) = tail.strip_suffix(".tombstone")?.split_once('/')?;
+    (owner == doc && uuid(owner) && uuid(page) && uuid(name.strip_suffix(".png")?))
+        .then_some((page, name))
+}
+
+pub(crate) fn unreferenced_photo(page: &str, name: &str, content: &[u8], scene: &[u8]) -> bool {
+    document_pages(content).is_ok_and(|pages| pages.iter().any(|p| p == page))
+        && crate::ink::framed(scene)
+        && crate::ink::images(scene)
+            .is_some_and(|images| images.iter().all(|image| !image.eq_ignore_ascii_case(name)))
+}
+
 pub(crate) fn local_markers<'a>(
     key: &str,
     doc: &str,
@@ -2644,6 +2675,44 @@ fn tied_additions_preserve_order_for_three_writers() {
             );
             assert_eq!(document_pages(&all).unwrap(), expected);
         }
+    }
+}
+
+#[test]
+fn photo_marker_requires_the_exact_native_envelope() {
+    use sha2::{Digest, Sha256};
+    let doc = "11111111-1111-4111-8111-111111111111";
+    let page = "22222222-2222-4222-8222-222222222222";
+    let name = "33333333-3333-4333-8333-333333333333.png";
+    let path = format!("{doc}/{page}/{name}.tombstone");
+    let make = |path: &str| {
+        let mut value = vec![1];
+        value.extend((path.len() as u32).to_le_bytes());
+        value.extend(Sha256::digest([]));
+        value.extend(path.as_bytes());
+        (
+            format!("native/{}", crate::Vault::id(path.as_bytes())),
+            value,
+        )
+    };
+    let (key, mut value) = make(&path);
+    assert_eq!(photo_marker(&key, &value, doc), Some((page, name)));
+    assert_eq!(photo_marker(&key, &value, page), None);
+    assert_eq!(photo_marker("native/wrong", &value, doc), None);
+    for offset in [0, 1, 5, 37, 74, value.len() - 1] {
+        value[offset] ^= 1;
+        assert_eq!(photo_marker(&key, &value, doc), None);
+        value[offset] ^= 1;
+    }
+    for path in [
+        path.replace("2", "g"),
+        path.replace("3", "_"),
+        path.replace(".png", ".jpg"),
+        path.replace(".tombstone", ".Tombstone"),
+        path.replace('/', "/../"),
+    ] {
+        let (key, value) = make(&path);
+        assert_eq!(photo_marker(&key, &value, doc), None);
     }
 }
 

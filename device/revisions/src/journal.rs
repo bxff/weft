@@ -659,6 +659,18 @@ impl Journal {
             .pending_keys
             .get_or_init(|| {
                 let mut pending = self.log.pending().into_iter().collect::<BTreeSet<_>>();
+                // Verify the actual PNG, including externally stored chunks,
+                // once per signed selection. It stays in the original history.
+                for (marker, asset) in self.log.retained_photos() {
+                    let valid = asset.split_once('/').is_some_and(|(_, name)| {
+                        self.read("", asset).is_ok_and(|data| {
+                            data.is_some_and(|b| crate::catalogue::valid_image(name, &b))
+                        })
+                    });
+                    if !valid {
+                        pending.insert(marker.clone());
+                    }
+                }
                 let active = self.log.keys("").unwrap_or_default();
                 let mut pages = self.checked_pages.borrow_mut();
                 for p in active
@@ -690,11 +702,37 @@ impl Journal {
                     && !self
                         .local_metadata_keys(&copy.view.id)
                         .is_ok_and(|keys| keys.contains(key))
+                    && !self.observed_photo_marker(&copy.view, key).unwrap_or(false)
             }) {
                 keys.insert(key.into());
             }
         }
         keys
+    }
+
+    // A captured marker may still be pinned to the tablet's copy. It must
+    // be byte-for-byte the signed marker and safe for that exact copy too.
+    fn observed_photo_marker(&self, view: &View, key: &str) -> io::Result<bool> {
+        let read = |k| self.read(&view.id, k)?.ok_or_else(invalid);
+        let doc = read("document")?;
+        let raw = read(key)?;
+        let Some((page, name)) = crate::catalogue::photo_marker(
+            key,
+            &raw,
+            std::str::from_utf8(&doc).map_err(|_| invalid())?,
+        ) else {
+            return Ok(false);
+        };
+        let asset = format!("{page}/{name}");
+        let ink = format!("{page}/ink");
+        let keys = self.keys(&view.id);
+        Ok(self.verify_entry("", key, &raw)?
+            && self.log.same_lifetime(&ink, &view.basis.have)
+            && !keys.iter().any(|&k| k != asset && k.eq_ignore_ascii_case(&asset))
+            // A signed selection contains at most the single verified upload.
+            // Compare bytes only where the physical copy overrides that history.
+            && (!view.files.contains_key(&asset) || !keys.contains(asset.as_str()) || self.verify_entry("", &asset, &read(&asset)?)?)
+            && crate::catalogue::unreferenced_photo(page, name, &read("content")?, &read(&ink)?))
     }
 
     pub fn has_pin_packets(&self, pins: &crate::Pins) -> bool {

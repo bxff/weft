@@ -246,6 +246,21 @@ impl Journal {
         Ok(())
     }
 
+    /// Recheck the current log while withdrawing the pending install. The relay
+    /// can publish another save during the tablet's asynchronous index checks.
+    pub fn cancel_continued_ink(
+        &mut self,
+        d: &Delivery,
+        key: &str,
+        after: &[u8],
+    ) -> io::Result<()> {
+        self.require_agreement()?;
+        if self.continued_ink(d, key, after)? {
+            return Err(stale());
+        }
+        self.cancel_delivery(d)
+    }
+
     pub fn cancel_delivery(&mut self, d: &Delivery) -> io::Result<()> {
         self.verify_delivery(d)?;
         if d.committed {
@@ -335,7 +350,10 @@ impl Journal {
                 if shapes.is_some() || self.read(&d.parent, &overlay)?.is_some() {
                     return Err(invalid());
                 }
-                ink::extended_parent(prior, &installed, after).ok_or_else(invalid)?;
+                if ink::extended_parent(prior, &installed, after).is_none() {
+                    self.coalesced_parent(d, key, prior, &installed, after)
+                        .ok_or_else(invalid)?;
+                }
                 return Ok(false);
             }
         }
@@ -343,6 +361,85 @@ impl Journal {
             crate::overlay::reconcile_overlay(&installed, after, &shapes).ok_or_else(invalid)?;
         }
         Ok(true)
+    }
+
+    // A local observation can be ahead of the copy's installed basis.
+    // Cancel only when normal capture on that exact observation preserves
+    // the complete coalesced save both at its own pin and on Main.
+    fn coalesced_parent(
+        &self,
+        d: &Delivery,
+        key: &str,
+        prior: &[u8],
+        installed: &[u8],
+        after: &[u8],
+    ) -> Option<()> {
+        let copy = self.state.copies.get(&d.writer)?;
+        let latest = copy.latest.as_deref()?;
+        if prior == installed
+            || !self.fully_confirmed()
+            || self.log.kind(latest) != Some("tablet")
+            || !self.log.changed(latest).ok()?.iter().any(|k| k == key)
+            || copy.provenance != Provenance::Editor
+            || copy.view != d.previous
+            || copy.view.id != d.parent
+            || d.parent != observation(&d.writer, latest)
+            || !matches!(copy.view.files.get(key), Some(Value::Exact(_)))
+            || !d.held.is_empty()
+            || d.keys != [key]
+            || self.state.receipt.as_ref() != Some(&d.selection)
+            || d.selection.tag != d.source
+            || !self.stale_keys(&d.writer).is_empty()
+            || !self.log.same_lifetime(key, &copy.view.basis.have)
+            || self.included(latest, &copy.view.basis.have)
+        {
+            return None;
+        }
+        let observed = self.log.selection(latest).ok()?;
+        let signed = self.log.archived_ink(latest, key).ok()?;
+        if observed != d.selection.have
+            || !self.log.same_lifetime(key, &observed)
+            || signed.page() != installed
+            || self
+                .read(latest, &format!("{}/overlay", page(key)))
+                .ok()?
+                .is_some()
+        {
+            return None;
+        }
+        let expected = signed.coalesced_parent(prior, after)?;
+        self.preview_pen_capture(key, prior, after, &observed, &expected, &expected)
+            .ok()
+    }
+
+    fn preview_pen_capture(
+        &self,
+        key: &str,
+        before: &[u8],
+        after: &[u8],
+        observed: &[Have],
+        saved: &ink::NativeCheckpoint,
+        merged: &ink::NativeCheckpoint,
+    ) -> io::Result<()> {
+        // Exercise the same projection used by capture. A historical
+        // binding can retire a pen even when today's overlay omits it.
+        let mut batch = Batch::default();
+        batch
+            .put(key.into(), Some(before.to_vec()), Some(after.to_vec()))
+            .map_err(io::Error::other)?;
+        let edit = self.prepare_at("tablet", batch, observed)?;
+        let mut preview = self.log.clone();
+        preview
+            .receive(&edit.save, &edit.objects)
+            .map_err(io::Error::other)?;
+        let id = &edit.save.commitment;
+        if preview.changed(id).map_err(io::Error::other)? != [key]
+            || preview.archived_ink(id, key).map_err(io::Error::other)? != *saved
+            || preview.archived_ink("", key).map_err(io::Error::other)? != *merged
+        {
+            return Err(invalid());
+        }
+        Ok(())
     }
 
     fn verify_continuation(&self, d: &Delivery, key: &str) -> io::Result<()> {
@@ -412,24 +509,14 @@ impl Journal {
                 }
             }
         }
-        // Exercise the same projection used by capture. A historical
-        // binding can retire a pen even when today's overlay omits it.
-        let mut batch = Batch::default();
-        batch
-            .put(key.into(), Some(bytes.clone()), Some(after.to_vec()))
-            .map_err(io::Error::other)?;
-        let edit = self.prepare_at("tablet", batch, &d.selection.have)?;
-        let mut preview = self.log.clone();
-        preview
-            .receive(&edit.save, &edit.objects)
-            .map_err(io::Error::other)?;
-        let id = &edit.save.commitment;
-        if preview.changed(id).map_err(io::Error::other)? != [key]
-            || preview.archived_ink(id, key).map_err(io::Error::other)? != tail.saved
-            || preview.archived_ink("", key).map_err(io::Error::other)? != tail.merged
-        {
-            return Err(invalid());
-        }
+        self.preview_pen_capture(
+            key,
+            &bytes,
+            after,
+            &d.selection.have,
+            &tail.saved,
+            &tail.merged,
+        )?;
         Ok(OriginalInk {
             delivery: d.clone(),
             key: key.into(),

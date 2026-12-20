@@ -1,0 +1,60 @@
+# Where a save can get stuck
+
+A browser label once reached the relay with every stroke intact. The tablet had newer handwriting, but its `.tree` file still named an older version of the page. The installer wouldn't replace a page it couldn't account for. Replaying the page merge a million times would have missed the failure. The first test ended before the installer ran.
+
+Follow the same save through four checks.
+
+1. **Saved locally.** Close the writing tab. A second tab must be able to find the edit in IndexedDB.
+2. **Received.** Start a client with no browser cache. Verify the signed ranges it can actually read from the relay. A missing acknowledgement can cause a retry. It can't create a second save.
+3. **Installed.** Read the page from disk. Compare its SHA-256 digest with the entry in the tablet's index, then check the reload signal for that document. A crash between any two of these steps must be recoverable.
+4. **Still editable.** Add a pen stroke on the tablet. Reopen the notebook on both browsers. Check the pen and the original label. Counting shapes alone misses a label that has turned into loose ink.
+
+The [round trip](../e2e/tablet-delivery.e2e.ts) runs Chromium, a disposable PostgreSQL relay and the release companion on the same machine. It puts an unrelated digest in the index first. That must hold the update without a reload. Once the index identifies a verified earlier page, the same delivery must finish. A private D-Bus listener counts reloads. Seeing the signal proves what Weft sent. Checking what appeared on an e-ink display needs a tablet.
+
+## Regression cases
+
+| Failure | What the test changes | What must remain true |
+| --- | --- | --- |
+| [Interrupted import](../device/revisions/import-flow.test.ts) | Pause at 8, 22 or 49 notebooks, lose a batch acknowledgement, restart with a partially populated destination. | Resume from verified receipts. Compare every imported notebook after reopening. Grouping a long history keeps all signed receipts. |
+| [Gaps in the relay](../apps/cloud/test/packs.test.ts) | Interleave writers, omit a range, fill the gap, resend uploads and hit the storage limit. | A high sequence number cannot cover the hole. A retry costs no extra bytes. A rejected upload changes neither inventory nor usage. |
+| [Branch edits](../device/revisions/scene.test.ts) | Edit Main and a branch, bring in changes twice, publish, reopen from a checkpoint. | Both writers' contributions match an independent list of strokes. Repeating the publication leaves the same page. |
+| [Multiple tabs](../e2e/browser-watch.spec.ts) | Save offline, close the editing tab, lose a response, reconnect and open another profile. | Count committed outbox writes, check unique save positions, then read the edits from the new profile. |
+| [Part of a label is erased](../e2e/editor-bindings.spec.ts) | Erase a suffix or an interior stroke and try rebuilding the text. | Compare surviving ink and the editable shape after reopening. A damaged interior can't silently become intact text. |
+| [Older index and newer ink](../device/rmsyncd/src/encrypted/worker/tests/installation.rs) | Change which file was last installed, the indexed ancestor, later pens and a rename. | Recognize a proven ancestor only. Keep new ink, reject an unrelated index and finish the receipt after reload. |
+| [Process dies during installation](../device/rmsyncd/src/encrypted/worker/tests/installation/crash.rs) | Exit the worker at a file boundary, add pen strokes and start a new worker. | Reopen the journal from disk. Compare ordered stroke payloads, layers and index. A second restart can't append the strokes again. |
+| [Reload fails](../device/rmsyncd/src/encrypted/worker/tests/installation.rs) | Disconnect the private bus after the files are written. Reconnect after restart. | Keep the outstanding delivery. Retry the reload for that page without rewriting the files. |
+| [An erase has two encodings](../device/revisions/src/ink/native/changes/restore/physical.rs) | Spell the same deleted range as one run or several. Add a pen with its default timestamp. | The earlier page and both views must account for the same drawing. A reused identity, detached layer, stale proof or changed placement must fail. |
+| [A deleted photo leaves a marker](../device/revisions/src/log.rs) | Vary the filename, marker bytes, page references and the last signed PNG. | Only a recognized empty marker with no live reference can be local metadata. A conflicting image stays visible as pending. |
+| [An immediate restart reports a busy journal](../device/revisions/src/journal/storage.rs) | Keep a duplicate directory handle alive as the last journal owner exits. | Keep the lock while any owner is active and release it when the last owner finishes. |
+| [A character is split](../device/revisions/src/ink/native/tests/checkpoints.rs) | An older edit puts another run between the two UTF-16 units of a character. | Retain the exact source. Don't assign a replacement character a guessed identity. |
+| [A bound arrow changes layers](../e2e/editor-bindings.spec.ts) | Reopen with another layer selected, move one box and reopen again. | Both endpoints stay attached. The browser and the downloaded page agree about the order of overlapping strokes. |
+| [Free rotation](../device/revisions/rotation-flow.test.ts) | Compare one millisecond before the cutoff and the cutoff itself. Lose an acknowledgement and expire a return proof. | A new open invalidates the old survey. An offline draft survives reopening and a fresh profile sees one copy of the edit. |
+
+Two checks came from reviewing the tests themselves. A checkpoint taken **before** the photo marker can hide proof of the earlier PNG. The browser must fetch the signed originals before classifying that marker. Adding an author to a page can also give an old timestamp a different meaning. Comparing the old stroke bytes alone misses this change.
+
+The round trip tries two new pen authors. If the author sorts last, the installed page already has the right bytes and one reload is enough. If it sorts first, Weft renumbers the page's author slots. In that case there must be one more reload, and the resulting bytes must match the fresh browser export and the tablet index.
+
+## Run the checks
+
+Start with the [SDK setup](../device/revisions/README.md#try-it-locally). Use disposable databases and browser profiles. For the browser tests, build the site with `bun run --cwd apps/web build` and install Chromium with `bunx playwright install chromium`. Put `dbus-daemon` and `dbus-monitor` on the path. Run from the repository root.
+
+```sh
+python3 -B scripts/history-batches.py "$HOME/.cache/weft/delivery" --release --seed 0 --count 360
+bun test --timeout 180000 device/revisions/import-flow.test.ts device/revisions/scene.test.ts
+bun test --timeout 180000 apps/cloud/test/packs.test.ts device/revisions/rotation-flow.test.ts
+bunx playwright test --config=playwright.delivery.config.ts --workers=1
+bunx playwright test e2e/browser-watch.spec.ts e2e/editor-bindings.spec.ts --workers=1
+```
+
+[History batches](history-batches.md) explains the seed ranges, resume file, shrinking and optional comparison against a separate reader. The other tests use short default runs in CI. To repeat one flow, set `WEFT_FLOW_SEED`. Set `WEFT_FLOW_CASES` to run up to 512 consecutive cases. Label tests use `WEFT_BINDING_SEED` and `WEFT_BINDING_CASES`.
+
+```sh
+WEFT_FLOW_SEED=8 bunx playwright test e2e/browser-watch.spec.ts --grep 'tab handoff seed' --workers=1
+WEFT_BINDING_SEED=320 bunx playwright test e2e/editor-bindings.spec.ts --grep 'binding history seed' --workers=1
+```
+
+## When a check fails
+
+Record the commit, build, seed and first step where the observations differ. Keep the original input private. Reduce it to the smallest public example that fails on the previous build. Run the example with the fix, then interrupt the retry and open the result again. A retry that clears a warning by dropping a stroke is a failure.
+
+A matching byte digest proves two files are identical. It can't tell you whether both were built incorrectly. Compare with the intended drawing, the editor's bindings and, when available, an independent native reader. A process exit tests a restart with the filesystem still running. It doesn't simulate power loss, firmware changes, display refresh or pen latency.
