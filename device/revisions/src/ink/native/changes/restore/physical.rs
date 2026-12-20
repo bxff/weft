@@ -924,7 +924,7 @@ impl NativeCheckpoint {
                             && a == last.0
                             && t >= tail.end()
                             && item.links.right == (a, t + 1)
-                            && t + 1 <= left.1
+                            && t < left.1
                             && new.items.get(&item.links.right)?.links.left == item.links.left
                             && pens == 0,
                     )?;

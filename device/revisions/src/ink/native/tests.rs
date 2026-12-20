@@ -922,6 +922,100 @@ fn same_author_may_replay_but_cannot_reuse_a_clock() {
 
 #[cfg(unix)]
 #[test]
+fn confirmed_opaque_ink_can_keep_recording_without_installing_it() -> std::io::Result<()> {
+    use crate::{Journal, Provenance, Vault};
+    let id = "22222222-2222-4222-8222-222222222222";
+    let key = format!("{id}/ink");
+    let overlay = format!("{id}/overlay");
+    let content = format!(r#"{{"fileType":"notebook","pages":["{id}"]}}"#);
+    let empty = br#"{"shapes":[]}"#;
+    let (scope, editor, stock) = ("01".repeat(16), "02".repeat(16), "03".repeat(16));
+    let scene = |held: bool, next: Option<Key>| {
+        let mut w = page(2);
+        stroke(&mut w, (1, 14), END, 0, false);
+        stroke(&mut w, (2, 15), END, 0, true);
+        if held {
+            // An older writer continued past the 48-bit native clock limit.
+            stroke(&mut w, (2, 1 << 48), (2, 15), 0, true);
+            stroke(&mut w, (2, (1 << 48) + 1), (2, 1 << 48), 0, true);
+        }
+        if let Some(id) = next {
+            stroke(&mut w, id, (1, 14), 1, false);
+        }
+        w.data
+    };
+    let original = scene(true, None);
+    assert!(crate::ink::framed(&original));
+    assert!(live_lines(&original).is_none());
+    let record = |j: &mut Journal, writer, bytes: &[u8]| {
+        j.capture(writer, [Ok((key.clone(), bytes.to_vec()))], || Ok(()))
+    };
+    for held in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+        let mut j = open()?;
+        j.capture(
+            &scope,
+            [
+                Ok(("content".into(), content.as_bytes().to_vec())),
+                Ok((key.clone(), original.clone())),
+                Ok((overlay.clone(), empty.to_vec())),
+            ],
+            || Ok(()),
+        )?;
+        let pin = j.initial().unwrap().to_owned();
+        j.attach(&editor, Provenance::Editor, Some(&pin))?;
+        j.attach(&stock, Provenance::Stock, Some(&pin))?;
+        j.confirm(&j.inventory())?;
+        record(&mut j, &editor, &original)?;
+        assert_eq!(j.ids().len(), 1);
+        assert!(j.fully_confirmed() && j.pending_keys().contains(&key));
+        assert!(j.delivery(&editor, false)?.is_none());
+
+        // A writer may preserve the unsupported rows or rewrite a complete
+        // readable scene. Only the latter can resume native delivery.
+        let edited = scene(held, Some((1, 16)));
+        record(&mut j, &editor, &edited)?;
+        assert!(!j.fully_confirmed());
+        j.confirm(&j.inventory())?;
+        for writer in [&editor, &stock] {
+            let delivery = j.delivery(writer, false)?.unwrap();
+            assert_eq!(delivery.keys.contains(&key), !held);
+            if held {
+                assert!(delivery.keys.is_empty());
+                j.stage_delivery(&delivery)?;
+                j.finish_delivery(&delivery, || Ok(()))?;
+            }
+        }
+        drop(j);
+        let mut j = open()?;
+        record(&mut j, &editor, &edited)?;
+        record(&mut j, &stock, &original)?;
+        assert_eq!(j.ids().len(), 2);
+        assert!(j.fully_confirmed());
+        assert_eq!(j.pending_keys().contains(&key), held);
+        assert!(j.verify_entry("", &key, &edited)?);
+        assert!(j.verify_entry("", &overlay, empty)?);
+        assert!(j.verify_entry(&pin, &key, &original)?);
+
+        // A different edit against the old physical page must not replace
+        // the first edit. Both exact observations remain recoverable.
+        let other = scene(true, Some((1, 17)));
+        record(&mut j, &stock, &other)?;
+        assert_eq!(j.ids().len(), 3);
+        j.confirm(&j.inventory())?;
+        assert!(j.fully_confirmed() && j.pending_keys().contains(&key));
+        assert!(j.read("", &key).is_err());
+        assert!(j.verify_entry(&j.ids()[1], &key, &edited)?);
+        assert!(j.verify_entry(&j.head(&editor).unwrap(), &key, &edited)?);
+        assert!(j.verify_entry(&j.head(&stock).unwrap(), &key, &other)?);
+        assert!(j.verify_entry(&pin, &key, &original)?);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn interrupted_compact_erase_keeps_subsequent_tablet_pens() -> std::io::Result<()> {
     use crate::{Journal, Provenance, Vault};
 

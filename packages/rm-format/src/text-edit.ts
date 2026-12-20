@@ -267,12 +267,14 @@ export function deleteText(doc: RmDocument, ids: CrdtId[]): void {
     const before = block.textItems
     deleteTextFromBlock(block, ids)
     if (block.storedTextOrder || before.length < 2) return saveColumn(doc, block)
-    // A split can create a standalone prefix, move a format boundary or
-    // invert the clocks so a fresh reader uses the physical row order.
+    // Only the last fragment keeps a run's right origin. Splitting an
+    // insertion can move its surviving text even with increasing clocks.
+    // Compare the full order, including tombstones, before saving.
+    const split = before.length < block.textItems.length
     const roots = (items: TextItem[]) => items.filter(item => isEndMarker(item.leftId) && isEndMarker(item.rightId)).length
-    const prefix = before.length < block.textItems.length && roots(before) < roots(block.textItems)
+    const prefix = split && roots(before) < roots(block.textItems)
     const snapshot = prefix || usesStoredTextOrder(block.textItems, doc.authorTable())
-    if (snapshot || before.some(item => typeof item.value === 'number' && isEndMarker(item.rightId))) {
+    if (snapshot || split || before.some(item => typeof item.value === 'number' && isEndMarker(item.rightId))) {
         preserveOrder(doc, block, expandRootTextSequence(before, charsIn, doc.authorTable()).orderedIds(), snapshot)
     }
 }
