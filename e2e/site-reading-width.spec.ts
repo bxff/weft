@@ -146,8 +146,8 @@ for (const width of [320, 790, 791, 1440]) {
 }
 
 for (const { width, javaScriptEnabled, paths } of [
-    { width: 320, javaScriptEnabled: false, paths: ['/docs', '/privacy', '/terms'] },
-    { width: 1440, javaScriptEnabled: true, paths: ['/', '/docs', '/privacy'] },
+    { width: 320, javaScriptEnabled: false, paths: ['/docs', '/privacy', '/terms', '/blog', '/blog/fuzzing-weft-against-xochitl'] },
+    { width: 1440, javaScriptEnabled: true, paths: ['/', '/docs', '/privacy', '/blog', '/blog/how-weft-talks-to-xochitl'] },
 ]) {
     test(`the X logo links to Weft at ${width}px`, async ({ browser, baseURL }) => {
         const page = await browser.newPage({ baseURL, javaScriptEnabled, viewport: { width, height: 800 },
@@ -158,7 +158,12 @@ for (const { width, javaScriptEnabled, paths } of [
                 const footer = page.locator('footer.wf-bottombar')
                 const link = footer.getByRole('link', { name: 'Weft on X' })
                 await expect(link).toHaveAttribute('href', 'https://x.com/weftpage')
-                await expect(link.locator('svg[aria-hidden=true]')).toBeVisible()
+                const mark = link.locator('svg[aria-hidden=true]')
+                await expect(mark).toBeVisible()
+                await expect(mark).toHaveAttribute('viewBox', '0 0 1200 1227')
+                expect((await mark.boundingBox())!.width).toBeGreaterThanOrEqual(18)
+                expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(24)
+                await expect(link).toHaveText('')
                 expect(await footer.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
             }
         } finally { await page.close() }
