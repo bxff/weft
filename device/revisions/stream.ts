@@ -21,6 +21,7 @@ export type ReplayProgress = {
     verified?(stream: string, count: number): void
     object?(id: string): void
     transferred?(): void
+    synchronous?<T>(work: () => T): T
 }
 // Optional grid reads share one budget across the inventory, original
 // saves, parallel attachments and checkpoint fallback. Never let a stale
@@ -344,12 +345,18 @@ export class Stream {
         }
     }
 
+    // Only wrap blocking replay calls. Awaited work keeps its idle deadline.
+    replayStep<T>(work: () => T): T {
+        const run = this.connection.replayProgress?.synchronous
+        return run ? run(work) : work()
+    }
+
     private async accept(save: Save, given?: Units, network = false, signal?: AbortSignal, repair?: Uint8Array) {
         const raw = string(save)
         const retry = network && this.unsaved.has(save.commitment)
         if (!this.log.eligible(raw) && !retry) return
         const objects = await this.objects(save.objects, given, network, signal, false, !!repair)
-        const fresh = withBlobs(objects, blobs => this.log.receive(raw, blobs))
+        const fresh = this.replayStep(() => withBlobs(objects, blobs => this.log.receive(raw, blobs)))
         if (fresh) this.sealedSinceCheckpoint += byteLength(save.header) + byteLength(save.body)
         if (network && (fresh || retry)) {
             this.unsaved.set(save.commitment, { writer: save.writer, seq: save.seq })
@@ -373,7 +380,7 @@ export class Stream {
                 const parts = await this.objects(refs, undefined, remote, signal, 'checkpoint')
                 for (const [k, v] of parts) material.set(k, v)
                 if (!await this.unchanged(this.appliedRepair ?? null) || this.log.count()) return
-                withBlobs(material, b => this.log.resume(id, b))
+                this.replayStep(() => withBlobs(material, b => this.log.resume(id, b)))
                 this.checkpoints = this.log.count()
                 this.sealedSinceCheckpoint = 0
                 if (remote && epoch !== undefined)
