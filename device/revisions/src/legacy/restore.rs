@@ -152,7 +152,7 @@ impl Pages {
                                                 if cp.page() != live {
                                                     return Err(INVALID);
                                                 }
-                                                let (edit, page, pen) =
+                                                let (edit, page, pen, replacement) =
                                                     ink::append_projected(&parent, &raw, &cp, &ids)
                                                         .ok_or(INVALID)?;
                                                 let overlay = format!("{group}/overlay");
@@ -164,7 +164,28 @@ impl Pages {
                                                     None,
                                                 )
                                                 .ok_or(INVALID)?;
-                                                covered = Some((pen, next));
+                                                if replacement != pen {
+                                                    crate::overlay::excludes_pen(
+                                                        previous.as_deref(),
+                                                        replacement,
+                                                        None,
+                                                    )
+                                                    .ok_or(INVALID)?;
+                                                    crate::overlay::excludes_pen(
+                                                        next.as_deref(),
+                                                        pen,
+                                                        None,
+                                                    )
+                                                    .ok_or(INVALID)?;
+                                                    crate::overlay::excludes_pen(
+                                                        next.as_deref(),
+                                                        replacement,
+                                                        None,
+                                                    )
+                                                    .ok_or(INVALID)?;
+                                                    Rc::make_mut(&mut ids).insert(pen, replacement);
+                                                }
+                                                covered = Some((replacement, next));
                                                 verified = Some(edit);
                                                 *target = page;
                                             }

@@ -74,7 +74,7 @@ fn unchanged_photos(a: &Page, b: &Page, pen: Key, origin: Option<Key>) -> Option
     require(left == right)
 }
 
-pub(crate) fn append_projected(
+fn append_original(
     before: &[u8],
     after: &[u8],
     prior: &NativeCheckpoint,
@@ -256,4 +256,222 @@ pub(crate) fn append_projected(
         active(&live)? == observed && observed.iter().all(|k| actual.items[k] == live.items[k]),
     )?;
     Some((edit, output.page().to_vec(), id))
+}
+
+// After a v2 restore, a revived predecessor can be newer than the only
+// appended pen. CC03E0 cannot follow that forward link. Carry the signed
+// placement forward and bind the new pen to a later native clock instead.
+fn append_revived(
+    before: &[u8],
+    after: &[u8],
+    prior: &NativeCheckpoint,
+    aliases: &BTreeMap<Portable, Portable>,
+) -> Option<(NativeChange, Vec<u8>, Portable, Portable)> {
+    let mut suffix = after.strip_prefix(before)?;
+    let frame = read_block(&mut suffix)?;
+    require(suffix.is_empty() && frame.header[3] == 5 && frame.extension.is_empty())?;
+    let installed = prior.page();
+    let current = authors(installed)?;
+    let names = authors(after)?;
+    let mut table = current.clone();
+    table.insert(0, SYSTEM);
+    extend_authors(&mut table, &names)?;
+    let raw = Page::view(after, &Slots::new(&names, &table)?, &table)?;
+    let mut live = Page::view(installed, &Slots::new(&current, &table)?, &table)?;
+    let (&key, item) = raw.items.last()?;
+    let mut tail = *item;
+    let Value::Line(data, stamp, None) = tail.value else {
+        return None;
+    };
+    let parent = tail.parent;
+    let left = tail.links.left;
+    require(
+        raw.order.last() == Some(&Record::Item(key))
+            && key.0 != 0
+            && key == stamp
+            && left.0 != 0
+            && left.1 < key.1
+            && tail.links.deleted == 0
+            && tail.links.right == END
+            && parent != ROOT,
+    )?;
+    let source = (uuid(table[&key.0]), key.1);
+    let (name, clock) = *aliases.get(&(uuid(table[&left.0]), left.1))?;
+    require(
+        clock >= key.1 && !aliases.contains_key(&source) && !aliases.values().any(|&v| v == source),
+    )?;
+    let slot = table.iter().find(|(_, u)| uuid(**u) == name)?.0;
+    let mapped = (*slot, clock);
+    require(
+        raw.migration() == live.migration() || ordinary_native(&raw) && ordinary_native(&live),
+    )?;
+    let earlier = rebind_snapshot(before, aliases)?;
+    let bound = rebind_snapshot(after, aliases)?;
+    require(bound.starts_with(&earlier))?;
+    let names = authors(&bound)?;
+    let selected = Page::view(&bound, &Slots::new(&names, &table)?, &table)?;
+    for page in [&raw, &live, &selected] {
+        require(
+            !page.opaque_bytes()
+                && page.unbound.is_empty()
+                && page.text.is_none()
+                && page.attached([parent])?.get(&parent) == Some(&true),
+        )?;
+        page.verify_placements()?;
+        for item in page.items.values() {
+            require(
+                item.parent != key
+                    && item.links.left != key
+                    && item.links.right != key
+                    && !matches!(item.value,Value::Line(_,_,Some(x)) if x==key),
+            )?;
+        }
+    }
+    unchanged_photos(&raw, &selected, key, None)?;
+    unchanged_photos(&selected, &live, key, None)?;
+    let mut rebound = tail;
+    rebound.links.left = mapped;
+    require(selected.items.get(&key) == Some(&rebound))?;
+    let spans = ranges(&live.items)?;
+    require(
+        covering(&spans, key).is_none()
+            && !live.trees.contains_key(&key)
+            && !live.layers.contains_key(&key),
+    )?;
+    live.distinct(spans)?;
+    // Only the new pen may be absent from the authenticated checkpoint.
+    // Its predecessor must be the last visible item in both replay orders.
+    let old = row(&live, &table, parent, true)?;
+    require(
+        old.last() == Some(&mapped)
+            && matches!(live.items.get(&mapped)?.value, Value::Line(_, _, None)),
+    )?;
+    // The archived record is physically last. Prove it is also last on
+    // the tablet and that none of the already-restored marks changed order.
+    let mut order = row(&raw, &table, parent, true)?;
+    require(order.pop() == Some(key) && order.last() == Some(&left))?;
+    let prefix = Page::view(before, &Slots::new(&authors(before)?, &table)?, &table)?;
+    require(row(&prefix, &table, parent, true)? == order)?;
+    let portable = |k: Key| (uuid(table[&k.0]), k.1);
+    require(
+        order
+            .into_iter()
+            .map(portable)
+            .map(|p| aliases.get(&p).copied().unwrap_or(p))
+            .eq(old.iter().copied().map(portable)),
+    )?;
+    let old_left = raw.items.get(&left)?;
+    let Value::Line(previous, _, None) = old_left.value else {
+        return None;
+    };
+    let installed_left = live.items.get(&mapped)?;
+    require(
+        old_left.parent == parent
+            && old_left.header[3] == 5
+            && installed_left.header == old_left.header
+            && installed_left.parent == parent
+            && installed_left.value == Value::Line(previous, mapped, None),
+    )?;
+    // An earlier v2 erase can cover an old source of a proven revival.
+    // It must never cover the new pen. Check every interval before aliasing.
+    for (&id, item) in &raw.items {
+        require(id == key || id.0 != key.0 || key.1 < id.1 || key.1 >= item.end())?;
+    }
+    // CC455C skips rows with newer origins. Prove the old layer and the
+    // installed result agree even if a retired blank is skipped on reopen.
+    let physical = |p: &Page, t: &Table| -> Option<Vec<Key>> {
+        let mut view = p.clone();
+        for (&k, line) in &p.items {
+            if line.links.left.1 >= k.1 || line.links.right.1 >= k.1 {
+                require(
+                    line.value == Value::Empty
+                        && line.links.deleted == 1
+                        && aliases.contains_key(&(uuid(t[&k.0]), k.1)),
+                )?;
+                view.items.shift_remove(&k)?;
+            }
+        }
+        row(&view, t, parent, true)
+    };
+    require(physical(&live, &table)? == old)?;
+    for (&id, item) in &selected.items {
+        if id == key || item.value == Value::Empty {
+            continue;
+        }
+        let saved = live.items.get(&id)?;
+        require(
+            saved.header == item.header && saved.parent == item.parent && saved.value == item.value,
+        )?;
+    }
+    require(live.items.iter().all(|(id, item)| {
+        item.value == Value::Empty
+            || selected
+                .items
+                .get(id)
+                .is_some_and(|other| other.value == item.value)
+    }))?;
+    let author: Uuid = Sha256::new()
+        .chain_update(b"weft/restore/suffix/3")
+        .chain_update(source.0)
+        .chain_update(source.1.to_le_bytes())
+        .chain_update(table[&mapped.0])
+        .chain_update(mapped.1.to_le_bytes())
+        .finalize()[..16]
+        .try_into()
+        .ok()?;
+    let slot = assign(&mut table, [author], &BTreeSet::new())?.first()?.0;
+    let mut last = prior.max_clock().max(mapped.1).max(key.1);
+    let target = (slot, reserve_clock(&mut last, 1)?);
+    let replacement = (uuid(author), target.1);
+    require(!aliases.contains_key(&replacement) && !aliases.values().any(|&v| v == replacement))?;
+    tail.links.id = target;
+    tail.links.left = mapped;
+    tail.value = Value::Line(data, target, None);
+    require(live.items.insert(target, tail).is_none())?;
+    live.order.push(Record::Item(target));
+    let bytes = live.write(
+        &current,
+        &table,
+        installed.len() + after.len() - before.len(),
+    )?;
+    let edit = native_changes(Some(installed), &bytes)?;
+    require(!edit.initial && !edit.is_empty())?;
+    let output = native_apply(Some(prior), std::slice::from_ref(&edit))?;
+    let actual = Page::view(
+        output.page(),
+        &Slots::new(&authors(output.page())?, &table)?,
+        &table,
+    )?;
+    actual.verify_placements()?;
+    unchanged_photos(&live, &actual, target, None)?;
+    require(
+        row(&actual, &table, parent, true)?
+            .into_iter()
+            .eq(old.into_iter().chain([target])),
+    )?;
+    let active = |p: &Page| -> Option<Vec<_>> {
+        Some(
+            p.display_order(&table)?
+                .into_iter()
+                .filter(|id| p.items[id].value != Value::Empty)
+                .collect(),
+        )
+    };
+    require(
+        active(&actual)? == active(&live)?
+            && live.items == actual.items
+            && physical(&actual, &table)? == row(&actual, &table, parent, true)?,
+    )?;
+    Some((edit, output.page().to_vec(), source, replacement))
+}
+
+pub(crate) fn append_projected(
+    before: &[u8],
+    after: &[u8],
+    prior: &NativeCheckpoint,
+    aliases: &BTreeMap<Portable, Portable>,
+) -> Option<(NativeChange, Vec<u8>, Portable, Portable)> {
+    append_original(before, after, prior, aliases)
+        .map(|(edit, bytes, pen)| (edit, bytes, pen, pen))
+        .or_else(|| append_revived(before, after, prior, aliases))
 }

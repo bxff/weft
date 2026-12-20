@@ -14,6 +14,8 @@ pub(crate) fn rebind_physical<'a>(
         let page = identity_apply(&[native_changes(None, before)?])?;
         Some(page.view.evidence.generated)
     });
+    let mut compact = None;
+    let mut repeated = false;
     let mut retained = BTreeMap::new();
     let mut hidden = BTreeMap::new();
     let mut families = BTreeMap::new();
@@ -22,7 +24,7 @@ pub(crate) fn rebind_physical<'a>(
     let mut erased = false;
     let mut bind = |bytes: &'a [u8], prior: bool| {
         let source = OnceCell::new();
-        rebind(bytes, aliases, true, |raw, row, table| {
+        rebind(bytes, aliases, |raw, row, table, page, ids| {
             let key = row.links.id;
             let old = resolved(raw.links.id, table);
             let reassigned = key != raw.links.id;
@@ -53,7 +55,11 @@ pub(crate) fn rebind_physical<'a>(
                     endings.insert(old, true);
                 }
             }
-            if !forward && !moved && !loser && !corrected {
+            // A new compact erase of an old ID cannot retire the replacement.
+            // Only a proven, unchanged interval can be left in both observations.
+            let crossing =
+                raw.links.deleted > 1 && ids.range(key..(key.0, raw.end())).next().is_some();
+            if !forward && !moved && !loser && !corrected && !crossing {
                 return Some(());
             }
 
@@ -67,6 +73,23 @@ pub(crate) fn rebind_physical<'a>(
                     Page::view(signed.page(), &Slots::new(&names, table)?, table)
                 })
                 .as_ref()?;
+            if crossing {
+                require(prior == compact.is_none() && raw == *row)?;
+                let proof = (
+                    old,
+                    raw.header,
+                    resolved(raw.parent, table),
+                    resolved(raw.links.left, table),
+                    raw.end(),
+                );
+                if prior {
+                    compact = Some(proof);
+                } else {
+                    require(compact.take()? == proof)?;
+                    repeated = true;
+                }
+                return old_erase(raw, page, ids, aliases, table, signed, live);
+            }
             let saved = live.items.get(&key)?;
             require(saved.parent == row.parent)?;
 
@@ -148,6 +171,7 @@ pub(crate) fn rebind_physical<'a>(
     };
     let old = bind(before, true)?;
     let new = bind(after, false)?;
+    require(compact.is_none())?;
     for winner in families.values() {
         // Omission cannot retire a placement. Losing its original
         // family here would let a later rival appear alongside it.
@@ -157,10 +181,133 @@ pub(crate) fn rebind_physical<'a>(
             require(!rivals.contains(winner))?;
         }
     }
-    if erased {
+    if erased || repeated {
+        // A different migration would replay the whole compact erase.
         let change = native_changes(Some(&old), &new)?;
-        require(!change.initial && !change.is_empty())?;
-        native_apply(Some(checkpoint.as_ref()?), &[change])?;
+        require(!change.initial)?;
+        if erased {
+            require(!change.is_empty())?;
+            native_apply(Some(checkpoint.as_ref()?), &[change])?;
+        }
     }
     Some((old, new))
+}
+
+// A v2 selection could already have retired the entire original range
+// and every replacement. Require explicit evidence for both identities.
+// Never infer retirement from an absent item or a hidden movement rival.
+fn old_erase(
+    erase: Item,
+    page: &Page,
+    ids: &BTreeMap<Key, Key>,
+    aliases: &BTreeMap<Portable, Portable>,
+    table: &Table,
+    signed: &NativeCheckpoint,
+    live: &Page,
+) -> Option<()> {
+    let start = erase.links.id;
+    let end = erase.end();
+    require(
+        (page.migration() == live.migration() || ordinary_native(page) && ordinary_native(live))
+            && start.0 != 0
+            && erase.header[3] == 5
+            && erase.parent != ROOT
+            && erase.links.left.1 < start.1
+            && erase.links.right == END
+            && live.attached([erase.parent])?.get(&erase.parent) == Some(&true),
+    )?;
+    let retired = |item: &Item| {
+        item.value == Value::Empty
+            && item.header[3] == 5
+            && item.parent == erase.parent
+            && signed
+                .view
+                .evidence
+                .generated
+                .binary_search(&resolved(item.links.id, table))
+                .is_err()
+    };
+
+    // Implicit singleton cuts are recorded in slot order. Pinned slots need
+    // not follow UUID order in the materialized checkpoint.
+    let implicit = signed
+        .view
+        .evidence
+        .implicit
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    // Materialization cuts the source erase at known insertion boundaries.
+    // Walk signed records, never the individual clocks.
+    let mut key = start;
+    while key.1 < end {
+        let saved = live.items.get(&key)?;
+        require(
+            retired(saved)
+                && saved.header == erase.header
+                && saved.end() <= end
+                && saved.links.right == END
+                && (key != start || saved.links.left == erase.links.left)
+                && (key == start
+                    || saved.links.deleted == 1 && !implicit.contains(&resolved(key, table))
+                    || saved.links.left == (key.0, key.1 - 1)),
+        )?;
+        key.1 = saved.end();
+    }
+    // Inspect the whole receipt, including authors missing from this file.
+    // A later stroke must not rebind to an already retired destination.
+    let author = uuid(table[&start.0]);
+    let original = (author, start.1)..(author, end);
+    let mut other = BTreeSet::new();
+    for (from, to) in aliases {
+        require(!original.contains(to))?;
+        if !original.contains(from) {
+            other.insert(*to);
+        }
+    }
+    let span = start..(start.0, end);
+    let mut targets = Ranges::new();
+    for (&source, &target) in ids.range(span.clone()) {
+        let saved = live.items.get(&target)?;
+        let id = resolved(target, table);
+        let portable = (uuid(id.0), id.1);
+        require(
+            source != start
+                && source.1 + 1 < end
+                && !aliases.contains_key(&portable)
+                && !other.contains(&portable)
+                && targets.insert(target, target.1 + 1).is_none()
+                && retired(saved)
+                && saved.links.deleted == 1
+                && !implicit.contains(&id),
+        )?;
+    }
+    // A nested value or a reference into the rebound part of the interval
+    // could change which record a reader sees. Require an isolated erase.
+    let refers = |id: Key| span.contains(&id) && ids.contains_key(&id) || targets.contains_key(&id);
+    for node in page.layers.values().chain(page.info.iter()) {
+        require(
+            node.fields
+                .values()
+                .all(|r| !matches!(r.value, Field::Ref(id) if refers(id))),
+        )?;
+    }
+    for (&id, item) in &page.items {
+        let origin = match item.value {
+            Value::Group(node) => Some(node),
+            Value::Line(_, _, origin) => origin,
+            Value::Image(image) => image.origin(),
+            _ => None,
+        };
+        require(
+            (id == start || id.0 != start.0 || id.1 >= end || item.end() <= start.1)
+                && targets.range(id..(id.0, item.end())).next().is_none()
+                && !refers(item.parent)
+                && !refers(item.links.left)
+                && !refers(item.links.right)
+                && !origin.is_some_and(refers),
+        )?;
+    }
+    // Layer and tree IDs and the interiors of text runs also occupy clocks.
+    page.distinct(targets)
 }

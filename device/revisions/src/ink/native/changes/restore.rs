@@ -420,7 +420,7 @@ pub(crate) fn rebind_snapshot(
     bytes: &[u8],
     aliases: &BTreeMap<Portable, Portable>,
 ) -> Option<Vec<u8>> {
-    rebind(bytes, aliases, false, |_, _, _| Some(()))
+    rebind(bytes, aliases, |_, _, _, _, _| Some(()))
 }
 
 // On a v6 file read, CC14B0 finds an earlier same-layer erase by the
@@ -503,8 +503,13 @@ pub(crate) use physical::rebind_physical;
 fn rebind<'a>(
     bytes: &'a [u8],
     aliases: &BTreeMap<Portable, Portable>,
-    physical: bool,
-    mut check: impl FnMut(Item<'a>, &mut Item<'a>, &mut Table) -> Option<()>,
+    mut check: impl FnMut(
+        Item<'a>,
+        &mut Item<'a>,
+        &mut Table,
+        &Page<'a>,
+        &BTreeMap<Key, Key>,
+    ) -> Option<()>,
 ) -> Option<Vec<u8>> {
     let original = authors(bytes)?;
     let mut table = original.clone();
@@ -542,27 +547,22 @@ fn rebind<'a>(
         }
     }
     let mut items = Items::new();
-    for record in &mut page.order {
-        let Record::Item(key) = record else { continue };
-        let raw = page.items[&*key];
+    for i in 0..page.order.len() {
+        let Record::Item(mut key) = page.order[i] else {
+            continue;
+        };
+        let raw = page.items[&key];
         let mut item = raw;
         item.links.left = map(item.links.left);
         item.links.right = map(item.links.right);
-        // A physical delta cannot infer omission as an erasure. Hold a
-        // compact span crossing a remapped item instead of erasing the
-        // retired ID and leaving the revived mark silently visible.
-        if physical && item.links.deleted > 1 {
-            let end = key.1.checked_add(u64::from(item.links.deleted))?;
-            require(ids.range(*key..(key.0, end)).next().is_none())?;
-        }
         // A compact erase still covers its old range. The imported
         // selection independently retires any absent replacements.
-        if item.links.deleted <= 1 && map(*key) != *key {
-            *key = map(*key);
-            item.links.id = *key;
+        if item.links.deleted <= 1 && map(key) != key {
+            key = map(key);
+            item.links.id = key;
             item.value = match item.value {
-                Value::Line(pen, ..) => Value::Line(pen, *key, None),
-                Value::Image(p) => Value::Image(p.copy(*key)),
+                Value::Line(pen, ..) => Value::Line(pen, key, None),
+                Value::Image(p) => Value::Image(p.copy(key)),
                 value => value,
             };
         } else {
@@ -572,8 +572,9 @@ fn rebind<'a>(
                 _ => (),
             }
         }
-        check(raw, &mut item, &mut table)?;
-        require(items.insert(*key, item).is_none())?;
+        check(raw, &mut item, &mut table, &page, &ids)?;
+        page.order[i] = Record::Item(key);
+        require(items.insert(key, item).is_none())?;
     }
     page.items = items;
     page.valid_ranges(RangeUse::Identity)?;
