@@ -54,6 +54,17 @@ fn run(f: impl FnOnce(&Fields, &mut Fields) -> Result<(), &'static str>) -> bool
     })
 }
 
+/// Generate the SDK's immutable layout constants at package build time.
+#[no_mangle]
+pub fn layout() -> bool {
+    run(|_, output| {
+        output.bytes.extend(codec::HEADER);
+        let positions = codec::uuid_bytes(std::array::from_fn(|i| i as u8));
+        output.numbers.extend(positions.map(f64::from));
+        Ok(())
+    })
+}
+
 #[no_mangle]
 pub fn decode(strict: bool, previous: bool) -> bool {
     run(|input, output| {

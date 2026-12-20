@@ -12,7 +12,7 @@
  */
 
 import { type CrdtId, type LwwValue, crdtId, crdtIdKey, END_MARKER, isEndMarker } from './crdt-id.js'
-import { HEADER_V6 } from './bytes.js'
+import { HEADER_V6, uuidOrder } from './wasm.generated.js'
 import { EMPTY, effectiveRootTextWidth, imageMoveOrigin, sceneStamps, transfer } from './codec.js'
 import type { TaggedBlockWriter } from './tagged-block.js'
 import { type CrdtSequenceItem, CrdtSequence, runLength, sequenceAuthors } from './crdt-sequence.js'
@@ -241,7 +241,7 @@ export function canonicalAuthor(uuid: string): string {
     if (!/^(?:[0-9a-f]{32}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i.test(uuid)) {
         throw new Error('Invalid author UUID')
     }
-    const value = uuid.length === 36 ? uuid.toLowerCase() : bytesToUuidLE(uuidToBytesLE(uuid))
+    const value = uuid.length === 36 ? uuid.toLowerCase() : formatUuid(uuid.toLowerCase())
     if (value === SYSTEM_UUID) throw new Error('Invalid author UUID')
     return value
 }
@@ -289,29 +289,18 @@ export function storedTextSequence(items: readonly TextItem[], authors?: Readonl
     return sequence
 }
 
+function formatUuid(hex: string): string {
+    return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
+}
+
 export function bytesToUuidLE(bytes: Uint8Array): string {
-    const h = (i: number) => bytes[i]!.toString(16).padStart(2, '0')
-    return [
-        h(3) + h(2) + h(1) + h(0),
-        h(5) + h(4),
-        h(7) + h(6),
-        h(8) + h(9),
-        h(10) + h(11) + h(12) + h(13) + h(14) + h(15),
-    ].join('-')
+    return formatUuid(uuidOrder.map(i => bytes[i]!.toString(16).padStart(2, '0')).join(''))
 }
 
 export function uuidToBytesLE(uuid: string): Uint8Array {
     const hex = uuid.replace(/-/g, '')
     if (!/^[0-9a-f]{32}$/i.test(hex)) throw new Error(`bad uuid: ${uuid}`)
-    const b = (i: number) => parseInt(hex.slice(i * 2, i * 2 + 2), 16)
-    // Inverse of bytesToUuidLE: first three groups little-endian.
-    return new Uint8Array([
-        b(3), b(2), b(1), b(0),
-        b(5), b(4),
-        b(7), b(6),
-        b(8), b(9),
-        b(10), b(11), b(12), b(13), b(14), b(15),
-    ])
+    return Uint8Array.from(uuidOrder, i => parseInt(hex.slice(i * 2, i * 2 + 2), 16))
 }
 
 const utf8 = new TextDecoder('utf-8', { ignoreBOM: true })

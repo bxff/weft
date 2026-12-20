@@ -4,6 +4,15 @@
 
 pub const HEADER: &[u8] = b"reMarkable .lines file, version=6          ";
 
+/// Native UUIDs store their first three groups in little-endian order.
+/// This permutation is its own inverse.
+pub(crate) fn uuid_bytes(mut id: [u8; 16]) -> [u8; 16] {
+    id[..4].reverse();
+    id[4..6].reverse();
+    id[6..8].reverse();
+    id
+}
+
 /// Two clocks are reserved for the system's text anchors.
 pub const CLOCK_LIMIT: u64 = (1 << 48) - 2;
 

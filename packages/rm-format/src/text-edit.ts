@@ -4,8 +4,11 @@ import { transfer } from './codec.js'
 import { CrdtSequence, type CrdtSequenceItem, runLength } from './crdt-sequence.js'
 import type { Text } from './scene-items.js'
 import { expandItem, expandRootTextSequence, isSurrogateTail, paragraphStyleWriteExtra, rootTextFormatState, rootTextView } from './text-doc.js'
+import { checkTextBoundary, RootTextIdentityConflict, RootTextWireConflict, sliceStoredText } from './root-text.js'
 import type { RmDocument } from './document.js'
 import { BlockType, storedTextSequence, textActors, usesStoredTextOrder, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
+
+export { RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict } from './root-text.js'
 
 const ZERO = crdtId(0, 0)
 
@@ -147,15 +150,6 @@ function checkTextIds(block: RootTextBlock, authors: ReadonlyMap<number, string>
     }
 }
 
-/** The native UTF-8 reader strips one leading byte-order mark on each
- * open. Prepending another only postpones the loss until the next save.
- * Interior U+FEFF is ordinary text until an edit would expose it. */
-function checkTextBoundary(value: string, start: number): void {
-    if (value.charCodeAt(start) === 0xfeff) {
-        throw new RootTextWireConflict('The tablet would drop U+FEFF at the start of this text run')
-    }
-}
-
 /** The public position is the first clock of a scalar. Insert after its
  * last clock, so a pair can never be cut in half by an editor command. */
 function insertionAnchor(block: RootTextBlock, after: CrdtId): CrdtId {
@@ -167,6 +161,9 @@ function insertionAnchor(block: RootTextBlock, after: CrdtId): CrdtId {
         // Inserting between two characters makes the native saver split
         // this run, even when our local representation is still compact.
         const width = point > 0xffff ? 2 : 1
+        // A second leading marker survives the first decode. Preflight
+        // both pieces before allocating this edit's author.
+        if (offset + width < item.value.length) checkTextBoundary(item.value, 0)
         checkTextBoundary(item.value, offset + width)
         return width === 2 ? crdtId(after.part1, after.part2 + 1) : after
     }
@@ -214,37 +211,18 @@ function insertInStoredText(items: TextItem[], after: CrdtId | null, inserted: T
         if (item.itemId.part1 !== after.part1) continue
         const offset = after.part2 - item.itemId.part2 + 1
         if (offset < 1) continue
-        const chars = charsIn(item)
-        if (offset > chars.length) continue
-        if (offset === chars.length) {
+        const length = runLength(item)
+        if (offset > length) continue
+        if (offset === length) {
             items.splice(index + 1, 0, inserted)
         } else {
-            const first = sliceStoredText(item, chars, 0, offset)
-            const last = sliceStoredText(item, chars, offset, chars.length)
+            const first = sliceStoredText(item, 0, offset)
+            const last = sliceStoredText(item, offset, length)
             items.splice(index, 1, first, inserted, last)
         }
         return
     }
     throw new Error('Missing saved text insertion anchor')
-}
-
-/** Preserve an intact native payload and the signature of a split UTF-8 string. */
-function sliceStoredText(item: TextItem, chars: TextCharacter[], lo: number, hi: number): TextItem {
-    if (lo === 0 && hi === chars.length) return item
-    const first = chars[lo]!
-    const piece: TextItem = {
-        itemId: first.itemId,
-        leftId: first.leftId,
-        rightId: hi === chars.length ? item.rightId : ZERO,
-        deletedLength: item.deletedLength ? hi - lo : 0,
-        value: item.deletedLength ? null : joinedText(chars.slice(lo, hi)),
-    }
-    if (lo === 0 && item.valueWire && typeof piece.value === 'string') {
-        const payload = new TextEncoder().encode('\uFEFF' + piece.value)
-        const bytes = transfer(payload, [], api => api.text_value(false)).data.slice()
-        piece.valueWire = { decoded: piece.value, bytes }
-    }
-    return piece
 }
 
 /**
@@ -284,70 +262,24 @@ function deleteTextFromBlock(block: RootTextBlock, ids: CrdtId[]): void {
     const kill = new Set(ids.map(crdtIdKey))
     const out: TextItem[] = []
     for (const item of block.textItems) {
-        const chars = charsIn(item)
-        const touched = chars.some((c) => kill.has(crdtIdKey(c.itemId)))
-        if (!touched) {
+        if (item.deletedLength || !runLength(item)) {
             out.push(item)
             continue
         }
+        const chars = charsIn(item)
+        const erased = chars.map(c => kill.has(crdtIdKey(c.itemId)))
+        // Either clock of a supplementary character erases the whole scalar.
         for (const [i, c] of chars.entries()) {
-            if (typeof c.value !== 'string' || !isSurrogateTail(c.value) || !i) continue
-            const high = crdtIdKey(chars[i - 1]!.itemId)
-            const low = crdtIdKey(c.itemId)
-            if (kill.has(high) === kill.has(low)) continue
-            kill.add(high)
-            kill.add(low)
-        }
-        // split the run into kept / tombstoned segments, preserving ids
-        let seg: CrdtSequenceItem<string | number>[] = []
-        let segDeleted: boolean | null = null
-        const flush = () => {
-            if (seg.length === 0) return
-            const first = seg[0]!
-            const last = seg[seg.length - 1]!
-            const wasDeleted = (first.deletedLength ?? 0) > 0
-            const nowDeleted = segDeleted === true || wasDeleted
-            out.push({
-                itemId: first.itemId,
-                leftId: first.leftId,
-                // xochitl's split convention (read from real device files):
-                // pieces chain by LEFT refs only; the right stays open (0:0)
-                // except the final piece, which keeps the run's original R.
-                // Explicitly chained rights corrupt the device's splice when
-                // it later re-splits one of the pieces.
-                rightId: crdtIdEquals(last.rightId, item.rightId) ? item.rightId : ZERO,
-                deletedLength: nowDeleted ? seg.length : 0,
-                // xochitl writes NO value subblock for tombstones (null) —
-                // an empty-string value is a different wire shape the device
-                // mishandles when it later re-splits the run
-                value: nowDeleted ? null : joinedText(seg),
-            })
-            seg = []
-        }
-        for (const c of chars) {
-            const del = kill.has(crdtIdKey(c.itemId)) || (c.deletedLength ?? 0) > 0
-            if (typeof c.value === 'number') {
-                // format codes are single items; emit them verbatim so a
-                // kept text segment never swallows a bold/italic toggle
-                flush()
-                segDeleted = null
-                out.push({
-                    itemId: c.itemId,
-                    leftId: c.leftId,
-                    rightId: c.rightId,
-                    deletedLength: del ? 1 : 0,
-                    value: del ? null : c.value,
-                })
-                continue
+            if (i && typeof c.value === 'string' && isSurrogateTail(c.value) && (erased[i - 1] || erased[i])) {
+                erased[i - 1] = erased[i] = true
             }
-            if (segDeleted === null) segDeleted = del
-            if (del !== segDeleted) {
-                flush()
-                segDeleted = del
-            }
-            seg.push(c)
         }
-        flush()
+        for (let lo = 0; lo < erased.length;) {
+            let hi = lo + 1
+            while (hi < erased.length && erased[hi] === erased[lo]) hi++
+            out.push(sliceStoredText(item, lo, hi, erased[lo]))
+            lo = hi
+        }
     }
     block.textItems = out
     reindex(block)
@@ -444,12 +376,6 @@ export function setParagraphStyle(
     saveColumn(doc, block)
 }
 
-export class RootTextAuthorConflict extends Error {}
-
-export class RootTextIdentityConflict extends RootTextAuthorConflict {}
-
-export class RootTextWireConflict extends Error {}
-
 function saveTextInDisplayOrder(block: RootTextBlock, order: CrdtId[]): void {
     const ranks = new Map(order.map((id, i) => [crdtIdKey(id), i]))
     const ordered: { rank: number; item: TextItem }[] = []
@@ -465,7 +391,7 @@ function saveTextInDisplayOrder(block: RootTextBlock, order: CrdtId[]): void {
             if (rank === undefined) throw new RootTextIdentityConflict('Cannot locate the character in the text snapshot')
             let hi = lo + 1
             while (hi < chars.length && ranks.get(crdtIdKey(chars[hi]!.itemId)) === rank + hi - lo) hi++
-            ordered.push({ rank, item: sliceStoredText(item, chars, lo, hi) })
+            ordered.push({ rank, item: sliceStoredText(item, lo, hi) })
             last = rank + hi - lo - 1
             lo = hi
         }
@@ -477,16 +403,6 @@ type TextCharacter = CrdtSequenceItem<string | number>
 
 function charsIn(item: TextItem): TextCharacter[] {
     return item.deletedLength === 0 && item.value === null ? [] : [...expandItem(item as TextCharacter)]
-}
-
-/** A split must never turn half of a surrogate pair into U+FFFD on save. */
-function joinedText(chars: TextCharacter[]): string {
-    const value = chars.map(c => c.value).join('')
-    if (/[\ud800-\udfff]/u.test(value)) {
-        throw new RootTextIdentityConflict('The split would divide a native Unicode character')
-    }
-    checkTextBoundary(value, 0)
-    return value
 }
 
 /** A minimal, multi-region text diff for turning an old string into a new one

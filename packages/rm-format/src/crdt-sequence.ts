@@ -31,7 +31,7 @@ export interface CrdtSequenceItem<T> {
 /** An absent value contributes no displayed characters. Its physical row
  * still owns one ID. Strings use UTF-16 units, including surrogate tails. */
 export function runLength({ deletedLength, value }: CrdtSequenceItem<unknown>, absent = 0): number {
-    return deletedLength || (typeof value === 'string' ? value.length : value === null ? absent : 1)
+    return deletedLength || (typeof value === 'string' ? value.length || absent : value === null ? absent : 1)
 }
 
 export class CrdtSequence<T> {

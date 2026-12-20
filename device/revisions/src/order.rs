@@ -338,6 +338,10 @@ fn replay(
 
 /// Check the physical record order as xochitl would read it, without the
 /// chronological sort used when joining independently received records.
+#[cfg_attr(
+    target_arch = "wasm32",
+    allow(dead_code, reason = "The standalone page codec omits archive imports")
+)]
 pub(crate) fn file_sequence(items: Vec<Item>) -> Result<Vec<usize>, &'static str> {
     let mut indices: Vec<_> = (0..items.len()).collect();
     replay(items, &mut indices, None, false, true)

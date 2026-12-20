@@ -4,11 +4,10 @@
  */
 
 import { EMPTY, transfer } from './codec.js'
+import { HEADER_V6 } from './wasm.generated.js'
 import { type CrdtId, crdtId } from './crdt-id.js'
 
-export const HEADER_V6 = new TextEncoder().encode(
-    'reMarkable .lines file, version=6          ',
-)
+export { HEADER_V6 }
 
 /** Wire tag types: low nibble of the tag varuint. */
 export enum TagType {

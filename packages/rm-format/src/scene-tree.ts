@@ -14,6 +14,12 @@ import { type ImageInfoEntry, type RmBlock, type TreeNodeBlock, toSequenceItem, 
 
 export const ROOT_ID: CrdtId = crdtId(0, 1)
 
+/** The 3.29 reader preserves scene text (tag 6) as a raw frame. Its IDs
+ * remain reserved, but it never participates in scene order or placement. */
+export function isSceneChild(block: RmBlock): block is Extract<RmBlock, { itemId: CrdtId }> {
+    return 'itemId' in block && (block.type !== 'sceneTombstoneItem' || block.__wireType === undefined)
+}
+
 export class SceneTree {
     private nodes = new Map<string, Group>()
     rootText: Text | null = null
@@ -189,6 +195,7 @@ export function buildTree(input: Iterable<RmBlock>): SceneTree {
                 )
                 break
             case 'sceneTombstoneItem':
+                if (!isSceneChild(block)) break
                 tree.ensureNode(block.parentId).children.merge(
                     toSequenceItem<SceneItem>(block, null as unknown as SceneItem),
                 )

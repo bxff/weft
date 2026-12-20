@@ -1,8 +1,8 @@
 /**
  * RootText linearization: CRDT character sequence -> styled paragraphs.
  *
- * Port of the device's semantics (cross-checked against rmscene text.py):
- * multi-char items expand to per-char items with IMPLICIT consecutive ids;
+ * The Rust sequence determines the order. For layout and native anchors,
+ * multi-char items expand to per-char items with implicit consecutive IDs.
  * '\n' characters anchor paragraphs (the styles map is keyed by the
  * anchoring char id; the FIRST paragraph anchors at END_MARKER); inline
  * matched format codes 1/2 delimit bold ranges and 3/4 delimit italic ranges.
@@ -209,54 +209,34 @@ export function rootTextView(text: Text) {
     return { expanded, ids, isolated }
 }
 
+/** Layout and handwriting anchors must start a paragraph at the same
+ * clock. A leading newline closes an empty first paragraph. Tombstones
+ * still have a position, even when the deleted character was a newline. */
+function walkParagraphs(
+    view: ReturnType<typeof rootTextView>,
+    start: (id: CrdtId) => void,
+    visit: (item: CrdtSequenceItem<string | number>, isolated: boolean) => void,
+) {
+    if (!view.ids.length) return
+    start(END_MARKER)
+    for (const id of view.ids) {
+        const item = view.expanded.getItem(id)!
+        if (!item.deletedLength && item.value === '\n') start(id)
+        else visit(item, view.isolated.has(id))
+    }
+}
+
 export function linearizeRootText(text: Text): TextParagraph[] {
-    const { expanded, ids, isolated } = rootTextView(text)
-    if (ids.length === 0) return []
-
-    const styleEntryOf = (id: CrdtId) => text.styles.get(crdtIdKey(id))
-
-    const format = rootTextFormatState(expanded, ids)
+    const view = rootTextView(text)
+    const format = rootTextFormatState(view.expanded, view.ids)
     const paragraphs: TextParagraph[] = []
-    let i = 0
-    for (;;) {
-        // paragraph anchor: the '\n' that opened it; END_MARKER for the first.
-        // The first paragraph must NOT swallow a leading '\n' (that's an empty
-        // first paragraph, not this one's anchor), or blank lines collapse.
-        let startId: CrdtId = END_MARKER
-        const head = i < ids.length ? expanded.getItem(ids[i]!)! : null
-        if (paragraphs.length > 0 && head && head.deletedLength === 0 && head.value === '\n') {
-            startId = ids[i]!
-            i++
-        }
-        const spans: TextSpan[] = []
-        while (i < ids.length) {
-            const item = expanded.getItem(ids[i]!)!
-            if (item.deletedLength > 0) {
-                i++
-                continue
-            }
-            const v = isolated.has(ids[i]!) ? '\uFFFD' : item.value
-            if (typeof v === 'number') {
-                format.advance(item)
-                i++
-                continue
-            }
-            if (v === '\n') break // next paragraph's anchor
-            const { bold, italic } = format
-            const last = spans[spans.length - 1]
-            // A formatting marker has no glyph. Paint a whole pair in
-            // the leading unit's style, then resume the current format.
-            if (last && ((last.bold === bold && last.italic === italic) || isSurrogateTail(v))) {
-                last.text += v
-            } else {
-                spans.push({ text: v, bold, italic })
-            }
-            i++
-        }
-        const entry = styleEntryOf(startId)
+    let spans: TextSpan[]
+    walkParagraphs(view, startId => {
+        const entry = text.styles.get(crdtIdKey(startId))
         const props = parseStyleExtra(entry?.extra)
         const sizeCode = props.get(2) ?? 0
         const indentLevel = props.get(3)
+        spans = []
         paragraphs.push({
             startId,
             style: entry?.value ?? ParagraphStyle.PLAIN,
@@ -264,8 +244,20 @@ export function linearizeRootText(text: Text): TextParagraph[] {
             ...(indentLevel !== undefined ? { indentLevel } : {}),
             spans,
         })
-        if (i >= ids.length) break
-    }
+    }, (item, isolated) => {
+        if (item.deletedLength) return
+        if (typeof item.value === 'number') return format.advance(item)
+        const v = isolated ? '\uFFFD' : item.value
+        const { bold, italic } = format
+        const last = spans.at(-1)
+        // Paint a whole pair in the leading unit's style, even when a
+        // nonprinting formatting marker separates the two clocks.
+        if (last && ((last.bold === bold && last.italic === italic) || isSurrogateTail(v))) {
+            last.text += v
+        } else {
+            spans.push({ text: v, bold, italic })
+        }
+    })
     return paragraphs
 }
 
@@ -289,46 +281,24 @@ export interface CharPosition {
 export function rootTextCharPositions(text: Text): CharPosition[]
 export function rootTextCharPositions(text: Text, options?: { includeSurrogateTails?: boolean | undefined }): CharPosition[]
 export function rootTextCharPositions(text: Text, { includeSurrogateTails = false } = {}): CharPosition[] {
-    const { expanded, ids, isolated } = rootTextView(text)
-    if (ids.length === 0) return []
     const out: CharPosition[] = []
-    let i = 0
-    let paragraphIndex = 0
-    for (;;) {
-        // Mirror linearizeRootText: must not consume a leading '\n' or this
-        // map disagrees with the linearizer by one entry.
-        const head = i < ids.length ? expanded.getItem(ids[i]!)! : null
-        if (paragraphIndex > 0 && head && head.deletedLength === 0 && head.value === '\n') {
-            out.push({ id: ids[i]!, paragraphIndex, offset: -1 })
-            i++
-        }
-        let offset = 0
-        while (i < ids.length) {
-            const item = expanded.getItem(ids[i]!)!
-            if (item.deletedLength > 0) {
-                out.push({ id: ids[i]!, paragraphIndex, offset, deleted: true })
-                i++
-                continue
-            }
-            const v = item.value
-            if (typeof v === 'number') {
-                i++
-                continue
-            }
-            if (v === '\n') break
-            // Text edits address one scalar. Native handwriting may instead
-            // be attached to either UTF-16 clock belonging to that scalar.
-            if (isolated.has(ids[i]!)) {
-                out.push({ id: ids[i]!, paragraphIndex, offset, displayOnly: true })
-            } else if (includeSurrogateTails || !isSurrogateTail(v)) {
-                out.push({ id: ids[i]!, paragraphIndex, offset })
-            }
-            offset += v.length
-            i++
-        }
+    let paragraphIndex = -1, offset = 0
+    walkParagraphs(rootTextView(text), id => {
         paragraphIndex++
-        if (i >= ids.length) break
-    }
+        if (paragraphIndex) out.push({ id, paragraphIndex, offset: -1 })
+        offset = 0
+    }, ({ itemId: id, value, deletedLength }, isolated) => {
+        if (deletedLength) {
+            out.push({ id, paragraphIndex, offset, deleted: true })
+            return
+        }
+        if (typeof value === 'number') return
+        // Edits address one scalar. Handwriting can be attached to either
+        // of the UTF-16 clocks belonging to that scalar.
+        if (isolated) out.push({ id, paragraphIndex, offset, displayOnly: true })
+        else if (includeSurrogateTails || !isSurrogateTail(value)) out.push({ id, paragraphIndex, offset })
+        offset += value.length
+    })
     return out
 }
 
