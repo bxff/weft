@@ -5,7 +5,10 @@ import { publicState, validateIncoming, validateSharedView } from './public-stat
 
 type Journal = Awaited<ReturnType<BranchLog['preview']>>['journal']
 type Action = 'merge' | 'update'
-export type TemplateSource = () => { revision: string | undefined; read: () => Promise<Uint8Array | undefined> }
+export type TemplateSource = {
+    prepare(): Promise<void>
+    current(): { revision: string | undefined; read: () => Promise<Uint8Array | undefined> }
+}
 const stale = () => Object.assign(Error('Review the latest changes'), { status: 412 })
 const separate = () => Object.assign(Error('Guest edits need their original page and paper'), { sharing: 'edit', paper: true })
 const snapshot = (stream: Stream, version = stream.version()): Frozen =>
@@ -181,7 +184,8 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
                 throw Error('Invalid publication')
             const prior = sent.get(shared)
             const audience = snapshot(shared)
-            const paper = templates?.()
+            await templates?.prepare()
+            const paper = templates?.current()
             const unchanged = prior?.branch === branch.scope && prior.source === source.version && prior.templates === paper?.revision
             if (unchanged && prior.audience === audience.version) return
             if (branch.log.guest_edits(shared.log, audience.version).length) throw stale()
@@ -210,7 +214,7 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
                     if (!actual || JSON.stringify(document_pages(actual)) !== JSON.stringify(document_pages(state.get('content')!)))
                         throw Error('Published pages are out of order')
                 } finally { trial.close() }
-                if (paper?.revision !== templates?.().revision) throw stale()
+                if (paper?.revision !== templates?.current().revision) throw stale()
                 await shared.guarded(proposal, guarded(source, audience))
             }
             sent.set(shared, { branch: branch.scope, source: source.version, audience: shared.version(), templates: paper?.revision })
