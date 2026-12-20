@@ -154,6 +154,8 @@ impl Directory {
         let mut changed = false;
         let mut result = Ok(());
         let mut repairs = BTreeSet::new();
+        let mut withheld = Vec::new();
+        let mut holds = Vec::new();
         for entry in entries {
             if !current() {
                 return Err(invalid());
@@ -244,12 +246,21 @@ impl Directory {
                     }
                 }
                 let projection = book.project(doc, copy, files, deferred).await;
-                book.stock_reader_update = projection.as_ref().is_err_and(reader_update);
                 signal.held.store(
                     relay::held(&book.journal.lock().unwrap()),
                     std::sync::atomic::Ordering::Release,
                 );
                 match projection {
+                    Ok(Projection::Held(installed, hold)) => {
+                        // Keep existing files in local for the full private
+                        // archive and recheck below. Never repair this copy.
+                        if files.is_none() {
+                            withheld.push(doc.as_str());
+                        }
+                        holds.push((doc, hold));
+                        changed |= installed;
+                        continue;
+                    }
                     // An absent book can also be waiting for its parent.
                     // Any files already here go through keep_partial below.
                     Err(e) if incomplete(&e) => {
@@ -261,7 +272,8 @@ impl Directory {
                         }
                         continue;
                     }
-                    result => result,
+                    Ok(Projection::Applied(installed)) => Ok(installed),
+                    Err(error) => Err(error),
                 }
             } else {
                 visible.insert(doc.clone());
@@ -323,11 +335,8 @@ impl Directory {
         // pass. Release this pass only after every remaining input is safe.
         tokio::task::block_in_place(|| {
             if !current()
-                || !local.is_empty() && {
-                    let after = documents(root)?;
-                    local
-                        .iter()
-                        .any(|(doc, native)| after.get(doc) != Some(native))
+                || (!local.is_empty() || !withheld.is_empty()) && {
+                    !still_captured(&local, &withheld, &documents(root)?)
                 }
             {
                 return Err(invalid());
@@ -341,6 +350,22 @@ impl Directory {
                 let book = self.opened[doc].as_ref().ok_or_else(invalid)?;
                 let writer = relay::Relay::book_writer(&self.relay.writer, &book.key.library, true);
                 changed |= book.align_stock(&state.store, doc, &writer, saved, current)?;
+            }
+            // The directory scan checks sidecars and membership. Also
+            // fence same-name edits to the primary and new install markers
+            // right before the stopped generation can be handed back.
+            for (doc, hold) in holds {
+                let book = self
+                    .opened
+                    .get(doc)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(invalid)?;
+                if !hold.unchanged(&state.store, doc, &book.stock)? {
+                    return Err(invalid());
+                }
+            }
+            if !current() {
+                return Err(invalid());
             }
             // Archived Trash bypasses OpenBook::project. Retire its old
             // pending flag only after the stopped scan has succeeded.
@@ -535,7 +560,7 @@ impl OpenBook {
         copy: Local<'_>,
         files: Option<&Native>,
         deferred: bool,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Projection> {
         copy.verify()?;
         let mut book = Notebook {
             document: doc.to_owned(),
@@ -553,6 +578,7 @@ impl OpenBook {
             self.stock_state = StockState::Unresolved;
             return Err(failure.kind.into());
         }
+        let mut captured = None;
         let result = async {
             if deferred && files.is_none() && !self.journal.lock().unwrap().fully_confirmed() {
                 // With no stock files to preserve, only this install has to wait.
@@ -573,10 +599,23 @@ impl OpenBook {
             } else {
                 None
             };
-            Ok(book.update_observed(copy, observed).await? || files.is_none_or(|f| !f.metadata))
+            // Finish any interrupted delivery and capture this stock copy
+            // before trying a new installation. A reader error during
+            // recovery or capture must still hold the entire generation.
+            let installed = book
+                .update_observed(
+                    Local {
+                        deliver: false,
+                        ..copy
+                    },
+                    observed,
+                )
+                .await?;
+            captured = Some(installed);
+            Ok(book.deliver(copy, None).await? || installed || files.is_none_or(|f| !f.metadata))
         }
         .await;
-        self.stock = book.stamps;
+        self.stock = std::mem::take(&mut book.stamps);
         // Do not release the stopped generation on an unchanged failure.
         // Incomplete downloads and ancestry checks can advance independently.
         self.stock_failure = match &result {
@@ -602,7 +641,80 @@ impl OpenBook {
             }
             Ok(_) => StockState::Clear,
         };
-        result
+        self.stock_reader_update = result.as_ref().is_err_and(reader_update);
+        if self.stock_reader_update && copy.deliver {
+            let writer = copy.writer.ok_or_else(invalid)?;
+            let log = self.journal.lock().unwrap();
+            let joined = log.head(writer).is_some();
+            if !log.install_blocked() && reader_can_wait(files, joined, captured.is_some()) {
+                drop(log);
+                let store = &copy.state.store;
+                let hold = ReaderHold {
+                    absent: files.is_none(),
+                    marker: store
+                        .xochitl_dir
+                        .join(doc)
+                        .join(format!(".weft-enroll-{writer}")),
+                    staged: store.xochitl_dir.join(book.staged_metadata(writer)),
+                };
+                // Never reinterpret a failed check as a partial download.
+                if copy.verify().is_ok() && hold.unchanged(store, doc, &self.stock).unwrap_or(false)
+                {
+                    return Ok(Projection::Held(captured.unwrap_or(false), hold));
+                }
+            }
+        }
+        result.map(Projection::Applied)
+    }
+}
+
+enum Projection {
+    Applied(bool),
+    Held(bool, ReaderHold),
+}
+
+struct ReaderHold {
+    absent: bool,
+    marker: PathBuf,
+    staged: PathBuf,
+}
+
+impl ReaderHold {
+    // Only an untouched first install or a new, unstaged delivery may
+    // wait for firmware independently of the stopped stock generation.
+    fn unchanged(&self, store: &crate::store::Store, doc: &str, stock: &Files) -> io::Result<bool> {
+        store.check_local_lock(doc)?;
+        if !restore::absent(&self.staged)? || !restore::absent(&self.marker)? {
+            return Ok(false);
+        }
+        if self.absent {
+            restore::absent(&store.xochitl_dir.join(doc))
+        } else {
+            Ok(!stock.is_empty() && inventory(store, doc)? == *stock)
+        }
+    }
+}
+
+fn still_captured(
+    local: &BTreeMap<String, Native>,
+    withheld: &[&str],
+    now: &BTreeMap<String, Native>,
+) -> bool {
+    withheld.iter().all(|doc| !now.contains_key(*doc))
+        && local.iter().all(|(doc, files)| now.get(doc) == Some(files))
+}
+
+fn reader_can_wait(files: Option<&Native>, joined: bool, captured: bool) -> bool {
+    match files {
+        None => !joined && !captured,
+        Some(f) => {
+            joined
+                && captured
+                && f.metadata
+                && !f.blocked
+                && f.siblings.is_empty()
+                && f.markers.is_empty()
+        }
     }
 }
 
@@ -856,6 +968,43 @@ fn scan_remote(dir: fs::DirEntry, mut pages: Option<&mut Files>) -> io::Result<b
         }
     }
     Ok(blocked)
+}
+
+#[test]
+fn a_reader_hold_requires_no_copy_or_a_captured_primary() {
+    assert!(reader_can_wait(None, false, false));
+    assert!(!reader_can_wait(None, true, false));
+    assert!(!reader_can_wait(None, false, true));
+    let mut f = Native::default();
+    assert!(!reader_can_wait(Some(&f), true, true));
+    f.metadata = true;
+    assert!(!reader_can_wait(Some(&f), false, true));
+    assert!(!reader_can_wait(Some(&f), true, false));
+    assert!(reader_can_wait(Some(&f), true, true));
+    f.blocked = true;
+    assert!(!reader_can_wait(Some(&f), true, true));
+    f.blocked = false;
+    f.markers.insert("tombstone".into());
+    assert!(!reader_can_wait(Some(&f), true, true));
+    f.markers.clear();
+    let path = std::env::current_exe().unwrap();
+    let stamp = FileStamp::from_metadata(&path.metadata().unwrap()).unwrap();
+    f.siblings.insert("metadata".to_owned(), (path, stamp));
+    assert!(!reader_can_wait(Some(&f), true, true));
+}
+
+#[test]
+fn an_unexpected_stock_item_prevents_release() {
+    let mut local = BTreeMap::new();
+    let mut after = BTreeMap::new();
+    let held = ["waiting"];
+    assert!(still_captured(&local, &held, &after));
+    local.insert("observed".into(), Native::default());
+    assert!(!still_captured(&local, &held, &after));
+    after.insert("observed".into(), Native::default());
+    assert!(still_captured(&local, &held, &after));
+    after.insert("waiting".into(), Native::default());
+    assert!(!still_captured(&local, &held, &after));
 }
 
 #[cfg(test)]
