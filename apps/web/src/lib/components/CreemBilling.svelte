@@ -2,11 +2,12 @@
     import { onMount, tick } from 'svelte'
     import { guardedAccountEmail } from '$lib/auth'
     import type { Access } from '$lib/keys'
+    import type { StorageUsage } from '$lib/library-access'
     import { formatBytes } from '$lib/utils'
 
     let { access, onPlan }: {
         access: Access
-        onPlan?: (free: boolean, usage: { bytes: number; limit: number }) => void
+        onPlan?: (free: boolean, usage: StorageUsage) => void
     } = $props()
     type Period = 'month' | 'annual'
     type Plan = { plusLimit: number; multipleSubscriptions?: boolean } & (

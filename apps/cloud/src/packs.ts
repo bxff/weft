@@ -3,19 +3,18 @@ import {
   check, checkpoint, CHUNK, fail, fields, isId, isStream, prepare, privateHeaders, requested, sha,
 } from "./pack-codec";
 import {
-  authority, commit, commitStreams, getObject, inventory, inventoryTag, type PackContext, publishCheckpoint, read, stage,
+  authority, type Charge, commit, commitStreams, getObject, inventory, inventoryTag, type PackContext, publishCheckpoint, read, stage,
 } from "./pack-store";
 import { readBytes, readJson } from "./request";
 
 export { isStream };
-export { containsSave, exportPacks, initializePacks, inventoryTag, inventoryTags, type PackContext, pruneStaged, streamProof } from "./pack-store";
+export { type Charge, containsSave, exportPacks, initializePacks, inventoryTag, inventoryTags, type PackContext, pruneStaged, streamProof } from "./pack-store";
 
 const json = (value: unknown) => Response.json(value, { headers: privateHeaders });
 const denied = () => fail(403, "Access denied");
 const owner = (ctx: PackContext) => ctx.owner && (ctx.via === "clerk" || ctx.via === "selfhost");
 
-export async function appendPack(tx: SQL, ctx: PackContext,
-  admit: (delta: number, scope: string, staging?: boolean, smallEdits?: boolean) => Promise<void>,
+export async function appendPack(tx: SQL, ctx: PackContext, admit: Charge,
   generation: number, stream: string, entries: unknown) {
   const batch = prepare(stream, entries);
   return commit(tx, ctx, admit, stream, await authority(tx, ctx, stream, generation, true), batch, false);

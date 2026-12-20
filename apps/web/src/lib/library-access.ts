@@ -85,9 +85,11 @@ export async function newPassword(value: string, signal: AbortSignal) {
 
 type Secret = CryptoKey | Awaited<ReturnType<typeof passkey>> | Awaited<ReturnType<typeof newPassword>>
 type Device = Awaited<ReturnType<typeof browserDevice>>
+type StorageAmount = { bytes: number; limit: number }
+export type StorageUsage = StorageAmount & { combined?: StorageAmount & { active: number } }
 type Account = {
     existing: boolean; root?: string; tag?: string; envelope?: string
-    generation?: number; import?: boolean; transferring?: boolean; usage?: { bytes: number; limit: number }
+    generation?: number; import?: boolean; transferring?: boolean; usage?: StorageUsage
 }
 type Slots = Record<string, string>
 type Method = 'password' | 'passkey' | 'recovery' | 'link'

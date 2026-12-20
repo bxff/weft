@@ -253,7 +253,8 @@ export async function read(tx: SQL, user: string, stream: string, want: ReturnTy
   return { saves, more };
 }
 
-type Charge = (delta: number, scope: string, staging?: boolean, smallEdits?: boolean) => Promise<void>;
+type Promotion = { bytes: number; expires: number };
+export type Charge = (delta: number, scope: string | string[], staging?: boolean, smallEdits?: boolean, promoted?: Promotion) => Promise<void>;
 export type PackContext = {
   user: string;
   via: "clerk" | "selfhost" | "device" | "apikey" | "share";
@@ -277,9 +278,10 @@ export async function authority(tx: SQL, ctx: PackContext, stream: string, gener
   return { generation: row?.shared ? Number(row.share_generation) : generation, revision: Number(row?.revision ?? 0) };
 }
 
-async function publish(tx: SQL, user: string, stream: string, charge: Charge, bytes: number,
-                       smallEdits = false, logical = false) {
-  await charge(bytes, stream, false, smallEdits);
+async function publish(tx: SQL, user: string, stream: string, charge: Charge, growth: number,
+                       promoted: Promotion, smallEdits = false, logical = false) {
+  const bytes = growth + promoted.bytes;
+  await charge(bytes, stream, false, smallEdits, promoted);
   const [result] = await tx`UPDATE pack_streams SET bytes=bytes+${bytes},revision=revision+1,
     tag=${logical ? blockTag(tx, user, stream) : tx`tag`}
     WHERE user_id=${user} AND stream=${stream} RETURNING revision`;
@@ -418,10 +420,10 @@ async function unpackNeighbors(tx: SQL, user: string, stream: string, updates: E
 
 type Reference = { id: string; delta: number; required: boolean };
 
-async function pin(tx: SQL, user: string, stream: string, generation: number, refs: Reference[], kind: "save" | "checkpoint"): Promise<number> {
-  if (!refs.length) return 0;
+async function pin(tx: SQL, user: string, stream: string, generation: number, refs: Reference[], kind: "save" | "checkpoint"): Promise<Promotion> {
+  if (!refs.length) return { bytes: 0, expires: Infinity };
   const [result] = await tx`WITH available AS MATERIALIZED (
-    SELECT o.id,r.delta,CASE WHEN o.expires_at IS NULL THEN 0 ELSE octet_length(o.bytes)+64 END charge
+    SELECT o.id,r.delta,o.expires_at,CASE WHEN o.expires_at IS NULL THEN 0 ELSE octet_length(o.bytes)+64 END charge
     FROM jsonb_to_recordset(${refs}::jsonb) AS r(id text,delta int,required boolean)
     JOIN pack_objects o ON o.user_id=${user} AND o.stream=${stream} AND o.id=r.id
     WHERE (NOT r.required OR o.generation=${generation})
@@ -431,10 +433,13 @@ async function pin(tx: SQL, user: string, stream: string, generation: number, re
     UPDATE pack_objects o SET expires_at=NULL,active_refs=o.active_refs+a.delta,
       in_history=o.in_history OR ${kind === "save"},
       checkpoint_refs=o.checkpoint_refs+${kind === "save" ? 0 : 1}
-      FROM available a WHERE o.user_id=${user} AND o.stream=${stream} AND o.id=a.id RETURNING a.charge
-  ) SELECT count(*)::int AS n,coalesce(sum(charge),0) AS charge FROM pinned`;
+      FROM available a WHERE o.user_id=${user} AND o.stream=${stream} AND o.id=a.id RETURNING a.charge,a.expires_at
+  ) SELECT count(*)::int AS n,coalesce(sum(charge),0) AS charge,
+    (extract(epoch FROM min(expires_at))*1000)::float8 AS expires FROM pinned`;
   if (result.n !== refs.length) fail(409, "Unavailable encrypted object");
-  return Number(result.charge);
+  // A refused save rolls these pins back. Its retry still needs the original
+  // staged objects, even when an unrelated upload has the same size.
+  return { bytes: Number(result.charge), expires: result.expires ?? Infinity };
 }
 
 export async function commit(tx: SQL, ctx: PackContext, admit: Charge, stream: string,
@@ -482,8 +487,8 @@ export async function commit(tx: SQL, ctx: PackContext, admit: Charge, stream: s
   if (!bytes) return { revision, inserted: 0 };
   if (!replace) await refreshBlocks(tx, user, stream, updates);
   const objects = await pin(tx, user, stream, generation, Array.from(refs.values()), "save");
-  const small = !replace && !objects && updates.every(e => length(e) <= 4096);
-  return { revision: await publish(tx, user, stream, admit, bytes + objects, small, !replace), inserted: replace ? 0 : updates.length };
+  const small = !replace && !objects.bytes && updates.every(e => length(e) <= 4096);
+  return { revision: await publish(tx, user, stream, admit, bytes, objects, small, !replace), inserted: replace ? 0 : updates.length };
 }
 
 // A move or first publication must update the directory and every affected
@@ -491,7 +496,7 @@ export async function commit(tx: SQL, ctx: PackContext, admit: Charge, stream: s
 export async function commitStreams(tx: SQL, ctx: PackContext, admit: Charge, generation: number,
                                     writes: { stream: string; tag: string | null; entry: Entry }[]) {
   const streams = writes.map(w => w.stream);
-  for (const stream of streams) await admit(0, stream);
+  await admit(0, streams);
   const rows = await tx<{stream: string; shared: boolean; revision: string}[]>`
     SELECT stream,shared,revision FROM pack_streams WHERE user_id=${ctx.user}
       AND stream IN (SELECT jsonb_array_elements_text(${streams}::jsonb))`;
@@ -604,9 +609,9 @@ export async function publishCheckpoint(tx: SQL, user: string, stream: string, g
   const [last] = await tx`SELECT coalesce(max(ordinal),0)::text AS n FROM pack_checkpoints
     WHERE user_id=${user} AND stream=${stream}`;
   const ordinal = BigInt(last.n) + 1n;
-  const bytes = await pin(tx, user, stream, generation, refs, "checkpoint");
+  const objects = await pin(tx, user, stream, generation, refs, "checkpoint");
   const freed = await retireCheckpoint(tx, user, stream, olderCheckpoint(ordinal));
-  await publish(tx, user, stream, admit, bytes + JSON.stringify(publication).length - freed);
+  await publish(tx, user, stream, admit, JSON.stringify(publication).length - freed, objects);
   await tx`INSERT INTO pack_checkpoints(user_id,stream,id,revision,publication,ordinal)
     SELECT user_id,stream,${publication.id},revision,${publication}::jsonb,${String(ordinal)}::bigint
     FROM pack_streams WHERE user_id=${user} AND stream=${stream}`;

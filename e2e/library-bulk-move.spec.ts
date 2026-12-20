@@ -407,6 +407,24 @@ test('a pending local edit names the paused notebook before a verified key expor
     expect(writes).toEqual([])
 })
 
+test('Settings distinguishes active sync from the total with retained copies', async ({ page }) => {
+    await createLibrary(page)
+    await page.route('**/api/account/library', async route => {
+        const response = await route.fetch()
+        const account = await response.json()
+        // An older archive can be larger than the active signed history.
+        account.usage = { bytes: 3 * 1024 ** 3, limit: 1024 ** 3,
+            combined: { active: 1024 ** 2, bytes: 2 * 1024 ** 3, limit: 2 * 1024 ** 3 } }
+        return route.fulfill({ response, json: account })
+    })
+    await page.goto('/settings')
+    await button(page, 'Storage & sync').click()
+    const sync = page.getByRole('dialog', { name: 'Storage & sync' })
+    await expect(sync.getByText('Active sync · 1 MiB of 1 GiB')).toBeVisible()
+    await expect(sync.getByText('Including recovery copies and uploads · 2 GiB of 2 GiB')).toBeVisible()
+    await expect(sync.getByText(/You can still export your notes/)).toBeVisible()
+})
+
 test('Settings keeps a paused notebook in the same folder when sync resumes', async ({ page }) => {
     await createLibrary(page)
     await createItem(page, 'Work', 'folder')

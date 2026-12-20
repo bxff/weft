@@ -1,4 +1,5 @@
 <script lang="ts">
+    import type { StorageUsage } from '$lib/library-access'
     import { formatBytes } from '$lib/utils'
     import { ChevronLeft, ChevronRight } from '@lucide/svelte'
     import type { Library } from '../../../../../device/revisions/client'
@@ -6,7 +7,7 @@
     type Item = ReturnType<Library['list']>[number]
     let { items, usage, disabled, set }: {
         items: Item[]
-        usage: { bytes: number; limit: number } | undefined
+        usage: StorageUsage | undefined
         disabled: boolean
         set: (id: string, enabled: boolean) => void
     } = $props()
@@ -18,7 +19,15 @@
             a.metadata.visibleName.localeCompare(b.metadata.visibleName)))
 </script>
 
-{#if usage}
+{#if usage?.combined}
+    <div class="my-3 space-y-1">
+        <p class="font-medium">Active sync · {formatBytes(usage.combined.active)} of {formatBytes(usage.limit)}</p>
+        <p>Including recovery copies and uploads · {formatBytes(usage.combined.bytes)} of {formatBytes(usage.combined.limit)}</p>
+        {#if usage.combined.bytes >= usage.combined.limit}
+            <p>Free storage is full. New uploads will wait. You can still export your notes.</p>
+        {/if}
+    </div>
+{:else if usage}
     <p class="my-3 font-medium">{formatBytes(usage.bytes)}{usage.limit ? ' of ' + formatBytes(usage.limit) : ''} used</p>
 {/if}
 <p>Uncheck a file or folder to pause sync. Copies already in Weft stay saved.</p>

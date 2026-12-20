@@ -7,7 +7,7 @@
     import { currentUserLabel, signOut } from '$lib/auth'
     import { Search, ArchiveRestore, ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Copy, Download, History, FileText, FolderInput, Shapes, SquareCheck, Pencil, Pin, PinOff, Trash2, Upload } from '@lucide/svelte'
     import syncPaused from './sync-paused.svg?inline'
-    import { LibraryAccess } from '$lib/library-access'
+    import { LibraryAccess, type StorageUsage } from '$lib/library-access'
     import LibrarySignIn from './LibrarySignIn.svelte'
     import SyncSelection from './SyncSelection.svelte'
     import { forgetInstaller, installer, sendProfile } from '$lib/tablet-connect'
@@ -75,7 +75,7 @@
     let selection = $state.raw<Item[]>([])
     let policy = $state.raw<Library['syncWindow']>()
     let usage = $derived(account?.usage)
-    function onPlan(free: boolean, current: { bytes: number; limit: number }) {
+    function onPlan(free: boolean, current: StorageUsage) {
         usage = current
         if (policy) policy = { ...policy, free, limit: current.limit }
     }

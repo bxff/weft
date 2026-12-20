@@ -123,7 +123,9 @@ Self-hosted accounts keep their full history online by default. To enable the [5
 
 In a `cloud` environment override, set `WEFT_FREE_SYNC_WINDOW_ACCOUNTS` to exact Clerk user IDs separated by commas. Set `WEFT_FREE_SYNC_CAP_BYTES` to change the 1 GiB Free cap. Recreate the relay with that override.
 
-A synced notebook stops counting against the active allowance only after the tablet and a verified backup match its history. Its encrypted data still takes disk space. New tablet-only notebooks may wait on the original tablet for their first upload. Removing an account from the list stops new pauses. Keep the original tablet available to bring files back online.
+A synced notebook stops counting against the active allowance only after the tablet and a verified backup match its history. Its encrypted data still takes disk space. For accounts using the Free window, the combined limit is twice the active allowance. It counts active data, retained history and unexpired uploads. Growth beyond it returns HTTP 507 with `reason: "retained"`. Lowering a limit preserves existing files and exports.
+
+New tablet-only notebooks may wait on the original tablet for their first upload. Removing an account from the list stops new pauses. Keep the original tablet available to bring files back online.
 
 ### Check usage and change a quota
 

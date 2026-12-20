@@ -12,10 +12,12 @@ type Guest = NonNullable<Awaited<ReturnType<typeof authorizeShare>>>;
 type Need = {
   time: number; scope: string; growth: number; revision: number; held: boolean;
   guarded?: ReadonlyMap<string, number>; staged?: number;
+  limit: number; combinedGrowth: number; expires: number; write: number; promoted: number;
 };
-type Batch = { guarded: Map<string, number>; refusal?: { need: Need; limit: number; error: Response } };
+type Batch = { guarded: Map<string, number>; peak: number; refusal?: { need: Need; error: Response } };
 type ChargeOptions = {
-  staging?: boolean; useReserve?: boolean; prior?: number; guest?: boolean; batch?: Batch; directory?: string;
+  staging?: boolean; useReserve?: boolean; returning?: boolean; prior?: number; promoted?: number; expires?: number;
+  guest?: boolean; batch?: Batch; directory?: string;
 };
 type Counters = { quota507: number; capacity: number };
 const pause = () => Response.json({ error: "server storage is full; try again when space is available", reason: "capacity" }, { status: 507 });
@@ -81,28 +83,57 @@ export class Usage {
     if (this.free.has(user)) return await this.store.creem.pending(user, tx) ? "unknown" : "free";
   }
 
-  async limit(user: string, tx = this.store.sql) {
+  private async allowance(user: string, tx: SQL) {
     const plan = await this.plan(user, tx);
     const override = await this.store.userQuotaOverride(user, tx);
-    if (plan === "plus") return override ?? this.billing!.plusLimit;
-    if (override && override > this.freeLimit) return override;
+    if (plan === "plus") return { limit: override ?? this.billing!.plusLimit, combined: 0 };
     const quota = override ?? this.defaultQuota;
-    return plan ? Math.min(quota || this.freeLimit, this.freeLimit) : quota;
+    if (!plan) return { limit: quota, combined: 0 };
+    const limit = override && override > this.freeLimit ? override : Math.min(quota || this.freeLimit, this.freeLimit);
+    return { limit, combined: Math.min(Number.MAX_SAFE_INTEGER, 2 * limit) };
+  }
+
+  async limit(user: string, tx = this.store.sql) {
+    return (await this.allowance(user, tx)).limit;
+  }
+
+  // Offload only transfers bytes from accounts.bytes to sync_window.charge.
+  // A promoted attachment has already left staging when its save is charged.
+  private async stored(tx: SQL, user: string, combined: boolean, staging?: string) {
+    const [row] = await tx`SELECT bytes::float8, legacy_bytes::float8 AS legacy,
+      CASE WHEN ${combined} THEN (SELECT coalesce(sum(charge),0)::float8 FROM sync_window
+        WHERE user_id=${user} AND state!='online') ELSE 0 END AS held, staged, own,
+      (extract(epoch FROM statement_timestamp())*1000)::float8 AS measured
+      FROM accounts CROSS JOIN (
+        SELECT coalesce(sum(octet_length(bytes)+64),0)::float8 AS staged,
+          coalesce(sum(octet_length(bytes)+64) FILTER (WHERE stream=${staging ?? ""}),0)::float8 AS own
+        FROM pack_objects WHERE ${combined || !!staging} AND user_id=${user} AND expires_at>statement_timestamp()
+      ) uploads WHERE user_id=${user}`;
+    return row ?? { bytes: 0, legacy: 0, held: 0, staged: 0, own: 0, measured: Date.now() };
   }
 
   async report(user: string, tx = this.store.sql) {
-    return { bytes: await this.store.usageTotal(user, tx), limit: await this.limit(user, tx) };
+    const { limit, combined } = await this.allowance(user, tx);
+    if (!combined) return { bytes: await this.store.usageTotal(user, tx), limit };
+    const { bytes, legacy, held, staged } = await this.stored(tx, user, true);
+    // Preserve the legacy usage field for older clients. The Free breakdown
+    // shows the actual active charge even during an encrypted transfer.
+    return { bytes: Math.max(bytes, legacy), limit, combined: { active: bytes, bytes: bytes + held + staged, limit: combined } };
   }
 
   hasSpace(incoming = 0) {
     return this.disk === null || hasStorageHeadroom(this.disk, HOSTED_STORAGE_RESERVE, incoming);
   }
 
-  capacityPause(user: string) {
+  private markCapacity(user: string) {
     this.counters.capacity++;
     this.pressure.delete(user);
     this.full.set(user, Date.now() + 60_000);
     if (this.full.size > 4096) this.full.delete(this.full.keys().next().value!);
+  }
+
+  capacityPause(user: string) {
+    this.markCapacity(user);
     return pause();
   }
 
@@ -114,21 +145,28 @@ export class Usage {
     if (this.pressure.size > 4096) this.pressure.delete(this.pressure.keys().next().value!);
   }
 
-  async need(tx: SQL, user: string, limit: number) {
+  async need(tx: SQL, user: string, limit: number, confirming = false) {
     const need = this.pressure.get(user);
-    if (!need || Date.now() - need.time >= 60_000 || !limit) return;
+    if (!need) return;
+    if (Date.now() - need.time >= 60_000 || need.limit !== limit) {
+      this.pressure.delete(user);
+      return;
+    }
     // Use the same active bytes as charge(). A retained legacy copy affects
     // the storage report, but rotating more notebooks cannot reduce it.
-    const [account] = await tx`SELECT bytes::float8 FROM accounts WHERE user_id=${user}`;
-    const active = account?.bytes ?? 0;
-    if (active + need.growth <= limit) return;
+    const { combined } = await this.allowance(user, tx);
+    // Serialize only the final decision with other owners' admissions.
+    // The calling tablet has already proved both copies at this point.
+    if (confirming && this.capacity && !need.held) await tx`SELECT pg_advisory_xact_lock(1877,2)`;
+    const { bytes: active, held: retained, staged, own, measured } = await this.stored(tx, user, !!combined, need.scope);
+    if (measured >= need.expires || active + need.growth <= limit) return;
+    // New writes or separate uploads can make a previous challenge futile.
+    if (combined && !need.held && active + retained + staged + need.combinedGrowth > combined) return;
     // A successful return changes the charge without changing the revision.
     const { revision, held, used } = await pressureTarget(tx, user, need.scope);
     if (revision !== need.revision || held !== need.held) return;
     if (need.staged !== undefined) {
-      const [current] = await tx`SELECT coalesce(sum(octet_length(bytes)+64),0)::float8 AS n
-        FROM pack_objects WHERE user_id=${user} AND stream=${need.scope} AND expires_at>statement_timestamp()`;
-      if (current.n !== need.staged || active + current.n > limit && active + need.growth - current.n <= limit) return;
+      if (own !== need.staged || active + own > limit && active + need.growth - own <= limit) return;
     }
     // Count only known online notebooks outside the pending transaction.
     // Directories, shares and other fixed bytes cannot fund a new upload.
@@ -147,7 +185,17 @@ export class Usage {
             AND EXISTS(SELECT 1 FROM recovery_receipts r WHERE r.user_id=w.user_id AND r.stream=w.library
               AND r.revision=s.revision)
             AND NOT EXISTS(SELECT 1 FROM guarded g WHERE g.stream=w.library)) AS movable`;
-    if (!budget.changed) return { ...need, cutoff, fits: active - budget.movable + need.growth <= limit };
+    if (budget.changed) return;
+    // Unrelated staging cannot trigger rotation, but a new staged object
+    // still needs enough active room alongside those outstanding uploads.
+    const other = need.staged === undefined ? 0 : staged - own;
+    const fits = active - budget.movable + need.growth + other <= limit;
+    if (fits && !held && (!this.hasSpace(need.write * 2) || this.capacity &&
+        await this.physical(tx) + need.write - need.promoted > this.capacity * 0.85)) {
+      this.markCapacity(user);
+      return;
+    }
+    return { ...need, cutoff, fits };
   }
 
   // Held Free history remains durable, so still occupies the physical budget.
@@ -173,47 +221,54 @@ export class Usage {
   }
 
   async charge(tx: SQL, user: string, scope: string, delta: number,
-               { staging, useReserve, prior = 0, guest, batch, directory }: ChargeOptions = {}) {
+               { staging, useReserve, returning, prior = 0, promoted = 0, expires = Infinity, guest, batch, directory }: ChargeOptions = {}) {
     if (!Number.isSafeInteger(delta)) throw Error("Invalid charge");
     if (!delta) return;
-    if (batch?.refusal) {
-      // Still validate the complete atomic save before recording pressure.
-      // The transaction will roll back. Include every remaining stream and
-      // the peak reserve needed at any step, without charging it twice.
-      const { need, limit } = batch.refusal;
-      need.growth = Math.max(need.growth, prior + delta + reserveFor(delta, limit, useReserve));
-      return;
-    }
     if (delta > 0) {
-      const limit = await this.limit(user, tx);
+      const { limit, combined } = await this.allowance(user, tx);
       if (limit) {
-        const [account] = await tx`SELECT bytes::float8,legacy_bytes::float8 FROM accounts WHERE user_id=${user}`;
+        const account = await this.stored(tx, user, !!combined && !returning, staging ? scope : undefined);
         const reserve = reserveFor(delta, limit, useReserve);
-        // Temporary uploads compete for the same remaining allowance across
-        // all streams. A committed edit still takes priority over staging.
-        const staged = staging ? (await tx`SELECT coalesce(sum(octet_length(bytes)+64),0)::float8 AS total,
-          coalesce(sum(octet_length(bytes)+64) FILTER (WHERE stream=${scope}),0)::float8 AS own
-          FROM pack_objects WHERE user_id=${user} AND expires_at>statement_timestamp()`)[0] : { total: 0, own: 0 };
-        const growth = staged.own + delta + reserve;
-        if (account.bytes + staged.total + delta + reserve > limit) {
+        const { staged, own } = account;
+        const total = account.bytes + account.held + staged;
+        // Moving an existing tablet copy back online adds no stored bytes.
+        // Moving more files offline can never fund a combined-limit failure.
+        if (combined && !returning && total + delta + reserve > combined) {
+          if (!batch?.refusal) this.counters.quota507++;
+          throw Response.json({ error: "Free storage including recovery copies is full", reason: "retained",
+            usage: total - prior + promoted, limit: combined, reserved: reserve }, { status: 507 });
+        }
+        const growth = prior + delta + reserve;
+        // The first bulk step can require the largest combined reserve
+        // even when only a later step exceeds the active allowance.
+        const combinedGrowth = Math.max(batch?.peak ?? -Infinity, growth - promoted);
+        if (batch) batch.peak = combinedGrowth;
+        if (batch?.refusal) {
+          // Continue checking all parts of a doomed atomic save. Provisional
+          // charges roll back with the write. Record both peak requirements.
+          const { need } = batch.refusal;
+          need.growth = Math.max(need.growth, growth);
+          need.combinedGrowth = combinedGrowth;
+          need.expires = expires;
+          need.write = prior + delta;
+          need.promoted = promoted;
+        } else if (account.bytes + (staging ? staged : 0) + delta + reserve > limit) {
           this.counters.quota507++;
           const error = Response.json({ error: "storage quota exceeded", reason: "quota", class: "created",
-            usage: Math.max(account.bytes - prior, account.legacy_bytes), limit, reserved: reserve }, { status: 507 });
+            usage: Math.max(account.bytes - prior, account.legacy), limit, reserved: reserve }, { status: 507 });
           // Neither a guest nor unrelated temporary uploads may displace
           // the owner's recent notebooks or supersede a pending edit.
-          const overbooked = account.bytes + staged.own > limit && account.bytes + delta + reserve <= limit;
-          if (!guest && !overbooked && account.bytes + growth > limit) {
-            const { revision, held } = await pressureTarget(tx, user, scope);
-            const guarded = directory ? new Map([[directory, (await pressureTarget(tx, user, directory)).revision]]) : batch?.guarded;
-            const need = { time: Date.now(), scope, growth: growth + prior, revision, held, ...(staging && { staged: staged.own }),
-              ...(guarded && { guarded }) };
-            if (batch && !staging) {
-              batch.refusal = { need, limit, error };
-              return;
-            }
+          const overbooked = account.bytes + own > limit && account.bytes + delta + reserve <= limit;
+          if (guest || overbooked || account.bytes + own + delta + reserve <= limit) throw error;
+          const { revision, held } = await pressureTarget(tx, user, scope);
+          const guarded = batch?.guarded ?? (directory && new Map([[directory, (await pressureTarget(tx, user, directory)).revision]]));
+          const need = { time: Date.now(), scope, growth: growth + own, combinedGrowth, expires, limit, revision, held,
+            write: prior + delta, promoted, ...(staging && { staged: own }), ...(guarded && { guarded }) };
+          if (!batch || staging) {
             this.remember(user, need);
+            throw error;
           }
-          throw error;
+          batch.refusal = { need, error };
         }
       }
     }
@@ -254,26 +309,32 @@ export class Usage {
           }
         }
         const fresh = write && this.capacity > 0 && await this.store.usageTotal(user, tx) === 0;
-        let growth = 0, charged = 0;
-        const result = await action(tx, async (delta, scope, staging, smallEdits = false) => {
+        let growth = 0, charged = 0, promoted = 0, expires = Infinity;
+        const result = await action(tx, async (delta, scope, staging, smallEdits = false, pinned) => {
           if (!write) throw Error("Charge in a read transaction");
-          if (scope !== stream) await check(scope);
-          // Atomic commits preflight every dependency with a zero charge.
-          // All must remain online for the same transaction to be retried.
-          if (!delta) {
-            batch ??= { guarded: new Map(stream ? [[stream, 0]] : []) };
-            batch.guarded.set(scope, 0);
+          if (Array.isArray(scope)) {
+            // One preflight for every dependency, including an account key
+            // change with thousands of expected streams. Snapshot the old
+            // revisions before any marker or directory publication.
+            if (delta || guest || batch || charged) throw Error("Invalid atomic preflight");
+            const scopes = guardedDirectory ? [...scope, guardedDirectory] : scope;
+            const rows = await tx<{ id: string; revision: number; state: string | null }[]>`
+              SELECT g.id,coalesce(s.revision,0)::float8 AS revision,w.state
+              FROM jsonb_array_elements_text(${scopes}::jsonb) g(id)
+              LEFT JOIN pack_streams s ON s.user_id=${user} AND s.stream=g.id
+              LEFT JOIN sync_window w ON w.user_id=${user} AND w.library=g.id`;
+            if (rows.some(row => row.state && row.state !== "online")) throw unavailable();
+            batch = { peak: 0, guarded: new Map(rows.map(row => [row.id, row.revision])) };
             return;
           }
-          if (batch && !charged) {
-            // Snapshot before the first publication advances its revision.
-            const rows = await tx`SELECT stream,revision::float8 FROM pack_streams
-              WHERE user_id=${user} AND stream IN (SELECT jsonb_array_elements_text(${[...batch.guarded.keys()]}::jsonb))`;
-            for (const row of rows) batch.guarded.set(row.stream, row.revision);
-          }
+          if (scope !== stream && !batch?.guarded.has(scope)) await check(scope);
           if (guest && delta > 0) await guest.charge(tx, delta, staging);
+          if (pinned) {
+            promoted += pinned.bytes;
+            expires = Math.min(expires, pinned.expires);
+          }
           await this.charge(tx, user, scope, delta, {
-            staging: !!staging, useReserve: smallEdits, prior: charged, guest: !!guest, ...(batch && { batch }),
+            staging: !!staging, useReserve: smallEdits, prior: charged, promoted, expires, guest: !!guest, ...(batch && { batch }),
             ...(guardedDirectory && { directory: guardedDirectory }),
           });
           if (!staging) charged += delta;
