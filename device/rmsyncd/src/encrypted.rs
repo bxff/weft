@@ -1311,7 +1311,7 @@ impl Notebook {
                 .collect();
             // A reinstalled tablet can hold any complete published revision.
             // Never turn an exact older save into an independent new edit.
-            let intermediate = if let Some(first) = &candidates.first {
+            let preferred = if let Some(first) = &candidates.first {
                 let document = ("document".to_owned(), self.document.as_bytes().to_vec());
                 let prior = Files::new();
                 let local = std::iter::once(Ok(document))
@@ -1322,17 +1322,17 @@ impl Notebook {
                             .chain(&staged)
                             .map(|(key, blank)| Ok((key.clone(), blank.clone()))),
                     );
-                journal
-                    .enrollment_point(first, &candidates.selected, local)?
-                    .filter(|id| *id != first && *id != candidates.selected)
+                journal.enrollment_point(first, &candidates.selected, local)?
             } else {
                 None
             };
             let mut pins = Vec::new();
-            for pin in std::iter::once(candidates.selected.as_str())
-                .chain(intermediate)
+            // A complete exact match always wins. For two independently
+            // changed listings, prefer the one whose native pages agree.
+            let ends = std::iter::once(candidates.selected.as_str())
                 .chain(candidates.first.as_deref())
-            {
+                .filter(|pin| Some(*pin) != preferred);
+            for pin in preferred.into_iter().chain(ends) {
                 if !journal.live_contains(&self.library, pin)
                     || journal.read(pin, "document")?.as_deref() != Some(self.document.as_bytes())
                 {

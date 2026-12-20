@@ -10,6 +10,24 @@ use tempfile::NamedTempFile;
 use tokio::{io, process::Command, time::Instant};
 
 const HELPER: &str = "/home/root/.local/bin/weft-tablet";
+// The optional helper has its own lifetime. Never replace a symlink, a
+// directory or an unrelated executable, and never run an existing file
+// to identify it. The help banner is also present in older ARM builds.
+const HELPER_PATH: &str = r#"set -eu
+umask 077
+[ "$(id -u)" -eq 0 ] || { echo 'Use the tablet root account.' >&2; exit 1; }
+dir=/home/root/.local/bin
+target=$dir/weft-tablet
+recognized() {
+    [ -f "$1" ] && [ ! -L "$1" ] &&
+    LC_ALL=C tr '\000' '\n' <"$1" | LC_ALL=C grep -qF 'weft-tablet [--host SSH_ALIAS]'
+}
+if [ -L /home/root/.local ] || [ -L "$dir" ] ||
+   { { [ -e "$target" ] || [ -L "$target" ]; } && { [ ! -x "$target" ] || ! recognized "$target"; }; }; then
+    echo 'Refusing to change an unrecognized weft-tablet path.' >&2
+    exit 1
+fi
+"#;
 const SSH_OPTS: &[&str] = &[
     "-a",
     "-x",
@@ -40,7 +58,8 @@ pub const HELP: &str =
   wake [--ssh-only]              Wait for SSH and optionally wake the display
   sleep                          Ask Xochitl for normal sleep
   ssh [COMMAND ...]              Open a shell or run an SSH command
-  install TABLET_BINARY          Upload and verify the tablet helper
+  install TABLET_BINARY          Install or update the optional tablet helper
+  uninstall                      Remove only the optional tablet helper
   screenshot [FILE.png|-]        Capture the tablet's screen as PNG
   documents [FOLDER_ID]          List native documents as JSON
   export-pdf DOC_ID [FILE.pdf|-]  Export a PDF using the tablet's stock renderer
@@ -169,7 +188,7 @@ impl Options {
                 )));
             }
             if !announced {
-                eprintln!("Waiting for the tablet to wake and accept SSH through the VPS.");
+                eprintln!("Waiting for the tablet to wake and accept SSH.");
                 announced = true;
             }
             tokio::time::sleep(remaining.min(Duration::from_millis(1250))).await;
@@ -240,18 +259,18 @@ impl Options {
             "expected a tablet executable file between 1 byte and 32 MiB"
         );
         let script = format!(
-            r#"set -eu
-umask 077
-[ "$(id -u)" -eq 0 ]
-dir=/home/root/.local/bin
+            r#"{HELPER_PATH}
 mkdir -p "$dir"
 tmp=$(mktemp "$dir/.weft-tablet.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
 cat >"$tmp"
 [ "$(wc -c <"$tmp")" -eq {} ]
+recognized "$tmp" || {{ echo 'Expected a weft-tablet executable.' >&2; exit 1; }}
 chmod 700 "$tmp"
-"$tmp" device-check
-mv -f "$tmp" "$dir/weft-tablet"
+check=$("$tmp" device-check)
+[ "$check" = 'Tablet model verified.' ] || {{ echo 'Tablet helper check failed.' >&2; exit 1; }}
+mv -f "$tmp" "$target"
+echo 'Tablet model verified. Installed weft-tablet.'
 "#,
             metadata.len()
         );
@@ -259,6 +278,28 @@ mv -f "$tmp" "$dir/weft-tablet"
             self.ssh(&[&script]).stdin(Stdio::from(file)),
             Duration::from_secs(90),
         )
+        .await
+    }
+
+    async fn uninstall(&self) -> Result<()> {
+        self.call(&[&format!(
+            r#"{HELPER_PATH}
+if [ ! -e "$target" ]; then
+    echo 'The tablet helper is already absent.'
+    exit 0
+fi
+for base in /usr/lib/systemd/system /etc/systemd/system /run/systemd/system; do
+    for unit in "$base"/weft-tablet-private-* "$base"/*.wants/weft-tablet-private-*; do
+        if [ -e "$unit" ] || [ -L "$unit" ]; then
+            echo 'Remove the private weft-tablet services from a separate Wi-Fi SSH session first. See the weft-tablet README.' >&2
+            exit 1
+        fi
+    done
+done
+rm -f "$target"
+echo 'Removed the tablet helper.'
+"#
+        )])
         .await
     }
 }
@@ -270,7 +311,8 @@ pub async fn run(options: Options, command: &str, args: &[String]) -> Result<()>
     );
     geometry::rotation(&options.rotation)?;
     match command {
-        "doctor" | "sleep" | "status" | "orientation" | "display-state" | "power-log" => {
+        "doctor" | "sleep" | "status" | "orientation" | "display-state" | "power-log"
+        | "uninstall" => {
             ensure!(args.is_empty(), "usage: {command}")
         }
         "keep-awake" | "allow-suspend" | "install" => {
@@ -377,6 +419,7 @@ pub async fn run(options: Options, command: &str, args: &[String]) -> Result<()>
                 .await
         }
         "install" => options.install(&args[0]).await,
+        "uninstall" => options.uninstall().await,
         _ => {
             let mut call = vec![HELPER, "input", &options.rotation, command];
             call.extend(args.iter().map(String::as_str));
