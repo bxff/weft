@@ -1,23 +1,19 @@
-//! The tablet and the offline importer use the same template bundle.
+//! Template bundles for tablet notebooks.
 //! A tablet can update its own files or claim an identical imported one.
 use super::TEMPLATE_LIMIT;
 use crate::catalogue::{template_name, valid_image};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::collections::BTreeMap;
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen::prelude::*;
 
 pub const FILE_LIMIT: usize = 512 * 1024;
 pub type Bundle = BTreeMap<String, (String, String, String)>;
 
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct Templates {
     files: Bundle,
     used: usize,
     owner: String,
 }
 
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 impl Templates {
     pub fn open(owner: &str, prior: &[u8]) -> Result<Templates, &'static str> {
         let files = if prior.is_empty() {

@@ -236,6 +236,71 @@ test("a reserved audience stays private until its guarded directory write succee
   expect((await (await send(owner, "shares")).json()).grants).toHaveLength(1);
 });
 
+test("failed publication releases only the matching pending uploads and blocks delayed retries", async () => {
+  await using database = await testDatabase();
+  const { sql } = database;
+  const { owner, other } = await initialize(sql);
+  const pending = hex(32), { body } = fresh("view");
+  const { stream } = body;
+  const reservation = { ...body, pending, snapshot: true };
+  const cancel = (ctx = owner, id = pending) => send(ctx, "shares", "DELETE", { stream, pending: id });
+  expect((await send(owner, "shares", "POST", reservation)).status).toBe(200);
+  const blob = randomBytes(90), path = route(stream, "objects/" + hash(blob));
+  expect((await send(owner, path, "PUT", blob)).status).toBe(200);
+  expect((await append(owner, stream, 1)).status).toBe(200);
+  await cancel(other);
+  await cancel(owner, hex(32));
+  const charged = async () => Number((await sql`SELECT bytes FROM accounts WHERE user_id='owner'`)[0].bytes);
+  expect(await charged()).toBeGreaterThan(0);
+  expect(await sql`SELECT 1 FROM pack_objects WHERE stream=${stream}`).toHaveLength(1);
+  for (let i = 0; i < 2; i++) expect((await cancel()).status).toBe(200);
+  expect(await charged()).toBe(0);
+  expect(await sql`SELECT 1 FROM pack_objects WHERE stream=${stream}`).toHaveLength(0);
+  expect(await sql`SELECT 1 FROM pack_runs WHERE stream=${stream}`).toHaveLength(0);
+  expect((await send(owner, "shares", "POST", reservation)).status).toBe(409);
+  expect((await send(owner, path, "PUT", blob)).status).toBe(403);
+});
+
+test("a snapshot accepts a single publication even from an older owner client", async () => {
+  await using database = await testDatabase();
+  const { sql } = database;
+  const { owner } = await initialize(sql);
+  const { token, body } = fresh("view"), pending = hex(32);
+  const reserve = (data: unknown) => send(owner, "shares", "POST", data);
+  const request = { ...body, pending, snapshot: true };
+  for (const invalid of [{ ...body, snapshot: true }, { ...request, role: "edit" }, { ...request, snapshot: 1 }])
+    expect((await reserve(invalid)).status).toBe(400);
+  for (let i = 0; i < 2; i++) expect((await reserve(request)).status).toBe(200);
+  expect((await reserve({ ...body, pending })).status).toBe(409);
+  const directory = hex(), source = hex(), audience = body.stream;
+  await append(owner, source);
+  const publish = async (target: string, requestId: string) => send(owner, "shares/merge", "POST", {
+    target, saves: [save(target, target === audience ? 1 : 0)], revoke: [], requestId,
+    expected: await Promise.all([source, audience, ...target === directory ? [directory] : []].map(async stream =>
+      ({ stream, tag: await inventoryTag(sql, owner.user, stream) }))),
+  });
+  expect((await publish(directory, pending)).status).toBe(412);
+  expect((await publish(audience, hex(32))).status).toBe(200);
+  expect(await access(sql, token)).toBeNull();
+  expect((await publish(directory, pending)).status).toBe(200);
+  const guest = context(sql, (await access(sql, token))!);
+  expect((await send(guest, route(audience))).status).toBe(200);
+  const tag = await inventoryTag(sql, owner.user, audience);
+  await append(owner, source);
+  expect((await publish(audience, hex(32))).status).toBe(403);
+  // Older relay binaries also cannot advance this one-shot stream.
+  await expect(Promise.resolve(sql`UPDATE pack_streams SET revision=revision+1 WHERE stream=${audience}`))
+    .rejects.toThrow("pack_streams_snapshot");
+  for (const actor of [guest, owner]) {
+    expect((await append(actor, audience, 1)).status).toBe(403);
+    const blob = randomBytes(90);
+    expect((await send(actor, route(audience, "objects/" + hash(blob)), "PUT", blob)).status).toBe(403);
+  }
+  expect(await inventoryTag(sql, owner.user, audience)).toBe(tag);
+  expect((await send(owner, "shares", "DELETE", { stream: audience })).status).toBe(200);
+  expect(await access(sql, token)).toBeNull();
+});
+
 test("review checks every input and atomically writes Main, archives the branch and closes links once", async () => {
   await using database = await testDatabase();
   const { sql } = database;

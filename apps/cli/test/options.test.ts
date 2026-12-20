@@ -30,6 +30,13 @@ test('a missing option value fails before setup', () => {
     expect(result.stdout.toString()).toBe('')
 })
 
+test('setup rejects the retired import option before opening SSH', () => {
+    const result = run('--dry-run', '--profile', 'tablet.json', '--from-v1', 'a'.repeat(64))
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr.toString()).toContain('Invalid installer options')
+    expect(result.stdout.toString()).toBe('')
+})
+
 test('setup refuses old credentials before opening SSH', () => {
     const result = run('--dry-run', '--cloud', 'https://relay.example', '--token', 'test-device-token')
     expect(result.exitCode).toBe(1)

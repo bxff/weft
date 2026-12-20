@@ -37,7 +37,8 @@ test('installed navigation covers public pages without hiding Setup or Docs targ
     await expect(page.locator('.wf-topbar')).toHaveCSS('position', 'static')
     await standalone(page)
     await page.setViewportSize({ width: 320, height: 664 })
-    for (const path of ['/', '/docs', '/docs/api', '/docs/self-hosting', '/docs/self-hosting-operations',
+    for (const path of ['/', '/blog', '/blog/what-the-eraser-remembers', '/docs', '/docs/api', '/docs/rust',
+        '/docs/self-hosting', '/docs/self-hosting-operations',
         '/privacy', '/terms', '/login', '/install']) {
         await page.goto(path)
         await checkHeader(page)

@@ -20,8 +20,43 @@ type Input = { from?: string; kind?: string; guard?: Guard }
 export type ReplayProgress = {
     verified?(stream: string, count: number): void
     object?(id: string): void
+    transferred?(): void
 }
+// Optional grid reads share one budget across the inventory, original
+// saves, parallel attachments and checkpoint fallback. Never let a stale
+// size hint start an unbounded download. Local previews cannot fetch at all.
+export class PreviewBudget {
+    private readonly stop = new AbortController()
+    private bytes = 6 << 20
+    private requests: number
+    constructor(online: boolean) { this.requests = online ? 16 : 0 }
+
+    private exceeded(): never {
+        const error = Error('Preview requires opening the notebook')
+        this.stop.abort(error)
+        throw error
+    }
+
+    request(signal: AbortSignal) {
+        if (--this.requests < 0) this.exceeded()
+        return AbortSignal.any([signal, this.stop.signal])
+    }
+
+    limit(response: Response) {
+        if (!response.body) return response
+        if (Number(response.headers.get('content-length')) > this.bytes) this.exceeded()
+        const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+            transform: (chunk, controller) => {
+                if ((this.bytes -= chunk.byteLength) < 0) this.exceeded()
+                controller.enqueue(chunk)
+            },
+        }))
+        return new Response(body, { status: response.status, headers: response.headers })
+    }
+}
+
 export type Connection = {
+    budget?: PreviewBudget | undefined
     replayProgress?: ReplayProgress | undefined
     store: KeyValueStorage
     token: (signal: AbortSignal) => Promise<string>
@@ -118,8 +153,25 @@ async function network<T>(action: () => Promise<T>, signal?: AbortSignal | null)
 export function post(data: unknown, signal?: AbortSignal): RequestInit {
     return { method: 'POST', signal: signal ?? null, headers: { 'content-type': 'application/json' }, body: string(data) }
 }
-export async function json<T>(response: Response): Promise<T> {
-    return network(() => response.json() as Promise<T>)
+// An import page can contain a single 32 MiB save in base64. Renew the
+// idle deadline while bytes arrive, with a bounded budget per response.
+function download(response: Response, transferred?: () => void) {
+    if (!transferred || !response.body) return response
+    let received = 0, next = 1
+    return new Response(response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+            received += chunk.byteLength
+            if (received >= next && received <= 64 << 20) {
+                next = received + (16 << 10)
+                transferred()
+            }
+            controller.enqueue(chunk)
+        },
+    })))
+}
+
+export async function json<T>(response: Response, transferred?: () => void): Promise<T> {
+    return network(() => download(response, transferred).json() as Promise<T>)
 }
 
 export class Stream {
@@ -206,7 +258,9 @@ export class Stream {
         if (target.origin !== this.relay || !target.pathname.startsWith('/api/')) throw Error('Invalid relay path')
         if (this.connection.guest && !target.pathname.startsWith(this.path) && target.pathname !== '/api/shares/access')
             throw Error('Link cannot access that stream')
-        const signal = init.signal ? AbortSignal.any([this.signal, init.signal]) : this.signal
+        const { budget } = this.connection
+        const lifetime = init.signal ? AbortSignal.any([this.signal, init.signal]) : this.signal
+        const signal = budget?.request(lifetime) ?? lifetime
         const token = await this.connection.token(signal)
         if (!token) throw Error('Notebook is locked')
         const headers = new Headers(init.headers)
@@ -217,12 +271,13 @@ export class Stream {
         signal.throwIfAborted()
         let response = await send()
         const wait = Number(response.headers.get('retry-after'))
-        if (response.status === 429 && wait > 0 && wait <= 3) {
+        if (!budget && response.status === 429 && wait > 0 && wait <= 3) {
             await response.body?.cancel()
             await pause(signal, wait * 1000)
             signal.throwIfAborted()
             response = await send()
         }
+        if (budget) response = budget.limit(response)
         if (response.ok) return response
         const { status } = response
         const capacity = (status === 503 || status === 507) &&
@@ -263,7 +318,7 @@ export class Stream {
                 if (!allowNetwork) throw Error('Incomplete local attachment')
                 const source = this.connection.lineage?.log.has_object(id) ? this.connection.lineage : this
                 const response = await source.request(source.path + 'objects/' + id, { signal: signal ?? null })
-                value = new Uint8Array(await network(() => response.arrayBuffer(), signal))
+                value = new Uint8Array(await network(() => download(response, this.connection.replayProgress?.transferred).arrayBuffer(), signal))
                 if (Vault.id(value) !== id) throw Error('Incorrect attachment')
                 if (value.byteLength) this.connection.replayProgress?.object?.(id)
                 // A save and all its objects are cached atomically by receive.
@@ -422,7 +477,7 @@ export class Stream {
         const { other, prior } = found
 
         const want = [{ writer: other.writer, ranges: [[other.seq, other.seq]] }]
-        const { saves } = await json<{ saves: Save[] }>(await this.request(this.path + 'read', post({ want }, signal)))
+        const { saves } = await json<{ saves: Save[] }>(await this.request(this.path + 'read', post({ want }, signal)), this.connection.replayProgress?.transferred)
         const packet = saves[0]
         if (saves.length !== 1 || !packet || packet.writer !== other.writer || packet.seq !== other.seq ||
             packet.commitment !== other.commitment || packet.signature !== other.signature || packet.generation > view.generation) return
@@ -446,7 +501,7 @@ export class Stream {
             }
             const want = page(missing(view.have, durable))
             if (!want.length) break
-            const { saves } = await json<{ saves: Save[] }>(await this.request(this.path + 'read', post({ want }, signal)))
+            const { saves } = await json<{ saves: Save[] }>(await this.request(this.path + 'read', post({ want }, signal)), this.connection.replayProgress?.transferred)
             if (!saves.length || saves.length > 500) throw Error('Incomplete save batch')
             const seen = new Set<string>()
             for (const s of saves) {
@@ -553,6 +608,7 @@ export class Stream {
                 headers: { 'content-type': 'application/octet-stream' },
             })
             await response.body?.cancel()
+            this.connection.replayProgress?.transferred?.()
         })
     }
 
@@ -568,6 +624,7 @@ export class Stream {
             } while (at < rows.length && saves.length < 500)
             const request = await json<{ ok: true }>(await this.request(this.path + 'append', post({ saves }, signal)))
             if (request.ok !== true) throw Error('Missing upload receipt')
+            this.connection.replayProgress?.transferred?.()
         }
     }
 

@@ -5,7 +5,7 @@
     import SiteHeader from './SiteHeader.svelte'
     import AccountDataControls from './AccountDataControls.svelte'
     import { currentUserLabel, signOut } from '$lib/auth'
-    import { Search, ArchiveRestore, ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderInput, Shapes, SquareCheck, Pencil, Pin, PinOff, Trash2, Upload } from '@lucide/svelte'
+    import { Search, ArchiveRestore, ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Copy, Download, History, FileText, FolderInput, Shapes, SquareCheck, Pencil, Pin, PinOff, Trash2, Upload } from '@lucide/svelte'
     import syncPaused from './sync-paused.svg?inline'
     import { LibraryAccess } from '$lib/library-access'
     import LibrarySignIn from './LibrarySignIn.svelte'
@@ -39,7 +39,11 @@
     type Client = typeof import('../../../../../device/revisions/client')
     type Library = Awaited<ReturnType<Client['Library']['recover']>>
     type Session = Awaited<ReturnType<Client['Notebook']['recover']>>
-    type PageHistory = Awaited<ReturnType<Session['book']['editorHistory']>>
+    type Original = NonNullable<Awaited<ReturnType<Library['originalHistory']>>>
+    type PageHistory = Awaited<ReturnType<Session['book']['editorHistory']>> & {
+        origin?: Original | undefined
+        original?: Awaited<ReturnType<Original['open']>>
+    }
     type RemovedPage = PageHistory['removed'][number]
     const historyTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' })
     function historyLabel(group: PageHistory['groups'][number]) {
@@ -113,7 +117,7 @@
         ? [{ id: 'trash', name: 'Trash' }, ...folderPath(folder, [...trash.values()].map(card))]
         : folderPath(folder, cards))
     type Match = Awaited<ReturnType<Library['recoverShapes']>> & { original: string }
-    let editing = $state.raw<{ kind: 'move' | 'rename' | 'revise' | 'recover'; item: Item; file?: File; match?: Match }>()
+    let editing = $state.raw<{ kind: 'move' | 'rename' | 'revise' | 'recover' | 'duplicate'; item: Item; file?: File; match?: Match }>()
     let fileTarget = $state('')
     let grid = $state<ReturnType<typeof LibraryGrid>>()
     let identity = $state<string | null>(null)
@@ -267,6 +271,12 @@
     let index = $state(0)
     let displayed = $state('')
     let preview = $state.raw<PageHistory & { selected: RemovedPage | undefined }>()
+    function originalUnavailable(history?: PageHistory) {
+        if (!history?.original) return false
+        const source = entries.get(history.original.document)
+        return excluded || !!active?.availability || !source || !!source.availability
+    }
+    const originalPaused = $derived(originalUnavailable(preview))
     let retained = $state.raw<{ canvas: NotebookPage; revision: string; page: string }>()
     let tools: NonNullable<NotebookPage['tools']> = {}
     let menuTarget = $state<HTMLSpanElement>()
@@ -349,6 +359,7 @@
         clearTimeout(timer)
         background?.stop.abort()
         pdf.close()
+        preview?.original?.book.close()
         session?.book.close()
         library?.close()
     })
@@ -408,7 +419,7 @@
         // Sharing, a deferred canvas handoff and unconfirmed uploads can
         // all require work even when the watched streams have not advanced.
         if (paused || waiting || outgoing || library && !directoryLive ||
-            session && (!notebookLive || deferred || branch?.links.length)) return 5000
+            session && (!notebookLive || deferred || branch?.links.some(role => role === 'edit' || branch?.previewAt === undefined))) return 5000
         return 30_000
     }
     function schedule(delay = interval(), send = false) {
@@ -668,6 +679,7 @@
         pdf.close()
         pdf = new NotebookPdf()
         if (session) search?.index.delete(session.document)
+        preview?.original?.book.close()
         session?.book.close()
         inspecting = branchDialog = false
         branches = branch = undefined
@@ -706,7 +718,10 @@
         const book = session!.book
         const repair = book.editorRepair
         const attempt = opening, sheet = pdf
-        const parent = inspecting ? session!.tip : history?.parent ?? book.editorTip()
+        // The copy remains the active notebook and URL even when previewing
+        // an earlier version read from the original's separate journal.
+        const reader = history?.original?.book ?? book
+        const parent = inspecting ? session!.tip : history?.original ? book.editorTip() : history?.parent ?? book.editorTip()
         const selected = typeof choice === 'object' ? choice : undefined
         const version = inspecting ? parent : typeof choice === 'string' ? choice : selected?.revision ?? history?.versions[0]
         // Validate the exact target against a pulled update before replacing the canvas.
@@ -719,24 +734,25 @@
             : requested ?? (pages.length ? Math.max(0, order.indexOf(pages[index]!)) : nav.index)
         // Keep the live page and its address for Back. Only the read-only
         // journal and its assets use the removed page's identity.
-        const page = selected?.page ?? order[next]
+        const page = history?.original?.page ?? selected?.page ?? order[next]
         if (!page) throw Error('Page link unavailable')
         // Recursive repair retries do not repeat these milestones.
         progress?.()
         if (update) await book.adoptEditor(parent, update, repair)
         const saved = version ?? book.editorTip()
-        const journal = await book.editorPage(page, version).catch(async cause => {
+        if (originalUnavailable(history)) throw Error('Original unavailable')
+        const journal = await reader.editorPage(page, version).catch(async cause => {
             // Keep both original files available even if the saved page
             // cannot be parsed far enough to render a read-only preview.
             if (cause?.message === 'Invalid page overlay' || cause?.status === 422 || cause?.status === 413)
-                await keepPageFiles(book, saved, page, attempt?.signal)
+                await keepPageFiles(reader, saved, page, attempt?.signal)
             throw cause
         })
         const { source, revision } = journal
         attempt?.signal.throwIfAborted()
         progress?.()
         const paper = source && source.fileIndex !== null
-            ? await sheet.render(source.pdfId!, source.fileIndex, () => book.read(revision, 'pdf'), attempt?.signal ?? access.signal)
+            ? await sheet.render(source.pdfId!, source.fileIndex, () => reader.read(revision, 'pdf'), attempt?.signal ?? access.signal)
             : undefined
         if (!access.current() || session?.book !== book || attempt?.signal.aborted) return sheet.close()
         if (repair !== book.editorRepair) return readPage(requested, history, choice)
@@ -747,6 +763,7 @@
             editor?.idleNotebook()?.localRevision === displayed) {
             retained = { canvas, revision: displayed, page }
         }
+        if (preview?.original && history?.original !== preview.original) preview.original.book.close()
         preview = history && { ...history, selected }
         displayed = journal.revision
         index = next
@@ -764,7 +781,7 @@
                 load: () => owner.templates(),
                 pick: template => { if (!view.preview && canvas === view) void changePage({ template }) },
             } : undefined,
-            current: () => access.current() && !attempt?.signal.aborted && session?.book === book,
+            current: () => access.current() && !attempt?.signal.aborted && session?.book === book && !originalUnavailable(history),
             ready: () => {
                 if (canvas !== view || !view.current()) return
                 if (!view.preview) readyPage = view
@@ -777,7 +794,10 @@
                 if (!view.preview && typeof requested === 'number') void nav.remember(page).catch(() => {})
                 viewed()
             },
-            asset: name => book.read(view === canvas ? displayed : journal.revision, page + '/' + name),
+            asset: async name => {
+                if (originalUnavailable(history)) throw Error('Original unavailable')
+                return reader.read(view === canvas ? displayed : journal.revision, page + '/' + name)
+            },
             status: message => {
                 if (canvas !== view) return
                 if (message === 'saved') {
@@ -972,9 +992,10 @@
         }, code => {
             if (editing?.kind === 'recover' && (code === 409 || code === 422))
                 editing = { kind: 'recover', item: editing.item }
-            return code === 409 ? 'A notebook changed. Sync both notebooks and check the pages again.'
-                : code === 422 ? 'Use an unedited copy of a notebook with shapes. Each page must match once, with a blank background and no photos.'
-                : 'Couldn’t confirm the copy. Sync both notebooks and try again.'
+            return code === 409 ? 'A file changed. Sync both files and check the pages again.'
+                : code === 413 ? 'The pages are too large to compare. Each file can have up to 128 MiB of ink and shapes.'
+                : code === 422 ? 'Use an unedited tablet copy. Each page must match once, including its background and photos. The original needs editable shapes.'
+                : 'Couldn’t confirm the copy. Sync both files and try again.'
         })
     }
 
@@ -1071,6 +1092,16 @@
         return directory(lib => lib.createItem(kind, name, folder, document), code => code === 507
             ? 'There isn’t enough storage to create this ' + kind + '.'
             : 'Couldn’t confirm the new ' + kind + '. Try again.')
+    }
+
+    async function duplicate(item: Item, name: string, id: string) {
+        const saved = await directory(lib => lib.duplicateItem(item.document, item.listingRevision, name, id), code =>
+            code === 409 ? 'The original changed or has unsynced edits. Finish syncing and reopen its menu.'
+            : code === 413 ? 'This file is too large to duplicate.'
+            : code === 422 ? 'Weft couldn’t copy all the pages and attachments. Open the original on your tablet and let it sync.'
+            : code === 507 ? 'There isn’t enough storage for this copy.'
+            : 'Couldn’t confirm the copy. Check your connection and try again.')
+        if (saved) status = 'Created “' + name + '”.'
     }
 
     function trashFolder(item: Item) {
@@ -1288,6 +1319,7 @@
             const page = pages[index]!
             const restore = action === 'restore'
             if (restore) {
+                if (preview?.original) return
                 const parent = preview!.parent
                 try { await book.restorePage(page, parent, displayed) }
                 catch (cause) {
@@ -1307,10 +1339,31 @@
             }
             const held = !restore && mode() === 'local' ? null : await book.syncEditor(undefined, AbortSignal.timeout(12_000))
             if (!access.current()) return
-            await readPage(undefined, restore ? undefined : await book.editorHistory(page, held ?? []))
+            if (restore) await readPage()
+            else {
+                const history = await book.editorHistory(page, held ?? [])
+                const origin = !branch && library ? await library.originalHistory(session!.document, book, history.parent, page) : undefined
+                if (access.current()) await readPage(undefined, { ...history, origin })
+            }
             if (held) status = syncStatus(held)
         }, action === 'restore' ? 'Couldn’t confirm the restore. Go back and sync to see the latest version.'
             : 'Couldn’t load history. Sync changes and try again.')
+    }
+
+    function originalHistory() {
+        return run(async () => {
+            const origin = preview?.origin
+            if (!origin || !library || originalPaused || active?.availability) return
+            const original = await origin.open(mode())
+            try {
+                // A copy of a copy can have another original. Read only its
+                // local link until the owner asks to go one generation back.
+                const earlier = await library.originalHistory(original.document, original.book, original.history.parent, original.page)
+                if (access.current()) await readPage(index, { ...original.history, origin: earlier, original })
+            } finally {
+                if (preview?.original !== original) original.book.close()
+            }
+        }, 'Couldn’t load the original’s history. Make sure the original is available and synced.')
     }
 
     function leaveHistory() {
@@ -1320,6 +1373,7 @@
                 return readPage()
             }
             canvas = retained.canvas
+            preview?.original?.book.close()
             displayed = retained.revision
             preview = retained = undefined
             schedule(0)
@@ -1377,7 +1431,10 @@
                         <Download size={16} /> Download original PDF
                     </DropdownMenu.Item>
                 {/if}
-                {#if item.kind === 'notebook'}
+                {#if item.kind === 'notebook' || item.kind === 'pdf'}
+                    <DropdownMenu.Item disabled={!connected || !!imports.length} onSelect={() => { error = ''; editing = { kind: 'duplicate', item } }}>
+                        <Copy size={16} /> Duplicate
+                    </DropdownMenu.Item>
                     <DropdownMenu.Item disabled={!connected || !!imports.length} onSelect={() => { error = ''; editing = { kind: 'recover', item } }}>
                         <Shapes size={16} /> Recover shapes
                     </DropdownMenu.Item>
@@ -1502,8 +1559,8 @@
         <header class="wf-notebook-header max-sm:gap-0!" aria-label="Encrypted notebook">
             <span bind:this={menuTarget} inert={excluded || archivedBranch} class="wf-header-menu"></span>
             {#if library && !inspecting && !excluded && !active?.availability &&
-                (branchDialog || !preview || !branch && !preview.pending && !preview.selected && !preview.separate.includes(displayed))}
-                <BranchPanel current={branch} disabled={busy} local={access.localOnly || !connected}
+                (branchDialog || !preview || !branch && !preview.original && !preview.pending && !preview.selected && !preview.separate.includes(displayed))}
+                <BranchPanel current={branch} {displayed} disabled={busy} local={access.localOnly || !connected}
                     version={preview ? displayed : undefined} relay={access.scope.relay}
                     templates={() => library!.templates()} perform={performBranch}
                     changed={open => { branchDialog = open; if (!open) schedule(0) }} />
@@ -1519,11 +1576,12 @@
             {:else if preview}
                 {@const choice = preview.selected ? displayed + '/' + preview.selected.page : displayed}
                 <button class="wf-path-button shrink-0" disabled={busy} onclick={leaveHistory}>Back</button>
-                <select class="min-w-0 bg-transparent" aria-label="Page version" disabled={busy || excluded} value={choice}
+                <select class="min-w-0 bg-transparent" aria-label="Page version" disabled={busy || excluded || originalPaused} value={choice}
                     onchange={event => {
                         const next = event.currentTarget.selectedIndex
                         const earlier = event.currentTarget.value === 'earlier'
                         event.currentTarget.value = choice
+                        if (originalPaused) return
                         const history = preview!
                         if (earlier && history.earlier) {
                             try {
@@ -1546,7 +1604,7 @@
                                 {@const from = source ? preview.versions.indexOf(source) : -1}
                                 {@const label = preview.earlier ? i + (i === 1 ? ' save earlier' : ' saves earlier') : 'Version ' + (preview.versions.length - i)}
                                 <option value={id}>
-                                    {i === 0 ? 'Current version' : label}{source ? ' · Restored' : ''}{from < 0 || preview.earlier ? '' : ' from version ' + (preview.versions.length - from)}
+                                    {i === 0 ? preview.original ? 'When copied' : 'Current version' : label}{source ? ' · Restored' : ''}{from < 0 || preview.earlier ? '' : ' from version ' + (preview.versions.length - from)}
                                 </option>
                             {/each}
                         </optgroup>
@@ -1559,8 +1617,21 @@
                     {/each}
                     {#if preview.earlier}<option value="earlier">Show earlier versions…</option>{/if}
                 </select>
+                {#if preview.origin && !preview.selected && !excluded && !originalPaused && !active?.availability}
+                    {@const parent = entries.get(preview.origin.document)}
+                    {@const label = preview.original ? 'Earlier history' : 'Original history'}
+                    <button class="wf-path-button shrink-0 max-sm:px-1!" aria-label={label} disabled={busy || !parent || !!parent.availability}
+                        title={!parent || parent.availability ? 'Sync the original to view its history' : parent.metadata.visibleName}
+                        onclick={originalHistory}>
+                        <span class="max-sm:hidden">{label}</span><span class="sm:hidden">{preview.original ? 'Earlier' : 'Original'}</span>
+                    </button>
+                {/if}
                 {#if excluded}
                     <span class="text-xs">Sync is off in Settings.</span>
+                {:else if originalPaused}
+                    <span class="text-xs">The original is unavailable.</span>
+                {:else if preview.original}
+                    <span class="text-xs text-gray-7" title={entries.get(preview.original.document)?.metadata.visibleName}>Original · Read only</span>
                 {:else if preview.selected || preview.pending || preview.separate.includes(displayed)}
                     <span class="ml-2 shrink-0 text-xs text-gray-7">Read only</span>
                 {:else if displayed !== preview.versions[0] && !preview.matchesCurrent(displayed)}
@@ -1635,7 +1706,7 @@
                     {/key}
                 </div>
             {/if}
-            {#if preview}
+            {#if preview && !originalPaused}
                 {#key canvas}
                     <Editor docId={session.document} pageId={preview.selected?.page ?? pages[index]!} notebook={canvas} />
                 {/key}
@@ -1865,7 +1936,7 @@
                         online={connected && !access.localOnly} close={toggleSearch} />
                 {:else if visible.length}
                     {#key folder}
-                        <LibraryGrid bind:this={grid} {library} online={!access.localOnly && connected} {folders} {notebooks} docs={cards} {busy} {fileTarget}
+                        <LibraryGrid bind:this={grid} {library} revision={searchRevision} online={!access.localOnly && connected} {folders} {notebooks} docs={cards} {busy} {fileTarget}
                             readOnly={inTrash || access.localOnly || !connected || !!imports.length} {caption} {syncLabel} menu={inTrash ? restoreAction : actions} {visit}
                             {move} bind:error />
                     {/key}
@@ -1887,7 +1958,7 @@
             <LibraryDialog action={{ kind: editing.kind, doc: card(item) }} {busy} {error}
                 docs={editing.kind === 'recover' ? cards.filter(doc => !entries.get(doc.id)?.availability) : cards}
                 match={editing.match} {recover}
-                close={dismiss} rename={name => update(item, { name })} move={parent => move([item], parent)} />
+                close={dismiss} duplicate={(name, id) => duplicate(item, name, id)} rename={name => update(item, { name })} move={parent => move([item], parent)} />
         {:else if error && !grid?.inDialog()}
             <p role="alert" class="mt-3 text-red" class:open-status={!!library && !settings}>
                 {@render pageError()}
@@ -1932,6 +2003,11 @@
     .plus-plan:hover { background: var(--library-control); }
     .plus-plan:focus-visible { outline-offset: -3px; }
     .compact { display: inline-flex; align-items: center; flex: none; }
+    @media (max-width: 399px) {
+        .wf-notebook-header > :is(.compact, .wf-editor-icon), .wf-header-menu :global(.tlui-button) {
+            min-width: 28px; width: 28px; padding: 0; justify-content: center;
+        }
+    }
     @media (max-width: 479px) {
         .wf-library-ancestor { font-size: 14px; }
         .wf-library-heading:has(.wf-library-ancestor) { row-gap: 4px; }

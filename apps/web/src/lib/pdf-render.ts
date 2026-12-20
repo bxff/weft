@@ -77,7 +77,7 @@ export class NotebookPdf {
         this.reader = undefined
     }
 
-    async render(id: string, index: number, read: () => Promise<Uint8Array | undefined>, signal: AbortSignal) {
+    async render(id: string, index: number, read: () => Promise<Uint8Array | undefined>, signal: AbortSignal, preview = false) {
         try {
             if (this.reader?.id !== id) {
                 this.close()
@@ -86,7 +86,8 @@ export class NotebookPdf {
             const pdf = await this.reader.task.promise
             const page = await pdf.getPage(index + 1)
             signal.throwIfAborted()
-            const paper = await paintPage(page, signal)
+            const paper = await paintPage(page, signal, preview)
+            if (preview) return paper
             // Verify the browser can display the sheet before enabling ink.
             const image = new Image()
             image.src = paper.data

@@ -110,26 +110,9 @@ jobs:
       - name: Build and test the encrypted notebook client
         run: |
           sh device/revisions/build.sh
-          bunx tsc --noEmit --target es2022 --lib esnext,dom,dom.iterable --module esnext --moduleResolution bundler --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes --typeRoots apps/cloud/node_modules/@types --types bun device/revisions/*.ts device/revisions/examples/*.ts tools/migrate/*.ts apps/cli/src/mcp.ts apps/cli/test/{mcp,planner,scene,shapes}.test.ts
+          bunx tsc --noEmit --target es2022 --lib esnext,dom,dom.iterable --module esnext --moduleResolution bundler --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes --typeRoots apps/cloud/node_modules/@types --types bun device/revisions/*.ts device/revisions/examples/*.ts apps/cli/src/mcp.ts apps/cli/test/{mcp,planner,scene,shapes}.test.ts
           cargo build --manifest-path device/Cargo.toml --locked -p weft-revisions --example bridge
           bun test --timeout 180000 device/revisions/*.test.ts
-      - uses: actions/checkout@v4
-        with:
-          ref: 7c2d9ea9f4714e1befe1afede3132214aac8bebc
-          path: .migration-reader
-          persist-credentials: false
-          sparse-checkout: |
-            apps
-            device
-            packages
-            patches
-      - name: Import a frozen pre-encryption database
-        env:
-          WEFT_LEGACY_ROOT: ${{ github.workspace }}/.migration-reader
-        run: |
-          (cd "$WEFT_LEGACY_ROOT" && bun install --frozen-lockfile --ignore-scripts --filter @weft/cloud)
-          cargo build --manifest-path device/Cargo.toml --locked --release -p weft-revisions --example bridge
-          bun --no-env-file test --timeout 180000 tools/migrate/import.test.ts
       - run: bun test tools/weft-tablet/notebook.test.ts
       - run: bun test apps/cli/test/native-capture.test.ts apps/cli/test/manual-rollback.test.ts
         env:

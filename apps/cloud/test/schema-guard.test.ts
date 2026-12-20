@@ -1,42 +1,64 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CloudStore } from "../src/store";
+import { initialize, verifySchema } from "../src/account-purge";
+import { initializeBilling } from "../src/creem-billing";
+import { initializePacks } from "../src/packs";
+import { authorizeShare, initializeShares } from "../src/shares";
 import { startCloud } from "../src/server";
-import { LegacySnapshot } from "../src/legacy-snapshot";
+import { checkStorage } from "../src/check-storage";
 import { testDatabase } from "./postgres";
 
-test.each(["closed", "open WAL", "dual preview"])("v1 storage remains byte-identical on refusal (%s)", async mode => {
+test("storage check refuses unknown or unverified volumes without changing files or initializing the relay", async () => {
+  await using db = await testDatabase();
   const dir = mkdtempSync(join(tmpdir(), "weft-unmarked-"));
-  const file = join(dir, "old library#1.db");
-  const original = new Database(file);
+  const file = join(dir, "weft.db");
+  const contents = () => readdirSync(dir).sort().map(name => [name, readFileSync(join(dir, name))]);
   try {
-    original.exec(`
-      CREATE TABLE device_tokens (inventory_revision TEXT);
-      CREATE TABLE pages (bytes BLOB);
-      INSERT INTO pages VALUES (randomblob(128));
-      CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT);
-    `);
-    if (mode === "dual preview") original.run("CREATE TABLE encrypted_revisions (library BLOB)");
-    if (mode === "open WAL") {
-      original.run("PRAGMA journal_mode = WAL");
-      original.run("INSERT INTO pages VALUES (randomblob(12345))");
-    } else original.close();
-    const contents = () => readdirSync(dir).sort().map(name => [name, readFileSync(join(dir, name))]);
+    await checkStorage(dir, db.url);
+    writeFileSync(file + "-wal", "");
+    await expect(checkStorage(dir, db.url)).rejects.toThrow("Previous relay data");
+    const bytes = crypto.getRandomValues(new Uint8Array(128));
+    writeFileSync(file, bytes);
     const before = contents();
-    expect(() => LegacySnapshot.open(file)).toThrow();
     await expect(startCloud({ port: 0, db: file, testLocal: true })).rejects.toThrow("PostgreSQL");
+    await expect(checkStorage(dir, db.url)).rejects.toThrow("Previous relay data");
     expect(contents()).toEqual(before);
+    expect((await db.sql`SELECT to_regclass('public.config') IS NULL AS fresh`)[0].fresh).toBe(true);
+    await (await CloudStore.open(db.url)).close();
+    await expect(checkStorage(dir, db.url)).rejects.toThrow("Previous relay data");
+    const receipt = JSON.stringify({ source: Bun.SHA256.hash(bytes,"hex") });
+    await db.sql`INSERT INTO config VALUES ('import_receipt',${receipt})`;
+    await checkStorage(dir, db.url);
+    expect(contents()).toEqual(before);
+    writeFileSync(file, "changed");
+    await expect(checkStorage(dir, db.url)).rejects.toThrow("Previous relay data");
+    writeFileSync(file, bytes);
+    writeFileSync(file + "-wal", "active");
+    await expect(checkStorage(dir, db.url)).rejects.toThrow("journal");
+    expect(readFileSync(file + "-wal", "utf8")).toBe("active");
+    writeFileSync(file + "-wal", "");
     mkdirSync(file + "-files");
-    const blob = join(file + "-files", "source");
-    writeFileSync(blob, "v1");
-    expect(() => LegacySnapshot.open(file)).toThrow(mode === "open WAL" ? "journal" : "external files");
-    expect(readFileSync(blob, "utf8")).toBe("v1");
+    writeFileSync(join(file + "-files", "source"), "document");
+    await expect(checkStorage(dir, db.url)).rejects.toThrow("external files");
+    expect(await db.sql`SELECT 1 FROM config WHERE key='served'`).toHaveLength(0);
   } finally {
-    original.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("retired storage options fail before the relay can initialize PostgreSQL", async () => {
+  await using db = await testDatabase();
+  const prior = process.env.WEFT_PREVIOUS_SQLITE_PATH;
+  try {
+    process.env.WEFT_PREVIOUS_SQLITE_PATH = "/unused";
+    await expect(startCloud({port:0,db:db.url,testLocal:true})).rejects.toThrow("retired relay storage");
+    expect((await db.sql`SELECT to_regclass('public.config') IS NULL AS fresh`)[0].fresh).toBe(true);
+  } finally {
+    if (prior===undefined) delete process.env.WEFT_PREVIOUS_SQLITE_PATH;
+    else process.env.WEFT_PREVIOUS_SQLITE_PATH=prior;
   }
 });
 
@@ -54,6 +76,40 @@ test("a lost ledger or unreviewed schema cannot be initialized or purged as a fr
     await db.sql`DROP TABLE creem_invoice_reversals`;
     await expect(CloudStore.open(db.url)).rejects.toThrow("Relay schema changed");
   } finally { await store.close(); }
+});
+
+test("verified older deployments keep existing live links when adding fixed previews", async () => {
+  await using db = await testDatabase();
+  await initialize(db.sql, async tx => {
+    await initializeBilling(tx);
+    await initializePacks(tx);
+    await initializeShares(tx);
+    await tx`ALTER TABLE pack_streams DROP COLUMN shared_snapshot`;
+  });
+  const token = "weft_share_" + "a".repeat(64), stream = "b".repeat(32);
+  await db.sql`INSERT INTO accounts (user_id) VALUES ('owner')`;
+  await db.sql`INSERT INTO pack_streams(user_id, stream, shared, share_generation, revision)
+    VALUES ('owner', ${stream}, true, 1, 3)`;
+  await db.sql`INSERT INTO share_grants(user_id, stream, token_hash, role)
+    VALUES ('owner', ${stream}, ${Bun.SHA256.hash(token, "hex")}, 'view')`;
+  await db.sql`CREATE TABLE unexpected_data(x text)`;
+  await expect(CloudStore.open(db.url)).rejects.toThrow("Relay schema changed");
+  await db.sql`DROP TABLE unexpected_data`;
+  await verifySchema(db.sql);
+  for (const fresh of [false, true]) {
+    const store = await CloudStore.open(db.url, fresh);
+    try {
+      await verifySchema(store.sql);
+      const [row] = await store.sql`SELECT shared_snapshot, revision::int FROM pack_streams WHERE stream=${stream}`;
+      expect(row).toEqual({ shared_snapshot: false, revision: 3 });
+      await expect(Promise.resolve(store.sql`UPDATE pack_streams SET shared_snapshot=true WHERE stream=${stream}`))
+        .rejects.toThrow("pack_streams_snapshot");
+      const grant = await authorizeShare(new Request("http://localhost/api/shares/access", {
+        headers: { authorization: "Bearer " + token },
+      }), store.sql);
+      expect(grant?.allowedStream).toBe(stream);
+    } finally { await store.close(); }
+  }
 });
 
 test("unconfigured startup cannot fall back to development impersonation", async () => {

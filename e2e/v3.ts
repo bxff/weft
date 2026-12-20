@@ -12,15 +12,16 @@ export function directoryId(page: Page) {
     return id
 }
 
-// Ignore cover uploads, resource staging and the encrypted directory
+// Ignore resource staging and the encrypted directory
 // last-opened update. Only a notebook save can satisfy an edit assertion.
 export function notebookAppend(request: Request, directory: string) {
     const match = /^\/api\/encrypted\/v3\/([0-9a-f]{32})\/append$/.exec(new URL(request.url()).pathname)
     return request.method() === 'POST' && !!match && match[1] !== directory
 }
 
-type Action = 'covers' | 'one-cover' | 'redraw-cover' | 'replace-cover' | 'status' | 'search' | 'untag'
-    | 'erase-suffix' | 'pierce-label' | 'replace-paper'
+type Action = 'covers' | 'photo' | 'blank-paper' | 'status' | 'search' | 'untag'
+    | 'replace-paper'
+export type LabelErase = ['pierce-label'] | ['erase-glyphs', number, ...number[]]
 
 // Hand the disposable profile to a separate Bun process. Keep the owner
 // token and key out of the test arguments, diagnostics and browser storage.
@@ -31,9 +32,9 @@ export async function tabletFixture(page: Page, origin: string) {
     const save = page.waitForEvent('download')
     await button(page, 'Save tablet profile').click()
     const file = await (await save).path()
-    return async (action: Action) => {
+    return async (...[action, ...offsets]: [Action] | LabelErase) => {
         const { stdout } = await promisify(execFile)(homedir() + '/.bun/bin/bun',
-            ['--no-env-file', 'e2e/tablet-fixture.ts', action, origin, file], { env: { HOME: homedir() } })
+            ['--no-env-file', 'e2e/tablet-fixture.ts', action, origin, file, ...offsets.map(String)], { env: { HOME: homedir() } })
         return stdout.trim()
     }
 }

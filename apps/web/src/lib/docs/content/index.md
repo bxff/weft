@@ -5,17 +5,21 @@ description: Open a notebook, connect your tablet and keep a copy of your notes.
 
 <a id="carry-handwritten-notes-into-a-revised-pdf"></a>
 
+You can start in the browser with a blank notebook or a PDF. Connect your reMarkable when you want to edit the same pages on your tablet.
+
 ## Open your first notebook
 
-Sign in to [Library](/library). Pick a Weft password you don’t use for Google. Your browser uses it to unlock your notes.
+1. Sign in to [Library](/library). Choose a separate Weft password and select **Create library**. Your browser uses this password to unlock your notes.
+2. Choose **New notebook**, give it a name and select **Create**. You can also [import a PDF or handwritten page](/docs/library#import-a-file).
+3. Open the notebook and draw or type on a page. Wait for **Synced with Weft** before [opening it on another device](#open-your-notes-on-another-device).
 
-Choose **New notebook** to start writing, or [import a PDF or handwritten page](/docs/library#import-a-file). Save a recovery code in [Settings](/settings) while you have access. Weft can’t reset a forgotten password.
+In [Settings](/settings), choose **Get recovery code**. Save it somewhere you can reach if you lose this device, then confirm **I’ve saved my recovery code**. Weft can’t reset a forgotten password for you.
 
 ## Open your notes on another device
 
-Sign in with the same account and enter your Weft password or use a saved passkey. You can leave your other devices at home.
+Sign in with the same account and enter your Weft password or use a saved passkey. Your other devices can be offline.
 
-If you’re locked out, choose **Forgot your password?** and enter your recovery code. If you still have a browser with your notes open, you can also link the new one.
+If you’re locked out, choose **Forgot your password? → Use a recovery code**. If your notes are open in another browser, you can link the new one.
 
 1. On the old device, open **Settings → Link another browser**.
 2. On the new device, choose **Forgot your password? → Link this browser**. Enter the code within ten minutes.
@@ -26,7 +30,11 @@ If you’re locked out, choose **Forgot your password?** and enter your recovery
 
 Follow [tablet setup](/install) for each new or reset tablet. Open the link from the installer on this computer and choose **Connect tablet**.
 
-Tap the ring beside the Library tools or hover over it. **Last synced** shows when the tablet last confirmed its files were up to date. **Last report** means it checked in without confirming a finished sync. A pending reMarkable copy is still waiting for [paired sync](/docs/paired-sync). [Tablet only](/docs/library#free-sync) files stay on the tablet.
+Your devices exchange encrypted edits through the Weft server, called the relay. The standard install pauses reMarkable Cloud. On Paper Pro, [paired sync](/docs/paired-sync) can keep a separate copy there.
+
+![The browser and tablet sync through Weft. Paired sync adds a separate connection to reMarkable Cloud.](./figures/start.svg)
+
+Tap the ring beside the Library tools or hover over it. **Last synced** shows when the tablet last confirmed its files were up to date. **Last report** means it checked in without confirming a finished sync. A pending reMarkable copy is still waiting for paired sync. [Tablet only](/docs/library#free-sync) files stay on the tablet.
 
 We’ve tested Paper Pro. Support for reMarkable 1 and 2 is experimental. We haven’t tested Paper Pro Move or Paper Pure.
 
@@ -46,7 +54,7 @@ Your tablet keeps readable files. Paired sync sends a separate copy to reMarkabl
 
 ### What if I forget my password or lose a device?
 
-If you can open your notes, choose **Change password** in [Settings](/settings). Otherwise, use **Recover from a file** with a matching `.weft-key`, `tablet.json` or `updated-tablet.json`.
+If you can open your notes, choose **Change password** in [Settings](/settings). If you don’t have a recovery code, open **Recover from a file** in Settings with a matching `.weft-key`, `tablet.json` or `updated-tablet.json`.
 
 If a server restore leaves your library without a sign-in method, choose **Use this browser’s key** in a browser that remembers your library, or recover from a file. You can save a key in advance under **Settings → Advanced recovery → Save recovery key**.
 
@@ -77,3 +85,7 @@ You start on Free. Weft+ adds storage and removes the 50-day limit for US$3.99 a
 ### Can I host Weft myself?
 
 Yes. [Set up your own relay](/docs/self-hosting).
+
+### Can I connect my own app?
+
+Use the [local HTTP API](/docs/api) for a script or the [Rust SDK](/docs/rust) to work with notebook history. [How sync works](/docs/sync) follows two offline edits through the relay.

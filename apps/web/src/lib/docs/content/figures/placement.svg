@@ -1,10 +1,32 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="115" viewBox="0 0 480 115" role="img" aria-labelledby="placement-title" aria-describedby="placement-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-<title id="placement-title">Competing moves</title>
-<desc id="placement-desc">The photo moved to A and B. A won. Erasing the placement at A leaves the page empty even when B arrives later.</desc>
-<g transform="translate(58 41)" ><path d="M-23 -18H23V18H-23Z" stroke="#252c33" fill="none"/><path d="M-15 10l11 -17l11 17l6 -8l4 8" stroke="#252c33" fill="none"/><circle cx="10" cy="-8" r="3" fill="#252c33"/><text x="0" y="48" fill="#252c33" text-anchor="middle">A wins</text></g>
-<g transform="translate(237 41)" ><path d="M-23 -18H23V18H-23Z" stroke="#b6bfc7" fill="none" stroke-dasharray="3 5"/><text x="0" y="48" fill="#566270" text-anchor="middle">B hidden</text></g>
-<g transform="translate(419 41)" ><path d="M-23 -18H23V18H-23Z" stroke="#b6bfc7" fill="none" stroke-dasharray="3 5"/><text x="0" y="48" fill="#566270" text-anchor="middle">A erased</text></g>
-<path d="M408 30l22 22M430 30l-22 22" stroke="#1858d3" fill="none"/>
-<path d="M96 41H196m-6 -5L196 41l-6 5" stroke="#b6bfc7" fill="none"/>
-<path d="M279 41H377m-6 -5L377 41l-6 5" stroke="#b6bfc7" fill="none"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="154" viewBox="0 0 480 154"
+     role="img" aria-labelledby="placement-title" aria-describedby="placement-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="placement-title">Competing moves</title>
+  <desc id="placement-desc">Two edits place the same photo in different positions. A wins. Erasing A keeps the page empty even when placement B arrives later. The dashed outline shows where the hidden photo would have been.</desc>
+  <defs>
+    <rect id="placement-page" width="124" height="108" stroke="var(--gray-6, #657285)" fill="none"/>
+    <rect id="placement-photo" width="48" height="38" stroke="currentColor" fill="none"/>
+  </defs>
+  <g transform="translate(7 6)">
+    <use href="#placement-page"/>
+    <g transform="translate(12 12)">
+      <use href="#placement-photo"/>
+      <path d="M5 31L18 11L31 31L37 21L43 31" stroke="currentColor" fill="none"/>
+      <circle cx="35" cy="10" r="3"/>
+    </g>
+    <text x="62" y="136">A wins</text>
+  </g>
+  <g transform="translate(178 6)">
+    <use href="#placement-page"/>
+    <use href="#placement-photo" x="12" y="12" stroke-dasharray="4 3" color="var(--gray-8, #526073)"/>
+    <path d="M25 20L47 42M47 20L25 42" stroke="var(--blue, #275dcc)"/>
+    <text x="62" y="136">A erased</text>
+  </g>
+  <g transform="translate(349 6)">
+    <use href="#placement-page"/>
+    <use href="#placement-photo" x="64" y="58" stroke-dasharray="4 3" color="var(--gray-8, #526073)"/>
+    <text x="62" y="136">B hidden</text>
+  </g>
+  <path d="M138 60H171m-6 -5 6 5-6 5M309 60H342m-6 -5 6 5-6 5" stroke="var(--gray-6, #657285)" fill="none"/>
 </svg>

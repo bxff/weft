@@ -1,0 +1,75 @@
+import { expect, test } from '@playwright/test'
+
+for (const width of [320, 1440]) {
+    test(`the reader can find the Rust SDK and blog at ${width}px`, async ({ page }) => {
+        await page.setViewportSize({ width, height: 800 })
+        await page.goto('/docs')
+        const docs = page.getByRole('navigation', { name: 'Documentation' })
+        if (width === 320) await page.locator('.wf-docs-nav-trigger').press('Enter')
+        await expect(docs.getByRole('heading')).toHaveText(['Users', 'Developers'])
+        const groups = docs.locator('section')
+        await expect(groups.first().getByRole('link')).toHaveText([
+            'Getting started', 'Library and PDFs', 'Editing and sync', 'Paired sync',
+        ])
+        await expect(groups.last().getByRole('link', { name: 'HTTP API' })).toHaveAttribute('href', '/docs/api')
+        await groups.last().getByRole('link', { name: 'Rust SDK' }).press('Enter')
+        await expect(page).toHaveURL(/\/docs\/rust$/)
+        await expect(page).toHaveTitle('Rust SDK · weft')
+        if (width === 320) await expect(docs).toBeHidden()
+        else await expect(docs.getByRole('link', { name: 'Rust SDK' })).toHaveAttribute('aria-current', 'page')
+        await expect(page.locator('main pre', { hasText: 'book.queue(batch)' }).locator('span.line')).not.toHaveCount(0)
+        await expect(page.getByRole('heading', { name: 'API reference' })).toBeVisible()
+        const first = page.locator('main tbody td').first()
+        if (width === 320) {
+            const next = page.locator('main tbody td').nth(1)
+            expect((await first.boundingBox())!.x).toBe((await next.boundingBox())!.x)
+            expect((await first.boundingBox())!.y).toBeLessThan((await next.boundingBox())!.y)
+        }
+
+        const header = page.getByRole('banner')
+        await header.getByRole('link', { name: 'Blog' }).click()
+        await expect(page).toHaveTitle('Blog · weft')
+        await page.getByRole('link', { name: 'What the eraser remembers' }).click()
+        await expect(page).toHaveURL(/\/blog\/what-the-eraser-remembers$/)
+        await expect(page).toHaveTitle('What the eraser remembers · weft')
+        await expect(page.locator('main time')).toHaveAttribute('datetime', '2026-12-20')
+        await expect(page.locator('main .wf-figure svg')).toHaveCount(2)
+        await page.getByRole('link', { name: '← Blog' }).click()
+        await expect(page).toHaveURL(/\/blog$/)
+        await header.getByRole('link', { name: 'Docs' }).click()
+        await expect(page).toHaveTitle('Getting started · weft')
+    })
+}
+
+test('the prerendered articles resolve every docs and blog link without JavaScript', async ({ browser, baseURL }) => {
+    const page = await browser.newPage({ baseURL, javaScriptEnabled: false, viewport: { width: 320, height: 800 } })
+    try {
+        const routes = new Set(['/docs', '/blog'])
+        const links = new Map<string, Set<string>>()
+        const ids = new Map<string, Set<string>>()
+        for (const route of routes) {
+            expect((await page.goto(route))?.status(), route).toBe(200)
+            await expect(page.locator('head title')).toHaveCount(1)
+            await expect(page.locator('head meta[name="description"]')).toHaveCount(1)
+            await expect(page.locator('main h1')).toHaveCount(1)
+            await expect(page.locator('main img')).toHaveCount(0)
+            await expect.poll(() => page.evaluate(() => document.fonts.status)).toBe('loaded')
+            expect(await page.evaluate(() => document.documentElement.scrollWidth), route).toBe(320)
+            const names = await page.locator('[id]').evaluateAll(nodes => nodes.map(node => node.id))
+            ids.set(route, new Set(names))
+            expect(ids.get(route)!.size, route).toBe(names.length)
+            const paths = await page.locator('a[href]').evaluateAll(nodes =>
+                nodes.map(node => new URL((node as HTMLAnchorElement).href))
+                    .filter(url => url.origin === location.origin && /^\/(docs|blog)(\/|$)/.test(url.pathname))
+                    .map(url => url.pathname + url.hash))
+            links.set(route, new Set(paths))
+            for (const path of paths) routes.add(path.split('#')[0]!)
+        }
+        for (const [from, targets] of links) for (const target of targets) {
+            const [path, anchor] = target.split('#')
+            if (anchor) expect(ids.get(path!)?.has(anchor), from + ' → ' + target).toBe(true)
+        }
+    } finally {
+        await page.close()
+    }
+})

@@ -1,23 +1,35 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="133" viewBox="0 0 480 133" role="img" aria-labelledby="reseal-title" aria-describedby="reseal-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-<title id="reseal-title">A new key for the same save</title>
-<desc id="reseal-desc">Browser save 5 keeps its writer signature. A device replaces the encrypted header and body under a new key. The relay can check the signature without opening either version.</desc>
-<text x="4" y="63" fill="#252c33" text-anchor="start">Before</text>
-<text x="4" y="116" fill="#252c33" text-anchor="start">After</text>
-<text x="142" y="21" fill="#566270" text-anchor="middle">Save</text>
-<text x="260" y="21" fill="#566270" text-anchor="middle">Signed ID</text>
-<text x="407" y="21" fill="#566270" text-anchor="middle">Sealed with</text>
-<rect x="106" y="39" width="72" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="142" y="62" fill="#252c33" text-anchor="middle">B5</text>
-<rect x="190" y="39" width="140" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="260" y="62" fill="#252c33" text-anchor="middle">a2f7…</text>
-<rect x="344" y="39" width="129" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<g transform="translate(368 57)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#566270" fill="none"/></g>
-<text x="419" y="63" fill="#566270" text-anchor="middle">Key 1</text>
-<rect x="106" y="92" width="72" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="142" y="115" fill="#252c33" text-anchor="middle">B5</text>
-<rect x="190" y="92" width="140" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="260" y="115" fill="#252c33" text-anchor="middle">a2f7…</text>
-<rect x="344" y="92" width="129" height="35" rx="3" fill="none" stroke="#1858d3"/>
-<g transform="translate(368 110)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#1858d3" fill="none"/></g>
-<text x="419" y="116" fill="#1858d3" text-anchor="middle">Key 2</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="142" viewBox="0 0 480 142"
+     role="img" aria-labelledby="reseal-title" aria-describedby="reseal-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="reseal-title">A new key for the same save</title>
+  <desc id="reseal-desc">Browser save 5 retains its signed fingerprint when a device seals its header and body again with key 2. The relay verifies the writer’s signature without opening either version.</desc>
+  <defs>
+    <path id="reseal-lock" d="M-4 -2V-6a4 4 0 0 1 8 0v4M-6 -2H6V8H-6ZM0 2v3" fill="none" stroke="currentColor"/>
+  </defs>
+  <g fill="var(--gray-8, #526073)">
+    <text x="133" y="23">Save</text>
+    <text x="255" y="23">Fingerprint</text>
+    <text x="409" y="23">Seal</text>
+  </g>
+  <g stroke="var(--gray-6, #657285)" fill="none">
+    <rect x="98" y="39" width="232" height="40"/>
+    <rect x="98" y="96" width="232" height="40"/>
+    <path d="M168 39V79M168 96V136"/>
+    <rect x="343" y="39" width="132" height="40"/>
+  </g>
+  <text x="4" y="65" text-anchor="start">Before</text>
+  <text x="133" y="65">B5</text>
+  <text x="255" y="65">a2f7…</text>
+  <use href="#reseal-lock" x="370" y="59"/>
+  <text x="424" y="65">Key 1</text>
+
+  <text x="4" y="122" text-anchor="start">After</text>
+  <text x="133" y="122">B5</text>
+  <text x="255" y="122">a2f7…</text>
+  <g color="var(--blue, #275dcc)">
+    <rect x="343" y="96" width="132" height="40" stroke="currentColor" fill-opacity=".06"/>
+    <use href="#reseal-lock" x="370" y="116"/>
+    <text x="424" y="122">Key 2</text>
+  </g>
 </svg>

@@ -31,6 +31,37 @@ function branches(initial = RmDocument.empty(owner)) {
 const inkKey = owner + '/ink'
 const overlayKey = owner + '/overlay'
 
+test('signed replay and checkpoint resume preserve every byte of untouched tablet pages', () => {
+    using vault = new Vault(uuidToBytesLE(owner), Vault.generate_key())
+    using captured = new ClientLog(vault)
+    using replayed = new ClientLog(vault)
+    using resumed = new ClientLog(vault)
+    const batch = new EditSet()
+    const pages = ['ferrari-bridge-real-page', 'ferrari-poc-append-history', 'ferrari-text-sizes-numbered',
+        'ferrari-xochitl-rewritten-merge', 'mako-p1'].map(name => {
+        const raw = readFileSync(new URL('../../fixtures/' + name + '.rm', import.meta.url))
+        const key = crypto.randomUUID() + '/ink'
+        batch.put(key, undefined, raw)
+        return { name, key, hash: Bun.SHA256.hash(raw, 'hex') }
+    })
+    const seed = () => Buffer.from(Vault.generate_key()).toString('hex')
+    const reservation = { seed: seed(), seq: 1, previous: [0, 0], now: 1, generation: 0, kind: 'edit' }
+    const outgoing = captured.prepare(JSON.stringify(reservation), batch, '')
+    const save = outgoing.save(), pin = JSON.parse(save).commitment
+    using objects = outgoing.blobs()
+    expect(captured.receive(save, objects)).toBe(true)
+    expect(replayed.receive(save, objects)).toBe(true)
+    const report = captured.agreement(seed(), 0)
+    const snapshot = captured.checkpoint(seed(), 0), id = JSON.parse(snapshot.info()).id
+    using parts = snapshot.blobs()
+    resumed.resume(id, parts)
+    for (const log of [captured, replayed, resumed]) {
+        expect(log.compare(report)).toBe('equal')
+        for (const { name, key, hash } of pages)
+            expect(Bun.SHA256.hash(log.read(pin, key, objects)!, 'hex'), name).toBe(hash)
+    }
+})
+
 // Each edit starts from the same observed page. Prepare both saves before
 // receiving either one so they cannot accidentally observe one another.
 function replay(base: Uint8Array, edits: RmDocument[], overlay?: Uint8Array) {

@@ -78,39 +78,59 @@ validate_config() {
         def volume($name;$path;$ro): any(.volumes[];
             .source == $name and .target == $path and .type == "volume" and (.read_only // false) == $ro);
         .services.cloud as $c | .services.postgres as $pg | .services.backup as $backup |
+        .services["check-storage"] as $check |
         select($c.build.context == $root and $c.build.dockerfile == "apps/cloud/Dockerfile"
             and (($c.build | keys) - ["context", "dockerfile", "target"] | length) == 0
             and $c.build.target == "encrypted-relay" and $c.platform == null and $c.image == null
             and $c.environment.WEFT_DATABASE_URL == "postgres://bun@localhost/weft?host=/var/run/postgresql"
             and $c.environment.WEFT_PG_STORAGE_PATH == "/storage" and $c.environment.CLOUD_STATIC_DIR == "/web"
-            and $c.environment.WEFT_PREVIOUS_SQLITE_PATH == "/legacy/weft.db"
+            and ($c.environment | to_entries | all(
+                (.key | test("^(CLOUD_DB|WEFT_PREVIOUS_SQLITE_PATH|WEFT_LIBRARY_UPGRADE_DIR|WEFT_SYNC_WINDOW_RESTORE|WEFT_SYNC_WINDOW_REFRESH)$") | not)
+                or (.value // "") == ""))
+            and $c.depends_on["check-storage"].condition == "service_completed_successfully"
+            and $c.depends_on["check-storage"].required != false
+            and $check.image == null and $check.platform == null
+            and $check.user == "bun" and $check.read_only == true and $check.network_mode == "none"
+            and $check.environment.WEFT_DATABASE_URL == $c.environment.WEFT_DATABASE_URL
+            and $check.build == $c.build
+            and $check.entrypoint == ["bun","--no-env-file","/app/apps/cloud/src/check-storage.ts"]
             and ($c.environment.WEFT_DELETION_LEDGER_PATH // "") == ""
-            and $c.environment.CLOUD_DB == null and $c.command == null and $c.entrypoint == null
+            and $c.command == null and $c.entrypoint == null
             and $pg.build.target == "weft-postgres" and $backup.build.target == "weft-postgres"
             and $pg.environment.PGDATA == "/var/lib/postgresql/18/docker"
             and ($pg.ports // [] | length) == 0 and ($pg.command | index("listen_addresses=") != null)) |
         select($c | volume("cloud-postgres";"/storage";true)
             and volume("cloud-socket";"/var/run/postgresql";true)
-            and volume("cloud-data";"/legacy";true) and volume("cloud-archive";"/archive";true)
-            and (.volumes | length) == 5
+            and volume("cloud-archive";"/archive";true) and (.volumes | length) == 4
             and any(.volumes[]; .target == "/web" and .type == "bind" and
                 .source == ($root + "/apps/web/build") and .read_only == true)) |
+        select($check | volume("cloud-data";"/previous";true)
+            and volume("cloud-socket";"/var/run/postgresql";true) and (.volumes | length) == 2) |
         select($pg | volume("cloud-postgres";"/var/lib/postgresql";false)
             and volume("cloud-socket";"/var/run/postgresql";false)
             and volume("cloud-archive";"/archive";false) and volume("cloud-keys";"/keys";false)) |
         select($backup | volume("cloud-socket";"/var/run/postgresql";true)
             and volume("cloud-archive";"/archive";false) and volume("cloud-keys";"/keys";true)) |
         {project: .name, data: .volumes["cloud-postgres"].name, socket: .volumes["cloud-socket"].name,
-         legacy: .volumes["cloud-data"].name, archive: .volumes["cloud-archive"].name,
+         previous: .volumes["cloud-data"].name, archive: .volumes["cloud-archive"].name,
          keys: .volumes["cloud-keys"].name, image: (.name + "-cloud")} |
         select(all(.[]; type == "string" and length > 0))
     '
 }
 old_config=$(compose config --format json | validate_config) ||
-    fail 'expected a standard PostgreSQL deployment. Migrate older libraries offline using docs/relay-recovery.md first'
+    fail 'expected a standard PostgreSQL deployment. Verify storage and follow the manual maintenance instructions in docs/relay-recovery.md'
 volume=$(jq -r .data <<< "$old_config")
 old_id=$(compose ps -q cloud)
 pg_id=$(compose ps -q postgres)
+check_id=$(compose ps --all -q check-storage)
+[[ "$check_id" =~ ^[a-f0-9]{12,64}$ ]] || fail 'expected the completed storage check for this deployment'
+docker inspect --type container "$check_id" | jq -e --argjson cfg "$old_config" '
+    def mounted($name;$path): any(.Mounts[]; .Destination==$path and .Type=="volume" and .Name==$name and .RW==false);
+    .[0] | .State.Status == "exited" and .State.ExitCode == 0
+    and .Config.Labels["com.docker.compose.service"] == "check-storage"
+    and (.Config.Labels["com.docker.compose.oneoff"] | ascii_downcase) == "false"
+    and mounted($cfg.previous;"/previous") and mounted($cfg.socket;"/var/run/postgresql")
+' >/dev/null || fail 'the completed storage check does not match the current volumes'
 [[ "$old_id" =~ ^[a-f0-9]{12,64}$ && "$pg_id" =~ ^[a-f0-9]{12,64}$ && "$pg_id" != "$old_id" ]] ||
     fail 'expected one running cloud container and its PostgreSQL service'
 old_mounts=$(docker inspect --type container "$old_id")
@@ -118,11 +138,11 @@ jq -e --arg root "$root" --argjson cfg "$old_config" '
     def mounted($name;$path): any(.Mounts[]; .Destination==$path and .Type=="volume" and .Name==$name and .RW==false);
     .[0] | .State.Running and (.Config.Labels["com.docker.compose.oneoff"] | ascii_downcase) == "false"
     and mounted($cfg.data;"/storage") and mounted($cfg.socket;"/var/run/postgresql")
-    and mounted($cfg.legacy;"/legacy") and mounted($cfg.archive;"/archive")
+    and mounted($cfg.archive;"/archive") and (.Mounts | length) == 4
     and (.Mounts | any(.Destination == "/web" and .Type == "bind" and .Source == ($root + "/apps/web/build") and .RW == false))
     and (.Config.Env | index("WEFT_DATABASE_URL=postgres://bun@localhost/weft?host=/var/run/postgresql") != null
-        and index("CLOUD_STATIC_DIR=/web") != null and index("WEFT_PREVIOUS_SQLITE_PATH=/legacy/weft.db") != null)
-    and (.Config.Env | all(test("^(CLOUD_DB|WEFT_DELETION_LEDGER_PATH)=.+") | not))
+        and index("CLOUD_STATIC_DIR=/web") != null)
+    and (.Config.Env | all(test("^(CLOUD_DB|WEFT_PREVIOUS_SQLITE_PATH|WEFT_LIBRARY_UPGRADE_DIR|WEFT_SYNC_WINDOW_RESTORE|WEFT_SYNC_WINDOW_REFRESH|WEFT_DELETION_LEDGER_PATH)=.+") | not))
     and ((.Config.Cmd // []) | join(" ") | test("--(db|static-dir)([= \t]|$)") | not)
 ' <<< "$old_mounts" >/dev/null || fail 'the running relay does not match the expected data and web mounts'
 docker inspect --type container "$pg_id" | jq -e --argjson cfg "$old_config" '
@@ -152,7 +172,7 @@ health() {
         curl -fsS --max-time 3 "$WEFT_HEALTH_URL" | jq -e '.daemon == "weft-cloud" and .encryptedOnly == true and .protocol == 3 and (.authMode == "password" or .authMode == "clerk")' >/dev/null || return 1
     fi
 }
-health "$old_id" || fail 'expected a healthy encrypted relay. Migrate older libraries before upgrading. The running relay was left alone'
+health "$old_id" || fail 'expected a healthy encrypted protocol 3 relay. The running relay was left alone'
 if [[ "$deployed" == "$revision" ]]; then
     printf 'Already on %s (%s); no deployment change.\n' "$tag" "$revision"
     exit 0
@@ -170,11 +190,11 @@ new_config=$(configuration "$stage" config --format json | validate_config) || f
 # Bundle without executing the entry points to include transitive changes
 # to verification and schema code, independent of the staging directory.
 worker_signature() {
-    configuration "$1" config --format json | jq -cS '.services | {postgres,backup}' | (
+    configuration "$1" config --format json | jq -cS '.services | {postgres,backup,check: .["check-storage"]}' | (
         cd "$1"
         bun --no-env-file -e '
             const digest = new Bun.CryptoHasher("sha256").update(await Bun.stdin.text());
-            const entrypoints = ["archive", "backup", "restore-backup"].map(n => "./apps/cloud/src/" + n + ".ts");
+            const entrypoints = ["archive", "backup", "restore-backup", "check-storage"].map(n => "./apps/cloud/src/" + n + ".ts");
             const result = await Bun.build({ target: "bun", packages: "external", entrypoints });
             if (!result.success || result.outputs.length !== entrypoints.length) process.exit(1);
             for (const file of result.outputs.sort((a,b) => a.path.localeCompare(b.path))) {
@@ -188,7 +208,7 @@ current_workers=$(worker_signature "$root") || fail 'cannot verify current datab
 target_workers=$(worker_signature "$stage") || fail 'cannot verify target database and backup programs'
 if [[ "$current_workers" != "$target_workers" ]] ||
    ! git diff --quiet "$prior" "$revision" -- apps/cloud/Dockerfile apps/cloud/postgres apps/cloud/package.json; then
-    fail 'release changes PostgreSQL or backup services. Follow the manual maintenance steps in docs/relay-recovery.md'
+    fail 'release changes PostgreSQL, storage checks or backup services. Follow the manual maintenance steps in docs/relay-recovery.md'
 fi
 new_image=$(jq -r .image <<< "$new_config")
 [[ ! -e "$stage/.env" && ! -L "$stage/.env" ]] || fail 'target would replace the deployment environment file'
@@ -212,6 +232,9 @@ attached=$(docker ps --no-trunc --filter "volume=$volume" --format '{{.ID}}' | s
 expected=$(printf '%s\n' "$(docker inspect --format '{{.Id}}' "$old_id")" "$(docker inspect --format '{{.Id}}' "$pg_id")" | sort)
 [[ "$attached" == "$expected" ]] || fail 'unexpected container attached to the live PostgreSQL volume'
 health "$old_id" || fail 'existing relay became unhealthy; leaving it alone'
+# Activation uses --no-deps. Run its storage guard before stopping the writer.
+[[ "$(compose ps --all -q check-storage)" == "$check_id" ]] || fail 'storage check changed during staging'
+compose run --rm --no-deps check-storage || fail 'could not verify storage before activation'
 # Keep the previous image available without making it an automatic rollback target.
 old_pin="weft-local:before-${old_image#sha256:}"
 docker tag "$old_image" "$old_pin"

@@ -9,7 +9,11 @@ On Paper Pro, paired sync lets you edit a notebook in both Weft and reMarkable�
 
 Weft syncs the notebook you write in. reMarkable Cloud syncs a second copy in a private folder. Separate files keep the two services from writing over each other.
 
-An edit from the reMarkable app arrives in the private copy first. Weft records it and merges it into the notebook you open. In the other direction, Weft waits until reMarkable’s sync service is idle. That’s why Library can show a pending reMarkable copy after Weft has finished syncing.
+![The Paper Pro exchanges edits between the notebook you use and the private copy for reMarkable Cloud.](./figures/paired.svg)
+
+Underline a sentence in the reMarkable app. The change reaches the private copy first. Weft records it and merges it into the notebook you open on the tablet.
+
+In the other direction, Weft waits until reMarkable’s sync service is idle. That’s why Library can show a pending reMarkable copy after Weft has finished syncing. Keep your tablet online and check the page in the reMarkable app.
 
 **reMarkable Cloud can receive your whole tablet library**, including files you exclude from Weft. Weft’s end-to-end encryption covers only the Weft copy. reMarkable [uses Google-managed keys for its cloud storage](https://business.remarkable.com/security-guide).
 

@@ -1,5 +1,4 @@
 /** PostgreSQL 18 encrypted relay. Configure either WEFT_PASSWORD or CLERK_SECRET_KEY. */
-import { mountedSnapshot } from "./snapshot-file";
 import Negotiator from "negotiator";
 import { CloudStore } from "./store";
 import { authenticate, isRecentClerkSession, signSelfHostToken } from "./auth";
@@ -43,7 +42,7 @@ function acceptedEncodings(req: Request, available?: string[], preferred?: strin
 }
 
 const clientPage = /^\/(?:install|library|login|share|settings(?:\/keys)?)\/?$/;
-const prerenderedPage = /^\/(?:docs(?:\/[a-zA-Z0-9_-]+)*|privacy|terms)\/?$/;
+const prerenderedPage = /^\/(?:(?:docs|blog)(?:\/[a-zA-Z0-9_-]+)*|privacy|terms)\/?$/;
 const acceptsHtml = /^(?:[^,]*,)*\s*text\/html\s*(?=[;,]|$)(?![^,]*;\s*q\s*=\s*0(?:\.0*)?\s*(?:[;,]|$))[^,]*(?:,.*)?$/i;
 
 async function serveStatic(dir: string, pathname: string, req: Request): Promise<Response> {
@@ -145,9 +144,9 @@ async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness)
   if (!opts.testLocal && !password && !secretKey) throw Error("Set WEFT_PASSWORD (self-host) or CLERK_SECRET_KEY (hosted).");
   const address = opts.db ?? process.env.WEFT_DATABASE_URL;
   if (!address || address === ":memory:") throw Error("Encrypted sync requires a persistent database. Set WEFT_DATABASE_URL.");
-  if (process.env.CLOUD_DB || process.env.WEFT_LIBRARY_UPGRADE_DIR || process.env.WEFT_SYNC_WINDOW_RESTORE ||
+  if (process.env.CLOUD_DB || process.env.WEFT_PREVIOUS_SQLITE_PATH || process.env.WEFT_LIBRARY_UPGRADE_DIR || process.env.WEFT_SYNC_WINDOW_RESTORE ||
       process.env.WEFT_SYNC_WINDOW_REFRESH || (import.meta.main && args.some(a => /^--db(?:=|$)/.test(a)))) {
-    throw Error("Finish the offline cutover and remove retired SQLite upgrade and recovery settings");
+    throw Error("Remove retired relay storage settings and verify the configured PostgreSQL database");
   }
   const accountOrigin = process.env.WEFT_ACCOUNT_AUTHORIZED_ORIGIN;
   const providerIssuer = process.env.WEFT_ACCOUNT_PROVIDER_ISSUER;
@@ -155,7 +154,6 @@ async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness)
   const counters = { requests: 0, rate429: 0, quota507: 0, capacity: 0 };
   const deletionConfig = accountDeletionConfig(process.env);
   let stopping: Promise<void> | undefined;
-  const previous = mountedSnapshot(process.env.WEFT_PREVIOUS_SQLITE_PATH);
   const store = await CloudStore.open(address, !witness && !process.env.WEFT_DELETION_DEPLOYMENT);
   const serving = await store.sql.reserve();
   const shutdown = async () => {
@@ -176,12 +174,6 @@ async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness)
     await store.sql.begin(async tx => {
       await tx`SELECT pg_advisory_xact_lock(1877,1)`;
       if (await config(tx,"recovery_boundary")) throw Error("Recovery is sealed. Do not reopen this deployment.");
-      if (previous) {
-        const receipt = await config(tx,"import_receipt");
-        if (!receipt || JSON.parse(receipt)?.source !== previous) {
-          throw Error("Complete the offline import of the mounted SQLite primary before accepting any writes.");
-        }
-      }
       await tx`INSERT INTO config VALUES ('served','1') ON CONFLICT DO NOTHING`;
     });
     if (witness && await config(store.sql, RESTORE_WITNESS_KEY) !== witness.binding) {
@@ -204,7 +196,7 @@ async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness)
       }
       await store.stageAccountPurge(pending.user_id, pending.deletion_pending);
     }
-    claims = await transfers(store.sql,process.env,false,opts.staticDir);
+    claims = await transfers(store.sql,process.env,opts.staticDir);
     creem = await createCreemBilling(process.env, store.creem,
       async user => !stopping && !await store.isAccountFenced(user), opts.testCreemProvider);
     usage = await Usage.open(store, creem, counters, !!secretKey);

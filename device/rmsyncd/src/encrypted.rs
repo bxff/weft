@@ -316,60 +316,6 @@ pub(crate) fn config_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io:
     serde_json::from_slice(bytes).map_err(|_| invalid())
 }
 
-// Only the explicit migration check reads a previous pairing. Never send
-// these credentials or restart the old writer alongside this one.
-fn verify_previous(path: &Path) -> io::Result<()> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Legacy {
-        url: String,
-        token: String,
-    }
-    #[derive(Deserialize)]
-    struct Previous {
-        cloud_identity: String,
-    }
-    let (_, old) = read_config(path)?;
-    let Legacy { url, token } = config_object(&old)?;
-    let relay = url::Url::parse(&url).map_err(|_| invalid())?;
-    if !matches!(relay.scheme(), "http" | "https")
-        || !relay.username().is_empty()
-        || relay.password().is_some()
-        || relay.query().is_some()
-        || relay.fragment().is_some()
-        || !token
-            .strip_prefix("chd_")
-            .is_some_and(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Err(invalid());
-    }
-    let (_, state) = read_private_path(&path.with_file_name("cloud-state.json"), 64 << 20)?;
-    let digest = crate::store::sha256_hex(format!("{url}|{token}").as_bytes());
-    if config_object::<Previous>(&state)?.cloud_identity != digest {
-        return Err(invalid());
-    }
-
-    let config = std::path::absolute(path)?;
-    let parent = config.parent().ok_or_else(invalid)?;
-    let installed = Path::new("/home/root/weft");
-    let extra = (installed != parent && installed.try_exists()?).then_some(installed);
-    for dir in std::iter::once(parent).chain(extra) {
-        for entry in fs::read_dir(dir)? {
-            let name = entry?.file_name();
-            let Some(id) = name.to_str().and_then(|s| s.strip_prefix("history-")) else {
-                continue;
-            };
-            let hex = |s: &str| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit());
-            if hex(id) || id.split_once('-').is_some_and(|(a, b)| hex(a) && hex(b)) {
-                return Err(io::Error::other(
-                    "Encrypted history requires an encrypted profile",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn check_books(encrypted: &[Enrollment], sync: Option<&relay::Connection>) -> io::Result<()> {
     let mut documents = BTreeSet::new();
     let mut libraries = BTreeSet::new();
@@ -453,26 +399,10 @@ fn extends_key(new: &str, old: &str) -> bool {
         .is_some_and(|suffix| suffix.starts_with('.'))
 }
 
-pub async fn preflight(args: &[std::ffi::OsString]) -> io::Result<()> {
+pub fn preflight(args: &[std::ffi::OsString]) -> io::Result<()> {
     match args {
         [flag, staged] if flag == "--check-encrypted-profile" => {
             identity(staged)?;
-        }
-        [flag, staged, config, previous, from, pin, root, live]
-            if flag == "--check-encrypted-profile"
-                && config == "--cloud-config"
-                && from == "--from-v1"
-                && root == "--xochitl-dir" =>
-        {
-            verify_previous(Path::new(previous))?;
-            let (file, bytes) = read_config(Path::new(staged))?;
-            require_private(&file, "Private notebook configuration required")?;
-            let Profile::Directory { directory, sync } = config_object(&bytes)? else {
-                return Err(invalid());
-            };
-            directory
-                .check_import(&sync, Path::new(live), pin.to_str().ok_or_else(invalid)?)
-                .await?;
         }
         [flag, staged, config, previous]
             if flag == "--check-encrypted-profile" && config == "--cloud-config" =>

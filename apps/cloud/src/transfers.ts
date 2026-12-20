@@ -19,14 +19,14 @@ const changed = () => Response.json({error:"Library transfer changed"},{status:4
 // of the import reader. Keep only a count in the database so an absent or
 // incomplete mount also fails closed, without retaining deleted owner IDs.
 const receiptCount = "transfer_receipts";
-async function verifyRetiredClaims(tx:SQL, names:string[], issuer:string|undefined, importing:boolean) {
+async function verifyRetiredClaims(tx:SQL, names:string[], issuer:string|undefined) {
   const receipts = new Set(names.filter(name=>spent.test(name)));
   const count = receipts.size;
-  if (!importing && (await config(tx,receiptCount) ?? "0") !== String(count)) throw invalid();
+  if ((await config(tx,receiptCount) ?? "0") !== String(count)) throw invalid();
   if (!receipts.size) return;
   if (!issuer) throw invalid();
   const roots = [...new Set([...receipts].map(name=>name.slice(0,32)))];
-  // A rotation may have been completed in SQLite or by the v3 relay.
+  // A rotation may predate v3.
   // Check the identity as well as the root, even across a shared root ID.
   const rotated = await tx`SELECT DISTINCT library AS root,user_id FROM legacy_ciphertext
       WHERE library IN (SELECT jsonb_array_elements_text(${roots}::jsonb))
@@ -46,10 +46,9 @@ async function verifyRetiredClaims(tx:SQL, names:string[], issuer:string|undefin
       }
     }
   }
-  if (importing) await tx`INSERT INTO config VALUES (${receiptCount},${String(count)})`;
 }
 
-export async function transfers(tx:SQL, env:NodeJS.ProcessEnv, importing=false, web?:string) {
+export async function transfers(tx:SQL, env:NodeJS.ProcessEnv, web?:string) {
   const { WEFT_PENDING_TRANSFER_DIR:dir, WEFT_ACCOUNT_PROVIDER_ISSUER:issuer,
     WEFT_ACCOUNT_AUTHORIZED_ORIGIN:origin }=env;
   const waiting = new Map<string,string>();
@@ -58,14 +57,12 @@ export async function transfers(tx:SQL, env:NodeJS.ProcessEnv, importing=false, 
   }
   if (!dir) {
     if (waiting.size) throw invalid();
-    const names = importing && env.WEFT_LIBRARY_UPGRADE_DIR ? readdirSync(env.WEFT_LIBRARY_UPGRADE_DIR) : [];
-    if (names.some(name=>!spent.test(name))) throw invalid();
-    await verifyRetiredClaims(tx,names,issuer,importing);
+    await verifyRetiredClaims(tx,[],issuer);
     return;
   }
   if (!issuer || !origin || !isAbsolute(dir) || !lstatSync(dir).isDirectory() ||
       !privateMode(lstatSync(dir),0o700) ||
-      (!importing && !env.CLERK_SECRET_KEY)) throw invalid();
+      !env.CLERK_SECRET_KEY) throw invalid();
   const base=realpathSync(dir);
   for (const path of [web,env.WEFT_PG_DATA,env.PGDATA,env.WEFT_BACKUP_DIR,env.WEFT_BACKUP_SCRATCH]) {
     if (!path) continue;
@@ -98,34 +95,21 @@ export async function transfers(tx:SQL, env:NodeJS.ProcessEnv, importing=false, 
     active.delete(user);
   };
   const names = readdirSync(base);
-  await verifyRetiredClaims(tx,names,issuer,importing);
+  await verifyRetiredClaims(tx,names,issuer);
   for (const name of names) {
     if (spent.test(name)) continue;
     const user=/^(user_[A-Za-z0-9_-]+)\.json$/.exec(name)?.[1];
     if (!user) throw invalid();
     if ((await tx`SELECT 1 FROM account_purge_fences WHERE user_id=${user}`).length) {
-      if (!importing) remove(user);
+      remove(user);
       continue;
     }
     if (env.WEFT_LEGACY_IMPORT==="0") throw invalid();
     const {file,digest}=read(user);
-    if (!importing && waiting.get(user)!==digest || lstatSync(receipt(file.library,user),{throwIfNoEntry:false})) throw invalid();
-    if (importing) {
-      const registered=await tx`UPDATE accounts SET transfer_digest=${digest}
-        WHERE user_id=${user} AND generation=0 AND transfer_digest IS NULL
-        AND NOT EXISTS(SELECT 1 FROM library_access WHERE user_id=${user})
-        AND NOT EXISTS(SELECT 1 FROM credentials WHERE user_id=${user})
-        AND NOT EXISTS(SELECT 1 FROM legacy_activity WHERE user_id=${user})
-        AND NOT EXISTS(SELECT 1 FROM legacy_ciphertext WHERE user_id=${user} AND get_byte(bytes,0)=2)
-        AND EXISTS(SELECT 1 FROM legacy_ciphertext WHERE user_id=${user} AND library=${file.library}
-          AND branch=library AND seq=1 AND id=${file.revision})
-        AND NOT EXISTS(SELECT 1 FROM legacy_ciphertext WHERE user_id=${user} AND library=${file.library} AND seq>1)
-        RETURNING user_id`;
-      if (!registered.length) throw invalid();
-    }
+    if (waiting.get(user)!==digest || lstatSync(receipt(file.library,user),{throwIfNoEntry:false})) throw invalid();
     active.set(user,{digest});
   }
-  if (!importing && waiting.size!==active.size) throw invalid();
+  if (waiting.size!==active.size) throw invalid();
 
   function checked(user:string) {
     const entry=active.get(user);

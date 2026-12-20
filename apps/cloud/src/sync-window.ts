@@ -1,7 +1,7 @@
 import type { SQL } from "bun";
 import { verifiedBackup } from "./backup-proof";
 import { containsSave, inventoryTag, isStream, streamProof, type PackContext } from "./packs";
-import { Usage } from "./usage";
+import { RETURN_GRACE, Usage } from "./usage";
 import { withinTransaction } from "./postgres";
 
 const DAY = 86_400_000;
@@ -20,6 +20,7 @@ type Proof = {
   user: string; device: string; root: string; head: string; scope: string; replica: string;
   opened: number; used: number; state: Book["state"]; revision: number; generation: number; expires: number;
 };
+type Pressure = Awaited<ReturnType<Usage["need"]>>;
 
 async function book(tx: SQL, user: string, scope: string): Promise<Book | undefined> {
   return (await tx<Book[]>`SELECT root,anchor,used::float8,opened::float8,returned::float8,initial,
@@ -64,16 +65,13 @@ export class SyncWindow {
       proof.root === root && proof.expires > Date.now();
   }
 
-  private async eligible(tx: SQL, user: string, scope: string, entry: Book, limit: number) {
-    if (Date.now() - entry.returned < 5 * 60_000 || await this.usage.plan(user, tx) !== "free") return false;
-    const need = await this.usage.need(tx, user, limit);
-    if (need?.scope === scope) return false;
+  private async eligible(tx: SQL, user: string, scope: string, entry: Book, need: Pressure) {
+    if (Date.now() - entry.returned < RETURN_GRACE || await this.usage.plan(user, tx) !== "free") return false;
+    if (need?.scope === scope || need?.guarded?.has(scope)) return false;
     const [billing] = await tx`SELECT coalesce(max(updated),0)::float8 AS since
       FROM creem_subscriptions WHERE user_id=${user}`;
     if (Date.now() - Math.max(entry.used, billing.since) >= WINDOW) return true;
-    if (!need || need.growth > limit) return false;
-    const target = await book(tx, user, need.scope);
-    return entry.used < (target?.state === "online" ? target.used : need.time);
+    return !!need?.fits && entry.used < need.cutoff;
   }
 
   private async confirm(tx: SQL, user: string, device: string, root: string, head: string,
@@ -85,14 +83,15 @@ export class SyncWindow {
     const { scope, used, state, revision, expires } = grant;
     const record = await book(tx, user, scope);
     const current = await active(tx, user, scope);
+    const need = state === "online" ? await this.usage.need(tx, user, limit) : undefined;
     if (!record || !current || record.used !== used || record.state !== state || current.staged ||
         current.revision !== revision || expires <= Date.now() ||
-        (state === "returning" ? record.device !== device : !await this.eligible(tx, user, scope, record, limit)) ||
+        (state === "returning" ? record.device !== device : !await this.eligible(tx, user, scope, record, need)) ||
         !await anchored(tx, user, scope, record.anchor) || await streamProof(tx, user, scope, nonce) !== digest) throw retry();
     if (state === "returning") {
       // Requesting a return does not count as a successful open.
       await tx`UPDATE sync_window SET state='online',returned=${Date.now()},
-        used=${grant.opened > record.opened ? Math.max(used, grant.opened) : used},opened=${grant.opened},
+        used=${grant.opened > record.opened ? Math.max(used, Math.min(grant.opened, Date.now())) : used},opened=${grant.opened},
         replica=NULL,device=NULL,initial=false WHERE user_id=${user} AND library=${scope}`;
     } else {
       const backup = await verifiedBackup(tx, this.directory);
@@ -114,8 +113,10 @@ export class SyncWindow {
 
   async handle(ctx: PackContext, root: string, input: unknown) {
     if (!input || typeof input !== "object") throw invalid();
-    const { head, open, request, items, confirm, scopes } = input as Record<string, unknown>;
+    const { head, open, openedAt, request, items, confirm, scopes } = input as Record<string, unknown>;
     if (!hash(head) || [open, request, items, confirm].filter(x => x !== undefined).length > 1) throw invalid();
+    if (openedAt !== undefined && (open === undefined || typeof openedAt !== "number" ||
+        !Number.isSafeInteger(openedAt) || openedAt < 1)) throw invalid();
     if (scopes !== undefined && (!Array.isArray(scopes) || scopes.length > 8192 || !scopes.every(isStream))) throw invalid();
     const { user, device } = ctx;
     for (const [key, grant] of this.proofs) if (grant.expires <= Date.now()) this.proofs.delete(key);
@@ -140,9 +141,10 @@ export class SyncWindow {
         if (!exists && (action !== "defer" || !opened || Date.now() - opened < WINDOW || stream?.revision)) return;
         const [priorUse] = await tx`SELECT used::float8,opened::float8,returned::float8 FROM legacy_activity
           WHERE user_id=${user} AND library=${scope} AND root=${root} AND NOT pending`;
-        const used = action === "open" ? Date.now() : priorUse?.used ?? (opened || Date.now());
+        const used = priorUse?.used ?? (opened ? Math.min(opened, Date.now()) : Date.now());
+        const tabletOpened = priorUse?.opened ?? (action === "open" ? 0 : opened);
         await tx`INSERT INTO sync_window(user_id,library,root,anchor,used,opened,returned,state,replica,device,initial)
-          VALUES (${user},${scope},${root},${anchor},${used},${priorUse?.opened ?? opened},
+          VALUES (${user},${scope},${root},${anchor},${used},${tabletOpened},
                   ${priorUse?.returned ?? 0},${exists ? "online" : "tablet"},
                   ${exists ? null : replica},${exists ? null : device},${!exists})`;
         return book(tx, user, scope);
@@ -154,10 +156,21 @@ export class SyncWindow {
       } else if (open !== undefined) {
         if (!Array.isArray(open) || open.length !== 3 || !isStream(open[0]) || !hash(open[1]) || !hash(open[2])) throw invalid();
         const [scope, anchor, tip] = open;
-        if (await inventoryTag(tx, user, scope) !== tip || !await anchored(tx, user, scope, anchor) ||
-            (await member(scope, anchor, 0, null, "open"))?.state !== "online") throw retry();
+        // Older clients send live opens without a timestamp. Offline retries
+        // must retain their original date and cannot renew a later return.
+        const now = Date.now();
+        const visit = openedAt ?? now;
+        if (await inventoryTag(tx, user, scope) !== tip || !await anchored(tx, user, scope, anchor)) throw retry();
         visible.add(scope);
-        await tx`UPDATE sync_window SET used=greatest(used+1,${Date.now()}) WHERE user_id=${user} AND library=${scope}`;
+        // A slightly fast browser can retry with the same visit. Ignore an
+        // implausible future date instead of renewing it on every retry.
+        if (visit > now) {
+          if (visit - now <= 5 * 60_000) throw retry();
+        } else {
+          if ((await member(scope, anchor, visit, null, "open"))?.state !== "online") throw retry();
+          await tx`UPDATE sync_window SET used=greatest(used,${visit})
+            WHERE user_id=${user} AND library=${scope} AND returned<=${visit}`;
+        }
       } else if (request !== undefined) {
         if (!isStream(request)) throw invalid();
         const entry = await book(tx, user, request);
@@ -208,9 +221,12 @@ export class SyncWindow {
               entry.anchor=anchor;
             }
           }
-          const renewed = action === "open" && time > entry.opened;
+          const renewed = action === "open" && time > entry.opened &&
+            (entry.state === "online" || time > entry.used && Date.now() - time < WINDOW);
           if (renewed && entry.state === "online" && await anchored(tx, user, scope, anchor)) {
-            await tx`UPDATE sync_window SET used=greatest(used,${time}),opened=${time}
+            // Retain the raw tablet clock for deduplication, but never give
+            // a clock running ahead more than 50 days from this survey.
+            await tx`UPDATE sync_window SET used=greatest(used,${Math.min(time, Date.now())}),opened=${time}
               WHERE user_id=${user} AND library=${scope}`;
             continue;
           }
@@ -249,11 +265,11 @@ export class SyncWindow {
         for (const { scope, replica, entry } of returns.sort((a,b) => rank(a.scope) - rank(b.scope))) {
           if (slots <= 0) break;
           const need = await this.usage.need(tx, user, limit);
-          if (need && need.scope !== scope && need.growth <= limit &&
-              await this.usage.store.usageTotal(user, tx) + need.growth + (entry.charge ?? 0) > limit) continue;
+          if (need?.fits && need.scope !== scope) continue;
           attempted(scope);
           try {
-            if (entry.charge) await this.usage.charge(tx, user, scope, entry.charge, false, true);
+            // Restore a verified copy at its original charge, without bulk reserve.
+            if (entry.charge) await this.usage.charge(tx, user, scope, entry.charge, { useReserve: true });
           } catch (error) {
             if (error instanceof Response && error.status === 507) continue;
             throw error;
@@ -264,10 +280,11 @@ export class SyncWindow {
         }
 
         const backup = await verifiedBackup(tx, this.directory);
+        const need = await this.usage.need(tx, user, limit);
         for (const { scope, replica, entry, opened } of candidates.sort((a,b) =>
           rank(a.scope) - rank(b.scope) || Number(b.entry.state === "returning") - Number(a.entry.state === "returning") ||
           a.entry.used - b.entry.used)) {
-          if (entry.state === "online" && (!backup || !await this.eligible(tx, user, scope, entry, limit))) continue;
+          if (entry.state === "online" && (!backup || !await this.eligible(tx, user, scope, entry, need))) continue;
           const current = await active(tx, user, scope);
           if (!current?.revision || current.staged || entry.state === "online" && !(await tx`SELECT 1 FROM recovery_receipts
             WHERE user_id=${user} AND stream=${scope} AND revision=${current.revision} AND backup=${backup}`).length) continue;

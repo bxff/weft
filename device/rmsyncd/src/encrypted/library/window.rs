@@ -59,9 +59,10 @@ impl Window {
     }
 }
 
-fn opened(meta: &serde_json::Value) -> u64 {
+pub(super) fn opened(meta: &serde_json::Value) -> u64 {
     meta["lastOpened"]
         .as_str()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|t| t.parse().ok())
         .filter(|t| *t < (1_u64 << 53))
         .unwrap_or(0)
@@ -363,9 +364,11 @@ impl Directory {
             };
             let action = if visit.is_some() {
                 Action::Open
-            } else if book.stock_state == StockState::Unresolved || pending {
+            } else if pending {
                 Action::Resume
             } else if h.is_confirmed(&tip) && time != 0 {
+                // An unresolved stock projection can be a failed read or
+                // install. It still blocks proof, but cannot request a return.
                 Action::Open
             } else {
                 Action::Seen

@@ -7,7 +7,7 @@ You draw on a PDF offline. That’s the eighth save from tablet 1, **T8**. In th
 
 ![The relay adds two encrypted saves to the matching ranges. Each device gets the saves it lacks.](./figures/relay.svg)
 
-The gray blocks are already on all three devices. Tablet 1 needs just B6. The browser needs just T8. Tablet 2 needs both. Nobody sends the PDF again.
+All three devices already have T1–7 and B1–5. Tablet 1 needs just B6. The browser needs just T8. Tablet 2 needs both. Nobody sends the PDF again.
 
 Each device encrypts its edits, compressing them first when that reduces their size. The relay stores the sealed bytes in PostgreSQL. Devices with the key open them and combine the changes. The relay can see request times, sizes and which ranges an account asks for. File names, drawings and edit times stay encrypted.
 
@@ -67,11 +67,13 @@ Suppose two people move the same photo while offline. In this example, placement
 
 ![After the winning placement is erased, the other placement stays hidden.](./figures/placement.svg)
 
-Weft keeps the link between the competing moves and the erase. A picture of the final page alone would lose that information.
+Weft keeps the link between the competing moves and the erase. A picture of the final page alone would lose that information. [What the eraser remembers](/blog/what-the-eraser-remembers) shows how the same rule lets a duplicate survive.
 
-Folder moves have a different rule. If A goes inside B, moving B inside A would create a loop. Devices replay the moves in the same order and skip the move that creates the loop. If an earlier move arrives late, they can reconsider the skipped move.
+Now move folder A into B on the tablet. Offline in the browser, move B into A. Applying both moves would create a loop.
 
-![After A moves inside B, B cannot move inside A.](./figures/folders.svg)
+![A goes into B on the tablet. The browser moves B into A. In this replay, Weft keeps A inside B.](./figures/folders.svg)
+
+Devices replay the moves in the same order. In this example the tablet’s move comes first, so both devices skip the browser’s move. Either device can come first. If an earlier move arrives late, both devices can reconsider a move they skipped.
 
 To check the result, devices compare encrypted fingerprints for the same saves, key generation and merge rules. One covers the reconstructed notebook, including erasures. Another covers the native page bytes. A different author table can change the bytes while leaving the drawing intact. Rendering fonts and colors needs a separate visual test.
 
@@ -129,7 +131,7 @@ At 11:00, the browser knows about seven tablet saves. It makes a checkpoint. The
 
 ![The tablet draws at 10:45, the browser labels at 10:46, and save 8 arrives after the 11:00 checkpoint.](./figures/late.svg)
 
-History puts the drawing before the label. The checkpoint’s ranges tell the browser to apply the drawing even though its time is earlier.
+The drawing is a minute older than the label, so it appears just below the label in History. The checkpoint’s ranges tell the browser it still needs to apply the drawing.
 
 Restoring a page adds a new save. Earlier versions remain available.
 
@@ -144,24 +146,26 @@ Each save carries a **hybrid logical clock**. It stores a time in milliseconds a
 
 If two clocks match exactly, the stream ID, writer ID and save number break the tie. Each device inserts new entries into a local ordered index. Opening History reads it backwards. A checkpoint includes the index entries up to that point.
 
-The SDK can also list a notebook’s 30 newest saves before opening it. It reads the newest encrypted headers from each writer, verifies them and combines the lists on your device. Older pages use the same set of save numbers, so a late arrival won’t shift the list while you browse. Refresh to see new arrivals. To show just one page’s history, Weft opens the notebook and checks which saves changed that page.
+The [WebAssembly client](https://github.com/bxff/weft/blob/main/device/revisions/README.md#bun) can also list a notebook’s 30 newest saves before opening it. It reads the newest encrypted headers from each writer, verifies them and combines the lists on your device. Older pages use the same set of save numbers, so a late arrival won’t shift the list while you browse. Refresh to see new arrivals. To show just one page’s history, Weft opens the notebook and checks which saves changed that page.
 
 </details>
 
 ## Branches and public links
 
-A draft starts from the exact saves you were looking at on Main. It refers to them by their ranges. It can start between checkpoints. If a missing save turns up later, you decide when to bring it into the draft.
+A branch starts from the exact saves you were looking at on Main. It records their ranges, so you can start between checkpoints. If a missing save turns up later, you decide when to bring it into the branch.
 
-![Create a draft, update it from Main, review the combined changes and publish back to Main.](./figures/branch.svg)
+![Create a branch, update it from Main, review the changes and merge them into Main.](./figures/branch.svg)
 
-Updating from Main brings in later changes. Publishing sends the reviewed work back. The edits keep their original identities so another update can recognize them.
+**Update from Main** brings later changes into the branch. The edits keep their original IDs so the next update can recognize them. **Review changes** shows what would go back to Main. When you choose **Merge into Main**, Weft archives the branch and closes its public links.
 
-![View and edit links use a separate encrypted stream for the shared notebook.](./figures/access.svg)
+![A view link captures a preview of Main. An edit link sends guest changes to a separate branch for review.](./figures/access.svg)
 
-A public link uses a separate key and stream. Anyone with a view link can read the shared copy. Anyone with an edit link can contribute to it. Revoking a link stops future access through the relay. A reader may already have saved a copy.
+Each [public link](/docs/editing#branches-and-links) has its own key. A new view link shows the notebook as it looked when you shared it. Older live view links keep receiving changes until you revoke them.
+
+Create an edit link from Main and Weft starts a **Shared edits** branch. Guests work on the shared copy. You can bring changes from Main into that branch and review guest edits before merging them back. Revoking a link stops future access through the relay. A reader may already have saved a copy.
 
 If you edit through a link offline, keep the tab open until it says **Synced**. If you still have edit access, reopen the same page in that browser. When Weft finds a local draft, it offers **Download unsaved text (.txt)**.
 
 If access ends first, download the available pages and any unsaved text before leaving. Each unencrypted `.rm` file contains everyone’s ink and saved text at your last edit. It excludes photos, backgrounds and unsaved drafts. Reopening the link won’t bring back those page downloads. A new link can’t send edits made through the old one.
 
-If a guest marks up a PDF while you replace it, Weft keeps their ink with the version they saw. Revoke the edit link to keep working. To bring the ink back, restore the original pages and backgrounds, then choose **Retry saved edits** in Share.
+If the pages or backgrounds on the shared branch change while a guest marks up a PDF, Weft can save their ink separately. Revoke the edit link to keep working. To bring the ink back, restore the original pages and backgrounds on that branch, then choose **Retry saved edits** in Share.

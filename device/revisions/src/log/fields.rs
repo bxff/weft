@@ -906,7 +906,59 @@ impl Updates {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", all(unix, feature = "relay")))]
+impl Located {
+    // A concurrent open can see an older name without assigning it. Check
+    // the signed fields, not the whole file rendered at that revision.
+    pub(super) fn writes_listing(&self, name: bool, parent: bool, pinned: bool) -> bool {
+        match &self.data {
+            Change::Fields(change) if change.original.is_none() => {
+                change.writes.keys().any(|(_, field)| match field.as_str() {
+                    "type" | "deleted" => true,
+                    "visibleName" => name,
+                    "parent" => parent,
+                    "pinned" => pinned,
+                    _ => false,
+                })
+            }
+            _ => true,
+        }
+    }
+}
+
 impl Log {
+    /// Return the live metadata pin and whether a listing field was written
+    /// since the last check. Two renames can cancel between polls. Inspect
+    /// their assignments without materializing each historical file.
+    #[cfg(all(unix, feature = "relay"))]
+    pub fn directory_update(&self, from: &str) -> R<Option<(&str, bool)>> {
+        let prior = self.selection(from)?;
+        let mut listing = None;
+        let mut reading = None;
+        for row in self
+            .paths
+            .get("metadata")
+            .into_iter()
+            .flat_map(|p| p.values())
+        {
+            if !row.visible(None) || row.visible(Some(&prior)) {
+                continue;
+            }
+            if row.writes_listing(true, true, true) {
+                listing = listing.max(row.publications.last());
+            } else if matches!(&row.data, Change::Fields(change)
+                if change.writes.keys().any(|(_, field)| field == "lastOpened"))
+            {
+                reading = reading.max(row.publications.last());
+            }
+        }
+        let Some(latest) = listing.or(reading) else {
+            return Ok(None);
+        };
+        let receipt = self.timeline.get(latest).ok_or(MISSING)?;
+        Ok(Some((&receipt.id, listing.is_some())))
+    }
+
     // A notebook can have thousands of pages. Cache the stable identity
     // list across turns. Pinned historical views always use their own list.
     fn order_for(&self, have: Option<&[Have]>) -> R<Option<std::sync::Arc<[String]>>> {

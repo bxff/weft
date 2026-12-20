@@ -1,13 +1,18 @@
 // Exercise the shipped companion against a disposable relay and simulated
 // xochitl directories. A separate WASM peer verifies actual signed saves.
 import { beforeAll, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
+import { RefResolver } from '../../packages/sync-engine/src/refs'
+import type { OverlayDocument } from '../../packages/sync-engine/src/types'
+import { auditOverlay } from '../../packages/sync-engine/test/audit-overlay'
+import { shapeEdit } from '../../apps/cli/src/shapes'
 import { Library, MemoryStorage } from './client'
-import { sendConverted } from './convert'
+import { checkpoint, sendConverted } from './convert'
+import { json, Stream } from './stream'
 import { startCloud } from '../../apps/cloud/src/server'
 import { CloudStore } from '../../apps/cloud/src/store'
 import { verifiedFixture } from '../../apps/cloud/test/relay-fixture'
@@ -263,6 +268,10 @@ function records(dir: string) {
     const path = join(dir, 'saves.v3')
     if (!Bun.file(path).size) return 0
     const data = readFileSync(path)
+    // The data frame is visible before the journal commits its boundary.
+    // Stopping in that gap correctly discards the uncommitted suffix.
+    const state = statSync(join(dir, 'journal.v3'), { bigint: true, throwIfNoEntry: false })
+    if (!state || state.mtimeNs < statSync(path, { bigint: true }).mtimeNs) return 0
     let count = 0, offset = 0
     while (offset + 4 <= data.length) {
         offset += 4 + data.readUInt32BE(offset)
@@ -333,6 +342,189 @@ test('the companion retains offline undo and distinct peer edits across a lost r
         expect(marks(book.read(first + '/ink'))).toEqual([20])
         expect(marks(book.read(second + '/ink'))).toEqual([30])
         expect((await book.pull()).length).toBe(5)
+    }), 60_000)
+
+test('the companion preserves signed RM bytes through a native label erase and explicit reattachment', () =>
+    trial(async ({ tablet, peer, sync }) => {
+        const book = peer(), page = crypto.randomUUID(), authorUuid = crypto.randomUUID()
+        const original = await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes()
+        const document = tablet.document([[page, original]])
+        const ink = page + '/ink', binding = page + '/overlay', path = join(tablet.live, document, page + '.rm')
+        const digest = (data: Uint8Array) => Bun.SHA256.hash(data, 'hex')
+        const installed = () => digest(readFileSync(path))
+        const overlayAt = (pin: string) => JSON.parse(bytes(book.read(binding, pin)).toString()) as OverlayDocument
+        tablet.start({ encrypted: [{ ...book.key, document }], sync })
+        await tablet.until('native page captured', async () => (await book.pull()).length === 1)
+        const initial = book.log.versions()[0]!
+        expect(digest(book.read(ink, initial)!)).toBe(digest(original))
+
+        const label = shapeEdit({ type: 'create_shape', kind: 'text', layer: 'Layer 1',
+            x: 120, y: 200, text: 'PLAN', font: 'sans' }, undefined, { points: 10000 })
+        if (label.type !== 'upsert-shape') throw Error('Expected a projected label')
+        const doc = RmDocument.parse(original), overlay: OverlayDocument = { shapes: [] }
+        applyOps(doc, overlay, [label], { authorUuid })
+        const full = await book.publish([[ink, doc.serialize()], [binding, encode(overlay)]])
+        const drawn = digest(book.read(ink, full)!)
+        await tablet.until('projected label installed', () => installed() === drawn)
+        await tablet.stop()
+
+        // The tablet changes only the native file while offline. Resolve
+        // strokes by author UUID since materialization can reorder slots.
+        const samples = (doc: RmDocument) => [...doc.tree().walk()].flatMap(([, mark]) =>
+            mark.kind === 'line' ? [mark.points] : [])
+        const native = RmDocument.parse(readFileSync(path)), refs = new RefResolver(native)
+        const projected = samples(native), rendered = overlayAt(full).shapes[0]!.rendered
+        for (const key of ['glyph:1', 'glyph:2']) {
+            const part = rendered.find(p => p.partKey === key)!
+            expect(part.items.length).toBeGreaterThan(0)
+            for (const item of part.items) expect(native.tombstone(refs.toId(item)!)).toBe(true)
+        }
+        writeFileSync(path, native.serialize())
+        tablet.start()
+        await tablet.until('native erase published', async () => (await book.pull()).length === 3)
+        const erased = book.log.versions().at(-1)!
+        const damaged = overlayAt(erased), detached = damaged.shapes[0]!
+        expect(detached.state).toBe('detached')
+        const partial = digest(book.read(ink, erased)!)
+        expect(partial).not.toBe(drawn)
+        await tablet.until('erased revision installed', () => installed() === partial)
+
+        const next = RmDocument.parse(book.read(ink, erased)!)
+        expect(samples(next)).toEqual(samples(native))
+        const version = { ...label.shape.version, ts: detached.version.ts + 1 }
+        applyOps(next, damaged, [{ ...label, expectedDetached: detached, shape: { ...label.shape, version } }], { authorUuid })
+        const rebuilt = await book.publish([[ink, next.serialize()], [binding, encode(damaged)]])
+        const repaired = digest(book.read(ink, rebuilt)!)
+        await tablet.until('reattached label installed', () => installed() === repaired)
+        await tablet.stop()
+        const actual = RmDocument.parse(readFileSync(path))
+        expect(overlayAt(rebuilt).shapes.map(shape => shape.state)).toEqual(['live'])
+        expect(auditOverlay(actual, overlayAt(rebuilt))).toEqual([])
+        expect(samples(actual)).toEqual(projected)
+
+        const fresh = peer(book.key)
+        expect(await fresh.pull()).toEqual([initial, full, erased, rebuilt])
+        const { generation } = await book.inventory()
+        expect(fresh.log.compare(book.log.agreement(secret(), generation))).toBe('equal')
+        expect(fresh.log.versions().map(pin => digest(fresh.read(ink, pin)!)))
+            .toEqual([digest(original), drawn, partial, repaired])
+    }), 90_000)
+
+test('confirmed tablet opens reach the browser once across page turns and a restart', () =>
+    trial(async ({ tablet, peer, sync }) => {
+        const root = peer()
+        const from = await root.publish([['directory', encode([])]])
+        const page = crypto.randomUUID(), next = crypto.randomUUID()
+        const doc = tablet.document([[page, blank(page)], [next, blank(next)]], { lastOpened: '10', lastOpenedPage: 0 })
+        const other = tablet.document([[page, blank(page)]], { lastOpened: '20' })
+        const path = join(tablet.live, doc + '.metadata')
+        const update = (fields: object) => writeFileSync(path, encode({ ...JSON.parse(readFileSync(path, 'utf8')), ...fields }))
+        tablet.start({ directory: { ...root.key, from }, sync })
+        await tablet.until('both listings', async () => {
+            await root.pull()
+            return root.entries().length === 2
+        })
+        const count = root.log.versions().length
+        const book = peer(root.entries().find(entry => entry.document === doc)!.book!)
+        const key = JSON.stringify({ version: 2, ...root.key, revision: from, relay: sync.relay })
+        const browser = await Library.recover(key, sync.relay, async () => root.api, new MemoryStorage())
+        try {
+            const recent = () => browser.list(true).sort((a, b) => Number(b.metadata.lastOpened) - Number(a.metadata.lastOpened))[0]!
+            expect(recent().document).toBe(other)
+            const opened = String(Date.now())
+            update({ lastOpened: opened })
+            await tablet.until('timestamp-only directory update', async () => {
+                await browser.refresh()
+                return recent().document === doc && recent().metadata.lastOpened === opened
+            })
+            expect(await root.pull()).toHaveLength(count + 1)
+            expect((await book.pull()).at(-1)).toBe(recent().listingRevision)
+            update({ lastOpenedPage: 1 })
+            await tablet.until('page position in the notebook', async () => {
+                await book.pull()
+                return JSON.parse(bytes(book.read('metadata')).toString()).lastOpenedPage === 1
+            })
+            await tablet.stop()
+            const later = String(Date.now())
+            update({ lastOpened: later })
+            tablet.start()
+            await tablet.until('open after restart', async () => {
+                await browser.refresh()
+                return recent().metadata.lastOpened === later
+            })
+            expect(await root.pull()).toHaveLength(count + 2)
+            expect(await browser.refresh()).toBe(false)
+        } finally { browser.close() }
+    }), 90_000)
+
+test('renaming a notebook keeps the newer open stored only in its directory', () =>
+    trial(async ({ peer, sync }) => {
+        const root = peer(), child = peer()
+        const document = crypto.randomUUID(), page = crypto.randomUUID()
+        const metadata = { type: 'DocumentType', parent: '', visibleName: 'Original' }
+        const revision = await child.publish([
+            ['document', Buffer.from(document)], ['metadata', encode(metadata)],
+            ['content', encode({ fileType: 'notebook', pages: [page] })], [page + '/ink', blank(page)],
+        ])
+        const from = await root.publish([['directory', encode([{
+            document, metadata: JSON.stringify({ ...metadata, lastOpened: '12345', lastOpenedPage: 0, nativeOnly: 'keep' }),
+            book: { ...child.key, revision, kind: 'notebook' },
+        }])]])
+        const key = JSON.stringify({ version: 2, ...root.key, revision: from, relay: sync.relay })
+        const browser = await Library.recover(key, sync.relay, async () => root.api, new MemoryStorage())
+        try {
+            await child.publish([['metadata', encode({ ...metadata, lastOpenedPage: 1 })]])
+            await browser.updateItem(document, revision, { name: 'Original' })
+            expect(await root.pull()).toHaveLength(1)
+            expect(browser.list()[0]!.metadata).toMatchObject({ lastOpenedPage: 0, nativeOnly: 'keep' })
+            await browser.updateItem(document, revision, { name: 'Renamed', pinned: true })
+            expect(browser.list()[0]!.metadata).toMatchObject({ visibleName: 'Renamed', pinned: true, lastOpened: '12345' })
+            await child.pull()
+            const renamed = JSON.parse(bytes(child.read('metadata')).toString())
+            expect(renamed.lastOpened).toBeUndefined()
+            await child.publish([['metadata', encode({ ...renamed, lastOpened: '9007199254740992' })]])
+            await browser.updateItem(document, browser.list()[0]!.listingRevision, { pinned: false })
+            expect(browser.list()[0]!.metadata).toMatchObject({ pinned: false, lastOpened: '12345' })
+        } finally { browser.close() }
+    }), 60_000)
+
+for (const listed of [true, false]) test('an offline tablet open preserves a concurrent rename ' +
+    (listed ? 'already published in the directory' : 'awaiting directory publication'), () =>
+    trial(async ({ tablet, peer, sync }) => {
+        const root = peer(), child = peer()
+        const document = crypto.randomUUID(), page = crypto.randomUUID()
+        const before = { type: 'DocumentType', parent: '', visibleName: 'Before', lastOpened: '10' }
+        const revision = await child.publish([
+            ['document', Buffer.from(document)], ['metadata', encode(before)],
+            ['content', encode({ fileType: 'notebook', pages: [page] })], [page + '/ink', blank(page)],
+        ])
+        const offline = peer(child.key)
+        await offline.pull()
+        const after = { ...before, visibleName: 'After', pinned: true }
+        const indexed = await child.publish([['metadata', encode(after)]])
+        const from = await root.publish([['directory', encode([{
+            document, metadata: JSON.stringify(listed ? after : before), ...(listed && { indexed }),
+            book: { ...child.key, revision, kind: 'notebook' },
+        }])]])
+        await offline.publish([['metadata', encode({ ...before, lastOpened: '100' })]])
+        tablet.start({ directory: { ...root.key, from }, sync })
+        await tablet.until('merged open', async () => {
+            await root.pull()
+            return JSON.parse(root.entries()[0]!.metadata).lastOpened === '100'
+        })
+        const latest = root.entries()[0]!
+        expect(JSON.parse(latest.metadata)).toMatchObject({ ...after, lastOpened: '100' })
+        expect(latest).toHaveProperty('indexed', indexed)
+        await tablet.stop()
+        const key = JSON.stringify({ version: 2, ...root.key, revision: from, relay: sync.relay })
+        const browser = await Library.recover(key, sync.relay, async () => root.api, new MemoryStorage())
+        try {
+            await browser.updateItem(document, indexed, { name: 'Browser' })
+            expect(browser.list()[0]!.metadata).toMatchObject({ visibleName: 'Browser', pinned: true, lastOpened: '100' })
+            // Two intervening renames still invalidate an older dialog.
+            await browser.updateItem(document, browser.list()[0]!.listingRevision, { name: 'After' })
+            await expect(browser.updateItem(document, indexed, { name: 'Stale' })).rejects.toMatchObject({ status: 409 })
+        } finally { browser.close() }
     }), 60_000)
 
 test('registration continues for another notebook while a first page waits for its photo', () =>
@@ -416,6 +608,76 @@ test('a rejected object upload leaves the old revision live and resumes after a 
         expect(book.read(page + '/' + filename, baseline.at(-1))).toBeUndefined()
     }), 60_000)
 
+test('a tablet move keeps editable shapes and a new tablet ID needs explicit recovery', () =>
+    trial(async ({ tablet, peer, sync }) => {
+        const api = peer().api
+        const library = await Library.create(sync.relay, async () => api, new MemoryStorage())
+        try {
+            const folder = await library.createItem('folder', 'Projects')
+            const source = await library.createItem('notebook', 'Design')
+            const { book, tip, library: scope } = await library.open(source)
+            const [page] = await book.pages(tip) as [string]
+            try {
+                await book.saveOps(tip, page, [{
+                    type: 'upsert-shape', parts: [{ partKey: 'glyph:0', strokes: [{ color: 'black',
+                        points: [{ x: 3, y: 10, speed: 0, width: 20, direction: 0, pressure: 128 }] }] }],
+                    shape: { shapeId: 'label', kind: 'text', props: { text: 'I' }, x: 3, y: 10, rotation: 0,
+                        renderRevision: 'a', version: { ts: 1, actor: 'browser' } },
+                }])
+                expect(await book.syncEditor()).toEqual([])
+            } finally { book.close() }
+            const listing = library.list().find(item => item.document === source)!
+            const browser = await library.duplicateItem(source, listing.listingRevision, 'Browser copy')
+            tablet.start(library.tabletProfile(sync.token))
+            const metadata = join(tablet.live, source + '.metadata')
+            await tablet.until('both documents and folder to install', async () =>
+                await Bun.file(metadata).exists() && await Bun.file(join(tablet.live, browser + '.metadata')).exists() &&
+                await Bun.file(join(tablet.live, folder + '.metadata')).exists())
+            await tablet.stop()
+            const native = readFileSync(join(tablet.live, source, page + '.rm'))
+            const copy = await library.open(browser)
+            try {
+                const [sheet] = await copy.book.pages(copy.tip)
+                expect(readFileSync(join(tablet.live, browser, sheet + '.rm'))).toEqual(native)
+                expect(readdirSync(join(tablet.live, browser))).not.toContain('origin')
+            } finally { copy.book.close() }
+
+            // Only the metadata changes for a move. A separate notebook
+            // carries new file and sheet IDs but the same projected ink.
+            writeFileSync(metadata, encode({ ...await Bun.file(metadata).json(), parent: folder, lastModified: String(Date.now()) }))
+            const sheet = crypto.randomUUID()
+            const target = tablet.document([[sheet, native]], { visibleName: 'Design', parent: folder })
+            const content = readFileSync(join(tablet.live, source + '.content'), 'utf8').replaceAll(page, sheet)
+            writeFileSync(join(tablet.live, target + '.content'), content)
+            tablet.start()
+            await tablet.until('move and independent copy to sync', async () => {
+                await library.refresh()
+                return library.list().filter(i => [target, source].includes(i.document) && i.metadata.parent === folder).length === 2
+            })
+            await tablet.stop()
+            const moved = await library.open(source)
+            try {
+                expect(moved.library).toBe(scope)
+                expect((await moved.book.page(moved.tip, page)).overlay.shapes[0]?.state).toBe('live')
+                expect(moved.book.pageVersions(moved.tip, page).length).toBeGreaterThanOrEqual(2)
+            } finally { moved.book.close() }
+            const before = await library.open(target)
+            try {
+                expect(before.library).not.toBe(scope)
+                expect((await before.book.page(before.tip, sheet)).overlay.shapes).toHaveLength(0)
+                expect(await library.originalHistory(target, before.book, before.tip, sheet)).toBeUndefined()
+            } finally { before.book.close() }
+            const checked = await library.recoverShapes(source, target)
+            await library.recoverShapes(source, target, checked)
+            const recovered = await library.open(target)
+            try {
+                expect((await recovered.book.page(recovered.tip, sheet)).overlay.shapes[0]?.state).toBe('live')
+                expect((await library.originalHistory(target, recovered.book, recovered.tip, sheet))?.document).toBe(source)
+                expect(bytes(await recovered.book.read(recovered.tip, sheet + '/ink'))).toEqual(native)
+            } finally { recovered.book.close() }
+        } finally { library.close() }
+    }), 60_000)
+
 test('a fresh profile restores native pages inside the original folder and validates its replacement', () =>
     trial(async ({ tablet, cloud, peer, sync }) => {
         const root = peer(), book = peer()
@@ -452,19 +714,11 @@ test('a fresh profile restores native pages inside the original folder and valid
         const pageFile = join(tablet.live, document, page + '.rm')
         expect(bytes(await Bun.file(pageFile).bytes())).toEqual(bytes(ink))
         await tablet.stop()
-        const old = join(tablet.root, 'v1'), prior = join(old, 'cloud.json'), token = 'chd_' + id()
-        mkdirSync(old)
-        writeFileSync(prior, encode({ url: sync.relay, token }))
-        const migrate = (pin = from) => Bun.spawn([daemon, '--check-encrypted-profile',
-            tablet.config, '--cloud-config', prior, '--from-v1', pin, '--xochitl-dir', tablet.live], { stderr: 'pipe' }).exited
-        expect(await migrate()).toBe(78)
-        const identity = new Bun.CryptoHasher('sha256').update(sync.relay + '|' + token).digest('hex')
-        writeFileSync(join(old, 'cloud-state.json'), encode({ cloud_identity: identity }))
-        expect(await migrate('0'.repeat(64))).toBe(78)
-        expect(await migrate()).toBe(0)
-        const extra = join(tablet.live, crypto.randomUUID() + '.metadata')
-        writeFileSync(extra, readFileSync(published))
-        expect(await migrate()).toBe(78)
+        const prior = join(tablet.root, 'old-cloud.json')
+        const oldConfig = encode({ url: sync.relay, token: 'chd_' + id() })
+        writeFileSync(prior, oldConfig, { mode: 0o600 })
+        expect(Bun.spawnSync([daemon, '--check-encrypted-profile', tablet.config, '--cloud-config', prior]).exitCode).toBe(78)
+        expect(bytes(await Bun.file(prior).bytes())).toEqual(bytes(oldConfig))
         expect(bytes(await Bun.file(pageFile).bytes())).toEqual(bytes(ink))
     }), 60_000)
 
@@ -741,8 +995,228 @@ const previousDirectory = [
     'AYFJmHmkCSmDk3PR6OoWW2oS63LQk73KPX+8goSD4D5mu0sdTf0/pZsEg1Qxq/sExD82XyCjjXQ8WEC3ONaduYRLdlPSmfcjdKIieiyZIJmJ0h5RZtLTUyhi2XKyvf2uwM2cd8rxtrQ='
 ].map(s => Buffer.from(s, 'base64')) as [Buffer, Buffer, Buffer, Buffer]
 
-test('a late edit from an older browser tab is published once after conversion', () =>
-    trial(async ({ db, cloud, sync }) => {
+test('browser import resumes signed receipts on either side of a failed notebook', () =>
+    trial(async ({ cloud, sync, intercept }) => {
+        const token = (await cloud.store.mintApiKey(user, 'import')).key
+        const auth = async () => token
+        const source = await Library.create(sync.relay, auth, new MemoryStorage())
+        try {
+            for (const name of ['First', 'Second', 'Third']) await source.createItem('notebook', name)
+            const profile = source.keyFile, pinned = await source.verifiedKeyFile()
+            const local = new MemoryStorage()
+            const checked: number[] = [], opened: string[] = []
+            let reject = true
+            intercept(async req => {
+                const url = new URL(req.url)
+                const scope = url.pathname.split('/')[4]!
+                if (url.pathname.endsWith('/inventory') && scope !== source.id) opened.push(scope)
+                if (reject && url.pathname.endsWith('/import') && opened.length === 2 &&
+                    url.searchParams.get('library') === opened[1]) {
+                    const library = opened[1]!
+                    // An incompatible archive packet must fail local verification.
+                    return Response.json({ rows: [{ id: 'a'.repeat(64), branch: library, parent: 'new', library, bytes: 'AQID' }], next: null })
+                }
+                return cloud.fetch(req)
+            })
+            const recover = async (file = profile, convert?: boolean) => {
+                opened.length = checked.length = 0
+                const library = await Library.recover(file, sync.relay, auth, local, undefined, 'online', {
+                    convert, progress: step => {
+                        if (step.phase === 'sending') checked.push(step.checked)
+                    },
+                })
+                library.close()
+            }
+            await expect(recover(profile, true)).rejects.toThrow('earlier history of 1 notebook')
+            expect(new Set(opened).size).toBe(3)
+            expect(checked).toEqual([0, 1, 2])
+            const failed = opened[1]!
+            await expect(Library.recover(profile, sync.relay, auth, local, undefined, 'local'))
+                .rejects.toThrow('Reconnect to resume the import')
+            const name = 'v3/' + source.id + '/importProgress'
+            const receipt = (await local.get(name))!
+            expect(receipt).toBeTruthy()
+            for (const value of [...opened, JSON.parse(profile).key, 'First', 'verified'])
+                expect(Buffer.from(receipt).includes(value)).toBe(false)
+
+            reject = false
+            // A server-confirmed handoff can open locally without authorizing
+            // any additional child receipt on a subsequent online retry.
+            await recover(profile, false)
+            expect(opened).toEqual([])
+            const offline = await Library.recover(profile, sync.relay, auth, local, undefined, 'local')
+            offline.close()
+            // A default API open has no server import flag to remind it.
+            await recover()
+            expect(opened).toEqual([failed])
+            expect(checked).toEqual([2, 3])
+            await recover(profile, true)
+            expect(opened).toEqual([])
+            expect(checked).toEqual([])
+
+            // A different generation with the same cached signed history
+            // cannot inherit the earlier proof, even for a local-only open.
+            const next = new Stream(JSON.parse(profile), { token: auth, store: local, generation: 1 })
+            try {
+                await next.local()
+                const tip = next.version(), bytes = (await next.read(tip, 'directory'))!
+                const receipt = await checkpoint(next, profile, { tip, bytes })
+                expect(receipt.ready(true)).toBe(false)
+                expect(receipt.ready(false)).toBe(false)
+            } finally { next.close() }
+
+            // A newer proof must be checked even for a completed directory.
+            const unknown = JSON.parse(pinned)
+            unknown.pins[0][1] = ['e'.repeat(64)]
+            await expect(recover(JSON.stringify(unknown), true)).rejects.toThrow('earlier history of 1 notebook')
+            expect(checked).toEqual([0, 1, 2])
+            await recover(pinned, true)
+            expect(checked).toEqual([0, 1, 2, 3])
+            const damaged = (await local.get(name))!
+            damaged[damaged.length - 1] = damaged.at(-1)! ^ 1
+            await local.set(name, damaged)
+            await recover(pinned, true)
+            expect(checked).toEqual([0, 1, 2, 3])
+            await source.createItem('notebook', 'Fourth')
+            await recover(pinned, true)
+            expect(checked).toEqual([0, 1, 2, 3, 4])
+        } finally { source.close() }
+    }), 60_000)
+
+test('browser import stops on access, transport, quota and cancellation without counting the interrupted child', () =>
+    trial(async ({ cloud, sync, intercept }) => {
+        const token = (await cloud.store.mintApiKey(user, 'import')).key
+        const auth = async () => token
+        const source = await Library.create(sync.relay, auth, new MemoryStorage())
+        try {
+            for (const name of ['Alpha', 'Beta', 'Gamma']) await source.createItem('notebook', name)
+            for (const status of [401, 503, 507, 0, 'local', 'abort-write'] as const) {
+                const local = new MemoryStorage()
+                const stop = new AbortController()
+                const checked: number[] = []
+                const opened: string[] = []
+                let interrupted = true
+                const update = local.update.bind(local)
+                local.update = (keys, change) => {
+                    if (interrupted && opened.length === 2 && keys.some(key => key.endsWith('/importProgress'))) {
+                        if (status === 'local') throw new DOMException('Storage full', 'QuotaExceededError')
+                        if (status === 'abort-write') stop.abort()
+                    }
+                    return update(keys, change)
+                }
+                intercept(async req => {
+                    const url = new URL(req.url)
+                    if (url.pathname.endsWith('/import') && url.searchParams.get('library') !== source.id) {
+                        opened.push(url.searchParams.get('library')!)
+                        if (interrupted && opened.length === 2 && typeof status === 'number') {
+                            if (status) return new Response(null, { status })
+                            stop.abort()
+                        }
+                    }
+                    return cloud.fetch(req)
+                })
+                const recover = (signal?: AbortSignal) => Library.recover(source.keyFile, sync.relay, auth, local,
+                    signal, 'prefer-online', { convert: true, progress: step => {
+                        if (step.phase === 'sending') checked.push(step.checked)
+                    } })
+                await expect(recover(stop.signal)).rejects.toMatchObject(status === 'local' ? { name: 'QuotaExceededError' }
+                    : status === 0 || status === 'abort-write' ? { name: 'AbortError' } : { status })
+                expect(opened).toHaveLength(2)
+                expect(checked).toEqual([0, 1])
+                interrupted = false
+                checked.length = 0
+                const resumed = await recover()
+                resumed.close()
+                expect(checked).toEqual([1, 2, 3])
+                expect(opened).toHaveLength(4)
+                expect(opened[2]).toBe(opened[1])
+                expect(new Set(opened).size).toBe(3)
+            }
+        } finally { source.close() }
+    }), 60_000)
+
+test('a deferred tablet book never receives a browser receipt and old pointers still block a retired reader', () =>
+    trial(async ({ cloud, sync, intercept }) => {
+        const token = (await cloud.store.mintApiKey(user, 'import')).key
+        const auth = async () => token
+        const source = await Library.create(sync.relay, auth, new MemoryStorage())
+        const before = process.env.WEFT_LEGACY_IMPORT
+        try {
+            await source.createItem('notebook', 'Tablet')
+            await source.createItem('notebook', 'Browser')
+            const profile = await source.verifiedKeyFile()
+            const [[library, [anchor]]] = JSON.parse(profile).pins
+            const local = new MemoryStorage()
+            let deferred = true, requests = 0
+            intercept(async req => {
+                const url = new URL(req.url)
+                if (url.pathname.endsWith('/import')) {
+                    requests++
+                    if (deferred && url.searchParams.get('library') === source.id)
+                        return Response.json({ rows: [], next: null, pending: [{ library, anchor, root: source.id }] })
+                }
+                return cloud.fetch(req)
+            })
+            const verified: number[] = []
+            const open = async () => {
+                verified.length = 0
+                const loaded = await Library.recover(profile, sync.relay, auth, local, undefined, 'online',
+                    { convert: true, progress: step => { if (step.phase === 'sending') verified.push(step.checked) } })
+                loaded.close()
+            }
+            await open()
+            expect(verified).toEqual([0, 1])
+            expect(requests).toBe(2)
+            const offline = async (convert?: boolean) => {
+                const opened = await Library.recover(profile, sync.relay, auth, local, undefined, 'local', { convert })
+                try { return opened.list().length } finally { opened.close() }
+            }
+            expect(await offline()).toBe(2)
+            expect(await offline(true)).toBe(2)
+            const pointer = sync.relay + '/api/encrypted/' + library + '/editor'
+            await local.set(pointer, encode('f'.repeat(64)))
+            await expect(open()).rejects.toMatchObject({ name: 'PreviousEdits' })
+            expect(requests).toBe(3)
+            process.env.WEFT_LEGACY_IMPORT = '0'
+            await expect(open()).rejects.toThrow('older edits that need recovery')
+            await local.delete(pointer)
+            await open()
+            expect(requests).toBe(3)
+            delete process.env.WEFT_LEGACY_IMPORT
+            deferred = false
+            await open()
+            expect(verified).toEqual([1, 2])
+            expect(requests).toBe(5)
+            const loaded = await Library.recover(profile, sync.relay, auth, local, undefined, 'online', { convert: true })
+            try { await loaded.createItem('notebook', 'Added later') } finally { loaded.close() }
+            expect(await offline()).toBe(3)
+            expect(await offline(true)).toBe(3)
+            await open()
+            expect(verified).toEqual([0, 1, 2, 3])
+        } finally {
+            if (before === undefined) delete process.env.WEFT_LEGACY_IMPORT
+            else process.env.WEFT_LEGACY_IMPORT = before
+            source.close()
+        }
+    }), 60_000)
+
+test('an import renews the open deadline on substantial streamed download progress', async () => {
+    const packet = 'a'.repeat(64 << 10)
+    const content = new ReadableStream<Uint8Array>({
+        start(controller) {
+            controller.enqueue(Buffer.from('"'))
+            for (let n = 0; n < 128; n++) controller.enqueue(Buffer.from(packet.slice(n * 512, n * 512 + 512)))
+            controller.enqueue(Buffer.from('"'))
+            controller.close()
+        },
+    })
+    let progress = 0
+    expect(await json<string>(new Response(content), () => progress++)).toBe(packet)
+    expect(progress).toBe(5)
+})
+
+for (const timing of ['during', 'after']) test('a late edit from an older browser tab is published once ' + timing + ' conversion', () =>
+    trial(async ({ db, cloud, sync, intercept }) => {
         const [initial, fork, listing] = previousDirectory
         const library = '01'.repeat(16), directory = '03'.repeat(16), key = '04'.repeat(32)
         const id = Vault.id(initial), revision = Vault.id(listing), late = Vault.id(fork)
@@ -752,8 +1226,9 @@ test('a late edit from an older browser tab is published once after conversion',
             (${user},${library},1,${library},'new',${id},${initial})`
         const local = new MemoryStorage()
         const profile = JSON.stringify({ version: 2, library: directory, key, relay: sync.relay, revision })
+        let convert = true
         const reopen = () => Library.recover(profile, sync.relay, async () => token, local, undefined, 'online',
-            { generation: 0, convert: true })
+            { generation: 0, convert })
         const url = sync.relay + '/api/encrypted/' + library
         const inspect = async (expected: boolean) => {
             const account = await reopen()
@@ -766,13 +1241,32 @@ test('a late edit from an older browser tab is published once after conversion',
                 } finally { book.close() }
             } finally { account.close() }
         }
-        await inspect(false)
-        await local.set(url + '/cursor', encode({ count: 1, last: id }))
-        await local.set(url + '/entry/0', encode({ id, branch: library, parent: 'new' }))
-        await local.set(url + '/' + id, initial)
-        await local.set(url + '/' + late, fork)
-        await local.set(url + '/editor', encode(late))
-        await local.set('outbox/' + url, encode(late))
+        const edit = async () => {
+            await local.set(url + '/cursor', encode({ count: 1, last: id }))
+            await local.set(url + '/entry/0', encode({ id, branch: library, parent: 'new' }))
+            await local.set(url + '/' + id, initial)
+            await local.set(url + '/' + late, fork)
+            await local.set(url + '/editor', encode(late))
+            await local.set('outbox/' + url, encode(late))
+        }
+        if (timing === 'after') {
+            await inspect(false)
+            convert = false // A completed account still needs this browser's late edit.
+            await edit()
+        } else {
+            let changed = false
+            intercept(async req => {
+                // Add the old editor pointer after the reader captured its
+                // local snapshot and before it verifies the archived save.
+                if (!changed && req.url.endsWith('/import?library=' + library)) {
+                    changed = true
+                    await edit()
+                }
+                return cloud.fetch(req)
+            })
+            await expect(reopen()).rejects.toMatchObject({ name: 'PreviousEdits' })
+            expect(changed).toBe(true)
+        }
         await inspect(true)
         await inspect(true)
         expect(Vault.id((await local.get(url + '/' + late))!)).toBe(late)

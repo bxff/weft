@@ -1,18 +1,44 @@
+import { writeFile } from 'node:fs/promises'
+import { expect, type Locator } from '@playwright/test'
+import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { tabletFixture } from './v3'
-import { expect } from '@playwright/test'
-import { button, createLibrary, test } from './notebook'
+import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
+import { colorPagesPdf, onePagePdf } from './pdf-fixture'
 
 test.use({ serviceWorkers: 'block', trace: 'off', video: 'off', screenshot: 'off' })
 
-test('cached tablet covers render together even while all three relay reads are stalled', async ({ page, baseURL }) => {
+async function pixels(image: Locator) {
+    return image.evaluate(node => {
+        const img = node as HTMLImageElement
+        if (!img.naturalWidth || img.hidden) return
+        const canvas = document.createElement('canvas')
+        const w = canvas.width = img.naturalWidth, h = canvas.height = img.naturalHeight
+        const ctx = canvas.getContext('2d')!
+        ctx.drawImage(img, 0, 0)
+        const data = ctx.getImageData(0, 0, w, h).data
+        let marks = 0, red = 0, green = 0, blue = 0
+        for (let i = 0; i < data.length; i += 4) {
+            const r = data[i]!, g = data[i + 1]!, b = data[i + 2]!
+            if (Math.min(r, g, b) < 235) marks++
+            if (r > g + 20 && r > b + 20) red++
+            if (g > r + 20 && g > b + 20) green++
+            if (b > r + 20 && b > g + 20) blue++
+        }
+        return { w, h, marks, red, green, blue }
+    })
+}
+
+test('draw nearby typed pages once, warm cached cards on reload, revoke previews on sign-out', async ({ page, baseURL }) => {
     await createLibrary(page)
     const tablet = await tabletFixture(page, baseURL!)
-    await tablet('covers')
-
-    const images = page.locator('.wf-library-cover img')
-    const ready = () => images.evaluateAll(nodes => nodes.filter(n => (n as HTMLImageElement).naturalWidth > 0).length)
-    // Start with the last card several screens away. No scroll should
-    // be necessary to warm the browser cache, even beyond the lookahead.
+    const scopes = (await tablet('covers')).split('\n')
+    const journals: string[] = []
+    let uploads = 0
+    page.on('request', request => {
+        const path = new URL(request.url()).pathname
+        if (path.endsWith('/cover')) uploads++
+        if (scopes.some(scope => path.includes('/' + scope + '/'))) journals.push(path)
+    })
     await page.setViewportSize({ width: 360, height: 520 })
     await page.addInitScript(() => {
         window.addEventListener('DOMContentLoaded', () => {
@@ -22,78 +48,164 @@ test('cached tablet covers render together even while all three relay reads are 
         })
     })
     await page.goto('/library')
+    const images = page.locator('.wf-library-cover img')
     await expect(images).toHaveCount(4)
+    await expect.poll(async () => (await pixels(images.first()))?.marks ?? 0).toBeGreaterThan(20)
     expect((await images.last().locator('..').boundingBox())!.y).toBeGreaterThan(1600)
-    await expect.poll(ready).toBe(4)
-    // Returning to recently visible cards reuses their decoded images.
-    const sources = () => images.evaluateAll(nodes => nodes.map(n => n.getAttribute('src')))
-    const first = await sources()
-    await expect(images.last()).not.toBeInViewport()
-    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
-    await expect(images.first()).not.toBeInViewport()
-    await expect(images.last()).toBeInViewport()
-    expect(await sources()).toEqual(first)
+    expect(await images.last().getAttribute('src')).toBeNull()
+    expect(scopes.filter(scope => journals.some(path => path.includes('/' + scope + '/'))).length).toBeLessThan(4)
+    const first = await images.first().getAttribute('src')
+    for (const image of await images.all()) {
+        await image.locator('..').scrollIntoViewIfNeeded()
+        await expect.poll(async () => (await pixels(image))?.marks ?? 0).toBeGreaterThan(20)
+    }
+    expect(journals.some(path => path.endsWith('/read'))).toBe(true)
+    expect(await images.first().getAttribute('src')).toBe(first)
+    const reads = journals.length
     await page.evaluate(() => window.scrollTo(0, 0))
     await expect(images.first()).toBeInViewport()
-    expect(await sources()).toEqual(first)
-
+    expect(await images.first().getAttribute('src')).toBe(first)
+    expect(journals).toHaveLength(reads)
     await page.getByRole('link', { name: 'Settings' }).click()
     await expect(images).toHaveCount(0)
-    expect(await page.evaluate(url => fetch(url).then(() => true, () => false), first[0]!)).toBe(false)
+    expect(await page.evaluate(url => fetch(url).then(() => true, () => false), first!)).toBe(false)
 
-    await page.setViewportSize({ width: 1280, height: 720 })
-    let running = 0
-    let release!: () => void
-    const resume = new Promise<void>(resolve => { release = resolve })
-    await page.route('**/api/encrypted/v3/*/cover', async route => {
-        running++
-        await resume
-        await route.continue()
+    let release!: () => void, waiting = false
+    const gate = new Promise<void>(resolve => { release = resolve })
+    await page.route('**/api/encrypted/v3/changes', async route => {
+        waiting = true
+        await gate
+        await route.continue().catch(() => {})
     })
+    journals.length = 0
     try {
         await page.goto('/library')
-        await expect.poll(() => running).toBe(3)
-        await expect.poll(ready).toBe(4)
+        await expect.poll(() => waiting).toBe(true)
+        await expect.poll(() => images.evaluateAll(nodes => nodes.filter(n => (n as HTMLImageElement).naturalWidth === 288).length)).toBe(4)
+        expect(journals).toEqual([])
+        const cached = await images.first().getAttribute('src')
+        await button(page, 'Sign out').click()
+        await expect(page.getByTestId('selfhost-password')).toBeVisible()
+        expect(await page.evaluate(url => fetch(url).then(() => true, () => false), cached!)).toBe(false)
+        expect(uploads).toBe(0)
     } finally { release() }
 })
 
-for (const response of [200, 204, 404]) {
-    test('a delayed ' + response + ' after waking cannot replace the newer cover installed in another tab',
-        async ({ page, context, baseURL }) => {
-            await createLibrary(page)
-            const tablet = await tabletFixture(page, baseURL!)
-            const scope = await tablet('one-cover')
-            const endpoint = baseURL + '/api/encrypted/v3/' + scope + '/cover'
-            const peer = await context.newPage()
-            const width = (tab: typeof page) => tab.locator('.wf-library-cover img')
-                .evaluate(node => (node as HTMLImageElement).naturalWidth)
-            for (const tab of [page, peer]) {
-                await tab.goto('/library')
-                await expect.poll(() => width(tab)).toBe(58)
-            }
-            // A replacement gets new authenticated ciphertext even if the
-            // tablet redraws the identical bitmap.
-            if (response === 200) await tablet('redraw-cover')
-            let release!: () => void
-            const hold = new Promise<void>(resolve => { release = resolve })
-            let status: number | undefined
-            await page.route(endpoint, async route => {
-                const stale = await route.fetch()
-                status = response === 404 ? 404 : stale.status()
-                await hold
-                if (response === 404) await route.fulfill({ status: 404 })
-                else await route.fulfill({ response: stale })
-            }, { times: 1 })
-            const wake = (tab: typeof page) => tab.evaluate(() => window.dispatchEvent(new Event('pageshow')))
-            try {
-                await wake(page)
-                await expect.poll(() => status).toBe(response)
-                await tablet('replace-cover')
-                await wake(peer)
-                await expect.poll(() => width(peer)).toBe(192)
-                expect(await width(page)).toBe(58)
-            } finally { release() }
-            await expect.poll(() => width(page)).toBe(192)
-            await peer.close()
+test('a replaced PDF re-renders without a directory edit and a blank replacement clears the old image', async ({ page, baseURL }) => {
+    await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    await page.goto('/library')
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Color.pdf', mimeType: 'application/pdf', buffer: colorPagesPdf(['1 0 0']),
+    })
+    const image = page.locator('.wf-library-cover img')
+    await expect.poll(async () => (await pixels(image))?.red ?? 0).toBeGreaterThan(20_000)
+    const wake = () => page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+    await tablet('replace-paper')
+    await wake()
+    await expect.poll(async () => (await pixels(image))?.green ?? 0, { timeout: 15_000 }).toBeGreaterThan(20_000)
+    expect((await pixels(image))?.red).toBe(0)
+    await tablet('blank-paper')
+    await wake()
+    await expect(image).not.toHaveAttribute('src', /.+/, { timeout: 15_000 })
+    await expect(image).toBeHidden()
+    await page.reload()
+    await expect(button(page, 'Color')).toBeVisible()
+    await expect(image).toBeHidden()
+})
+
+test('local tldraw projections, native layer visibility and embedded photos appear on covers', async ({ page, baseURL }) => {
+    await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    await tablet('photo')
+    await page.goto('/library')
+    const image = (name: string) => button(page, name).locator('img')
+    await expect.poll(async () => (await pixels(image('Photo')))?.marks ?? 0).toBeGreaterThan(500)
+    await createItem(page, 'Diagram')
+    await openNotebook(page, 'Diagram')
+    await addText(page, 'A real tldraw label')
+    await button(page, 'Close').click()
+    await expect.poll(async () => (await pixels(image('Diagram')))?.marks ?? 0).toBeGreaterThan(20)
+
+    const authorUuid = crypto.randomUUID(), doc = RmDocument.empty(authorUuid)
+    doc.createLayer('Hidden', { authorUuid })
+    for (const [i, layer] of doc.layers().entries()) {
+        doc.appendLine({
+            kind: 'line', color: i ? PenColor.RED : PenColor.BLUE, tool: Pen.FINELINER_2, thicknessScale: 1,
+            startingLength: 0, timestamp: { part1: 0, part2: 0 }, moveId: null,
+            points: [0, 300, 600].map(dx => ({ x: 300 + dx, y: 360 + i * 300, speed: 1, direction: 2, width: 48, pressure: 128 })),
+        }, { authorUuid, parentId: layer.nodeId })
+        if (i) doc.setLayerVisible(layer.nodeId, false, { authorUuid })
+    }
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Layers.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
+    })
+    await expect.poll(async () => (await pixels(image('Layers')))?.blue ?? 0).toBeGreaterThan(50)
+    expect((await pixels(image('Layers')))?.red).toBe(0)
+})
+
+test('large PDFs draw from a local import or normal open, never from a background file download', async ({ page, browser, baseURL }, info) => {
+    test.setTimeout(180_000)
+    const code = await createLibrary(page)
+    const file = info.outputPath('Large.pdf')
+    await writeFile(file, onePagePdf(120, 120, 0, 9 << 20))
+    await page.getByLabel('Import files').setInputFiles(file)
+    const selector = '.wf-library-cover img'
+    await expect.poll(async () => (await pixels(page.locator(selector)))?.red ?? 0, { timeout: 90_000 }).toBeGreaterThan(20_000)
+
+    const cold = await browser.newPage({ baseURL, serviceWorkers: 'block' })
+    try {
+        const downloads: string[] = []
+        const fallback = cold.waitForResponse(response => response.url().endsWith('/cover'))
+        cold.on('request', request => {
+            const path = new URL(request.url()).pathname
+            if (path.includes('/objects/')) downloads.push(path)
         })
-}
+        await login(cold)
+        await unlock(cold, code)
+        await expect(button(cold, 'Large')).toBeVisible()
+        const response = await fallback
+        expect(response.status()).toBe(404)
+        await expect(cold.locator(selector)).toBeHidden()
+        expect(downloads).toEqual([])
+        await button(cold, 'Large').click()
+        await expect(canvas(cold)).toBeVisible({ timeout: 25_000 })
+        await expect(cold.locator('.wf-editor-opening').first()).toBeHidden({ timeout: 25_000 })
+        await button(cold, 'Close').click()
+        await expect.poll(async () => (await pixels(cold.locator(selector)))?.red ?? 0, { timeout: 60_000 }).toBeGreaterThan(20_000)
+        expect(downloads.length).toBeGreaterThan(0)
+        // Simulate the browser's confirmed-file prune in this disposable
+        // profile. It removes bodies and objects, retaining the epoch.
+        const scope = new URL(response.url()).pathname.split('/').at(-2)!
+        await cold.goto('/settings')
+        const removed = await cold.evaluate(async stream => {
+            const name = (await indexedDB.databases()).find(d => d.name?.startsWith('weft-encrypted/'))?.name
+            if (!name || !/^[a-f0-9]{32}$/.test(stream)) throw Error('Missing fixture journal')
+            return new Promise<number>((resolve, reject) => {
+                const open = indexedDB.open(name)
+                open.onerror = () => reject(open.error)
+                open.onsuccess = () => {
+                    const db = open.result, tx = db.transaction('pages', 'readwrite')
+                    const pages = tx.objectStore('pages')
+                    const keys = pages.getAllKeys()
+                    let count = 0
+                    keys.onsuccess = () => {
+                        for (const key of keys.result) {
+                            if (!['save', 'object'].some(type => String(key).startsWith('v3/' + stream + '/' + type + '/'))) continue
+                            pages.delete(key)
+                            count++
+                        }
+                    }
+                    tx.oncomplete = () => resolve(count)
+                    tx.onabort = () => reject(tx.error)
+                    db.close()
+                }
+            })
+        }, scope)
+        expect(removed).toBeGreaterThan(1)
+        downloads.length = 0
+        await cold.goto('/library')
+        await expect.poll(async () => (await pixels(cold.locator(selector)))?.red ?? 0).toBeGreaterThan(20_000)
+        expect(downloads).toEqual([])
+    } finally { await cold.close() }
+})

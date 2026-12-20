@@ -66,6 +66,11 @@
     }
 </script>
 
+<div class="direction">
+    <span>{merging ? review.branch.name : 'Main'}</span>
+    <ArrowRight size={15} aria-hidden="true" /><span class="sr-only">to</span>
+    <span>{merging ? 'Main' : review.branch.name}</span>
+</div>
 {#if page}
     <p class="text-gray-8">
         {review.pages.length} changed {review.pages.length === 1 ? 'page' : 'pages'}
@@ -78,6 +83,7 @@
                 <button class="page" aria-current={i === index ? 'page' : undefined} onclick={() => select(i)} disabled={busy}>
                     <span>{row.name}</span>
                     <small>{row.kind === 'added' ? 'Added' : row.kind === 'removed' ? 'Removed' : 'Edited'}
+                        {#if row.details?.length} · {row.details.join(' · ')}{/if}
                         {#if remaining} · {remaining} {remaining === 1 ? 'choice' : 'choices'}{/if}
                         {#if needsPaper(row, choices) && !checked.has(row.id)} · Check background{/if}
                     </small>
@@ -142,7 +148,7 @@
             {:else if failures.size}Check the failed preview before continuing.
             {:else if pending}Choose which changes to keep. Each choice records a new edit.
             {:else if unchecked}Check the background on every marked page.
-            {:else if merging}Merge once into Main and archive this branch.{review.branch.links.length ? ' All public links will close.' : ''}
+            {:else if merging}Merge into Main and archive this branch.{review.branch.links.length ? ' Links to this branch will close.' : ''}
             {:else}Bring in the changes from Main. Your branch stays separate.
             {/if}
             {#if review.branch.retained} Unverified guest edits will stay separate.{/if}
@@ -159,6 +165,9 @@
 {/if}
 
 <style>
+    .direction { display: flex; align-items: center; gap: 0.45rem; margin-bottom: 0.3rem; color: var(--gray-f); }
+    .direction span { overflow-wrap: anywhere; }
+    .direction :global(svg) { flex: none; }
     .comparison { display: grid; grid-template-columns: minmax(8rem, 11rem) minmax(0, 1fr); gap: 1rem; margin-block: 1rem; }
     nav { display: flex; flex-direction: column; align-items: stretch; gap: 0.25rem; max-height: 58dvh; overflow: auto; }
     .page { display: grid; gap: 0.1rem; text-align: left; padding: 0.55rem; border-radius: 7px; cursor: pointer; }
@@ -167,7 +176,7 @@
     .page span, h4 { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
     small { font-size: 0.75rem; color: var(--gray-8); }
     .previews { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 0.6rem; }
-    section { display: flex; flex-direction: column; gap: 0.5rem; height: clamp(16rem, 54dvh, 39rem); }
+    section { display: flex; flex-direction: column; gap: 0.5rem; height: clamp(17rem, 54dvh, 39rem); }
     h4, legend { color: var(--gray-f); font-weight: 550; }
     fieldset { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; margin-top: 1rem; }
     legend { margin-bottom: 0.35rem; }
@@ -189,6 +198,6 @@
         .page { max-width: 10rem; flex-shrink: 0; }
         .previews, fieldset { display: flex; flex-direction: column; }
         .previews :global(> svg) { display: none; }
-        section { width: 100%; height: 30dvh; min-height: 15rem; }
+        section { width: 100%; height: max(30dvh, 17rem); }
     }
 </style>

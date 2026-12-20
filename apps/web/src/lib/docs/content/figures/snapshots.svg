@@ -1,57 +1,72 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="115" viewBox="0 0 480 115" role="img" aria-labelledby="snapshots-title" aria-describedby="snapshots-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-<title id="snapshots-title">Logarithmic spacing</title>
-<desc id="snapshots-desc">Of the first 24 checkpoints, 7, 11, 15, 17, 19, 21, 22, 23, 24 remain. The complete edit history is retained.</desc>
-<text x="7" y="23" fill="#252c33" text-anchor="start">History</text>
-<text x="7" y="64" fill="#252c33" text-anchor="start">Checkpoints</text>
-<circle cx="145" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="145" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="159" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="159" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="173" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="173" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="187" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="187" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="201" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="201" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="215" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="215" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="229" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="229" cy="58" r="3.6" fill="#1858d3"/>
-<circle cx="243" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="243" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="257" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="257" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="271" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="271" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="285" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="285" cy="58" r="3.6" fill="#1858d3"/>
-<circle cx="299" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="299" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="313" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="313" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="327" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="327" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="341" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="341" cy="58" r="3.6" fill="#1858d3"/>
-<circle cx="355" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="355" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="369" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="369" cy="58" r="3.6" fill="#1858d3"/>
-<circle cx="383" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="383" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="397" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="397" cy="58" r="3.6" fill="#1858d3"/>
-<circle cx="411" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="411" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
-<circle cx="425" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="425" cy="58" r="3.6" fill="#1858d3"/>
-<circle cx="439" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="439" cy="58" r="3.6" fill="#1858d3"/>
-<circle cx="453" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="453" cy="58" r="3.6" fill="#1858d3"/>
-<circle cx="467" cy="17" r="3.3" fill="#252c33"/>
-<circle cx="467" cy="58" r="3.6" fill="#1858d3"/>
-<text x="142" y="102" fill="#566270" text-anchor="start">Older</text>
-<path d="M204 96H369m-6 -5L369 96l-6 5" stroke="#b6bfc7" fill="none"/>
-<text x="472" y="102" fill="#566270" text-anchor="end">Newer</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="184" viewBox="0 0 480 184"
+     role="img" aria-labelledby="snapshots-title" aria-describedby="snapshots-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="snapshots-title">Logarithmic spacing</title>
+  <desc id="snapshots-desc">The edit log keeps all 24 batches. The relay keeps nine checkpoints at publication numbers 7, 11, 15, 17, 19, 21, 22, 23 and 24. The most recent four are consecutive.</desc>
+  <defs>
+    <circle id="snapshots-point" r="4"/>
+    <g id="snapshots-six">
+      <use href="#snapshots-point"/>
+      <use href="#snapshots-point" x="19.5"/>
+      <use href="#snapshots-point" x="39"/>
+      <use href="#snapshots-point" x="58.5"/>
+      <use href="#snapshots-point" x="78"/>
+      <use href="#snapshots-point" x="97.5"/>
+    </g>
+  </defs>
+  <text x="9" y="22" text-anchor="start">Edit history</text>
+  <g fill="var(--gray-8, #526073)">
+    <text x="251" y="22">Older</text>
+    <path d="M291 16H376m-6 -5 6 5-6 5" stroke="var(--gray-6, #657285)" fill="none"/>
+    <text x="428" y="22">Newer</text>
+  </g>
+  <g transform="translate(14 46)">
+    <path d="M0 0H448.5" stroke="var(--gray-6, #657285)"/>
+    <use href="#snapshots-six"/>
+    <use href="#snapshots-six" x="117"/>
+    <use href="#snapshots-six" x="234"/>
+    <use href="#snapshots-six" x="351"/>
+  </g>
+
+  <text x="9" y="95" text-anchor="start">Checkpoints</text>
+  <text x="469" y="95" text-anchor="end" fill="var(--gray-8, #526073)">9 of 24</text>
+  <path d="M14 119H462.5" stroke="var(--gray-6, #657285)" fill="none"/>
+  <g transform="translate(0 119)" fill="var(--blue, #275dcc)">
+    <use href="#snapshots-point" x="131"/>
+    <use href="#snapshots-point" x="209"/>
+    <use href="#snapshots-point" x="287"/>
+    <use href="#snapshots-point" x="326"/>
+    <use href="#snapshots-point" x="365"/>
+    <use href="#snapshots-point" x="404"/>
+    <use href="#snapshots-point" x="423.5"/>
+    <use href="#snapshots-point" x="443"/>
+    <use href="#snapshots-point" x="462.5"/>
+  </g>
+  <g class="wf-retire" opacity="0" transform="translate(0 119)" fill="var(--blue, #275dcc)">
+    <use href="#snapshots-point" x="14"/>
+    <use href="#snapshots-point" x="33.5"/>
+    <use href="#snapshots-point" x="53"/>
+    <use href="#snapshots-point" x="72.5"/>
+    <use href="#snapshots-point" x="92"/>
+    <use href="#snapshots-point" x="111.5"/>
+    <use href="#snapshots-point" x="150.5"/>
+    <use href="#snapshots-point" x="170"/>
+    <use href="#snapshots-point" x="189.5"/>
+    <use href="#snapshots-point" x="228.5"/>
+    <use href="#snapshots-point" x="248"/>
+    <use href="#snapshots-point" x="267.5"/>
+    <use href="#snapshots-point" x="306.5"/>
+    <use href="#snapshots-point" x="345.5"/>
+    <use href="#snapshots-point" x="384.5"/>
+  </g>
+  <path d="M131 129V143M209 129V143M287 129V143M326 129V143M365 129V143M404 130V138H462.5V130M433 138V143" fill="none" stroke="var(--blue, #275dcc)"/>
+  <g fill="var(--blue, #275dcc)">
+    <text x="131" y="168">7</text>
+    <text x="209" y="168">11</text>
+    <text x="287" y="168">15</text>
+    <text x="326" y="168">17</text>
+    <text x="365" y="168">19</text>
+    <text x="433" y="168">21–24</text>
+  </g>
 </svg>

@@ -173,7 +173,6 @@ const flags = (() => {
                 profile: { type: 'string' },
                 connect: { type: 'string' },
                 companion: { type: 'string' },
-                'from-v1': { type: 'string' },
                 release: { type: 'string' },
                 'store-timeout': { type: 'string' },
                 'dry-run': { type: 'boolean' },
@@ -330,7 +329,6 @@ const STORE_TIMEOUT = (() => {
     return Number.isFinite(n) && n >= 500 ? Math.round(n) : 500
 })()
 const AUTO_REINSTALL = !flags['no-auto-reinstall']
-const migration = flags['from-v1']
 
 // An older daemon ignores the check flag and would start its normal service.
 // Match an emitted receipt. The compiler can inline a flag comparison
@@ -576,7 +574,7 @@ ${firmwarePreflight(`${stageDir}/rmsyncd.new`)}
 check_sync_profile
 ${digest ? `printf '%s  %s\\n' '${digest}' '${incoming}' | sha256sum -c - >/dev/null` : ''}
 if [ "$encrypted" = 0 ] && [ "${config ? 1 : 0}" = 0 ]; then
-    echo 'Use setup --profile tablet.json. Existing installations need the imported library revision.' >&2
+    echo 'Use setup --profile tablet.json. Existing installations need the original encrypted profile.' >&2
     exit 1
 fi
 if ! ${supports(binary, 'weft-encrypted-profile=v1')}; then
@@ -598,9 +596,7 @@ else
         fi
     done
 fi
-${migration ? `test "$encrypted" = 0
-set -- "$@" --from-v1 ${migration} --xochitl-dir /home/root/.local/share/remarkable/xochitl
-` : ''}result=$(${binary} --check-encrypted-profile "$@")
+result=$(${binary} --check-encrypted-profile "$@")
 test "$result" = weft-encrypted-profile=v1
 stock_mask=$(systemctl is-enabled rm-sync.service 2>/dev/null) || :
 stock_active=$(systemctl is-active rm-sync.service 2>/dev/null) || :
@@ -713,7 +709,7 @@ if [ "$stock_active" = failed ]; then
     systemctl reset-failed rm-sync.service
 fi
 
-if [ "$weft_active" != inactive ] || [ "${migration ? 1 : 0}" = 1 ]; then
+if [ "$weft_active" != inactive ]; then
     weft_attempted=1
     stop_weft
 fi
@@ -872,7 +868,7 @@ async function setupPaired(profile: string): Promise<void> {
         const binding = JSON.parse(contents)
         if (binding?.version !== 2 || !binding.seed || binding.replica_token !== undefined) throw Error()
     } catch {
-        throw Error('Use the paired profile from the encrypted tablet migration.')
+        throw Error('Use the paired tablet profile for this installation.')
     }
     if (!DRY && ssh('uname -m').out.trim() !== 'aarch64') {
         throw Error('Paired sync requires a reachable Paper Pro.')
@@ -1142,10 +1138,6 @@ function uninstall(): void {
     console.log(`\nDaemon removed. Files in ${INSTALL_DIR} were kept; delete manually if desired.`)
 }
 
-if (migration !== undefined && (command !== 'setup' || !flags.profile || !/^[a-f0-9]{64}$/.test(migration))) {
-    console.error('Use weft setup --profile tablet.json --from-v1 REVISION with directory.from from the new tablet profile.')
-    process.exit(1)
-}
 if (flags.companion !== undefined && (command !== 'setup' || flags.release !== undefined || flags['paired-profile'] !== undefined || flags['weft-only'])) {
     console.error('Use --companion only with setup and a locally built tablet companion.')
     process.exit(1)
@@ -1176,7 +1168,7 @@ switch (command) {
         uninstall()
         break
     default:
-        console.log('usage: weft <setup [--connect SITE | --profile tablet.json [--from-v1 REVISION]] [--companion PATH | --release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2]|doctor|uninstall> --host root@10.11.99.1 [--password X] [--dry-run]')
+        console.log('usage: weft <setup [--connect SITE | --profile tablet.json] [--companion PATH | --release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2]|doctor|uninstall> --host root@10.11.99.1 [--password X] [--dry-run]')
         console.log('       weft setup --paired-profile PROFILE | weft setup --weft-only')
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         console.log(`       ${restoreUsage} (import a stock USB backup)`)

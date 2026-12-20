@@ -94,27 +94,45 @@ services:
       - cloud-archive:/archive
       - cloud-keys:/keys:ro
 
+  # Refuse a previous installation without a matching PostgreSQL receipt.
+  # Only this one-shot check can see the previous volume, always read-only.
+  check-storage:
+    build: &relay-build
+      context: .
+      dockerfile: apps/cloud/Dockerfile
+      target: encrypted-relay
+    user: bun
+    read_only: true
+    network_mode: none
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      WEFT_DATABASE_URL: &relay-db postgres://bun@localhost/weft?host=/var/run/postgresql
+    entrypoint: ["bun", "--no-env-file", "/app/apps/cloud/src/check-storage.ts"]
+    volumes:
+      - cloud-socket:/var/run/postgresql:ro
+      - cloud-data:/previous:ro
+
   # ---------------------------------------------------------------------------
   # The relay has no access to PostgreSQL superuser credentials or backup keys.
   # ---------------------------------------------------------------------------
   cloud:
-    build:
-      context: .
-      dockerfile: apps/cloud/Dockerfile
-      target: encrypted-relay
+    build: *relay-build
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       backup:
         condition: service_started
+      check-storage:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:8080:8080"
     environment:
       PORT: "8080"
-      WEFT_DATABASE_URL: postgres://bun@localhost/weft?host=/var/run/postgresql
+      WEFT_DATABASE_URL: *relay-db
       WEFT_PG_STORAGE_PATH: /storage
-      WEFT_PREVIOUS_SQLITE_PATH: /legacy/weft.db
       WEFT_BACKUP_DIR: /archive
       WEFT_LEGACY_IMPORT: ${WEFT_LEGACY_IMPORT:-1}
       CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
@@ -122,15 +140,13 @@ services:
       WEFT_ADMIN_USERS: ${WEFT_ADMIN_USERS:-}
       WEFT_ACCOUNT_AUTHORIZED_ORIGIN: ${WEFT_ACCOUNT_AUTHORIZED_ORIGIN:-}
       WEFT_ACCOUNT_PROVIDER_ISSUER: ${WEFT_ACCOUNT_PROVIDER_ISSUER:-}
+      WEFT_VERIFIED_IMPORT: ${WEFT_VERIFIED_IMPORT:-}
       WEFT_QUOTA_CREATED_BYTES: ${WEFT_QUOTA_CREATED_BYTES:-1073741824}
       WEFT_CAPACITY_BYTES: ${WEFT_CAPACITY_BYTES:-0}
     volumes:
       - cloud-socket:/var/run/postgresql:ro
       - cloud-postgres:/storage:ro
       - cloud-archive:/archive:ro
-      # Keep the previous volume read-only. A prior relay blocks first use
-      # until its stopped, encrypted source has passed the offline import.
-      - cloud-data:/legacy:ro
 
 volumes:
   cloud-data:

@@ -4,7 +4,6 @@ For maintainers of a Cloudflare Pages Direct Upload project. This job only
 deploys static frontend assets, without a Pages Worker. The browser sends
 encrypted notebook updates directly to the configured relay.
 
-Keep the existing site and relay together during [migration](../tools/migrate/README.md).
 After verifying the encrypted relay and matching editor, set the repository
 variable `WEFT_ENCRYPTED_HOSTING` to `true` once. This enables automatic
 deployments for both Pages and the VPS. Manual runs also check the live

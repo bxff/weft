@@ -15,7 +15,6 @@
     let devices = $state<AccessEntry[]>([])
     let keys = $state<AccessEntry[]>([])
 
-    let initial = $state<File>()
     let newLabel = $state('')
     let creating = $state(false)
     let fresh = $state<{ id: string; key: string } | null>(null)
@@ -54,7 +53,7 @@
         fresh = null
         creating = true
         try {
-            const result = await account.createApiKey(newLabel.trim(), initial)
+            const result = await account.createApiKey(newLabel.trim())
             if (!session.current()) return
             fresh = result
             copiedId = null
@@ -167,17 +166,8 @@
     </p>
     {#if account && !account.recognized}
         <p><a href="/library" class="wf-link">Open your library</a> in this browser to create an API key.</p>
-        {#if !account.enrolled}
-            <details class="mt-4">
-                <summary class="cursor-pointer">Import an existing library</summary>
-                <label class="mt-2 block">
-                    Choose the library key from the offline import. The key stays on this computer.
-                    <input class="mt-2 block max-w-full" type="file" onchange={event => initial = event.currentTarget.files?.[0]} />
-                </label>
-            </details>
-        {/if}
     {/if}
-    {#if account?.recognized || initial}
+    {#if account?.recognized}
         <form onsubmit={event => { event.preventDefault(); void create() }} class="mt-4 flex flex-wrap items-end gap-3">
             <label class="w-full min-w-0 sm:w-72">API key name
                 <input bind:value={newLabel} data-testid="key-label" class="wf-dialog-input text-gray-b" />

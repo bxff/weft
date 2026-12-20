@@ -45,6 +45,7 @@ type Preview = Awaited<ReturnType<BranchLog['preview']>>['journal']
 async function fixture(run: (f: {
     main: Stream; catalogue: Stream; branches: Branches; active(): Stream
     guest(link: ShareKey, store?: MemoryStorage): Stream
+    legacyView(): Promise<ShareKey>
 }) => Promise<void>) {
     await using db = await testDatabase()
     const names = ['WEFT_PASSWORD', 'CLERK_SECRET_KEY', 'WEFT_ACCOUNT_AUTHORIZED_ORIGIN']
@@ -105,7 +106,28 @@ async function fixture(run: (f: {
                 ['content', encode(content)], ['metadata', encode(metadata)], ['document', text(crypto.randomUUID())],
                 [ink, RmDocument.empty(authorUuid).serialize()], [name, text('Private page name')],
             ]))
-            await run({ main, catalogue, branches: new Branches(manager), active: () => active, guest })
+            // Replay the pre-snapshot wire format and directory row. Old
+            // live links must still receive owner updates and be revocable.
+            async function legacyView() {
+                const link: ShareKey = {
+                    stream: randomKey().slice(0, 32), key: randomKey(), generation: 1,
+                    role: 'view', token: 'weft_share_' + randomKey(),
+                }
+                const response = await main.request('/api/shares', {
+                    method: 'POST', headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ stream: link.stream, role: link.role, tokenHash: Bun.SHA256.hash(link.token, 'hex') }),
+                })
+                expect(response.ok).toBeTrue()
+                const target = await manager.open(link, true)
+                const version = active.version()
+                await manager.project({ stream: active, version, pin: active.pin(version), tag: active.tag }, target)
+                const file = 'branch/' + active.scope
+                const entry = JSON.parse(decode(await current(catalogue, file)))
+                entry.links.push(link)
+                await catalogue.commit(new Map([[file, encode(entry)]]))
+                return link
+            }
+            await run({ main, catalogue, branches: new Branches(manager), active: () => active, guest, legacyView })
         } finally {
             for (const stream of sessions.reverse()) stream.close()
             await cloud.stop()
@@ -405,10 +427,49 @@ test('a publication can omit private shape deletions while retaining public dele
         expect(live(await sheet(draft))).toHaveLength(1)
     }), 40_000)
 
-test('owner page additions, moves and removals keep an existing audience catalogue readable', () =>
-    fixture(async ({ active, branches, guest }) => {
+test('single-version previews of Main and branches stay independent of edits, history and guest updates', () =>
+    fixture(async ({ main, active, branches, guest }) => {
+        await main.commit(await next(main, 10))
+        const shown = main.version()
+        await main.commit(await next(main, 20))
+        const mainLink = await branches.share('view', shown)
+        expect(active()).toBe(main)
+        expect(await branches.list()).toEqual([])
+        const editor = guest(await branches.share('edit', shown))
+        expect(active()).not.toBe(main)
+        const branchLink = await branches.share('view')
+        const first = guest(mainLink), second = guest(branchLink)
+        await editor.sync()
+        expect(live(await sheet(editor))).toHaveLength(1)
+        await editor.commit(await next(editor, 30))
+        await branches.exchange(new AbortController().signal)
+        expect(live(await sheet(active()))).toHaveLength(2)
+        await active().commit(await next(active(), 40))
+        await branches.exchange(new AbortController().signal)
+        await editor.sync()
+        expect(live(await sheet(editor))).toHaveLength(3)
+        for (const reader of [first, second]) {
+            await reader.sync()
+            await validateSharedView(reader, reader.version())
+            expect(reader.log.count()).toBe(1)
+            expect(reader.keys().sort()).toEqual(['content', ink].sort())
+            expect(live(await sheet(reader))).toHaveLength(1)
+            await expect(reader.commit(await next(reader))).rejects.toThrow(/Read-only/)
+        }
+        await branches.archive(active().scope)
+        await expect(second.sync()).rejects.toMatchObject({ status: 401 })
+        await first.sync()
+        expect(await branches.link('view')).toEqual(mainLink)
+        await branches.revoke('view')
+        await expect(first.sync()).rejects.toMatchObject({ status: 401 })
+        expect(await branches.directory()).toMatchObject({ mainPreviewAt: undefined })
+        expect(live(await sheet(main))).toHaveLength(2)
+    }), 40_000)
+
+test('owner page additions, moves and removals keep a legacy live audience catalogue readable', () =>
+    fixture(async ({ active, branches, guest, legacyView }) => {
         await branches.create('Page order')
-        const draft = active(), editor = guest(await branches.share('edit')), viewer = guest(await branches.share('view'))
+        const draft = active(), editor = guest(await branches.share('edit')), viewer = guest(await legacyView())
         async function verify(order: string[]) {
             await branches.exchange(new AbortController().signal)
             for (const reader of [editor, viewer]) {
@@ -431,10 +492,10 @@ test('owner page additions, moves and removals keep an existing audience catalog
 
 for (const delivered of [true, false]) {
     test('an edit arriving ' + (delivered ? 'before' : 'after') + ' a page removal remains recoverable after revocation', () =>
-        fixture(async ({ active, branches, guest }) => {
+        fixture(async ({ active, branches, guest, legacyView }) => {
             await branches.create('Page removed')
             const draft = active(), sync = () => branches.exchange(new AbortController().signal)
-            const editor = guest(await branches.share('edit')), viewer = guest(await branches.share('view'))
+            const editor = guest(await branches.share('edit')), viewer = guest(await legacyView())
             const { second } = await addSheet(draft)
             const original = (await current(draft, 'content'))!
             await sync()
@@ -464,11 +525,11 @@ for (const delivered of [true, false]) {
 }
 
 test('linked guests sync through independent streams and the owner imports offline work exactly once', () =>
-    fixture(async ({ main, active, branches, guest }) => {
+    fixture(async ({ main, active, branches, guest, legacyView }) => {
         await branches.create('Guest edits')
         const draft = active()
         await draft.commit(await next(draft, 10))
-        const view = await branches.share('view')
+        const view = await legacyView()
         const edit = await branches.share('edit')
         const viewer = guest(view)
         const store = new MemoryStorage()

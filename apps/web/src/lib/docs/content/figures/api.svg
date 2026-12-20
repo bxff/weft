@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="290" viewBox="0 0 480 290"
+     role="img" aria-labelledby="api-title" aria-describedby="api-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="api-title">The local HTTP adapter</title>
+  <desc id="api-desc">Your script and the adapter run on the same computer. The script makes local HTTP requests at 127.0.0.1:8990. The adapter uses the API key locally and sends an authorization token and encrypted saves to the relay.</desc>
+  <g stroke="var(--gray-6, #657285)" fill="none">
+    <path d="M361 171H5V5H475V171H418M5 44H475"/>
+    <rect x="18" y="63" width="102" height="89"/>
+    <rect x="317" y="63" width="145" height="89"/>
+    <path d="M317 107H462"/>
+    <rect x="317" y="241" width="145" height="43"/>
+  </g>
+  <text x="240" y="30">Your computer</text>
+  <path d="M49 79l10 9-10 9M66 97H86" stroke="currentColor" fill="none"/>
+  <text x="69" y="134">Script</text>
+  <text x="218" y="87" fill="var(--gray-8, #526073)">127.0.0.1:8990</text>
+  <path d="M129 106H308m-6 -5 6 5-6 5M308 124H129m6 -5-6 5 6 5" fill="none" stroke="var(--gray-8, #526073)"/>
+  <text x="389.5" y="91">Adapter</text>
+  <g color="var(--blue, #275dcc)">
+    <path d="M348 130a7 7 0 1 1-14 0a7 7 0 1 1 14 0H364v5m-6 -5v4" stroke="currentColor" fill="none"/>
+    <text x="410" y="136">API key</text>
+    <path d="M380 159V234m-5 -6 5 6 5-6M399 234V159m-5 6 5-6 5 6" stroke="currentColor" fill="none"/>
+    <text x="355" y="207" text-anchor="end">Encrypted saves</text>
+  </g>
+  <text x="389.5" y="269">Relay</text>
+</svg>

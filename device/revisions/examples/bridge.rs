@@ -1,11 +1,8 @@
-//! Export changes, inspect the journal or import an offline notebook.
+//! Export changes, inspect the journal or recover an offline export.
 
 #[cfg(unix)]
 #[path = "bridge/export.rs"]
 mod export;
-#[cfg(unix)]
-#[path = "bridge/prepare.rs"]
-mod prepare;
 
 #[cfg(not(unix))]
 fn main() -> Result<(), &'static str> {
@@ -58,18 +55,23 @@ fn script_key() -> Result<String, Box<dyn std::error::Error>> {
 
 #[cfg(unix)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use std::{
-        env, fs,
-        io::{BufRead, Read},
-        path::Path,
-    };
+    use std::{env, fs, io::Read, path::Path};
     use weft_revisions::relay::{Library, Notebook};
 
     let relay = env::var("WEFT_RELAY")?;
-    let mut args = env::args().skip(1).peekable();
+    let args: Vec<_> = env::args().skip(1).collect();
     let key_file = env::var_os("WEFT_KEY_FILE");
     let single = key_file.is_none();
-    let publishing = args.peek().is_some_and(|s| s == "--publish-initial");
+    if args.iter().any(|arg| {
+        arg.starts_with('-')
+            && !matches!(
+                arg.as_str(),
+                "--library" | "--trace" | "--recover-hosted-export" | "--recover-export"
+            )
+    }) {
+        return Err("Unexpected option".into());
+    }
+    let mut args = args.into_iter().peekable();
     if !single && env::var_os("WEFT_API_KEY_FILE").is_some() {
         return Err("Choose one API key source".into());
     }
@@ -77,38 +79,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cache_path = env::var_os("WEFT_CACHE");
     let cache = match cache_path.as_deref() {
         Some(dir) => Path::new(dir),
-        None if single && !publishing => {
+        None if single => {
             temporary = tempfile::tempdir()?;
             temporary.path()
         }
         _ => return Err("Set WEFT_CACHE".into()),
     };
-    if args.len() > 1
-        && args.peek().is_some_and(|s| {
-            matches!(
-                s.as_str(),
-                "--prepare-initial" | "--prepare-library" | "--publish-initial"
-            )
-        })
-    {
-        return Err("Unexpected arguments".into());
-    }
-    let library = args.peek().is_some_and(|s| s == "--prepare-library");
-    let preparing = library || args.peek().is_some_and(|s| s == "--prepare-initial");
     let mut file = Vec::new();
     if single {
         if args
             .peek()
-            .is_some_and(|arg| arg.starts_with('-') && arg != "--library" && !publishing)
+            .is_some_and(|arg| arg.starts_with('-') && arg != "--library")
         {
             return Err("Choose --library with a Settings API key".into());
         }
-    } else if preparing && key_file.as_deref() == Some("-".as_ref()) {
-        // An offline converter can pass a per-book key over the input pipe.
-        std::io::stdin()
-            .lock()
-            .take(4097)
-            .read_until(b'\n', &mut file)?;
     } else {
         fs::File::open(key_file.unwrap())?
             .take(weft_revisions::RECOVERY_LIMIT as u64 + 1)
@@ -128,29 +112,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    if preparing {
-        let run = if library {
-            prepare::library
-        } else {
-            prepare::journal
-        };
-        println!("{}", run(&relay, &file, cache)?);
-        return Ok(());
-    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let mut api = script_key()?;
-    if publishing {
-        if single {
-            let import = weft_revisions::access::parse_api_key(&api, &relay)?;
-            file = import.file.into_bytes();
-            api = import.authorization;
-        }
-        let publish = Notebook::publish_initial(&relay, &file, &api, cache);
-        println!("{}", runtime.block_on(publish)?);
-        return Ok(());
-    }
+    let api = script_key()?;
     let listing = args.next_if(|arg| arg == "--library").is_some();
     let book = if single || listing {
         let library = if single {

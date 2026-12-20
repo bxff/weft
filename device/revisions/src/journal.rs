@@ -1331,33 +1331,6 @@ impl Journal {
             bytes,
         )
     }
-
-    pub fn begin_cover(&self, digest: &str) -> io::Result<bool> {
-        self.require_agreement()?;
-        let vault = self.log.vault();
-        let path = self.disk.root().join(".pending-cover");
-        if let Ok(b) = storage::bounded(&path, 256) {
-            if vault.generation(&b).ok() == Some(vault.keys.len() - 1)
-                && vault
-                    .decrypt(Kind::Data, &b, "cover/1")
-                    .is_ok_and(|v| v == digest.as_bytes())
-            {
-                return Ok(false);
-            }
-            fs::remove_file(path)?;
-        }
-        Ok(true)
-    }
-
-    pub fn remember_cover(&self, digest: &str) -> io::Result<()> {
-        self.require_agreement()?;
-        self.disk.store_secret(
-            self.log.vault(),
-            ".pending-cover",
-            "cover/1",
-            digest.as_bytes(),
-        )
-    }
 }
 
 impl Vault {

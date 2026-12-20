@@ -1,7 +1,7 @@
 // Single-use reader for an old account and unsent browser edits. The
 // previous protocol is never used to edit, sign in, or send an update.
-import { ClientLog, PreviousLog } from '../target/revisions/weft_revisions.js'
-import { json, Stream, unpack, withBlobs } from './stream'
+import { ClientLog, PreviousLog, Vault } from '../target/revisions/weft_revisions.js'
+import { json, Stream, unpack, withBlobs, type ReplayProgress } from './stream'
 import { readOldJournal, type OldRow } from './browser-import'
 import type { Save } from './browser'
 
@@ -10,46 +10,128 @@ type ImportPage = {
     next: string | null
     pending?: { root: string; library: string; anchor: string }[]
 }
+export type ImportProgress = { checked: number; total: number; phase: 'checking' | 'sending' | 'complete' }
 export type OpenOptions = {
     generation?: number | undefined
     convert?: boolean | undefined
-    progress?: ((state: { checked: number; total: number; phase: 'checking' | 'sending' | 'complete' }) => void) | undefined
+    progress?: ((state: ImportProgress) => void) | undefined
+    replayProgress?: ReplayProgress | undefined
 }
 const utf8 = new TextEncoder()
 const decode = (b: Uint8Array) => new TextDecoder('utf-8', { fatal: true }).decode(b)
 
-type Marker = 'import' | 'allConverted'
-function marker(stream: Stream, kind: Marker) {
-    return 'v3/' + stream.scope + '/' + (kind === 'import' ? 'converted' : kind)
+// Only the old reader's deterministic validation failures can be isolated.
+// Storage, network, cancellation and credential errors escape immediately.
+export class ImportFailure extends Error {
+    override name = 'ImportFailure'
+    constructor(cause: unknown, count?: number) {
+        const what = count === undefined ? 'the saved directory' : count + (count === 1 ? ' notebook' : ' notebooks')
+        super('Weft couldn’t verify the earlier history of ' + what + '. Keep this browser’s site data and contact support.', { cause })
+    }
 }
 
-export async function converted(stream: Stream, kind: Marker = 'import') {
-    const mark = await stream.store.get(marker(stream, kind))
-    return !!mark && stream.log.contains(decode(stream.log.open_local(kind, mark)))
+function validate<T>(read: () => T): T {
+    try { return read() }
+    catch (cause) {
+        // PreviousLog and ClientLog return static Rust error strings.
+        if (typeof cause !== 'string' && !(cause instanceof DOMException && cause.name === 'InvalidCharacterError')) throw cause
+        throw new ImportFailure(cause)
+    }
 }
 
-export function markConverted(stream: Stream, id: string, kind: Marker = 'import') {
-    return stream.store.set(marker(stream, kind), stream.log.seal_local(kind, utf8.encode(id)))
+type Book = { library: string; key: string; revision: string }
+type Receipt = { profile: string; directory: string; verified: string[]; complete: boolean; offline?: string }
+const digest = (value: unknown) => Vault.id(utf8.encode(JSON.stringify(value)))
+
+// Default API calls have no account.import flag. Once the directory is
+// uploaded it can no longer tell us whether its children finished.
+export async function begin(root: Stream) {
+    const name = 'v3/' + root.scope + '/importProgress'
+    await root.store.update([name], ([prior]) => ({
+        result: undefined,
+        writes: prior ? [] : [[name, root.log.seal_local('importProgress', utf8.encode('{}'))]],
+    }))
+}
+
+// A sealed receipt is written by the unlocked owner only after checking the
+// signed stream and its remote coverage. Directory changes and stronger
+// recovery proofs cannot inherit an earlier import's success.
+export async function checkpoint(root: Stream, file: string, snapshot: { tip: string; bytes: Uint8Array }) {
+    const profile = digest([root.relay, root.scope, root.generation, file])
+    const directory = digest([snapshot.tip, Vault.id(snapshot.bytes)])
+    const name = 'v3/' + root.scope + '/importProgress'
+    function read(packet?: Uint8Array | null): Receipt | undefined {
+        root.signal.throwIfAborted()
+        if (!packet) return
+        try {
+            const state: Receipt = JSON.parse(decode(root.log.open_local('importProgress', packet)))
+            if (state.profile === profile && Array.isArray(state.verified) && typeof state.complete === 'boolean')
+                return state
+        } catch { /* Unreadable progress cannot authorize a skip. */ }
+    }
+    const prior = read(await root.store.get(name))
+    const exact = prior?.directory === directory
+    const verified = new Set(exact ? prior.verified : [])
+    async function update(change: (receipt: Receipt) => void) {
+        root.signal.throwIfAborted()
+        // Preserve independent successes if two tabs resume together.
+        await root.store.update([name], ([packet]) => {
+            const current = read(packet)
+            const state = current?.directory === directory ? current : { profile, directory, verified: [], complete: false }
+            change(state)
+            const sealed = root.log.seal_local('importProgress', utf8.encode(JSON.stringify(state)))
+            return { result: undefined, writes: [[name, sealed]] }
+        })
+        root.signal.throwIfAborted()
+    }
+    return {
+        ready(offline: boolean) {
+            if (!offline) return exact && prior.complete
+            if (!prior?.offline) return false
+            // A previously opened selection can gain ordinary v3 edits, or
+            // include tablet-only books. Require its entire signed history
+            // locally. It never authorizes a skip on the next online import.
+            try { return root.log.includes(root.log.remember(prior.offline), snapshot.tip) }
+            catch { return false }
+        },
+        receipt({ library, key, revision }: Book, tips?: Set<string>) {
+            const id = digest([library, key, revision, [...tips ?? []].sort()])
+            return { id, checked: verified.has(id) }
+        },
+        save(id: string) {
+            return update(state => { if (!state.verified.includes(id)) state.verified.push(id) })
+        },
+        finish(complete: boolean) {
+            return update(state => {
+                state.complete ||= complete
+                state.offline = root.pin(snapshot.tip)
+            })
+        },
+    }
 }
 
 async function legacy(stream: Stream, input: PreviousLog) {
     let next: string | null = null
     const cursors = new Set<string>()
-    const pending = new Set<string>()
+    const pending = new Map<string, string>()
     const seen = new Set<string>()
     do {
         const path: string = '/api/encrypted/v3/import?library=' + stream.scope +
             (next === null ? '' : '&after=' + encodeURIComponent(next))
-        const data = await json<ImportPage>(await stream.request(path))
-        for (const item of data.pending ?? []) pending.add(item.library)
+        const data = await json<ImportPage>(await stream.request(path), stream.connection.replayProgress?.transferred)
+        for (const item of data.pending ?? []) {
+            if (item.root === stream.scope) pending.set(item.library, item.anchor)
+        }
+        if (data.next && !data.rows.length) throw new ImportFailure('Incomplete history export')
         for (const { id, branch, parent, library, bytes } of data.rows) {
-            if (seen.has(id) || library !== stream.scope || bytes.length > (45 << 20)) throw Error('Invalid history export')
-            const sealed = Uint8Array.from(atob(bytes), c => c.charCodeAt(0))
-            input.ingest(id, sealed, branch, parent, true)
+            if (seen.has(id) || library !== stream.scope || bytes.length > (45 << 20)) throw new ImportFailure('Invalid history export')
+            const sealed = validate(() => Uint8Array.from(atob(bytes), c => c.charCodeAt(0)))
+            validate(() => input.ingest(id, sealed, branch, parent, true))
             seen.add(id)
+            stream.connection.replayProgress?.transferred?.()
         }
         next = data.next
-        if (next !== null && (!next || cursors.has(next))) throw Error('Incomplete history export')
+        if (next !== null && (!next || cursors.has(next))) throw new ImportFailure('Incomplete history export')
         if (next) cursors.add(next)
     } while (next)
     return { seen, pending }
@@ -86,9 +168,8 @@ export async function sendConverted(stream: Pick<Stream, 'stage' | 'send'>, save
 
 // Each notebook is independent. An acknowledged conversion is checked
 // against the local signed receipt, so the whole sequence is retryable.
-export async function convert(stream: Stream, anchor: string, offline = false) {
+export async function convert(stream: Stream, anchor: string) {
     const generation = stream.generation
-    if (generation && offline) throw Error('Reconnect to verify the earlier library keys')
     if (generation) await stream.originals()
     const input = generation ? PreviousLog.resume(stream.log, generation, JSON.stringify(
         (await stream.cache.saved()).filter(row => row.generation < generation)
@@ -96,24 +177,23 @@ export async function convert(stream: Stream, anchor: string, offline = false) {
     )) : new PreviousLog(stream.vault)
     try {
         const local: OldRow[] = await readOldJournal(stream.store, stream.relay, stream.scope,
-            (id, bytes) => input.route(id, bytes))
-        const { seen, pending } = offline ? { seen: new Set<string>(), pending: new Set<string>() } :
-            await legacy(stream, input)
+            (id, bytes) => validate(() => input.route(id, bytes)))
+        const { seen, pending } = await legacy(stream, input)
         // Only actual offline saves may extend an already rotated log.
-        if (generation && [...seen].some(id => !stream.confirmed(id))) throw Error('Missing pre-rotation receipt')
+        if (generation && [...seen].some(id => !stream.confirmed(id))) throw new ImportFailure('Missing pre-rotation receipt')
         for (const { id, sealed, branch, parent, pending: unsent } of local) {
             if (seen.has(id)) continue
-            if (generation && !unsent && !stream.confirmed(id)) throw Error('Missing pre-rotation receipt')
-            if (!sealed) throw Error('An earlier save must be downloaded before converting this notebook')
-            input.ingest(id, sealed, branch, parent, !unsent)
+            if (generation && !unsent && !stream.confirmed(id)) throw new ImportFailure('Missing pre-rotation receipt')
+            if (!sealed) throw new ImportFailure('An earlier save must be downloaded before converting this notebook')
+            validate(() => input.ingest(id, sealed, branch, parent, !unsent))
             seen.add(id)
+            stream.connection.replayProgress?.transferred?.()
         }
         if (!seen.size) {
-            if (stream.log.contains(anchor) || pending.has(stream.scope)) return pending
-            throw Error('Missing notebook history')
+            if (stream.log.contains(anchor)) return pending
+            throw new ImportFailure('Missing notebook history')
         }
-        if (offline) throw Error('Reconnect once to verify the upgrade. Unsent edits are still on this device.')
-        input.convert(stream.generation)
+        validate(() => input.convert(stream.generation))
         // Verify every converted edit and its resources locally before the
         // first append. Other browsers derive the same logical commitments.
         const check = new ClientLog(stream.vault)
@@ -128,25 +208,24 @@ export async function convert(stream: Stream, anchor: string, offline = false) {
                 for (const [id, bytes] of sealed.objects ?? []) staged.set(id, bytes)
                 const refs = new Map(save.objects.map(id => {
                     const bytes = staged.get(id)
-                    if (!bytes) throw Error('Missing resource in converted notebook')
+                    if (!bytes) throw new ImportFailure('Missing resource in converted notebook')
                     return [id, bytes]
                 }))
-                withBlobs(refs, data => check.receive(raw, data))
+                validate(() => withBlobs(refs, data => check.receive(raw, data)))
+                stream.connection.replayProgress?.transferred?.()
                 if (stream.log.eligible(raw) || !stream.confirmed(save.commitment)) {
                     uploads.push(save)
                 }
                 commitments.push(save.commitment)
             }
             if (!(check.contains(anchor) || generation && stream.confirmed(anchor)) || check.held()) {
-                throw Error('Incomplete notebook history')
+                throw new ImportFailure('Incomplete notebook history')
             }
         } finally { check.free() }
         await sendConverted(stream, uploads, staged)
         await stream.pull()
         if (commitments.some(id => !stream.confirmed(id)) || !stream.log.contains(anchor))
-            throw Error('One or more saves still need verification')
-        const last = commitments.at(-1)
-        if (last) await markConverted(stream, last)
+            throw new ImportFailure('One or more saves still need verification')
         return pending
     } finally { input.free() }
 }

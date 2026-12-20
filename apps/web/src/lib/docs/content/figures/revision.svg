@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="197" viewBox="0 0 480 197"
+     role="img" aria-labelledby="revision-title" aria-describedby="revision-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="revision-title">Queuing a Rust save before reconnecting</title>
+  <desc id="revision-desc">The Rust client reads the page at R1. It queues the page name Field notes as R2 in the local journal. After reconnecting it syncs the same sealed save R2 to the relay.</desc>
+  <defs>
+    <g id="revision-step" stroke="var(--gray-6, #657285)" fill="none">
+      <rect width="144" height="107"/>
+      <path d="M0 38H144"/>
+    </g>
+  </defs>
+  <g fill="var(--gray-8, #526073)">
+    <text x="157" y="23">Local journal</text>
+    <text x="406" y="23">Relay</text>
+    <path d="M2 42V34H312V42M334 42V34H478V42" stroke="var(--gray-6, #657285)" fill="none"/>
+  </g>
+  <g transform="translate(2 55)">
+    <use href="#revision-step"/>
+    <text x="72" y="25">R1</text>
+    <path d="M54 51H90V94H54ZM61 61H83M61 69H83M61 77H73" stroke="currentColor" fill="none"/>
+    <text x="72" y="133">Read</text>
+  </g>
+  <g transform="translate(168 55)">
+    <use href="#revision-step"/>
+    <text x="72" y="25" fill="var(--blue, #275dcc)">R2</text>
+    <text x="72" y="78">Field notes</text>
+    <text x="72" y="133">Queue</text>
+  </g>
+  <g transform="translate(334 55)">
+    <use href="#revision-step"/>
+    <text x="72" y="25" fill="var(--blue, #275dcc)">R2</text>
+    <path d="M64 70V62a8 8 0 0 1 16 0v8M59 70H85V91H59ZM72 77v7" stroke="var(--blue, #275dcc)" fill="none"/>
+    <text x="72" y="133">Sync</text>
+  </g>
+  <path d="M150 108H164m-6 -5 6 5-6 5M316 108H330m-6 -5 6 5-6 5" stroke="var(--gray-8, #526073)" fill="none"/>
+</svg>

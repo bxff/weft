@@ -56,7 +56,7 @@ if (process.argv[2] === 'relay' || process.argv[2] === 'rollout') {
         health.libraryAccess !== true || !modes.includes(health.authMode)) {
         throw new Error('Upgrade the relay to encrypted sync protocol 3 before publishing the editor.')
     }
-    if (rollout) console.log(waiting ? 'migration' : 'ready')
+    if (rollout) console.log(waiting ? 'incompatible' : 'ready')
     process.exit(0)
 }
 

@@ -69,6 +69,40 @@ export function imageFrame({ vertices: v, indices }: ImageMesh): ImageFrame | un
     }
 }
 
+/** Clipped UV transforms for the editor's SVG and the cover canvas. */
+export function imageFaces(mesh: ImageMesh) {
+    const { vertices: v, indices } = mesh
+    type Matrix = [number, number, number, number, number, number]
+    const faces: { matrix: Matrix; paths: string[] }[] = []
+    for (let i = 0; i < indices.length; i += 3) {
+        const a = 4 * indices[i]!, b = 4 * indices[i + 1]!, c = 4 * indices[i + 2]!
+        const u = v[a + 2]!, t = v[a + 3]!
+        const ux = v[b + 2]! - u, uy = v[b + 3]! - t
+        const vx = v[c + 2]! - u, vy = v[c + 3]! - t
+        const det = ux * vy - uy * vx
+        if (!det) continue
+        const row = (k: number) => {
+            const start = v[a + k]!, du = v[b + k]! - start, dv = v[c + k]! - start
+            const x = (du * vy - dv * uy) / det
+            const y = (dv * ux - du * vx) / det
+            return [x, y, start - x * u - y * t] as const
+        }
+        const [xx, xy, x] = row(0), [yx, yy, y] = row(1)
+        const matrix: Matrix = [xx, yx, xy, yy, x, y]
+        if (!matrix.every(Number.isFinite)) continue
+        const area = (v[b]! - v[a]!) * (v[c + 1]! - v[a + 1]!) - (v[c]! - v[a]!) * (v[b + 1]! - v[a + 1]!)
+        const order = area < 0 ? [a, c, b] : [a, b, c]
+        const path = 'M' + order.map(j => [v[j], v[j + 1]].join(',')).join('L') + 'Z'
+        // Clip adjacent triangles with a shared affine transform together.
+        // Separate antialiased edges would leave a seam across an older crop.
+        for (const [j, n] of matrix.entries()) matrix[j] = Number(n.toPrecision(14))
+        const previous = faces.at(-1)
+        if (previous && previous.matrix.every((n, j) => n === matrix[j])) previous.paths.push(path)
+        else faces.push({ matrix, paths: [path] })
+    }
+    return faces
+}
+
 /** Carry each original vertex through the change in editor basis. In
  * particular, a translation leaves the native residuals and winding alone. */
 export function imageVertices(source: number[], corners: Point[], texture: Texture, indices = quadIndices) {

@@ -74,7 +74,7 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
         assert.equal((await rollout()).stdout.trim(), 'ready')
         for (scenario of ['preview', 'legacy', 'incompatible']) {
             await assert.rejects(relay(), /Upgrade the relay/)
-            if (scenario === 'legacy') assert.equal((await rollout()).stdout.trim(), 'migration')
+            if (scenario === 'legacy') assert.equal((await rollout()).stdout.trim(), 'incompatible')
             else await assert.rejects(rollout(), /Upgrade the relay/)
         }
         const verify = () => run('verify', build, sha, `http://127.0.0.1:${server.address().port}`, '--once')

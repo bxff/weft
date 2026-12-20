@@ -1,6 +1,5 @@
 //! The directory is a small encrypted journal. Each book runs the same
 //! capture and exchange loop as a tablet paired to just that book.
-mod cover;
 mod discover;
 mod folders;
 #[cfg(any(test, target_os = "linux"))]
@@ -24,7 +23,7 @@ pub(crate) struct Key {
 }
 
 // Waiting for a first install or delivery is visible in progress, but
-// isn't a local change that should recall a Free file or pause previews.
+// isn't a local change that should recall a Free file or pause sync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StockState {
     Clear,
@@ -43,7 +42,6 @@ struct OpenBook {
     last_open: Option<(String, u64)>,
     stock_state: StockState,
     stock_reader_update: bool,
-    cover: Arc<Mutex<Option<cover::Seen>>>,
     #[cfg(any(test, target_os = "linux"))]
     stock: Files,
     #[cfg(any(test, target_os = "linux"))]
@@ -62,7 +60,6 @@ impl OpenBook {
             last_open: None,
             stock_state: StockState::Clear,
             stock_reader_update: false,
-            cover: Arc::default(),
             #[cfg(any(test, target_os = "linux"))]
             stock: Files::new(),
             #[cfg(any(test, target_os = "linux"))]
@@ -71,9 +68,10 @@ impl OpenBook {
     }
 
     fn refresh(&mut self, entry: &mut Entry, folders: &BTreeSet<String>) -> io::Result<bool> {
-        let Ok(log) = self.journal.try_lock() else {
-            return Ok(false);
-        };
+        let log = self
+            .journal
+            .try_lock()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
         let h = &*log;
         let Some(tip) = h.head(&self.key.library) else {
             return Ok(false);
@@ -91,45 +89,52 @@ impl OpenBook {
                 if checked == &tip {
                     return Ok(false);
                 }
-                if self.waiting.is_none() {
+                if self.waiting.is_none() && h.contains(checked) {
                     from.clone_from(checked);
                 }
             }
         }
-        let prior = Listing::read(&serde_json::from_str(&entry.metadata)?);
         self.checked = None;
         self.waiting = None;
-        // Two renames can cancel each other between polls. Pin the second
-        // one so an offline peer can't publish the intermediate title.
-        // Reading oldest first keeps the file checkpoint moving forward.
-        let revisions = h.file_saves_since(&tip, &from, "metadata");
-        let read = |id: &str| -> io::Result<_> {
-            // A later save can repair missing or malformed metadata.
-            let bytes = log.read(id, "metadata")?.unwrap_or_default();
-            let meta: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-            Ok((bytes, meta))
-        };
-        for id in revisions.iter().rev() {
-            let (mut bytes, mut meta) = read(id)?;
-            if Listing::read(&meta) == prior {
-                continue;
+        if let Some((indexed, listing)) =
+            h.log().directory_update(&from).map_err(io::Error::other)?
+        {
+            // An individual save can lack a concurrent rename or a newer
+            // open. Only the confirmed, merged head can update the directory.
+            let bytes = log.read(&tip, "metadata")?.unwrap_or_default();
+            let mut meta: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let mut prior: serde_json::Value = serde_json::from_str(&entry.metadata)?;
+            let opened = window::opened(&meta);
+            let shown = window::opened(&prior);
+            if let (Some(parent), Some(next)) = (
+                weft_revisions::catalogue::document_parent(&meta),
+                Listing::read(&meta),
+            ) {
+                let changed = listing && Some(next) != Listing::read(&prior);
+                // An offline open can be later in merge order without
+                // observing the current name, parent or pin. Its clock is
+                // valid, but it cannot replace that listing's revision.
+                let advances = indexed != pin && h.live_range(&self.key.library, pin, indexed);
+                if !folders.contains(parent) {
+                    self.waiting = Some(parent.to_owned());
+                } else if opened > shown || changed || listing && advances {
+                    if changed {
+                        if shown > opened {
+                            meta["lastOpened"] = prior["lastOpened"].take();
+                        }
+                        entry.metadata = serde_json::to_string(&meta)?;
+                    } else if opened > shown {
+                        // Preserve directory-only fields and the tablet's
+                        // spelling of the clock. Page turns do not count.
+                        prior["lastOpened"] = meta["lastOpened"].take();
+                        entry.metadata = serde_json::to_string(&prior)?;
+                    }
+                    if changed || advances {
+                        entry.indexed = Some(indexed.to_owned());
+                    }
+                    return Ok(true);
+                }
             }
-            if id != &revisions[0] {
-                (bytes, meta) = read(&tip)?;
-            }
-            let Some(parent) = weft_revisions::catalogue::document_parent(&meta) else {
-                break;
-            };
-            if !folders.contains(parent) {
-                self.waiting = Some(parent.to_owned());
-                break;
-            }
-            if Listing::read(&meta).is_none() {
-                break;
-            }
-            entry.metadata = String::from_utf8(bytes).map_err(|_| invalid())?;
-            entry.indexed = Some(log.latest_save("metadata").ok_or_else(invalid)?);
-            return Ok(true);
         }
         self.checked = Some((pin.clone(), tip));
         Ok(false)
@@ -583,9 +588,9 @@ pub(super) struct Directory {
     local: folders::Enrollment,
     moves: folders::Moves,
     window: window::Window,
+    retry_listing: bool,
     retry_after: Option<String>,
     templates_due: std::time::Instant,
-    covers: cover::Scan,
     renewing: BTreeMap<String, Renewal>,
     failed_renewal: BTreeMap<String, FailedRenewal>,
     dirty: bool,
@@ -605,36 +610,6 @@ impl Key {
         }
         let vault = Vault::from_hex(&self.library, &self.key).map_err(io::Error::other)?;
         Ok((vault, sync.connect(&self.library, Some(self.from.clone()))?))
-    }
-
-    // An unpaired tablet publishes every unknown notebook. Before changing
-    // services, read the imported directory into a temporary, empty journal.
-    pub(super) async fn check_import(
-        self,
-        sync: &relay::Connection,
-        live: &Path,
-        pin: &str,
-    ) -> io::Result<()> {
-        if self.from != pin {
-            return Err(invalid());
-        }
-        let temp = tempfile::tempdir()?;
-        let live = live.canonicalize()?;
-        let mut dir = self.open(sync, &temp.path().canonicalize()?, &live)?;
-        dir.relay.bootstrap(&dir.journal, pin).await?;
-        let (head, entries) = dir.entries(pin)?;
-        // The command carries a save commitment. The directory returns a
-        // selection tag. Require the same authenticated coverage in both
-        // directions (entries already established pin is covered by head).
-        if !dir
-            .journal
-            .lock()
-            .unwrap()
-            .live_range(&dir.library, &head, pin)
-        {
-            return Err(invalid());
-        }
-        discover::check_import(live, &entries)
     }
 
     pub(super) fn open(
@@ -666,9 +641,9 @@ impl Key {
             local,
             moves: folders::Moves::default(),
             window: window::Window::default(),
+            retry_listing: false,
             retry_after: None,
             templates_due: std::time::Instant::now(),
-            covers: cover::Scan::default(),
             dirty: false,
             trash: Default::default(),
             incomplete: Default::default(),
@@ -830,7 +805,7 @@ impl Directory {
                 }
                 let delay = if pull {
                     retry_at.saturating_duration_since(tokio::time::Instant::now())
-                } else if self.enrolling() != 0 || !self.renewing.is_empty() {
+                } else if self.retry_listing || self.enrolling() != 0 || !self.renewing.is_empty() {
                     Duration::from_secs(1)
                 } else if self.relay.window_enabled() {
                     Duration::from_secs(10)
@@ -953,7 +928,7 @@ impl Directory {
             self.local.settle(&self.journal.lock().unwrap());
             self.dirty = true;
         }
-        let (changed, visible) = self
+        let changed = self
             .follow(&mut entries, sync, state, registry, !offline)
             .await?;
         let mut additions = Vec::new();
@@ -995,7 +970,6 @@ impl Directory {
         }
         self.report_status(&entries, changed || !additions.is_empty());
         if !changed && additions.is_empty() {
-            self.scan_covers(visible, sync, &state.store, registry);
             return if batch || !self.renewing.is_empty() {
                 Ok(false)
             } else {
@@ -1255,7 +1229,7 @@ impl Directory {
         state: &AppState,
         registry: &Registry,
         update: bool,
-    ) -> io::Result<(bool, Vec<String>)> {
+    ) -> io::Result<bool> {
         self.moves.begin(entries)?;
         let now = std::time::Instant::now();
         self.failed_renewal.retain(|_, failed| failed.retry > now);
@@ -1385,19 +1359,24 @@ impl Directory {
                 job.task.abort();
             }
         }
-        let mut live = vec![];
+        self.retry_listing = false;
         tokio::task::block_in_place(|| {
             for entry in books {
                 if let Some(Some(book)) = self.opened.get_mut(&entry.document) {
                     match book.refresh(entry, &visible) {
-                        Ok(false) => live.push(entry.document.clone()),
-                        Ok(true) => changed = true,
+                        Ok(updated) => changed |= updated,
+                        // The receipt notification can race with a local
+                        // capture. Retry without blocking the other books
+                        // or waiting for the 30-second idle sweep.
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            self.retry_listing = true
+                        }
                         Err(e) => eprintln!("Encrypted listing pending: {}", e.kind()),
                     }
                 }
             }
         });
-        Ok((changed, live))
+        Ok(changed)
     }
 
     async fn renewed(&mut self, entry: &Entry) -> io::Result<bool> {
@@ -1740,6 +1719,118 @@ fn retry_registration(additions: &mut Vec<Entry>, changed: bool, after: &str) {
         additions.swap(0, index);
         additions.truncate(1);
     }
+}
+
+#[test]
+fn directory_tracks_confirmed_opens_without_replaying_page_turns() -> io::Result<()> {
+    use serde_json::{json, Value};
+    let path = tempfile::tempdir()?;
+    let scope = "01".repeat(16);
+    let log = Arc::new(Mutex::new(Journal::open(
+        path.path(),
+        Vault::new(&[1; 16], &[2; 32]).unwrap(),
+    )?));
+    let save = |meta: &Value, confirm: bool| -> io::Result<String> {
+        let mut h = log.lock().unwrap();
+        h.capture(
+            &scope,
+            [Ok(("metadata".into(), serde_json::to_vec(meta)?))],
+            || Ok(()),
+        )?;
+        if confirm {
+            let inventory = h.inventory();
+            h.confirm(&inventory)?;
+        }
+        Ok(h.latest_save("metadata").unwrap())
+    };
+    let mut meta = json!({
+        "type":"DocumentType","parent":"","visibleName":"First","lastOpened":"10","lastOpenedPage":0
+    });
+    let key = Book {
+        library: scope.clone(),
+        key: "02".repeat(32),
+        revision: save(&meta, true)?,
+        kind: "notebook".into(),
+    };
+    let mut entry = Entry {
+        document: "00000000-1111-2222-3333-444444444444".into(),
+        metadata: meta.to_string(),
+        excluded: false,
+        trashed_by: BTreeSet::new(),
+        book: Some(key.clone()),
+        indexed: None,
+    };
+    let mut book = OpenBook::new(&key, &log);
+    let mut folders = BTreeSet::from([String::new()]);
+    assert!(!book.refresh(&mut entry, &folders)?);
+    meta["lastOpened"] = "100".into();
+    let open = save(&meta, false)?;
+    assert!(!book.refresh(&mut entry, &folders)?);
+    {
+        let mut h = log.lock().unwrap();
+        let inventory = h.inventory();
+        h.confirm(&inventory)?;
+    }
+    let mut future = Entry {
+        indexed: Some("ff".repeat(32)),
+        ..entry.clone()
+    };
+    {
+        let _busy = log.lock().unwrap();
+        assert_eq!(
+            book.refresh(&mut entry, &folders).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    assert!(!book.refresh(&mut future, &folders)?);
+    assert!(book.refresh(&mut entry, &folders)?);
+    assert_eq!(entry.indexed, Some(open.clone()));
+    assert_eq!(serde_json::from_str::<Value>(&entry.metadata)?, meta);
+    assert!(!book.refresh(&mut entry, &folders)?);
+    // A cold poll sees page positions and a late copy with a stale clock.
+    for page in 1..16 {
+        meta["lastOpenedPage"] = page.into();
+        save(&meta, true)?;
+    }
+    meta["lastOpened"] = "20".into();
+    save(&meta, true)?;
+    let mut book = OpenBook::new(&key, &log);
+    assert!(!book.refresh(&mut entry, &folders)?);
+    assert!(!book.refresh(&mut entry, &folders)?);
+    assert_eq!(entry.indexed, Some(open));
+    // A newer directory-only visit survives a delayed tablet rename and move.
+    let mut shown: Value = serde_json::from_str(&entry.metadata)?;
+    shown["lastOpened"] = "200".into();
+    entry.metadata = shown.to_string();
+    let folder = "00000000-1111-2222-3333-444444444445";
+    meta["parent"] = folder.into();
+    meta["visibleName"] = "Second".into();
+    meta["pinned"] = true.into();
+    save(&meta, true)?;
+    assert!(!book.refresh(&mut entry, &folders)?);
+    folders.insert(folder.into());
+    assert!(book.refresh(&mut entry, &folders)?);
+    let mut shown: Value = serde_json::from_str(&entry.metadata)?;
+    assert_eq!(shown["lastOpened"], "200");
+    assert_eq!(shown["parent"], folder);
+    assert_eq!(shown["visibleName"], "Second");
+    assert_eq!(shown["pinned"], true);
+    // Two renames cancel. A stale peer must still see an advanced pin.
+    meta["visibleName"] = "Intermediate".into();
+    save(&meta, true)?;
+    meta["visibleName"] = "Second".into();
+    let renamed = save(&meta, true)?;
+    assert!(book.refresh(&mut entry, &folders)?);
+    assert_eq!(entry.indexed, Some(renamed));
+    assert!(!book.refresh(&mut entry, &folders)?);
+    meta["lastOpened"] = "300".into();
+    meta["lastOpenedPage"] = 1.into();
+    save(&meta, true)?;
+    assert!(book.refresh(&mut entry, &folders)?);
+    shown["lastOpened"] = "300".into();
+    assert_eq!(serde_json::from_str::<Value>(&entry.metadata)?, shown);
+    assert!(!book.refresh(&mut entry, &folders)?);
+    Ok(())
 }
 
 #[test]

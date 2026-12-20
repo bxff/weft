@@ -1,28 +1,37 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="126" viewBox="0 0 480 126" role="img" aria-labelledby="vectors-title" aria-describedby="vectors-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-<title id="vectors-title">Comparing writer ranges</title>
-<desc id="vectors-desc">For the browser, the relay has 1–6 and this device has 1–4 plus 6, leaving 5. For the tablet, the relay has 1–8 and this device has 1–7, leaving 8.</desc>
-<text x="4" y="21" fill="#566270" text-anchor="start">Writer</text>
-<text x="150" y="21" fill="#566270" text-anchor="middle">Relay</text>
-<text x="297" y="21" fill="#566270" text-anchor="middle">Here</text>
-<text x="435" y="21" fill="#566270" text-anchor="middle">Fetch</text>
-<text x="4" y="59" fill="#252c33" text-anchor="start">Browser</text>
-<rect x="108" y="36" width="84" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="150" y="59" fill="#252c33" text-anchor="middle">1–6</text>
-<text x="211" y="59" fill="#566270" text-anchor="middle">−</text>
-<rect x="231" y="36" width="78" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="270" y="59" fill="#252c33" text-anchor="middle">1–4</text>
-<rect x="318" y="36" width="45" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="340.5" y="59" fill="#252c33" text-anchor="middle">6</text>
-<text x="383" y="59" fill="#566270" text-anchor="middle">=</text>
-<rect x="404" y="36" width="62" height="35" rx="3" fill="none" stroke="#1858d3"/>
-<text x="435" y="59" fill="#1858d3" text-anchor="middle">5</text>
-<text x="4" y="106" fill="#252c33" text-anchor="start">Tablet</text>
-<rect x="108" y="83" width="84" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="150" y="106" fill="#252c33" text-anchor="middle">1–8</text>
-<text x="211" y="106" fill="#566270" text-anchor="middle">−</text>
-<rect x="231" y="83" width="132" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="297" y="106" fill="#252c33" text-anchor="middle">1–7</text>
-<text x="383" y="106" fill="#566270" text-anchor="middle">=</text>
-<rect x="404" y="83" width="62" height="35" rx="3" fill="none" stroke="#1858d3"/>
-<text x="435" y="106" fill="#1858d3" text-anchor="middle">8</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="144" viewBox="0 0 480 144"
+     role="img" aria-labelledby="vectors-title" aria-describedby="vectors-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="vectors-title">Comparing writer ranges</title>
+  <desc id="vectors-desc">For each writer, subtract the ranges on tablet 2 from the relay’s ranges. Browser 1–6 minus 1–4 and 6 leaves B5. Tablet 1–8 minus 1–7 leaves T8.</desc>
+  <g fill="var(--gray-8, #526073)">
+    <text x="5" y="23" text-anchor="start">Writer</text>
+    <text x="143" y="23">Relay</text>
+    <text x="292" y="23">Here</text>
+    <text x="440" y="23">Fetch</text>
+  </g>
+  <g stroke="var(--gray-6, #657285)" fill="none">
+    <rect x="102" y="40" width="82" height="38"/>
+    <rect x="102" y="99" width="82" height="38"/>
+    <rect x="230" y="40" width="72" height="38"/>
+    <rect x="317" y="40" width="37" height="38"/>
+    <rect x="230" y="99" width="124" height="38"/>
+  </g>
+  <g fill="var(--blue, #275dcc)" fill-opacity=".06" stroke="var(--blue, #275dcc)">
+    <rect x="405" y="40" width="70" height="38"/>
+    <rect x="405" y="99" width="70" height="38"/>
+  </g>
+  <text x="5" y="65" text-anchor="start">Browser</text>
+  <text x="143" y="65">1–6</text>
+  <text x="207" y="65">−</text>
+  <text x="266" y="65">1–4</text>
+  <text x="335.5" y="65">6</text>
+  <text x="379" y="65">=</text>
+  <text x="440" y="65" fill="var(--blue, #275dcc)">B5</text>
+  <text x="5" y="124" text-anchor="start">Tablet</text>
+  <text x="143" y="124">1–8</text>
+  <text x="207" y="124">−</text>
+  <text x="292" y="124">1–7</text>
+  <text x="379" y="124">=</text>
+  <text x="440" y="124" fill="var(--blue, #275dcc)">T8</text>
 </svg>

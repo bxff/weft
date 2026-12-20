@@ -1,6 +1,6 @@
 ---
 title: Server maintenance
-description: Move a Weft library to PostgreSQL, check backups, recover a relay and update a same-origin installation.
+description: Check PostgreSQL backups, recover a relay and update a same-origin installation.
 ---
 
 [← Self-hosting](/docs/self-hosting)
@@ -16,40 +16,6 @@ weft_backup() {
     bun --no-env-file /app/apps/cloud/src/backup.ts "$@"
 }
 ```
-
-## Move an existing SQLite library
-
-This is a one-time move from an encrypted SQLite relay to an empty PostgreSQL 18 database. Rehearse on copies first. **Keep public access closed during the move.** If you’ve already started a fresh PostgreSQL library, stop here. The importer can’t merge libraries.
-
-1. On the old release, sync every device, finish any library transfers and stop all writers, including `weft_compose stop cloud`. Keep the original database and companion files together. Confirm SQLite finished its checkpoint. Never remove a journal to make a check pass.
-2. Keep the stopped primary and make a byte-for-byte rollback copy on another disk. Old scheduled backups omit credentials. If you used archived Free notebooks, transfer claims, a deletion ledger or a witness, follow the [full cutover procedure](https://github.com/bxff/weft/blob/main/docs/relay-recovery.md#one-cutover-of-an-encrypted-sqlite-relay) with that evidence.
-3. In the new release, keep the same domain and sign-in settings. [Build the editor](/docs/self-hosting#start-the-server) and stop before the Compose command. Start only PostgreSQL.
-
-```sh
-weft_compose build cloud postgres backup &&
-  weft_compose up -d --wait postgres
-```
-
-For a single password account, the previous `cloud-data` volume appears read-only at `/legacy`. Replace `/mnt/rollback` with the independent copy’s directory. The container’s `bun` user needs read access. For separate accounts, set the exact expected owner count.
-
-```sh
-weft_compose run --rm --no-deps -v /mnt/rollback:/rollback:ro \
-  -e WEFT_SQLITE_PRIMARY=/legacy/weft.db \
-  -e WEFT_SQLITE_ROLLBACK=/rollback/weft.db \
-  -e WEFT_SQLITE_OWNERS=1 cloud bun --no-env-file src/import-sqlite.ts
-```
-
-Save the source checksum and compare the account, credential, save and pending tablet counts with the stopped relay. Investigate any discrepancy before continuing. Create the first full backup. The relay starts only if verification succeeds.
-
-```sh
-weft_backup seed && weft_compose up -d cloud
-```
-
-Check `/api/health` for protocol 3 and the original sign-in mode. Each owner should unlock their library with the updated client. Conversion happens on their device. Compare folders, PDFs and annotations, handwriting, drafts and earlier saves. Reconnect the original tablet for any tablet-only notebooks.
-
-Once all owners and offline devices have caught up, set `WEFT_LEGACY_IMPORT=0` in the root `.env`. Run `weft_compose up -d --no-deps --force-recreate cloud` to close the old history reader. Keep the original copies safe.
-
-**You can go back to the stopped source only before the first new write.** After that, [recover PostgreSQL](#restore-the-relay) to preserve new work.
 
 ## Back up and restore the relay
 
@@ -107,7 +73,7 @@ Save your library recovery key, then choose **Export** in [Settings](/settings#d
 
 ## Upgrade a same-origin Compose installation
 
-This helper updates the editor and relay on a standard PostgreSQL installation. At `/api/health`, check for `"encryptedOnly": true`, `"protocol": 3` and `authMode` of `password` or `clerk`. For SQLite, [move your library first](#move-an-existing-sqlite-library).
+This helper updates the editor and relay on a standard PostgreSQL installation. At `/api/health`, check for `"encryptedOnly": true`, `"protocol": 3` and `authMode` of `password` or `clerk`.
 
 Sync every device. Start from a clean, full checkout of the running version. Install Bash, Bun, Node.js 22, Rust, Docker Compose v2 and `jq`. Keep the public origin, login mode and build environment unchanged.
 
@@ -122,9 +88,11 @@ git fetch origin tag "$tag" &&
   git show "${commit}:scripts/selfhost-upgrade.sh" | bash -s -- "$tag" "$commit"
 ```
 
-The helper stages the build, stops the relay and verifies a new backup with PostgreSQL still running. It keeps the previous image and saves `capture.json`, `release.txt` and the old editor build in `.weft-upgrade/backups/`. The database backup stays in the archive. On success Git stays detached at the pinned release.
+Keep the original `cloud-data` volume name. The `check-storage` service checks this volume read-only before the relay starts. Keep its successful, stopped container so the updater can confirm the volume identity. For an older deployment without that check, follow [manual maintenance](https://github.com/bxff/weft/blob/main/docs/relay-recovery.md#manual-database-service-maintenance) first.
 
-- **Before activation**, a failure restarts the old container if needed. Changes to the database or backup services require [manual maintenance](https://github.com/bxff/weft/blob/main/docs/relay-recovery.md#manual-database-service-maintenance). The helper stops before downtime for those releases.
+The helper stages the build, checks storage, stops the relay and verifies a new backup with PostgreSQL still running. It keeps the previous image and saves `capture.json`, `release.txt` and the old editor build in `.weft-upgrade/backups/`. The database backup stays in the archive. On success Git stays detached at the pinned release.
+
+- **Before activation**, a failure restarts the old container if needed. Changes to the database, backup services or storage checks require [manual maintenance](https://github.com/bxff/weft/blob/main/docs/relay-recovery.md#manual-database-service-maintenance). The helper stops before downtime for those releases.
 - **During activation**, a failure leaves `.weft-upgrade/activation-pending`. Check the running release, preserve new writes and inspect the backup before clearing that marker or a stale lock.
 
 Follow the release notes for custom storage layouts, external deletion ledgers, Caddy and tablet binaries.

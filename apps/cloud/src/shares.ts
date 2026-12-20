@@ -81,24 +81,27 @@ async function create(req: Request, ctx: PackContext) {
   // Same-origin browser GETs can omit Origin. Preserve the owner check
   // for listing by offering an explicit read operation over POST as well.
   if (fields(body, ["list"]) && body.list === true) return list(ctx);
-  if (!fields(body, ["stream", "role", "tokenHash"]) &&
-      !(fields(body, ["stream", "role", "tokenHash", "pending"]) && hash(body.pending))) fail(400, "invalid grant");
-  const { stream, role, tokenHash, pending = null } = body;
+  const grant = ["stream", "role", "tokenHash"];
+  if (!fields(body, grant) &&
+      !(fields(body, [...grant, "pending"]) && hash(body.pending)) &&
+      !(fields(body, [...grant, "pending", "snapshot"]) && hash(body.pending) && body.snapshot === true && body.role === "view"))
+    fail(400, "invalid grant");
+  const { stream, role, tokenHash, pending = null, snapshot = false } = body;
   if (!isStream(stream) || (role !== "view" && role !== "edit") || !hash(tokenHash)) fail(400, "invalid grant");
   const { user } = ctx;
   return ctx.transaction(true, async tx => {
     const result = { stream, role, generation: 1 };
     const [retry] = await tx`SELECT 1 FROM share_grants JOIN pack_streams USING (user_id, stream)
       WHERE user_id = ${user} AND stream = ${stream} AND token_hash = ${tokenHash} AND role = ${role}
-        AND pending IS NOT DISTINCT FROM ${pending} AND shared AND NOT shared_closed`;
+        AND pending IS NOT DISTINCT FROM ${pending} AND shared_snapshot = ${snapshot} AND shared AND NOT shared_closed`;
     if (retry) return json(result);
     const [count] = await tx`SELECT count(*)::int AS total, count(*) FILTER (WHERE pending IS NULL AND NOT shared_closed)::int AS active
       FROM share_grants JOIN pack_streams USING (user_id, stream) WHERE user_id = ${user}`;
     if (count.total >= maxGrants || count.active >= maxLinks) fail(429, "too many links");
     // A grant can only attach to a brand new address. Existing owner streams
     // (including retired links) must never be turned into shared streams.
-    const [created] = await tx`INSERT INTO pack_streams (user_id, stream, shared, share_generation)
-      VALUES (${user}, ${stream}, true, 1) ON CONFLICT DO NOTHING RETURNING 1`;
+    const [created] = await tx`INSERT INTO pack_streams (user_id, stream, shared, share_generation, shared_snapshot)
+      VALUES (${user}, ${stream}, true, 1, ${snapshot}) ON CONFLICT DO NOTHING RETURNING 1`;
     if (!created) fail(409, "grant unavailable");
     const [added] = await tx`INSERT INTO share_grants (user_id, stream, role, token_hash, pending)
       VALUES (${user}, ${stream}, ${role}, ${tokenHash}, ${pending}) ON CONFLICT DO NOTHING RETURNING 1`;
@@ -163,10 +166,11 @@ async function reviewed(req: Request, ctx: PackContext) {
     // A browser reserves a fresh audience while it builds the projection.
     // Until the guarded encrypted directory save commits, even possession
     // of the new credential confers no access and consumes no active slot.
-    const [reserved] = await tx`SELECT stream FROM share_grants
+    const [reserved] = await tx`SELECT stream, shared_snapshot, revision FROM share_grants JOIN pack_streams USING (user_id, stream)
       WHERE user_id = ${user} AND pending = ${requestId}`;
     if (reserved) {
-      if (projection || !source || catalogue || revoke.length || !tags.has(reserved.stream)) fail(412, "refresh review");
+      if (projection || !source || catalogue || revoke.length || !tags.has(reserved.stream) ||
+          reserved.shared_snapshot && Number(reserved.revision) !== 1) fail(412, "refresh review");
       const [count] = await tx`SELECT count(*)::int AS active FROM share_grants JOIN pack_streams USING (user_id, stream)
         WHERE user_id = ${user} AND pending IS NULL AND NOT shared_closed`;
       if (count.active >= maxLinks) fail(429, "too many links");
@@ -219,11 +223,23 @@ export async function handleShares(req: Request, ctx: PackContext): Promise<Resp
     if ((!fields(body, ["stream"]) && !(fields(body, ["stream", "pending"]) && hash(body.pending)))
         || !isStream(body.stream)) fail(400, "invalid grant");
     const { stream, pending } = body;
-    const response = await ctx.transaction(true, async tx => {
+    const response = await ctx.transaction(true, async (tx, admit) => {
       if (pending) {
-        const [abandoned] = await tx`SELECT 1 FROM share_grants
-          WHERE user_id = ${user} AND stream = ${stream} AND pending = ${pending}`;
+        // Only an unactivated reservation can be discarded. Activation clears
+        // pending under the same owner lock, including on a lost response.
+        // Cascade the staged objects, projection and receipts, then retain
+        // the retired address and token hash so late retries stay closed.
+        const [abandoned] = await tx`DELETE FROM pack_streams p USING share_grants g
+          WHERE p.user_id=${user} AND p.stream=${stream} AND p.shared AND NOT p.shared_closed
+            AND g.user_id=p.user_id AND g.stream=p.stream AND g.pending=${pending}
+          RETURNING p.bytes, p.share_generation, p.shared_snapshot, g.token_hash, g.role`;
         if (!abandoned) return json({ ok: true });
+        await admit(-Number(abandoned.bytes), stream);
+        await tx`INSERT INTO pack_streams (user_id,stream,shared,shared_closed,share_generation,shared_snapshot)
+          VALUES (${user},${stream},true,true,${abandoned.share_generation},${abandoned.shared_snapshot})`;
+        await tx`INSERT INTO share_grants (user_id,stream,role,token_hash,pending)
+          VALUES (${user},${stream},${abandoned.role},${abandoned.token_hash},${pending})`;
+        return json({ ok: true });
       }
       await close(tx, user, stream);
       return json({ ok: true });

@@ -38,6 +38,12 @@ test("the library serves its prerendered shell, with a fallback for generic buil
     writeFileSync(join(dir, "docs/setup.html"), "setup");
     expect(await (await get("/docs/setup")).text()).toBe("setup");
     expect((await get("/docs/missing")).status).toBe(404);
+    mkdirSync(join(dir, "blog"));
+    writeFileSync(join(dir, "blog.html"), "blog");
+    writeFileSync(join(dir, "blog/early-edits.html"), "post");
+    expect(await (await get("/blog")).text()).toBe("blog");
+    expect(await (await get("/blog/early-edits/")).text()).toBe("post");
+    expect((await get("/blog/missing")).status).toBe(404);
   } finally {
     await server.stop();
     rmSync(dir, { recursive: true, force: true });

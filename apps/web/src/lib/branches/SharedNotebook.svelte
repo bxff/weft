@@ -263,13 +263,13 @@
             </div>
         </div>
     {/if}
-    <header class="wf-notebook-header" aria-label="Shared branch" inert={blocked}>
+    <header class="wf-notebook-header" aria-label="Shared notebook" inert={blocked}>
         <span bind:this={menuTarget} class="wf-header-menu"></span>
         <span class="flex shrink-0 items-center gap-1.5 px-2 text-xs">
             {#if viewer}<Eye size={15} />View only{:else}<Pencil size={15} />Can edit{/if}
         </span>
         {#if canvas}
-            <NotebookHeader {pages} {names} {index} title="Shared branch" busy={busy || !ready || blocked}
+            <NotebookHeader {pages} {names} {index} title={viewer ? 'Shared notebook' : 'Shared branch'} busy={busy || !ready || blocked}
                 notebook={false} {jump} />
             <button class="wf-editor-icon" disabled={busy || !ready || blocked} aria-label="Sync" onclick={() => schedule(0)}>
                 <Cloud size={17} />

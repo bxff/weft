@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="239" viewBox="0 0 480 239"
+     role="img" aria-labelledby="revise-title" aria-describedby="revise-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="revise-title">Copying notes onto a revised PDF</title>
+  <desc id="revise-desc">An inserted page shifts the original page 2 to page 3. Choosing that match copies the handwritten circle and mark to the same positions on page 3. The original still has both marks.</desc>
+  <defs>
+    <rect id="revise-page" width="60" height="86" stroke="var(--gray-6, #657285)" fill="none"/>
+    <g id="revise-first" fill="none" stroke="var(--gray-8, #526073)">
+      <use href="#revise-page"/>
+      <path d="M10 13H36M10 24H50M10 31H50M10 38H41M10 50H50"/>
+    </g>
+    <g id="revise-notes" fill="none">
+      <rect width="60" height="86" stroke="var(--blue, #275dcc)"/>
+      <path d="M10 13H50M10 20H45M10 33H33M10 45H50M10 52H40" stroke="var(--gray-8, #526073)"/>
+      <path d="M32 27C17 23 2 28 6 35C9 42 32 41 36 36Q40 30 30 27M42 32l4 4 9-12" stroke="var(--blue, #275dcc)" stroke-width="1.7"/>
+    </g>
+    <g id="revise-last" fill="none" stroke="var(--gray-8, #526073)">
+      <use href="#revise-page"/>
+      <path d="M10 13H43M10 27L17 31L27 19L37 24L50 16M10 42H50M10 49H34"/>
+    </g>
+  </defs>
+
+  <text x="4" y="55" text-anchor="start">Original</text>
+  <g transform="translate(126 6)">
+    <use href="#revise-first"/>
+    <use href="#revise-notes" x="96"/>
+    <use href="#revise-last" x="192"/>
+    <text x="30" y="76">1</text>
+    <text x="126" y="76" fill="var(--blue, #275dcc)">2</text>
+    <text x="222" y="76">3</text>
+  </g>
+  <path d="M252 98V119H348V141m-5 -6 5 6 5-6" fill="none" stroke="var(--blue, #275dcc)"/>
+  <text x="4" y="196" text-anchor="start">Revised</text>
+  <g transform="translate(126 147)">
+    <use href="#revise-first"/>
+    <rect x="96" width="60" height="86" fill="none" stroke="var(--gray-6, #657285)" stroke-dasharray="4 3"/>
+    <path d="M115 31H137M126 20V42" stroke="var(--gray-8, #526073)"/>
+    <use href="#revise-notes" x="192"/>
+    <use href="#revise-last" x="288"/>
+    <text x="30" y="76">1</text>
+    <text x="126" y="76">2</text>
+    <text x="222" y="76" fill="var(--blue, #275dcc)">3</text>
+    <text x="318" y="76">4</text>
+  </g>
+</svg>

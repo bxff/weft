@@ -3,8 +3,16 @@ export type { ReplayProgress }
 
 // A fallback can replay the same local prefix. Main, catalogue and private
 // branches count separately. Share this observer only until the first paint.
-export async function openNotebookWithDeadline<T>(stop: AbortController, signal: AbortSignal,
-    load: (progress: () => void, replay: ReplayProgress) => Promise<T>) {
+type Open<T> = (progress: () => void, replay: ReplayProgress) => Promise<T>
+export function openNotebookWithDeadline<T>(stop: AbortController, signal: AbortSignal, load: Open<T>) {
+    return openWithReplay(stop, signal, load, 120_000)
+}
+
+export function openLibraryWithDeadline<T>(stop: AbortController, signal: AbortSignal, load: Open<T>) {
+    return openWithReplay(stop, signal, load, Infinity)
+}
+
+async function openWithReplay<T>(stop: AbortController, signal: AbortSignal, load: Open<T>, maximum: number) {
     const replay: ReplayProgress = {}
     try {
         return await openWithDeadline(stop, signal, progress => {
@@ -21,18 +29,20 @@ export async function openNotebookWithDeadline<T>(stop: AbortController, signal:
                 counts.set(stream, count)
                 progress()
             }
+            if (maximum === Infinity) replay.transferred = progress
             return load(progress, replay)
-        }, 120_000)
+        }, maximum)
     } finally {
         delete replay.verified
         delete replay.object
+        delete replay.transferred
     }
 }
 
 // IndexedDB opens and dynamic module loads can outlive a cancelled request.
 // Release the UI even if a dependency cannot be interrupted. The caller
 // keeps the successful journal alive and fences any late result by signal.
-export async function openWithDeadline<T>(stop: AbortController, signal: AbortSignal,
+async function openWithDeadline<T>(stop: AbortController, signal: AbortSignal,
     load: (progress: () => void) => Promise<T>, maximum = Infinity) {
     signal.throwIfAborted()
     const start = performance.now()

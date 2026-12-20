@@ -442,7 +442,7 @@ test('one local API key keeps saved child pins and checks authorization on every
     }
 })
 
-test('a tablet cover needs only the directory and caches only ciphertext', async () => {
+test('browser covers ignore old tablet packets, never renew or populate a notebook, and persist only ciphertext', async () => {
     await using db = await testDatabase()
     const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
     const url = 'http://127.0.0.1:' + relay.port
@@ -463,39 +463,174 @@ test('a tablet cover needs only the directory and caches only ciphertext', async
             'x-weft-generation': '0', 'x-weft-directory': root.library + '/' + (await inventory(db.sql, 'u',root.library)).tag,
         } })).status).toBe(204)
         const disk = new MemoryStorage()
+        const legacy = 'covers/' + endpoint + '/cover'
+        await disk.set(legacy, packet)
+        await disk.set('covers/', encode(JSON.stringify([[legacy, packet.length]])))
         const peer = await Library.recover(owner.keyFile, url, auth, disk)
-        expect((await peer.cover(doc))?.image).toEqual(image)
-        expect((await peer.cover(doc, 'local'))?.image).toEqual(image)
-        const mock = interceptFetch(url => url === endpoint + '/cover'
-            ? interruptedResponse({ etag: '"' + 'ab'.repeat(32) + '"' }) : undefined)
+        const signal = new AbortController().signal
+        const target = (await peer.cover(doc, signal))!
+        expect(target.cached).toBeUndefined()
+        expect(target.local).toBe(false)
+        const seen: string[] = []
+        const monitor = interceptFetch(url => { seen.push(url); return undefined })
         try {
-            await expect(peer.cover(doc, 'online')).rejects.toThrow('Connection interrupted')
-            expect((await peer.cover(doc, 'prefer-online'))?.image).toEqual(image)
+            const result = await target.draw('online', async ({ doc: page, source }, read) => {
+                expect(page.readOnly).toBe(true)
+                expect(source).toBeUndefined()
+                await expect(read('../other.png')).rejects.toThrow('Invalid preview image')
+                await expect(read('pdf')).rejects.toThrow('Invalid preview image')
+                return image
+            })
+            expect(result?.image).toEqual(image)
+            expect((await peer.cover(doc, signal))?.cached).toEqual(result!)
+            expect(seen.some(url => url.endsWith('/read'))).toBe(true)
+            expect(seen.some(url => /\/(?:cover|window|append|commit)$/.test(url))).toBe(false)
+        } finally { monitor.mockRestore() }
+        let attempts = 0
+        const throttled = interceptFetch(() => {
+            attempts++
+            return new Response(null, { status: 429, headers: { 'retry-after': '1' } })
+        })
+        try {
+            await expect(target.draw('online', async () => undefined)).rejects.toMatchObject({ status: 429 })
+            expect(attempts).toBe(1)
+        } finally { throttled.mockRestore() }
+        const mock = interceptFetch(url => url === endpoint + '/read' ? interruptedResponse() : undefined)
+        try {
+            await expect(target.draw('online', async () => undefined)).rejects.toThrow()
+            expect((await peer.cover(doc, signal))?.cached?.image).toEqual(image)
         } finally { mock.mockRestore() }
-        expect(await disk.get('covers/' + endpoint + '/cover')).toEqual(packet)
-        expect(await disk.keys(endpoint)).toHaveLength(0)
+        expect(await disk.get(legacy)).toEqual(packet)
+        const keys = await disk.keys('covers/page-1/')
+        expect(keys).toHaveLength(1)
+        expect(keys[0]).not.toContain(doc)
+        expect(keys[0]).not.toContain(library)
+        expect(Buffer.from((await disk.get(keys[0]!))!).includes(Buffer.from(image))).toBe(false)
+        expect(await disk.keys('v3/' + library + '/')).toHaveLength(0)
+        expect(await disk.keys('visited/')).toHaveLength(0)
+        expect(await disk.keys('activity/')).toHaveLength(0)
+        expect((await disk.keys('')).filter(k => k.endsWith('/view'))).toHaveLength(0)
+        // Only a cold over-budget card uses the read-only fallback. The
+        // account already had a tablet cover before the browser upgrade.
+        const spare = new MemoryStorage()
+        const cold = await Library.recover(owner.keyFile, url, auth, spare)
+        try {
+            const first = (await cold.cover(doc, signal))!
+            const requests: string[] = []
+            const watch = interceptFetch(url => { requests.push(url); return undefined })
+            try {
+                const fallback = await first.fallback()
+                expect(fallback?.image).toEqual(image)
+                expect((await cold.cover(doc, signal))?.cached).toEqual(fallback!)
+                expect(requests).toEqual([endpoint + '/inventory', endpoint + '/cover'])
+            } finally { watch.mockRestore() }
+            const damaged = interceptFetch(url => url === endpoint + '/cover' ? new Response('damaged', {
+                headers: { etag: '"' + Vault.id(packet) + '"', 'x-base-revision': tip },
+            }) : undefined)
+            try {
+                const ignored = await (await cold.cover(doc, signal))!.fallback()
+                expect(ignored).toEqual({ tag: tip, image: undefined })
+            } finally { damaged.mockRestore() }
+            const next = await owner.open(doc)
+            try {
+                const [page] = await next.book.pages(next.tip)
+                await next.book.updateText(next.tip, page!, 'New version')
+            } finally { next.book.close() }
+            const changed = await (await cold.cover(doc, signal))!.fallback()
+            expect(changed?.tag).not.toBe(tip)
+            expect(changed?.image).toBeUndefined()
+            expect((await cold.cover(doc, signal))?.cached).toEqual(changed!)
+            expect(await spare.keys('v3/' + library + '/')).toHaveLength(0)
+            expect(await spare.keys('visited/')).toHaveLength(0)
+        } finally { cold.close() }
+        // The same book ID can stop being eligible while a render is pending.
+        const stale = (await peer.cover(doc, signal))!
         await peer.setSync(doc, false)
-        expect(await peer.cover(doc, 'local')).toBeUndefined()
+        expect(await peer.cover(doc, signal)).toBeUndefined()
+        expect(await stale.draw('online', async () => image)).toBeUndefined()
         peer.close()
     } finally { owner.close(); await relay.stop() }
+})
+
+test('an offline edit, concurrent replacement, aborted tab and closed library fence late preview work', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const token = (await relay.store.mintApiKey('u', 'test')).key
+    const disk = new MemoryStorage()
+    const library = await Library.create(url, async () => token, disk)
+    const image = await Bun.file('fixtures/test-photo.png').bytes()
+    const signal = new AbortController().signal
+    try {
+        const doc = await library.createItem('notebook', 'Preview')
+        const { book, tip } = await library.open(doc)
+        const [page] = await book.pages(tip)
+        const load = async () => (await library.cover(doc, signal))!
+        try {
+            const first = await load(), second = await load()
+            expect(first.local).toBe(true)
+            await first.draw('local', async () => image)
+            // Both tasks started against an absent slot. The second response
+            // may neither replace the first nor return its late blank result.
+            expect((await second.draw('local', async () => undefined))?.image).toEqual(image)
+            expect((await load()).cached?.image).toEqual(image)
+
+            const interrupted = await load()
+            const old = await interrupted.draw('local', async () => {
+                await book.saveText(tip, page!, 'Pending browser text')
+                return image
+            })
+            expect(old).toBeUndefined()
+            const fresh = await load()
+            expect(fresh.cached).toBeUndefined()
+            const calls: string[] = []
+            const trap = interceptFetch(url => { calls.push(url); return new Response(null, { status: 500 }) })
+            try {
+                expect(await fresh.draw('online', async () => image)).toBeUndefined()
+                expect(await fresh.fallback()).toBeUndefined()
+                const local = await fresh.draw('local', async ({ doc: data }) => {
+                    expect(data.rootTextBlock?.text).toBeDefined()
+                    return undefined
+                })
+                expect(local?.tag).toMatch(/^[0-9a-f]{64}$/)
+                expect((await load()).cached).toEqual(local!)
+                expect(calls).toEqual([])
+            } finally { trap.mockRestore() }
+            const stop = new AbortController()
+            const card = (await library.cover(doc, stop.signal))!
+            await expect(card.draw('local', async () => { stop.abort(); return image })).rejects.toThrow()
+            expect((await load()).cached?.image).toBeUndefined()
+            const paths = await disk.keys('covers/page-1/')
+            const before = await disk.get(paths[0]!)
+            const closing = await load()
+            await expect(closing.draw('local', async () => { library.close(); return image })).rejects.toThrow()
+            expect(await disk.get(paths[0]!)).toEqual(before)
+        } finally { book.close() }
+    } finally { library.close(); await relay.stop() }
 })
 
 test('a foreground visit renews Free once, even if the tab closed offline', async () => {
     await using db = await testDatabase()
     const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
-    let opens = 0, requests = 0
+    let opens = 0, requests = 0, recalls = 0
+    let held: string | undefined, lastVisit: number | undefined
     let windowOffline = false, full = false
     const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
         requests++
         const url = new URL(req.url)
         if (url.pathname.endsWith('/window')) {
             if (windowOffline) return new Response(null, { status: 502 })
-            const { open } = await req.json() as { open?: [string, string, string] }
+            const { open, openedAt, request } = await req.json() as {
+                open?: [string, string, string], openedAt?: number, request?: string
+            }
             if (open) {
                 if ((await inventory(db.sql, 'u', open[0])).tag !== open[2]) return new Response(null, { status: 409 })
                 opens++
+                lastVisit = openedAt
             }
-            return Response.json({ status: [], free: true, limit: 1024 ** 3, paused: full, capacity: false })
+            if (request) recalls++
+            const status = held ? [[held, request ? 'requested' : 'tablet']] : []
+            return Response.json({ status, free: true, limit: 1024 ** 3, paused: full, capacity: false })
         }
         if (full && (req.method === 'PUT' || url.pathname.endsWith('/commit') || url.pathname.endsWith('/append')))
             return Response.json({ reason: 'quota' }, { status: 507 })
@@ -506,7 +641,8 @@ test('a foreground visit renews Free once, even if the tab closed offline', asyn
     } })
     const url = 'http://127.0.0.1:' + proxy.port
     const key = (await relay.store.mintApiKey('u', 'test')).key, token = async () => key
-    const owner = await Library.create(url, token, new MemoryStorage())
+    const disk = new MemoryStorage()
+    const owner = await Library.create(url, token, disk)
     try {
         const doc = await owner.createItem('notebook', 'Notes')
         const peer = await Library.recover(owner.keyFile, url, token, new MemoryStorage())
@@ -551,9 +687,25 @@ test('a foreground visit renews Free once, even if the tab closed offline', asyn
         const signal = new AbortController().signal
         await owner.resumeEdits(signal)
         expect(opens).toBe(2)
+        const viewed = await disk.get(url + '/api/encrypted/' + cached.library + '/view')
+        expect(lastVisit).toBe(Number(new TextDecoder().decode(viewed!)))
         const done = requests
         await owner.resumeEdits(signal)
         expect(requests).toBe(done)
+
+        // A late visit from another tab cannot request a held file or
+        // restart its window when a tablet subsequently brings it back.
+        const prior = await owner.open(doc, 'local')
+        await owner.markOpened(doc, prior.book, true)
+        prior.book.close()
+        held = prior.library
+        expect(await owner.resumeEdits(signal)).toBe(0)
+        expect(recalls).toBe(0)
+        expect(await disk.keys('visited/')).toHaveLength(0)
+        held = undefined
+        await owner.refresh()
+        await owner.resumeEdits(signal)
+        expect(opens).toBe(2)
 
         // A queued offline edit can require an earlier visit to release
         // space. Neither a background save nor its retries count as an open.
@@ -579,6 +731,18 @@ test('a foreground visit renews Free once, even if the tab closed offline', asyn
         full = false
         expect(await owner.resumeEdits(signal)).toBe(0)
         expect(opens).toBe(3)
+
+        const writing = await owner.open(doc)
+        await writing.book.saveText(writing.book.editorTip(), page, 'kept through recall')
+        writing.book.close()
+        held = writing.library
+        expect(await owner.resumeEdits(signal)).toBe(1)
+        expect(recalls).toBe(1)
+        held = undefined
+        expect(await owner.resumeEdits(signal)).toBe(0)
+        const restored = await peer.open(doc)
+        expect(await restored.book.text(restored.tip, page)).toBe('kept through recall')
+        restored.book.close()
         peer.close()
     } finally { owner.close(); await relay.stop(); proxy.stop() }
 })

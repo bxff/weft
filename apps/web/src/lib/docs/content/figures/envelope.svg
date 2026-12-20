@@ -1,21 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="111" viewBox="0 0 480 111" role="img" aria-labelledby="envelope-title" aria-describedby="envelope-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-<title id="envelope-title">Inside one save</title>
-<desc id="envelope-desc">The relay uses the stream, writer, sequence and key generation to route a save. The signed evidence binds this identity to a commitment. Edit time and the underlying edits are encrypted separately.</desc>
-<text x="4" y="25" fill="#252c33" text-anchor="start">Relay</text>
-<text x="4" y="90" fill="#252c33" text-anchor="start">Sealed</text>
-<rect x="105" y="4" width="105" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="157.5" y="27" fill="#252c33" text-anchor="middle">Stream</text>
-<rect x="214" y="4" width="95" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="261.5" y="27" fill="#252c33" text-anchor="middle">Writer</text>
-<rect x="313" y="4" width="60" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="343" y="27" fill="#252c33" text-anchor="middle">Seq</text>
-<rect x="377" y="4" width="96" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="425" y="27" fill="#252c33" text-anchor="middle">Key gen</text>
-<rect x="105" y="65" width="164" height="37" rx="3" fill="none" stroke="#566270"/>
-<g transform="translate(127 84)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#252c33" fill="none"/></g>
-<text x="198" y="90" fill="#252c33" text-anchor="middle">Header</text>
-<rect x="273" y="65" width="200" height="37" rx="3" fill="none" stroke="#566270"/>
-<g transform="translate(302 84)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#252c33" fill="none"/></g>
-<text x="383" y="90" fill="#252c33" text-anchor="middle">Edits</text>
-<path d="M105 44v6h368v-6M289 50V60" stroke="#b6bfc7" fill="none"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="110" viewBox="0 0 480 110"
+     role="img" aria-labelledby="envelope-title" aria-describedby="envelope-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="envelope-title">Inside one save</title>
+  <desc id="envelope-desc">The relay routes a save by its stream, writer, sequence number and key generation. The writer signs its identity and fingerprint. The header containing the edit time and the body containing the edits are encrypted separately.</desc>
+  <defs>
+    <path id="envelope-lock" d="M-4 -2V-6a4 4 0 0 1 8 0v4M-6 -2H6V8H-6ZM0 2v3" fill="none" stroke="currentColor"/>
+  </defs>
+  <text x="4" y="32" text-anchor="start">Routing</text>
+  <rect x="102" y="6" width="373" height="40" stroke="var(--gray-6, #657285)" fill="none"/>
+  <path d="M204 6V46M306 6V46M367 6V46" stroke="var(--gray-6, #657285)"/>
+  <text x="153" y="32">Stream</text>
+  <text x="255" y="32">Writer</text>
+  <text x="336.5" y="32">Seq</text>
+  <text x="421" y="32">Key gen</text>
+
+  <text x="4" y="90" text-anchor="start">Sealed</text>
+  <g color="var(--blue, #275dcc)">
+    <rect x="102" y="64" width="159" height="40" stroke="currentColor" fill-opacity=".06"/>
+    <rect x="272" y="64" width="203" height="40" stroke="currentColor" fill-opacity=".06"/>
+    <use href="#envelope-lock" x="140" y="84"/>
+    <text x="199" y="90">Header</text>
+    <use href="#envelope-lock" x="334" y="84"/>
+    <text x="389" y="90">Edits</text>
+  </g>
 </svg>

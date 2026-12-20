@@ -15,7 +15,7 @@ export WEFT_RMSYNCD="$PWD/device/target/release/rmsyncd"
 bun --no-env-file test --timeout 180000 device/revisions/*.test.ts
 ```
 
-To run a server, follow the [hosting guide](../../apps/web/src/lib/docs/content/self-hosting.md). For an existing encrypted SQLite relay, use the [cutover and restore instructions](../../docs/relay-recovery.md).
+To run a server, follow the [hosting guide](../../apps/web/src/lib/docs/content/self-hosting.md). See [backups and recovery](../../docs/relay-recovery.md) for server maintenance.
 
 ### Install on a test tablet
 
@@ -76,10 +76,10 @@ A notebook appears on another device after its first complete save. Later edits 
 
 Before downloading an export, choose **Settings → Advanced recovery → Save recovery key**. The file records the directory, notebook and draft revisions this client verified. A returning client checks the history it already has. A new client signing in with a password alone can accept a consistent older backup. Keep the matching key file separately for each export.
 
-A sign-in recovery code only works with the relay. On macOS or Linux, set `WEFT_RELAY` to the relay address in your key file. Run this once per library key.
+A sign-in recovery code only works with the relay. On macOS or Linux, set `WEFT_RELAY` to the exact relay address in your key file. This example uses hosted Weft. For self-hosting, substitute your relay’s HTTPS origin. Replace both example paths with your own files and run once per library key.
 
 ```sh
-export WEFT_RELAY=https://your-relay.example
+export WEFT_RELAY=https://api.weft.page
 export WEFT_KEY_FILE=/path/to/library.weft-key
 export WEFT_CACHE="$(mktemp -d)"
 cargo run --manifest-path device/Cargo.toml -p weft-revisions --example bridge -- --recover-export /path/to/weft.tar
@@ -99,9 +99,11 @@ You get the last complete save on each live branch at export time. The key can v
 
 In **Settings → Devices and API keys**, name your integration, choose **Create API key**, then **Save as file**. The key lets your app read and edit the library. The SDK uses the decryption key locally and sends only the authorization token to the relay.
 
+Use the relay that issued this key. For self-hosting, replace the hosted address below with your relay’s HTTPS origin. Set the file path to your download.
+
 ```sh
-export WEFT_RELAY=https://your-relay.example
-export WEFT_API_KEY_FILE=/path/to/weft-api-key
+export WEFT_RELAY=https://api.weft.page
+export WEFT_API_KEY_FILE="$HOME/Downloads/weft-api-key"
 chmod 600 "$WEFT_API_KEY_FILE"
 ```
 
@@ -112,6 +114,8 @@ The bridge and HTTP adapter also accept the key from a secret manager through `W
 The [HTTP guide](../../apps/web/src/lib/docs/content/api.md) shows how to list notebooks, edit text and restore a page with curl or Python. Run the adapter on the same computer as your script.
 
 ### Rust
+
+The [Rust SDK guide](https://weft.page/docs/rust) has a method reference and runnable examples for listing notebooks, reading native pages, inspecting changes and naming a page.
 
 On macOS or Linux, use the bridge with your API key. The first command after setup lists notebook and folder names. Set `DOC_ID` to a notebook’s `document` value for the second command.
 

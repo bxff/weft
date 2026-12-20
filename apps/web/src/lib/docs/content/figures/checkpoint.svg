@@ -1,19 +1,36 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="155" viewBox="0 0 480 155" role="img" aria-labelledby="checkpoint-title" aria-describedby="checkpoint-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-<title id="checkpoint-title">A checkpoint and its coverage</title>
-<desc id="checkpoint-desc">An unlocked device folds the selected edit history into a page, then encrypts the page, overlay and merge state with the exact ranges represented.</desc>
-<g transform="translate(0 6)">
-<rect x="4" y="15" width="152" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="80" y="38" fill="#252c33" text-anchor="middle">Tablet 1–7</text>
-<rect x="4" y="93" width="152" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="80" y="116" fill="#252c33" text-anchor="middle">Browser 1–6</text>
-<path d="M156 32H169C189 32 185 71 201 71M156 110H169C189 110 185 71 201 71" stroke="#566270" fill="none"/>
-<path d="M201 71H233m-6 -5L233 71l-6 5" stroke="#566270" fill="none"/>
-</g>
-<rect x="244" y="4" width="231" height="147" rx="3" fill="none" stroke="#b6bfc7"/>
-<g transform="translate(271 25)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#1858d3" fill="none"/></g>
-<text x="367" y="31" fill="#1858d3" text-anchor="middle">Checkpoint</text>
-<path d="M244 45H475" stroke="#b6bfc7" fill="none"/>
-<text x="359" y="72" fill="#252c33" text-anchor="middle">Page + overlay</text>
-<text x="359" y="104" fill="#252c33" text-anchor="middle">Moves + erases</text>
-<text x="359" y="136" fill="#252c33" text-anchor="middle">Save ranges</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="203" viewBox="0 0 480 203"
+     role="img" aria-labelledby="checkpoint-title" aria-describedby="checkpoint-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="checkpoint-title">A checkpoint and its coverage</title>
+  <desc id="checkpoint-desc">The browser has tablet saves 1 through 7 and browser saves 1 through 6. It encrypts the page, overlay, merge state, history index and those exact ranges into a checkpoint. Tablet save 8 is outside this checkpoint.</desc>
+  <defs>
+    <path id="checkpoint-lock" d="M-4 -2V-6a4 4 0 0 1 8 0v4M-6 -2H6V8H-6ZM0 2v3" fill="none" stroke="currentColor"/>
+    <g id="checkpoint-six" stroke="var(--gray-6, #657285)" fill="none">
+      <rect width="138" height="30"/>
+      <path d="M23 0V30M46 0V30M69 0V30M92 0V30M115 0V30"/>
+    </g>
+  </defs>
+  <g transform="translate(6 54)">
+    <text x="0" y="-13" text-anchor="start">Tablet 1–7</text>
+    <use href="#checkpoint-six"/>
+    <path d="M138 0H161V30H138" stroke="var(--gray-6, #657285)" fill="none"/>
+  </g>
+  <g transform="translate(6 144)">
+    <text x="0" y="-13" text-anchor="start">Browser 1–6</text>
+    <use href="#checkpoint-six"/>
+  </g>
+  <path d="M174 69H196V159H151M196 114H230m-6 -5 6 5-6 5" fill="none" stroke="var(--gray-8, #526073)"/>
+  <g transform="translate(238 5)">
+    <rect width="236" height="193" fill="none" stroke="var(--gray-6, #657285)"/>
+    <path d="M0 43H236M0 148H236" stroke="var(--gray-6, #657285)"/>
+    <g color="var(--blue, #275dcc)">
+      <use href="#checkpoint-lock" x="43" y="22"/>
+      <text x="134" y="28">Checkpoint</text>
+      <text x="118" y="177">T1–7 + B1–6</text>
+    </g>
+    <text x="118" y="68">Page + overlay</text>
+    <text x="118" y="102">Moves + erases</text>
+    <text x="118" y="136">History index</text>
+  </g>
 </svg>

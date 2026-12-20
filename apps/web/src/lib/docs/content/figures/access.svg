@@ -1,14 +1,37 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="98" viewBox="0 0 480 98" role="img" aria-labelledby="access-title" aria-describedby="access-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-<title id="access-title">Public link permissions</title>
-<desc id="access-desc">An owner publishes the shared copy to a stream with its own key. A view link reads that stream. An edit link also allows writing to it.</desc>
-<text x="4" y="54" fill="#252c33" text-anchor="start">Owner</text>
-<path d="M71 48H173m-6 -5L173 48l-6 5" stroke="#566270" fill="none"/>
-<g transform="translate(198 48)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#1858d3" fill="none"/></g>
-<text x="216" y="54" fill="#1858d3" text-anchor="start">Link</text>
-<path d="M268 48H303Q321 48 321 33Q321 20 337 20M303 48Q321 48 321 63Q321 76 337 76" stroke="#566270" fill="none"/>
-<path d="M337 20H380m-6 -5L380 20l-6 5" stroke="#566270" fill="none"/>
-<path d="M337 76H380m-6 -5L380 76l-6 5" stroke="#566270" fill="none"/>
-<path d="M348 71l-6 5l6 5" stroke="#566270" fill="none"/>
-<text x="404" y="26" fill="#252c33" text-anchor="start">View</text>
-<text x="404" y="82" fill="#252c33" text-anchor="start">Edit</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="255" viewBox="0 0 480 255"
+     role="img" aria-labelledby="access-title" aria-describedby="access-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="access-title">Public link permissions</title>
+  <desc id="access-desc">In this example the owner shares Main. A new view link opens a fixed preview. An edit link exchanges changes with an isolated branch. The owner can update the branch from Main and must review and merge to bring guest changes back to Main. Each link has its own key.</desc>
+  <defs>
+    <path id="access-lock" d="M-4 -2V-6a4 4 0 0 1 8 0v4M-6 -2H6V8H-6ZM0 2v3" fill="none" stroke="currentColor"/>
+  </defs>
+  <g fill="none" stroke="var(--gray-6, #657285)">
+    <rect x="4" y="6" width="202" height="76"/>
+    <rect x="4" y="173" width="202" height="76"/>
+    <rect x="275" y="6" width="201" height="76"/>
+    <rect x="275" y="173" width="201" height="76"/>
+    <path d="M275 44H476M275 211H476"/>
+  </g>
+  <text x="105" y="50">Main</text>
+  <text x="105" y="217">Edit branch</text>
+  <g fill="none" stroke="var(--gray-8, #526073)">
+    <path d="M49 89V112M49 144V166m-5 -6 5 6 5-6"/>
+    <path d="M159 166V159M159 98V89m-5 6 5-6 5 6"/>
+  </g>
+  <g fill="var(--gray-8, #526073)">
+    <text x="49" y="134">Update</text>
+    <text x="159" y="116">Review</text>
+    <text x="159" y="150">then merge</text>
+  </g>
+  <g color="var(--blue, #275dcc)">
+    <path d="M213 44H268m-6 -5 6 5-6 5M213 202H268m-6 -5 6 5-6 5M268 220H213m6 -5-6 5 6 5" stroke="currentColor" fill="none"/>
+    <use href="#access-lock" x="311" y="25"/>
+    <text x="392" y="31">View link</text>
+    <use href="#access-lock" x="311" y="192"/>
+    <text x="392" y="198">Edit link</text>
+  </g>
+  <text x="375.5" y="69">Frozen preview</text>
+  <text x="375.5" y="236">Guest edits</text>
 </svg>

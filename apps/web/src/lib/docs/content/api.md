@@ -3,24 +3,30 @@ title: API
 description: Read notebooks, edit text and restore pages from a local script.
 ---
 
-Your script talks to a local HTTP adapter. It decrypts notes on your computer and sends the relay an authorization token and encrypted changes. The adapter and browser use the same Rust SDK (`weft-revisions`) as the tablet, compiled to WebAssembly.
+Your script can list notebooks, edit text and restore a page over HTTP. Run the adapter on the same computer as the script. It opens notes locally and sends the relay an authorization token and encrypted changes.
+
+![A script contacts the adapter on 127.0.0.1:8990. The API key stays on the computer.](./figures/api.svg)
+
+The adapter and browser run the tablet’s [Rust SDK](/docs/rust) as WebAssembly. You can close the browser while the adapter runs.
 
 ## Connect
 
 In [Settings → Devices and API keys](/settings#devices), name your app. Choose **Create API key**, then **Save as file**. Anyone with the file can read and edit your library. Revoking it stops future requests. The app keeps any copies it saved. Replace the API key if you change your library key.
 
-Install Bun and Rust. From the repository root, set your relay address and key path, then start the adapter.
+Install Bun and Rust. From the root of a [Weft checkout](https://github.com/bxff/weft), set your relay address and key path, then start the adapter. The example uses hosted Weft. For [self-hosting](/docs/self-hosting), replace the address with your own relay’s HTTPS origin. The SDK checks that the key belongs to that address.
 
 ```sh
-export WEFT_RELAY=https://your-relay.example
-export WEFT_API_KEY_FILE=/path/to/weft-api-key
+export WEFT_RELAY=https://api.weft.page
+export WEFT_API_KEY_FILE="$HOME/Downloads/weft-api-key"
 chmod 600 "$WEFT_API_KEY_FILE"
 bun install --frozen-lockfile
 sh device/revisions/build.sh
 bun device/revisions/examples/http.ts
 ```
 
-Keep the adapter on `127.0.0.1`. In a second terminal, set the same two variables and list your documents. The helper supplies the local authorization header.
+## List notebooks and pages
+
+Keep the adapter on `127.0.0.1`. In a second terminal, open the same checkout and repeat both `export` commands. The helper pipes the local authorization header directly to curl.
 
 ```sh
 DOCS=http://127.0.0.1:8990/api/documents
@@ -30,9 +36,10 @@ weft_header() {
 weft_header | curl -fsS -H @- "$DOCS"
 ```
 
-Set `DOC_ID` to a notebook’s `documents[].id` and list its pages.
+Replace `NOTEBOOK_UUID` with a notebook’s `documents[].id` to list its pages.
 
 ```sh
+DOC_ID=NOTEBOOK_UUID
 weft_header | curl -fsS -H @- "$DOCS/$DOC_ID"
 ```
 
@@ -40,7 +47,7 @@ If a document has an `availability` field, reads return `423`. Request the file 
 
 ## Create or move an item
 
-Send JSON with `Content-Type: application/json` and the same `x-api-key` header.
+Send JSON with `Content-Type: application/json` and the same `x-api-key` header. The adapter accepts request bodies up to 256 KiB.
 
 - `POST /api/documents/new` accepts `{"kind":"notebook","name":"Field notes"}`. Use `"folder"` for a folder. Supply the same lowercase UUID as `id` on every attempt if your script retries.
 - `PATCH /api/documents/{id}` takes the item’s `listingRevision` and any of `name`, `pinned` or `parent`. Use a folder ID for `parent` or `""` for **My files**. On `409`, read the listing again before deciding whether to retry.
@@ -51,13 +58,14 @@ To set the optional page `name`, send `PATCH /api/documents/{id}/pages/{page}/na
 
 ## Edit page text
 
-Set `PAGE_ID` to a `doc.pages[].id` from the notebook response. Export the page URL for Python.
+Choose a test page. Replace `PAGE_UUID` with its `doc.pages[].id` from the notebook response and export the page URL for Python.
 
 ```sh
+PAGE_ID=PAGE_UUID
 export PAGE="$DOCS/$DOC_ID/pages/$PAGE_ID"
 ```
 
-Read the text and its revision. Send back both with your edits.
+This script appends a line to the native text column. It reads the text and its revision, then sends both back with the edit. Handwriting and the text printed in a PDF are separate.
 
 ```python
 import json
@@ -99,6 +107,6 @@ Download the source PDF with `GET /api/documents/{id}/file`.
 
 ## SDK
 
-The [Rust example](https://github.com/bxff/weft/blob/main/device/revisions/README.md#rust) reads changed files by revision. The [Bun example](https://github.com/bxff/weft/blob/main/device/revisions/README.md#bun) opens a notebook with the WebAssembly client. [Named drafts](https://github.com/bxff/weft/blob/main/device/revisions/README.md#named-drafts) let a script save work without changing the live notebook until you merge.
+The [Rust SDK guide](/docs/rust) shows how to read changed files by revision, queue an edit and retry a sync. The [Bun example](https://github.com/bxff/weft/blob/main/device/revisions/README.md#bun) opens a notebook with the WebAssembly client. [Named drafts](https://github.com/bxff/weft/blob/main/device/revisions/README.md#named-drafts) let a script save work without changing the live notebook until you merge.
 
 For standalone native page bytes, use [`@bxff/rm-format`](/docs/tools#npm-packages).

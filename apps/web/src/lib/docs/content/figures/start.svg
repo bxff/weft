@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="213" viewBox="0 0 480 213"
+     role="img" aria-labelledby="start-title" aria-describedby="start-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="start-title">How a notebook reaches your devices</title>
+  <desc id="start-desc">Your browser and tablet each exchange encrypted saves with the Weft relay. Only with paired sync does the tablet also sync a separate copy with reMarkable Cloud.</desc>
+  <defs>
+    <path id="start-ink" d="M0 22C8 20 20 -2 17 4S4 34 23 17S22 24 32 20Q41 10 40 19L53 16" fill="none" stroke="currentColor" stroke-width="1.65"/>
+    <path id="start-exchange" d="M0 0H56m-6 -5 6 5-6 5M56 18H0m6 -5-6 5 6 5" fill="none" stroke="var(--blue, #275dcc)"/>
+  </defs>
+  <text x="64" y="22">Browser</text>
+  <text x="240" y="22">Weft relay</text>
+  <text x="414" y="22">Tablet</text>
+  <g stroke="currentColor" fill="none">
+    <rect x="5" y="48" width="118" height="74"/>
+    <path d="M5 63H123M14 56h4m4 0h4m4 0h4"/>
+    <rect x="379" y="38" width="70" height="94"/>
+    <path d="M386 38V132"/>
+  </g>
+  <use href="#start-ink" x="37" y="79"/>
+  <use href="#start-ink" x="391" y="71"/>
+  <use href="#start-exchange" x="135" y="76"/>
+  <use href="#start-exchange" x="311" y="76"/>
+  <g stroke="var(--blue, #275dcc)" fill="none">
+    <rect x="203" y="48" width="74" height="74"/>
+    <path d="M231 81V73a9 9 0 0 1 18 0v8M226 81H254V103H226ZM240 89v7"/>
+  </g>
+
+  <rect x="5" y="163" width="211" height="44" stroke="var(--gray-6, #657285)" fill="none"/>
+  <text x="110.5" y="191">reMarkable Cloud</text>
+  <g stroke="var(--gray-8, #526073)" fill="none">
+    <path d="M223 185H414V139" stroke-dasharray="4 4"/>
+    <path d="M229 180l-6 5 6 5M409 145l5-6 5 6"/>
+  </g>
+  <text x="307" y="166" fill="var(--gray-8, #526073)">If paired</text>
+</svg>
