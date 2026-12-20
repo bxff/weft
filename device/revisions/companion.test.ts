@@ -1135,6 +1135,83 @@ test('browser import stops on access, transport, quota and cancellation without 
         } finally { source.close() }
     }), 60_000)
 
+test('a stale browser hold cannot block the first verified publication of an empty stream', () =>
+    trial(async ({ db, cloud, sync }) => {
+        const [initial, , listing] = previousDirectory
+        const library = '01'.repeat(16), directory = '03'.repeat(16), key = '04'.repeat(32)
+        const id = Vault.id(initial), revision = Vault.id(listing)
+        const token = (await cloud.store.mintApiKey(user, 'conversion')).key
+        await db.sql`INSERT INTO legacy_ciphertext VALUES
+            (${user},${directory},1,${directory},'new',${revision},${listing}),
+            (${user},${library},1,${library},'new',${id},${initial})`
+        const local = new MemoryStorage()
+        const window = 'availability/' + sync.relay
+        const unrelated = '09'.repeat(16)
+        await local.set(window, encode({ plans: {}, status: { [library]: 'tablet', [unrelated]: 'requested' },
+            holders: { [library]: 'old' } }))
+        const profile = JSON.stringify({ version: 2, library: directory, key, relay: sync.relay, revision })
+        const progress: unknown[] = []
+        const opened = await Library.recover(profile, sync.relay, async () => token, local, undefined, 'online',
+            { generation: 0, convert: true, progress: step => progress.push(step) })
+        try {
+            expect(progress.at(-1)).toMatchObject({ phase: 'complete', checked: 1, total: 1 })
+            expect(JSON.parse(bytes((await local.get(window))!).toString())).toEqual({
+                plans: {}, status: { [unrelated]: 'requested' }, holders: {},
+            })
+            const { book } = await opened.open('00000000-1111-2222-3333-444444444444')
+            try { expect(book.main.confirmed(id)).toBe(true) } finally { book.close() }
+        } finally { opened.close() }
+    }), 60_000)
+
+test('a held child cannot block later imports or earn a receipt before returning', () =>
+    trial(async ({ db, cloud, sync, intercept }) => {
+        const token = (await cloud.store.mintApiKey(user, 'import')).key
+        const auth = async () => token
+        const source = await Library.create(sync.relay, auth, new MemoryStorage())
+        try {
+            for (const name of ['One', 'Two', 'Three']) await source.createItem('notebook', name)
+            const profile = await source.verifiedKeyFile()
+            const local = new MemoryStorage()
+            const opened: string[] = []
+            let blocked = ''
+            intercept(async req => {
+                const url = new URL(req.url)
+                const scope = url.pathname.split('/')[4]!
+                if (scope !== source.id && url.pathname.endsWith('/inventory')) {
+                    opened.push(scope)
+                    if (opened.length === 2 && !blocked) {
+                        blocked = scope
+                        const anchor = JSON.parse(profile).pins.find(([id]: [string]) => id === scope)[1][0]
+                        await db.sql`INSERT INTO sync_window(user_id,library,root,anchor,used,opened,state)
+                            VALUES (${user},${scope},${source.id},${anchor},0,0,'tablet')`
+                    }
+                }
+                return cloud.fetch(req)
+            })
+            const progress: unknown[] = []
+            const recover = () => Library.recover(profile, sync.relay, auth, local, undefined, 'online',
+                { convert: true, progress: step => progress.push(step) })
+            const first = await recover()
+            try {
+                expect(opened).toHaveLength(3)
+                expect(first.list().filter(book => book.availability === 'tablet')).toHaveLength(1)
+                expect(progress.at(-1)).toMatchObject({ phase: 'complete', total: 3, checked: 2, deferred: 1 })
+            } finally { first.close() }
+            opened.length = 0
+            await db.sql`UPDATE sync_window SET state='online' WHERE user_id=${user} AND library=${blocked}`
+            const resumed = await recover()
+            try {
+                expect(opened).toEqual([blocked])
+                expect(resumed.list().every(book => !book.availability)).toBe(true)
+                expect(progress.at(-1)).toMatchObject({ phase: 'complete', total: 3, checked: 3 })
+            } finally { resumed.close() }
+            opened.length = 0
+            const done = await recover()
+            done.close()
+            expect(opened).toEqual([])
+        } finally { source.close() }
+    }), 60_000)
+
 test('a deferred tablet book never receives a browser receipt and old pointers still block a retired reader', () =>
     trial(async ({ cloud, sync, intercept }) => {
         const token = (await cloud.store.mintApiKey(user, 'import')).key

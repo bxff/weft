@@ -10,7 +10,7 @@ type ImportPage = {
     next: string | null
     pending?: { root: string; library: string; anchor: string }[]
 }
-export type ImportProgress = { checked: number; total: number; phase: 'checking' | 'sending' | 'complete' }
+export type ImportProgress = { checked: number; total: number; deferred?: number; phase: 'checking' | 'sending' | 'complete' }
 export type OpenOptions = {
     generation?: number | undefined
     convert?: boolean | undefined
