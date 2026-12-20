@@ -10,7 +10,7 @@ const read = (source: Frozen, key: string) => source.stream.read(source.version,
 const files = (source: Frozen) => source.stream.keys(source.version)
 const hash = (source: Frozen, key: string) => source.stream.fingerprint(source.version, key)
 type Snapshot = Map<string, Uint8Array>
-type Sheet = { id: string; template?: { value: string }; redir?: { value: number } }
+type Sheet = { id: string; template?: { value: unknown }; redir?: { value: number } }
 
 function reject(reason: 'source' | 'ink' | 'edit' | 'image' | 'shape' | 'catalogue'): never {
     throw Object.assign(Error('Cannot share this notebook'), { sharing: reason })
@@ -40,10 +40,12 @@ async function pdfBackground(output: Snapshot, source: Frozen, indexes: number[]
     return used.size
 }
 
-async function templates(source: Frozen, output: Snapshot, names: Set<string>) {
+type ReadTemplates = () => Promise<Uint8Array | undefined>
+
+async function templates(output: Snapshot, names: Set<string>, load?: ReadTemplates) {
     const selected = new Map<string, string>()
-    if (!names.size || !files(source).includes('templates')) return selected
-    const bytes = await read(source, 'templates')
+    if (!names.size || !load) return selected
+    const bytes = await load()
     if (!bytes || bytes.length > 4 << 20) return selected
     const { templateImage } = await import('../../apps/web/src/lib/branches/template-image')
     const filesByName = decode(bytes)
@@ -64,7 +66,7 @@ async function templates(source: Frozen, output: Snapshot, names: Set<string>) {
     return selected
 }
 
-async function catalogue(source: Frozen, output: Snapshot, inspect = false, audience?: Frozen) {
+async function catalogue(source: Frozen, output: Snapshot, inspect = false, audience?: Frozen, load?: ReadTemplates) {
     const bytes = await read(source, 'content')
     if (!bytes) reject('catalogue')
     const ids = document_pages(bytes)
@@ -78,8 +80,13 @@ async function catalogue(source: Frozen, output: Snapshot, inspect = false, audi
     const pdfPages = pdf ? await pdfBackground(output, source, indexes,
         [content.originalPageCount, content.cPages?.original?.value]) : undefined
     if (inspect) return ids
-    const names = ids.map(id => sheets.get(id)?.template?.value ?? 'Blank')
-    const paper = await templates(source, output, new Set(names.filter(name => name !== 'Blank')))
+    // A PDF never draws a notebook template, even if an old catalogue
+    // still names one. Only look up sheets the owner sees on live pages.
+    const names = ids.map(id => {
+        const name = !pdf && sheets.get(id)?.template?.value
+        return typeof name === 'string' && name ? name : 'Blank'
+    })
+    const paper = await templates(output, new Set(names.filter(name => name !== 'Blank')), load)
     const pages = ids.map((id, i) => ({
         id, fileIndex: pdf && indexes[i]! >= 0 ? indexes[i] : undefined,
         template: paper.get(names[i]!) ?? 'Blank',
@@ -143,10 +150,10 @@ async function page(source: Frozen, id: string, output?: Snapshot, sparse = fals
 
 /** Construct only a new visible notebook, never a filtered private history.
  * Read every resource from the same immutable source. */
-export async function publicState(source: Frozen, audience?: Frozen): Promise<Snapshot> {
+export async function publicState(source: Frozen, audience?: Frozen, load?: ReadTemplates): Promise<Snapshot> {
     if (audience && (!audience.stream.connection.shared || audience.stream.connection.guest)) reject('source')
     const output: Snapshot = new Map()
-    for (const id of await catalogue(source, output, false, audience)) {
+    for (const id of await catalogue(source, output, false, audience, load)) {
         const assets = await page(source, id, output, output.has('pdf'))
         for (const name of assets) output.set(id + '/' + name, await image(source, id, name))
         // Retain only tombstones the audience has already seen. A guest's
@@ -196,10 +203,10 @@ export async function validateSharedView(stream: Stream, version: string) {
     if (keys.has('templates') && !unchanged('templates')) {
         const bytes = await read(source, 'templates')
         if (!bytes || bytes.length > 4 << 20) reject('source')
-        const { templateImage } = await import('../../apps/web/src/lib/branches/template-image')
+        const { validTemplateImage } = await import('../../apps/web/src/lib/branches/template-image')
         for (const [name, value] of Object.entries(decode(bytes))) {
             if (!/^Paper [1-9]\d*$/.test(name) || !Array.isArray(value) || value.length !== 3 ||
-                value[0] !== '' || value[1] !== 'png' && value[1] !== 'svg' || !await templateImage(value)) reject('source')
+                value[0] !== '' || !await validTemplateImage(value[1], value[2])) reject('source')
         }
     }
     const pages = new Map<string, Set<string>>()

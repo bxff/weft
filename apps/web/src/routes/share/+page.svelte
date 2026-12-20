@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { syncUpdate } from '../../../../../device/revisions/offline'
     import { onMount } from 'svelte'
     import { goto } from '$app/navigation'
     import { parseInvitation, publicRelay, verifyInvitation, type Invitation } from '$lib/branches/link'
@@ -31,12 +32,13 @@
         session = undefined
     }
 
-    function failed(reason: 'denied' | 'open' | 'invalid', copies?: GuestRecovery) {
+    function failed(reason: 'denied' | 'open' | 'invalid' | 'update', copies?: GuestRecovery) {
         stop()
         if (reason === 'denied' && copies) recovery = copies
-        retry = reason === 'open'
+        retry = reason === 'open' || reason === 'update'
         if (!retry) invitation = undefined
         message = reason === 'denied' ? 'This link no longer gives access. Ask the owner for a new link.'
+            : reason === 'update' ? syncUpdate
             : reason === 'invalid' ? 'This link is incomplete. Open the original link from the owner.'
             : 'Couldn’t open this branch. Check your connection and try again.'
     }
@@ -63,7 +65,7 @@
         } catch (cause) {
             if (active !== current) return
             const status = (cause as { status?: number })?.status
-            failed(status === 401 || status === 403 || status === 404 ? 'denied' : 'open')
+            failed(status === 426 ? 'update' : status === 401 || status === 403 || status === 404 ? 'denied' : 'open')
         } finally { clearTimeout(timeout) }
     }
 

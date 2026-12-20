@@ -7,6 +7,7 @@ import {
 import { LocalLog, notifyBrowser, type Allocation, type Receipt, type Sealed, type Save } from './browser'
 import { MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 import { pause, temporarilyUnavailable } from './offline'
+import { disputedSlot, receiptError } from './stream-proof'
 import type { Guard } from './branches'
 
 type Have = { writer: string; ranges: [number, number][] }
@@ -40,6 +41,10 @@ const byteLength = (s: string) => s.length * 3 / 4 - (s.endsWith('==') ? 2 : s.e
 const missing = (available: Have[], held: Have[]): Have[] => JSON.parse(missing_ranges(string(available), string(held)))
 const stale = () => Object.assign(Error('The selection changed. Review it again.'), { status: 412 })
 export class RelayUnavailable extends Error {}
+export class UpdateRequired extends Error {
+    readonly status = 426
+    constructor() { super('Update Weft to resume syncing.') }
+}
 export class TabletRequired extends Error {
     readonly status = 423
     constructor() { super('This file is on your tablet. Request sync to open it here.') }
@@ -144,6 +149,7 @@ export class Stream {
     private checkpoints = 0
     private sealedSinceCheckpoint = 0
     private lastCheck?: { tag: string; at: number }
+    private inspected?: { tag: string; at: number }
     private mismatch = false
     private needsRefill = false
     private appliedRepair: Uint8Array | null | undefined
@@ -222,6 +228,7 @@ export class Stream {
         const capacity = (status === 503 || status === 507) &&
             (await response.json().catch(() => null))?.reason === 'capacity'
         if (!response.bodyUsed) await response.body?.cancel()
+        if (status === 426) throw new UpdateRequired()
         if (status === 423) throw new TabletRequired()
         if (status === 412) throw stale()
         if (temporarilyUnavailable(response)) throw Object.assign(new RelayUnavailable('Try again when connected'), { status, capacity })
@@ -233,6 +240,7 @@ export class Stream {
     async inventory(signal?: AbortSignal) {
         const response = await this.request(this.path + 'inventory', { signal: signal ?? null })
         const view = await json<Inventory>(response)
+        if (Number.isSafeInteger(view.version) && view.version > 3) throw new UpdateRequired()
         if (view.version !== 3 || !Number.isSafeInteger(view.generation) || view.generation < 0 ||
             !hex.test(view.tag) || !Array.isArray(view.checkpoints) || view.checkpoints.some(id => !hex.test(id)))
             throw Error('Invalid stream inventory')
@@ -397,6 +405,39 @@ export class Stream {
         try { await this.loading } finally { delete this.loading }
     }
 
+    // A tag or a header alone cannot retire a writer. Keep both signed
+    // receipts and verify the second packet outside the working log.
+    private async inspectMismatch(view: Inventory, signal?: AbortSignal) {
+        if (this.inspected?.tag === view.tag && Date.now() - this.inspected.at < 60_000) return
+        this.inspected = { tag: view.tag, at: Date.now() }
+        const matches = (s: Receipt) => this.log.receipt(s.writer, BigInt(s.seq), s.commitment, s.signature)
+        const found = await disputedSlot(view.have, async remaining => {
+            const response = await this.request(this.path + 'read', post({ want: page(remaining), headers: true }, signal))
+            return (await json<{ saves: Receipt[] }>(response)).saves
+        }, matches, async other => {
+            const prior = await this.cache.disputedReceipt(other)
+            return prior && prior.commitment !== other.commitment && matches(prior) ? prior : undefined
+        })
+        if (!found) return
+        const { other, prior } = found
+
+        const want = [{ writer: other.writer, ranges: [[other.seq, other.seq]] }]
+        const { saves } = await json<{ saves: Save[] }>(await this.request(this.path + 'read', post({ want }, signal)))
+        const packet = saves[0]
+        if (saves.length !== 1 || !packet || packet.writer !== other.writer || packet.seq !== other.seq ||
+            packet.commitment !== other.commitment || packet.signature !== other.signature || packet.generation > view.generation) return
+        this.signal.throwIfAborted()
+        const verify = new ClientLog(this.vault)
+        try {
+            const encoded = string(packet)
+            if (!verify.eligible(encoded)) return
+            const objects = await this.objects(packet.objects, undefined, true, signal, false, true)
+            signal?.throwIfAborted()
+            if (!matches(prior) || !withBlobs(objects, b => verify.receive(encoded, b))) return
+            await this.cache.isolate(prior, packet, objects, () => !this.signal.aborted && !signal?.aborted)
+        } finally { verify.free() }
+    }
+
     private async fetchPages(view: Inventory, signal?: AbortSignal, repair?: Uint8Array) {
         for (;;) {
             let durable = this.have
@@ -415,7 +456,15 @@ export class Stream {
                 await this.accept(s, undefined, true, signal, repair)
             }
         }
-        if (this.log.fingerprint(string(view.have)) !== view.tag) throw Error('The relay and local save receipts disagree')
+        if (this.log.fingerprint(string(view.have)) !== view.tag) {
+            try { await this.inspectMismatch(view, signal) }
+            catch (cause) {
+                signal?.throwIfAborted()
+                this.signal.throwIfAborted()
+                throw receiptError(cause)
+            }
+            throw receiptError()
+        }
         this.last = view
     }
 

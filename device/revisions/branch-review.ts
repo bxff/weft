@@ -4,7 +4,7 @@ import type { Conflict, Frozen, PageChange } from './branches'
 
 type Register = { value: unknown }
 type Sheet = { number: number; idx: unknown; template: unknown; redir: unknown }
-type Snapshot = { source: Frozen; sheets: Map<string, Sheet>; files: Map<string, string[]>; paper: unknown[] }
+type Snapshot = { source: Frozen; sheets: Map<string, Sheet>; files: Map<string, string[]>; paper: unknown[]; hiddenRedir: Map<string, unknown> }
 type Triple<T> = [base: T, main: T, branch: T]
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const pageName = (id: string) => 'page-' + id + '/name'
@@ -42,7 +42,11 @@ async function snapshot(source: Frozen, automatic = false): Promise<Snapshot> {
     const paper = [identity(source, 'pdf'), identity(source, 'epub'), content.fileType || 'notebook']
     if (paper[0] || paper[1]) paper.push(content.customZoomCenterX, content.customZoomCenterY,
         content.customZoomPageWidth, content.customZoomPageHeight, content.customZoomScale)
-    return { source, sheets, files, paper }
+    // Keep page clears only the deletion register. The removed row's
+    // PDF mapping can still be the one the reviewer will get.
+    const hiddenRedir = new Map<string, unknown>()
+    for (const [id, page] of entries) if (!sheets.has(id)) hiddenRedir.set(id, page.redir?.value ?? -1)
+    return { source, sheets, files, paper, hiddenRedir }
 }
 
 function equal(a: unknown, b: unknown, depth = 0): boolean {
@@ -151,6 +155,17 @@ async function label(view: Snapshot, id: string) {
     return bytes ? decoder.decode(bytes) : 'Page ' + view.sheets.get(id)!.number
 }
 
+function restoredAnnotations(id: string, base: Snapshot, kept: Snapshot, removed: Snapshot, result?: Snapshot) {
+    const hasMarks = (view: Snapshot) => ['ink', 'overlay'].some(field => identity(view.source, id + '/' + field))
+    if (!hasMarks(kept) && !(result && hasMarks(result))) return false
+    const after = result ?? removed
+    const mapping = after.sheets.get(id)?.redir ?? after.hiddenRedir.get(id) ?? base.sheets.get(id)?.redir
+    // A document-wide PDF choice elsewhere in this review can still
+    // replace the paper even when the automatic result kept this copy.
+    return kept.sheets.get(id)?.redir !== mapping || !equal(kept.paper, after.paper) ||
+        !equal(removed.paper, base.paper) && !equal(removed.paper, kept.paper)
+}
+
 function movedAnnotations(id: string, base: Snapshot, target: Snapshot, incoming: Snapshot) {
     const paper = (view: Snapshot) => [view.paper, view.sheets.get(id)?.redir]
     const marks = (view: Snapshot) => ['ink', 'overlay'].some(field => {
@@ -196,9 +211,12 @@ export async function changes(base: Frozen, main: Frozen, branch: Frozen, action
         pages.push(change)
         if (!a || !b) {
             if (result?.sheets.size === 0 || prior && differs(target, old, id, keys) || result &&
-                divergent(!!prior, !!a, !!b, result.sheets.has(id))) conflicts.push(conflict('content',
-                ['cPages', 'pages', id, 'deleted'], result?.sheets.size === 0 ? 'All pages would be removed' : 'Page removed and edited',
-                a ? 'Keep page' : 'Remove page', b ? 'Keep page' : 'Remove page'))
+                divergent(!!prior, !!a, !!b, result.sheets.has(id))) {
+                conflicts.push(conflict('content', ['cPages', 'pages', id, 'deleted'],
+                    result?.sheets.size === 0 ? 'All pages would be removed' : 'Page removed and edited',
+                    a ? 'Keep page' : 'Remove page', b ? 'Keep page' : 'Remove page'))
+                if (restoredAnnotations(id, old, a ? left : right, a ? right : left, result)) change.differentPaper = true
+            }
             continue
         }
         for (const field of Object.keys(registers) as (keyof typeof registers)[]) {

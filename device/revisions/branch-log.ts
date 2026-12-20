@@ -5,6 +5,7 @@ import { publicState, validateIncoming, validateSharedView } from './public-stat
 
 type Journal = Awaited<ReturnType<BranchLog['preview']>>['journal']
 type Action = 'merge' | 'update'
+export type TemplateSource = () => { revision: string | undefined; read: () => Promise<Uint8Array | undefined> }
 const stale = () => Object.assign(Error('Review the latest changes'), { status: 412 })
 const separate = () => Object.assign(Error('Guest edits need their original page and paper'), { sharing: 'edit', paper: true })
 const snapshot = (stream: Stream, version = stream.version()): Frozen =>
@@ -73,12 +74,12 @@ async function receive(shared: Stream, branch: Stream) {
 export function ownerBranches(main: Stream, catalogue: Stream, current: () => Stream,
     activate: (stream: Stream) => Promise<void>,
     journal: (stream: Stream, version: string, page: string) => Promise<Journal>,
-    open: BranchLog['open']): BranchLog {
+    open: BranchLog['open'], templates?: TemplateSource): BranchLog {
     if (main.connection.guest || main.connection.shared || catalogue.connection.guest ||
         catalogue.connection.shared || main.scope === catalogue.scope) throw Error('Owner access required')
 
     const authors = new WeakMap<BranchPlan, string>()
-    const sent = new WeakMap<Stream, { branch: string; source: string; audience: string }>()
+    const sent = new WeakMap<Stream, { branch: string; source: string; audience: string; templates: string | undefined }>()
     const allowed = new WeakSet([main])
 
     async function preview({ stream, version }: Frozen, page: string) {
@@ -180,9 +181,17 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
                 throw Error('Invalid publication')
             const prior = sent.get(shared)
             const audience = snapshot(shared)
-            if (prior?.branch === branch.scope && prior.source === source.version && prior.audience === audience.version) return
+            const paper = templates?.()
+            const unchanged = prior?.branch === branch.scope && prior.source === source.version && prior.templates === paper?.revision
+            if (unchanged && prior.audience === audience.version) return
             if (branch.log.guest_edits(shared.log, audience.version).length) throw stale()
-            const state = await publicState(source, audience)
+            // A second owner browser may have rendered the same templates
+            // with a different PNG encoder. Do not republish in a loop.
+            if (unchanged && branch.log.current_projection(shared.log)) {
+                prior.audience = audience.version
+                return
+            }
+            const state = await publicState(source, audience, paper?.read)
             const updates = new Map<string, Uint8Array | null>(state)
             for (const key of shared.keys(audience.version)) if (!state.has(key)) updates.set(key, null)
             const batch = (await shared.edits(updates, audience.version))()
@@ -201,9 +210,10 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
                     if (!actual || JSON.stringify(document_pages(actual)) !== JSON.stringify(document_pages(state.get('content')!)))
                         throw Error('Published pages are out of order')
                 } finally { trial.close() }
+                if (paper?.revision !== templates?.().revision) throw stale()
                 await shared.guarded(proposal, guarded(source, audience))
             }
-            sent.set(shared, { branch: branch.scope, source: source.version, audience: shared.version() })
+            sent.set(shared, { branch: branch.scope, source: source.version, audience: shared.version(), templates: paper?.revision })
         },
         receive,
     }

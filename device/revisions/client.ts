@@ -13,6 +13,7 @@ import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../.
 import { Stream, type ReplayProgress, origin, json, post, randomKey, RelayUnavailable, TabletRequired, withBlobs } from './stream'
 import type { Allocation, Save, Sealed } from './browser'
 import type { ShareKey, BranchKey, BranchLog } from './branches'
+import type { TemplateSource } from './branch-log'
 import type { OpenOptions } from './convert'
 import { previousEdits, PreviousEdits } from './browser-import'
 import { recent, type Cursor, type RecentSaves } from './recent'
@@ -270,6 +271,7 @@ const browserTrash = '776566742d7765622d74726173682d31' // weft-web-trash-1
 
 type Entry = Folder & { trashed_by?: string[]; excluded?: true; indexed?: string; book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
 const guard = Symbol()
+const sharedTemplates = Symbol()
 
 // Only direct exclusions belong in the encrypted directory. Rust computes
 // inherited choices and Trash membership on the validated folder tree.
@@ -1478,6 +1480,8 @@ export class Library {
         // Check the directory before uploading. Another device may have paused sync or moved the notebook to Trash.
         if (!refreshed) await this.refresh(signal)
         let waiting = damaged
+        // Let independent notebooks finish before reporting a version mismatch.
+        let upgrade: unknown
         const { entries, trash, excluded } = this.#current
         for (const { document, book } of entries) {
             if (!book) continue
@@ -1529,13 +1533,15 @@ export class Library {
                     // finish once the verified live version is on disk.
                     if (reading) await this.#renew(book, opened.book, signal)
                 } finally { opened.book.close() }
-            } catch {
+            } catch (cause) {
                 signal.throwIfAborted()
+                if ((cause as { status?: number })?.status === 426) upgrade = cause
                 if (queued) waiting++
             }
         }
         this.#heldWrites = held
         await this.#flushActivity(signal)
+        if (upgrade) throw upgrade
         return waiting + held.size + branches.size
     }
 
@@ -1653,6 +1659,14 @@ export class Library {
             throw Error(current ? 'Incomplete notebook history' : 'Library closed')
         }
         child.book[guard] = () => this.#guard(document)
+        // Only an owner opening a library child can supply paper. Pin the
+        // same root selection as the editor without passing on the root key.
+        child.book[sharedTemplates] = () => {
+            this.#guard(document)
+            const { root, tip } = this.#current
+            if (root.directoryHead(tip) !== tip) throw Object.assign(Error('Library changed'), { status: 412 })
+            return { revision: root.main.fingerprint(tip, 'templates'), read: () => root.read(tip, 'templates') }
+        }
         return child
     }
 
@@ -1957,6 +1971,7 @@ const pieceSize = 16 << 20
 
 export class Notebook {
     [guard]?: () => string
+    [sharedTemplates]?: TemplateSource
     private active: Stream
     private catalogue?: Stream
     private branches?: BranchLog
@@ -2205,7 +2220,7 @@ export class Notebook {
                 this.active=stream
             },
             (stream,version,page)=>this.journal(stream,page,version),
-            (key,shared,local)=>this.openBranch(key,shared,local))
+            (key,shared,local)=>this.openBranch(key,shared,local), this[sharedTemplates])
     }
 
     private async openBranch({stream:library,key}:BranchKey,shared:boolean,local=false):Promise<Stream>{
@@ -2973,7 +2988,7 @@ export class Notebook {
         return stream.log.seal_local('view/'+Vault.id(encode(hint)),new TextEncoder().encode(text))
     }
     private openPosition(stream:Stream,hint:string,bytes:Uint8Array) {
-        try{return new TextDecoder('utf-8',{fatal:true}).decode(stream.log.open_local('view/'+Vault.id(encode(hint)),bytes))}
+        try{return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(stream.log.open_local('view/'+Vault.id(encode(hint)),bytes))}
         catch{return ''}
     }
 

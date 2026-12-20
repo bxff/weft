@@ -71,20 +71,32 @@ test('a clean catalogue omits private files, page names, stale templates, publis
     for (const key of ['document', 'metadata', 'api/pdf', 'api/text', 'origin/point', 'page-' + page + '/name',
         'page-' + previous + '/name', previous + '/ink', page + '/stray.png', 'branch/' + previous]) values.set(key, encode(secret))
     const dsl = { name: secret, orientation: 'portrait', items: [{ type: 'text', text: 'Visible', position: { x: 20, y: 40 } }] }
-    values.set('templates', encode({ [secret]: [secret, 'template', btoa(JSON.stringify(dsl))], Old: [secret, 'png', secret] }))
+    const file = [secret, 'template', btoa(JSON.stringify(dsl))]
+    const root = encode({ [secret]: file, Old: file, Unused: file })
     const reads: string[] = []
-    const output = await publicState(frozen(values, reads))
-    expect([...output.keys()].sort()).toEqual([ink, 'content', 'templates'].sort())
-    expect(reads.sort()).toEqual(['content', 'templates', ink, overlay].sort())
+    const output = await publicState(frozen(values, reads), undefined, async () => { reads.push('root/templates'); return root })
+    // No canvas in Bun. Never fall back to sending the original source
+    // or raw SVG, whose invisible text can still be read.
+    expect([...output.keys()].sort()).toEqual([ink, 'content'].sort())
+    expect(reads.sort()).toEqual(['content', 'root/templates', ink, overlay].sort())
     expect(document_pages(output.get('content')!)).toEqual([page])
+    expect(JSON.parse(text(output.get('content')!)).cPages.pages[0].template.value).toBe('Blank')
     for (const bytes of output.values()) {
         expect(text(bytes)).not.toContain(secret)
         expect(text(bytes)).not.toContain(previous)
     }
-    const sheets = JSON.parse(text(output.get('templates')!))
-    expect(Object.keys(sheets)).toEqual(['Paper 1'])
-    expect(atob(sheets['Paper 1'][2])).toContain('Visible')
-    expect(atob(sheets['Paper 1'][2])).not.toContain(secret)
+})
+
+test('blank paper never requests library templates through malformed values or retired pages', async () => {
+    for (const value of ['Blank', '', 123, [secret]]) {
+        const data = structuredClone(content)
+        Object.assign(data.cPages.pages[1]!.template, { value })
+        const output = await publicState(frozen(source().set('content', encode(data))), undefined, async () => {
+            throw Error('Unexpected library read')
+        })
+        expect(output.has('templates')).toBe(false)
+        expect(JSON.parse(text(output.get('content')!)).cPages.pages[0].template.value).toBe('Blank')
+    }
 })
 
 test('materialized page keeps editable strokes and drops private shape history', async () => {

@@ -1,7 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte'
     import { document_pages } from '../../../../../device/target/revisions/weft_revisions.js'
-    import type { Branches, Review, PageChange, Resolution } from '../../../../../device/revisions/branches'
+    import { needsPaper, type Branches, type Review, type PageChange, type Resolution } from '../../../../../device/revisions/branches'
     import type { NotebookPage } from '../tldraw/controller'
     import Editor from '../Editor.svelte'
     import { NotebookPdf } from '../pdf-render'
@@ -44,6 +44,7 @@
             if (signal.aborted) return input?.dispose?.()
             dispose = input?.dispose
             if (!input) {
+                if (side === 'after' && needsPaper(page, choices)) return fail()
                 missing = true
                 return ready()
             }

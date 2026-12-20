@@ -1,3 +1,5 @@
+export const syncUpdate = 'Update Weft to resume syncing.'
+
 // Use a verified local copy during rate limits and temporary outages.
 // Authorization, missing history and invalid data must still fail.
 export function temporarilyUnavailable(response: unknown): boolean {
