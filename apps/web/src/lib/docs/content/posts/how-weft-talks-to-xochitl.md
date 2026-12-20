@@ -7,7 +7,7 @@ coverAlt: Blue signal paths converge on a reMarkable D-Bus message.
 
 One of the bugs in Weft’s sync engine was particularly easy to miss. You could draw a line in your browser, wait for the change to sync, and compare the page on the tablet with the one you’d sent. The two files were identical, down to the last byte.
 
-If you’d left the notebook open on the tablet, the line was missing.
+But the editor could still be displaying the previous version of the page.
 
 The distinction between what’s on disk and what’s in an open notebook is familiar to anyone who’s used two text editors on the same file. On a reMarkable, you rarely have occasion to think about the second editor. It’s a background process that can replace the page you’re writing on.
 
@@ -48,7 +48,7 @@ deleted  ([],)
 
 The same UUID turns up three times. Once as a 36-byte string, hyphens and all, and twice as part of a relative path. You don’t send the contents of either file. The editor has access to the same directory and knows which files it needs to read.
 
-An unfortunate detail of implementing this interface is that a log of the filenames can look perfectly reasonable while the message is unusable. Two versions of the interface describe the list as `a(ay)` and `(aay)`, respectively. The difference is easiest to see with two files.
+An unfortunate detail of implementing this interface is that a log of the filenames can look perfectly reasonable while the message is unusable. We’ve seen two descriptions of the list in the interface XML, `a(ay)` and `(aay)`. The difference is easiest to see with two files.
 
 ![Two ways of putting the same filenames into a D-Bus message](../figures/dbus-paths.svg)
 
@@ -59,7 +59,7 @@ Vec<(Vec<u8>,)>    // a(ay)
 (Vec<Vec<u8>>,)    // (aay)
 ```
 
-With two files the first one gives you two structs and the second gives you one. Weft [looks for both signatures](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus.rs) when identifying the interface in the stock binary. There’s also an older one where `execute` takes a base path, the list starts with the document ID itself and you get a couple of progress signals around `documentFinished`.
+With two files, the first form gives you two structs and the second gives you one. Weft [recognizes either description](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus.rs) but always sends the second form on the wire. One way to identify the older interface is the extra base path passed to `execute`. On that interface the list starts with the document ID itself and the service sends progress signals around `documentFinished`.
 
 ## A download that turned into an upload
 
@@ -77,7 +77,7 @@ page the editor knew of     A              A
 
 On restart, Weft knew it had previously seen A and found B on disk. This is exactly what you’d expect to find if someone had been writing on the tablet while Weft was off. Weft did the sensible thing under those circumstances. It uploaded B.
 
-The server already had B. The editor was still displaying A.
+The server already had B. The listener had received no notification that B was ready to read.
 
 We ran the same experiment with [the fix](https://github.com/bxff/weft/commit/2e9ee2ba205a90449414be333ffcda350f1eeae3). These counts cover just the requests and signals after the restart.
 
@@ -94,7 +94,7 @@ Suppose you dot an i after B reaches the tablet. We’ll call the resulting page
 
 [The current implementation](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/encrypted/delivery.rs) records what it’s about to install before it replaces anything. It checks for `D.lock` and `D.dirty` and waits for 600 ms of quiet after a write. For a page it writes a temporary file in the same directory, syncs it, checks the file it’s replacing, renames it and syncs the directory. Then it checks for activity again before sending the signal. There’s a reason we need both checks. The rename takes care of one file. The tablet can still turn off between replacing `P.rm` and `D.metadata`.
 
-On a retry, if Weft can establish that C continues from B, it can leave C alone, leave that path out of the reload and pick up the dot on the next read. If it can’t, it leaves the newer file in place. A single-page delivery can be withdrawn. With other files outstanding it has to wait. Where the tablet has [a hash in its `.tree` file](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/store.rs), we also check it against the versions on either side of the replacement.
+On a retry, if Weft can establish that C continues from B, it can leave C alone, leave that path out of the reload and pick up the dot on the next read. If it can’t, it leaves the newer file in place. Weft can withdraw a delivery that contains only this page. If the delivery includes other files, it waits. Where the tablet has [a hash in its `.tree` file](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/store.rs), we also check it against the versions on either side of the replacement.
 
 ## Sync in the other direction
 
@@ -111,11 +111,11 @@ reply ()
 
 The request names the notebook. It says nothing about which page changed. Weft has to inspect the files anyway, and the editor can replace a file by renaming another one over it. A watch on the original file would miss subsequent writes to its replacement.
 
-So [the watcher](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/watch.rs) watches directories. A single save can produce several events and sometimes an entire directory arrives in one go. We collect the affected document IDs until there’s been a 120 ms gap, or a second has elapsed. Weft checks that the files stayed put while it read them and works out what changed.
+Weft [watches the containing directories](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/watch.rs). A single save can produce several events and sometimes an entire directory arrives in one go. We collect the affected document IDs until there’s been a 120 ms gap, or a second has elapsed. Weft checks that the files stayed put while it read them and works out what changed.
 
-On a v6 page the line has an ID. Part of it is a small number which you look up in the page’s table of authors to get a UUID. The other part is a clock. This matters even for something as simple as erasing that line. A later save can tell us which line was erased after the points that made up the line are gone. It also means we can recognise the same line if another tablet gets a copy with a different number for that author.
+On a v6 page the line has an ID. Part of it is a small number which you look up in the page’s table of authors to get a UUID. The other part is a clock. This matters even for something as simple as erasing that line. A later save can tell us which line was erased after the points that made up the line are gone. It also means we can recognize the same line if another tablet gets a copy with a different number for that author.
 
-Weft signs and encrypts the changes locally before uploading them. That entire process can run without a call to [`execute`](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus/current.rs). In fact, with paired sync disabled, the body of the handler amounts to
+Weft signs and encrypts the changes locally before uploading them. That entire process can run without a call to [`execute`](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus/current.rs). With paired sync disabled, these two lines are enough to answer the call.
 
 ```rust
 let _ = (conn, header);
