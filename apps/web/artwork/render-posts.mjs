@@ -42,25 +42,31 @@ function permutations() {
 
 const articles = [
     { slug: 'how-weft-talks-to-xochitl', title: ['D-Bus on the', 'reMarkable'], lines: signal(),
+        inset: [32, 80], type: { cover: [105, 126, 230], card: [111, 178, 295] },
         ink: '#1a36c8', paper: '#f7f4eb' },
     { slug: 'fuzzing-weft-against-xochitl', title: ['Fuzzing', 'xochitl'], lines: permutations(),
+        type: { cover: [121, 136, 249], card: [158, 208, 354] },
         ink: '#f8f6ec', paper: '#1936b0' },
 ]
-for (const { slug, title, lines, ink, paper } of articles) {
+for (const { slug, title, lines, type, inset = [0, 0], ink, paper } of articles) {
     for (const height of [420, 630]) {
         const social = height === 630
         const top = (height - 420) / 2
+        // Use the same top and left ink margins on both covers. The
+        // shorter title can use a larger face without touching the art.
+        const [size, first, second] = social ? type.card : type.cover
         const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="${height}" color="${ink}">
             <defs><pattern id="graph" width="32" height="32" patternUnits="userSpaceOnUse">
                 <path d="M32 0H0V32" fill="none" stroke="${ink}" stroke-width="1.5" opacity=".09"/>
             </pattern></defs>
             <rect width="1200" height="${height}" fill="${paper}"/>
             <rect width="1200" height="${height}" fill="url(#graph)"/>
-            <g transform="translate(0 ${top})">
+            <g transform="translate(${inset[social ? 1 : 0]} ${top})">
                 <g fill="none" stroke="${ink}" stroke-width="1.6">${lines}</g>
-                <g fill="${ink}" font-family="STIX Two Text, serif" font-size="99">
-                    <text x="56" y="164">${title[0]}</text><text x="56" y="256">${title[1]}</text>
-                </g>
+            </g>
+            <g fill="${ink}" font-family="STIX Two Text, serif" font-size="${size}">
+                <text x="52" y="${first}">${title[0]}</text>
+                <text x="52" y="${second}">${title[1]}</text>
             </g>
             <g transform="translate(52 ${height - 120}) scale(0.265625)">${pearl}</g>
         </svg>`
