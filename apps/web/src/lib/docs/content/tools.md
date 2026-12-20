@@ -83,7 +83,7 @@ The underlying API key still gives access to the whole library. Keep it outside 
 
 ## Install a verified tablet release
 
-Install Bun, Node.js 22.2 or later, OpenSSH and a recent [GitHub CLI](https://cli.github.com/). Sign in to GitHub.com with `gh auth login`. The installer uses GitHub’s attestations to verify the tablet binary, its source commit and the release tag. It checks the processor architecture and journal format before switching services.
+Install Bun, Node.js 22.2 or later, OpenSSH and a recent [GitHub CLI](https://cli.github.com/). You don’t need to sign in to GitHub. The installer uses GitHub’s attestations to verify the tablet binary, its source commit and the release tag. It checks the processor architecture and journal format before switching services.
 
 Follow [tablet setup](/install) for the backup, reset and SSH instructions. On a **new or reset tablet**, run this command from Terminal. If you host Weft yourself, replace `https://weft.page` with your site’s address. For reMarkable 1 or 2, add `--experimental-rm2` after `setup` in every install or update command.
 

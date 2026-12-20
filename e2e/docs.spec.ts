@@ -82,3 +82,13 @@ test('the prerendered articles resolve every docs and blog link without JavaScri
         await page.close()
     }
 })
+
+test('verified tablet setup requires GitHub CLI but not GitHub sign-in', async ({ page }) => {
+    for (const route of ['/install#prepare', '/docs/tools#install-a-verified-tablet-release']) {
+        await page.goto(route)
+        const main = page.getByRole('main')
+        await expect(main.getByRole('link', { name: 'GitHub CLI', exact: true })).toHaveAttribute('href', 'https://cli.github.com/')
+        await expect(main.getByText('You don’t need to sign in to GitHub.', { exact: false })).toBeVisible()
+        await expect(main).not.toContainText(/gh\s+auth\s+login/)
+    }
+})
