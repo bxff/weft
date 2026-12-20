@@ -37,11 +37,18 @@ struct Node {
     next: usize,
     seen: usize,
     right_before_left: bool,
+    // Rechecking a long sibling gap can visit a node many times. Only a
+    // link to an exact interval start is permanent. A split leaves the
+    // start in place, whereas an interior or missing ID can still move.
+    // A compact index fits beside the flag, even on a 64-bit build.
+    exact_left: u32,
 }
 
 struct List {
     nodes: Vec<Node>,
     starts: BTreeMap<Id, usize>,
+    positions: Vec<usize>,
+    walked: usize,
     head: usize,
     tail_erase: Option<(Id, Id)>,
 }
@@ -57,6 +64,15 @@ impl List {
         } else {
             END
         }
+    }
+
+    fn origin(&self, node: &Node) -> usize {
+        if node.exact_left == u32::MAX {
+            return self.find(node.item.left);
+        }
+        let index = node.exact_left as usize;
+        debug_assert_eq!(self.find(node.item.left), index);
+        index
     }
 
     fn next(&self, index: usize) -> usize {
@@ -100,19 +116,41 @@ impl List {
             next: END,
             seen: END,
             right_before_left: self.nodes[i].right_before_left,
+            exact_left: u32::MAX,
         });
         self.link(i, suffix)?;
         Ok(suffix)
     }
 
-    fn before(&self, mut first: usize, last: usize) -> bool {
-        if last == END {
+    fn before(&mut self, mut first: usize, last: usize) -> bool {
+        if first == END || last == END || first == last {
             return first != END;
+        }
+        // Many siblings can compare the same long spans. Index the linked
+        // nodes only after uncached walks have paid for a full traversal.
+        // Inserting a link (including a split suffix) never reorders old
+        // links. A new node has no position until the next traversal.
+        if self.walked >= self.nodes.len() {
+            self.positions.resize(self.nodes.len(), 0);
+            let mut cursor = self.head;
+            let mut position = 1;
+            while cursor != END {
+                self.positions[cursor] = position;
+                position += 1;
+                cursor = self.nodes[cursor].next;
+            }
+            self.walked = 0;
+        }
+        if let (Some(&a), Some(&b)) = (self.positions.get(first), self.positions.get(last)) {
+            if a != 0 && b != 0 {
+                return a < b;
+            }
         }
         while first != END {
             if first == last {
                 return true;
             }
+            self.walked += 1;
             first = self.nodes[first].next;
         }
         false
@@ -127,6 +165,9 @@ impl List {
         let item = self.nodes[i].item;
         let left = self.find(item.left);
         let mut right = self.find(item.right);
+        if left != END && Some(self.nodes[left].item.id) == item.left {
+            self.nodes[i].exact_left = u32::try_from(left).unwrap_or(u32::MAX);
+        }
         if let Some((_, target)) = self.tail_erase.filter(|&(id, _)| id == item.id) {
             // At the last clock C96090 returns the unsplit node. C9F1B4
             // takes its predecessor and the forward scan finds this same
@@ -196,7 +237,7 @@ impl List {
         let mut held = false;
         while cursor != right && cursor != END {
             let sibling = self.nodes[cursor].item;
-            let origin = self.find(sibling.left);
+            let origin = self.origin(&self.nodes[cursor]);
             let origin = if origin == END { self.head } else { origin };
             if origin == anchor {
                 let bound = self.find(sibling.right);
@@ -231,7 +272,7 @@ impl List {
             .iter()
             .filter(|node| node.item.len != 0 && !skip(node.item.id))
         {
-            let left = self.find(node.item.left);
+            let left = self.origin(node);
             let right = self.find(node.item.right);
             if (left != END
                 && self.tail_erase.is_none_or(|(id, _)| id != node.item.id)
@@ -262,9 +303,12 @@ fn integrate(
                 next: END,
                 seen: END,
                 right_before_left: false,
+                exact_left: u32::MAX,
             })
             .collect(),
         starts: BTreeMap::new(),
+        positions: Vec::new(),
+        walked: 0,
     };
     let mut prior = END;
     for &i in stored {
@@ -840,6 +884,13 @@ mod tests {
             replay(items.clone(), &mut [1, 2, 3, 0], None, true, false).unwrap(),
             [0, 1, 2, 3]
         );
+        // D's left origin is permanent only when B has already arrived.
+        let known = integrate(items.clone(), &mut [0, 1, 2, 3], &[], false, None).unwrap();
+        assert_eq!(known.nodes[3].exact_left, 1);
+        let late = integrate(items.clone(), &mut [3, 0, 1, 2], &[], false, None).unwrap();
+        assert_eq!(late.nodes[3].exact_left, u32::MAX);
+        assert_eq!(late.origin(&late.nodes[3]), 1);
+
         assert_eq!(sequence(&items, true).unwrap(), [0, 1, 3, 2]);
         assert_eq!(sequence(&[b, c, d, a], true).unwrap(), [3, 0, 2, 1]);
     }
@@ -857,6 +908,24 @@ mod tests {
         assert_eq!(sequence(&[span, before], true).unwrap(), [1, 0]);
         let middle = item(id(1, 1_500_000_000), Some(id(2, 46)), Some(id(2, 47)));
         assert_eq!(sequence(&[after, span, middle], true).unwrap(), [1, 2, 0]);
+
+        // An origin inside the erase belongs to the new suffix after a split.
+        let mut list = integrate(vec![span, after, middle], &mut [0, 1], &[], false, None).unwrap();
+        for _ in 0..4 {
+            assert!(!list.before(1, 0));
+        }
+        assert_eq!(list.positions, [1, 2, 0]);
+        list.integrate(2, END, false).unwrap();
+        assert_eq!(list.nodes[1].exact_left, u32::MAX);
+        assert_eq!(list.origin(&list.nodes[1]), 3);
+        // Old links retain their relative order. A new node and suffix
+        // must use the actual links until the next index is built.
+        let order = [0, 2, 3, 1, END];
+        for (i, &left) in order.iter().enumerate() {
+            for (j, &right) in order.iter().enumerate() {
+                assert_eq!(list.before(left, right), i <= j && left != END);
+            }
+        }
     }
 
     #[test]

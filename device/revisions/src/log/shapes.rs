@@ -82,6 +82,49 @@ impl Update {
         self.edits.is_empty()
     }
 
+    // An archived tablet erase can supply a derived deletion stamp.
+    // When a new redraw carries that stamp forward, record the actual
+    // signed predecessor. Otherwise a merge sees an unknown lifetime
+    // and discards the new strokes as stale.
+    pub(super) fn bind_recreations(&mut self, log: &Log, key: &str, observed: &[Have]) -> R<()> {
+        let recreation = |(old, next): &(Record, Record)| {
+            old.shape.is_none()
+                && old.deleted.is_some()
+                && old.deleted == next.deleted
+                && next.shape.is_some()
+        };
+        if self.force || !self.edits.values().any(recreation) {
+            return Ok(());
+        }
+        let Some(path) = log
+            .paths
+            .get(key)
+            .filter(|path| path.values().any(|v| v.imported.is_some()))
+        else {
+            return Ok(());
+        };
+        let main = missing(observed, &log.archived)?;
+        let source = Some(main.as_slice());
+        let Ok(delta::Cached::File(delta::File::Inline(view))) = log.view(key, source) else {
+            return Ok(());
+        };
+        let paper = log.paper_scope(source)?;
+        let raw = fold(log, key, path, paper.for_key(key).or(source), source)?;
+        if view == raw.bytes {
+            return Ok(());
+        }
+        let displayed = records(Some(&view))?;
+        let mut signed = records(Some(&raw.bytes))?;
+        for (id, pair) in &mut self.edits {
+            if recreation(pair) && displayed.get(id) == Some(&pair.0) {
+                if let Some(prior) = signed.remove(id).filter(|old| old.shape.is_some()) {
+                    pair.0 = prior;
+                }
+            }
+        }
+        self.validate()
+    }
+
     pub fn validate(&self) -> R<()> {
         let mut before = HashSet::new();
         let mut after = HashSet::new();
@@ -130,6 +173,212 @@ impl Projection {
         }
         Ok(())
     }
+
+    // v2 could save a tablet erase without writing the browser file.
+    // Reconstruct only the failed view. The signed updates stay intact.
+    pub(super) fn archived_erases(
+        &self,
+        log: &Log,
+        shapes: &Path,
+        name: &str,
+        have: Option<&[Have]>,
+        page: &[u8],
+    ) -> Option<Vec<u8>> {
+        let ink = log.paths.get(name)?;
+        let live = ink::live_lines(page)?;
+        let erased: HashSet<_> = self
+            .claims
+            .keys()
+            .filter(|id| !live.contains_key(*id))
+            .copied()
+            .collect();
+        let layers = ink::erased_pen_layers(page, &erased)?;
+        if erased.is_empty() || erased.len() != layers.len() {
+            return None;
+        }
+        let overlay = Overlay::read(Some(&self.bytes))?;
+        let mut sources = BTreeMap::new();
+        for (index, shape) in overlay.shapes.iter().enumerate() {
+            let mut affected = false;
+            let mut layer = self.layers[index];
+            shape.projections(|id| {
+                affected |= erased.contains(&id);
+                let parent = live.get(&id).map_or_else(|| layers[&id], |p| p.1);
+                *layer.get_or_insert(parent) == parent
+            })?;
+            if affected {
+                original_bindings(shapes, have, shape, &mut sources)?;
+            }
+        }
+        let successors: HashSet<_> = ink::live_line_origins(page)?.into_values().collect();
+        for (source, bindings) in sources {
+            let seen = shapes.get(source)?.imported.as_deref()?;
+            let observed =
+                |at: &Rank| at.stream == source.stream && (at == source || at.in_set(seen));
+            let mut inputs = Vec::new();
+            let mut boundary: Option<&Rank> = None;
+            let mut pending = bindings
+                .iter()
+                .copied()
+                .filter(|id| erased.contains(id))
+                .collect::<HashSet<_>>();
+            // Use native observations directly. A materialized page may
+            // include synthetic erasures of losing browser redraws.
+            for (at, entry) in ink.iter().filter(|(_, v)| v.visible(have)) {
+                if observed(at) {
+                    let prior = entry.imported.as_deref()?;
+                    // Native observations can be concurrent. A replacement
+                    // must account for every input in this page lifetime.
+                    if matches!(entry.data, Change::Native(_)) {
+                        if boundary.is_some_and(|rank| !rank.in_set(prior)) {
+                            return None;
+                        }
+                    } else {
+                        if matches!(entry.data, Change::Remove) {
+                            inputs.clear();
+                        } else if !missing(&inputs, prior).ok()?.is_empty() {
+                            return None;
+                        }
+                        boundary = Some(at);
+                    }
+                    inventory::add(&mut inputs, &at.writer, at.seq);
+                } else if !matches!(entry.data, Change::Native(_)) {
+                    return None;
+                } else if !pending.is_empty()
+                    && at.stream == source.stream
+                    && entry
+                        .imported
+                        .as_deref()
+                        .is_some_and(|later| observed_assignment(source, seen, later))
+                {
+                    let Change::Native(edit) = &entry.data else {
+                        return None;
+                    };
+                    for (id, layer) in edit.erased_pens(&pending)? {
+                        if layers.get(&id) != Some(&layer) {
+                            return None;
+                        }
+                        pending.remove(&id);
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                return None;
+            }
+            let before = delta::binding_page(log, name, ink, have, &observed)?;
+            let prior = ink::live_lines(before.page())?;
+            let origins = ink::live_line_origins(before.page())?;
+            let changes = ink::line_changes(before.page(), page)?;
+            for id in bindings {
+                let pen = prior.get(&id)?;
+                if let Some(parent) = layers.get(&id) {
+                    if *parent != pen.1
+                        || !changes.erased.contains(&id)
+                        || successors.contains(origins.get(&id).unwrap_or(&id))
+                    {
+                        return None;
+                    }
+                } else if live.get(&id) != Some(pen) {
+                    return None;
+                }
+            }
+        }
+        overlay.apply_archived_erases(page, erased)
+    }
+}
+
+// The v2 importer carries its parent's entire inventory forward.
+// A repeat or erase cannot cite just the last assignment and omit
+// the original binding or its native page.
+fn observed_assignment(source: &Rank, before: &[Have], later: &[Have]) -> bool {
+    source.in_set(later) && missing(before, later).is_ok_and(|gaps| gaps.is_empty())
+}
+
+// A forced v2 assignment can remap some placements without touching
+// the rest. Compare the exact object with only those two fields masked.
+fn same_slots(old: &Shape, mut next: Shape) -> Option<()> {
+    let before = old.data["rendered"].as_array()?;
+    let after = next.data["rendered"].as_array_mut()?;
+    if before.len() != after.len() {
+        return None;
+    }
+    for (a, b) in before.iter().zip(after) {
+        let prior = a["items"].as_array()?;
+        let items = b["items"].as_array_mut()?;
+        if prior.len() != items.len() {
+            return None;
+        }
+        for (source, item) in prior.iter().zip(items) {
+            item["authorUuid"] = source["authorUuid"].clone();
+            item["clock"] = source["clock"].clone();
+        }
+    }
+    old.same_source(&next).then_some(())
+}
+
+fn original_bindings<'a>(
+    path: &'a Path,
+    have: Option<&[Have]>,
+    shape: &Shape,
+    sources: &mut BTreeMap<&'a Rank, Vec<Portable>>,
+) -> Option<()> {
+    let mut positions = claims(shape)
+        .ok()?
+        .into_iter()
+        .map(Some)
+        .collect::<Vec<_>>();
+    let mut expected = None;
+    let mut republished: Option<(&Rank, &[Have], &Record)> = None;
+    for (at, entry) in path.iter().rev().filter(|(_, v)| v.visible(have)) {
+        let Change::Shapes(update) = &entry.data else {
+            return None;
+        };
+        let Some((prior, next)) = update.edits.get(&shape.id) else {
+            continue;
+        };
+        let current = next.read(&shape.id).ok()??;
+        let old = prior.read(&shape.id).ok()?;
+        if !update.force
+            && prior.deleted == next.deleted
+            && old.as_ref().is_some_and(|s| s.same_projection(&current))
+        {
+            continue;
+        }
+        let seen = entry.imported.as_deref()?;
+        if !expected.as_ref().unwrap_or(shape).same_source(&current)
+            || republished.is_some_and(|(later, observations, expected)| {
+                at.stream != later.stream
+                    || !observed_assignment(at, seen, observations)
+                    || next.deleted != expected.deleted
+            })
+        {
+            return None;
+        }
+        // Stop each claim at the exact assignment which introduced
+        // this ID in this part and position. A replacement must prove
+        // its own native placement and cannot inherit an older erase.
+        if update.force && prior.deleted == next.deleted {
+            if let Some(previous) = old.filter(|old| same_slots(old, current).is_some()) {
+                for (slot, prior_id) in positions.iter_mut().zip(claims(&previous).ok()?) {
+                    if slot.is_some_and(|id| id != prior_id) {
+                        sources.entry(at).or_default().push(slot.take()?);
+                    }
+                }
+                if positions.iter().all(Option::is_none) {
+                    return Some(());
+                }
+                expected = Some(previous);
+                republished = Some((at, seen, prior));
+                continue;
+            }
+        }
+        sources
+            .entry(at)
+            .or_default()
+            .extend(positions.into_iter().flatten());
+        return Some(());
+    }
+    None
 }
 
 const STYLE: [(&str, &str, &str); 2] = [

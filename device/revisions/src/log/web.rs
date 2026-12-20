@@ -379,6 +379,9 @@ impl ClientLog {
     pub fn read_objects(&self, v: &str, key: &str) -> R<Vec<String>> {
         self.0.read_objects(v, key)
     }
+    pub fn preview_ink(&self, v: &str, key: &str) -> R<Vec<u8>> {
+        self.0.preview_ink(v, key)
+    }
     pub fn file_hash(&self, v: &str, key: &str) -> R<Option<String>> {
         self.0.file_hash(v, key)
     }

@@ -19,7 +19,7 @@ fn title<'a>(from: &'a str, to: &'a str) -> Option<Change<'a>> {
     ))
 }
 
-fn packet(route: Route<'_>, change: Option<Change<'_>>) -> Vec<u8> {
+fn packet<'a>(route: Route<'_>, change: impl IntoIterator<Item = Change<'a>>) -> Vec<u8> {
     let fingerprint =
         |bytes: &[u8]| -> ([u8; 32], u32) { (Sha256::digest(bytes).into(), bytes.len() as u32) };
     let changes = change
@@ -43,6 +43,914 @@ fn receive(log: &mut Importer, bytes: &[u8]) -> Result3<String> {
 
 fn add(log: &mut Importer, header: Route<'_>, change: Option<Change<'_>>) -> Result3<String> {
     receive(log, &packet(header, change))
+}
+
+pub(crate) fn assert_covered_glyph(
+    [initial, gone, covered, next, partial, final_ink]: [&[u8]; 6],
+    [old, edited, fixed]: [&[u8]; 3],
+    restored: &[u8],
+) -> Result3<ink::NativeCheckpoint> {
+    use serde_json::Value;
+    const INK: &str = "10000000-1111-4111-8111-111111111111/ink";
+    const OVERLAY: &str = "10000000-1111-4111-8111-111111111111/overlay";
+    let mut restored_input = Importer::new(vault());
+    let live = add(
+        &mut restored_input,
+        (LIVE, ROOT, 0, ""),
+        Some((INK, None, restored)),
+    )?;
+    let mut retired = restored.to_vec();
+    ink::retire_lines(
+        &mut retired,
+        (41..=44).map(|clock| ([2; 16], clock)).collect(),
+    )
+    .unwrap();
+    let pin = add(
+        &mut restored_input,
+        (LIVE, &live, 0, ""),
+        Some((INK, Some(restored), &retired)),
+    )?;
+    let mut signed = Log::new(vault());
+    restored_input.finish(0, |p| signed.receive(&p.save, &p.objects).map(|_| ()))?;
+    let page = signed.read(&pin, INK, |_| Err(INVALID))?.unwrap();
+    let checkpoint = signed.archived_binding_ink(&pin, INK)?;
+    assert_eq!(page, checkpoint.page());
+    restore::check_signed_glyph(
+        gone,
+        covered,
+        old,
+        edited,
+        signed.archived_binding_ink(&live, INK)?,
+        checkpoint.clone(),
+    );
+    for case in ["late owner", "old accepted", "moved", "detached"] {
+        let mut input = Importer::new(vault());
+        let root = add(&mut input, (LIVE, ROOT, 0, ""), Some((INK, None, initial)))?;
+        let mut erased = initial.to_vec();
+        ink::retire_lines(&mut erased, [([2; 16], 40)].into()).unwrap();
+        let restore = if case == "old accepted" {
+            root
+        } else {
+            let undo = add(
+                &mut input,
+                (LIVE, &root, 0, ""),
+                Some((INK, Some(initial), &erased)),
+            )?;
+            add(
+                &mut input,
+                (LIVE, &undo, 3, &root),
+                Some((INK, Some(&erased), initial)),
+            )?
+        };
+        let bind = |input: &mut Importer, tip: &str| {
+            add(input, (LIVE, tip, 0, ""), Some((OVERLAY, None, old)))
+        };
+        let label = if case == "late owner" {
+            restore
+        } else {
+            bind(&mut input, &restore)?
+        };
+        let empty = add(
+            &mut input,
+            (LIVE, &label, 0, ""),
+            Some((INK, Some(initial), gone)),
+        )?;
+        let mut overlap = add(
+            &mut input,
+            (LIVE, &empty, 0, ""),
+            Some((INK, Some(gone), covered)),
+        )?;
+        if case == "late owner" {
+            overlap = bind(&mut input, &overlap)?
+        }
+        if case != "detached" {
+            let mut unsupported: Value = serde_json::from_slice(edited).unwrap();
+            if case == "moved" {
+                unsupported["shapes"][0]["x"] = 5.into();
+            }
+            let bytes = serde_json::to_vec(&unsupported).unwrap();
+            let pin = add(
+                &mut input,
+                (LIVE, &overlap, 0, ""),
+                Some((OVERLAY, Some(old), &bytes)),
+            )?;
+            let mut log = Log::new(vault());
+            input.finish(0, |p| {
+                log.receive(&p.save, &p.objects)?;
+                Ok(())
+            })?;
+            let actual = log.read(&pin, OVERLAY, |_| Err(INVALID));
+            if case == "old accepted" {
+                let bytes = actual?.unwrap();
+                let root: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(root["shapes"][0]["state"], "live", "{root}");
+                assert_eq!(
+                    root["shapes"][0]["rendered"][1]["items"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    6
+                );
+            } else {
+                assert!(actual.is_err(), "{case}");
+            }
+            continue;
+        }
+        let redraw = add(
+            &mut input,
+            (LIVE, &overlap, 0, ""),
+            Some((OVERLAY, Some(old), edited)),
+        )?;
+        let mut presentation: Value = serde_json::from_slice(edited).unwrap();
+        presentation["shapes"][0]["opacity"] = serde_json::json!(0.7);
+        let styled = serde_json::to_vec(&presentation).unwrap();
+        let style = add(
+            &mut input,
+            (LIVE, &redraw, 0, ""),
+            Some((OVERLAY, Some(edited), &styled)),
+        )?;
+        let pen = add(
+            &mut input,
+            (LIVE, &style, 0, ""),
+            Some((INK, Some(covered), next)),
+        )?;
+        let erased = add(
+            &mut input,
+            (LIVE, &pen, 0, ""),
+            Some((INK, Some(next), partial)),
+        )?;
+        let rebound = receive(
+            &mut input,
+            &packet(
+                (LIVE, &erased, 0, ""),
+                [
+                    (INK, Some(partial), final_ink),
+                    (OVERLAY, Some(styled.as_slice()), fixed),
+                ],
+            ),
+        )?;
+        assert_eq!(input.read(&redraw, OVERLAY)?.unwrap(), edited);
+        assert_eq!(input.read(&redraw, INK)?.unwrap(), covered);
+        let mut log = Log::new(vault());
+        input.finish(0, |p| {
+            log.receive(&p.save, &p.objects)?;
+            Ok(())
+        })?;
+        let read = |pin: &str| -> Result3<Value> {
+            let bytes = log.read(pin, OVERLAY, |_| Err(INVALID))?.unwrap();
+            Ok(serde_json::from_slice(&bytes).unwrap())
+        };
+        let update: Value = serde_json::from_slice(edited).unwrap();
+        for pin in [&redraw, &style, &pen, &erased] {
+            let overlay = read(pin)?;
+            let shape = &overlay["shapes"][0];
+            assert_eq!(shape["state"], "detached");
+            assert_eq!(shape["props"], update["shapes"][0]["props"]);
+            assert_eq!(shape["rendered"][1]["contentHash"], "");
+            assert_eq!(
+                shape["rendered"][1]["items"].as_array().unwrap().as_slice(),
+                &update["shapes"][0]["rendered"][1]["items"]
+                    .as_array()
+                    .unwrap()[4..if pin == &erased { 5 } else { 6 }]
+            );
+            if pin != &redraw {
+                assert_eq!(shape["opacity"], 0.7);
+            }
+        }
+        assert_eq!(read(&rebound)?["shapes"][0]["state"], "live");
+    }
+    Ok(checkpoint)
+}
+
+// Native movement fixtures exercise both the first and repeated drag
+// through a signed v2 tablet-only save. A successor is never an erasure.
+pub(crate) fn assert_no_archived_erase(before: &[u8], after: &[u8], overlay: &[u8]) {
+    const INK: &str = "10000000-1111-4111-8111-111111111111/ink";
+    const OVERLAY: &str = "10000000-1111-4111-8111-111111111111/overlay";
+    let mut input = Importer::new(vault());
+    let root = receive(
+        &mut input,
+        &packet(
+            (LIVE, ROOT, 0, ""),
+            [(INK, None, before), (OVERLAY, None, overlay)],
+        ),
+    )
+    .unwrap();
+    add(
+        &mut input,
+        (LIVE, &root, 0, ""),
+        Some((INK, Some(before), after)),
+    )
+    .unwrap();
+    let mut log = Log::new(vault());
+    input
+        .finish(0, |p| log.receive(&p.save, &p.objects).map(|_| ()))
+        .unwrap();
+    assert!(log
+        .read(&root, OVERLAY, |_| Err(INVALID))
+        .unwrap()
+        .is_some());
+    let page = log.read("", INK, |_| Err(INVALID)).unwrap().unwrap();
+    assert_eq!(ink::live_lines(&page), ink::live_lines(after));
+    assert!(log.read("", OVERLAY, |_| Err(INVALID)).is_err());
+}
+
+#[test]
+fn archived_labels_share_only_erased_lines_and_one_is_redrawn_later() -> Result3<()> {
+    archived_label_sequence(false)?;
+    archived_label_sequence(true)
+}
+
+fn archived_label_sequence(multipart: bool) -> Result3<()> {
+    use serde_json::{json, Value};
+    const INK: &str = "10000000-1111-4111-8111-111111111111/ink";
+    const OVERLAY: &str = "10000000-1111-4111-8111-111111111111/overlay";
+    let raw = include_bytes!("../../../../fixtures/ferrari-bridge-real-page.rm");
+    let mut pens: Vec<_> = ink::live_lines(raw).unwrap().into_keys().collect();
+    pens.sort_unstable();
+    let label = |name: &str, ids: &[usize], ts: u8| {
+        let parts = ids
+            .iter()
+            .enumerate()
+            .map(|(index, &i)| {
+                let (author, clock) = pens[i];
+                json!({"partKey":format!("glyph:{index}"),"contentHash":"original",
+                "items":[{"authorUuid":ink::uuid_string(author),"clock":clock}]})
+            })
+            .collect::<Vec<_>>();
+        json!({"shapeId":name,"kind":"text","props":{"text":name},"x":0,"y":1,"rotation":0,
+            "state":"live","version":{"actor":"browser","ts":ts},"renderRevision":"abc","rendered":parts})
+    };
+    let first = label("abc", &[0, 1, 2], 1);
+    let other = label("d", &[3], 1);
+    let prior = json!({"shapes":[first,other]}).to_string();
+    let second = label("ef", &[0, 4], 2);
+    let stale = json!({"shapes":[first,other,second]}).to_string();
+    let fixed = label("ef", &[4, 5], 3);
+    let later = json!({"shapes":[first,other,fixed]}).to_string();
+    let mut erased = raw.to_vec();
+    ink::retire_lines(&mut erased, [pens[0], pens[1]].into()).unwrap();
+    let mut edit = erased.clone();
+    ink::retire_lines(&mut edit, [pens[6]].into()).unwrap();
+
+    let mut input = Importer::new(vault());
+    let initial = receive(
+        &mut input,
+        &packet(
+            (LIVE, ROOT, 0, ""),
+            [
+                (INK, None, raw.as_slice()),
+                (OVERLAY, None, prior.as_bytes()),
+            ],
+        ),
+    )?;
+    let fork = add(&mut input, (WRITER, &initial, 5, ""), None)?;
+    let damaged = receive(
+        &mut input,
+        &packet(
+            (LIVE, &initial, 0, ""),
+            [
+                (INK, Some(raw.as_slice()), erased.as_slice()),
+                (OVERLAY, Some(prior.as_bytes()), stale.as_bytes()),
+            ],
+        ),
+    )?;
+    let pen = add(
+        &mut input,
+        (LIVE, &damaged, 0, ""),
+        Some((INK, Some(&erased), &edit)),
+    )?;
+    let update = Some((OVERLAY, Some(stale.as_bytes()), later.as_bytes()));
+    let repaired = if multipart {
+        let part = add(&mut input, (LIVE, &pen, 6, ""), update)?;
+        add(&mut input, (LIVE, &part, 0, &part), None)?
+    } else {
+        add(&mut input, (LIVE, &pen, 0, ""), update)?
+    };
+    let adopted = add(&mut input, (WRITER, &fork, 4, &repaired), None)?;
+    assert_eq!(input.read(&damaged, OVERLAY)?.unwrap(), stale.as_bytes());
+    let mut retry = Importer::new(vault());
+    for (pin, sealed) in &input.packets {
+        retry.ingest(pin, sealed, true)?;
+    }
+    let convert = |input: Importer| -> Result3<_> {
+        let mut log = Log::new(vault());
+        let mut commitments = vec![];
+        input.finish(0, |p| {
+            log.receive(&p.save, &p.objects)?;
+            commitments.push(p.save.commitment);
+            Ok(())
+        })?;
+        Ok((log, commitments))
+    };
+    let (mut log, commitments) = convert(input)?;
+    let (replayed, repeated) = convert(retry)?;
+    assert_eq!(commitments, repeated);
+    for (pin, bytes) in [
+        (&initial, raw.as_slice()),
+        (&damaged, &erased),
+        (&pen, &edit),
+        (&repaired, &edit),
+        (&adopted, &edit),
+    ] {
+        assert_eq!(
+            Sha256::digest(log.read(pin, INK, |_| Err(INVALID))?.unwrap()),
+            Sha256::digest(bytes)
+        );
+        assert_eq!(
+            log.file_hash(pin, OVERLAY)?,
+            replayed.file_hash(pin, OVERLAY)?
+        );
+    }
+    let read = |pin: &str| -> Result3<Value> {
+        let bytes = log.read(pin, OVERLAY, |_| Err(INVALID))?.unwrap();
+        Ok(serde_json::from_slice(&bytes).unwrap())
+    };
+    assert_eq!(read(&initial)?["shapes"][0], first);
+    assert_eq!(read(&adopted)?, read(&repaired)?);
+    assert!(log.pending().is_empty());
+    for pin in [&damaged, &pen, &repaired] {
+        let current = read(pin)?;
+        let shapes = current["shapes"].as_array().unwrap();
+        assert_eq!(shapes.len(), 3);
+        assert_eq!(shapes[0]["state"], "detached");
+        assert_eq!(shapes[0]["props"], first["props"]);
+        assert_eq!(shapes[0]["renderRevision"], "");
+        for i in [0, 1] {
+            assert_eq!(shapes[0]["rendered"][i]["items"], json!([]));
+            assert_eq!(shapes[0]["rendered"][i]["contentHash"], "");
+        }
+        assert_eq!(shapes[0]["rendered"][2], first["rendered"][2]);
+        assert_eq!(shapes[1], other);
+        if pin == &repaired {
+            assert_eq!(shapes[2], fixed);
+        } else {
+            assert_eq!(shapes[2]["state"], "detached");
+            assert_eq!(shapes[2]["rendered"][0]["items"], json!([]));
+            assert_eq!(shapes[2]["rendered"][1], second["rendered"][1]);
+        }
+    }
+
+    // A new v3 edit still cannot submit the archived overlap. Rebuilding
+    // explicitly mints fresh lines and leaves the other two labels alone.
+    let before = log.read("", OVERLAY, |_| Err(INVALID))?.unwrap();
+    let submit = |batch| {
+        log.prepare(
+            log::WriteContext::new(&[9; 32], 1, (0, 0), 4, 0),
+            "edit",
+            batch,
+        )
+    };
+    let mut conflict = Batch::default();
+    conflict.put(
+        OVERLAY.into(),
+        Some(before.clone()),
+        Some(stale.into_bytes()),
+    )?;
+    assert!(submit(conflict).is_err());
+    let mut desired = raw.to_vec();
+    ink::retire_lines(&mut desired, [pens[2], pens[6]].into()).unwrap();
+    let (rebuilt, ids) = ink::import_snapshot(&edit, &desired, [8; 16]).unwrap();
+    let shape = label("abc", &[0, 1], 4);
+    let redraw = json!({"shapes":[shape,other,fixed]}).to_string();
+    let after = crate::overlay::restore_refs(redraw.as_bytes(), &ids).unwrap();
+    let mut rebuild = Batch::default();
+    rebuild.put(INK.into(), Some(edit), Some(rebuilt))?;
+    rebuild.put(OVERLAY.into(), Some(before), Some(after.clone()))?;
+    let save = submit(rebuild)?;
+    log.receive(&save.save, &save.objects)?;
+    let rebound = log.read("", OVERLAY, |_| Err(INVALID))?.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rebound).unwrap()["shapes"],
+        serde_json::from_slice::<Value>(&after).unwrap()["shapes"]
+    );
+    Ok(())
+}
+
+#[test]
+fn archived_native_only_erases_replay_in_main_checkpoint_and_draft() -> Result3<()> {
+    use serde_json::{json, Value};
+    const INK: &str = "10000000-1111-4111-8111-111111111111/ink";
+    const OVERLAY: &str = "10000000-1111-4111-8111-111111111111/overlay";
+    let raw = include_bytes!("../../../../fixtures/ferrari-bridge-real-page.rm");
+    let mut pens: Vec<_> = ink::live_lines(raw).unwrap().into_keys().collect();
+    pens.sort_unstable();
+    let shape = |name: &str, kind: &str, ids: &[usize]| {
+        let parts = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &index)| {
+                let (uuid, clock) = pens[index];
+                json!({"partKey":format!("glyph:{i}"),"contentHash":"ink",
+                "items":[{"authorUuid":ink::uuid_string(uuid),"clock":clock}]})
+            })
+            .collect::<Vec<_>>();
+        json!({"shapeId":name,"kind":kind,"props":{"text":name},"x":0,"y":1,"rotation":0,
+            "state":"live","version":{"actor":"browser","ts":1},"renderRevision":"abc","rendered":parts})
+    };
+    let mut shapes = json!({"shapes":[shape("abc","text",&[0,1,2]),
+        shape("d","draw-native",&[3]),shape("e","text",&[4])]});
+    let original = shapes.to_string();
+    shapes["shapes"][2]["opacity"] = json!(0.6);
+    let styled = shapes.to_string();
+    let mut input = Importer::new(vault());
+    let first = receive(
+        &mut input,
+        &packet(
+            (LIVE, ROOT, 0, ""),
+            [
+                (INK, None, raw.as_slice()),
+                (OVERLAY, None, original.as_bytes()),
+            ],
+        ),
+    )?;
+    let mut pages = vec![(first, raw.to_vec())];
+    for index in [1, 2, 0, 3] {
+        let (pin, prior) = pages.last().unwrap();
+        let mut after = prior.clone();
+        ink::retire_lines(&mut after, [pens[index]].into()).unwrap();
+        let id = add(
+            &mut input,
+            (LIVE, pin, 0, ""),
+            Some((INK, Some(prior), &after)),
+        )?;
+        pages.push((id, after));
+    }
+    let (last, current) = pages.last().unwrap();
+    let style = add(
+        &mut input,
+        (LIVE, last, 0, ""),
+        Some((OVERLAY, Some(original.as_bytes()), styled.as_bytes())),
+    )?;
+    let mut main = Log::new(vault());
+    let mut signed = vec![];
+    input.finish(0, |p| {
+        main.receive(&p.save, &p.objects)?;
+        signed.push(p);
+        Ok(())
+    })?;
+    let read = |log: &Log, pin: &str| -> Result3<Value> {
+        let sheet = log.read(pin, OVERLAY, |_| Err(INVALID))?.unwrap();
+        Ok(serde_json::from_slice(&sheet).unwrap())
+    };
+    let expected = |ink: &[u8], sheet: &str| {
+        let bytes = crate::overlay::reconcile_edit(raw, ink, sheet.as_bytes(), None).unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    for (pin, page) in &pages {
+        if pin != &pages[0].0 {
+            assert_eq!(main.changed(pin)?, [INK]);
+        }
+        assert_eq!(main.read(pin, INK, |_| Err(INVALID))?.unwrap(), *page);
+        let view = read(&main, pin)?;
+        let projected = expected(page, &original);
+        assert_eq!(view["shapes"], projected["shapes"]);
+        assert_eq!(
+            view["tombstones"].get("abc"),
+            projected["tombstones"].get("abc")
+        );
+    }
+    let projected = expected(current, &styled);
+    assert_eq!(read(&main, &style)?, projected);
+    assert_eq!(read(&main, "")?, projected);
+    let mut reversed = Log::new(vault());
+    for p in signed.iter().rev() {
+        reversed.receive(&p.save, &p.objects)?;
+    }
+    assert_eq!(read(&reversed, "")?, projected);
+    // A normal writer cannot acquire migration authority by choosing
+    // the import kind, a legacy alias and an arbitrary origin.
+    let mut imitation = Log::new(vault());
+    imitation.receive(&signed[0].save, &signed[0].objects)?;
+    let mut unsigned = Batch::default();
+    unsigned.import(&"8".repeat(64), [7; 32], [8; 32])?;
+    unsigned.put(INK.into(), Some(raw.to_vec()), Some(pages[1].1.clone()))?;
+    let forged = imitation.prepare(
+        log::WriteContext::new(&[6; 32], 1, (0, 0), 7, 0),
+        "import",
+        unsigned,
+    )?;
+    imitation.receive(&forged.save, &forged.objects)?;
+    assert!(read(&imitation, "").is_err());
+    let mut invalid = main.clone();
+    let mut bad = Batch::default();
+    bad.resolve(
+        OVERLAY.into(),
+        Some(projected.to_string().into_bytes()),
+        Some(styled.clone().into_bytes()),
+    )?;
+    let bad = invalid.prepare(
+        log::WriteContext::new(&[5; 32], 1, (0, 0), 7, 0),
+        "edit",
+        bad,
+    )?;
+    invalid.receive(&bad.save, &bad.objects)?;
+    assert!(read(&invalid, "").is_err());
+    let (checkpoint, objects) = main.checkpoint(&[5; 32], 0)?;
+    let mut resumed = Log::new(vault());
+    resumed.resume(&checkpoint.id, &objects)?;
+    assert_eq!(read(&resumed, "")?, projected);
+    let mut draft = Log::new(Vault::new(&[4; 16], &[9; 32])?);
+    let save = draft.prepare(
+        log::WriteContext::new(&[6; 32], 1, (0, 0), 8, 0),
+        "branch",
+        main.fork(&style)?,
+    )?;
+    draft.receive(&save.save, &save.objects)?;
+    draft.link(&main)?;
+    for log in [&mut main, &mut draft] {
+        assert_eq!(read(log, "")?, projected);
+        let mut after = current.clone();
+        ink::retire_lines(&mut after, [pens[6]].into()).unwrap();
+        let mut batch = Batch::default();
+        batch.put(INK.into(), Some(current.clone()), Some(after.clone()))?;
+        let pen_edit = log.prepare(
+            log::WriteContext::new(&[8; 32], 1, (0, 0), 9, 0),
+            "edit",
+            batch,
+        )?;
+        let mut opposite_order = log.clone();
+        log.receive(&pen_edit.save, &pen_edit.objects)?;
+        assert_eq!(read(log, "")?, projected);
+        // Recreate the fully erased shape with a fresh native ID. The
+        // predecessor carries the derived tombstone for this shape.
+        let mut target = raw.to_vec();
+        ink::retire_lines(&mut target, [pens[0], pens[1], pens[2], pens[6]].into()).unwrap();
+        let (next, ids) = ink::import_snapshot(&after, &target, [9; 16]).unwrap();
+        let mut recreated = projected.clone();
+        let mut drawing = shape("d", "draw-native", &[3]);
+        drawing["version"]["ts"] = 2.into();
+        recreated["shapes"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, drawing);
+        let mut invalid = log.clone();
+        let mut reusing = Batch::default();
+        reusing.put(
+            OVERLAY.into(),
+            Some(projected.to_string().into_bytes()),
+            Some(recreated.to_string().into_bytes()),
+        )?;
+        let bad = invalid.prepare(
+            log::WriteContext::new(&[9; 32], 1, (0, 0), 10, 0),
+            "edit",
+            reusing,
+        )?;
+        invalid.receive(&bad.save, &bad.objects)?;
+        assert!(read(&invalid, "").is_err());
+        let rebound = crate::overlay::restore_refs(recreated.to_string().as_bytes(), &ids).unwrap();
+        let mut redraw = Batch::default();
+        redraw.put(INK.into(), Some(after.clone()), Some(next.clone()))?;
+        redraw.put(
+            OVERLAY.into(),
+            Some(projected.to_string().into_bytes()),
+            Some(rebound.clone()),
+        )?;
+        let save = log.prepare(
+            log::WriteContext::new(&[9; 32], 1, (0, 0), 10, 0),
+            "edit",
+            redraw,
+        )?;
+        log.receive(&save.save, &save.objects)?;
+        opposite_order.receive(&save.save, &save.objects)?;
+        opposite_order.receive(&pen_edit.save, &pen_edit.objects)?;
+        assert_eq!(log.state_hash()?, opposite_order.state_hash()?);
+        let actual = log.read("", INK, |_| Err(INVALID))?.unwrap();
+        assert_eq!(ink::live_lines(&actual), ink::live_lines(&next));
+        let mut native = vec![ink::native_changes(None, raw).unwrap()];
+        for edits in pages.windows(2) {
+            native.push(ink::native_changes(Some(&edits[0].1), &edits[1].1).unwrap());
+        }
+        native.push(ink::native_changes(Some(current), &after).unwrap());
+        native.push(ink::native_changes(Some(&after), &next).unwrap());
+        let expected = ink::native_apply(None, &native).unwrap();
+        assert_eq!(Sha256::digest(&actual), Sha256::digest(expected.page()));
+        assert_eq!(
+            actual,
+            opposite_order.read("", INK, |_| Err(INVALID))?.unwrap()
+        );
+        assert_eq!(
+            read(log, "")?,
+            serde_json::from_slice::<Value>(&rebound).unwrap()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn erase_proof_requires_observed_ink_and_a_bound_predecessor() -> Result3<()> {
+    use serde_json::json;
+    const INK: &str = "10000000-1111-4111-8111-111111111111/ink";
+    const OVERLAY: &str = "10000000-1111-4111-8111-111111111111/overlay";
+    let raw = include_bytes!("../../../../fixtures/ferrari-bridge-real-page.rm");
+    let id = ink::live_lines(raw).unwrap().into_keys().min().unwrap();
+    let mut erased = raw.to_vec();
+    ink::retire_lines(&mut erased, [id].into()).unwrap();
+    let item = json!({"authorUuid":ink::uuid_string(id.0), "clock":id.1});
+    let base = json!({"shapes":[{"shapeId":"a","kind":"draw-native","props":{},
+        "state":"live","x":0,"y":0,"rotation":0,"version":{"ts":1,"actor":"x"},
+        "renderRevision":"x","rendered":[{"partKey":"ink","contentHash":"abc","items":[item]}]}]});
+    for case in [
+        "observed",
+        "erase omitted ink",
+        "republished",
+        "new incarnation",
+        "different deletion stamp",
+        "unseen republication source",
+        "omitted original source",
+        "unseen pen",
+        "unseen shape",
+        "prior conversion",
+        "concurrent native",
+        "native missing conversion",
+        "native following conversion",
+        "unobserved replacement",
+        "unobserved conversion",
+        "later conversion",
+        "wrong layer",
+        "loose member",
+        "bound arrow",
+    ] {
+        let mut edits = Log::new(vault());
+        let mut publish = |n: u8,
+                           observed: &[log::Have],
+                           key: &str,
+                           before: Option<Vec<u8>>,
+                           after: Vec<u8>|
+         -> Result3<_> {
+            let mut edit = Batch::default();
+            let branch = [n; 32];
+            let seed = derive(&vault(), "writer", &branch);
+            edit.import(&hex::encode([n; 32]), branch, [n; 32])?;
+            if n >= 9 {
+                edit.resolve(key.to_owned(), before, Some(after))?;
+            } else {
+                edit.put(key.to_owned(), before, Some(after))?;
+            }
+            let p = edits.prepare_at(
+                log::WriteContext::new(&seed, 1, (0, 0), u64::from(n), 0),
+                "import",
+                edit,
+                observed,
+            )?;
+            edits.receive(&p.save, &p.objects)?;
+            Ok(edits.have())
+        };
+        let mut sheet = base.clone();
+        if case == "wrong layer" {
+            sheet["shapes"][0]["layer"] = json!({"authorUuid":null,"clock":88});
+        }
+        if matches!(case, "loose member" | "bound arrow") {
+            let mut linked = sheet["shapes"][0].clone();
+            linked["shapeId"] = "b".into();
+            linked["rendered"] = json!([]);
+            if case == "loose member" {
+                linked["kind"] = "group".into();
+                linked["inkChildren"] = json!([{"shapeId":"ink","index":"a1","item":item}]);
+            } else {
+                linked["kind"] = "arrow".into();
+                linked["props"] = json!({"weftArrowLinks":[{"toId":"a"}]});
+            }
+            sheet["shapes"].as_array_mut().unwrap().push(linked);
+        }
+        let mut initial = publish(1, &[], INK, None, raw.to_vec())?;
+        let opaque = b"held native page";
+        if matches!(
+            case,
+            "prior conversion"
+                | "unobserved conversion"
+                | "unobserved replacement"
+                | "native missing conversion"
+                | "native following conversion"
+        ) {
+            let held = publish(
+                2,
+                if case == "unobserved replacement" {
+                    &[]
+                } else {
+                    &initial
+                },
+                INK,
+                Some(raw.to_vec()),
+                opaque.to_vec(),
+            )?;
+            initial = publish(
+                3,
+                if case == "unobserved conversion" {
+                    &initial
+                } else {
+                    &held
+                },
+                INK,
+                Some(opaque.to_vec()),
+                raw.to_vec(),
+            )?;
+        }
+        if matches!(
+            case,
+            "concurrent native" | "native missing conversion" | "native following conversion"
+        ) {
+            // Repeating the same immutable native data cannot establish
+            // whether that input actually observed the conversion.
+            initial = publish(
+                4,
+                if case == "native following conversion" {
+                    &initial
+                } else {
+                    &[]
+                },
+                INK,
+                None,
+                raw.to_vec(),
+            )?;
+        }
+        let mut before = publish(
+            5,
+            if case == "unseen pen" { &[] } else { &initial },
+            OVERLAY,
+            None,
+            sheet.to_string().into_bytes(),
+        )?;
+        if case == "later conversion" {
+            let held = publish(6, &before, INK, Some(raw.to_vec()), opaque.to_vec())?;
+            before = publish(7, &held, INK, Some(opaque.to_vec()), raw.to_vec())?;
+        }
+        let binding_only = log::missing(&before, &initial)?;
+        let after = publish(
+            8,
+            if case == "unseen shape" {
+                &initial
+            } else if case == "erase omitted ink" {
+                &binding_only
+            } else {
+                &before
+            },
+            INK,
+            Some(raw.to_vec()),
+            erased.clone(),
+        )?;
+        if matches!(
+            case,
+            "republished"
+                | "new incarnation"
+                | "different deletion stamp"
+                | "unseen republication source"
+                | "omitted original source"
+        ) {
+            if case == "different deletion stamp" {
+                // Prior and next agree with each other but neither
+                // describes the lifetime of the original assignment.
+                sheet["tombstones"] = json!({"a":{"ts":0,"actor":"x"}});
+            }
+            let old = sheet.to_string();
+            sheet["shapes"][0]["opacity"] = json!(0.6);
+            if case == "new incarnation" {
+                sheet["shapes"][0]["version"]["ts"] = 2.into();
+            }
+            let repeated = publish(
+                9,
+                if case == "unseen republication source" {
+                    &initial
+                } else {
+                    &after
+                },
+                OVERLAY,
+                Some(old.into_bytes()),
+                sheet.to_string().into_bytes(),
+            )?;
+            if case == "omitted original source" {
+                // The last assignment saw the repeat and the erase,
+                // but omitted the original binding itself.
+                let seen = log::missing(&repeated, &binding_only)?;
+                let bytes = sheet.to_string().into_bytes();
+                publish(10, &seen, OVERLAY, Some(bytes.clone()), bytes)?;
+            }
+        }
+        assert_eq!(edits.read("", INK, |_| Err(INVALID))?.unwrap(), erased);
+        assert_eq!(
+            edits.read("", OVERLAY, |_| Err(INVALID)).is_ok(),
+            matches!(
+                case,
+                "observed"
+                    | "republished"
+                    | "prior conversion"
+                    | "concurrent native"
+                    | "native following conversion"
+            ),
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn forced_aliases_preserve_only_the_exact_positions_of_erased_strokes() -> Result3<()> {
+    use serde_json::{json, Value};
+    const INK: &str = "10000000-1111-4111-8111-111111111111/ink";
+    const OVERLAY: &str = "10000000-1111-4111-8111-111111111111/overlay";
+    let raw = include_bytes!("../../../../fixtures/ferrari-bridge-real-page.rm");
+    let mut pens = ink::live_lines(raw)
+        .unwrap()
+        .into_keys()
+        .collect::<Vec<_>>();
+    pens.sort_unstable();
+    let shape = |slots: [usize; 4]| {
+        let parts = slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                let (uuid, clock) = pens[slot];
+                json!({"partKey":format!("glyph:{i}"),"contentHash":"original",
+                "items":[{"authorUuid":ink::uuid_string(uuid),"clock":clock}]})
+            })
+            .collect::<Vec<_>>();
+        json!({"shapes":[{"shapeId":"label","kind":"text","props":{"text":"abcd"},
+            "state":"live","x":0,"y":0,"rotation":0,"version":{"ts":1,"actor":"x"},
+            "renderRevision":"first","rendered":parts}]})
+    };
+    let mut pages = vec![raw.to_vec()];
+    for gone in [&[0, 2, 3][..], &[1, 4, 5], &[6]] {
+        let mut next = pages.last().unwrap().clone();
+        ink::retire_lines(&mut next, gone.iter().map(|&i| pens[i]).collect()).unwrap();
+        pages.push(next);
+    }
+    let save =
+        |log: &mut Log, index: usize, prior: Option<&Value>, next: Option<&Value>| -> Result3<()> {
+            let n = index as u8 + 1;
+            let mut batch = Batch::default();
+            let branch = [10; 32];
+            let seed = derive(&vault(), "writer", &branch);
+            batch.import(&hex::encode([n; 32]), branch, [n; 32])?;
+            batch.put(
+                INK.into(),
+                index.checked_sub(1).map(|i| pages[i].clone()),
+                Some(pages[index].clone()),
+            )?;
+            if let Some(after) = next {
+                let bytes = Some(after.to_string().into_bytes());
+                if let Some(before) = prior {
+                    batch.resolve(OVERLAY.into(), Some(before.to_string().into_bytes()), bytes)?;
+                } else {
+                    batch.put(OVERLAY.into(), None, bytes)?;
+                }
+            }
+            let pkg = log.prepare(
+                log::WriteContext::new(&seed, n.into(), (0, 0), n.into(), 0),
+                "import",
+                batch,
+            )?;
+            log.receive(&pkg.save, &pkg.objects)?;
+            Ok(())
+        };
+    let mut log = Log::new(vault());
+    let first = shape([0, 1, 2, 3]);
+    let second = shape([0, 1, 4, 5]);
+    let third = shape([0, 1, 4, 6]);
+    save(&mut log, 0, None, Some(&first))?;
+    save(&mut log, 1, Some(&first), Some(&second))?;
+    let read = |log: &Log| -> Result3<Value> {
+        let page = log.read("", OVERLAY, |_| Err(INVALID))?.unwrap();
+        Ok(serde_json::from_slice(&page).unwrap())
+    };
+    assert_eq!(read(&log)?["shapes"][0]["state"], "detached");
+    let mut changed_part = third.clone();
+    changed_part["shapes"][0]["rendered"][0]["partKey"] = "glyph:7".into();
+    let mut changed_props = third.clone();
+    changed_props["shapes"][0]["props"]["text"] = "dcba".into();
+    let mut moved_item = third.clone();
+    let item = moved_item["shapes"][0]["rendered"][0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    moved_item["shapes"][0]["rendered"][1]["items"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, item);
+    for bad in [
+        shape([1, 0, 4, 6]),
+        shape([0, 1, 4, 3]),
+        changed_part,
+        changed_props,
+        moved_item,
+    ] {
+        let mut broken = log.clone();
+        save(&mut broken, 2, Some(&second), Some(&bad))?;
+        assert!(read(&broken).is_err());
+    }
+    save(&mut log, 2, Some(&second), Some(&third))?;
+    let partial = read(&log)?;
+    let label = &partial["shapes"][0];
+    assert_eq!(label["state"], "detached");
+    assert_eq!(label["props"], first["shapes"][0]["props"]);
+    assert_eq!(label["rendered"][0], third["shapes"][0]["rendered"][3]);
+    assert_eq!(log.read("", INK, |_| Err(INVALID))?.unwrap(), pages[2]);
+    save(&mut log, 3, None, None)?;
+    assert_eq!(
+        read(&log)?["tombstones"]["label"],
+        first["shapes"][0]["version"]
+    );
+    Ok(())
 }
 
 #[test]
@@ -427,4 +1335,128 @@ fn installed_v2_restore_tracks_an_offline_physical_erase_across_restart() -> std
         assert!(j.pending_keys().is_empty());
     }
     Ok(())
+}
+
+#[test]
+fn archived_restores_keep_every_signed_commitment_and_exact_selection() -> Result3<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let fixtures: BTreeMap<String, Vec<String>> =
+        serde_json::from_str(include_str!("../../tests/fixtures/restore-v2.json")).unwrap();
+    let mut baseline = Sha256::new();
+    let mut found_append = false;
+    let mut found_checkpoint = false;
+    for (name, packets) in fixtures {
+        let mut input = Importer::new(vault());
+        let mut pins = vec![];
+        for packet in packets {
+            let sealed = STANDARD.decode(packet).unwrap();
+            let id = Vault::id(&sealed);
+            input.ingest(&id, &sealed, false)?;
+            pins.push(id);
+        }
+        let key = "10000000-1111-4111-8111-111111111111/ink";
+        let mut raw = BTreeMap::new();
+        for pin in &pins {
+            let Some(bytes) = input.read(pin, key)? else {
+                continue;
+            };
+            let entry = &input.original.entries[pin];
+            if entry.header.action == Action::Edit
+                && entry.files.get(key).is_some_and(|file| file.appended)
+            {
+                let parent = &entry.header.parent;
+                let fp = input.original.version(parent, key).unwrap();
+                let prior = input.read(parent, key)?.unwrap();
+                assert_eq!(fp.verified_prefix(&bytes), Some(prior.as_slice()));
+                assert!(fp.verified_prefix(&prior[1..]).is_none());
+                assert!(fp.verified_prefix(&bytes[1..]).is_none());
+                found_append = true;
+            }
+            raw.insert(pin, bytes);
+        }
+        *input.recent.borrow_mut() = Recent::default();
+        let mut saves = vec![];
+        input.finish(0, |package| {
+            saves.push(package);
+            Ok(())
+        })?;
+        baseline.update(&name);
+        for package in &saves {
+            baseline.update(&package.save.commitment);
+        }
+        // Delivery order must not change either the original identities
+        // or the materialized selection reached through any old alias.
+        let mut first = None;
+        for _ in 0..2 {
+            let mut log = Log::new(vault());
+            for package in &saves {
+                log.receive(&package.save, &package.objects)?;
+            }
+            let mut digest = Sha256::new();
+            digest.update(log.state_hash()?);
+            for pin in &pins {
+                digest.update(pin);
+                if let Some(bytes) = raw.get(pin) {
+                    let (live, checkpoint) = log.read_archived(pin, key, bytes, &mut false)?;
+                    if let Some(checkpoint) = checkpoint {
+                        assert_eq!(live.as_deref(), Some(checkpoint.page()));
+                        assert_eq!(checkpoint, log.archived_ink(pin, key)?);
+                        found_checkpoint = true;
+                    }
+                }
+                for key in log.keys(pin)? {
+                    let bytes = log.read(pin, &key, |_| Err(INVALID))?.ok_or(INVALID)?;
+                    digest.update(Vault::id(key.as_bytes()));
+                    digest.update(Vault::id(&bytes));
+                    digest.update(log.file_hash(pin, &key)?.ok_or(INVALID)?);
+                }
+            }
+            let selected = digest.finalize();
+            assert_eq!(*first.get_or_insert(selected), selected, "{name}");
+            saves.reverse();
+        }
+        baseline.update(first.unwrap());
+    }
+    assert!(found_append && found_checkpoint);
+    // Captured from f79ded19 before caching older selections.
+    assert_eq!(
+        hex::encode(baseline.finalize()),
+        "b45984882fdd88338691e09554b46ea7bdd4b24862efdf5e7dc38e7d5e95df8f"
+    );
+    Ok(())
+}
+
+#[test]
+fn verified_pieces_keep_large_bases_and_reject_unrelated_assignments() {
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/mako-p1.rm"
+    ));
+    assert!(bytes.len() > 1 << 20);
+    let fingerprint = hash(Some(bytes)).unwrap();
+    let mut recent = Recent::default();
+    let key = "page/ink";
+    recent.insert("a", key, fingerprint, bytes);
+    recent.insert("b", key, fingerprint, bytes);
+    assert!(recent.get("other", key, fingerprint).is_none());
+    assert!(recent.get("a", "other/ink", fingerprint).is_none());
+    assert!(recent
+        .get("a", key, hash(Some(&bytes[..1])).unwrap())
+        .is_none());
+    assert_eq!(
+        recent.get("a", key, fingerprint).as_deref(),
+        Some(bytes.as_slice())
+    );
+    for i in 0..LIMIT / bytes.len() - 1 {
+        recent.insert(&i.to_string(), key, fingerprint, bytes);
+    }
+    assert!(recent.bytes <= LIMIT);
+    assert!(recent.get("b", key, fingerprint).is_none());
+    assert!(recent.get("a", key, fingerprint).is_some());
+    let tiny = &bytes[..1];
+    for i in 0..50 {
+        recent.insert(&i.to_string(), key, hash(Some(tiny)).unwrap(), tiny);
+    }
+    assert_eq!(recent.pieces.len(), 32);
+    assert_eq!(recent.bytes, 32);
 }

@@ -113,6 +113,25 @@ test('materialized page keeps editable strokes and drops private shape history',
     expect(visible.authorTable().get(mark.itemId.part1)).toEqual(authorUuid)
 })
 
+test('only a frozen preview may substitute recovered ink and no live shapes may refer to old placements', async () => {
+    const doc = RmDocument.empty(authorUuid)
+    const mark = stroke(doc), shape = label(mark.itemId.part2)
+    const picture = guest_ink(doc.serialize())
+    const data = source().set(ink, encode(secret))
+    const selected = frozen(data)
+    const calls: string[][] = []
+    Object.assign(selected.stream, { log: { preview_ink: (...args: string[]) => { calls.push(args); return picture } } })
+    await expect(publicState(selected)).rejects.toMatchObject({ sharing: 'ink' })
+    expect(calls).toEqual([])
+    data.set(overlay, encode({ shapes: [{ ...shape, state: 'detached', shapeId: secret, rendered: [] }] }))
+    const output = await publicState(selected, undefined, undefined, true)
+    expect(calls).toEqual([['v', ink]])
+    expect(output.has(overlay)).toBe(false)
+    expect(output.get(ink)).toEqual(picture)
+    data.set(overlay, encode({ shapes: [shape] }))
+    await expect(publicState(selected, undefined, undefined, true)).rejects.toMatchObject({ sharing: 'recovered' })
+})
+
 test('only live image registrations survive the page projection, never detached payloads or filenames', async () => {
     const doc = RmDocument.empty(authorUuid)
     const removed = crypto.randomUUID()

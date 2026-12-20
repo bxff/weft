@@ -280,16 +280,70 @@ impl Log {
             if !scope.files.is_empty() {
                 scope.common = Some(usable)
             }
-            // A late retirement can split ink that a checkpoint combined.
-            // The signed receipts still identify both versions. Only the
-            // affected page needs the unreduced input before it can render.
-            if let Some(prefix) = &self.prefix {
-                for name in prefix.values.keys() {
-                    if let Some(visible) = scope.for_key(name) {
-                        if self.cuts_prefix(prefix, visible)? {
-                            scope.expand.insert(name.clone());
-                        }
+        }
+        // A concurrent annotation can arrive without a native edit.
+        // Keep it visible at its own save, separate from the restarted
+        // page. Native edits must still pass the full replay checks.
+        // Keep each split through later retirements, even after another
+        // writer has acknowledged the detached save.
+        for (key, cuts) in &self.restarts {
+            let selection = scope.for_key(key).or(have);
+            let page = key.strip_suffix("/ink").ok_or(INVALID)?;
+            let mut detached = Vec::new();
+            let hidden = |rank: &Rank, receipt: &Receipt| {
+                selection.map_or(receipt.named_draft.is_some(), |h| !rank.in_set(h))
+            };
+            for cut in cuts {
+                let restart = self.timeline.get(cut).ok_or(INVALID)?;
+                if hidden(cut, restart) {
+                    continue;
+                }
+                for (at, receipt) in &self.timeline {
+                    if receipt.changed.contains(key)
+                        || at.in_set(&restart.seen)
+                        || cut.in_set(&receipt.seen)
+                        || hidden(at, receipt)
+                        || !receipt.changed.iter().any(|k| annotation(k) == Some(page))
+                    {
+                        continue;
                     }
+                    inventory::add(&mut detached, &at.writer, at.seq);
+                }
+            }
+            if !detached.is_empty() {
+                let visible = match selection {
+                    Some(have) => missing(have, &detached)?,
+                    None => missing(&missing(&self.index.have, &self.archived)?, &detached)?,
+                };
+                scope.visible.insert(page.to_owned(), visible);
+                let hidden = scope.sheets.entry(page.to_owned()).or_default();
+                *hidden = inventory::union(hidden, &detached);
+            }
+        }
+        if let Some(prefix) = &self.prefix {
+            for name in prefix.values.keys() {
+                // A late retirement can split ink that a checkpoint combined.
+                let visible = scope.for_key(name);
+                if let Some(selection) = visible {
+                    if self.cuts_prefix(prefix, selection)? {
+                        scope.expand.insert(name.clone());
+                        continue;
+                    }
+                }
+                // An archive append must verify the original signed inputs
+                // even when the checkpoint predates the append. A later
+                // removal ends that page lifetime and drops the prefix.
+                if !name.ends_with("/ink") {
+                    continue;
+                }
+                let path = self.paths.get(name).ok_or(INVALID)?;
+                let (removed, restart) = delta::page_boundaries(
+                    path.iter().filter(|(_, v)| v.visible(visible.or(have))),
+                );
+                if restart.is_some()
+                    && removed.is_none_or(|r| prefix.last.get(name).is_some_and(|p| r < p))
+                {
+                    scope.expand.insert(name.clone());
                 }
             }
         }
@@ -325,6 +379,21 @@ impl Log {
                 .iter()
                 .any(|f| f.strip_suffix("/ink").is_some_and(affected))
             {
+                return Ok(false);
+            }
+        }
+        // A restart preserves the page UUID and its paper. Never rebase a
+        // stale editor's text, name or ordering onto that new assignment.
+        if !self.restarts.is_empty() {
+            let current = self.paper_scope(None)?;
+            let earlier = self.paper_scope(Some(&observed))?;
+            if self.restarts.keys().any(|key| {
+                let before = Some(earlier.for_key(key).unwrap_or(&observed));
+                let now = current.for_key(key);
+                key.strip_suffix("/ink").is_some_and(affected)
+                    && (self.unshared_restart(key, now, self, before)
+                        || self.unshared_restart(key, before, self, now))
+            }) {
                 return Ok(false);
             }
         }
@@ -390,7 +459,7 @@ enum Paper {
 }
 type Sheets = BTreeMap<String, Paper>;
 
-fn annotation(key: &str) -> Option<&str> {
+pub(super) fn annotation(key: &str) -> Option<&str> {
     let (id, file) = key.split_once('/')?;
     let id = if file == "name" {
         id.strip_prefix("page-").unwrap_or(id)

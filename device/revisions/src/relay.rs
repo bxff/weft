@@ -211,6 +211,34 @@ enum Storage<'a> {
 }
 
 impl Storage<'_> {
+    fn preflight_import(
+        &mut self,
+        old: &Journal,
+        migration: &Inventory,
+        wanted: &[Have],
+    ) -> io::Result<()> {
+        // A tablet or another browser can already have contributed v3
+        // saves. Exercise that union before publishing a partial import.
+        let mut combined = self.with(|j| Ok(j.log().clone()))?;
+        if !combined.have().is_empty() {
+            for id in old.ordered(wanted) {
+                let (save, objects) = old.package(&id)?;
+                combined
+                    .receive(&save, &objects)
+                    .map_err(io::Error::other)?;
+            }
+            if combined
+                .fingerprint(&migration.have)
+                .map_err(io::Error::other)?
+                != migration.tag
+            {
+                return Err(invalid());
+            }
+            combined.state_hash().map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
     fn with<T>(&mut self, f: impl FnOnce(&mut Journal) -> io::Result<T>) -> io::Result<T> {
         match self {
             Self::Local(log) => f(log),
@@ -626,9 +654,12 @@ impl Feed {
         empty.generation = current.generation;
         old.confirm(&empty)?;
         old.import_history(importer, vec![])?;
+        // Receipts cover individual saves. Materialize their combined result before upload.
+        old.log().state_hash().map_err(io::Error::other)?;
         let migration = old.inventory();
         let wanted = log::missing(&migration.have, &current.have).map_err(io::Error::other)?;
         if !wanted.is_empty() {
+            disk.preflight_import(&old, &migration, &wanted)?;
             let result = self
                 .push(&mut Storage::Local(&mut old), &current, &wanted)
                 .await;
@@ -1097,6 +1128,100 @@ mod retirement {
         assert!(!InventoryFlags::read(&headers).import_retired);
         headers.insert(key, "0".parse().unwrap());
         assert!(!InventoryFlags::read(&headers).import_retired);
+    }
+
+    #[test]
+    fn migration_preflight_checks_existing_receipts_and_complete_pages() -> io::Result<()> {
+        use crate::log::{Batch, WriteContext};
+        const INK: &str = "10000000-1111-4111-8111-111111111111/ink";
+        let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
+        let dir = tempfile::tempdir()?;
+        let mut old = Journal::open(dir.path(), vault.clone())?;
+        let packets: std::collections::BTreeMap<String, Vec<String>> =
+            serde_json::from_str(include_str!("../tests/fixtures/restore-v2.json"))?;
+        let mut importer = crate::legacy::Importer::new(vault.clone());
+        for packet in &packets["siblings"][..2] {
+            let bytes = STANDARD.decode(packet).unwrap();
+            importer.ingest(&Vault::id(&bytes), &bytes, false).unwrap();
+        }
+        old.import_history(importer, Vec::new())?;
+        let migration = old.inventory();
+        let first = old.initial().unwrap();
+        let (prior, refs) = old.package(first)?;
+        let seed = crate::legacy::writer_seed(&vault, &prior, &refs).unwrap();
+        let branch = prior.legacy_origin(&vault, &refs).unwrap();
+        let ink = old
+            .log()
+            .read(first, INK, |_| unreachable!())
+            .unwrap()
+            .unwrap();
+        let check = |local: &mut Journal| {
+            let wanted = log::missing(&migration.have, &local.inventory().have).unwrap();
+            assert!(!wanted.is_empty());
+            let tag = local.log().tag();
+            let result = Storage::Local(local).preflight_import(&old, &migration, &wanted);
+            assert_eq!(local.log().tag(), tag);
+            result
+        };
+
+        let matching_dir = tempfile::tempdir()?;
+        let mut matching = Journal::open(matching_dir.path(), vault.clone())?;
+        matching.receive(&prior, &refs)?;
+        check(&mut matching)?;
+
+        // A different signed save occupies the expected writer and counter.
+        // Even if it holds the same page, it cannot vouch for this prefix.
+        let changed_dir = tempfile::tempdir()?;
+        let mut changed = Journal::open(changed_dir.path(), vault.clone())?;
+        let mut batch = Batch::default();
+        batch.import(&"a".repeat(64), branch, [7; 32]).unwrap();
+        batch.put(INK.into(), None, Some(ink)).unwrap();
+        let alternate = changed
+            .log()
+            .prepare(WriteContext::new(&seed, 1, (0, 0), 0, 0), "import", batch)
+            .unwrap();
+        changed.receive(&alternate.save, &alternate.objects)?;
+        assert_eq!(changed.log().have(), matching.log().have());
+        assert_ne!(changed.log().tag(), matching.log().tag());
+        let mut readable = changed.log().clone();
+        let (next, objects) = old.package(&old.ids()[1])?;
+        readable.receive(&next, &objects).unwrap();
+        readable.state_hash().unwrap();
+        assert_eq!(
+            check(&mut changed).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // The combined log must remain readable after merging an existing opaque page.
+        let local_dir = tempfile::tempdir()?;
+        let mut local = Journal::open(local_dir.path(), vault)?;
+        let mut held = Batch::default();
+        held.put(INK.into(), None, Some(vec![7])).unwrap();
+        let entry = local
+            .log()
+            .prepare(WriteContext::new(&[3; 32], 1, (0, 0), 1, 0), "edit", held)
+            .unwrap();
+        local.receive(&entry.save, &entry.objects)?;
+        local.log().state_hash().unwrap();
+        old.log().state_hash().unwrap();
+        assert_eq!(
+            check(&mut local).unwrap_err().to_string(),
+            "Page needs an earlier edit or an updated reader"
+        );
+
+        // Once the relay retires import, a fresh cache may only see the
+        // final signed v3 rows and the directory's original legacy alias.
+        for id in old.ids() {
+            let (save, objects) = old.package(id)?;
+            local.receive(&save, &objects)?;
+        }
+        local.confirm(&local.inventory())?;
+        let pin = old.log().legacy_pin(first).unwrap();
+        assert!(local.fully_confirmed() && local.is_confirmed(pin));
+        assert!(local.log().state_hash().is_err());
+        assert!(local.check_import(Some(pin), true).is_err());
+        assert!(local.check_import(Some(pin), false)?);
+        Ok(())
     }
 
     #[test]

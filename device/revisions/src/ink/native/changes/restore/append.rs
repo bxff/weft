@@ -74,6 +74,105 @@ fn unchanged_photos(a: &Page, b: &Page, pen: Key, origin: Option<Key>) -> Option
     require(left == right)
 }
 
+// The movement origin must identify one pen on the same layer in all
+// three observations. Its sequence predecessor is a separate reference.
+fn original_move(
+    pages: [&Page; 3],
+    prior: &NativeCheckpoint,
+    tail: Item,
+    table: &Table,
+    missing: bool,
+) -> Option<()> {
+    let Value::Line(_, key, Some(origin)) = tail.value else {
+        return None;
+    };
+    let source = pages[0].items.get(&origin)?;
+    require(
+        source.parent == tail.parent
+            && source.header[3] == 5
+            && source.links.deleted <= 1
+            && matches!(source.value, Value::Line(..) | Value::Empty)
+            && !prior
+                .view
+                .evidence
+                .implicit
+                .contains(&resolved(origin, table)),
+    )?;
+    // CC44F0 scans from the start at a missing neighbor. Require an
+    // actual gap with no other references, including older move families.
+    let left = tail.links.left;
+    if missing {
+        let gap = resolved(left, table);
+        require(!prior.view.evidence.winners.iter().any(|m| m.0 == gap))?;
+    }
+    for page in pages {
+        let spans = ranges(&page.items)?;
+        require(
+            page.items.get(&origin) == Some(source) && covering(&spans, origin) == Some(origin),
+        )?;
+        if !missing {
+            continue;
+        }
+        require(
+            covering(&spans, left).is_none()
+                && !page.layers.contains_key(&left)
+                && !page.trees.contains_key(&left),
+        )?;
+        for tree in page.trees.values() {
+            require(tree.node != left && tree.parent != left)?;
+        }
+        for node in page.layers.values().chain(page.info.iter()) {
+            for field in node.fields.values() {
+                require(!matches!(field.value, Field::Ref(id) if id == left))?;
+            }
+        }
+        for (&id, i) in &page.items {
+            if id == key {
+                continue;
+            }
+            require(i.parent != left && i.links.left != left && i.links.right != left)?;
+            match i.value {
+                Value::Group(node) => require(node != left)?,
+                Value::Line(_, _, Some(from)) => require(from != left)?,
+                Value::Image(image) => require(image.origin() != Some(left))?,
+                _ => (),
+            }
+        }
+    }
+    Some(())
+}
+
+// A tablet file can retain a losing move after the signed checkpoint
+// replaced it with a generated tombstone. Omission or a user erase
+// cannot stand in for the exact record and its original winner.
+fn hidden_move(
+    item: Item,
+    saved: Item,
+    table: &Table,
+    [before, after, prior]: [&NativeCheckpoint; 3],
+    aliased: &BTreeSet<Portable>,
+) -> Option<()> {
+    let Value::Line(_, stamp, Some(origin)) = item.value else {
+        return None;
+    };
+    require(stamp == item.links.id && saved == item.erase(item.header))?;
+    let loser = resolved(stamp, table);
+    let family = resolved(origin, table);
+    for cp in [before, after, prior] {
+        require(cp.view.evidence.generated.binary_search(&loser).is_ok())?;
+    }
+    let winner = |cp: &NativeCheckpoint| {
+        let winners = &cp.view.evidence.winners;
+        let i = winners.binary_search_by_key(&family, |pair| pair.0).ok()?;
+        Some(winners[i].1)
+    };
+    let first = winner(before)?;
+    for (author, clock) in [loser, family, first] {
+        require(!aliased.contains(&(uuid(author), clock)))?;
+    }
+    require(rank(first) > rank(loser) && winner(prior)? == first)
+}
+
 fn append_original(
     before: &[u8],
     after: &[u8],
@@ -143,10 +242,11 @@ fn append_original(
         };
         Some((*by_name.get(&a)?, c))
     };
+    let spans = ranges(&live.items)?;
     require(
         !aliases.contains_key(&id)
             && !aliases.values().any(|&v| v == id)
-            && covering(&ranges(&live.items)?, key).is_none()
+            && covering(&spans, key).is_none()
             && !live.layers.contains_key(&key)
             && !live.trees.contains_key(&key),
     )?;
@@ -159,15 +259,78 @@ fn append_original(
     )?;
     unchanged_photos(&raw, &selected, key, origin)?;
     unchanged_photos(&selected, &live, key, origin)?;
-    let mut expected = row(&selected, &table, parent, false)?;
+    let mapped = lookup(tail.links.left)?;
+    let missing = match covering(&spans, mapped) {
+        Some(neighbor) if mapped != END => {
+            require(live.items.get(&neighbor)?.parent == parent)?;
+            false
+        }
+        _ => mapped != END,
+    };
+    let mut raw_order = row(&raw, &table, parent, false)?;
+    require(raw_order.pop() == Some(key))?;
+    let old = row(&live, &table, parent, false)?;
+    let carried = raw_order.len() != old.len();
+    let strict = missing || carried;
+    let mut expected = row(&selected, &table, parent, strict)?;
     require(expected.pop() == Some(key) && selected.items.get(&key) == Some(&tail))?;
     let expected = expected
         .into_iter()
         .map(lookup)
         .collect::<Option<Vec<_>>>()?;
-    let mut raw_order = row(&raw, &table, parent, false)?;
-    require(raw_order.pop() == Some(key))?;
-    let old = row(&live, &table, parent, false)?;
+    if strict {
+        let from = origin?;
+        let aliased = aliases
+            .keys()
+            .chain(aliases.values())
+            .copied()
+            .collect::<BTreeSet<_>>();
+        require(
+            mapped.0 != 0
+                && mapped == tail.links.left
+                && from.0 != 0
+                && from.1 < key.1
+                && !aliased.contains(&export(from))
+                && !aliased.contains(&export(mapped))
+                && raw_order.len() >= old.len(),
+        )?;
+        original_move([&raw, &selected, &live], prior, tail, &table, missing)?;
+        row(&raw, &table, parent, true)?;
+        row(&live, &table, parent, true)?;
+        let prefix = Page::view(before, &Slots::new(&names, &table)?, &table)?;
+        require(row(&prefix, &table, parent, true)? == raw_order)?;
+        if carried {
+            let start = identity_apply(&[native_changes(None, before)?])?;
+            let mut visible = Vec::with_capacity(old.len());
+            for source in raw_order {
+                if start
+                    .view
+                    .evidence
+                    .generated
+                    .binary_search(&resolved(source, &table))
+                    .is_ok()
+                {
+                    hidden_move(
+                        raw.items[&source],
+                        *live.items.get(&source)?,
+                        &table,
+                        [&start, &normalized, prior],
+                        &aliased,
+                    )?;
+                } else {
+                    visible.push(source);
+                }
+            }
+            raw_order = visible;
+        }
+        require(
+            raw_order
+                .iter()
+                .copied()
+                .map(lookup)
+                .eq(old.iter().copied().map(Some)),
+        )?;
+    }
     let mut survivors = old.iter().copied().collect::<BTreeSet<_>>();
     require(raw_order.len() == old.len())?;
     let generated = &normalized.view.evidence.generated;
@@ -185,7 +348,8 @@ fn append_original(
             // movement link. Never turn a losing placement into fresh ink.
             if generated.binary_search(&resolved(source, &table)).is_ok() {
                 require(
-                    movement.is_some_and(|m| m.1 > 0)
+                    !strict
+                        && movement.is_some_and(|m| m.1 > 0)
                         && selected.items.get(&source)?.value == Value::Empty,
                 )?;
                 live.items[&target] = previous.erase(previous.header);
@@ -194,18 +358,11 @@ fn append_original(
             require(previous.value == item.value)?;
         }
     }
-    require(row(&live, &table, parent, false)? == expected)?;
+    if !strict {
+        require(row(&live, &table, parent, false)? == expected)?;
+    }
     if let Some(origin) = origin {
         require(lookup(origin)? == origin)?;
-    }
-    let mapped = lookup(tail.links.left)?;
-    if mapped != END {
-        require(
-            live.items
-                .get(&covering(&ranges(&live.items)?, mapped)?)?
-                .parent
-                == parent,
-        )?;
     }
     // CC03E0 rejects newer neighbors. CC44F0 keeps the original link
     // when no such row exists and starts the scan from the beginning.
@@ -213,10 +370,17 @@ fn append_original(
     if mapped.1 < key.1 {
         tail.links.left = mapped;
     } else {
-        require(covering(&ranges(&live.items)?, tail.links.left).is_none())?;
+        require(covering(&spans, tail.links.left).is_none())?;
     }
     require(live.items.insert(key, tail).is_none())?;
     live.order.push(Record::Item(key));
+    if strict {
+        require(
+            row(&live, &table, parent, true)?
+                .into_iter()
+                .eq(old.iter().copied().chain([key])),
+        )?;
+    }
     let bytes = live.write(
         &current,
         &table,
@@ -225,6 +389,17 @@ fn append_original(
     let edit = native_changes(Some(installed), &bytes)?;
     require(!edit.initial && !edit.is_empty())?;
     let output = native_apply(Some(prior), std::slice::from_ref(&edit))?;
+    if strict {
+        // Neither exception can justify rewriting an edit. Replay
+        // just the original suffix against the same signed checkpoint.
+        // Equality includes erased moves and all other hidden evidence.
+        let original = native_changes(Some(before), after)?;
+        require(
+            !original.initial
+                && !original.is_empty()
+                && native_apply(Some(prior), &[original])? == output,
+        )?;
+    }
     let actual = Page::view(
         output.page(),
         &Slots::new(&authors(output.page())?, &table)?,
@@ -232,6 +407,25 @@ fn append_original(
     )?;
     actual.verify_placements()?;
     unchanged_photos(&live, &actual, key, origin)?;
+    if strict {
+        // A higher placement may hide an earlier member of this move
+        // family. Only the native merger may decide that, on both inputs.
+        // Never submit an explicit deletion for a generated loser.
+        for id in old {
+            let previous = live.items[&id];
+            if actual.items.get(&id)?.value == Value::Empty {
+                let loser = resolved(id, &table);
+                let hidden = previous.erase(previous.header);
+                require(
+                    matches!(previous.value, Value::Line(_, _, Some(from)) if Some(from) == origin)
+                        && generated.binary_search(&loser).is_ok()
+                        && output.view.evidence.generated.binary_search(&loser).is_ok()
+                        && actual.items[&id] == hidden,
+                )?;
+                live.items[&id] = hidden;
+            }
+        }
+    }
     require(
         row(&actual, &table, parent, true)?
             .into_iter()

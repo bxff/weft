@@ -58,6 +58,14 @@ impl Log {
             let Some(last) = rank else {
                 return Err(INVALID);
             };
+            // A summary attests the edit with the checkpoint writer. Keep
+            // the original signed migration body for archive appends.
+            if path
+                .values()
+                .any(|v| matches!(v.data, Change::ArchiveAppend(..)))
+            {
+                return Err(HISTORY);
+            }
             // A later recognized sidecar cannot vouch for earlier
             // unknown values. Preserve each assignment as evidence.
             let reduce = !name.starts_with("native/")
@@ -158,10 +166,16 @@ impl Log {
             &signed.signature,
         )?;
         let snapshot: Snapshot = wire::decode(&signed.data)?;
-        if snapshot.rules != RULES {
+        if snapshot.rules != RULES
+            || snapshot.history.values().any(|path| {
+                path.values()
+                    .any(|v| matches!(v.data, Change::ArchiveAppend(..)))
+            })
+        {
             return Err(HISTORY);
         }
         let mut result = Self::new(self.vault.clone());
+        result.paths = snapshot.history;
         for (rank, receipt) in snapshot.timeline {
             if rank.stream != scope
                 || !rank.valid()
@@ -189,7 +203,6 @@ impl Log {
             return Err(INVALID);
         }
         result.origins = snapshot.origins;
-        result.paths = snapshot.history;
         for name in snapshot.prefix.values.keys() {
             // Older checkpoints could have reduced an unfamiliar
             // resource to its last value. Replay its signed saves before

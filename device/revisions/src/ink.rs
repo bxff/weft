@@ -86,26 +86,29 @@ fn pen_payload(data: &mut &[u8], version: u8, native: bool) -> Option<()> {
 }
 
 mod native;
-#[cfg(unix)]
-pub(crate) use native::changes::rebind_physical;
-#[cfg(test)]
-pub(crate) use native::changes::restore_annotation;
 pub(crate) use native::changes::{
-    append_projected, apply_borrowed, covered_tail, identity_apply, identity_hash, import_snapshot,
-    rebind_snapshot, recorded_restore, snapshot_changes, unattached_ink,
+    append_projected, apply_borrowed, archive_append, covered_tail, held_replacement,
+    identity_apply, identity_hash, import_snapshot, pending_successor, rebind_snapshot,
+    recorded_restore, recovered_pen, selected_snapshot, snapshot_changes, unattached_ink,
 };
+#[cfg(unix)]
+pub(crate) use native::changes::{covered_append, rebind_physical};
 pub use native::changes::{
     native_apply, native_changes, native_hash, native_merge, native_restore, NativeChange,
     NativeCheckpoint,
 };
+#[cfg(test)]
+pub(crate) use native::changes::{pending_ink, restore_annotation};
 pub(crate) use native::guest_delta;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) use native::recovered_preview;
 #[cfg(unix)]
 pub(crate) use native::{appended_to, erased_new, extended_parent};
-pub use native::{empty_page, guest_assets, guest_ink, Portable};
 pub(crate) use native::{
-    line_changes, live_line_origins, live_lines, live_placements, placement_changes, retire_lines,
-    retired, uuid_string, LineChanges,
+    covered_glyph, erased_pen_layers, line_changes, live_line_origins, live_lines, live_placements,
+    placement_changes, retire_lines, retired, uuid_string, vacant_covered_pens, LineChanges,
 };
+pub use native::{empty_page, guest_assets, guest_ink, Portable};
 
 /// Legacy pages have no v6 image bindings. A malformed v6 page must not
 /// silently bypass the check as legacy data.

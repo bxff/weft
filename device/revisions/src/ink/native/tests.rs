@@ -40,6 +40,382 @@ fn read(bytes: &[u8]) -> Page<'_> {
 }
 
 #[test]
+fn a_new_text_glyph_can_collide_with_an_old_compact_erase() {
+    use serde_json::json;
+    let mut base = page(2);
+    stroke(&mut base, (1, 14), END, 0, false);
+    stroke(&mut base, (2, 40), (1, 14), 0, false);
+    let mut first = Writer {
+        data: base.data.clone(),
+        ..Writer::default()
+    };
+    for clock in 15..=19 {
+        stroke(&mut first, (1, clock), (1, clock - 1), 0, false);
+    }
+    let mut raw = Writer {
+        data: base.data.clone(),
+        ..Writer::default()
+    };
+    Item {
+        header: [0, 0, 2, 5],
+        parent: (0, 11),
+        links: Links {
+            id: (1, 15),
+            left: (1, 14),
+            right: END,
+            deleted: 5,
+        },
+        value: Value::Empty,
+    }
+    .write(&mut raw);
+    let previous = raw.data.clone();
+    for clock in 16..=22 {
+        stroke(&mut raw, (1, clock), (1, clock - 1), 1, false);
+    }
+    let (projected, pens) =
+        crate::ink::covered_tail(&raw.data, &BTreeMap::new(), &previous).unwrap();
+    let suffix = [([1; 16], 20), ([1; 16], 21)];
+    let check = |older: &[u8]| {
+        covered_glyph(
+            older,
+            &raw.data,
+            &pens,
+            &suffix,
+            &projected,
+            &BTreeMap::new(),
+        )
+    };
+    assert_eq!(check(&previous), Some(([0; 16], 11)));
+    assert_eq!(pens.len(), 4);
+    assert_eq!(live_lines(&projected).unwrap().len(), 5);
+    assert!(check(&first.data).is_none());
+    assert!(check(&raw.data).is_none());
+    let mut different = read(&previous);
+    different.items[&(1, 15)].links.left = END;
+    let names = authors(&previous).unwrap();
+    let other = different.write(&names, &names, 0).unwrap();
+    assert!(check(&other).is_none());
+    let mut occupied = Writer {
+        data: previous.clone(),
+        ..Writer::default()
+    };
+    stroke(&mut occupied, (1, 20), (1, 19), 1, false);
+    assert!(check(&occupied.data).is_none());
+    let mut reversed = Writer {
+        data: previous.clone(),
+        ..Writer::default()
+    };
+    for clock in [16, 17, 18, 19, 21, 20, 22] {
+        stroke(&mut reversed, (1, clock), (1, clock - 1), 1, false);
+    }
+    assert!(covered_glyph(
+        &previous,
+        &reversed.data,
+        &pens,
+        &suffix,
+        &projected,
+        &BTreeMap::new()
+    )
+    .is_none());
+    let mut wrong = read(&raw.data);
+    wrong.items[&(1, 21)].links.left = (1, 14);
+    assert!(covered_glyph(
+        &previous,
+        &wrong.write(&names, &names, 0).unwrap(),
+        &pens,
+        &suffix,
+        &projected,
+        &BTreeMap::new()
+    )
+    .is_none());
+    let bad_alias = BTreeMap::from([(suffix[0], ([2; 16], 40))]);
+    assert!(covered_glyph(&previous, &raw.data, &pens, &suffix, &projected, &bad_alias).is_none());
+    let part = |key, first, last| {
+        let items = (first..=last)
+            .map(|clock| json!({"clock":clock, "authorUuid":uuid_string([1;16])}))
+            .collect::<Vec<_>>();
+        json!({"partKey":format!("glyph:{key}"),"items":items,"contentHash":format!("hash-{key}")})
+    };
+    let label = |name: &str, ts, parts| {
+        json!({"shapes":[{"shapeId":"a","kind":"text","props":{"text":name,"font":"sans"},
+            "version":{"actor":"editor","ts":ts},"state":"live","x":1,"y":2,"rotation":0,
+            "renderRevision":name,"rendered":parts}]})
+    };
+    let old = label("a b", 1, vec![part(0, 14, 14), part(2, 15, 19)]);
+    let new = label(
+        "axc",
+        2,
+        vec![part(0, 14, 14), part(1, 16, 21), part(2, 22, 22)],
+    );
+    let (repaired, live) = crate::overlay::covered_redraw(
+        old.to_string().as_bytes(),
+        new.to_string().as_bytes(),
+        &projected,
+        &pens,
+    )
+    .unwrap();
+    assert_eq!(live, suffix);
+    assert!(
+        crate::overlay::excludes_pens(Some(&repaired), &pens, Some(&projected), None).is_some()
+    );
+    assert!(
+        crate::overlay::excludes_pens(Some(old.to_string().as_bytes()), &pens, None, None)
+            .is_none()
+    );
+    for (path, value) in [
+        ("/shapeId", json!("b")),
+        ("/x", json!(3)),
+        ("/version/actor", json!("other")),
+        ("/version/ts", json!(1)),
+        ("/renderRevision", json!("")),
+        ("/rendered/1/partKey", json!("glyph:+1")),
+        ("/rendered/1/contentHash", json!("hash-2")),
+        ("/rendered/1/items", part(1, 17, 19)["items"].clone()),
+        ("/rendered/2/items", part(2, 27, 27)["items"].clone()),
+        ("/props", old["shapes"][0]["props"].clone()),
+    ] {
+        let mut changed = new.clone();
+        *changed["shapes"][0].pointer_mut(path).unwrap() = value;
+        assert!(
+            crate::overlay::covered_redraw(
+                old.to_string().as_bytes(),
+                changed.to_string().as_bytes(),
+                &projected,
+                &pens
+            )
+            .is_none(),
+            "{path}"
+        );
+    }
+    let mut later = Writer {
+        data: previous.clone(),
+        ..Writer::default()
+    };
+    for clock in 16..=23 {
+        stroke(&mut later, (1, clock), (1, clock - 1), 1, clock == 16);
+    }
+    let mut partial = Writer {
+        data: previous.clone(),
+        ..Writer::default()
+    };
+    for clock in 20..=23 {
+        stroke(&mut partial, (1, clock), (1, clock - 1), 1, clock == 21);
+    }
+    let mut final_rows = Writer {
+        data: previous.clone(),
+        ..Writer::default()
+    };
+    for clock in 20..=27 {
+        stroke(&mut final_rows, (1, clock), (1, clock - 1), 1, clock == 21);
+    }
+    let fixed = label(
+        "axy",
+        3,
+        vec![part(0, 14, 14), part(1, 24, 27), part(2, 22, 22)],
+    );
+    // The signed selection retains replacements 41..44 instead of marks
+    // 16..19. Retire these in a second authenticated native save.
+    let mut restored = base;
+    for clock in 41..=44 {
+        stroke(&mut restored, (2, clock), (2, clock - 1), 1, false);
+    }
+    for clock in 20..=22 {
+        let left = if clock == 20 { (2, 44) } else { (1, clock - 1) };
+        stroke(&mut restored, (1, clock), left, 1, false);
+    }
+    let signed = crate::legacy::assert_covered_glyph(
+        [
+            &first.data,
+            &previous,
+            &raw.data,
+            &later.data,
+            &partial.data,
+            &final_rows.data,
+        ],
+        [
+            old.to_string().as_bytes(),
+            new.to_string().as_bytes(),
+            fixed.to_string().as_bytes(),
+        ],
+        &restored.data,
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        let aliases = (16..=19)
+            .map(|clock| (([1; 16], clock), ([2; 16], clock + 25)))
+            .collect::<BTreeMap<_, _>>();
+        // In the original pair, pen 40 appears after 22 physically
+        // but before 20 in the signed selection. Keep that mismatch held.
+        let mut append = Writer {
+            data: raw.data.clone(),
+            ..Writer::default()
+        };
+        stroke(&mut append, (1, 23), (1, 22), 1, false);
+        assert!(changes::covered_append(&raw.data, &append.data, &aliases, &signed).is_none());
+        let mut aligned = read(&raw.data);
+        aligned.items[&(2, 40)].links.right = (1, 15);
+        let before = &aligned.write(&names, &names, 0).unwrap();
+        let mut append = Writer {
+            data: before.clone(),
+            ..Writer::default()
+        };
+        stroke(&mut append, (1, 23), (1, 22), 1, false);
+        assert!(
+            changes::rebind_physical(before, &append.data, &aliases, || Some(signed.clone()))
+                .is_none()
+        );
+        let (old, new) = changes::covered_append(before, &append.data, &aliases, &signed).unwrap();
+        assert_eq!(old, signed.page());
+        let mut expected = live_lines(&old).unwrap();
+        let lines = live_lines(&new).unwrap();
+        let id = ([1; 16], 23);
+        assert!(expected.insert(id, lines[&id]).is_none());
+        assert_eq!(lines, expected);
+        assert!(changes::covered_append(before, &later.data, &aliases, &signed).is_none());
+        assert!(changes::covered_append(before, &append.data, &BTreeMap::new(), &signed).is_none());
+        let mut migrated = append.data.clone();
+        let at = migrated
+            .windows(4)
+            .position(|w| w == [0x1f, 1, 1, 0x21])
+            .unwrap();
+        migrated[at + 2] = 2;
+        assert!(
+            changes::covered_append(&migrated[..before.len()], &migrated, &aliases, &signed)
+                .is_none()
+        );
+        let mut ambiguous = Writer {
+            data: before.clone(),
+            ..Writer::default()
+        };
+        stroke(&mut ambiguous, (1, 23), (1, 14), 1, false);
+        assert!(changes::covered_append(before, &ambiguous.data, &aliases, &signed).is_none());
+        stroke(&mut append, (1, 24), (1, 23), 1, false);
+        assert!(changes::covered_append(before, &append.data, &aliases, &signed).is_none());
+    }
+}
+
+#[test]
+fn covered_alias_rejects_text_and_tree_references() {
+    let aliases = BTreeMap::from([(([1; 16], 16), ([2; 16], 41))]);
+    let check = |bytes: &[u8]| vacant_covered_pens(bytes, &aliases, &aliases).is_some();
+    let heading = |first| {
+        let mut w = Writer {
+            data: typed_at(2, Some("\n"), true, first),
+            ..Writer::default()
+        };
+        stroke(&mut w, (2, 41), END, 1, true);
+        w.data
+    };
+    // The one-character heading uses the following clock for its style.
+    let unrelated = heading(39);
+    assert!(check(&unrelated));
+    let mut tree = read(&unrelated);
+    tree.trees.get_mut(&(0, 11)).unwrap().parent = (1, 16);
+    let names = authors(&unrelated).unwrap();
+    let dangling = tree.write(&names, &names, 0).unwrap();
+    assert!(!check(&heading(40)));
+    assert!(!check(&dangling));
+}
+
+#[test]
+fn covered_alias_does_not_vacate_an_occupied_direct_id() {
+    let aliases = BTreeMap::from([(([1; 16], 16), ([2; 16], 41))]);
+    let check = |bytes: &[u8]| vacant_covered_pens(bytes, &aliases, &aliases);
+    let mut base = page(2);
+    stroke(&mut base, (1, 14), END, 1, false);
+    stroke(&mut base, (2, 41), (1, 14), 1, true);
+    assert!(check(&base.data).is_some());
+    let names = authors(&base.data).unwrap();
+    let reject = |page: &Page| {
+        assert!(check(&page.write(&names, &names, 0).unwrap()).is_none());
+    };
+    let mut changed = read(&base.data);
+    changed.items[&(2, 41)].header[3] = 15;
+    reject(&changed);
+    changed = read(&base.data);
+    changed.items[&(2, 41)].links.deleted = 2;
+    reject(&changed);
+    let mut moved = read(&base.data);
+    if let Value::Line(_, _, origin) = &mut moved.items[&(1, 14)].value {
+        *origin = Some((1, 16));
+    }
+    reject(&moved);
+    stroke(&mut base, (1, 16), (1, 14), 1, false);
+    assert!(check(&base.data).is_none());
+    let mut hidden = read(&base.data);
+    hidden.items[&(1, 16)].parent = (0, 90);
+    reject(&hidden);
+    hidden.items[&(1, 16)] = hidden.items[&(1, 16)].erase([0, 0, 2, 15]);
+    reject(&hidden);
+}
+
+#[test]
+fn archived_label_erases_must_be_pen_records_on_the_surviving_layer() {
+    use serde_json::json;
+    let item = |clock: u64| json!({"authorUuid":uuid_string([1;16]),"clock":clock});
+    let shape = |id: &str, clock| {
+        json!({
+            "shapeId":id,"kind":"text","props":{},"x":0,"y":1,"rotation":0,
+            "version":{"actor":"a","ts":1},"state":"live","renderRevision":"a",
+            "rendered":[{"partKey":"glyph:0","contentHash":"x","items":[item(14),item(clock)]}]
+        })
+    };
+    let overlay = json!({"shapes":[shape("a",15),shape("b",16)]}).to_string();
+    let layer = (0, 11);
+    for (kind, parent, accepted) in [
+        (5, layer, true),
+        (8, layer, true),
+        (15, layer, false),
+        (5, ROOT, false),
+    ] {
+        let mut w = page(0);
+        Item {
+            header: [0, 0, 1, kind],
+            parent,
+            links: Links {
+                id: (1, 14),
+                left: END,
+                right: END,
+                deleted: 1,
+            },
+            value: Value::Empty,
+        }
+        .write(&mut w);
+        stroke(&mut w, (1, 15), END, 0, false);
+        stroke(&mut w, (1, 16), (1, 15), 0, false);
+        let ids = HashSet::from([([1; 16], 14)]);
+        assert_eq!(retired(&w.data, &ids).as_ref(), Some(&ids));
+        assert_eq!(
+            crate::overlay::archived_labels(overlay.as_bytes(), &w.data, None).is_some(),
+            accepted,
+            "kind {kind}, parent {parent:?}"
+        );
+    }
+    // Compact erases can retain older nested tombstones. The outer
+    // range alone must not turn an erased photo into an erased pen.
+    let mut w = page(0);
+    for (id, kind, deleted) in [(14, 5, 4), (15, 15, 2)] {
+        Item {
+            header: [0, 0, 1, kind],
+            parent: layer,
+            links: Links {
+                id: (1, id),
+                left: END,
+                right: END,
+                deleted,
+            },
+            value: Value::Empty,
+        }
+        .write(&mut w);
+    }
+    let ids = HashSet::from([([1; 16], 16)]);
+    assert_eq!(retired(&w.data, &ids).as_ref(), Some(&ids));
+    assert!(!erased_pen_layers(&w.data, &ids).is_some_and(|rows| !rows.is_empty()));
+}
+
+#[test]
 fn a_direct_translation_keeps_a_complete_browser_shape() {
     use crate::overlay::reconcile_overlay;
     let mut w = page(2);
@@ -141,6 +517,8 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
                 next.order.push(Record::Item(id));
             }
             let twice = next.write(&table, &table, 0).unwrap();
+            crate::legacy::assert_no_archived_erase(&original, &bytes, overlay);
+            crate::legacy::assert_no_archived_erase(&bytes, &twice, &result);
             assert_eq!(
                 reconcile_overlay(&bytes, &twice, &result),
                 reconcile_overlay(&original, &twice, overlay)
@@ -1552,3 +1930,200 @@ fn offline_photo_erase_with_concurrent_ink() -> std::io::Result<()> {
 
 mod checkpoints;
 mod histories;
+
+#[test]
+#[ignore = "manual full-budget archive replay"]
+fn archive_append_requires_combined_history_readback() -> Result<(), &'static str> {
+    use crate::{
+        log::{Batch, Log, WriteContext},
+        Vault, INVALID,
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    const INK: &str = "10000000-1111-4111-8111-111111111111/ink";
+    const EXPAND: &str = "Read the original saves for this version";
+    let fixture: BTreeMap<String, Vec<String>> = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/restore-v2.json"
+    )))
+    .unwrap();
+    let vault = Vault::new(&[1; 16], &[2; 32])?;
+    let packet = STANDARD.decode(&fixture["siblings"][0]).unwrap();
+    let pin = Vault::id(&packet);
+    let mut importer = crate::legacy::Importer::new(vault.clone());
+    importer.ingest(&pin, &packet, false)?;
+    let mut saves = vec![];
+    importer.finish(0, |p| {
+        saves.push(p);
+        Ok(())
+    })?;
+    let prior = saves.pop().ok_or(INVALID)?;
+    let branch = prior.save.legacy_origin(&vault, &prior.objects)?;
+    let seed = crate::legacy::writer_seed(&vault, &prior.save, &prior.objects)?;
+    let mut main = Log::new(vault);
+    main.receive(&prior.save, &prior.objects)?;
+    let mut note = Batch::default();
+    let sidecar = INK.replace("/ink", "/overlay");
+    let bytes = br#"{"shapes":[],"tombstones":{"earlier":{"ts":1,"actor":"a"}}}"#;
+    note.put(sidecar.clone(), None, Some(bytes.to_vec()))?;
+    let earlier = main.prepare(
+        WriteContext::new(&[17; 32], 1, prior.clock, 30, 0),
+        "edit",
+        note,
+    )?;
+    let old = main.read(&pin, INK, |_| Err(INVALID))?.ok_or(INVALID)?;
+    let mut left = read(&old)
+        .items
+        .values()
+        .rev()
+        .find(|item| matches!(item.value, Value::Line(..)))
+        .unwrap()
+        .links
+        .id;
+
+    // The first imported prefix also exists in a local notebook with
+    // an ordinary, unacknowledged native stroke from a second writer.
+    let mut concurrent = Writer {
+        data: old.clone(),
+        ..Default::default()
+    };
+    stroke(&mut concurrent, (left.0, 500_000), left, 1, false);
+    let mut native = Batch::default();
+    native.put(INK.into(), Some(old.clone()), Some(concurrent.data))?;
+    let other = main.prepare(
+        WriteContext::new(&[9; 32], 1, prior.clock, 2, 0),
+        "edit",
+        native,
+    )?;
+    let mut local = main.clone();
+    local.receive(&other.save, &other.objects)?;
+    local.state_hash()?;
+
+    // Keep the production budget. The gap between adjacent singletons
+    // prevents the native writer from coalescing them into one range.
+    let mut raw = Writer {
+        data: old.clone(),
+        ..Default::default()
+    };
+    for n in 0..(MAX_RECORDS as u64 / 2) {
+        let id = (left.0, 1000 + n * 2);
+        stroke(&mut raw, id, left, 1, true);
+        left = id;
+    }
+    let mut edits = Batch::default();
+    edits.import(&"b".repeat(64), branch, [7; 32])?;
+    edits.import_ink(
+        INK.into(),
+        crate::ink::native_changes(Some(&old), &raw.data).ok_or(INVALID)?,
+    )?;
+    let second = main.prepare(
+        WriteContext::new(&seed, 2, prior.clock, 3, 0),
+        "import",
+        edits,
+    )?;
+    main.receive(&second.save, &second.objects)?;
+    let cp = main.archived_binding_ink(&second.save.commitment, INK)?;
+    let (snapshot, objects) = main.checkpoint(&[7; 32], 0)?;
+    let mut browser = Log::new(main.vault().clone());
+    browser.resume(&snapshot.id, &objects)?;
+    let prefix = raw.data.len();
+    stroke(&mut raw, (left.0, left.1 + 2), left, 1, false);
+    let mut append = Batch::default();
+    append.import(&"a".repeat(64), branch, [8; 32])?;
+    append.import_append(INK.into(), &cp, &raw.data, prefix)?;
+    let mut archived = main.clone();
+    let mut hidden = append.clone();
+    hidden.named_draft = Some("Recovered draft".into());
+    let named = archived.prepare(
+        WriteContext::new(&seed, 3, second.clock, 4, 0),
+        "import",
+        hidden,
+    )?;
+    archived.receive(&named.save, &named.objects)?;
+    let signed = main.prepare(
+        WriteContext::new(&seed, 3, second.clock, 4, 0),
+        "import",
+        append,
+    )?;
+    browser.receive(&signed.save, &signed.objects)?;
+    assert_eq!(browser.state_hash(), Err(EXPAND));
+    assert_eq!(browser.read("", INK, |_| Err(INVALID)).err(), Some(EXPAND));
+
+    // Original signed rows recover the exact new page.
+    main.receive(&signed.save, &signed.objects)?;
+    assert_eq!(main.fingerprint(&browser.have())?, browser.tag());
+    assert!(main.read("", INK, |_| Err(INVALID))?.as_deref() == Some(raw.data.as_slice()));
+    main.state_hash()?;
+
+    let page = INK.strip_suffix("/ink").unwrap();
+    let mut combined = main.clone();
+    combined.receive(&earlier.save, &earlier.objects)?;
+    assert!(combined.separate_page(&earlier.save.commitment, page)?);
+    assert!(combined.read("", &sidecar, |_| Err(INVALID))?.is_none());
+    assert!(combined
+        .read(&earlier.save.commitment, &sidecar, |_| Err(INVALID))?
+        .is_some());
+    assert!(combined.read("", INK, |_| Err(INVALID))?.as_deref() == Some(raw.data.as_slice()));
+    combined.state_hash()?;
+    let key = format!("page-{page}/name");
+    let link = |source: &Log, version: &str, key: u8| -> Result<_, &'static str> {
+        let mut draft = Log::new(Vault::new(&[key; 16], &[key; 32])?);
+        let fork = draft.prepare(
+            WriteContext::new(&[5; 32], 1, (0, 0), 5, 0),
+            "branch",
+            source.fork(version)?,
+        )?;
+        draft.receive(&fork.save, &fork.objects)?;
+        draft.link(source)?;
+        assert!(draft.read("", INK, |_| Err(INVALID))?.as_deref() == Some(raw.data.as_slice()));
+        Ok((draft, fork.clock))
+    };
+    let rename = |log: &mut Log, clock| -> Result<(), &'static str> {
+        let mut name = Batch::default();
+        name.put(key.clone(), None, Some(b"Notes".to_vec()))?;
+        let edit = log.prepare(WriteContext::new(&[6; 32], 1, clock, 6, 0), "edit", name)?;
+        log.receive(&edit.save, &edit.objects)?;
+        Ok(())
+    };
+    let include = |target: &Log, source: &Log| -> Result<(), &'static str> {
+        let mut update = Batch::default();
+        target.include(&mut update, source, "", false, |_| Err(INVALID))?;
+        assert!(!update.is_empty());
+        Ok(())
+    };
+    // Both sides share the exact restart. The branch may still change
+    // its title or retire the page that it actually observed.
+    let (mut fresh, clock) = link(&main, "", 7)?;
+    let mut deletion = fresh.clone();
+    rename(&mut fresh, clock)?;
+    include(&main, &fresh)?;
+    let mut remove = Batch::default();
+    remove.put(INK.into(), Some(raw.data.clone()), None)?;
+    let edit = deletion.prepare(WriteContext::new(&[6; 32], 1, clock, 6, 0), "edit", remove)?;
+    deletion.receive(&edit.save, &edit.objects)?;
+    include(&main, &deletion)?;
+
+    // The named draft can read its own reset. Its linked rows have no
+    // publication receipts and the same assignment is hidden on Main.
+    assert!(archived.can_merge_page(&pin, page)?);
+    let (mut linked, clock) = link(&archived, &named.save.commitment, 8)?;
+    rename(&mut linked, clock)?;
+    rename(&mut archived, named.clock)?;
+    for (target, source) in [(&archived, &linked), (&linked, &archived)] {
+        assert_eq!(
+            include(target, source),
+            Err("Branch predates a restored page")
+        );
+    }
+
+    // A valid subset receipt alone cannot certify the combined Main.
+    local.receive(&second.save, &second.objects)?;
+    local.receive(&signed.save, &signed.objects)?;
+    assert_eq!(local.fingerprint(&main.have())?, main.tag());
+    assert!(local.contains(&signed.save.commitment));
+    assert!(local.contains(&other.save.commitment));
+    assert_eq!(
+        local.state_hash(),
+        Err("Page needs an earlier edit or an updated reader")
+    );
+    Ok(())
+}

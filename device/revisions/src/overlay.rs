@@ -2,7 +2,7 @@
 use crate::ink::Portable;
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Shape {
@@ -49,16 +49,20 @@ fn coordinate(n: f64) -> Option<Value> {
 }
 
 impl Overlay {
-    pub(crate) fn read(bytes: Option<&[u8]>) -> Option<Self> {
-        let Some(bytes) = bytes else {
-            return Some(Self::default());
-        };
+    fn decode(bytes: &[u8]) -> Option<Self> {
         let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
         // Serde accepts positional arrays for structs; an overlay must be an object.
         if !bytes.trim_ascii_start().starts_with(b"{") {
             return None;
         }
-        let mut page: Self = serde_json::from_slice(bytes).ok()?;
+        serde_json::from_slice(bytes).ok()
+    }
+
+    pub(crate) fn read(bytes: Option<&[u8]>) -> Option<Self> {
+        let Some(bytes) = bytes else {
+            return Some(Self::default());
+        };
+        let mut page = Self::decode(bytes)?;
         let mut ids = HashSet::new();
         let mut claims = HashSet::new();
         for shape in &mut page.shapes {
@@ -69,6 +73,76 @@ impl Overlay {
             shape.projections(|id| claims.insert(id))?;
         }
         page.tombstones.values().all(version).then_some(page)
+    }
+
+    pub(crate) fn still_claims(&self, retired: &RetiredClaims) -> bool {
+        self.shapes.iter().any(|shape| {
+            retired
+                .get(&shape.id)
+                .is_some_and(|ids| shape.projections(|id| !ids.contains(&id)).is_none())
+        })
+    }
+
+    // The signed archive supplied the erase proof. Use the regular tablet
+    // gesture rules, but never drop an unresolved placement or a shape
+    // which still owns ink. A dangling browser link is not an erase.
+    pub(crate) fn apply_archived_erases(
+        mut self,
+        page: &[u8],
+        erased: HashSet<Portable>,
+    ) -> Option<Vec<u8>> {
+        if erased.is_empty() || rebind_placements(&mut self, &[], page)? {
+            return None;
+        }
+        let changes = crate::ink::LineChanges {
+            erased,
+            ..Default::default()
+        };
+        let mut retired = HashSet::new();
+        for mut shape in std::mem::take(&mut self.shapes) {
+            let mut affected = false;
+            let mut kept = false;
+            shape.projections(|id| {
+                affected |= changes.erased.contains(&id);
+                kept |= !changes.erased.contains(&id);
+                true
+            })?;
+            if affected && shape.data["state"] == "detached" {
+                // A later signed erase can remove another stroke from
+                // the same damaged glyph. Never reflow its edited text.
+                if !kept || shape.data["kind"] != "text" || shape.data["renderRevision"] != "" {
+                    return None;
+                }
+                shape.drop_archived_claims(&changes.erased)?;
+            } else if affected {
+                if !kept {
+                    retired.insert(shape.id.clone());
+                    self.retire(shape.id, shape.data["version"].take());
+                    continue;
+                }
+                shape.bind_lines(&changes, BindingMode::NewEdit)?;
+            }
+            self.shapes.push(shape);
+        }
+        for shape in &self.shapes {
+            if shape.data["parentId"]
+                .as_str()
+                .is_some_and(|id| retired.contains(id))
+            {
+                return None;
+            }
+            if shape.data["kind"] == "arrow" {
+                let props: Value = serde_json::from_str(shape.props.get()).ok()?;
+                if let Some(links) = props["weftArrowLinks"].as_array() {
+                    for link in links {
+                        if retired.contains(link["toId"].as_str()?) {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        serde_json::to_vec(&self).ok()
     }
 
     fn retire(&mut self, id: String, stamp: Value) {
@@ -82,6 +156,184 @@ impl Overlay {
     }
 }
 
+pub(crate) type RetiredClaims = HashMap<String, HashSet<Portable>>;
+
+fn archived_glyph(part: &Value) -> Option<u32> {
+    let name = part["partKey"].as_str()?.strip_prefix("glyph:")?;
+    let index = name.parse::<u32>().ok()?;
+    (index.to_string() == name).then_some(index)
+}
+
+// A newly rendered glyph can collide with a retired range previously
+// used by this same label. Keep the entire edited source for Rebuild.
+// Never transfer the old glyph's text offsets into the new text.
+pub(crate) fn covered_redraw(
+    before: &[u8],
+    after: &[u8],
+    projected: &[u8],
+    pens: &BTreeSet<Portable>,
+) -> Option<(Vec<u8>, Vec<Portable>)> {
+    let old = Overlay::read(Some(before))?;
+    let next = Overlay::read(Some(after))?;
+    for shape in old.shapes.iter().chain(&next.shapes) {
+        if shape.layer().is_some_and(|p| pens.contains(&p)) {
+            return None;
+        }
+        for link in ["inkChildren", "inkTargets"]
+            .iter()
+            .filter_map(|key| shape.data[*key].as_array())
+            .flatten()
+        {
+            if pens.contains(&reference(&link["item"])?) {
+                return None;
+            }
+        }
+    }
+    let part = |p: &Value, fresh: bool| {
+        let glyph = archived_glyph(p)?;
+        if p["contentHash"] == "" {
+            return None;
+        }
+        let items = p["items"].as_array()?;
+        let offset = if fresh {
+            0
+        } else {
+            items.len().checked_sub(pens.len())?
+        };
+        if !items
+            .get(offset..offset + pens.len())?
+            .iter()
+            .map(reference)
+            .eq(pens.iter().copied().map(Some))
+        {
+            return None;
+        }
+        // The compact erase may end inside the new glyph. Its remaining
+        // pen sequence must be live and stays part of the detached label.
+        let suffix = items[offset + pens.len()..]
+            .iter()
+            .map(reference)
+            .collect::<Option<Vec<_>>>()?;
+        Some((glyph, p["contentHash"].clone(), suffix))
+    };
+    let (label, glyph) = next.shapes.iter().find_map(|s| {
+        Some((
+            s,
+            s.data["rendered"]
+                .as_array()?
+                .iter()
+                .find_map(|p| part(p, true))?,
+        ))
+    })?;
+    let prior = old.shapes.iter().find(|s| s.id == label.id)?;
+    let previous = prior.data["rendered"]
+        .as_array()?
+        .iter()
+        .find_map(|p| part(p, false))?;
+    if previous.0 == glyph.0
+        || previous.1 == glyph.1
+        || label.data["kind"] != "text"
+        || label.data["state"] != "live"
+        || old.tombstones.get(&label.id) != next.tombstones.get(&label.id)
+        || label.data["version"]["actor"] != prior.data["version"]["actor"]
+        || !newer(&label.data["version"], &prior.data["version"])
+        || label.data["renderRevision"] == ""
+        || label.data["renderRevision"] == prior.data["renderRevision"]
+        || label.data["poseVersion"] != prior.data["poseVersion"]
+        || label.props.get() == prior.props.get()
+    {
+        return None;
+    }
+    let mut geometry = label.clone();
+    geometry.data["rendered"] = prior.data["rendered"].clone();
+    geometry.data["renderRevision"] = prior.data["renderRevision"].clone();
+    geometry.props = prior.props.clone();
+    if !prior.same_projection(&geometry) {
+        return None;
+    }
+    let claims = RetiredClaims::from([(label.id.clone(), pens.iter().copied().collect())]);
+    let (bytes, removed) = archived_labels(after, projected, Some(&claims))?;
+    (removed == claims).then_some((bytes, glyph.2))
+}
+
+// A v2 label could reuse strokes an older label still claimed after a
+// tablet erase. Only the archive reader may recover such an overlap. A
+// later edit can leave one of those stale labels in the source unchanged.
+pub(crate) fn archived_labels(
+    bytes: &[u8],
+    ink: &[u8],
+    prior: Option<&RetiredClaims>,
+) -> Option<(Vec<u8>, RetiredClaims)> {
+    let mut page = Overlay::decode(bytes)?;
+    let mut owners = HashMap::new();
+    let mut shared = HashSet::new();
+    let mut affected = HashSet::new();
+    for (index, shape) in page.shapes.iter_mut().enumerate() {
+        shape.validate()?;
+        shape.projections(|id| {
+            if let Some(other) = owners.insert(id, index) {
+                if other == index {
+                    return false;
+                }
+                shared.insert(id);
+                affected.extend([index, other]);
+            }
+            true
+        })?;
+    }
+    if shared.is_empty() && prior.is_none() {
+        return None;
+    }
+    let erased = crate::ink::erased_pen_layers(ink, &owners.into_keys().collect())?;
+    let live = crate::ink::live_lines(ink)?;
+    if !shared.iter().all(|id| erased.contains_key(id)) {
+        return None;
+    }
+    let mut dropped = RetiredClaims::new();
+    let mut placements = None;
+    for (index, shape) in page.shapes.iter_mut().enumerate() {
+        for field in ["inkChildren", "inkTargets"] {
+            if let Some(items) = shape.data.get(field) {
+                let live = placements
+                    .get_or_insert_with(|| crate::ink::live_placements(ink))
+                    .as_ref()?;
+                for link in items.as_array()? {
+                    if !live.contains(&reference(&link["item"])?) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let inherited = prior.and_then(|old| old.get(&shape.id));
+        let mut layer = shape.layer();
+        let mut missing = HashSet::new();
+        let mut kept = false;
+        shape.projections(|id| {
+            if let Some(line) = live.get(&id) {
+                kept = true;
+                !erased.contains_key(&id) && *layer.get_or_insert(line.1) == line.1
+            } else {
+                erased
+                    .get(&id)
+                    .is_some_and(|&parent| *layer.get_or_insert(parent) == parent)
+                    && (affected.contains(&index) || inherited.is_some_and(|ids| ids.contains(&id)))
+                    && missing.insert(id)
+            }
+        })?;
+        if missing.is_empty() {
+            continue;
+        }
+        if !kept || shape.data["kind"] != "text" || shape.data["state"] != "live" {
+            return None;
+        }
+        shape.drop_archived_claims(&missing)?;
+        dropped.insert(shape.id.clone(), missing);
+    }
+    let rebound = serde_json::to_vec(&page).ok()?;
+    Overlay::read(Some(&rebound))?;
+    Some((rebound, dropped))
+}
+
 // A previously written edit can legitimately carry a live shortened
 // label. Folding or verifying its exact claims must not change its state.
 #[derive(Clone, Copy)]
@@ -91,6 +343,26 @@ enum BindingMode {
 }
 
 impl Shape {
+    // Keep the original text and its glyph intervals for Rebuild. Once
+    // detached, only a previously invalidated glyph can lose more ink.
+    fn drop_archived_claims(&mut self, missing: &HashSet<Portable>) -> Option<()> {
+        let detached = self.data["state"] == "detached";
+        for part in self.data["rendered"].as_array_mut()? {
+            let items = part["items"].as_array_mut()?;
+            let count = items.len();
+            items.retain(|item| !missing.contains(&reference(item).unwrap())); // checked by projections
+            if count != items.len() {
+                if detached && (part["contentHash"] != "" || archived_glyph(part).is_none()) {
+                    return None;
+                }
+                part["contentHash"] = "".into();
+            }
+        }
+        self.data["state"] = "detached".into();
+        self.data["renderRevision"] = "".into();
+        Some(())
+    }
+
     pub(crate) fn layer(&self) -> Option<Portable> {
         let layer = self.data.get("layer")?;
         if layer.get("authorUuid")?.is_null() {
@@ -216,7 +488,7 @@ impl Shape {
             .all(|field| clock(&self.data, field) == clock(data, field))
     }
 
-    fn same_source(&self, other: &Self) -> bool {
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
         self.id == other.id && self.same_revision(&other.data) && self.same_projection(other)
     }
 
@@ -461,10 +733,21 @@ pub(crate) fn excludes_pen(
     pen: Portable,
     projected: Option<&[u8]>,
 ) -> Option<()> {
+    excludes_pens(bytes, &BTreeSet::from([pen]), projected, None)
+}
+
+pub(crate) fn excludes_pens(
+    bytes: Option<&[u8]>,
+    pens: &BTreeSet<Portable>,
+    projected: Option<&[u8]>,
+    unchanged_prior: Option<&[u8]>,
+) -> Option<()> {
     let page = Overlay::read(bytes)?;
     if page.shapes.is_empty() {
         return Some(());
     }
+    // Historical, detached bindings can predate this erase. Only an
+    // unchanged overlay can carry an already-absent, unrelated item.
     let visible = if let Some(ink) = projected {
         Some((
             crate::ink::live_lines(ink)?,
@@ -473,27 +756,87 @@ pub(crate) fn excludes_pen(
     } else {
         None
     };
+    let normalized;
+    let prior_bytes = if let Some(raw) = unchanged_prior {
+        if crate::ink::live_lines(raw).is_none() {
+            normalized = crate::ink::identity_apply(&[crate::ink::native_changes(None, raw)?])?;
+            Some(normalized.page())
+        } else {
+            Some(raw)
+        }
+    } else {
+        None
+    };
+    let prior = if let Some(ink) = prior_bytes {
+        Some((
+            crate::ink::live_lines(ink)?,
+            crate::ink::live_placements(ink)?,
+        ))
+    } else {
+        None
+    };
+    // An unchanged label may refer to an implicit position in a compact
+    // erase. Both signed observations must prove it was already retired on
+    // this exact layer. A gap, a layer change or a moved pen is insufficient.
+    let retired = |ink: &[u8]| {
+        let erased = crate::ink::erased_pen_layers(ink, &pens.iter().copied().collect())?;
+        let origins = crate::ink::live_line_origins(ink)?;
+        (!origins.values().any(|v| pens.contains(v))).then_some(erased)
+    };
+    let old_erases = prior_bytes.and_then(retired);
+    let new_erases = projected.and_then(retired);
+    // A raw file can still contain the later pen inside an earlier
+    // compact erase. Inspect that physical range before materialization,
+    // since replay itself can create tombstones for losing moves.
+    let signed_erases = unchanged_prior.and_then(|raw| {
+        let requested = pens.iter().copied().collect();
+        crate::ink::erased_pen_layers(raw, &requested).or_else(|| {
+            let (physical, _) = crate::ink::covered_tail(raw, &BTreeMap::new(), raw)?;
+            crate::ink::erased_pen_layers(&physical, &requested)
+        })
+    });
     for shape in &page.shapes {
         let mut layer = shape.layer();
-        if layer == Some(pen) {
+        if layer.is_some_and(|p| pens.contains(&p)) {
             return None;
         }
+        // Infer a missing layer from the survivors first. The order of
+        // strokes in a shape cannot make a missing mark valid or invalid.
+        let mut erased = Vec::new();
         shape.projections(|id| {
-            id != pen
-                && visible.as_ref().is_none_or(|(lines, _)| {
-                    lines
-                        .get(&id)
-                        .is_some_and(|line| *layer.get_or_insert(line.1) == line.1)
+            if pens.contains(&id) {
+                erased.push(id);
+                return true;
+            }
+            visible
+                .as_ref()
+                .is_none_or(|(lines, _)| match lines.get(&id) {
+                    Some(line) => *layer.get_or_insert(line.1) == line.1,
+                    None => prior
+                        .as_ref()
+                        .is_some_and(|(lines, _)| !lines.contains_key(&id)),
                 })
         })?;
+        for id in erased {
+            let required = layer?;
+            if old_erases.as_ref()?.get(&id) != Some(&required)
+                || new_erases.as_ref()?.get(&id) != Some(&required)
+                || signed_erases.as_ref()?.get(&id) != Some(&required)
+                || prior.as_ref()?.0.contains_key(&id)
+                || visible.as_ref()?.0.contains_key(&id)
+            {
+                return None;
+            }
+        }
         for field in ["inkChildren", "inkTargets"] {
             if let Some(links) = shape.data.get(field) {
                 for link in links.as_array()? {
                     let id = reference(&link["item"])?;
-                    if id == pen
+                    if pens.contains(&id)
                         || visible
                             .as_ref()
                             .is_some_and(|(_, items)| !items.contains(&id))
+                            && prior.as_ref().is_none_or(|(_, items)| items.contains(&id))
                     {
                         return None;
                     }
@@ -1175,6 +1518,70 @@ fn overlapping_glyphs_and_invalid_portable_claims_are_rejected() {
     assert!(!valid(&sheet));
     sheet["shapes"][0]["layer"] = json!({"clock":11,"authorUuid":null});
     assert!(valid(&sheet));
+}
+
+#[test]
+fn only_explicitly_erased_claims_between_archived_text_labels_can_be_detached() {
+    use serde_json::json;
+    let raw = include_bytes!("../../../fixtures/ferrari-bridge-real-page.rm");
+    let mut pens = crate::ink::live_lines(raw)
+        .unwrap()
+        .into_keys()
+        .collect::<Vec<_>>();
+    pens.sort_unstable();
+    let item =
+        |i: usize| json!({"authorUuid":crate::ink::uuid_string(pens[i].0),"clock":pens[i].1});
+    let shape = |name: &str, i| {
+        json!({"shapeId":name,"kind":"text","props":{},
+        "x":1,"y":2,"rotation":0,"version":{"actor":"a","ts":1},"state":"live","renderRevision":"c",
+        "rendered":[{"partKey":"glyph:0","sourceLength":2,"contentHash":"b","items":[item(0),item(i),item(1)]}]})
+    };
+    let old = json!({"shapes":[shape("a",2),shape("b",3)]});
+    let props = r#"{"z":1, "text":"\u0061b"}"#;
+    let bytes = old.to_string().replace("{}", props).into_bytes();
+    let mut partial = raw.to_vec();
+    crate::ink::retire_lines(&mut partial, [pens[0]].into()).unwrap();
+    let mut erased = partial.clone();
+    crate::ink::retire_lines(&mut erased, [pens[1]].into()).unwrap();
+    assert!(Overlay::read(Some(&bytes)).is_none());
+    assert!(restore_refs(&bytes, &BTreeMap::new()).is_none());
+    for page in [raw.as_slice(), &partial, &erased[..20]] {
+        assert!(archived_labels(&bytes, page, None).is_none());
+    }
+    let (repaired, _) = archived_labels(&bytes, &erased, None).unwrap();
+    let parsed = Overlay::read(Some(&repaired)).unwrap();
+    for (i, shape) in parsed.shapes.iter().enumerate() {
+        assert_eq!(shape.props.get(), props);
+        assert_eq!(shape.data["state"], "detached");
+        assert_eq!(
+            shape.data["rendered"][0],
+            json!({
+                "partKey":"glyph:0","sourceLength":2,"contentHash":"","items":[item(i+2)]
+            })
+        );
+    }
+    let refuse = |edit: fn(&mut Value)| {
+        let mut page = old.clone();
+        edit(&mut page["shapes"][1]);
+        assert!(archived_labels(page.to_string().as_bytes(), &erased, None).is_none());
+    };
+    refuse(|shape| shape["kind"] = "geo".into());
+    refuse(|shape| shape["shapeId"] = "a".into());
+    refuse(|shape| shape["layer"] = json!({"authorUuid":null,"clock":90}));
+    refuse(|shape| shape["rendered"][0]["items"][1]["clock"] = (1u64 << 47).into());
+    refuse(|shape| shape["rendered"][0]["items"][1] = shape["rendered"][0]["items"][0].clone());
+    refuse(|shape| shape["rendered"][0]["sourceLength"] = 0.into());
+    for (kind, field) in [("arrow", "inkTargets"), ("group", "inkChildren")] {
+        let mut page = old.clone();
+        let mut loose = shape("c", 4);
+        loose["kind"] = kind.into();
+        loose["rendered"] = json!([]);
+        loose[field] = json!([{"shapeId":"e","index":"a1","item":item(0)}]);
+        page["shapes"].as_array_mut().unwrap().push(loose);
+        assert!(archived_labels(page.to_string().as_bytes(), &erased, None).is_none());
+        page["shapes"][2][field][0]["item"] = item(4);
+        assert!(archived_labels(page.to_string().as_bytes(), &erased, None).is_some());
+    }
 }
 
 #[test]

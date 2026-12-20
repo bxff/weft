@@ -315,6 +315,23 @@ impl Journal {
                     crate::ink::rebind_physical(old, &physical, &aliases, || {
                         self.installed_ink(writer, &key)
                     })
+                    .or_else(|| {
+                        // Only the original authenticated installation may
+                        // vouch for the covered clocks, never a later local
+                        // observation or a browser-generated tombstone.
+                        let pin = copy?.latest.as_deref()?;
+                        if base != observation(writer, pin)
+                            || held.contains(&key)
+                            || self.log.legacy_pin(self.commitment(pin)?)? != pin
+                        {
+                            return None;
+                        }
+                        let signed = self.installed_ink(writer, &key)?;
+                        if self.log.archived_binding_ink(pin, &key).ok()? != signed {
+                            return None;
+                        }
+                        crate::ink::covered_append(old, &physical, &aliases, &signed)
+                    })
                 };
                 let Some((old, new)) = before.as_deref().and_then(bound) else {
                     held.insert(key.clone());

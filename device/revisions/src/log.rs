@@ -27,6 +27,7 @@ pub use wire::{writer, Checkpoint, Objects, Package, Save};
 type R<T> = Result<T, &'static str>;
 const MISSING: &str = "Missing encrypted object";
 const UNREADABLE: &str = "Page needs an earlier edit or an updated reader";
+const RESTORED_PAGE: &str = "Branch predates a restored page";
 const HISTORY: &str = "Read the original saves for this version";
 const REUSE: &str = "Writer reused a save number";
 const RULES: u8 = 1;
@@ -73,6 +74,7 @@ type FileChange = (Option<Vec<u8>>, Option<Vec<u8>>);
 enum HeldInk {
     Orphan,
     SplitText,
+    Replacement,
 }
 
 #[derive(Default, Clone)]
@@ -81,7 +83,7 @@ pub struct Batch {
     // The archive importer has to check some native edits before choosing
     // between direct replay and a restoration. Retain the verified delta
     // instead of both full pages. This is never populated by ordinary edits.
-    imported_ink: BTreeMap<String, ink::NativeChange>,
+    imported_ink: BTreeMap<String, Change>,
     // Newly recovered archive selections and edits to their exact held bytes
     // use digest-checked replacements. Prior signed imports never opt in.
     held_ink: BTreeMap<String, HeldInk>,
@@ -124,15 +126,44 @@ impl Batch {
         if self.migration.is_none() || !key.ends_with("/ink") || !self.accepts(&key) {
             return Err(INVALID);
         }
-        self.imported_ink.insert(key, edit);
+        if !edit.is_empty() {
+            self.imported_ink.insert(key, Change::Native(edit));
+        }
         Ok(())
     }
 
-    pub(crate) fn hold_ink(&mut self, key: &str) -> R<()> {
+    pub(crate) fn import_append(
+        &mut self,
+        key: String,
+        before: &ink::NativeCheckpoint,
+        bytes: &[u8],
+        prefix: usize,
+    ) -> R<()> {
+        if self.migration.is_none() || !key.ends_with("/ink") || !self.accepts(&key) {
+            return Err(INVALID);
+        }
+        let full = ink::archive_append(before, bytes, prefix).ok_or(INVALID)?;
+        self.imported_ink.insert(
+            key,
+            Change::ArchiveAppend(
+                before.normalized_hash(),
+                prefix.try_into().map_err(|_| INVALID)?,
+                full,
+            ),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn hold_ink(&mut self, key: &str, replacement: bool) -> R<()> {
         if self.migration.is_none() || !key.ends_with("/ink") || !self.accepts(key) {
             return Err(INVALID);
         }
-        self.held_ink.insert(key.to_owned(), HeldInk::Orphan);
+        let held = if replacement {
+            HeldInk::Replacement
+        } else {
+            HeldInk::Orphan
+        };
+        self.held_ink.insert(key.to_owned(), held);
         Ok(())
     }
 
@@ -252,6 +283,14 @@ struct Located {
     publications: BTreeSet<Rank>,
     data: Change,
     archive: bool,
+    // A fork copies the selected edits without the Main receipts. Derive
+    // their provenance again on checkpoint load, never trust a stored flag.
+    #[serde(skip)]
+    imported: Option<std::sync::Arc<[Have]>>,
+    // A received assignment never changes. Only the parse result for
+    // this exact signed target can be reused, never the digest checks.
+    #[serde(skip)]
+    checked_pen: std::cell::Cell<bool>,
 }
 
 type Path = BTreeMap<Rank, Located>;
@@ -272,10 +311,14 @@ pub struct Log {
     waiting: BTreeSet<Rank>,
     blocked: BTreeMap<(String, u64), Vec<Rank>>,
     removals: BTreeSet<Rank>,
+    // Direct archive receipts only. Linked forks already start at
+    // their frozen input, and summaries cannot contain a restart.
+    restarts: BTreeMap<String, BTreeSet<Rank>>,
     assets: BTreeMap<[u8; 32], wire::Chunks>,
     inherited_assets: BTreeSet<String>,
     prefix: Option<checkpoint::Prefix>,
     cache: std::cell::RefCell<BTreeMap<String, delta::Cached>>,
+    archive_cut: std::cell::RefCell<Option<delta::ArchiveCut>>,
     page_order: std::cell::OnceCell<std::sync::Arc<[String]>>,
     paper: std::cell::OnceCell<std::sync::Arc<paper::Scope>>,
 }
@@ -297,12 +340,14 @@ impl Log {
             waiting: BTreeSet::new(),
             blocked: BTreeMap::new(),
             removals: BTreeSet::new(),
+            restarts: BTreeMap::new(),
             prefix: None,
             assets: BTreeMap::new(),
             inherited_assets: BTreeSet::new(),
             page_order: Default::default(),
             paper: Default::default(),
             cache: Default::default(),
+            archive_cut: Default::default(),
         }
     }
 
@@ -505,12 +550,7 @@ impl Log {
         }
         let reading = self.reading_page(&changes, observed);
         let mut objects = changes.staged;
-        let mut edits = BTreeMap::new();
-        for (key, edit) in changes.imported_ink {
-            if !edit.is_empty() {
-                edits.insert(key, Change::Native(edit));
-            }
-        }
+        let mut edits = changes.imported_ink;
         for (key, (before, after)) in changes.entries {
             if let Some(mut change) = Change::capture(
                 self,
@@ -521,6 +561,11 @@ impl Log {
                 changes.held_ink.get(&key).copied(),
                 &mut objects,
             )? {
+                if let Change::Shapes(update) = &mut change {
+                    if changes.migration.is_none() {
+                        update.bind_recreations(self, &key, observed)?;
+                    }
+                }
                 if let Change::Fields(update) = &mut change {
                     if key == "metadata" {
                         update.reading = reading.clone();
@@ -814,6 +859,17 @@ impl Log {
                 if !key_ok(name) {
                     return Err(INVALID);
                 }
+                // An inherited contribution carries its source ID but not the
+                // signed migration body. Only accept a direct import here.
+                if matches!(change, Change::ArchiveAppend(..))
+                    && (!body.inherited.is_empty()
+                        || body.legacy.is_empty()
+                        || !head.origin.is_some_and(|owner| {
+                            crate::legacy::migration_seed(&self.vault, &owner, &rank.writer).is_ok()
+                        }))
+                {
+                    return Err(INVALID);
+                }
                 change.verify(self, name, &mut load)?;
                 if let Some(known) = self.paths.get(name).and_then(|m| m.get(r)) {
                     if !known.data.same(change) {
@@ -848,6 +904,12 @@ impl Log {
                 (c.at.clock, c.commitment),
             );
             for (name, data) in c.edits {
+                if matches!(data, Change::ArchiveAppend(..)) {
+                    self.restarts
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(rank.clone());
+                }
                 if let Some(c) = data.chunks() {
                     self.assets.insert(c.digest, c.clone());
                 }
@@ -860,6 +922,8 @@ impl Log {
                         publications: BTreeSet::new(),
                         data,
                         archive: body.named_draft.is_some(),
+                        imported: None,
+                        checked_pen: Default::default(),
                     });
                 slot.publications.insert(rank.clone());
             }
@@ -897,7 +961,10 @@ impl Log {
         }
         if keys.contains("content") || keys.contains("pdf") || keys.contains("epub") {
             cache.retain(|name, _| !paper::page_key(name));
-        } else if !self.removals.is_empty() || removed.iter().any(|k| k.ends_with("/ink")) {
+        } else if !self.removals.is_empty()
+            || removed.iter().any(|k| k.ends_with("/ink"))
+            || keys.iter().any(|k| self.restarts.contains_key(k))
+        {
             // Learning a page's creation or retirement also changes which
             // offline photos belong to it, even if their files didn't change.
             let pages: BTreeSet<_> = keys.iter().filter_map(|k| k.strip_suffix("/ink")).collect();
@@ -941,6 +1008,23 @@ impl Log {
     fn register(&mut self, rank: Rank, receipt: Receipt) {
         self.clock = self.clock.max(rank.clock);
         self.index.insert(&rank, &receipt);
+        if receipt.kind == "import"
+            && !receipt.legacy.is_empty()
+            && receipt
+                .changed
+                .iter()
+                .any(|key| key.ends_with("/ink") || key.ends_with("/overlay"))
+            && receipt.owner.is_some_and(|(origin, _)| {
+                crate::legacy::migration_seed(&self.vault, &origin, &rank.writer).is_ok()
+            })
+        {
+            let seen = std::sync::Arc::<[Have]>::from(receipt.seen.as_slice());
+            for key in &receipt.changed {
+                if let Some(entry) = self.paths.get_mut(key).and_then(|p| p.get_mut(&rank)) {
+                    entry.imported = Some(seen.clone());
+                }
+            }
+        }
         if receipt.named_draft.is_some() {
             inventory::add(&mut self.archived, &rank.writer, rank.seq)
         }
@@ -1038,21 +1122,41 @@ impl Log {
         self.view(key, selected.as_deref())?.bytes(self, fetch)
     }
 
-    /// An older page must not contribute records to a replacement which
-    /// happens to reuse its key. The most recent explicit removal is the
-    /// common boundary even after many consecutive rebuilds.
+    fn page_boundary(&self, key: &str, have: Option<&[Have]>) -> Option<(&Rank, &Located)> {
+        self.paths.get(key)?.iter().rev().find(|(_, p)| {
+            matches!(p.data, Change::Remove | Change::ArchiveAppend(..)) && p.visible(have)
+        })
+    }
+
+    // A linked fork inherits the original rank without Main's publication
+    // inventory. Check the visible assignment, including its stream. A
+    // later removal is legitimate when its author shared this restart.
+    fn unshared_restart(
+        &self,
+        key: &str,
+        have: Option<&[Have]>,
+        peer: &Self,
+        other: Option<&[Have]>,
+    ) -> bool {
+        self.page_boundary(key, have).is_some_and(|(at, row)| {
+            matches!(row.data, Change::ArchiveAppend(..))
+                && !peer
+                    .paths
+                    .get(key)
+                    .and_then(|p| p.get(at))
+                    .is_some_and(|v| {
+                        v.visible(other) && matches!(v.data, Change::ArchiveAppend(..))
+                    })
+        })
+    }
+
+    /// Older edits cannot cross the latest removal or imported page restart.
     pub fn same_lifetime(&self, key: &str, observed: &[Have]) -> bool {
         if !missing(observed, &self.index.have).is_ok_and(|r| r.is_empty()) {
             return false;
         }
-        self.paths
-            .get(key)
-            .and_then(|path| {
-                path.values()
-                    .rev()
-                    .find(|p| p.visible(None) && matches!(p.data, Change::Remove))
-            })
-            .is_none_or(|p| p.visible(Some(observed)))
+        self.page_boundary(key, None)
+            .is_none_or(|(_, p)| p.visible(Some(observed)))
     }
 
     // A newly observed format marker from an older peer must not mask
@@ -1157,16 +1261,49 @@ impl Log {
         }
     }
 
+    // After reading this signed selection, check the same paper domain
+    // without any tombstones introduced by browser projection.
+    pub(crate) fn archived_binding_ink(
+        &self,
+        version: &str,
+        key: &str,
+    ) -> R<ink::NativeCheckpoint> {
+        let selected = self.selected(version)?;
+        let paper = self.paper_scope(selected.as_deref())?;
+        if paper.expand.contains(key) {
+            return Err(INVALID);
+        }
+        let have = paper.for_key(key).or(selected.as_deref());
+        let path = self.paths.get(key).ok_or(INVALID)?;
+        delta::binding_page(self, key, path, have, &|_| true).ok_or(INVALID)
+    }
+
     pub(crate) fn read_archived(
         &self,
         version: &str,
         key: &str,
         raw: &[u8],
         recovered: &mut bool,
-    ) -> R<Option<Vec<u8>>> {
+    ) -> R<(Option<Vec<u8>>, Option<ink::NativeCheckpoint>)> {
         let have = self.selected(version)?;
-        self.view_with_archive(key, have.as_deref(), Some((raw, recovered)))?
-            .bytes(self, |_| Err(INVALID))
+        let view = self.view_with_archive(key, have.as_deref(), Some((raw, recovered)))?;
+        // An opaque file can already have left the importer as encrypted
+        // chunks. Match its authenticated assignment here. Falling back to
+        // file_hash would fold this same history again without the archive cut.
+        if let delta::Cached::Opaque(delta::File::External(file)) = &view {
+            if file.len == raw.len() as u64 && file.digest == <[u8; 32]>::from(Sha256::digest(raw))
+            {
+                return Ok((Some(raw.to_vec()), None));
+            }
+        }
+        let bytes = view.bytes(self, |_| Err(INVALID))?;
+        // A successful native fold retains the full movement and retirement
+        // evidence. The archive-specific fallbacks return opaque bytes only.
+        let checkpoint = match view {
+            delta::Cached::Page(page) => Some(page),
+            _ => None,
+        };
+        Ok((bytes, checkpoint))
     }
 
     fn view_with_archive(

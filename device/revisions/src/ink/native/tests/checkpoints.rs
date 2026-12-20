@@ -100,6 +100,115 @@ fn only_live_layer_pairs_and_pens_can_overlap_a_live_text_interior() {
     assert!(!valid(&page, RangeUse::Display));
 }
 
+#[test]
+fn live_layer_inside_text_can_have_a_later_root_membership() {
+    later_layer_membership(ROOT);
+}
+
+#[test]
+fn live_layer_inside_text_can_have_a_later_nested_membership() {
+    later_layer_membership((0, 11));
+}
+
+fn later_layer_membership(parent: Key) {
+    let word = "A short title";
+    let raw = runs(0, &[(14, END, END, 0, word)], 500., None);
+    let names = authors(&raw).unwrap();
+    let mut scene = read(&raw);
+    let (layer, link, stroke_id) = ((1, 25), (1, 30), (1, 31));
+    scene.layers.insert(layer, scene.layers[&(0, 11)].clone());
+    scene.trees.insert(layer, scene.trees[&(0, 11)]);
+    scene.trees.get_mut(&layer).unwrap().parent = parent;
+    let mut group = scene.items[&(0, 13)];
+    group.parent = parent;
+    group.links.id = link;
+    group.links.left = if parent == ROOT { (0, 13) } else { END };
+    group.value = Value::Group(layer);
+    scene.items.insert(link, group);
+    scene.order.extend([
+        Record::Tree(layer),
+        Record::Layer(layer),
+        Record::Item(link),
+    ]);
+    let mut output = Writer {
+        data: scene.write(&names, &names, 0).unwrap(),
+        ..Default::default()
+    };
+    let mut ink = page(0);
+    stroke(&mut ink, stroke_id, END, 0, false);
+    let mut pen = read(&ink.data).items[&stroke_id];
+    pen.parent = layer;
+    pen.write(&mut output);
+
+    let input = initial(&output.data);
+    assert!(crate::ink::identity_apply(std::slice::from_ref(&input)).is_none());
+    let result = native_apply(None, &[input]).expect("display the complete layer");
+    assert_eq!(read_runs(result.page()).0, word);
+    let shown = read(result.page());
+    assert!(shown.attached([layer]).unwrap()[&layer]);
+    assert_eq!(shown.items[&stroke_id].parent, layer);
+    assert_eq!(shown.items[&link].parent, parent);
+    assert_eq!(shown.trees[&layer].parent, parent);
+    assert!(matches!(shown.items[&link].value,Value::Group(id) if id==layer));
+    assert_eq!(live_lines(result.page()).unwrap().len(), 1);
+    assert_eq!(checkpoint(result.page()), result);
+
+    let valid = |p: &Page| {
+        p.check_ranges(ranges(&p.items).unwrap(), RangeUse::Display)
+            .is_some()
+    };
+    assert!(valid(&scene));
+    for other in [(1, 13), (2, 30)] {
+        let mut variant = scene.clone();
+        let mut moved = variant.items.shift_remove(&link).unwrap();
+        moved.links.id = other;
+        variant.items.insert(other, moved);
+        assert!(!valid(&variant));
+    }
+    let other = if parent == ROOT { (0, 11) } else { ROOT };
+    scene.items.get_mut(&link).unwrap().parent = other;
+    assert!(!valid(&scene));
+    scene.items.insert(link, group.erase(group.header));
+    assert!(!valid(&scene));
+    scene.items.insert(link, group);
+    scene.trees.get_mut(&layer).unwrap().parent = other;
+    assert!(!valid(&scene));
+    scene.trees.get_mut(&layer).unwrap().parent = parent;
+    if parent != ROOT {
+        let mut missing = scene.clone();
+        missing.trees.shift_remove(&parent);
+        assert!(!valid(&missing));
+        let mut undeclared = scene.clone();
+        undeclared.layers.shift_remove(&parent);
+        assert!(!valid(&undeclared));
+        let mut detached = scene.clone();
+        let outer = detached.items[&(0, 13)];
+        detached.items.insert((0, 13), outer.erase(outer.header));
+        assert!(!valid(&detached));
+        let mut ambiguous = scene.clone();
+        let mut duplicate = outer;
+        duplicate.links.id = (1, 32);
+        ambiguous.items.insert(duplicate.links.id, duplicate);
+        assert!(!valid(&ambiguous));
+        let mut cycle = scene.clone();
+        cycle.trees.get_mut(&parent).unwrap().parent = layer;
+        assert!(!valid(&cycle));
+        cycle.items.get_mut(&(0, 13)).unwrap().parent = layer;
+        assert!(!valid(&cycle));
+    }
+    for (deleted, second) in [(0, "abc"), (3, "")] {
+        let other = runs(
+            0,
+            &[(14, END, END, 0, word), (29, (1, 26), END, deleted, second)],
+            500.,
+            None,
+        );
+        let mut collision = scene.clone();
+        collision.text = read(&other).text;
+        assert!(!valid(&collision));
+    }
+}
+
 fn round_trip<T: serde::Serialize + serde::de::DeserializeOwned + Eq + std::fmt::Debug>(
     value: &T,
 ) -> T {
@@ -890,6 +999,7 @@ fn runs(
     stamp: Option<Key>,
 ) -> Vec<u8> {
     let mut w = page(name);
+    let author = if name == 0 { 1 } else { 2 };
     w.frame(&[0, 1, 1, 7], |w| {
         w.key(0x1f, END);
         w.sub(0x2c, |w| {
@@ -899,7 +1009,7 @@ fn runs(
                     for &(clock, left, right, deleted, value) in values {
                         w.sub(0x0c, |w| {
                             Links {
-                                id: (2, clock),
+                                id: (author, clock),
                                 left,
                                 right,
                                 deleted,
@@ -1677,3 +1787,5 @@ mod variants;
 
 mod repeated;
 mod scene_info;
+
+mod unattached;

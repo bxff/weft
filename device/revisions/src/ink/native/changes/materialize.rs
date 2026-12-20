@@ -99,7 +99,7 @@ impl<'a> Page<'a> {
         Some(())
     }
 
-    pub(super) fn display_order(&self, table: &Table) -> Option<Vec<Key>> {
+    pub(in crate::ink::native) fn display_order(&self, table: &Table) -> Option<Vec<Key>> {
         let mut groups = BTreeMap::<Key, Vec<&Item>>::new();
         let mut opaque = 0;
         for item in self.items.values() {
