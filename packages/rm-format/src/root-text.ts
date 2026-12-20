@@ -55,7 +55,7 @@ export function sliceStoredText(item: TextItem, lo: number, hi: number, erase = 
 
 /** Repeated root records describe a single column. Project the rows selected
  * by the native merger without changing physical records on a read or ink edit. */
-export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBlock | null {
+export function displayedRootTextBlock(blocks: readonly RmBlock[], readOnly = false): RootTextBlock | null {
     const roots = blocks.filter(block => block.type === 'rootText')
     const first = roots[0]
     if (!first || roots.length === 1) return first ?? null
@@ -107,7 +107,11 @@ export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBloc
     // Actor indices above populate the dense UUID table on demand.
     numbers[0] = contents.tell()
     contents.writeBytes(table)
-    const selected = transfer(contents.getBytes(), numbers, api => api.roots()).numbers
+    const { data, numbers: selected } = transfer(contents.getBytes(), numbers, api => api.roots())
+    if (data[0] === 1) {
+        if (!readOnly) throw new RootTextIdentityConflict('These native text copies require a read-only preview')
+        return { ...first, version }
+    }
     let cursor = 0
     const next = () => selected[cursor++]!
     const posX = next(), posY = next(), legacy = next(), width = next()

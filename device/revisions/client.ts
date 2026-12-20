@@ -2530,7 +2530,7 @@ export class Notebook {
         return { source }
     }
 
-    private async nativePage(tip: string, page: string, allowInkOnly = false, stream = this.active) {
+    private async nativePage(tip: string, page: string, allowInkOnly: boolean | 'preview' = false, stream = this.active) {
         const info = await this.pageInfo(tip, page, stream)
         const key = page + '/ink'
         const before = await stream.read(tip, key)
@@ -2545,7 +2545,7 @@ export class Notebook {
         return pageText((await this.nativePage(tip, page)).doc)
     }
 
-    async page(tip: string, page: string, allowInkOnly = false, stream = this.active) {
+    async page(tip: string, page: string, allowInkOnly: boolean | 'preview' = false, stream = this.active) {
         const { doc, source, template } = await this.nativePage(tip, page, allowInkOnly, stream)
         return { doc, source, template, overlay: parseOverlay(await stream.read(tip, page + '/overlay')) }
     }
@@ -2803,8 +2803,9 @@ export class Notebook {
         }
         const authorUuid=await (current && !this.preview? stream.cache.author(): Promise.resolve(crypto.randomUUID()))
         if(current) this.author=authorUuid
-        return {revision,...await this.page(revision,page,true,stream),authorUuid,commit:async(parent,ops,photo)=>{
-            if(!current || this.preview || stream!==this.active) throw Error('Read-only page')
+        const readOnly = !current || this.preview
+        return {revision,...await this.page(revision,page,readOnly ? 'preview' : true,stream),authorUuid,commit:async(parent,ops,photo)=>{
+            if(readOnly || stream!==this.active) throw Error('Read-only page')
             return this.edit(()=>this.savePage(parent,page,ops,photo,authorUuid))
         }}
     }

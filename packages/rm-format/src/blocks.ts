@@ -526,6 +526,8 @@ export function convertLegacyPage(data: ArrayBuffer | Uint8Array, options: Legac
 }
 
 export interface ReadOptions {
+    /** Allow a display projection only when the document cannot be edited. */
+    readOnly?: boolean
     /** Required only when opening v3–5. An existing v6 migration is retained. */
     legacy?: LegacyPageOptions
     /** Reject an incomplete final frame, including a short header. */

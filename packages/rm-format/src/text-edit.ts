@@ -38,6 +38,7 @@ export function createRootText(
     doc: RmDocument,
     opts: { posX?: number; posY?: number; width?: number } = {},
 ): void {
+    doc.assertWritable()
     if (doc.rootTextBlock) throw new Error('page already has root text')
     assertNoOpaqueRootText(doc)
     const text: Text = {
@@ -188,6 +189,7 @@ function insertTextItem(
 ): CrdtId {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text (createRootText first)')
+    doc.assertWritable()
     const before = doc.authorTable()
     checkTextIds(block, before)
     if (afterId) afterId = insertionAnchor(block, afterId)
@@ -257,6 +259,7 @@ export function deleteText(doc: RmDocument, ids: CrdtId[]): void {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text')
     if (!ids.length) return
+    doc.assertWritable()
     checkTextIds(block, doc.authorTable())
     const before = block.textItems
     deleteTextFromBlock(block, ids)
@@ -391,6 +394,7 @@ export function setParagraphStyle(
 ): void {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text')
+    doc.assertWritable()
     checkTextIds(block, doc.authorTable())
     const ts = doc.nextId(opts.authorUuid)
     const key = crdtIdKey(anchorId)

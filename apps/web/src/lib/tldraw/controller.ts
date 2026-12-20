@@ -311,6 +311,7 @@ export class StudioController {
         if (this.disposed || !this.opts.notebook.current()) return false
         this.editor = editor
         const { notebook } = this.opts
+        if (!notebook.preview) notebook.journal.doc.assertWritable()
         this.session = new OfflineSession(notebook.journal, (before, received, remapped) => {
             if (remapped?.size) this.remapProvisionalInk(remapped)
             this.remote(() => this.canvasHistory.receive(editor, before, received))
@@ -2166,8 +2167,8 @@ export class StudioController {
         if (this.editor.getEditingShapeId() === id || this.textCommands.length || this.deviceTextConflict?.editable) return
         const doc = this.session.document
         const text = this.session.visibleText
-        this.opts.onHiddenText?.(!this.session.canEditText)
         const block = doc.rootTextBlock
+        this.opts.onHiddenText?.(!!block && !text)
         const existing = this.editor.getShape(id)
         if (!text || !block) {
             this.projectedDeviceText = null
