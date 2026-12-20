@@ -120,6 +120,18 @@ The editor also supplied a default `SceneInfo` record and combined adjacent eras
 
 We still want an exact byte comparison when checking a file Weft has just delivered to a tablet. Once another editor has saved it, comparing the drawing tells us a great deal more.
 
+## The page that passed the test
+
+One label still didn’t show up on a tablet. All 237 strokes were in the merged drawing. The file on the tablet had none of them.
+
+Before Weft marks an installation complete, it checks the tablet’s file index. A mismatch can mean the tablet has a newer drawing. Asking the editor to reload at that point could lose someone’s work. In this case the index was several saves behind. Both copies of the notebook had passed through that exact drawing, and we had the signed saves to prove it.
+
+Our test stopped at the merged drawing. It would have passed every time.
+
+We added a [second test](https://github.com/bxff/weft/blob/main/docs/history-batches.md) that reopens a half-finished installation. With seed 0 the worker finds two more pen strokes and an old index. The old worker stops there. The fix checks the earlier drawing against both histories, keeps the new strokes and finishes the install. Substitute an unrelated drawing and the worker still has to stop.
+
+On the tablet we read the file back. All 237 strokes were there.
+
 ## Reproducing a run
 
 To replay the seven edits from seed 340, run this in a [Weft checkout](https://github.com/bxff/weft).

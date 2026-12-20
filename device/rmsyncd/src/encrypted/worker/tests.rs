@@ -355,9 +355,11 @@ async fn equivalent_ink_requires_exact_bytes_for_delivery_and_resume() -> io::Re
         ink::native_hash(&f.projection).unwrap()
     );
 
+    let parent = fs::read(f.page())?;
     let pending = {
         let mut log = f.book.journal.lock().unwrap();
         let pending = log.delivery(&f.writer, false)?.unwrap();
+        assert!(log.verify_entry(&pending.parent, &key, &parent)?);
         assert!(log.verify_entry(&pending.source, &key, &f.projection)?);
         assert!(!log.verify_entry(&pending.source, &key, &reordered)?);
         log.stage_delivery(&pending)?;
@@ -375,8 +377,33 @@ async fn equivalent_ink_requires_exact_bytes_for_delivery_and_resume() -> io::Re
     let receipt = |f: &Fixture| f.book.journal.lock().unwrap().delivery(&f.writer, true);
     assert!(receipt(&f)?.as_ref() == Some(&pending));
 
-    fs::write(f.page(), &f.projection)?;
+    // Even with the exact target installed, a retained equivalent file
+    // cannot stand in for the editor's authenticated index predecessor.
+    let temp = f.page().with_extension("tmp");
+    fs::write(&temp, &f.projection)?;
+    fs::rename(&temp, f.page())?;
+    let tree = f.state.store.xochitl_dir.join(".tree");
+    let index = |page: &[u8]| {
+        use sha2::{Digest, Sha256};
+        [
+            format!("{DOC}/{PAGE}.rm\0\0 ").as_bytes(),
+            &Sha256::digest(page),
+        ]
+        .concat()
+    };
+    fs::write(&tree, index(&reordered))?;
+    assert_eq!(
+        f.step(&mut worker).await.unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(fs::read(&tree)?, index(&reordered));
+    assert!(fs::read(f.page())? == f.projection);
+    assert!(receipt(&f)?.as_ref() == Some(&pending));
+
+    fs::write(&tree, index(&parent))?;
+    worker.failure.as_mut().unwrap().retry_at = Instant::now();
     f.step(&mut worker).await?;
+    assert_eq!(fs::read(&tree)?, index(&f.projection));
     {
         let mut log = f.book.journal.lock().unwrap();
         assert!(log.delivery(&f.writer, true)?.is_none());
@@ -558,3 +585,5 @@ async fn confirming_an_exact_local_echo_also_installs_an_independent_peer_edit()
     assert!(!f.book.journal.lock().unwrap().needs_install(&f.writer));
     Ok(())
 }
+
+mod installation;

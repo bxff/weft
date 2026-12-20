@@ -110,6 +110,10 @@ pub(crate) async fn private_bus() -> Option<(Child, String)> {
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            assert!(
+                std::env::var_os("WEFT_REQUIRE_DBUS").is_none(),
+                "WEFT_REQUIRE_DBUS is set but dbus-daemon is unavailable"
+            );
             eprintln!("Skipping private D-Bus wire test because dbus-daemon is unavailable");
             return None;
         }
@@ -229,7 +233,7 @@ fn assert_signature(xml: &str, kind: &str, member: &str, expected: &str) {
     assert_eq!(signature, expected, "{member}");
 }
 
-fn assert_document_finished(message: &zbus::Message, expected: &[&str]) {
+fn assert_document_finished(message: &zbus::Message, doc: &str, expected: &[&str]) {
     assert_eq!(
         message.header().member().unwrap().as_str(),
         "documentFinished"
@@ -237,7 +241,7 @@ fn assert_document_finished(message: &zbus::Message, expected: &[&str]) {
     let body = message.body();
     assert_eq!(body.signature().unwrap().as_str(), "(ay)(aay)(aay)");
     let (id, changed, deleted): (EntryId, Paths, Paths) = body.deserialize().unwrap();
-    assert_eq!(id.0, DOC.as_bytes());
+    assert_eq!(id.0, doc.as_bytes());
     assert_eq!(
         changed.0,
         expected
@@ -248,24 +252,78 @@ fn assert_document_finished(message: &zbus::Message, expected: &[&str]) {
     assert!(deleted.0.is_empty());
 }
 
-#[tokio::test]
-async fn current_profile_emits_only_the_exact_committed_paths() {
-    let Some((_daemon, address)) = private_bus().await else {
-        return;
-    };
-    let bus = start_on(
-        Builder::address(address.as_str()).unwrap(),
-        Profile::Current,
-    )
-    .await
-    .unwrap();
-    let client = Builder::address(address.as_str())
-        .unwrap()
-        .build()
+// The editor and the daemon use different connections on a disposable bus.
+// Keep the listener across worker restarts to catch repeated notifications.
+pub(crate) struct ReloadProbe {
+    bus: Bus,
+    proxy: Proxy<'static>,
+    signals: zbus::proxy::SignalStream<'static>,
+    _daemon: Child,
+}
+
+impl ReloadProbe {
+    pub(crate) async fn start() -> Option<Self> {
+        let (daemon, address) = private_bus().await?;
+        let bus = start_on(
+            Builder::address(address.as_str()).unwrap(),
+            Profile::Current,
+        )
         .await
         .unwrap();
-    let proxy = Proxy::new(&client, SERVICE, PATH, INTERFACE).await.unwrap();
-    let xml = describe(&client).await;
+        let client = Builder::address(address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let proxy = Proxy::new(&client, SERVICE, PATH, INTERFACE).await.unwrap();
+        let signals = proxy.receive_all_signals().await.unwrap();
+        Some(Self {
+            bus,
+            proxy,
+            signals,
+            _daemon: daemon,
+        })
+    }
+
+    pub(crate) fn bus(&self) -> Bus {
+        self.bus.clone()
+    }
+
+    pub(crate) async fn expect(&mut self, doc: &str, changed: &[&str]) {
+        let message = timeout(TIMEOUT, self.signals.next())
+            .await
+            .expect("missing editor reload")
+            .expect("private bus closed");
+        assert_document_finished(&message, doc, changed);
+        self.silent().await;
+    }
+
+    pub(crate) async fn silent(&mut self) {
+        // A marker from the same sender follows every signal already emitted.
+        // An extra reload, a disconnect and a timeout must all fail this check.
+        const MARKER: &str = "TestBarrier";
+        let message = timeout(TIMEOUT, async {
+            self.bus
+                .connection()
+                .emit_signal(None::<&str>, PATH, INTERFACE, MARKER, &())
+                .await
+                .unwrap();
+            self.signals.next().await.expect("private bus closed")
+        })
+        .await
+        .expect("missing private bus marker");
+        assert_eq!(message.header().member().unwrap().as_str(), MARKER);
+    }
+}
+
+#[tokio::test]
+async fn current_profile_emits_only_the_exact_committed_paths() {
+    let Some(mut probe) = ReloadProbe::start().await else {
+        return;
+    };
+    let bus = probe.bus();
+    let proxy = probe.proxy.clone();
+    let xml = describe(proxy.connection()).await;
     for (name, signature) in [
         ("execute", "(asasasb)"),
         ("authTokenChanged", "(bay((i)s))"),
@@ -292,17 +350,14 @@ async fn current_profile_emits_only_the_exact_committed_paths() {
     }
     assert!(!xml.contains("isSyncingChanged"));
 
-    let mut signals = proxy.receive_all_signals().await.unwrap();
-    trigger_reload(&bus, DOC, &[PAGE.into(), META.into()]).await;
-    let finished = timeout(TIMEOUT, signals.next()).await.unwrap().unwrap();
-    assert_document_finished(&finished, &[PAGE, META]);
+    assert!(trigger_reload(&bus, DOC, &[PAGE.into(), META.into()]).await);
+    probe.expect(DOC, &[PAGE, META]).await;
 
     let _: () = proxy
         .call("triggerReload", &(DOC, vec![PAGE]))
         .await
         .unwrap();
-    let finished = timeout(TIMEOUT, signals.next()).await.unwrap().unwrap();
-    assert_document_finished(&finished, &[PAGE]);
+    probe.expect(DOC, &[PAGE]).await;
 
     let legacy_request: ExecuteRequest = (vec![DOC.into()], vec![], vec![], false);
     let invalid_execute: zbus::Result<()> = proxy.call("execute", &("/test", legacy_request)).await;
@@ -325,10 +380,8 @@ async fn current_profile_emits_only_the_exact_committed_paths() {
     let flat_auth = (true, vec![0x33_u8], (0_i32, "synthetic-flat-auth"));
     let invalid_auth: zbus::Result<()> = proxy.call("authTokenChanged", &(flat_auth,)).await;
     assert!(invalid_auth.is_err());
-    trigger_reload(&bus, DOC, &[]).await;
-    assert!(timeout(Duration::from_millis(160), signals.next())
-        .await
-        .is_err());
+    assert!(trigger_reload(&bus, DOC, &[]).await);
+    probe.silent().await;
 }
 
 #[tokio::test]
@@ -361,7 +414,7 @@ async fn legacy_profile_keeps_its_reload_sequence_and_work_request() {
         let message = timeout(TIMEOUT, signals.next()).await.unwrap().unwrap();
         match message.header().member().unwrap().as_str() {
             "documentFinished" => {
-                assert_document_finished(&message, &[DOC, PAGE]);
+                assert_document_finished(&message, DOC, &[DOC, PAGE]);
                 documents += 1;
             }
             "syncProgressChanged" => {

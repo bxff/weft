@@ -1,4 +1,4 @@
-"""Finite, offline CLI tests with the actual ordinary-history exporter."""
+"""Exercise the real history exporter and installation worker offline."""
 
 import json
 import os
@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 RUNNER = Path(__file__).with_name("history-batches.py").resolve()
 
@@ -31,9 +32,10 @@ if mode == "fail" and first == "341":
     sys.exit("stopping at 341")
 if mode == "skip":
     sys.exit(0)
-if mode == "pause" and first == "341":
+if mode in ("pause", "observe") and first == "341":
     Path(os.environ["MARKER"]).write_text(str(os.getpid()))
-    time.sleep(60)
+    if mode == "pause":
+        time.sleep(60)
 count = len(rows) - int(mode == "partial")
 digest = hashlib.sha256(data).hexdigest()
 print(json.dumps(dict(status="equal", first=first, count=count, sha256=digest)))
@@ -78,10 +80,34 @@ class HistoryBatches(unittest.TestCase):
         rows = list(map(json.loads, result.stdout.splitlines()))
         self.assertEqual([(r["first"], r["count"]) for r in rows], [(first, 2), ("0", 3), ("3", 1)])
         self.assertEqual(rows[-1]["next"], "4")
+        self.assertEqual(rows[-1]["installs"], 6)
         self.assertFalse(rows[-1]["compared"])
         self.call("--seed", "340", "--count", "1", failed=True)
         resumed = json.loads(self.call("--count", "1").stdout)
         self.assertEqual((resumed["first"], resumed["checked"]), ("4", 7))
+
+    def test_older_progress_does_not_claim_installs(self):
+        self.call("--seed", "732", "--count", "1")
+        state = self.progress()
+        del state["installs"]
+        (self.work / "progress.json").write_text(json.dumps(state))
+        resumed = json.loads(self.call("--count", "1").stdout)
+        self.assertEqual((resumed["checked"], resumed["installs"]), (2, 1))
+
+    def test_failed_install_retries_the_same_history_before_comparison(self):
+        daemon = self.work.parent / "dbus-daemon"
+        daemon.write_text('#!/bin/sh\ntouch "$MARKER.bus"\nexit 1\n')
+        daemon.chmod(0o700)
+        with patch.dict(os.environ, PATH=f"{daemon.parent}{os.pathsep}{os.environ['PATH']}"):
+            self.call("--seed", "341", "--count", "1", *self.compare, mode="observe", failed=True)
+        self.assertTrue(self.marker.with_suffix(".bus").exists())
+        self.assertFalse(self.marker.exists())
+        state = self.progress()
+        self.assertEqual((state["checked"], state["installs"], state["pending"]), (0, 0, 1))
+        self.assertEqual(state["next"], "341")
+        retry = json.loads(self.call("--count", "1", *self.compare).stdout)
+        self.assertEqual((retry["sha256"], retry["next"]), (state["digest"], "342"))
+        self.assertEqual((retry["checked"], retry["installs"]), (1, 1))
 
     def test_random_start_is_durable(self):
         result = json.loads(self.call("--count", "1").stdout)
@@ -108,6 +134,7 @@ class HistoryBatches(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["count"], 2)
         state = self.progress()
         self.assertEqual((state["next"], state["checked"], state["pending"]), ("341", 2, 2))
+        self.assertEqual(state["installs"], 2)
         self.call("--count", "2", failed=True)
         self.call("--count", "1", *self.compare, failed=True)
         for mode in ("skip", "partial"):
@@ -160,7 +187,7 @@ class HistoryBatches(unittest.TestCase):
         retry = json.loads(self.call("--count", "1", *self.compare).stdout)
         self.assertEqual((retry["sha256"], retry["next"]), (state["digest"], "342"))
 
-    def test_deadline_does_not_count_incomplete_comparisons(self):
+    def test_deadline_does_not_count_incomplete_batches(self):
         result = self.call(
             "--seed", "341", "--batch-size", "1", "--seconds", "0.5", *self.compare, mode="pause"
         )
