@@ -159,6 +159,12 @@
         if (field === 'content' || field === 'lastModified' || field === 'lastOpened') schedule(650, true)
         if (document.hidden) return
         if (field === 'directory') schedule(0)
+        // Another tab may have delivered our last edit. A receipt can
+        // prompt a check, but only exchange() can confirm this canvas.
+        if (field === 'size' && canvas && !canvas.preview && !access.localOnly && (background || awaitingReceipt())) {
+            receiptView = canvas
+            if (!background) hint()
+        }
         if (canvas) return
         if (field === sortMode || field === 'content') captions++
         if (field === 'content' || field === 'lastModified' || field === 'size') searchRevision++
@@ -395,6 +401,8 @@
         }
     }
 
+    let receiptView: NotebookPage | undefined
+    const awaitingReceipt = () => status === 'saved' || paused || deferred
     let outgoing = false
     function interval() {
         // Sharing, a deferred canvas handoff and unconfirmed uploads can
@@ -423,6 +431,11 @@
             const task = poll(AbortSignal.any([stop.signal, AbortSignal.timeout(20_000)])).finally(() => {
                 if (background?.stop !== stop) return
                 background = undefined
+                // A busy editor may have deferred the handoff. Allow one
+                // prompt follow-up per burst, even after an early receipt.
+                const receipt = receiptView
+                receiptView = undefined
+                if (receipt && receipt === canvas && !access.localOnly && awaitingReceipt()) hint()
                 const changed = outgoing
                 outgoing ||= waiting || sending && paused
                 schedule(pendingHint ? 180 : changed ? 650 : interval())
@@ -658,6 +671,7 @@
         session?.book.close()
         inspecting = branchDialog = false
         branches = branch = undefined
+        receiptView = undefined
         session = canvas = preview = retained = undefined
         tools = {}
         recovered = []
