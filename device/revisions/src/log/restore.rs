@@ -1,38 +1,49 @@
 use super::*;
 
 impl Log {
-    // An orphaned pen page is parseable, but a sparse Native delta cannot
-    // follow a held Opaque file. Only switch to full-file capture for the
-    // exact signed observation the editor saw, never a later incoming tip.
-    fn held_source(&self, key: &str, observed: &[Have], before: &[u8]) -> bool {
-        let Some(path) = self.paths.get(key) else {
-            return false;
-        };
+    // A sparse native delta cannot follow a held file. Match the exact
+    // signed file the editor observed, never a later incoming tip.
+    fn held_source(&self, key: &str, observed: &[Have], before: &[u8]) -> Option<HeldInk> {
+        let path = self.paths.get(key)?;
         let have = Some(observed);
-        if !path
-            .values()
-            .rev()
-            .any(|v| matches!(v.data, Change::Opaque(..)) && v.visible(have))
-        {
-            return false;
+        if !path.values().rev().any(|v| {
+            v.visible(have)
+                && match &v.data {
+                    Change::Opaque(..) => true,
+                    Change::Native(edit) => edit.may_split(before),
+                    _ => false,
+                }
+        }) {
+            return None;
         }
-        // An offline edit to different paper can rank above the installed
-        // opaque file. Use the same per-page selection as delta::fold.
-        let Ok(scope) = self.paper_scope(have) else {
-            return false;
-        };
+        let scope = self.paper_scope(have).ok()?;
         let active = scope.for_key(key).or(have);
-        let Some(Located {
-            data: Change::Opaque(_, file),
-            ..
-        }) = path.values().rev().find(|v| v.visible(active))
-        else {
-            return false;
-        };
+        let mut selected = path.values().rev().filter(|v| v.visible(active));
+        let latest = selected.next()?;
         let digest: [u8; 32] = Sha256::digest(before).into();
-        file.digest() == digest
-            && matches!(self.view(key, have), Ok(delta::Cached::Opaque(f)) if f.digest() == digest)
-            && ink::unattached_ink(before)
+        let held = match &latest.data {
+            Change::Native(edit)
+                if edit.original() == Some(before) && edit.split_original().is_some() =>
+            {
+                HeldInk::SplitText
+            }
+            Change::Opaque(_, file) if file.digest() == digest => {
+                let prior = selected.find(|v| !matches!(v.data, Change::Opaque(Some(_), _)));
+                if matches!(
+                    prior.map(|v| &v.data),
+                    Some(Change::Native(edit)) if edit.split_original().is_some()
+                ) {
+                    HeldInk::SplitText
+                } else if ink::unattached_ink(before) {
+                    HeldInk::Orphan
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        matches!(self.view(key, have), Ok(delta::Cached::Opaque(f)) if f.digest() == digest)
+            .then_some(held)
     }
 
     /// Derive editable label/shape consequences from the same native page
@@ -50,8 +61,8 @@ impl Log {
             else {
                 continue;
             };
-            if self.held_source(key, observed, before) {
-                batch.held_ink.insert(key.clone());
+            if let Some(held) = self.held_source(key, observed, before) {
+                batch.held_ink.insert(key.clone(), held);
             }
             let overlay = format!("{page}/overlay");
             if batch.force.contains(&overlay) || !self.paths.contains_key(&overlay) {

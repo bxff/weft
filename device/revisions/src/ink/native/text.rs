@@ -518,6 +518,53 @@ impl<'a> Text<'a> {
         Some(text)
     }
 
+    // 3.29 orders chronological strings by UTF-16 clock. A literal can
+    // separate a single pair of units that cannot become two UTF-8 rows.
+    // Recognize the cut only for showing the complete original as pending.
+    pub(super) fn split_literal(&self, table: &Table) -> bool {
+        let rows = &self.runs.0;
+        if self.runs.stored(table) || rows.keys().any(|&(s, c)| s == 0 || c == 0) {
+            return false;
+        }
+        let items: Vec<_> = rows
+            .values()
+            .map(|r| changes::sequence_item(r.links, r.len, table))
+            .collect();
+        let Ok(parts) = crate::order::edit_slices(&items, true) else {
+            return false;
+        };
+        if parts.len() > MAX_RECORDS {
+            return false;
+        }
+        let cuts: BTreeSet<_> = parts
+            .into_iter()
+            .filter(|p| p.offset != 0)
+            .map(|p| {
+                let (s, c) = rows[p.index].links.id;
+                (s, c + p.offset)
+            })
+            .collect();
+        if cuts.is_empty() {
+            return false;
+        }
+        let mut split = rows.values().flat_map(Run::chars).filter_map(|(l, unit)| {
+            (matches!(unit, Character::Text(0xdc00..=0xdfff)) && cuts.contains(&l.id))
+                .then_some(l.id)
+        });
+        let Some((s, c)) = split.next() else {
+            return false;
+        };
+        split.next().is_none()
+            && rows.values().any(|r| {
+                let l = r.links;
+                !r.value.is_empty()
+                    && l.id.0 == s
+                    && l.id.1 > c
+                    && l.left == (s, c - 1)
+                    && l.right == (s, c)
+            })
+    }
+
     pub(super) fn live_string(&self, start: Key) -> bool {
         self.runs.0.get(&start).is_some_and(|run| {
             run.links.deleted == 0 && !run.value.is_empty() && run.encoding != Encoding::Opaque

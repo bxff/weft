@@ -73,6 +73,37 @@ impl NativeChange {
         self.initial.then_some(self.records.bytes.as_slice())
     }
 
+    // Avoid parsing the page or resolving its paper branch on the first
+    // pen edit unless a root can contain a four-byte UTF-8 code point.
+    pub(crate) fn may_split(&self, before: &[u8]) -> bool {
+        if self.original() != Some(before) {
+            return false;
+        }
+        let Some(mut data) = before.strip_prefix(HEADER) else {
+            return false;
+        };
+        while let Some(block) = read_block(&mut data) {
+            if block.header[3] == 7 {
+                return block.payload.windows(4).any(|bytes| {
+                    matches!(bytes, [0xf0..=0xf4, 0x80..=0xbf, 0x80..=0xbf, 0x80..=0xbf])
+                });
+            }
+        }
+        false
+    }
+
+    // Read a single, untouched column only. Page::read rejects repeated
+    // roots. Exact recapture verifies the rules and hidden witnesses too.
+    pub(crate) fn split_original(&self) -> Option<&[u8]> {
+        let raw = self.original()?;
+        let mut table = authors(raw)?;
+        table.insert(0, SYSTEM);
+        let page = Page::read(raw, &Slots::new(&table, &table)?)?;
+        require(!page.opaque_bytes() && page.images.is_empty() && page.unbound.is_empty())?;
+        require(page.text.as_ref()?.split_literal(&table))?;
+        (native_changes(None, raw)? == *self).then_some(raw)
+    }
+
     // A first observation contains the original. A chain of pen appends
     // also has to match an independently authenticated full-file digest:
     // the old archive at selection or the replacement's signed predecessor.
