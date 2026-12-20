@@ -34,8 +34,8 @@ export class OfflineSession {
     get pendingCount() { return this.pending.length }
     get viewKey() { return this.generation }
     get document() { return this.current().doc }
-    get canEditText() { return textFits(this.document) }
-    get visibleText() { return this.canEditText ? this.document.rootTextBlock?.text : undefined }
+    get canEditText() { return !this.document.readOnly && textFits(this.document) }
+    get visibleText() { return textFits(this.document) ? this.document.rootTextBlock?.text : undefined }
     get currentOverlay() { return this.current().overlay }
 
     nativeTarget(op: NativeReplacement | InkTransform): ItemRef | undefined {
@@ -67,6 +67,7 @@ export class OfflineSession {
 
     private enqueue<T>(work: () => Promise<T>): Promise<T> {
         if (this.closed) return Promise.reject(Error('Page closed'))
+        if (this.base.doc.readOnly) return Promise.reject(Error('Read-only page'))
         this.queued++
         const write = this.writes.then(work).finally(() => { this.queued-- })
         this.writes = write.then(() => {}, () => {})
@@ -84,6 +85,8 @@ export class OfflineSession {
         }
         // Reopen through the read-only viewer before adopting a page
         // whose layer controls can no longer use portable identities.
+        this.base.doc.assertWritable()
+        view.doc.assertWritable()
         if (hasUnresolvedLayer(view.doc)) throw Error('Layer author unavailable')
         const before = this.base.overlay
         this.base = view

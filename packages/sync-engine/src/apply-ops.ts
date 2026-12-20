@@ -236,6 +236,7 @@ export function applyOps(
     ops: LocalOp[],
     opts: ApplyOptions,
 ): ApplyResult {
+    doc.assertWritable()
     const usesDefault = ops.some(op => (op.type === 'upsert-shape' || op.type === 'paste-ink' ||
         op.type === 'insert-image') && !op.layer && !('onNewLayer' in op && op.onNewLayer))
     const parent = usesDefault ? doc.defaultLayerId() : null

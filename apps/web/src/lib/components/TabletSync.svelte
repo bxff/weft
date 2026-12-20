@@ -198,6 +198,9 @@
         A PDF or EPUB exceeds 128 MiB. Back up that file and its annotations separately.
         <a class="wf-link" href="/docs/library#import-a-file">File limits</a>
     {/if}
+    {#if connected && report.readerUpdate}
+        <p>Some pages can’t open safely on this tablet. Check for a software update.</p>
+    {/if}
     {#if connected && phase === 'checking'}Checking files…{:else if phase === 'stalled'}Sync waiting{:else if connected && phase === 'syncing' && transferring === undefined}Syncing now{/if}
     {#if scanned}{@render row('Synced with Weft', confirmed ?? 0, 'var(--green)')}{/if}
     {#if transferring}{@render row(connected ? 'Syncing now' : 'Syncing at last check', transferring, 'var(--blue)')}{/if}

@@ -35,19 +35,23 @@ function lastSceneId({ itemId, deletedLength }: { itemId: CrdtId; deletedLength:
 export class RmDocument {
     readonly blocks: RmBlock[]
 
-    private constructor(blocks: RmBlock[], private clockFloor = 0) {
+    private constructor(blocks: RmBlock[], private clockFloor = 0, readonly readOnly = false) {
         this.blocks = blocks
     }
 
     static parse(data: ArrayBuffer | Uint8Array): RmDocument
     static parse(data: ArrayBuffer | Uint8Array, options?: ReadOptions): RmDocument
     static parse(data: ArrayBuffer | Uint8Array, options?: ReadOptions): RmDocument {
-        return new RmDocument([...readBlocks(data, options)])
+        return new RmDocument([...readBlocks(data, options)], 0, options?.readOnly)
     }
 
     /** Create the minimal valid empty page (mirrors xochitl's structure). */
     static empty(authorUuid: string): RmDocument {
         return new RmDocument(blankPage(authorUuid))
+    }
+
+    assertWritable(): void {
+        if (this.readOnly) throw new Error('Read-only native page')
     }
 
     serialize(): Uint8Array {
@@ -57,12 +61,13 @@ export class RmDocument {
     /** The displayed column. With repeated roots this is a projection.
      * Use the text edit operations to commit changes to its physical rows. */
     get rootTextBlock() {
-        return displayedRootTextBlock(this.blocks)
+        return displayedRootTextBlock(this.blocks, this.readOnly)
     }
 
     /** Fork for line additions and item tombstones. Ink replay only mutates
      * item block fields and the author maps. Payloads remain shared. */
     forkForInkEdits(): RmDocument {
+        this.assertWritable()
         return new RmDocument(this.blocks.map((block) => {
             if (block.type === 'authorIds') return { ...block, authors: new Map(block.authors) }
             return 'itemId' in block ? { ...block } : block
@@ -72,6 +77,7 @@ export class RmDocument {
     /** Keep new IDs above reservations made by another tab or draft.
      * The journal owns this floor. It is never written into the native file. */
     reserveThrough(clock: number): void {
+        this.assertWritable()
         if (!Number.isSafeInteger(clock) || clock < 0 || clock >= RESERVED_CLOCK_FLOOR) {
             throw new RangeError('Invalid page clock reservation')
         }
@@ -79,7 +85,7 @@ export class RmDocument {
     }
 
     tree(): SceneTree {
-        return buildTree(this.blocks)
+        return buildTree(this.blocks, this.readOnly)
     }
 
     // --- authors (numbers are file-local; resolve by UUID per document) ---
@@ -102,6 +108,7 @@ export class RmDocument {
      *  existing registration and to avoid index collisions with authors
      *  registered in later blocks. */
     resolveAuthor(uuid: string, reservedSlots?: ReadonlySet<number>): number {
+        this.assertWritable()
         const author = canonicalAuthor(uuid)
         const merged = this.authorTable()
         for (const [index, existing] of merged) {
@@ -416,6 +423,7 @@ export class RmDocument {
     }
 
     tombstone(itemId: CrdtId): boolean {
+        this.assertWritable()
         let found = false
         const key = crdtIdKey(itemId)
         for (const block of this.blocks) {
@@ -434,6 +442,7 @@ export class RmDocument {
      * (author, clock). Optional — files are valid either way.
      */
     normalizeLayout(): void {
+        this.assertWritable()
         const isItem = (b: RmBlock) => isSceneChild(b) && b.type !== 'sceneGroupItem'
         const meta = this.blocks.filter((b) => !isItem(b))
         const items = this.blocks.filter(isItem) as Extract<

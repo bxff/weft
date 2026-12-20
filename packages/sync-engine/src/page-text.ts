@@ -27,12 +27,12 @@ export function textFits(doc: RmDocument, expandDeleted = true) {
     return (size ?? 0) <= MAX_NATIVE_POSITIONS
 }
 
-export function parseTextPage(bytes: Uint8Array, allowInkOnly = false) {
+export function parseTextPage(bytes: Uint8Array, allowInkOnly: boolean | 'preview' = false) {
     try {
-        const doc = RmDocument.parse(bytes)
+        const doc = RmDocument.parse(bytes, { readOnly: allowInkOnly === 'preview' })
         assertNoOpaqueRootText(doc)
         // Resolve all native root records before using text-anchored ink.
-        requireTextLayout(doc, allowInkOnly)
+        requireTextLayout(doc, !!allowInkOnly)
         return doc
     } catch (error) {
         if (error instanceof PageTextError) throw error

@@ -42,6 +42,7 @@ struct OpenBook {
     waiting: Option<String>,
     last_open: Option<(String, u64)>,
     stock_state: StockState,
+    stock_reader_update: bool,
     cover: Arc<Mutex<Option<cover::Seen>>>,
     #[cfg(any(test, target_os = "linux"))]
     stock: Files,
@@ -60,6 +61,7 @@ impl OpenBook {
             waiting: None,
             last_open: None,
             stock_state: StockState::Clear,
+            stock_reader_update: false,
             cover: Arc::default(),
             #[cfg(any(test, target_os = "linux"))]
             stock: Files::new(),
@@ -141,9 +143,26 @@ struct Openings<T> {
     completed: Arc<tokio::sync::Notify>,
     deadline: tokio::time::Instant,
     resuming: bool,
+    active: Option<Activity>,
+    seen: Option<std::time::Instant>,
     requested: BTreeSet<String>,
     waiting: std::collections::VecDeque<String>,
     jobs: BTreeMap<String, Option<Opening<T>>>,
+}
+
+struct Activity {
+    document: String,
+    key: String,
+    until: std::time::Instant,
+}
+
+// enroll() reopens a registered book by document ID, including after a
+// lost registration response. An unpublished or competing source must
+// first be opened by scan() under its own immutable library ID.
+fn replay_key<'a>(doc: &'a str, listed: Option<&str>, pending: Option<&'a str>) -> Option<&'a str> {
+    pending
+        .filter(|id| Some(*id) != listed)
+        .or(listed.map(|_| doc))
 }
 
 enum Replay<T> {
@@ -163,15 +182,63 @@ impl<T: Send + 'static> Openings<T> {
             completed: Arc::default(),
             deadline: tokio::time::Instant::now(),
             resuming: false,
+            active: None,
+            seen: None,
             requested: BTreeSet::new(),
             waiting: Default::default(),
             jobs: BTreeMap::new(),
         }
     }
 
-    fn begin(&mut self) {
+    fn begin(&mut self, active: Option<Activity>) {
+        // A slow replay may outlast the quiet window. Promote the next
+        // request once even then, without giving stale retries priority.
+        self.active = active.filter(|hint| {
+            self.seen.replace(hint.until) != Some(hint.until)
+                || hint.until > std::time::Instant::now()
+        });
+        if let Some(hint) = &self.active {
+            if let Some(i) = self.waiting.iter().position(|key| key == &hint.key) {
+                self.waiting.remove(i);
+                self.waiting.push_front(hint.key.clone());
+            }
+        }
         self.requested.clear();
         self.deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+    }
+
+    // During an editor write burst let one unrelated replay progress.
+    // The other permit stays available to the active book. Already
+    // running work always finishes and keeps its permit until consumed.
+    fn reserved_until(&self) -> Option<std::time::Instant> {
+        let hint = self.active.as_ref()?;
+        (self.slots.available_permits() == 1
+            && self.waiting.front()? != &hint.key
+            && !self.jobs.get(&hint.key).is_some_and(Option::is_some))
+        .then_some(hint.until)
+    }
+
+    async fn ready(&mut self, latest: impl Fn() -> Option<(String, std::time::Instant)>) {
+        while let Some(until) = self.reserved_until() {
+            // Avoid a fresh directory pass while the same editor is
+            // still writing. Any reader completion wakes us immediately.
+            if tokio::time::timeout_at(until.into(), self.completed.notified())
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            let Some(mut hint) = self.active.take() else {
+                return;
+            };
+            let Some((doc, end)) = latest() else { return };
+            if doc != hint.document || end <= std::time::Instant::now() {
+                return;
+            }
+            hint.until = end;
+            self.active = Some(hint);
+        }
+        self.completed.notified().await;
     }
 
     fn finish(&mut self) {
@@ -179,7 +246,10 @@ impl<T: Send + 'static> Openings<T> {
         // their permits until the read ends, even when nobody is listening.
         self.jobs.retain(|doc, _| self.requested.contains(doc));
         self.waiting.retain(|doc| self.requested.contains(doc));
-        if !self.waiting.is_empty() && self.slots.available_permits() != 0 {
+        if !self.waiting.is_empty()
+            && self.slots.available_permits() != 0
+            && self.reserved_until().is_none()
+        {
             self.completed.notify_one();
         }
     }
@@ -218,10 +288,18 @@ impl<T: Send + 'static> Openings<T> {
         // Retrying a held or failed book must not jump ahead of a later
         // book still waiting for its first chance to read.
         if !self.jobs.contains_key(doc) {
-            self.waiting.push_back(doc.to_owned());
+            if self.active.as_ref().is_some_and(|hint| hint.key == doc) {
+                self.waiting.push_front(doc.to_owned());
+            } else {
+                self.waiting.push_back(doc.to_owned());
+            }
             self.jobs.insert(doc.to_owned(), None);
         }
-        if self.waiting.front().map(String::as_str) != Some(doc) {
+        if self.waiting.front().map(String::as_str) != Some(doc)
+            || self
+                .reserved_until()
+                .is_some_and(|until| until > std::time::Instant::now())
+        {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let slot = self
@@ -461,6 +539,33 @@ impl FailedRenewal {
     }
 }
 
+// Keep one decoded directory per library. A burst of book completions
+// should not parse and derive every book's vault key on each pass.
+#[derive(Default)]
+struct DecodedEntries(Option<(Vec<u8>, Vec<Entry>)>);
+
+impl DecodedEntries {
+    // Larger directories still decode normally without retaining an
+    // extra copy of their metadata in the tablet process.
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+    fn load(
+        &mut self,
+        bytes: Vec<u8>,
+        decode: impl FnOnce(&[u8]) -> io::Result<Vec<Entry>>,
+    ) -> io::Result<Vec<Entry>> {
+        if let Some((_, entries)) = self.0.as_ref().filter(|(old, _)| old == &bytes) {
+            return Ok(entries.clone());
+        }
+        self.0 = None;
+        let entries = decode(&bytes)?;
+        if bytes.capacity() <= Self::MAX_BYTES {
+            self.0 = Some((bytes, entries.clone()));
+        }
+        Ok(entries)
+    }
+}
+
 pub(super) struct Directory {
     pub(super) offline: OfflineHistory,
     status: status::Reports,
@@ -468,6 +573,7 @@ pub(super) struct Directory {
     home: Arc<File>,
     library: String,
     journal: Arc<Mutex<Journal>>,
+    decoded: Mutex<DecodedEntries>,
     pins: Option<weft_revisions::Pins>,
     relay: relay::Relay,
     opened: BTreeMap<String, Option<OpenBook>>,
@@ -554,6 +660,7 @@ impl Key {
             path,
             home: Arc::new(home),
             library: self.library,
+            decoded: Mutex::default(),
             pins: self.pins,
             journal: Arc::new(Mutex::new(journal)),
             local,
@@ -736,7 +843,7 @@ impl Directory {
                         retry_at = tokio::time::Instant::now();
                     },
                     _ = signal.received.notified(), if !pull => {},
-                    _ = self.opening.completed.notified(), if !self.opening.jobs.is_empty() => self.opening.resuming = true,
+                    _ = self.opening.ready(|| state.store.recent_document()), if !self.opening.jobs.is_empty() => self.opening.resuming = true,
                     _ = tokio::time::sleep(delay) => {},
                 }
             }
@@ -765,7 +872,7 @@ impl Directory {
                         result?;
                         break;
                     }
-                    _ = self.opening.completed.notified(), if !self.opening.jobs.is_empty() => {
+                    _ = self.opening.ready(|| state.store.recent_document()), if !self.opening.jobs.is_empty() => {
                         self.opening.resuming = true;
                         if let Err(e) = self.refresh(pin, sync, state, registry, true, true).await {
                             eprintln!("Encrypted local directory pending: {}", e.kind());
@@ -976,7 +1083,11 @@ impl Directory {
 
     fn decode_entries(&self, journal: &Journal, head: &str) -> io::Result<Vec<Entry>> {
         let bytes = journal.read(head, "directory")?.ok_or_else(invalid)?;
-        let entries = decode(&bytes, &self.library).map_err(io::Error::other)?;
+        // Read and authenticate the current selection on every pass.
+        // Reuse only the pure decoding step. Pins and local admission are live.
+        let entries = self.decoded.lock().unwrap().load(bytes, |bytes| {
+            decode(bytes, &self.library).map_err(io::Error::other)
+        })?;
         if let Some(pins) = &self.pins {
             pins.check(&entries, false).map_err(io::Error::other)?;
         }
@@ -1156,7 +1267,31 @@ impl Directory {
         let mut books = vec![];
         let (mut writers, mut changed) =
             tokio::task::block_in_place(|| self.keep_private(entries, &state.store, registry));
-        self.opening.begin();
+        let active = state.store.recent_document().and_then(|(doc, until)| {
+            if self.hidden.contains(&doc) {
+                return None;
+            }
+            let listed = entries
+                .iter()
+                .find(|e| e.document == doc)
+                .and_then(|e| e.book.as_ref());
+            let pending = self
+                .local
+                .books
+                .get(&doc)
+                .filter(|p| !p.stock && p.joined.is_none() && p.log.is_none());
+            let key = replay_key(
+                &doc,
+                listed.map(|b| b.library.as_str()),
+                pending.map(|p| p.library.as_str()),
+            )?;
+            Some(Activity {
+                key: key.to_owned(),
+                document: doc,
+                until,
+            })
+        });
+        self.opening.begin(active);
         let mut unseen = self.renewing.keys().cloned().collect::<BTreeSet<_>>();
         for entry in entries {
             let meta: serde_json::Value = serde_json::from_str(&entry.metadata)?;
@@ -1824,6 +1959,27 @@ async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io:
     Ok(())
 }
 
+#[test]
+fn directory_cache_requires_exact_bytes_and_a_successful_decode() -> io::Result<()> {
+    let mut cache = DecodedEntries::default();
+    let accept = |_: &[u8]| Ok(Vec::new());
+    let reject = |_: &[u8]| Err(invalid());
+    let hit = |_: &[u8]| panic!("repeated decoding");
+    cache.load(vec![1], accept)?;
+    cache.load(vec![1], hit)?;
+    assert!(cache.load(vec![2], reject).is_err());
+    assert!(cache.load(vec![2], reject).is_err());
+    cache.load(vec![2], accept)?;
+    cache.load(vec![2], hit)?;
+    assert!(cache.load(vec![1], reject).is_err());
+    assert!(cache.0.is_none());
+    let mut large = Vec::with_capacity(DecodedEntries::MAX_BYTES + 1);
+    large.push(3);
+    cache.load(large, accept)?;
+    assert!(cache.load(vec![3], reject).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn failed_renewal_is_transient_and_bound_to_its_request() -> io::Result<()> {
     let root = tempfile::tempdir()?;
@@ -1934,7 +2090,7 @@ async fn cold_open_does_not_block_other_books_or_admit_stale_results() -> io::Re
         kind: "notebook".into(),
     };
     let mut reads = Openings::new();
-    reads.begin();
+    reads.begin(None);
     let (finish, pending) = std::sync::mpsc::channel();
     let cold = reads
         .read("cold", &book, true, move || {
@@ -2035,7 +2191,7 @@ async fn cold_open_prioritizes_waiting_books_over_retries() -> io::Result<()> {
     assert_eq!(reads.waiting, ["a"]);
     reads.resuming = false;
     assert!(reads.requested_now("b"));
-    reads.begin();
+    reads.begin(None);
     reads.finish();
     assert!(reads.jobs.is_empty());
     assert!(reads.waiting.is_empty());
@@ -2062,7 +2218,7 @@ async fn pending_replay_shares_the_queue_and_drops_ineligible_results() -> io::R
     tokio::time::timeout(Duration::from_secs(2), reads.completed.notified()).await?;
     assert_eq!(reads.slots.available_permits(), 0);
     assert_eq!(reads.read("listed", &book, true, || panic!()).await?, 42);
-    reads.begin();
+    reads.begin(None);
     reads.resuming = true;
     let duplicate = reads.pending("old", || panic!("duplicate replay"));
     assert_eq!(duplicate.unwrap_err().kind(), io::ErrorKind::WouldBlock);
@@ -2074,9 +2230,86 @@ async fn pending_replay_shares_the_queue_and_drops_ineligible_results() -> io::R
     assert!(reads.pending("hidden", || 9).is_err());
     tokio::time::timeout(Duration::from_secs(2), reads.completed.notified()).await?;
     // Discovery did not request this book again.
-    reads.begin();
+    reads.begin(None);
     reads.finish();
     assert!(!reads.jobs.contains_key("hidden"));
     assert_eq!(reads.slots.available_permits(), 2);
+    Ok(())
+}
+
+#[test]
+fn active_replay_key_tracks_the_current_registration() {
+    assert_eq!(replay_key("doc", None, None), None);
+    assert_eq!(replay_key("doc", Some("remote"), None), Some("doc"));
+    assert_eq!(replay_key("doc", None, Some("draft")), Some("draft"));
+    assert_eq!(replay_key("doc", Some("draft"), Some("draft")), Some("doc"));
+    assert_eq!(
+        replay_key("doc", Some("remote"), Some("draft")),
+        Some("draft")
+    );
+}
+
+#[tokio::test]
+async fn active_request_takes_the_spare_permit_without_spinning_or_losing_fifo() -> io::Result<()> {
+    use futures_util::FutureExt;
+
+    let mut reads = Openings::<u8>::new();
+    let slow = reads.slots.clone().try_acquire_owned().unwrap();
+    let second = reads.slots.clone().try_acquire_owned().unwrap();
+    for id in ["a", "b", "active", "c"] {
+        assert!(reads.pending(id, || panic!()).is_err());
+    }
+    reads.finish();
+    drop(second);
+
+    let hint = |until| {
+        Some(Activity {
+            document: "native".to_owned(),
+            key: "active".to_owned(),
+            until,
+        })
+    };
+    let later = || std::time::Instant::now() + Duration::from_secs(10);
+    let earlier = std::time::Instant::now() - Duration::from_secs(1);
+    reads.begin(hint(earlier));
+    assert_eq!(reads.waiting, ["active", "a", "b", "c"]);
+    reads.begin(hint(earlier));
+    assert!(reads.active.is_none());
+    reads.begin(hint(later()));
+    for id in ["a", "b", "active", "c"] {
+        assert!(reads.pending(id, || 7).is_err());
+    }
+    reads.finish();
+    assert_eq!(reads.waiting, ["a", "b", "c"]);
+    tokio::time::timeout(Duration::from_secs(2), reads.ready(|| None)).await?;
+    reads.begin(hint(later()));
+    assert_eq!(reads.pending("active", || panic!())?, 7);
+    for id in ["a", "b", "c"] {
+        assert!(reads.pending(id, || panic!()).is_err());
+    }
+    reads.finish();
+    assert_eq!(reads.slots.available_permits(), 1);
+    assert_eq!(reads.waiting, ["a", "b", "c"]);
+    assert!(reads.ready(|| None).now_or_never().is_none());
+
+    // Expiry alone must resume the queue, even with no completion from slow.
+    reads.active.as_mut().unwrap().until = std::time::Instant::now();
+    assert!(tokio::time::timeout(
+        Duration::from_millis(20),
+        reads.ready(|| Some(("native".into(), later())))
+    )
+    .await
+    .is_err());
+    assert!(reads.active.as_ref().unwrap().until > std::time::Instant::now());
+    reads.active.as_mut().unwrap().until = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), reads.ready(|| None)).await?;
+    assert!(reads.active.is_none());
+    assert!(reads.ready(|| None).now_or_never().is_none());
+    reads.begin(None);
+    assert!(reads.pending("a", || 8).is_err());
+    assert_eq!(reads.waiting, ["b", "c"]);
+    tokio::time::timeout(Duration::from_secs(2), reads.ready(|| None)).await?;
+    assert_eq!(reads.pending("a", || panic!())?, 8);
+    drop(slow);
     Ok(())
 }

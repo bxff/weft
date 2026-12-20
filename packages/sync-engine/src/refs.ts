@@ -2,7 +2,9 @@
  * Portable item and layer reference resolution against a specific document's author table.
  */
 
-import { type CrdtId, type RmDocument, crdtId } from '@weft/rm-format'
+import {
+    type CrdtId, type RmDocument, type SceneImageItemBlock, crdtId, imageMoveOrigin, withImageMoveOrigin,
+} from '../../rm-format/src/index'
 import { type ItemRef, type LayerRef } from './types'
 
 /** Native legacy conversions place their initial marks in slot zero,
@@ -31,6 +33,21 @@ export class RefResolver {
     }
 
     get ambiguousAuthors() { return this.byIndex.size !== this.byUuid.size }
+
+    // A moved photo can retain an inner field 5 even after the first
+    // placement is gone. Only the native codec can consume that link.
+    knownImageLink(extraValueData: Uint8Array): boolean {
+        if (!extraValueData.length) return true
+        const origin = imageMoveOrigin(extraValueData)
+        return (!origin || !origin.part1 || !!this.toRef(origin)) && !withImageMoveOrigin(extraValueData, null).length
+    }
+
+    knownImageFields(block: SceneImageItemBlock): boolean {
+        const { image, extraValueData } = block
+        if (!image || block.headerExtension?.length || block.extraData.length || block.version.current > 2) return false
+        return this.knownImageLink(extraValueData) && [image.uuid.timestamp, image.timestamp].every(id =>
+            id.part1 === 0 || this.toRef(id) !== null)
+    }
 
     // LayerRef uses null for the real system slot. An unbound slot
     // has no portable identity, even if a system layer has the same clock.

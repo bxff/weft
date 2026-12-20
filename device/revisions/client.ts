@@ -1,6 +1,6 @@
 // Browser workers and scripts share the same encrypted journal. The caller
 // owns the credential and supplies authorization separately for each request.
-import { temporarilyUnavailable } from './offline'
+import { temporarilyUnavailable, unsafeRestoreText } from './offline'
 import { BrowserStorage, LocalLog, notifyBrowser, type BrowserField } from './browser'
 import { RmDocument, readBlocks, buildTree, type Group } from '../../packages/rm-format/src/index'
 import { checkText, editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
@@ -292,6 +292,7 @@ export type TabletSyncStatus = {
     device: string
     ageMs?: number
     syncConfirmed?: true
+    readerUpdate?: true
     display?: 'awake' | 'asleep'
     pairedPending?: number
     transferring?: number
@@ -521,7 +522,8 @@ export class Library {
                     continue
                 }
                 if (data.length !== 9) continue
-                const mode = data[0]! & 15, screen = data[0]! >> 4
+                const readerUpdate = (data[0]! & 0x40) !== 0
+                const mode = data[0]! & 15, screen = (data[0]! & ~0x40) >> 4
                 if (mode > 6 || screen > 2) continue
                 const view = new DataView(data.buffer, data.byteOffset, data.length)
                 // A copy waiting on reMarkable can also have a confirmed
@@ -531,6 +533,9 @@ export class Library {
                 const pending = extended ? view.getUint16(3) : mode === 3 ? 0 : view.getUint32(5)
                 const transferring = extended ? view.getUint16(5) : undefined
                 const pairedPending = extended ? view.getUint16(7) : mode === 3 ? view.getUint32(5) : 0
+                // Paired installations can also be blocked during the stock scan
+                // (mode 0), while only the Weft counts are known.
+                if (readerUpdate && !pending && !pairedPending && !(mode === 0 && scanned)) continue
                 if (pending > scanned || mode === 2 && scanned > 0 && !pending ||
                     mode === 3 && !pairedPending || (mode === 4 || extended) && !pending ||
                     transferring !== undefined && (transferring > pending || mode === 6 && transferring)) continue
@@ -541,6 +546,7 @@ export class Library {
                     // A disconnected tablet can still have a completed last scan.
                     ...(mode === 1 && scanned > 0 && !pending && { syncConfirmed: true as const }),
                     ...(screen && phase !== 'disconnected' && { display: screen === 1 ? 'awake' : 'asleep' }),
+                    ...(readerUpdate && phase !== 'disconnected' && { readerUpdate: true as const }),
                     ...(pairedPending && { pairedPending }),
                     ...(transferring !== undefined && phase !== 'disconnected' && { transferring }),
                     ...((mode === 1 || scanned > 0) && { scanned, confirmed: scanned - pending, pending }) })
@@ -2040,7 +2046,8 @@ export class Notebook {
         if (this.preview || this.closed || store !== this.store) throw Error('Notebook unavailable')
         if (!(store instanceof IdbStorage) && !markers) return
         const key = this.prefix + 'view'
-        const opened = Math.trunc(performance.timeOrigin + performance.now())
+        // Visit dates sort against other devices' wall clocks even after sleep.
+        const opened = Date.now()
         await store.update([key], ([prior]) => {
             const cached = prior && Number(new TextDecoder().decode(prior))
             const time = cached && Number.isFinite(cached) ? Math.max(opened, Math.trunc(cached)) : opened
@@ -2524,7 +2531,7 @@ export class Notebook {
         return { source }
     }
 
-    private async nativePage(tip: string, page: string, allowInkOnly = false, stream = this.active) {
+    private async nativePage(tip: string, page: string, allowInkOnly: boolean | 'preview' = false, stream = this.active) {
         const info = await this.pageInfo(tip, page, stream)
         const key = page + '/ink'
         const before = await stream.read(tip, key)
@@ -2539,7 +2546,7 @@ export class Notebook {
         return pageText((await this.nativePage(tip, page)).doc)
     }
 
-    async page(tip: string, page: string, allowInkOnly = false, stream = this.active) {
+    async page(tip: string, page: string, allowInkOnly: boolean | 'preview' = false, stream = this.active) {
         const { doc, source, template } = await this.nativePage(tip, page, allowInkOnly, stream)
         return { doc, source, template, overlay: parseOverlay(await stream.read(tip, page + '/overlay')) }
     }
@@ -2775,7 +2782,12 @@ export class Notebook {
             }
             const objects=await s.objects([...refs])
             if(!this.sameVersion(parent,s.version())) throw Error('Page history changed')
-            const changes=withBlobs(objects,b=>s.log.restore(source,page,b))
+            let changes: EditSet
+            try { changes = withBlobs(objects, b => s.log.restore(source, page, b)) }
+            catch (cause) {
+                if (cause === unsafeRestoreText) throw new PageTextError(422, unsafeRestoreText)
+                throw cause
+            }
             if(changes.is_empty()) {changes.free();return parent}
             if(mode==='exact') return this.commitExact(parent,changes,'restore')
             const id=await this.recordEdit(parent,changes,'restore')
@@ -2797,8 +2809,9 @@ export class Notebook {
         }
         const authorUuid=await (current && !this.preview? stream.cache.author(): Promise.resolve(crypto.randomUUID()))
         if(current) this.author=authorUuid
-        return {revision,...await this.page(revision,page,true,stream),authorUuid,commit:async(parent,ops,photo)=>{
-            if(!current || this.preview || stream!==this.active) throw Error('Read-only page')
+        const readOnly = !current || this.preview
+        return {revision,...await this.page(revision,page,readOnly ? 'preview' : true,stream),authorUuid,commit:async(parent,ops,photo)=>{
+            if(readOnly || stream!==this.active) throw Error('Read-only page')
             return this.edit(()=>this.savePage(parent,page,ops,photo,authorUuid))
         }}
     }

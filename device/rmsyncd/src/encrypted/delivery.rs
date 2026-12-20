@@ -7,7 +7,56 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use weft_revisions::catalogue::{document_order, metadata_parent, valid_image, PageChanges};
-use weft_revisions::{ink::framed, Delivery};
+use weft_revisions::{
+    codec::Reader,
+    ink::{framed, framed_for},
+    Delivery,
+};
+
+pub(super) const READER_UPDATE: &str = "Incompatible native page reader";
+
+// The D-Bus interface alone does not identify the native page reader.
+// Only 3.26 has a verified lower ceiling. Keep the existing 3.29 gate
+// for other releases until their format contracts have been checked.
+fn reader_for_release(release: &str) -> Reader {
+    let older = release
+        .lines()
+        .filter_map(|line| line.strip_prefix("IMG_VERSION="))
+        .any(|v| {
+            v.trim()
+                .trim_matches(['"', '\''])
+                .split('.')
+                .take(2)
+                .eq(["3", "26"])
+        });
+    if older {
+        Reader::PaperPro326
+    } else {
+        Reader::PaperPro329
+    }
+}
+
+static TARGET_READER: std::sync::LazyLock<Reader> = std::sync::LazyLock::new(|| {
+    reader_for_release(&fs::read_to_string("/etc/os-release").unwrap_or_default())
+});
+
+#[test]
+fn release_selects_the_native_reader_independently_of_the_bus_profile() {
+    use Reader::*;
+    assert_eq!(reader_for_release("IMG_VERSION=3.26"), PaperPro326);
+    assert_eq!(
+        reader_for_release("VERSION_ID=other\nIMG_VERSION=\"3.26.0\""),
+        PaperPro326
+    );
+    // The distribution release and tablet image have different numbers.
+    assert_eq!(
+        reader_for_release("VERSION_ID=6.0.112\nIMG_VERSION=\"3.29.1.0\""),
+        PaperPro329
+    );
+    assert_eq!(reader_for_release("IMG_VERSION=3.260"), PaperPro329);
+    assert_eq!(reader_for_release("VERSION_ID=3.26"), PaperPro329);
+    assert_eq!(reader_for_release(""), PaperPro329);
+}
 
 pub(super) enum Target<'a> {
     Asset(&'a str, &'a str),
@@ -39,6 +88,14 @@ pub(super) fn native_file<'a>(
 ) -> io::Result<(Target<'a>, PathBuf)> {
     let item = checked_item(key, bytes)?;
     let path = match item {
+        // Both first restores and subsequent paired or standalone
+        // deliveries check the complete target set before publishing it.
+        Target::Ink(_)
+            if !framed_for(bytes, Some(*TARGET_READER))
+                || !weft_revisions::ink::tablet_text_compatible(bytes) =>
+        {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, READER_UPDATE));
+        }
         Target::Ink(page) => store.page_path(doc, page),
         _ => store.xochitl_dir.join(doc).join(key),
     };
@@ -254,7 +311,7 @@ impl Notebook {
     pub(super) async fn update_observed(
         &mut self,
         local: Local<'_>,
-        mut observed: Option<Files>,
+        mut observed: Option<&Files>,
     ) -> io::Result<bool> {
         let mut installed = false;
         local.verify_document(&self.document)?;
@@ -295,11 +352,18 @@ impl Notebook {
                 local.wake.notify_one();
             }
         }
-        let slot = relay::SCANS.acquire().await.unwrap();
-        if tokio::task::block_in_place(|| self.capture_observed(local, None, observed))? {
-            local.wake.notify_one();
+        if observed == Some(&self.stamps) {
+            // Same early return as capture_observed. Do not copy a whole
+            // file map or queue a second scan just to compare stamps.
+            local.verify_document(&self.document)?;
+        } else {
+            let _slot = relay::SCANS.acquire().await.unwrap();
+            if tokio::task::block_in_place(|| {
+                self.capture_observed(local, None, observed.cloned())
+            })? {
+                local.wake.notify_one();
+            }
         }
-        drop(slot);
         Ok(self.deliver(local, None).await? || installed)
     }
 

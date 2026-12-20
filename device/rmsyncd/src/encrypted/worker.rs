@@ -16,6 +16,14 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
+    fn after_join(&self, joined: Join, stamps: &Files, progress: u64) -> Option<&Files> {
+        if matches!(joined, Join::Untouched) && stamps.is_empty() && progress == self.progress {
+            self.files.as_ref()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn read(book: &Notebook, local: Local<'_>, joining: bool) -> Self {
         // Snapshot before the attempt. A pen save or receipt arriving during
         // a failed replay must not be mistaken for the input that failed.
@@ -97,6 +105,7 @@ impl Worker {
         signal: &relay::Signal,
     ) -> io::Result<()> {
         if signal.hidden() || self.pin.is_some() && !signal.ready() {
+            signal.reader_update.store(false, Release);
             signal.recording.store(false, Release);
             self.failure = None;
             return Ok(());
@@ -109,16 +118,24 @@ impl Worker {
             return Ok(());
         }
         let result = async {
-            let observed = if let Some(id) = &self.pin {
-                book.join(copy, id, false).await?;
+            let mut observed = input.files.as_ref();
+            if let Some(id) = &self.pin {
+                // Only the already-attached, marker-free path cannot
+                // have rewritten the native files during enrollment.
+                let joined = book.join_state(copy, id, false).await?;
                 self.pin = None;
-                None
-            } else {
-                input.files.clone()
-            };
+                observed = input.after_join(
+                    joined,
+                    &book.stamps,
+                    book.journal.lock().unwrap().progress(),
+                );
+            }
             book.update_observed(copy, observed).await.map(drop)
         }
         .await;
+        signal
+            .reader_update
+            .store(result.as_ref().is_err_and(reader_update), Release);
         signal.oversized.store(
             result
                 .as_ref()
@@ -195,6 +212,31 @@ pub(super) async fn run(
         }
         worker.wait(signal).await;
     }
+}
+
+#[test]
+fn enrollment_reuses_only_an_untouched_initial_read() {
+    let mut input = Inputs {
+        files: Some(Files::new()),
+        progress: 2,
+        indexed: None,
+        joining: true,
+        deliver: true,
+        siblings: None,
+    };
+    let mut stamps = Files::new();
+    assert!(input.after_join(Join::Untouched, &stamps, 2).is_some());
+    assert!(input.after_join(Join::Waiting, &stamps, 2).is_none());
+    assert!(input.after_join(Join::Recheck, &stamps, 2).is_none());
+    assert!(input.after_join(Join::Untouched, &stamps, 3).is_none());
+    let path = std::env::current_exe().unwrap();
+    let stamp = FileStamp::from_metadata(&path.metadata().unwrap()).unwrap();
+    stamps.insert("metadata".to_owned(), (path, stamp));
+    assert!(input.after_join(Join::Untouched, &stamps, 2).is_none());
+    input.files = None;
+    assert!(input
+        .after_join(Join::Untouched, &Files::new(), 2)
+        .is_none());
 }
 
 #[cfg(test)]

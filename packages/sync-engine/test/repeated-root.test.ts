@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
-    type TextItem, type RootTextBlock, END_MARKER, RmDocument, crdtId, createRootText, insertText,
+    type TextItem, type RootTextBlock, END_MARKER, RmDocument, crdtId, createRootText, deleteText, insertText,
     lww, rootTextCharPositions, writeBlocks,
 } from '@weft/rm-format'
 import { editPageText, pageText, parseTextPage, PageTextError } from '../src/page-text'
@@ -136,7 +136,7 @@ test('consolidation retains the highest reader version and rejects unknown parag
 // text and IDs come from the first and second 3.29 reader/writer passes.
 test('captured repeated roots preserve text identities or remain untouched', () => {
     const path = join(import.meta.dir, '../../../device/revisions/tests/fixtures/repeated-roots.json')
-    type Capture = { page: string; text?: string; ids?: string }
+    type Capture = { page: string } & ({ text: string; ids: string } | { text?: undefined; ids?: undefined })
     const captures: Record<string, Capture> = JSON.parse(readFileSync(path, 'utf8'))
     for (const [name, { page, text, ids }] of Object.entries(captures)) {
         const bytes = Buffer.from(page, 'base64')
@@ -144,6 +144,16 @@ test('captured repeated roots preserve text identities or remain untouched', () 
         if (text === undefined) {
             expect(() => parseTextPage(bytes, true), name).toThrow(PageTextError)
             expect(() => doc.rootTextBlock, name).toThrow()
+            if (name === 'different-left-0' || name === 'different-left-1') {
+                const first = doc.blocks.find(b => b.type === 'rootText')!
+                const view = parseTextPage(bytes, 'preview')
+                expect(pageText(view), name).toBe('ABCD')
+                expect(view.tree().rootText, name).toEqual(view.rootTextBlock!.text)
+                expect(view.rootTextBlock!.textItems, name).toEqual(first.textItems)
+                expect(() => deleteText(view, [first.textItems[0]!.itemId]), name).toThrow()
+                expect(() => view.forkForInkEdits(), name).toThrow()
+                expect(bytes.equals(view.serialize()), name).toBeTrue()
+            } else expect(() => parseTextPage(bytes, 'preview'), name).toThrow(PageTextError)
         } else {
             expect(pageText(doc), name).toBe(text)
             const positions = rootTextCharPositions(doc.rootTextBlock!.text)

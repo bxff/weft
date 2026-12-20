@@ -259,6 +259,27 @@ pub fn frame() -> bool {
 }
 
 #[no_mangle]
+pub fn check_text_piece() -> bool {
+    run(|input, _| {
+        codec::safe_literal(&input.bytes)
+            .then_some(())
+            .ok_or("This edit would split a character on the tablet")
+    })
+}
+
+#[no_mangle]
+pub fn text_spans(preceding: usize) -> bool {
+    run(|input, output| {
+        let value =
+            std::str::from_utf8(&input.bytes).map_err(|_| "Invalid Unicode in text insertion")?;
+        let (gap, spans) = codec::text_spans(value, preceding)?;
+        output.numbers.push(gap as u8 as f64);
+        output.numbers.extend(spans.into_iter().map(|n| n as f64));
+        Ok(())
+    })
+}
+
+#[no_mangle]
 pub fn text_value(read: bool) -> bool {
     run(|input, output| {
         if read {
@@ -486,6 +507,17 @@ pub fn roots() -> bool {
             }
             frames.push(frame);
             contents.push(strings);
+        }
+        if codec::roots::duplicate_view(&frames, |f, r| contents[f][r]) {
+            // The native watermark is per physical slot. Two slots can
+            // contain the same UUID in a malformed author dictionary.
+            let actor = frames[0].runs[0].0.id.0;
+            if authors.iter().filter(|&&a| a == actor).count() != 1 {
+                return Err("Ambiguous native text author");
+            }
+            // The first root is a read-only view. Do not consolidate originals.
+            output.bytes.push(1);
+            return Ok(());
         }
         let view = assemble_with_text(&frames, |f, r| contents[f][r])?;
         let geometry = view.geometry(&frames);

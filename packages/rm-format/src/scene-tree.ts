@@ -133,11 +133,11 @@ export function resolvedNodes(blocks: readonly RmBlock[], authors = sequenceAuth
     return nodes
 }
 
-export function buildTree(input: Iterable<RmBlock>): SceneTree {
+export function buildTree(input: Iterable<RmBlock>, readOnly = false): SceneTree {
     const blocks: readonly RmBlock[] = Array.isArray(input) ? input : [...input]
     const authors = sequenceAuthors(blocks)
     const tree = new SceneTree(authors)
-    tree.rootText = displayedRootTextBlock(blocks)?.text ?? null
+    tree.rootText = displayedRootTextBlock(blocks, readOnly)?.text ?? null
 
     for (const block of resolvedNodes(blocks, authors).values()) {
         const node = tree.ensureNode(block.nodeId)

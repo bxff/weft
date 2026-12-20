@@ -51,6 +51,9 @@ pub(super) static SCANS: Semaphore = Semaphore::const_new(2);
 // Keep the last confirmed tips available during a long capture. A stale
 // report can schedule an extra pull, but can never skip a missing revision.
 pub(super) struct Signal {
+    // Keep a stable turn in the periodic repair sweep. Admission order
+    // avoids waking every writer at once, even for sequential document IDs.
+    pub(super) registration: usize,
     pub wake: Notify,
     pub directory: Mutex<String>,
     pub received: Notify,
@@ -64,6 +67,7 @@ pub(super) struct Signal {
     hidden: AtomicBool,
     pub(super) recording: AtomicBool,
     pub(super) oversized: AtomicBool,
+    pub(super) reader_update: AtomicBool,
     pub(super) held: AtomicBool,
     pub(super) refused: Mutex<Option<StorageLimit>>,
     tips: Mutex<Vec<String>>,
@@ -71,7 +75,9 @@ pub(super) struct Signal {
 
 impl Signal {
     pub fn new(log: &Journal) -> Arc<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         Arc::new(Self {
+            registration: NEXT.fetch_add(1, Ordering::Relaxed),
             wake: Notify::new(),
             directory: Mutex::default(),
             received: Notify::new(),
@@ -83,6 +89,7 @@ impl Signal {
             hidden: AtomicBool::new(false),
             recording: AtomicBool::new(false),
             oversized: AtomicBool::new(false),
+            reader_update: AtomicBool::new(false),
             held: AtomicBool::new(false),
             refused: Mutex::default(),
             tips: Mutex::new(log.frontier()),
@@ -132,12 +139,13 @@ impl Signal {
         self.ready.load(Ordering::Acquire)
     }
 
-    pub(super) fn report_state(&self) -> (bool, bool, bool, bool) {
+    pub(super) fn report_state(&self) -> (bool, bool, bool, bool, bool) {
         (
             self.confirmed.load(Ordering::Acquire) != 0,
             self.recording.load(Ordering::Acquire),
             self.held.load(Ordering::Acquire),
             self.oversized.load(Ordering::Acquire),
+            self.reader_update.load(Ordering::Acquire),
         )
     }
 
@@ -152,7 +160,7 @@ impl Signal {
         self.caught_up(&log)
     }
 
-    pub(super) fn report_due(&self, before: (bool, bool, bool, bool)) -> bool {
+    pub(super) fn report_due(&self, before: (bool, bool, bool, bool, bool)) -> bool {
         self.sample_missed.swap(false, Ordering::AcqRel) || before != self.report_state()
     }
 

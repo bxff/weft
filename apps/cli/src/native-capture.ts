@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto'
 import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync,
     readSync, readdirSync, realpathSync, type BigIntStats } from 'node:fs'
 import { basename, isAbsolute, join, resolve } from 'node:path'
-import { bytesToUuidLE, crdtIdKey, readBlocks, type SceneImageItemBlock } from '../../../packages/rm-format/src'
+import { bytesToUuidLE, crdtIdKey, RmDocument, type SceneImageItemBlock } from '../../../packages/rm-format/src'
+import { RefResolver } from '../../../packages/sync-engine/src/refs'
 
 const MAX_MANIFEST = 64 * 1024
 const MAX_PAGE = 32 * 1024 * 1024
@@ -107,7 +108,8 @@ function referencedImages(bytes: Uint8Array, label: string) {
         const images: SceneImageItemBlock[] = []
         const itemKey = (block: Pick<SceneImageItemBlock, 'parentId' | 'itemId'>) =>
             `${crdtIdKey(block.parentId)}/${crdtIdKey(block.itemId)}`
-        for (const block of readBlocks(bytes, { strictFraming: true })) {
+        const page = RmDocument.parse(bytes, { strictFraming: true, readOnly: true })
+        for (const block of page.blocks) {
             if (block.type === 'raw') throw Error('unrecognized or unreadable raw block')
             if ('itemId' in block && block.deletedLength > 0 && !('__wireType' in block)) {
                 deleted.add(itemKey(block))
@@ -121,14 +123,16 @@ function referencedImages(bytes: Uint8Array, label: string) {
             }
             if (block.type === 'sceneImageItem' && block.deletedLength === 0) images.push(block)
         }
+        const refs = new RefResolver(page)
         const identities = new Map<string, string>()
         // The rendered tree drops detached groups. Their live image records
         // still belong to the branch. Explicit item erases need no resources.
         for (const block of images) {
             const key = itemKey(block)
             if (deleted.has(key)) continue
-            if (!block.image || block.image.uuid.value.length !== 16 || block.version.current > 2 ||
-                block.extraData.length || block.extraValueData.length) throw Error('unsupported native image placement')
+            if (!block.image || block.image.uuid.value.length !== 16 || !refs.knownImageFields(block)) {
+                throw Error('unsupported native image placement')
+            }
             const uuid = bytesToUuidLE(block.image.uuid.value)
             const prior = identities.get(key)
             if (prior !== undefined && prior !== uuid) throw Error('conflicting native image placement')

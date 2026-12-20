@@ -23,10 +23,24 @@ export function checkTextBoundary(value: string, start: number): void {
     }
 }
 
+/** A new suffix can shift an existing character across a decoder boundary. */
+export function checkTextPiece(value: string, signature = false): void {
+    checkTextBoundary(value, 0)
+    // Each UTF-16 unit contributes at most three bytes. Avoid a WASM call
+    // for small pieces, including individual characters.
+    if (value.length < 2048) return
+    try {
+        transfer(encoder.encode(signature ? '\uFEFF' + value : value), [], api => api.check_text_piece())
+    } catch (error) {
+        throw new RootTextWireConflict((error as Error).message)
+    }
+}
+
 /** Project a stored UTF-16 run for display or editing. As in Runs::align,
  * only the final piece keeps its right origin. The initial piece owns any
  * UTF-8 signature. A deletion has no value subblock, even an empty one. */
-export function sliceStoredText(item: TextItem, lo: number, hi: number, erase = false): TextItem {
+export function sliceStoredText(item: TextItem, lo: number, hi: number, mode: 'keep' | 'erase' | 'preview' = 'keep'): TextItem {
+    const erase = mode === 'erase'
     const last = hi === runLength(item, 1)
     if (!lo && last && !erase) return item
     const { part1, part2 } = item.itemId
@@ -36,7 +50,8 @@ export function sliceStoredText(item: TextItem, lo: number, hi: number, erase = 
         if (/[\ud800-\udfff]/u.test(value)) {
             throw new RootTextIdentityConflict('The split would divide a native Unicode character')
         }
-        checkTextBoundary(value, 0)
+        if (mode === 'preview') checkTextBoundary(value, 0)
+        else checkTextPiece(value, !lo && item.valueWire?.decoded === item.value)
     }
     const piece: TextItem = {
         itemId: lo ? crdtId(part1, part2 + lo) : item.itemId,
@@ -55,7 +70,7 @@ export function sliceStoredText(item: TextItem, lo: number, hi: number, erase = 
 
 /** Repeated root records describe a single column. Project the rows selected
  * by the native merger without changing physical records on a read or ink edit. */
-export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBlock | null {
+export function displayedRootTextBlock(blocks: readonly RmBlock[], readOnly = false): RootTextBlock | null {
     const roots = blocks.filter(block => block.type === 'rootText')
     const first = roots[0]
     if (!first || roots.length === 1) return first ?? null
@@ -107,7 +122,11 @@ export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBloc
     // Actor indices above populate the dense UUID table on demand.
     numbers[0] = contents.tell()
     contents.writeBytes(table)
-    const selected = transfer(contents.getBytes(), numbers, api => api.roots()).numbers
+    const { data, numbers: selected } = transfer(contents.getBytes(), numbers, api => api.roots())
+    if (data[0] === 1) {
+        if (!readOnly) throw new RootTextIdentityConflict('These native text copies require a read-only preview')
+        return { ...first, version }
+    }
     let cursor = 0
     const next = () => selected[cursor++]!
     const posX = next(), posY = next(), legacy = next(), width = next()
@@ -124,7 +143,7 @@ export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBloc
         // Native repeated-root assembly partitions every source, including
         // a cut where the winning row comes from another root.
         if (typeof row.value === 'string') checkTextBoundary(row.value, hi)
-        textItems.push(sliceStoredText(row, lo, hi))
+        textItems.push(sliceStoredText(row, lo, hi, readOnly ? 'preview' : 'keep'))
     }
     const text = { ...first.text, styles, posX, posY, width, items: storedTextSequence(textItems, authors) }
     const result: RootTextBlock = { ...first, version, textItems, text, storedTextOrder: true }
