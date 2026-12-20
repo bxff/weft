@@ -146,8 +146,12 @@ jobs:
         with:
           workspaces: device
           shared-key: device-tests
+      - name: Require the private D-Bus test daemon
+        run: dbus-daemon --version
       - run: cargo test
         working-directory: device
+        env:
+          WEFT_REQUIRE_DBUS: '1'
       - name: Check bounded history batches and interrupted retries
         run: python3 -B scripts/test-history-batches.py
 

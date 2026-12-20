@@ -1,0 +1,497 @@
+//! Reproduce one interrupted install with WEFT_HISTORY_SEED=42. Add
+//! WEFT_HISTORY_CASES=16 to exercise sixteen consecutive schedules.
+use super::*;
+use crate::dbus::tests::ReloadProbe;
+use sha2::{Digest, Sha256};
+use weft_revisions::{codec, ink, Kind};
+
+const LIVE: &str = "01010101010101010101010101010101";
+const WRITER: &str = "02020202020202020202020202020202";
+const RECORDING: &[u8] = include_bytes!("../../../../../../fixtures/ferrari-poc-append-history.rm");
+
+fn vault() -> Vault {
+    Vault::new(&[1; 16], &[2; 32]).unwrap()
+}
+
+type Assignment<'a> = (&'a str, Option<&'a [u8]>, &'a [u8]);
+
+// The v2 tuples in revisions/src/legacy/tests.rs use length-prefixed
+// strings and bytes. Only emit whole files, replica creation and adoption.
+fn packet(route: (&str, &str, u8, &str), files: &[Assignment<'_>]) -> Vec<u8> {
+    fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+        codec::write_var(out, bytes.len() as u64);
+        out.extend(bytes);
+    }
+    let mut out = Vec::new();
+    field(&mut out, route.0.as_bytes());
+    field(&mut out, route.1.as_bytes());
+    out.push(route.2);
+    field(&mut out, route.3.as_bytes());
+    codec::write_var(&mut out, files.len() as u64);
+    for &(key, before, after) in files {
+        field(&mut out, key.as_bytes());
+        for value in [before, Some(after)] {
+            out.push(u8::from(value.is_some()));
+            if let Some(bytes) = value {
+                out.extend(Sha256::digest(bytes));
+                codec::write_var(&mut out, bytes.len() as u64);
+            }
+        }
+        out.extend([0, 0]);
+        field(&mut out, after);
+    }
+    vault().seal(Kind::Revision, &out).unwrap()
+}
+
+// Exercise the ordinary confirmation path. The loopback relay already
+// knows the converted history and has no additional v2 saves.
+async fn confirm_archive(book: &Notebook, source: &str) -> io::Result<()> {
+    let (inventory, mut saves) = {
+        let log = book.journal.lock().unwrap();
+        let saves = log
+            .ids()
+            .map(|id| log.save(id))
+            .collect::<io::Result<Vec<_>>>()?;
+        (log.inventory(), saves)
+    };
+    saves.sort_by(|a, b| (&a.writer, a.seq).cmp(&(&b.writer, b.seq)));
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let connection: relay::Connection = serde_json::from_value(serde_json::json!({
+        "relay": format!("http://{}", server.local_addr()?),
+        "token": format!("che_{}", "1".repeat(64)),
+        "replica": WRITER,
+    }))?;
+    let app = axum::Router::new()
+        .route(
+            &format!("/api/encrypted/v3/{LIVE}/inventory"),
+            axum::routing::get(move || async move { axum::Json(inventory) }),
+        )
+        .route(
+            &format!("/api/encrypted/v3/{LIVE}/read"),
+            axum::routing::post(move || async move {
+                axum::Json(serde_json::json!({"saves":saves,"more":false}))
+            }),
+        )
+        .route(
+            "/api/encrypted/v3/import",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"rows": [], "next": null}))
+            }),
+        );
+    let task = tokio::spawn(async move { axum::serve(server, app).await });
+    let result = connection
+        .connect(LIVE, None)?
+        .pull_pinned(&book.journal, source)
+        .await;
+    task.abort();
+    result
+}
+
+fn tree(bytes: &[u8]) -> Vec<u8> {
+    let mut index = format!("unrelated\0{DOC}/{PAGE}.rm\0\0 ").into_bytes();
+    index.extend(Sha256::digest(bytes));
+    index.extend(b"other entry");
+    index
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stop {
+    Ancestor,
+    Parent,
+    Installed,
+    Indexed,
+    UnrelatedIndex,
+    SourceOnly,
+    Independent,
+    Committed,
+    LostReceipt,
+    RawParent,
+}
+
+#[derive(Debug)]
+struct Schedule {
+    stop: Stop,
+    depth: usize,
+    extra: usize,
+    rename: bool,
+}
+
+impl Schedule {
+    fn generate(seed: u64) -> Self {
+        use Stop::*;
+        // The default nine seeds cover all the restart stages. In each
+        // block of 360 seeds every stage gets all 40 input combinations.
+        let stages = [
+            Ancestor,
+            Parent,
+            Installed,
+            Indexed,
+            UnrelatedIndex,
+            SourceOnly,
+            Independent,
+            Committed,
+            LostReceipt,
+        ];
+        let stage = (seed % stages.len() as u64) as usize;
+        let variant = ((seed / stages.len() as u64) % 40) as usize;
+        Self {
+            stop: stages[stage],
+            depth: 1 + (variant + stage) % 4,
+            extra: 1 + (variant / 4 + stage + 1) % 5,
+            rename: (variant / 20 + stage).is_multiple_of(2),
+        }
+    }
+}
+
+#[test]
+fn a_block_of_seeds_covers_every_interruption_and_input_combination() {
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in 0..360 {
+        let s = Schedule::generate(seed);
+        assert!(seen.insert((s.stop as u8, s.depth, s.extra, s.rename)));
+    }
+}
+
+fn recordings() -> Vec<&'static [u8]> {
+    let mut rest = RECORDING.strip_prefix(codec::HEADER).unwrap();
+    let mut cuts = vec![];
+    while !rest.is_empty() && cuts.len() < 14 {
+        let block = codec::read_frame(&mut rest).unwrap();
+        let end = RECORDING.len() - rest.len();
+        if end >= 2450 && block.header[3] == 5 {
+            cuts.push(&RECORDING[..end]);
+        }
+    }
+    assert_eq!(
+        cuts[..4].iter().map(|v| v.len()).collect::<Vec<_>>(),
+        [2450, 3437, 3878, 4193]
+    );
+    cuts
+}
+
+async fn exercise(case: &Schedule, probe: &mut Option<ReloadProbe>) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use Stop::*;
+    let temp = tempfile::tempdir()?;
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
+    let root = temp.path().canonicalize()?;
+    let native = root.join("native");
+    let history = root.join("history");
+    fs::create_dir_all(native.join(DOC))?;
+    fs::create_dir(&history)?;
+    let key = format!("{PAGE}/ink");
+    let content = format!(r#"{{"fileType":"notebook","pages":["{PAGE}"]}}"#);
+    let metadata = br#"{"lastModified":"1700000000000","parent":"","type":"DocumentType","visibleName":"Field notes"}"#;
+    let edited = br#"{"lastModified":"1700000001000","parent":"","type":"DocumentType","visibleName":"On the trail"}"#;
+    let listing = native.join(format!("{DOC}.metadata"));
+    fs::write(&listing, metadata)?;
+    fs::write(native.join(format!("{DOC}.content")), &content)?;
+    let mut count = 0usize;
+    let mut save = |data: Vec<u8>| -> io::Result<String> {
+        let id = Vault::id(&data);
+        fs::write(history.join(format!("{count:016x}.{id}")), data)?;
+        count += 1;
+        Ok(id)
+    };
+    let cuts = recordings();
+    let base = cuts[case.depth];
+    let canonical = ink::native_apply(None, &[ink::native_changes(None, base).unwrap()]).unwrap();
+    // Keep the converted parent byte-exact except in the dedicated
+    // refusal case. The source always uses the original tablet encoding.
+    let prior = if case.stop == RawParent {
+        base
+    } else {
+        canonical.page()
+    };
+    let installed_at = case.depth + 1 + usize::from(case.stop == SourceOnly);
+    let installed = cuts[installed_at];
+    let after = cuts[installed_at + case.extra];
+    let mut pin = save(packet(
+        (LIVE, "new", 0, ""),
+        &[
+            (&key, None, cuts[0]),
+            ("content", None, content.as_bytes()),
+            ("document", None, DOC.as_bytes()),
+            ("metadata", None, metadata),
+        ],
+    ))?;
+    for i in 1..=case.depth {
+        let next = if i == case.depth { prior } else { cuts[i] };
+        pin = save(packet(
+            (LIVE, &pin, 0, ""),
+            &[(&key, Some(cuts[i - 1]), next)],
+        ))?;
+    }
+    let parent = save(packet((WRITER, &pin, 5, ""), &[]))?;
+    let mut preceding = prior;
+    for next in &cuts[case.depth + 1..=installed_at] {
+        pin = save(packet(
+            (LIVE, &pin, 0, ""),
+            &[(&key, Some(preceding), next)],
+        ))?;
+        preceding = next;
+    }
+    let source = pin;
+    let receipt = packet((WRITER, &parent, 4, &source), &[]);
+    let pending = history.join(".pending-delivery");
+    fs::write(&pending, &receipt)?;
+    let state = AppState {
+        store: Store::new(native.clone()),
+        dbus: probe.as_ref().map(ReloadProbe::bus),
+        events: tokio::sync::broadcast::channel(1).0,
+        firmware: String::new(),
+        model: String::new(),
+    };
+    let page = state.store.page_path(DOC, PAGE);
+    let index = native.join(".tree");
+    let original = if case.stop == Independent {
+        DIVERGED
+    } else {
+        after
+    };
+    let indexed = match case.stop {
+        Parent => prior,
+        Installed => installed,
+        Indexed | Committed => after,
+        SourceOnly => cuts[installed_at - 1],
+        UnrelatedIndex | Independent => DIVERGED,
+        _ => cuts[0],
+    };
+    fs::write(&page, original)?;
+    fs::write(&index, tree(indexed))?;
+    let actual_metadata: &[u8] = if case.rename { edited } else { metadata };
+    fs::write(&listing, actual_metadata)?;
+    let open = || -> io::Result<Notebook> {
+        Ok(Notebook {
+            document: DOC.into(),
+            library: LIVE.into(),
+            kind: Some("notebook".into()),
+            journal: Arc::new(Mutex::new(Journal::open(&history, vault())?)),
+            relay: None,
+            stamps: Files::new(),
+            indexed: None,
+        })
+    };
+    let wake = tokio::sync::Notify::new();
+    let local = Local {
+        state: &state,
+        writer: Some(WRITER),
+        stock: None,
+        wake: &wake,
+        deliver: true,
+    };
+    let book = open()?;
+    confirm_archive(&book, &source).await?;
+    let delivery = book
+        .journal
+        .lock()
+        .unwrap()
+        .delivery(WRITER, true)?
+        .unwrap();
+    {
+        let mut log = book.journal.lock().unwrap();
+        assert!(log.fully_confirmed());
+        assert_eq!(delivery.parent, parent);
+        assert_eq!(delivery.source, source);
+        assert_eq!(
+            log.verify_entry(&parent, &key, prior)?,
+            case.stop != RawParent
+        );
+        assert!(!log.verify_entry(&source, &key, installed)?);
+        if case.stop == Committed {
+            let proof = log.original_ink(&delivery, &key, after)?;
+            let err = log
+                .finish_install(&delivery, Some(proof), || {
+                    Err(io::ErrorKind::Interrupted.into())
+                })
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        }
+    }
+    drop(book);
+
+    // Installation committed before cleanup. Another pen lands while the
+    // daemon is down, after the receipt was proved against the earlier tail.
+    let after = if case.stop == Committed {
+        let later = cuts[installed_at + case.extra + 1];
+        fs::write(&page, later)?;
+        fs::write(&index, tree(later))?;
+        later
+    } else {
+        after
+    };
+
+    if matches!(
+        case.stop,
+        UnrelatedIndex | SourceOnly | Independent | LostReceipt | RawParent
+    ) {
+        if case.stop == LostReceipt {
+            fs::remove_file(&pending)?;
+        }
+        let mut retained = None;
+        for _ in 0..2 {
+            let mut book = open()?;
+            let err = book.update(local).await.unwrap_err();
+            if matches!(case.stop, UnrelatedIndex | SourceOnly) {
+                assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            } else {
+                assert!(
+                    matches!(
+                        err.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::Other
+                    ),
+                    "{err}"
+                );
+            }
+            if let Some(wire) = probe.as_mut() {
+                wire.silent().await;
+            }
+            let log = book.journal.lock().unwrap();
+            assert_eq!(log.ids().len(), count);
+            assert!(log.delivery(WRITER, true)?.as_ref() == Some(&delivery));
+            assert!(fs::read(&page)? == original);
+            assert_eq!(fs::read(&index)?, tree(indexed));
+            assert_eq!(fs::read(&listing)?, actual_metadata);
+            if case.stop == LostReceipt {
+                assert!(!pending.try_exists()?);
+            } else {
+                assert_eq!(fs::read(&pending)?, receipt);
+            }
+            if !matches!(case.stop, UnrelatedIndex | SourceOnly) {
+                let (branch, keyring) = log.local_copy(WRITER, DOC)?;
+                let dir = log
+                    .local_parent()?
+                    .join(format!("unresolved-{DOC}"))
+                    .join(branch);
+                let archive = Journal::open(&dir, keyring)?;
+                let latest = archive.ids().last().unwrap();
+                assert!(archive.matches_entry(latest, &archive_key(&key), original));
+                if let Some(previous) = retained.replace(latest.to_owned()) {
+                    assert_eq!(&previous, latest);
+                }
+            }
+        }
+        if case.stop == RawParent {
+            return Ok(());
+        }
+        if case.stop == LostReceipt {
+            fs::write(&pending, &receipt)?;
+        }
+        if case.stop == Independent {
+            fs::write(&page, after)?;
+        }
+        fs::write(&index, tree(cuts[0]))?;
+    }
+
+    // Resume without overwriting the pen tail. The page and index have to
+    // agree before the receipt goes away, even if the process now exits.
+    let mut book = open()?;
+    let staged = book
+        .journal
+        .lock()
+        .unwrap()
+        .delivery(WRITER, true)?
+        .unwrap();
+    assert_eq!(staged.committed, case.stop == Committed);
+    book.update(local).await?;
+    if let Some(wire) = probe.as_mut() {
+        wire.silent().await;
+    }
+    assert_eq!(fs::read(&index)?, tree(after));
+    assert!(fs::read(&page)? == after);
+    assert_eq!(fs::read(&listing)?, actual_metadata);
+    drop(book);
+    let mut book = open()?;
+    let (expected, expected_metadata) = {
+        let mut log = book.journal.lock().unwrap();
+        assert_eq!(log.ids().len(), count + 1);
+        assert!(log.delivery(WRITER, true)?.is_none());
+        let id = log.ids().last().unwrap();
+        assert!(log.live_range(LIVE, &source, id));
+        for pin in [id.as_str(), ""] {
+            assert_eq!(
+                ink::native_hash(&log.read(pin, &key)?.unwrap()).unwrap(),
+                ink::native_hash(after).unwrap()
+            );
+        }
+        let title = log.read("", "metadata")?.unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(&title)?;
+        let wanted: serde_json::Value = serde_json::from_slice(actual_metadata)?;
+        for field in ["visibleName", "lastModified"] {
+            assert_eq!(actual[field], wanted[field]);
+        }
+        let inv = log.inventory();
+        log.confirm(&inv)?;
+        (log.read("", &key)?.unwrap(), title)
+    };
+    let path = format!("{DOC}/{PAGE}.rm");
+    let title = format!("{DOC}.metadata");
+    let mut paths = vec![path.as_str()];
+    if actual_metadata != expected_metadata {
+        paths.push(&title);
+    }
+    assert!(book.update(local).await?);
+    if let Some(wire) = probe.as_mut() {
+        wire.expect(DOC, &paths).await;
+    }
+    drop(book);
+    let mut book = open()?;
+    assert!(!book.update(local).await?);
+    if let Some(wire) = probe.as_mut() {
+        wire.silent().await;
+    }
+    let log = book.journal.lock().unwrap();
+    assert_eq!(log.ids().len(), count + 1);
+    assert!(log.pending_keys().is_empty());
+    assert!(log.delivery(WRITER, true)?.is_none());
+    assert!(log.fully_confirmed());
+    assert!(fs::read(&page)? == expected);
+    assert_eq!(fs::read(&index)?, tree(&expected));
+    assert_eq!(fs::read(&listing)?, expected_metadata);
+    assert_eq!(fs::read(pending)?, receipt);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_installs_converge() {
+    use futures_util::FutureExt;
+    use std::{env, panic::AssertUnwindSafe};
+    let seed = env::var("WEFT_HISTORY_SEED")
+        .ok()
+        .map(|s| s.parse::<u64>().expect("decimal seed"));
+    let requested = env::var("WEFT_HISTORY_CASES")
+        .ok()
+        .map(|s| s.parse::<u64>().expect("decimal count"));
+    let first = seed.unwrap_or(0);
+    let count = requested.unwrap_or(if seed.is_some() { 1 } else { 9 });
+    assert!((1..=512).contains(&count));
+    let mut probe = ReloadProbe::start().await;
+    for i in 0..count {
+        let seed = first.wrapping_add(i);
+        let case = Schedule::generate(seed);
+        let result = AssertUnwindSafe(exercise(&case, &mut probe))
+            .catch_unwind()
+            .await;
+        if !matches!(result, Ok(Ok(()))) {
+            panic!("WEFT_HISTORY_SEED={seed} WEFT_HISTORY_CASES=1 {case:?} {result:?}");
+        }
+    }
+    if seed.is_some() || requested.is_some() {
+        eprintln!("checked {count} tablet installs, first seed {first}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reencoded_parent_preserves_the_pending_receipt() -> io::Result<()> {
+    let mut probe = ReloadProbe::start().await;
+    exercise(
+        &Schedule {
+            stop: Stop::RawParent,
+            depth: 1,
+            extra: 1,
+            rename: false,
+        },
+        &mut probe,
+    )
+    .await
+}

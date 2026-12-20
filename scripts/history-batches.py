@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check consecutive ordinary edit histories until interrupted or a limit is reached."""
+"""Replay ordinary edit histories and tablet installs until stopped or a limit is reached."""
 
 import argparse
 import fcntl
@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 TEST = "ink::native::tests::histories::ordinary_edit_histories"
+INSTALL = "encrypted::worker::tests::installation::interrupted_installs_converge"
 LIMIT = 1 << 64
 STOP = 0
 
@@ -76,7 +77,10 @@ def invoke(command, directory, *, deadline=math.inf, env=None, pass_fds=()):
     return output, errors
 
 
-def build():
+def build(package, release):
+    name = package.replace("-", "_")
+    library = package == "weft-revisions"
+    target = ["--no-default-features", "--lib"] if library else ["--bin", name]
     output, _ = invoke(
         [
             "cargo",
@@ -84,9 +88,9 @@ def build():
             "--offline",
             "--locked",
             "-p",
-            "weft-revisions",
-            "--no-default-features",
-            "--lib",
+            package,
+            *target,
+            *(["--release"] if release else []),
             "--no-run",
             "--message-format=json-render-diagnostics",
         ],
@@ -96,29 +100,40 @@ def build():
         row["executable"]
         for row in map(json.loads, output.splitlines())
         if row.get("executable")
-        and row["target"]["name"] == "weft_revisions"
-        and row["target"]["kind"] == ["lib"]
+        and row["target"]["name"] == name
+        and row["target"]["kind"] == (["lib"] if library else ["bin"])
         and row["profile"]["test"]
     ]
-    require(len(executables) == 1, "Expected the weft-revisions library test executable")
+    require(len(executables) == 1, f"Expected exactly one {package} test executable")
     return executables[0]
 
 
-def generate(binary, path, first, count, run):
+def rust_cases(binary, test, first, count, run, **extra):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("WEFT_", "RUST_TEST_"))}
     env.update(
-        WEFT_HISTORY_SEED=str(first), WEFT_HISTORY_CASES=str(count), WEFT_HISTORY_EXPORT=str(path)
+        WEFT_HISTORY_SEED=str(first), WEFT_HISTORY_CASES=str(count), **extra
     )
     output, errors = run(
-        [binary, "--exact", TEST, "--nocapture", "--color=never", "--test-threads=1"], env
+        [binary, "--exact", test, "--nocapture", "--color=never", "--test-threads=1"], env
     )
     lines = output.splitlines()
     require(
         "running 1 test" in lines
-        and f"test {TEST} ... ok" in lines
+        and f"test {test} ... ok" in lines
         and "test result: ok. 1 passed; 0 failed; 0 ignored;" in output,
-        f"Missing successful {TEST} result\n{errors}{output}",
+        f"Missing successful {test} result\n{errors}{output}",
     )
+    return errors.splitlines()
+
+
+def install(binary, first, count, run):
+    output = rust_cases(binary, INSTALL, first, count, run, WEFT_REQUIRE_DBUS="1")
+    summary = f"checked {count} tablet installs, first seed {first}"
+    require(output.count(summary) == 1, f"Missing installer summary: {summary}")
+
+
+def generate(binary, path, first, count, run):
+    output = rust_cases(binary, TEST, first, count, run, WEFT_HISTORY_EXPORT=str(path))
     digest = hashlib.sha256()
     edits = 0
     with path.open("rb") as source:
@@ -132,7 +147,7 @@ def generate(binary, path, first, count, run):
             edits += len(left) + len(right)
         require(not source.read(1), "Extra exported histories")
     summary = f"checked {count} histories, {edits} edits, first seed {first}"
-    require(errors.splitlines().count(summary) == 1, f"Missing Rust summary: {summary}")
+    require(output.count(summary) == 1, f"Missing Rust summary: {summary}")
     return edits, digest.hexdigest()
 
 
@@ -179,6 +194,7 @@ def resume(path, options):
             "first": str(first),
             "next": str(first),
             "checked": 0,
+            "installs": 0,
             "batches": 0,
             "pending": 0,
             "comparator": options.compare,
@@ -186,12 +202,16 @@ def resume(path, options):
     state = json.loads(path.read_text())
     first = int(state["first"])
     checked, pending = state["checked"], state["pending"]
+    # Earlier runs only exercised the codec. Never award them install coverage.
+    state.setdefault("installs", 0)
     require(
         state["version"] == 1
         and 0 <= first < LIMIT
         and str(first) == state["first"]
         and type(checked) is int
         and checked >= 0
+        and type(state["installs"]) is int
+        and 0 <= state["installs"] <= checked
         and type(state["batches"]) is int
         and 0 <= state["batches"] <= checked
         and state["next"] == str((first + checked) % LIMIT)
@@ -212,7 +232,8 @@ def resume(path, options):
 def batches(options, lock):
     path = options.directory / "progress.json"
     state = resume(path, options)
-    binary = build()
+    binary = build("weft-revisions", options.release)
+    companion = build("rmsyncd", options.release)
     deadline = time.monotonic() + options.seconds
 
     remaining = options.count
@@ -232,12 +253,13 @@ def batches(options, lock):
 
                 export = Path(work) / "histories.jsonl"
                 edits, digest = generate(binary, export, first, count, run)
+                require(state.get("digest", digest) == digest, "Pending export changed on replay")
+                state["digest"] = digest
+                save(path, state)
+                # Both generators consume this seed range. The installer uses
+                # recorded pen boundaries and never touches a connected device.
+                install(companion, first, count, run)
                 if options.compare:
-                    require(
-                        state.get("digest", digest) == digest, "Pending export changed on replay"
-                    )
-                    state["digest"] = digest
-                    save(path, state)
                     compare(options.compare, binary, export, first, count, digest, run)
             check_time(deadline)
         except BaseException:
@@ -248,6 +270,8 @@ def batches(options, lock):
                 "--count",
                 str(count),
             ]
+            if options.release:
+                retry.append("--release")
             if options.compare:
                 retry.extend(["--compare", options.compare])
             print("Retry with", shlex.join(retry), file=sys.stderr)
@@ -257,6 +281,7 @@ def batches(options, lock):
             next=str((first + count) % LIMIT),
             pending=0,
             checked=state["checked"] + count,
+            installs=state["installs"] + count,
             batches=state["batches"] + 1,
         )
         save(path, state)
@@ -271,6 +296,7 @@ def batches(options, lock):
                     "sha256": digest,
                     "next": state["next"],
                     "checked": state["checked"],
+                    "installs": state["installs"],
                 }
             ),
             flush=True,
@@ -282,6 +308,7 @@ def batches(options, lock):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="new or existing progress directory")
+    parser.add_argument("--release", action="store_true", help="use optimized test executables")
     parser.add_argument("--seed", type=int, help="initial u64 seed, random on a new run by default")
     parser.add_argument("--batch-size", type=int, default=32, help="1 to 512 cases, default 32")
     parser.add_argument("--count", type=int, help="maximum histories this invocation")
