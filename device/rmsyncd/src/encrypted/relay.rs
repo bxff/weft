@@ -51,6 +51,9 @@ pub(super) static SCANS: Semaphore = Semaphore::const_new(2);
 // Keep the last confirmed tips available during a long capture. A stale
 // report can schedule an extra pull, but can never skip a missing revision.
 pub(super) struct Signal {
+    // Keep a stable turn in the periodic repair sweep. Admission order
+    // avoids waking every writer at once, even for sequential document IDs.
+    pub(super) registration: usize,
     pub wake: Notify,
     pub directory: Mutex<String>,
     pub received: Notify,
@@ -72,7 +75,9 @@ pub(super) struct Signal {
 
 impl Signal {
     pub fn new(log: &Journal) -> Arc<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         Arc::new(Self {
+            registration: NEXT.fetch_add(1, Ordering::Relaxed),
             wake: Notify::new(),
             directory: Mutex::default(),
             received: Notify::new(),

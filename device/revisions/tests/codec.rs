@@ -619,3 +619,22 @@ fn native_text_decoders_restart_on_byte_boundaries() {
     assert_eq!(text_spans(&"a".repeat(8192), 0), Ok((false, vec![8192])));
     assert!(text_spans(&format!("a{}", "\u{feff}".repeat(2731)), 0).is_err());
 }
+
+#[test]
+fn old_literal_cuts_preserve_unicode_on_the_next_open() {
+    use weft_revisions::codec::{continued_bytes, safe_literal, text_spans};
+    for tail in ["é", "中", "🌱"] {
+        let before = format!("{}{tail}", "a".repeat(8192));
+        assert!(safe_literal(before.as_bytes()));
+        assert!(!safe_literal(&before.as_bytes()[1..]));
+        assert!(continued_bytes(8191, tail).is_none());
+        assert!(continued_bytes(8192, tail).is_some());
+        let signed = format!("\u{feff}{}", &before[1..]);
+        assert!(!safe_literal(signed.as_bytes()));
+    }
+    let marker = format!("{}\u{feff}", "a".repeat(8193));
+    assert!(safe_literal(marker.as_bytes()));
+    assert!(!safe_literal(&marker.as_bytes()[1..]));
+    assert_eq!(text_spans("\n", 2730), Ok((false, vec![1])));
+    assert_eq!(text_spans("\n", 2731), Ok((true, vec![1])));
+}

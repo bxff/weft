@@ -6,6 +6,100 @@ mod order;
 mod repeated;
 pub(super) use order::TextOrder;
 
+/// Only check new output. The bytes of an original observation stay intact
+/// even when the reader would later partition a long run at an insertion.
+pub fn tablet_text_compatible(page: &[u8]) -> bool {
+    let Some(mut data) = page.strip_prefix(HEADER) else {
+        return false;
+    };
+    let mut size = 0;
+    while !data.is_empty() {
+        let Some(frame) = crate::codec::read_frame(&mut data) else {
+            return false;
+        };
+        if frame.header[3] == 7 {
+            size += frame.payload.len();
+        }
+    }
+    size <= crate::codec::TEXT_BUFFER
+        || projected_literals(page).unwrap_or_else(|| crate::codec::tablet_text_compatible(page))
+}
+
+fn projected_literals(page: &[u8]) -> Option<bool> {
+    use crate::codec::continued_bytes;
+    let mut table = authors(page)?;
+    table.insert(0, [0; 16]);
+    let slots = Slots::new(&table, &table)?;
+    let mut remaining = MAX_RECORDS;
+    let mut data = page.strip_prefix(HEADER)?;
+    let mut roots = Vec::new();
+    while !data.is_empty() {
+        let frame = crate::codec::read_frame(&mut data)?;
+        if frame.header[3] != 7 {
+            continue;
+        }
+        remaining = remaining.checked_sub(1)?;
+        let mut text = Text::read(frame.header, frame.payload, &slots, &mut remaining)?;
+        for run in text.runs.0.values() {
+            // A format field can hide a literal from the editable view.
+            // The tablet still decodes its bytes before reading the format.
+            if run.encoding == Encoding::Opaque && run.wire.len() > crate::codec::TEXT_BUFFER {
+                let mut wire = run.wire;
+                let mut raw = sub(&mut wire, 0x6c)?;
+                if !crate::codec::safe_literal(string(&mut raw)?.as_bytes()) {
+                    return Some(false);
+                }
+            }
+            // Run::read consumes one optional UTF-8 signature. Check both
+            // the raw decoder positions and the next save without it.
+            if continued_bytes(0, run.value).is_none()
+                || (run.encoding != Encoding::Plain && continued_bytes(3, run.value).is_none())
+            {
+                return Some(false);
+            }
+        }
+        text.canonicalize_width();
+        roots.push(text);
+    }
+    let runs = if roots.len() > 1 {
+        Text::repeated(roots, &table)?.runs
+    } else {
+        let text = roots.pop()?;
+        // An inverted first list is already a snapshot. The reader
+        // copies its runs without splitting or concatenating them.
+        if text.runs.stored(&table) {
+            return Some(true);
+        }
+        TextOrder::default().arrange(text.runs, &table, None)?
+    };
+    let mut prior = BTreeMap::new();
+    for run in runs.0.values() {
+        let Links {
+            id, left, right, ..
+        } = run.links;
+        // The reader looks up the full left ID even across another
+        // writer's siblings. A split instead gives its suffix a fresh start.
+        if left.0 == right.0 && left.1 < right.1 {
+            prior.remove(&left.0);
+        }
+        if run.value.is_empty() {
+            prior.remove(&id.0);
+            continue;
+        }
+        let prefix = match prior.get(&id.0) {
+            Some(&(tail, end, n)) if left == tail && right == end && id == (left.0, left.1 + 1) => {
+                n
+            }
+            _ => 0,
+        };
+        let Some(used) = continued_bytes(prefix, run.value) else {
+            return Some(false);
+        };
+        prior.insert(id.0, ((id.0, run.end() - 1), right, used));
+    }
+    Some(true)
+}
+
 struct Anchors<'a> {
     layers: &'a IndexMap<Key, Node<'a>>,
     styles: &'a IndexMap<Key, Register<'a>>,

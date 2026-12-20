@@ -259,6 +259,15 @@ pub fn frame() -> bool {
 }
 
 #[no_mangle]
+pub fn check_text_piece() -> bool {
+    run(|input, _| {
+        codec::safe_literal(&input.bytes)
+            .then_some(())
+            .ok_or("This edit would split a character on the tablet")
+    })
+}
+
+#[no_mangle]
 pub fn text_spans(preceding: usize) -> bool {
     run(|input, output| {
         let value =

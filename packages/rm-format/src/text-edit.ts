@@ -4,7 +4,7 @@ import { transfer } from './codec.js'
 import { CrdtSequence, type CrdtSequenceItem, runLength } from './crdt-sequence.js'
 import type { Text } from './scene-items.js'
 import { expandItem, expandRootTextSequence, isSurrogateTail, paragraphStyleWriteExtra, rootTextFormatState, rootTextView } from './text-doc.js'
-import { checkTextBoundary, RootTextIdentityConflict, RootTextWireConflict, sliceStoredText } from './root-text.js'
+import { checkTextBoundary, checkTextPiece, RootTextIdentityConflict, RootTextWireConflict, sliceStoredText } from './root-text.js'
 import type { RmDocument } from './document.js'
 import { BlockType, storedTextSequence, textActors, usesStoredTextOrder, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
 
@@ -163,8 +163,11 @@ function insertionAnchor(block: RootTextBlock, after: CrdtId): CrdtId {
         const width = point > 0xffff ? 2 : 1
         // A second leading marker survives the first decode. Preflight
         // both pieces before allocating this edit's author.
-        if (offset + width < item.value.length) checkTextBoundary(item.value, 0)
-        checkTextBoundary(item.value, offset + width)
+        const cut = offset + width
+        if (cut < item.value.length) {
+            checkTextPiece(item.value.slice(0, cut), item.valueWire?.decoded === item.value)
+            checkTextPiece(item.value.slice(cut))
+        }
         return width === 2 ? crdtId(after.part1, after.part2 + 1) : after
     }
     return after
@@ -303,7 +306,7 @@ function deleteTextFromBlock(block: RootTextBlock, ids: CrdtId[]): void {
         for (let lo = 0; lo < erased.length;) {
             let hi = lo + 1
             while (hi < erased.length && erased[hi] === erased[lo]) hi++
-            out.push(sliceStoredText(item, lo, hi, erased[lo]))
+            out.push(sliceStoredText(item, lo, hi, erased[lo] ? 'erase' : 'keep'))
             lo = hi
         }
     }

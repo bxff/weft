@@ -13,7 +13,7 @@ use weft_revisions::{
     Delivery,
 };
 
-pub(super) const READER_UPDATE: &str = "Native page requires newer tablet software";
+pub(super) const READER_UPDATE: &str = "Incompatible native page reader";
 
 // The D-Bus interface alone does not identify the native page reader.
 // Only 3.26 has a verified lower ceiling. Keep the existing 3.29 gate
@@ -90,7 +90,10 @@ pub(super) fn native_file<'a>(
     let path = match item {
         // Both first restores and subsequent paired or standalone
         // deliveries check the complete target set before publishing it.
-        Target::Ink(_) if !framed_for(bytes, Some(*TARGET_READER)) => {
+        Target::Ink(_)
+            if !framed_for(bytes, Some(*TARGET_READER))
+                || !weft_revisions::ink::tablet_text_compatible(bytes) =>
+        {
             return Err(io::Error::new(io::ErrorKind::Unsupported, READER_UPDATE));
         }
         Target::Ink(page) => store.page_path(doc, page),
@@ -308,7 +311,7 @@ impl Notebook {
     pub(super) async fn update_observed(
         &mut self,
         local: Local<'_>,
-        mut observed: Option<Files>,
+        mut observed: Option<&Files>,
     ) -> io::Result<bool> {
         let mut installed = false;
         local.verify_document(&self.document)?;
@@ -349,11 +352,18 @@ impl Notebook {
                 local.wake.notify_one();
             }
         }
-        let slot = relay::SCANS.acquire().await.unwrap();
-        if tokio::task::block_in_place(|| self.capture_observed(local, None, observed))? {
-            local.wake.notify_one();
+        if observed == Some(&self.stamps) {
+            // Same early return as capture_observed. Do not copy a whole
+            // file map or queue a second scan just to compare stamps.
+            local.verify_document(&self.document)?;
+        } else {
+            let _slot = relay::SCANS.acquire().await.unwrap();
+            if tokio::task::block_in_place(|| {
+                self.capture_observed(local, None, observed.cloned())
+            })? {
+                local.wake.notify_one();
+            }
         }
-        drop(slot);
         Ok(self.deliver(local, None).await? || installed)
     }
 

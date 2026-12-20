@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { syncUpdate } from '../../../../../device/revisions/offline'
+    import { syncUpdate, unsafeRestoreText } from '../../../../../device/revisions/offline'
     import { formatBytes } from '$lib/utils'
     import type { Access } from '$lib/keys'
     import SiteHeader from './SiteHeader.svelte'
@@ -1291,6 +1291,10 @@
                 const parent = preview!.parent
                 try { await book.restorePage(page, parent, displayed) }
                 catch (cause) {
+                    if (cause instanceof Error && cause.message === unsafeRestoreText) {
+                        if (access.current()) error = 'The tablet would misread some characters. This version is still available in History.'
+                        return
+                    }
                     const live = editor?.idleNotebook()
                     if (access.current() && retained?.page === page && live?.localRevision === retained.revision &&
                         await reachesRestoreLimit(cause, book, parent, live.localRevision,

@@ -210,7 +210,7 @@ pub fn decode_text_value(input: &[u8], output: &mut Fields) -> Result<()> {
         numbers: &[],
         output,
     };
-    stream.text_value()?;
+    stream.text_value(false)?;
     if !stream.input.is_empty() {
         return Err(LEFTOVER);
     }
@@ -229,7 +229,36 @@ pub fn encode_text_value(input: &[u8], format: Option<u32>, output: &mut Fields)
         numbers: &numbers,
         output,
     }
-    .text_value()
+    .text_value(false)
+}
+
+const TEXT_SPLIT: &str = "Unsafe native text split";
+
+/// For a column with unresolved layout, only reject proven character
+/// damage in an individual literal. Keep unrecognized fields opaque.
+pub fn tablet_text_compatible(page: &[u8]) -> bool {
+    let Some(mut data) = page.strip_prefix(HEADER) else {
+        return false;
+    };
+    let mut output = Fields::default();
+    while !data.is_empty() {
+        let Some(block) = read_frame(&mut data) else {
+            return false;
+        };
+        if block.header[3] != 7 || block.payload.len() <= super::TEXT_BUFFER {
+            continue;
+        }
+        output.clear();
+        let mut root = Stream::<true> {
+            input: block.payload,
+            numbers: &[],
+            output: &mut output,
+        };
+        if root.text(true) == Err(TEXT_SPLIT) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Scene metadata after the original paper size remains in the SDK's
@@ -607,7 +636,7 @@ impl<'a, const READ: bool> Stream<'a, READ> {
                     self.sub(0x6c, |s| s.item(tag, version))?;
                 }
             }
-            7 => self.text()?,
+            7 => self.text(false)?,
             9 => {
                 let mut slots = BTreeSet::new();
                 for _ in 0..self.count()? {
@@ -814,18 +843,24 @@ impl<'a, const READ: bool> Stream<'a, READ> {
         Ok(())
     }
 
-    fn text(&mut self) -> Result<()> {
+    fn text(&mut self, checking: bool) -> Result<()> {
         self.id(0x1f)?;
         self.sub(0x2c, |s| {
             s.sub(0x1c, |s| {
                 s.sub(0x1c, |s| {
                     for _ in 0..s.count()? {
                         s.sub(0x0c, |s| {
-                            s.links()?;
-                            if s.has(0x6c)? {
-                                s.sub(0x6c, |s| s.text_value())?;
+                            let row = s.text_row(checking);
+                            if READ && checking {
+                                // Skip an unknown row within its declared length.
+                                // A later known literal can still be unsafe.
+                                s.input = &[];
+                                s.output.clear();
+                                if row != Err(TEXT_SPLIT) {
+                                    return Ok(());
+                                }
                             }
-                            Ok(())
+                            row
                         })?;
                     }
                     Ok(())
@@ -878,12 +913,23 @@ impl<'a, const READ: bool> Stream<'a, READ> {
         Ok(())
     }
 
-    fn text_value(&mut self) -> Result<()> {
+    fn text_row(&mut self, checking: bool) -> Result<()> {
+        self.links()?;
+        if self.has(0x6c)? {
+            self.sub(0x6c, |s| s.text_value(checking))?;
+        }
+        Ok(())
+    }
+
+    fn text_value(&mut self, checking: bool) -> Result<()> {
         // Keep exact bytes when a decoded JS string would omit a UTF-8 BOM,
         // or a format code would mask a non-empty native text payload.
         let start = self.output.bytes.len();
         let original = self.input;
         let text = self.string()?;
+        if checking && !super::safe_literal(text) {
+            return Err(TEXT_SPLIT);
+        }
         let format = self.has(0x24)?;
         if format {
             self.int(0x24)?;

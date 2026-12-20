@@ -48,6 +48,8 @@ pub fn framed_for(page: &[u8], reader: Option<crate::codec::Reader>) -> bool {
     false
 }
 
+pub use native::tablet_text_compatible;
+
 fn pen_payload(data: &mut &[u8], version: u8, native: bool) -> Option<()> {
     *data = data.strip_prefix(&[3, 0x14])?;
     let tool = number(data)?;

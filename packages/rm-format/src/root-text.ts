@@ -23,10 +23,24 @@ export function checkTextBoundary(value: string, start: number): void {
     }
 }
 
+/** A new suffix can shift an existing character across a decoder boundary. */
+export function checkTextPiece(value: string, signature = false): void {
+    checkTextBoundary(value, 0)
+    // Each UTF-16 unit contributes at most three bytes. Avoid a WASM call
+    // for small pieces, including individual characters.
+    if (value.length < 2048) return
+    try {
+        transfer(encoder.encode(signature ? '\uFEFF' + value : value), [], api => api.check_text_piece())
+    } catch (error) {
+        throw new RootTextWireConflict((error as Error).message)
+    }
+}
+
 /** Project a stored UTF-16 run for display or editing. As in Runs::align,
  * only the final piece keeps its right origin. The initial piece owns any
  * UTF-8 signature. A deletion has no value subblock, even an empty one. */
-export function sliceStoredText(item: TextItem, lo: number, hi: number, erase = false): TextItem {
+export function sliceStoredText(item: TextItem, lo: number, hi: number, mode: 'keep' | 'erase' | 'preview' = 'keep'): TextItem {
+    const erase = mode === 'erase'
     const last = hi === runLength(item, 1)
     if (!lo && last && !erase) return item
     const { part1, part2 } = item.itemId
@@ -36,7 +50,8 @@ export function sliceStoredText(item: TextItem, lo: number, hi: number, erase = 
         if (/[\ud800-\udfff]/u.test(value)) {
             throw new RootTextIdentityConflict('The split would divide a native Unicode character')
         }
-        checkTextBoundary(value, 0)
+        if (mode === 'preview') checkTextBoundary(value, 0)
+        else checkTextPiece(value, !lo && item.valueWire?.decoded === item.value)
     }
     const piece: TextItem = {
         itemId: lo ? crdtId(part1, part2 + lo) : item.itemId,
@@ -128,7 +143,7 @@ export function displayedRootTextBlock(blocks: readonly RmBlock[], readOnly = fa
         // Native repeated-root assembly partitions every source, including
         // a cut where the winning row comes from another root.
         if (typeof row.value === 'string') checkTextBoundary(row.value, hi)
-        textItems.push(sliceStoredText(row, lo, hi))
+        textItems.push(sliceStoredText(row, lo, hi, readOnly ? 'preview' : 'keep'))
     }
     const text = { ...first.text, styles, posX, posY, width, items: storedTextSequence(textItems, authors) }
     const result: RootTextBlock = { ...first, version, textItems, text, storedTextOrder: true }

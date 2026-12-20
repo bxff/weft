@@ -595,7 +595,7 @@ impl OpenBook {
                 return book.siblings(copy, &f.siblings).await;
             }
             let observed = if self.journal.lock().unwrap().progress() == input.progress {
-                input.files.clone()
+                input.files.as_ref()
             } else {
                 None
             };

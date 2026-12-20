@@ -1,6 +1,6 @@
 // Browser workers and scripts share the same encrypted journal. The caller
 // owns the credential and supplies authorization separately for each request.
-import { temporarilyUnavailable } from './offline'
+import { temporarilyUnavailable, unsafeRestoreText } from './offline'
 import { BrowserStorage, LocalLog, notifyBrowser, type BrowserField } from './browser'
 import { RmDocument, readBlocks, buildTree, type Group } from '../../packages/rm-format/src/index'
 import { checkText, editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
@@ -2782,7 +2782,12 @@ export class Notebook {
             }
             const objects=await s.objects([...refs])
             if(!this.sameVersion(parent,s.version())) throw Error('Page history changed')
-            const changes=withBlobs(objects,b=>s.log.restore(source,page,b))
+            let changes: EditSet
+            try { changes = withBlobs(objects, b => s.log.restore(source, page, b)) }
+            catch (cause) {
+                if (cause === unsafeRestoreText) throw new PageTextError(422, unsafeRestoreText)
+                throw cause
+            }
             if(changes.is_empty()) {changes.free();return parent}
             if(mode==='exact') return this.commitExact(parent,changes,'restore')
             const id=await this.recordEdit(parent,changes,'restore')

@@ -26,7 +26,7 @@ starting. If the sync interface has changed, Weft pauses sync.
 During setup and sync, Weft checks the native page versions before writing
 a notebook. Tablet software 3.26 cannot open pages that require the newer
 photo format. Weft keeps the affected notebook installation pending and
-logs “tablet software update required”. The encrypted originals stay in
+logs “tablet reader incompatible”. The encrypted originals stay in
 sync history. Update the tablet to a compatible release, then run
 `weft doctor` after sync resumes.
 
@@ -36,7 +36,12 @@ This check applies to standard and paired installations. Weft uses the
 3.29 limits. The check alone cannot confirm compatibility with untested
 firmware.
 
-Open tablet sync details in Weft to check for a software update notice.
+Weft also checks long passages before writing a page. Some tablet
+versions decode text in 8 KiB chunks. A split inside a character can
+damage it when the tablet reopens the page. Weft keeps that version in
+History. A software update alone may not fix this kind of split.
+
+Open tablet sync details in Weft to check for a compatibility notice.
 The encrypted report flags the affected tablet without naming any pages.
 Older web clients skip reports with this flag. Refresh Weft to load the
 current client. The notice clears when the tablet reports that the hold
