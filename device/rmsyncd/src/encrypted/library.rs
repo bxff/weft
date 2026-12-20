@@ -42,6 +42,7 @@ struct OpenBook {
     waiting: Option<String>,
     last_open: Option<(String, u64)>,
     stock_state: StockState,
+    stock_reader_update: bool,
     cover: Arc<Mutex<Option<cover::Seen>>>,
     #[cfg(any(test, target_os = "linux"))]
     stock: Files,
@@ -60,6 +61,7 @@ impl OpenBook {
             waiting: None,
             last_open: None,
             stock_state: StockState::Clear,
+            stock_reader_update: false,
             cover: Arc::default(),
             #[cfg(any(test, target_os = "linux"))]
             stock: Files::new(),

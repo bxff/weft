@@ -97,6 +97,7 @@ impl Worker {
         signal: &relay::Signal,
     ) -> io::Result<()> {
         if signal.hidden() || self.pin.is_some() && !signal.ready() {
+            signal.reader_update.store(false, Release);
             signal.recording.store(false, Release);
             self.failure = None;
             return Ok(());
@@ -119,6 +120,9 @@ impl Worker {
             book.update_observed(copy, observed).await.map(drop)
         }
         .await;
+        signal
+            .reader_update
+            .store(result.as_ref().is_err_and(reader_update), Release);
         signal.oversized.store(
             result
                 .as_ref()

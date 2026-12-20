@@ -162,6 +162,10 @@ impl Directory {
             let meta: serde_json::Value = serde_json::from_str(&entry.metadata)?;
             let parent = meta["parent"].as_str().ok_or_else(invalid)?;
             let files = local.get(doc);
+            // A previous stock projection may not apply to this scan.
+            if let Some(Some(book)) = self.opened.get_mut(doc) {
+                book.stock_reader_update = false;
+            }
             if meta["deleted"] == true
                 || self.no_install.contains(doc) && files.is_none_or(|f| !f.metadata)
                 || inactive.contains(doc)
@@ -240,6 +244,7 @@ impl Directory {
                     }
                 }
                 let projection = book.project(doc, copy, files, deferred).await;
+                book.stock_reader_update = projection.as_ref().is_err_and(reader_update);
                 signal.held.store(
                     relay::held(&book.journal.lock().unwrap()),
                     std::sync::atomic::Ordering::Release,

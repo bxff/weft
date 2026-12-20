@@ -64,6 +64,7 @@ pub(super) struct Signal {
     hidden: AtomicBool,
     pub(super) recording: AtomicBool,
     pub(super) oversized: AtomicBool,
+    pub(super) reader_update: AtomicBool,
     pub(super) held: AtomicBool,
     pub(super) refused: Mutex<Option<StorageLimit>>,
     tips: Mutex<Vec<String>>,
@@ -83,6 +84,7 @@ impl Signal {
             hidden: AtomicBool::new(false),
             recording: AtomicBool::new(false),
             oversized: AtomicBool::new(false),
+            reader_update: AtomicBool::new(false),
             held: AtomicBool::new(false),
             refused: Mutex::default(),
             tips: Mutex::new(log.frontier()),
@@ -132,12 +134,13 @@ impl Signal {
         self.ready.load(Ordering::Acquire)
     }
 
-    pub(super) fn report_state(&self) -> (bool, bool, bool, bool) {
+    pub(super) fn report_state(&self) -> (bool, bool, bool, bool, bool) {
         (
             self.confirmed.load(Ordering::Acquire) != 0,
             self.recording.load(Ordering::Acquire),
             self.held.load(Ordering::Acquire),
             self.oversized.load(Ordering::Acquire),
+            self.reader_update.load(Ordering::Acquire),
         )
     }
 
@@ -152,7 +155,7 @@ impl Signal {
         self.caught_up(&log)
     }
 
-    pub(super) fn report_due(&self, before: (bool, bool, bool, bool)) -> bool {
+    pub(super) fn report_due(&self, before: (bool, bool, bool, bool, bool)) -> bool {
         self.sample_missed.swap(false, Ordering::AcqRel) || before != self.report_state()
     }
 

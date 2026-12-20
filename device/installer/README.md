@@ -36,6 +36,12 @@ This check applies to standard and paired installations. Weft uses the
 3.29 limits. The check alone cannot confirm compatibility with untested
 firmware.
 
+Open tablet sync details in Weft to check for a software update notice.
+The encrypted report flags the affected tablet without naming any pages.
+Older web clients skip reports with this flag. Refresh Weft to load the
+current client. The notice clears when the tablet reports that the hold
+has ended.
+
 After a firmware update, check which service is running. Automatic repair
 tries to restore Weft’s service files. Use `--no-auto-reinstall` to turn it off.
 Run `weft doctor` over USB if the tablet does not reconnect.

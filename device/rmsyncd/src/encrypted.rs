@@ -243,10 +243,14 @@ struct Notebook {
 
 type Files = BTreeMap<String, (PathBuf, FileStamp)>;
 
+fn reader_update(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported && error.to_string() == delivery::READER_UPDATE
+}
+
 // Never include a path, a notebook identifier, an untrusted error, or an
 // encrypted frame in diagnostics. Only an exact, known error gets a label.
 fn pending_reason(error: &io::Error) -> &'static str {
-    if error.kind() == io::ErrorKind::Unsupported && error.to_string() == delivery::READER_UPDATE {
+    if reader_update(error) {
         return " (tablet software update required)";
     }
     if error.kind() != io::ErrorKind::Other {
@@ -273,6 +277,14 @@ fn pending_reason(error: &io::Error) -> &'static str {
 
 #[test]
 fn pending_reason_is_redacted() {
+    let update = io::Error::new(io::ErrorKind::Unsupported, delivery::READER_UPDATE);
+    assert!(reader_update(&update));
+    assert_eq!(
+        pending_reason(&update),
+        " (tablet software update required)"
+    );
+    assert!(!reader_update(&io::Error::other(delivery::READER_UPDATE)));
+    assert!(!reader_update(&io::ErrorKind::Unsupported.into()));
     assert_eq!(pending_reason(&invalid()), " (notebook validation)");
     assert_eq!(
         pending_reason(&io::Error::other(

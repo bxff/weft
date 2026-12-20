@@ -292,6 +292,7 @@ export type TabletSyncStatus = {
     device: string
     ageMs?: number
     syncConfirmed?: true
+    readerUpdate?: true
     display?: 'awake' | 'asleep'
     pairedPending?: number
     transferring?: number
@@ -521,7 +522,8 @@ export class Library {
                     continue
                 }
                 if (data.length !== 9) continue
-                const mode = data[0]! & 15, screen = data[0]! >> 4
+                const readerUpdate = (data[0]! & 0x40) !== 0
+                const mode = data[0]! & 15, screen = (data[0]! & ~0x40) >> 4
                 if (mode > 6 || screen > 2) continue
                 const view = new DataView(data.buffer, data.byteOffset, data.length)
                 // A copy waiting on reMarkable can also have a confirmed
@@ -531,6 +533,9 @@ export class Library {
                 const pending = extended ? view.getUint16(3) : mode === 3 ? 0 : view.getUint32(5)
                 const transferring = extended ? view.getUint16(5) : undefined
                 const pairedPending = extended ? view.getUint16(7) : mode === 3 ? view.getUint32(5) : 0
+                // Paired installations can also be blocked during the stock scan
+                // (mode 0), while only the Weft counts are known.
+                if (readerUpdate && !pending && !pairedPending && !(mode === 0 && scanned)) continue
                 if (pending > scanned || mode === 2 && scanned > 0 && !pending ||
                     mode === 3 && !pairedPending || (mode === 4 || extended) && !pending ||
                     transferring !== undefined && (transferring > pending || mode === 6 && transferring)) continue
@@ -541,6 +546,7 @@ export class Library {
                     // A disconnected tablet can still have a completed last scan.
                     ...(mode === 1 && scanned > 0 && !pending && { syncConfirmed: true as const }),
                     ...(screen && phase !== 'disconnected' && { display: screen === 1 ? 'awake' : 'asleep' }),
+                    ...(readerUpdate && phase !== 'disconnected' && { readerUpdate: true as const }),
                     ...(pairedPending && { pairedPending }),
                     ...(transferring !== undefined && phase !== 'disconnected' && { transferring }),
                     ...((mode === 1 || scanned > 0) && { scanned, confirmed: scanned - pending, pending }) })
