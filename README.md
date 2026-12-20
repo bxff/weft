@@ -13,6 +13,7 @@ Your browser and tablet encrypt your notes before they reach the relay. The stan
 
 - Work with notebooks through the [Rust SDK](https://weft.page/docs/rust) or [local HTTP API](https://weft.page/docs/api). Read and write individual pages with [`@bxff/rm-format`](./packages/rm-format).
 - [Connect your own agent](./apps/cli/MCP.md) to preview and edit native ink and tldraw objects through the local MCP server.
+- [Generate and replay edit histories](./docs/history-batches.md) to check native ink, merges and checkpoint recovery offline.
 - [Host Weft yourself](https://weft.page/docs/self-hosting), follow [a save through sync](https://weft.page/docs/sync) or read the [engineering blog](https://weft.page/blog).
 
 Weft’s source is under the [MIT License](./LICENSE).
