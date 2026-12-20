@@ -113,7 +113,7 @@ test('setup uses the current site without issuing or displaying credentials', as
     await page.goto('/install')
     const command = page.locator('.installer-cmd')
     const origin = new URL(page.url()).origin
-    const release = 'bunx @bxff/weft@0.1.12 setup --connect ' + origin + ' --release tablet-v0.3.6'
+    const release = 'bunx @bxff/weft@0.1.12 setup --connect ' + origin + ' --release tablet-v0.3.7'
     const automatic = page.getByRole('checkbox', { name: 'Try to keep Weft after firmware updates' })
     await expect(automatic).not.toBeChecked()
     await expect(command).toHaveText(release + ' --no-auto-reinstall')
@@ -158,7 +158,7 @@ test('reMarkable 1/2 skips reset and uses the explicit experimental SSH command'
     const origin = new URL(page.url()).origin
     const automatic = page.getByRole('checkbox', { name: 'Try to keep Weft after firmware updates' })
     await expect(page.locator('.installer-cmd')).toHaveText(
-        'bunx @bxff/weft@0.1.12 setup --experimental-rm2 --connect ' + origin + ' --release tablet-v0.3.6 --no-auto-reinstall',
+        'bunx @bxff/weft@0.1.12 setup --experimental-rm2 --connect ' + origin + ' --release tablet-v0.3.7 --no-auto-reinstall',
     )
     await automatic.check()
     await expect(page.locator('.installer-cmd')).toHaveText('bun apps/cli/src/cli.ts setup --experimental-rm2 --connect ' + origin)
@@ -166,7 +166,7 @@ test('reMarkable 1/2 skips reset and uses the explicit experimental SSH command'
     await page.getByRole('button', { name: 'Switch to Paper Pro instructions' }).click()
     await expect(page.locator('#backup')).toBeVisible()
     await expect(page.locator('.installer-cmd')).toHaveText(
-        'bunx @bxff/weft@0.1.12 setup --connect ' + origin + ' --release tablet-v0.3.6 --no-auto-reinstall',
+        'bunx @bxff/weft@0.1.12 setup --connect ' + origin + ' --release tablet-v0.3.7 --no-auto-reinstall',
     )
     await expect(page.locator('.installer-cmd')).not.toContainText('--experimental-rm2')
 })
