@@ -148,6 +148,14 @@ impl Store {
         recent.get(doc)?.checked_duration_since(Instant::now())
     }
 
+    // The last write remains a one-time scheduling hint when a slow
+    // replay outlasts the quiet window. This never proves a complete save.
+    pub(crate) fn recent_document(&self) -> Option<(String, Instant)> {
+        let recent = self.recent.lock().unwrap();
+        let (doc, until) = recent.iter().max_by_key(|(_, until)| **until)?;
+        Some((doc.clone(), *until))
+    }
+
     // This sibling belongs to xochitl, independently of our /tmp Qt
     // guards. Never open it, infer staleness from its contents or remove
     // it. A dangling link still occupies the lock's name.

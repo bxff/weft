@@ -2,6 +2,7 @@
 //! attempt can acknowledge a save or change the tablet's installed selection.
 use super::*;
 use log::{Log, Objects};
+use std::{sync::MutexGuard, time::Instant};
 
 const INTERVAL: usize = 256;
 const EDIT_BYTES: u64 = 1 << 20;
@@ -12,10 +13,18 @@ pub(super) struct Progress {
     inspected: usize,
     pending_bytes: u64,
     latest: Option<String>,
-    attempted: Option<String>,
+    failed: Option<(String, Instant)>,
 }
 
 impl Progress {
+    fn may_attempt(&self, tag: Option<&str>, now: Instant) -> bool {
+        tag.is_some_and(|tag| {
+            self.failed.as_ref().is_none_or(|(prior, when)| {
+                prior != tag || now.saturating_duration_since(*when) >= Duration::from_secs(300)
+            })
+        })
+    }
+
     fn due(&self, j: &Journal) -> bool {
         let new = j.ids().len().saturating_sub(self.count);
         new >= INTERVAL
@@ -56,6 +65,11 @@ impl Feed {
     }
 }
 
+fn lock(disk: &Mutex<Journal>) -> io::Result<MutexGuard<'_, Journal>> {
+    disk.try_lock()
+        .map_err(|_| io::ErrorKind::WouldBlock.into())
+}
+
 impl Relay {
     pub fn checkpoint_due(&self, j: &Journal) -> bool {
         self.checkpoint.due(j)
@@ -63,18 +77,16 @@ impl Relay {
             && j.fully_confirmed()
             && !j.interrupted()
             && !j.awaiting_key()
-            && self.checkpoint.attempted != j.confirmed_head()
+            && self
+                .checkpoint
+                .may_attempt(j.confirmed_head().as_deref(), Instant::now())
     }
 
     /// The scheduler yields to a new pen save or a real transfer. Keep
     /// expensive serialization and signature checks outside the disk lock.
     pub async fn checkpoint(&mut self, disk: &Mutex<Journal>) -> io::Result<()> {
-        let lock = || {
-            disk.try_lock()
-                .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))
-        };
         let (tag, count, generation, vault) = {
-            let j = lock()?;
+            let j = lock(disk)?;
             if !self.checkpoint_due(&j) {
                 return Ok(());
             }
@@ -90,13 +102,30 @@ impl Relay {
                 j.log().vault().clone(),
             )
         };
-        self.checkpoint.attempted = Some(tag.clone());
+        // A pause or foreground transfer can drop this future at any await.
+        // Only completed failures should throttle the same selection. A later
+        // ordinary exchange can retry without waking an idle tablet.
+        let result = self
+            .publish_checkpoint(disk, &tag, count, generation, vault)
+            .await;
+        self.checkpoint.failed = result.is_err().then(|| (tag, Instant::now()));
+        result
+    }
+
+    async fn publish_checkpoint(
+        &mut self,
+        disk: &Mutex<Journal>,
+        tag: &str,
+        count: usize,
+        generation: u32,
+        vault: Vault,
+    ) -> io::Result<()> {
         let current = |j: &Journal| -> io::Result<()> {
             j.require_agreement()?;
             if j.ids().len() != count
                 || self.feed.generation.load(Ordering::Acquire) != generation
                 || j.interrupted()
-                || j.confirmed_head().as_ref() != Some(&tag)
+                || j.confirmed_head().as_deref() != Some(tag)
             {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
@@ -118,7 +147,7 @@ impl Relay {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 result => result?,
             };
-            let j = lock()?;
+            let j = lock(disk)?;
             current(&j)?;
             if previous == tag || j.log().fingerprint(&have).is_ok_and(|v| v == previous) {
                 // A peer checkpoint need not be a prefix of our arrival
@@ -136,7 +165,7 @@ impl Relay {
             }
         }
         let snapshot = {
-            let j = lock()?;
+            let j = lock(disk)?;
             current(&j)?;
             j.log().clone()
         };
@@ -146,10 +175,10 @@ impl Relay {
                 .map_err(io::Error::other)?
                 .map_err(io::Error::other)?;
         for (id, bytes) in objects {
-            current(&*lock()?)?;
+            current(&*lock(disk)?)?;
             self.feed.stage_object(&id, bytes, generation).await?;
         }
-        current(&*lock()?)?;
+        current(&*lock(disk)?)?;
         let req = self
             .feed
             .client
@@ -169,6 +198,18 @@ impl Relay {
 mod tests {
     use super::*;
     use crate::log::Batch;
+
+    #[test]
+    fn a_checkpoint_failure_backs_off_only_the_same_confirmed_selection() {
+        let now = Instant::now();
+        let mut progress = Progress::default();
+        assert!(!progress.may_attempt(None, now));
+        assert!(progress.may_attempt(Some("current"), now));
+        progress.failed = Some(("current".into(), now));
+        assert!(!progress.may_attempt(Some("current"), now + Duration::from_secs(299)));
+        assert!(progress.may_attempt(Some("current"), now + Duration::from_secs(300)));
+        assert!(progress.may_attempt(Some("new"), now));
+    }
 
     #[test]
     fn checkpoint_counts_distinct_saves_and_skips_external_data() -> io::Result<()> {
