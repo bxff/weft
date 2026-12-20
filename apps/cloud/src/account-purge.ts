@@ -40,7 +40,24 @@ export async function verifySchema(sql: SQL) {
 export async function initialize(sql: SQL, provision: (tx: SQL) => Promise<void>, fresh = true) {
   await sql.begin(async tx => {
     await tx`SELECT pg_advisory_xact_lock(1877,1)`;
-    if (!fresh || await inventory(tx)) return verifySchema(tx);
+    if (!fresh || await inventory(tx)) {
+      // Verify before migrating. Never record an unrelated schema change as
+      // trusted or recreate a missing table on an existing installation.
+      await verifySchema(tx);
+      const [snapshot] = await tx`SELECT 1 FROM pg_attribute WHERE attrelid='public.pack_streams'::regclass
+        AND attname='shared_snapshot' AND NOT attisdropped`;
+      if (!snapshot) {
+        // Old view links continue syncing. A constant default avoids a
+        // rewrite of the existing encrypted stream inventory.
+        await tx`ALTER TABLE pack_streams ADD COLUMN shared_snapshot boolean NOT NULL DEFAULT false`;
+        // Enforce one publication even while older relay instances drain.
+        // Every existing row has the constant false default, so skip a scan.
+        await tx`ALTER TABLE pack_streams ADD CONSTRAINT pack_streams_snapshot
+          CHECK (NOT shared_snapshot OR (shared AND revision <= 1)) NOT VALID`;
+        await tx`UPDATE config SET value=${await inventory(tx)} WHERE key='inventory'`;
+      }
+      return;
+    }
     await tx.unsafe(`
       CREATE TABLE config(key text PRIMARY KEY, value text NOT NULL);
       CREATE TABLE account_purge_fences(user_id text PRIMARY KEY, fenced_at bigint NOT NULL);

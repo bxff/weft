@@ -2,12 +2,11 @@ import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { verifyReplayedContents } from "../src/backup-proof";
-import { importSQLite } from "../src/import-sqlite";
 import { enroll } from "../src/library-access";
 import { CloudStore } from "../src/store";
 import { transfers } from "../src/transfers";
 import { Usage } from "../src/usage";
-import { envelope, fixture, hash, primaryOwner, secondOwner } from "./legacy-fixture";
+import { envelope, fixture, hash, primaryOwner, secondOwner } from "./encrypted-fixture";
 import { identity, save, tag } from "./pack-fixture";
 import { testDatabase } from "./postgres";
 import { copyFixture, directory, libraryId, recoverFixture, seed } from "./relay-fixture";
@@ -16,26 +15,25 @@ const issuer = "https://issuer.invalid", origin = "https://relay.invalid";
 const hosted = {WEFT_ACCOUNT_PROVIDER_ISSUER:issuer, WEFT_ACCOUNT_AUTHORIZED_ORIGIN:origin, CLERK_SECRET_KEY:"synthetic"};
 const receipt = (user:string) => directory+"."+hash(JSON.stringify([issuer,directory,user]))+".used";
 
-function pending(data:ReturnType<typeof fixture>) {
+async function pending(data:Awaited<ReturnType<typeof fixture>>) {
   const base = join(data.dir,"transfers");
   mkdirSync(base,{mode:0o700});
-  data.db.run("DELETE FROM device_tokens");
-  data.db.run("DELETE FROM api_keys");
-  data.db.run("DELETE FROM library_access");
-  data.stop();
+  await data.sql`DELETE FROM credentials`;
+  await data.sql`DELETE FROM library_access`;
   // Separate accounts may have the same opaque root.
-  for (const [user,revision] of [[primaryOwner,data.root],[secondOwner,hash(Buffer.alloc(520,1))]] as const) {
+  for (const [user,revision] of [[primaryOwner,data.root],[secondOwner,data.secondRoot]] as const) {
     const file={version:2,relay:origin,library:directory,revision,key:hash(user)};
-    writeFileSync(join(base,user+".json"),JSON.stringify({issuer,user,file}),{mode:0o600});
+    const contents=JSON.stringify({issuer,user,file});
+    writeFileSync(join(base,user+".json"),contents,{mode:0o600});
+    await data.sql`UPDATE accounts SET transfer_digest=${hash(contents)} WHERE user_id=${user}`;
   }
   return {...hosted,WEFT_PENDING_TRANSFER_DIR:base};
 }
 
 test("independent spent receipts survive two transfers, recovery, retirement and legitimate deletion", async () => {
   await using db = await testDatabase();
-  using data = fixture();
-  const env = pending(data), base = env.WEFT_PENDING_TRANSFER_DIR;
-  expect((await importSQLite(db.url,{...data.options,env})).transfers).toBe(2);
+  using data = await fixture(db);
+  const env = await pending(data), base = env.WEFT_PENDING_TRANSFER_DIR;
   const retired = {...env,WEFT_LEGACY_IMPORT:"0"};
   await expect(transfers(db.sql,retired)).rejects.toThrow("private directory");
   const claims = (await transfers(db.sql,env))!;
@@ -93,9 +91,8 @@ test("independent spent receipts survive two transfers, recovery, retirement and
 
 test("a crash after burning a receipt cannot reissue a rolled-back transfer",async () => {
   await using db = await testDatabase();
-  using data = fixture();
-  const env = pending(data);
-  await importSQLite(db.url,{...data.options,env});
+  using data = await fixture(db);
+  const env = await pending(data);
   const claims = (await transfers(db.sql,env))!;
   const store = await CloudStore.open(db.url,false);
   try {

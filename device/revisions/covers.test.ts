@@ -1,0 +1,107 @@
+import { beforeAll, expect, test } from 'bun:test'
+import init, { ClientLog, Vault } from '../target/revisions/weft_revisions.js'
+import { MemoryStorage } from '../../packages/sync-engine/src/storage'
+import { coverSlot, selectedPage } from './covers'
+import { PreviewBudget } from './stream'
+
+beforeAll(async () => {
+    await init({ module_or_path: await Bun.file(new URL('../target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
+})
+
+test('explicit cover, automatic page, retired selection and legacy catalogues use live order only', () => {
+    const pages = ['a', 'c', 'b']
+    const v2 = { formatVersion: 2, cPages: { lastOpened: { value: 'b' } } }
+    expect(selectedPage(pages, { ...v2, coverPageNumber: 1 }, {})).toBe('c')
+    expect(selectedPage(pages, { ...v2, coverPageNumber: -1 }, {})).toBe('b')
+    expect(selectedPage(pages, v2, { lastOpenedPage: 0 })).toBe('b')
+    expect(selectedPage(['a', 'c'], v2, { lastOpenedPage: 1 })).toBe('a')
+    expect(selectedPage(pages, {}, { lastOpenedPage: 1 })).toBe('c')
+    expect(selectedPage(pages, {}, {})).toBe('a')
+    expect(selectedPage(pages, { coverPageNumber: 90 }, {})).toBe('a')
+    expect(selectedPage([], v2, {})).toBeUndefined()
+})
+
+test('preview slots survive notebook body eviction but reject wrong scopes, keys, changed listings and corrupt old data', async () => {
+    const disk = new MemoryStorage()
+    const vault = new Vault(new Uint8Array(16).fill(2), Vault.generate_key())
+    const other = new Vault(new Uint8Array(16).fill(2), Vault.generate_key())
+    const root = new ClientLog(vault), foreign = new ClientLog(other)
+    const slot = (scope = 'lib', log = root, listing = 'old') => coverSlot(disk, log, [scope], 'book', listing, () => true)
+    const image = await Bun.file('fixtures/test-photo.png').bytes()
+    const result = { image, tag: 'aa'.repeat(32) }
+    try {
+        await disk.set('v3/book/changed', Uint8Array.of(4))
+        await disk.set('v3/book/save/1', Uint8Array.of(1, 2, 3))
+        expect(await (await slot()).save(result)).toBe(true)
+        await disk.delete('v3/book/save/1')
+        expect((await slot()).cached).toEqual(result)
+        expect((await slot('lib', root, 'next')).cached).toBeUndefined()
+        expect((await slot('lib', foreign)).cached).toBeUndefined()
+        expect((await slot('other')).cached).toBeUndefined()
+        const [path] = await disk.keys('covers/page-1/')
+        await disk.set(path!, Uint8Array.of(1, 2, 3))
+        expect((await slot()).cached).toBeUndefined()
+        await (await slot()).save(result)
+        const old = await slot()
+        await disk.set('v3/book/changed', Uint8Array.of(5))
+        expect(await old.save(result)).toBe(false)
+        expect((await slot()).cached).toBeUndefined()
+    } finally { root.free(); foreign.free(); vault.free(); other.free() }
+})
+
+test('a preview has a shared streaming and request budget, even without content-length', async () => {
+    const signal = new AbortController().signal
+    expect(() => new PreviewBudget(false).request(signal)).toThrow()
+    const budget = new PreviewBudget(true)
+    const first = budget.request(signal)
+    expect((await budget.limit(new Response(new Uint8Array(4 << 20))).arrayBuffer()).byteLength).toBe(4 << 20)
+    await expect(budget.limit(new Response(new Uint8Array(3 << 20))).arrayBuffer()).rejects.toThrow()
+    expect(first.aborted).toBe(true)
+    const headers = new PreviewBudget(true)
+    expect(() => headers.limit(new Response('small', { headers: { 'content-length': '10000000' } }))).toThrow()
+    const requests = new PreviewBudget(true)
+    for (let i = 0; i < 16; i++) requests.request(signal)
+    expect(() => requests.request(signal)).toThrow()
+})
+
+test('optional cover bytes and count are capped without evicting notebooks, even for a corrupt index or a full disk', async () => {
+    const disk = new MemoryStorage()
+    const vault = new Vault(new Uint8Array(16).fill(3), Vault.generate_key())
+    const root = new ClientLog(vault)
+    const slot = () => coverSlot(disk, root, ['lib'], 'book', 'first', () => true)
+    const image = await Bun.file('fixtures/test-photo.png').bytes()
+    const result = { image, tag: 'aa'.repeat(32) }
+    const book = 'v3/book/save/1'
+    const write = (entries: unknown[]) => disk.set('covers/', new TextEncoder().encode(JSON.stringify(entries)))
+    try {
+        await disk.set(book, Uint8Array.of(12))
+        await disk.set('covers/big', Uint8Array.of(1))
+        await write([['covers/big', 16 << 20]])
+        expect(await (await slot()).save(result)).toBe(true)
+        expect(await disk.get('covers/big')).toBeNull()
+        await disk.set('covers/0', Uint8Array.of(1))
+        await write(Array.from({ length: 512 }, (_, i) => ['covers/' + i, 1]))
+        expect(await (await slot()).save(result)).toBe(true)
+        expect(await disk.get('covers/0')).toBeNull()
+        expect(JSON.parse(new TextDecoder().decode((await disk.get('covers/'))!))).toHaveLength(512)
+        const unsafe = image.slice()
+        new DataView(unsafe.buffer, unsafe.byteOffset).setUint32(16, 1 << 20)
+        await expect((await slot()).save({ ...result, image: unsafe })).rejects.toThrow('Invalid preview')
+        await write([[book, 16 << 20]])
+        const blank = { ...result, image: undefined }
+        expect(await (await slot()).save(blank)).toBe(true)
+        expect(await disk.get(book)).toEqual(Uint8Array.of(12))
+        expect((await slot()).cached).toEqual(result)
+        disk.update = async () => { throw new DOMException('Full', 'QuotaExceededError') }
+        const before = await slot()
+        expect(await before.save(blank)).toBe(true)
+        expect(await disk.get(book)).toEqual(Uint8Array.of(12))
+        expect((await slot()).cached).toEqual(result)
+        await disk.set('v3/book/changed', Uint8Array.of(2))
+        expect(await before.save(blank)).toBe(false)
+        const current = await slot()
+        const [path] = await disk.keys('covers/page-1/')
+        await disk.delete(path!)
+        expect(await current.save(blank)).toBe(false)
+    } finally { root.free(); vault.free() }
+})

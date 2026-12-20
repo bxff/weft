@@ -326,6 +326,89 @@ async fn failed_replay_is_quiet_until_real_change_and_keeps_all_versions() -> io
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn equivalent_ink_requires_exact_bytes_for_delivery_and_resume() -> io::Result<()> {
+    use weft_revisions::{codec, ink};
+
+    let mut f = Fixture::new()?;
+    let key = format!("{PAGE}/ink");
+    // A native writer can reorder the last two line frames without
+    // changing their IDs, samples, CRDT order, file size or logical hash.
+    let mut rest = f.projection.strip_prefix(codec::HEADER).unwrap();
+    let mut lines = Vec::new();
+    while !rest.is_empty() {
+        let start = f.projection.len() - rest.len();
+        if codec::read_frame(&mut rest).unwrap().header[3] == 5 {
+            lines.push(start..f.projection.len() - rest.len());
+        }
+    }
+    let last = lines.pop().unwrap();
+    let prior = lines.pop().unwrap();
+    assert_eq!(prior.end, last.start);
+    let mut reordered = f.projection.clone();
+    reordered[prior.start..last.end].rotate_left(prior.len());
+    assert_ne!(
+        crate::store::sha256_hex(&reordered),
+        crate::store::sha256_hex(&f.projection)
+    );
+    assert_eq!(
+        ink::native_hash(&reordered).unwrap(),
+        ink::native_hash(&f.projection).unwrap()
+    );
+
+    let pending = {
+        let mut log = f.book.journal.lock().unwrap();
+        let pending = log.delivery(&f.writer, false)?.unwrap();
+        assert!(log.verify_entry(&pending.source, &key, &f.projection)?);
+        assert!(!log.verify_entry(&pending.source, &key, &reordered)?);
+        log.stage_delivery(&pending)?;
+        pending
+    };
+    fs::write(f.page(), &reordered)?;
+    let mut worker = Worker::default();
+    assert_eq!(
+        f.step(&mut worker).await.unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(fs::read(f.page())? == reordered);
+    let (copy, id) = f.retained()?;
+    assert!(copy.verify_entry(&id, &archive_key(&key), &reordered)?);
+    let receipt = |f: &Fixture| f.book.journal.lock().unwrap().delivery(&f.writer, true);
+    assert!(receipt(&f)?.as_ref() == Some(&pending));
+
+    fs::write(f.page(), &f.projection)?;
+    f.step(&mut worker).await?;
+    {
+        let mut log = f.book.journal.lock().unwrap();
+        assert!(log.delivery(&f.writer, true)?.is_none());
+        assert!(log.verify_entry(&pending.source, &key, &fs::read(f.page())?)?);
+        let blank = ink::empty_page(PAGE).unwrap();
+        let (erased, _) = ink::native_restore(&f.projection, &blank, [7; 16], 0).unwrap();
+        log.capture(&f.book.library, [Ok((key.clone(), erased))], || Ok(()))?;
+        let current = log.inventory();
+        log.confirm(&current)?;
+        assert!(log.delivery(&f.writer, false)?.unwrap().keys.contains(&key));
+    }
+    // A save between the last scan and a new install must also invalidate
+    // the expected predecessor, before the first replacement is staged.
+    fs::write(f.page(), &reordered)?;
+    let local = Local {
+        state: &f.state,
+        writer: Some(&f.writer),
+        stock: None,
+        wake: &f.signal.wake,
+        deliver: true,
+    };
+    assert!(f.book.deliver(local, None).await.is_err());
+    assert!(fs::read(f.page())? == reordered);
+    assert!(receipt(&f)?.is_none());
+    fs::write(f.page(), &f.projection)?;
+    assert!(f.book.deliver(local, None).await?);
+    let log = f.book.journal.lock().unwrap();
+    assert!(log.verify_entry("", &key, &fs::read(f.page())?)?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_writes_defer_installation_but_not_local_capture() -> io::Result<()> {
     let mut f = Fixture::new()?;
     let mut worker = Worker::default();

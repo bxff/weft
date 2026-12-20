@@ -16,7 +16,8 @@
         account?: { identity?: string | null; offline?: boolean; leave?: () => void }
     } = $props()
 
-    const current = (href: string) => page.url.pathname === href ? 'page' : undefined
+    const current = (href: string) =>
+        page.url.pathname === href ? 'page' : page.url.pathname.startsWith(href + '/') ? 'location' : undefined
 </script>
 
 <header class="wf-topbar">
@@ -31,6 +32,7 @@
             <a href={page.url.pathname === '/library' ? '/library#' : '/library'} class="wf-nav" aria-current={current('/library')}>Library</a>
         {:else}
             <a href="/docs" class="wf-nav" aria-current={current('/docs')}>Docs</a>
+            <a href="/blog" class="wf-nav" aria-current={current('/blog')}>Blog</a>
             <a href="/install" class="wf-nav" aria-current={current('/install')}>Setup</a>
         {/if}
         {#if account?.offline}

@@ -13,13 +13,6 @@ weft doctor
 Keep the tablet online until `weft doctor` reports that offline history is
 ready. Run `weft setup` without a profile to update an encrypted installation.
 
-For a v1 installation, let every browser and tablet finish syncing with the
-previous release before stopping the old relay. Follow the
-[offline import instructions](../../tools/migrate/README.md) to prepare and
-verify a separate encrypted library. When switching the original tablet, use
-`weft setup --profile tablet.json --from-v1 "$REVISION"` with the revision
-printed by the importer.
-
 The companion lives in `/home/root/weft`. It checks the firmware before
 starting. If the sync interface has changed, Weft pauses sync.
 

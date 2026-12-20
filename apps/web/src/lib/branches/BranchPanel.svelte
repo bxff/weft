@@ -1,13 +1,14 @@
 <script lang="ts">
     import { tick } from 'svelte'
     import { syncUpdate } from '../../../../../device/revisions/offline'
-    import { Archive, ArrowLeft, Check, ChevronDown, GitBranch, History, Pencil, Plus, RefreshCw, Share2, X } from '@lucide/svelte'
+    import { Archive, ArrowLeft, Check, ChevronDown, Eye, GitBranch, History, Pencil, Plus, RefreshCw, Share2, X } from '@lucide/svelte'
     import type { Branches, BranchSummary, Review, Resolution, ShareKey } from '../../../../../device/revisions/branches'
     import { shareUrl } from './link'
     import BranchReview from './BranchReview.svelte'
 
-    let { current, disabled, local, version, relay, perform, changed, templates }: {
+    let { current, displayed, disabled, local, version, relay, perform, changed, templates }: {
         current: BranchSummary | undefined
+        displayed: string
         disabled: boolean
         local: boolean
         version: string | undefined
@@ -26,10 +27,16 @@
         'shared-edit': 'Enabled edit link', 'revoked-view': 'Revoked view link', 'revoked-edit': 'Revoked edit link',
     }
     let dialog: HTMLDialogElement
+    let opened = $state(false)
     let manager = $state.raw<Branches>()
     let rows = $state.raw<BranchSummary[]>([])
+    let directoryRevision = ''
+    let loaded = $state(false)
+    let mainPreviewAt = $state<number>()
     const archived = $derived(rows.filter(row => row.state !== 'active'))
     const active = $derived(rows.find(row => row.id === current?.id))
+    const available = $derived(rows.filter(row => row.state === 'active'))
+    const previewAt = $derived(current ? active?.previewAt : mainPreviewAt)
     let selected = $state.raw<BranchSummary>()
     let screen = $state<Screen>('list')
     let working = $state(false)
@@ -44,7 +51,7 @@
     let revoking = $state<Role>()
     const title = $derived(screen === 'create' ? 'Create branch' : screen === 'rename' ? 'Rename branch'
         : screen === 'archive' ? 'Archive branch?' : screen === 'activity' ? 'Recent activity'
-        : screen === 'share' ? 'Share branch' : screen === 'review' ?
+        : screen === 'share' ? 'Share notebook' : screen === 'review' ?
             (review?.action === 'merge' ? 'Review changes' : 'Update from Main') : 'Branches')
 
     function show(next: Screen, row?: BranchSummary) {
@@ -87,15 +94,23 @@
         return 'Couldn’t confirm this change. Check your connection and reopen Branches to see the latest state.'
     }
 
-    async function execute(work: (manager: Branches) => Promise<void>, close = false) {
+    async function execute(work?: (manager: Branches) => Promise<void>, close = false) {
         if (working) return
         working = true
         error = ''
         try {
             await perform(async branches => {
                 manager = branches
-                await work(branches)
-                rows = await branches.list(true)
+                // An edit invitation can fail after its private branch has
+                // been created. Keep that branch selected for a safe retry.
+                try { await work?.(branches) }
+                finally {
+                    const directory = await branches.directory(!!work || local)
+                    rows = directory.rows
+                    directoryRevision = directory.revision
+                    mainPreviewAt = directory.mainPreviewAt
+                    loaded = true
+                }
             })
             if (close) dialog.close()
             else if (field) await tick().then(() => field?.focus())
@@ -103,12 +118,22 @@
         finally { working = false }
     }
 
-    function open() {
+    function open(share = false) {
+        loaded = false
         rows = []
-        show(version ? 'create' : 'list')
+        show(share ? 'share' : version ? 'create' : 'list')
         dialog.showModal()
+        opened = true
         changed(true)
-        void execute(async branches => { rows = await branches.list(local) })
+        void execute()
+    }
+
+    function chooseSource(select: HTMLSelectElement) {
+        const next = select.value || undefined
+        select.value = current?.id ?? ''
+        if (next === current?.id) return
+        show('share')
+        void execute(branches => branches.switch(next))
     }
 
     function nameBranch() {
@@ -136,7 +161,7 @@
         revoking = link = undefined
         copied = false
         void execute(async branches => {
-            const invitation = create ? await branches.share(access) : await branches.link(access)
+            const invitation = create ? await branches.share(access, displayed) : await branches.link(access, directoryRevision)
             link = { access, url: shareUrl(invitation, relay) }
             await tick()
             linkField?.select()
@@ -146,10 +171,12 @@
     async function copy() {
         if (!link) return
         error = ''
+        const invitation = link
         try {
-            await navigator.clipboard.writeText(link.url)
-            copied = true
+            await navigator.clipboard.writeText(invitation.url)
+            if (link === invitation) copied = true
         } catch {
+            if (link !== invitation) return
             linkField?.select()
             error = 'Select and copy the link above.'
         }
@@ -158,15 +185,21 @@
 
 <button class="wf-path-button trigger" class:branch={!!current} disabled={disabled || working}
     aria-haspopup="dialog" aria-label={version ? 'Create branch from this version' : 'Branches'}
-    title={current?.name ?? 'Main'} onclick={open}>
+    title={current?.name ?? 'Main'} onclick={() => open()}>
     <GitBranch size={15} aria-hidden="true" />
     <span>{version ? 'Create branch' : current?.name ?? 'Main'}</span>
     {#if !version}<ChevronDown size={13} aria-hidden="true" class="max-sm:hidden" />{/if}
 </button>
+{#if !current || current.state === 'active'}
+    <button class="wf-path-button trigger share-trigger" aria-haspopup="dialog" aria-label="Share" aria-hidden={opened}
+        title={local ? 'Reconnect to share' : 'Share notebook'} disabled={disabled || working || local} onclick={() => open(true)}>
+        <Share2 size={15} aria-hidden="true" /><span>Share</span>
+    </button>
+{/if}
 
 <dialog bind:this={dialog} class="wf-dialog" class:wide={screen === 'review' && !!review?.pages.length}
     aria-label={title} aria-busy={working} oncancel={event => { if (working) event.preventDefault() }}
-    onclose={() => { show('list'); changed(false) }}>
+    onclose={() => { opened = false; show('list'); changed(false) }}>
     <header>
         {#if screen !== 'list' && !version}
             <button class="wf-editor-icon" aria-label="Back to branches" disabled={working} onclick={() => show('list')}>
@@ -196,7 +229,7 @@
     {:else if screen === 'archive' && selected}
         {@const branch = selected}
         <p>Keep the edits in <strong>{branch.name}</strong> for later. You can restore the branch at any time.</p>
-        {#if branch.links.length}<p class="mt-2">All public links will close. Restoring this branch keeps them closed.</p>{/if}
+        {#if branch.links.length}<p class="mt-2">Links to this branch will close. Restoring it keeps them closed.</p>{/if}
         <div class="wf-dialog-actions">
             <button class="wf-dialog-button primary" disabled={working || local} onclick={() => execute(async branches => {
                 await branches.archive(branch.id)
@@ -212,12 +245,26 @@
         {:else}
             <p>No recent activity.</p>
         {/each}
-    {:else if screen === 'share' && active}
-        <h3>{active.name}</h3>
-        <p>Anyone with a link can see all pages and future edits. They can download original photos and PDFs,
-            including embedded file information. Main and earlier private history stay private.</p>
-        <p class="mt-2">Notebook templates are shared as images and may be scaled. Unavailable templates appear as blank paper. Page names stay private.</p>
-        {#if active.retained}
+    {:else if screen === 'share'}
+      {#if loaded && (!current || active?.state === 'active')}
+        <div class="source">
+            {#if version}
+                <span>Selected version of Main</span>
+            {:else if available.length}
+                <label for="share-source">Share from</label>
+                <select class="wf-dialog-input" id="share-source" value={current?.id ?? ''} disabled={working || local}
+                    onchange={event => chooseSource(event.currentTarget)}>
+                    <option value="">Main</option>
+                    {#each available as row (row.id)}
+                        <option value={row.id}>{row.name}</option>
+                    {/each}
+                </select>
+            {:else}
+                <GitBranch size={15} aria-hidden="true" /> Main
+            {/if}
+        </div>
+        <p>Anyone with the link can open every page. No account or password required.</p>
+        {#if active?.retained}
             <p class="mt-3" role="alert">A revoked link has edits that couldn’t be verified or synced.
                 They’re saved separately and won’t be merged. Retry with the original pages and backgrounds.</p>
             <button class="wf-dialog-button mt-2" disabled={working || local}
@@ -225,24 +272,42 @@
         {/if}
         {#each ['view', 'edit'] as type}
             {@const access = type === 'view' ? 'view' : 'edit'}
-            {@const enabled = active.links.includes(access)}
+            {@const enabled = active ? active.links.includes(access) : access === 'view' && mainPreviewAt !== undefined}
             <section>
-                <h4>{access === 'view' ? 'View only' : 'Can edit'}</h4>
-                <p>{access === 'view' ? 'Readers can view and copy the shared pages.'
-                    : 'Editors can draw, erase and change existing pages. Edits use up to 64 MiB of your storage.'}</p>
+                <h4>{#if access === 'view'}<Eye size={16} /> View only{:else}<Pencil size={15} /> Can edit{/if}</h4>
+                {#if access === 'view'}
+                    {#if previewAt !== undefined}
+                        <p>Preview created <time datetime={new Date(previewAt).toISOString()}>{new Date(previewAt).toLocaleString()}</time>.
+                            Later edits stay private. Revoke this link to share another version.</p>
+                    {:else if enabled}
+                        <p>This older link includes future edits. Revoke it to share a fixed preview.</p>
+                    {:else}
+                        <p>Share a preview of this version. Later edits stay private.</p>
+                    {/if}
+                {:else}
+                    <p>{active ? 'Editors can change this branch and see future edits.' : 'Weft creates a separate branch for edits.'}
+                        Review changes before merging them into Main.</p>
+                {/if}
                 {#if revoking === 'edit' && access === 'edit'}
                     <p class="mt-2" role="alert">Editors who are offline won’t be able to send their unsynced edits after you revoke this link.</p>
                 {/if}
                 <div class="actions">
-                    <button class="wf-dialog-button" disabled={working || local} onclick={() => disclose(access, !enabled)}>
-                        {enabled ? 'Show' : 'Create'} {access} link
-                    </button>
+                    {#if link?.access !== access}
+                        <button class="wf-dialog-button" disabled={working || local} onclick={() => disclose(access, !enabled)}>
+                            {enabled ? 'Show' : 'Create'} {access} link
+                        </button>
+                    {:else}
+                        <input class="wf-dialog-input" bind:this={linkField} readonly value={link.url}
+                            aria-label={access === 'view' ? 'View link' : 'Edit link'} autocomplete="off"
+                            spellcheck="false" onfocus={event => event.currentTarget.select()} />
+                        <button class="wf-dialog-button primary" disabled={working} onclick={copy}>{copied ? 'Copied' : 'Copy link'}</button>
+                    {/if}
                     {#if enabled}
                         {#if revoking === access}
                             <button class="wf-dialog-button wf-dialog-button--confirm" disabled={working || local}
                                 onclick={() => execute(async branches => {
-                                    await branches.revoke(access)
                                     revoking = undefined
+                                    await branches.revoke(access, directoryRevision)
                                 })}>Confirm revoke</button>
                         {:else}
                             <button class="wf-path-button" disabled={working || local}
@@ -250,18 +315,25 @@
                         {/if}
                     {/if}
                 </div>
-                {#if link?.access === access}
+                {#if access === 'edit' && enabled}
                     <div class="actions">
-                        <input class="wf-dialog-input" bind:this={linkField} readonly value={link.url}
-                            aria-label={access === 'view' ? 'View link' : 'Edit link'} autocomplete="off"
-                            spellcheck="false" onfocus={event => event.currentTarget.select()} />
-                        <button class="wf-dialog-button primary" onclick={copy}>{copied ? 'Copied' : 'Copy link'}</button>
+                        <button class="wf-link" disabled={working || local} onclick={() => compare('update')}>Update from Main</button>
+                        <button class="wf-link" disabled={working || local} onclick={() => compare('merge')}>Review changes</button>
                     </div>
                 {/if}
             </section>
         {/each}
-        <p class="fine">Updates sync between links while an owner has this branch open.
-            Revoking a link stops future access. People can keep copies they already received.</p>
+        <p class="fine">People can save original PDFs and photos, including embedded information.
+            Page names, private history and other notebooks stay private.</p>
+        <details class="fine">
+            <summary>More about public links</summary>
+            <p>Templates appear as images or blank paper if unavailable. Editors can draw and erase on existing pages,
+                using up to 64 MiB of your storage. Open their branch to sync edits.</p>
+            <p class="mt-2">Revoking a link stops future access. People can keep copies they already received.</p>
+        </details>
+      {:else if loaded}
+        <p role="alert">This branch is no longer active. Return to Branches to choose another.</p>
+      {/if}
     {:else if screen === 'review' && review && manager}
         {#key review}
             <BranchReview {manager} {review} {templates} {submit} {stale} busy={working || local}
@@ -277,9 +349,13 @@
                 {#if !current}<Check size={15} />{:else}<span></span>{/if}
                 <strong>Main</strong>
             </button>
-            <small>Syncs to tablet</small>
+            {#if !current}
+                <button class="wf-dialog-button" disabled={working || local || !loaded} onclick={() => show('share')}>
+                    <Share2 size={14} />Share
+                </button>
+            {:else}<small>Syncs to tablet</small>{/if}
         </div>
-        {#each rows.filter(row => row.state === 'active') as row (row.id)}
+        {#each available as row (row.id)}
             {@const here = current?.id === row.id}
             <div class="entry" class:here>
                 <button class="choice" disabled={here || working} aria-current={here ? 'true' : undefined}
@@ -334,10 +410,11 @@
 </dialog>
 
 <style>
-    .trigger, .actions, .entry, .choice, .new, header, .wf-dialog-button {
+    .trigger, .actions, .entry, .choice, .new, header, .wf-dialog-button, h4, .source {
         display: flex; gap: 0.45rem; align-items: center;
     }
     .trigger { flex: 0 1 auto; min-width: 2rem; max-width: 10rem; color: var(--gray-9); }
+    .share-trigger { flex: none; color: var(--gray-f); }
     .trigger.branch, .here, .new { color: var(--blue); }
     .trigger span, .choice span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .trigger :global(svg), .choice :global(svg), .choice span:empty { width: 15px; flex: none; }
@@ -347,13 +424,17 @@
     h2 { flex: 1; color: var(--gray-f); font-size: 1rem; font-weight: 600; margin-left: 0.35rem; }
     h3 { overflow-wrap: anywhere; }
     h4 { color: var(--gray-f); font-weight: 600; margin-bottom: 0.25rem; }
+    .source { color: var(--gray-f); margin-bottom: 0.6rem; }
+    .source label { white-space: nowrap; }
+    .source select { flex: 1; min-width: 0; margin: 0; background: var(--wf-editor-background); }
     section, details { margin-top: 1rem; padding-block: 1rem 0.2rem; border-top: 1px solid var(--gray-3); }
     .entry { justify-content: space-between; min-height: 2.5rem; }
     .choice, .new { min-width: 0; flex: 1; padding: 0.55rem 0.45rem; border-radius: 6px; text-align: left; }
     .new { width: 100%; }
     .choice:enabled:hover, .new:enabled:hover { background: var(--gray-2); }
     .actions { flex-wrap: wrap; margin-top: 0.7rem; }
-    .actions input { flex: 1; min-width: 8rem; margin: 0; }
+    .actions input { flex: 1 0 8rem; min-width: 8rem; margin: 0; }
+    .actions .wf-link + .wf-link { margin-left: 0.55rem; }
     .commands { margin: 0.35rem 0 0.8rem 0.4rem; }
     button:enabled, summary { cursor: pointer; }
     summary { margin-bottom: 0.55rem; }
@@ -365,5 +446,8 @@
         .trigger { width: 2rem; flex: none; }
         .trigger span { display: none; }
         dialog { padding: 1rem; }
+    }
+    @media (max-width: 399px) {
+        .trigger { min-width: 28px; width: 28px; padding: 0; justify-content: center; }
     }
 </style>

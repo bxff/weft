@@ -29,8 +29,9 @@ export CLERK_SECRET_KEY=
 export WEFT_PASSWORD=ci-only-shared-password
 # A previous checkout may still name the release override during activation.
 "${compose[@]}" -f docker-compose.release.yml config --quiet
-"${compose[@]}" build cloud postgres backup
+"${compose[@]}" build cloud postgres backup check-storage
 "${compose[@]}" up -d --wait postgres backup
+"${compose[@]}" run --rm --no-deps check-storage
 id=$("${compose[@]}" run -d --no-deps --publish 127.0.0.1::8080 cloud)
 address=$(docker port "$id" 8080/tcp)
 curl --retry 20 --retry-delay 1 --retry-all-errors --fail --silent --show-error "http://$address/api/health" >/dev/null

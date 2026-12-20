@@ -109,7 +109,7 @@
     {@const to = index + (previous ? -1 : 1)}
     {#if pages.length > 1}
         {#snippet icon()}<Icon size={16} />{/snippet}
-        {@render pageControl(to, 'wf-editor-icon wf-page-arrow max-sm:min-w-7! max-sm:w-7!', name, icon)}
+        {@render pageControl(to, 'wf-editor-icon wf-page-arrow max-sm:min-w-7! max-sm:w-7! max-[22.5rem]:min-w-6! max-[22.5rem]:w-6!', name, icon)}
     {/if}
 {/snippet}
 
@@ -127,8 +127,13 @@
     <div class="wf-page-navigation sm:shrink-0!" role="group" aria-label="Page navigation">
         {@render arrow(true)}
         <Popover.Root bind:open={picker} onOpenChange={() => cursor = index}>
-            <Popover.Trigger class="wf-path-button wf-page-trigger max-sm:min-w-0! max-sm:px-1!" title="Switch or manage pages" disabled={busy}>
-                {label(index)}
+            <Popover.Trigger class="wf-path-button wf-page-trigger max-sm:min-w-6! max-sm:px-1!" title="Switch or manage pages"
+                aria-label={label(index)} disabled={busy}>
+                {#if pages.length > 1}
+                    <span class="max-[360px]:hidden">{label(index)}</span><span class="min-[360px]:hidden">{index + 1}</span>
+                {:else}
+                    {label(index)}
+                {/if}
             </Popover.Trigger>
             <Popover.Content class="wf-page-picker" align="start" sideOffset={4} aria-label="Notebook pages"
                 onkeydown={navigate} onOpenAutoFocus={event => {

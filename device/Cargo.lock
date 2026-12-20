@@ -1548,7 +1548,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
- "url",
  "weft-revisions",
  "zbus",
 ]

@@ -39,6 +39,14 @@ test('Library and Settings share the unlocked view while browser history keeps t
     await expect(page.getByTestId('selfhost-login')).toBeVisible()
 })
 
+test('Settings requires an open library before creating an API key', async ({ page }) => {
+    await login(page)
+    await page.goto('/settings#devices')
+    await expect(page.getByRole('link', { name: 'Open your library' })).toBeVisible()
+    await expect(page.getByTestId('key-create')).toHaveCount(0)
+    await expect(page.getByText('Import an existing library')).toHaveCount(0)
+})
+
 test('only shows an API key at creation, revokes it and signs out across tabs', async ({ page, context }) => {
     await createLibrary(page)
     const other = await context.newPage()

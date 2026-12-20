@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from 'bun:test'
-import { openNotebookWithDeadline, openWithDeadline, type ReplayProgress } from './open-deadline'
+import { openNotebookWithDeadline, openLibraryWithDeadline, type ReplayProgress } from './open-deadline'
 
 beforeEach(() => { vi.useFakeTimers() })
 afterEach(() => { vi.useRealTimers() })
@@ -79,14 +79,46 @@ test('no progress times out and cancelled work stays cancelled', async () => {
 
 test('active account conversion is not subject to the notebook ceiling', async () => {
     const stop = new AbortController()
-    await openWithDeadline(stop, stop.signal, async progress => {
+    let observer!: ReplayProgress
+    await openLibraryWithDeadline(stop, stop.signal, async (progress, replay) => {
+        observer = replay
         for (let n = 0; n < 15; n++) {
-            vi.advanceTimersByTime(10_000)
-            progress()
+            vi.advanceTimersByTime(19_000)
+            if (n < 5) replay.transferred?.()
+            else if (n < 10) replay.verified?.('directory', n)
+            else replay.object?.('object-' + n)
         }
+        vi.advanceTimersByTime(19_000)
+        progress()
     })
     expect(stop.signal.aborted).toBe(false)
+    expect(observer).toEqual({})
     expect(vi.getTimerCount()).toBe(0)
+})
+
+test('repeated evidence cannot keep an idle library import alive, and cancellation detaches the observer', async () => {
+    for (const cancel of [false, true]) {
+        const stop = new AbortController()
+        let observer!: ReplayProgress
+        const open = openLibraryWithDeadline(stop, stop.signal, (_, replay) => {
+            observer = replay
+            return new Promise<void>(() => {})
+        })
+        vi.advanceTimersByTime(19_000)
+        observer.transferred?.()
+        vi.advanceTimersByTime(19_000)
+        observer.verified?.('book', 2)
+        observer.object?.('chunk')
+        vi.advanceTimersByTime(19_999)
+        observer.verified?.('book', 2)
+        observer.object?.('chunk')
+        expect(stop.signal.aborted).toBe(false)
+        if (cancel) stop.abort()
+        else vi.advanceTimersByTime(1)
+        await expect(open).rejects.toMatchObject({ name: cancel ? 'AbortError' : 'TimeoutError' })
+        expect(observer).toEqual({})
+        expect(vi.getTimerCount()).toBe(0)
+    }
 })
 
 test('synchronous work that overruns a deadline cannot win a race with a delayed timer', async () => {

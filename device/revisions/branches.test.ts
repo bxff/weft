@@ -98,8 +98,8 @@ function fixture() {
         },
         async preview() { throw Error('Unexpected preview') },
         async result() { return undefined },
-        async project(from, target) {
-            streams.get(target.scope)!.store(streams.get(from.stream.scope)!.versions.get(from.version)!)
+        async project(from, target, previewVersion) {
+            streams.get(target.scope)!.store(streams.get(from.stream.scope)!.versions.get(previewVersion ?? from.version)!)
         },
         async receive() {},
     }
@@ -114,7 +114,8 @@ function fixture() {
             return Response.json({ ok: true })
         }
         if (data?.list === true) return Response.json({ grants: Array.from(grants.values()) })
-        expect(Object.keys(data).sort()).toEqual(['pending', 'role', 'stream', 'tokenHash'])
+        expect(Object.keys(data).sort()).toEqual(['pending', 'role', ...data.role === 'view' ? ['snapshot'] : [], 'stream', 'tokenHash'])
+        if (data.role === 'view') expect(data.snapshot).toBeTrue()
         grants.set(data.stream, { stream: data.stream, generation: 1, role: data.role })
         return Response.json(grants.get(data.stream))
     }
@@ -174,6 +175,7 @@ test('three-way review identifies changed pages and distinct field choices witho
     const rows = await changes(base.freeze(), main.freeze(), branch.freeze())
     expect(rows.map(row => [row.id, row.name, row.kind])).toEqual([[page, 'Label B', 'changed'], [second, 'Page 2', 'added']])
     const conflicts = rows[0]!.conflicts
+    expect(rows[0]!.details?.sort()).toEqual(['Ink and text', 'Page name', 'Shapes'])
     expect(conflicts.find(c => c.key === overlay)).toMatchObject({
         path: ['shapes', 'shape:a', 'props'], label: 'geo · color', main: 'red', branch: 'blue',
     })
@@ -224,13 +226,29 @@ test('legacy PDFs compare sparse annotations without loading the background reso
     const branch = new SnapshotStream(key(), source)
     await branch.commit(new Map([[second + '/ink', text('handwriting')]]))
     const rows = await changes(before.freeze(), before.freeze(), branch.freeze())
-    expect(rows).toEqual([{ id: second, name: 'Page 2', kind: 'changed', main: true, branch: true, conflicts: [] }])
+    expect(rows).toEqual([{ id: second, name: 'Page 2', kind: 'changed', details: ['Ink and text'], main: true, branch: true, conflicts: [] }])
     expect(branch.reads).not.toContain('pdf')
     const remapped = new SnapshotStream(key(), new Map(source).set('content',
         encode({ fileType: 'pdf', pages: [page, second], redirectionPageMap: [1, 0] })))
     expect((await changes(before.freeze(), remapped.freeze(), branch.freeze()))[0]!.differentPaper).toBeTrue()
     const epub = new SnapshotStream(key(), new Map(source).set('epub', text('new source')))
     expect((await changes(before.freeze(), epub.freeze(), branch.freeze()))[0]!.differentPaper).toBeTrue()
+})
+
+test('review descriptions distinguish incoming changes from edits already on the destination', async () => {
+    const base = new SnapshotStream(key(), initial())
+    const main = new SnapshotStream(key(), initial()), branch = new SnapshotStream(key(), initial())
+    const image = page + '/photo.png'
+    await main.commit(new Map([[name, text('Renamed')], ['content', content([page], 'Grid')]]))
+    await branch.commit(new Map([[image, text('photo')], [ink, text('new ink')]]))
+    const merge = await changes(base.freeze(), main.freeze(), branch.freeze())
+    const update = await changes(base.freeze(), main.freeze(), branch.freeze(), 'update')
+    expect(merge[0]!.details?.sort()).toEqual(['Images', 'Ink and text'])
+    expect(update[0]!.details?.sort()).toEqual(['Background', 'Page name'])
+    for (const stream of [base, main, branch]) {
+        expect(stream.reads).not.toContain(image)
+        expect(stream.reads).not.toContain(ink)
+    }
 })
 
 test('changed inputs, missing resolutions and changed retries never apply an unreviewed selection', async () => {
@@ -267,6 +285,92 @@ test('update advances the basis once and retains independent branch work', async
     expect(branches.current).toBe(id)
     expect((await branches.review('update')).pages).toEqual([])
     expect(await current().read(current().version(), ink)).toEqual(text('retained'))
+})
+
+test('Main previews pin the displayed version without a private branch, rotate and revoke independently', async () => {
+    const { branches, main, catalogue, adapter, streams, calls, grants } = fixture()
+    const shown = main.version()
+    await main.commit(new Map([[ink, text('private later version')]]))
+    const view = await branches.share('view', shown)
+    expect(branches.current).toBeUndefined()
+    expect(await branches.list()).toEqual([])
+    expect((await branches.directory()).mainPreviewAt).toBeNumber()
+    const reader = streams.get(view.stream)!
+    expect(await reader.read(reader.version(), ink)).toEqual(text('first page'))
+    await main.commit(new Map([[ink, text('private latest version')]]))
+    await branches.exchange(new AbortController().signal)
+    expect(await reader.read(reader.version(), ink)).toEqual(text('first page'))
+    expect(await new Branches(adapter).link('view')).toEqual(view)
+    await expect(branches.link('edit')).rejects.toMatchObject({ status: 412 })
+    await expect(branches.share('view')).rejects.toMatchObject({ status: 412 })
+    const summary = JSON.stringify([calls, await branches.directory()])
+    for (const secret of [view.token, view.key, shown]) expect(summary).not.toContain(secret)
+    await branches.revoke('view')
+    expect(grants.has(view.stream)).toBeFalse()
+    expect((await branches.directory()).mainPreviewAt).toBeUndefined()
+    const fresh = await branches.share('view')
+    expect(fresh.key).not.toBe(view.key)
+    const rotation = await branches.rotation(async () => { throw Error('Main has no editable branches') })
+    expect(rotation.revoke).toEqual([fresh.stream])
+    await catalogue.commit(rotation.updates)
+    expect((await branches.directory()).mainPreviewAt).toBeUndefined()
+})
+
+test('a stale sharing dialog cannot reveal or revoke a replacement link on Main or a branch', async () => {
+    for (const access of ['view', 'edit'] as const) {
+        const { branches, adapter, grants } = fixture()
+        await branches.share(access)
+        const displayed = await branches.directory()
+        const otherTab = new Branches(adapter)
+        await otherTab.revoke(access)
+        const next = await otherTab.share(access)
+        await expect(branches.link(access, displayed.revision)).rejects.toMatchObject({ status: 412 })
+        await expect(branches.revoke(access, displayed.revision)).rejects.toMatchObject({ status: 412 })
+        expect(grants.has(next.stream)).toBeTrue()
+        const refreshed = await branches.directory()
+        expect(await branches.link(access, refreshed.revision)).toEqual(next)
+        await branches.revoke(access, refreshed.revision)
+        expect(grants.has(next.stream)).toBeFalse()
+    }
+})
+
+test('preview metadata rejects malformed dates, edit credentials, legacy Main links and reused keys', async () => {
+    const { branches, catalogue } = fixture()
+    const view = await branches.share('view')
+    const branch = await branches.create('Draft')
+    const row = JSON.parse(new TextDecoder().decode(await catalogue.read(catalogue.version(), 'branch/' + branch.id)))
+    for (const link of [{ ...view, snapshot: -1 }, { ...view, snapshot: '1' }, { ...view, snapshot: undefined },
+        { ...view, role: 'edit' }, { ...view, key: row.key }, { ...view, stream: row.stream }]) {
+        await catalogue.commit(new Map([['preview/main', encode({ format: 1, link })]]))
+        await expect(branches.directory()).rejects.toThrow('Invalid branch directory')
+    }
+    await catalogue.commit(new Map([['preview/main', null]]))
+    for (const link of [{ ...view, snapshot: null }, { ...view, role: 'edit' }]) {
+        await catalogue.commit(new Map([['branch/' + branch.id, encode({ ...row, links: [link] })]]))
+        await expect(branches.list()).rejects.toThrow('Invalid branch directory')
+    }
+})
+
+test('edit sharing from Main chooses a unique branch and keeps failed invitations private and retriable', async () => {
+    const { branches, main, current, adapter, grants } = fixture()
+    const previous = await branches.create('SHARED edits')
+    await branches.archive(previous.id)
+    const shown = main.version()
+    await main.commit(new Map([[ink, text('unseen change')]]))
+    const publish = adapter.project
+    adapter.project = async () => { throw Error('Missing paper') }
+    await expect(branches.share('edit', shown)).rejects.toThrow('Missing paper')
+    const draft = branches.current
+    expect(draft).toBeDefined()
+    expect(grants.size).toBe(0)
+    expect((await branches.list()).find(row => row.id === draft)).toMatchObject({ name: 'Shared edits 2', links: [] })
+    expect(await current().read(current().version(), ink)).toEqual(text('first page'))
+    adapter.project = publish
+    await branches.share('edit')
+    expect(branches.current).toBe(draft)
+    expect((await branches.list())).toHaveLength(2)
+    expect(grants.size).toBe(1)
+    expect(await main.read(main.version(), ink)).toEqual(text('unseen change'))
 })
 
 test('fresh view and edit audiences never receive owner secrets and are both closed on merge', async () => {

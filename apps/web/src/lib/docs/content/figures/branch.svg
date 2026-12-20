@@ -1,20 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="149" viewBox="0 -6 480 149" role="img" aria-labelledby="branch-title" aria-describedby="branch-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-<title id="branch-title">Update and publish a draft</title>
-<desc id="branch-desc">The draft starts at a selection of Main. Update from Main and publish the reviewed edits back.</desc>
-<text x="4" y="47" fill="#252c33" text-anchor="start">Main</text>
-<text x="4" y="104" fill="#1858d3" text-anchor="start">Draft</text>
-<path d="M78 41H464" stroke="#252c33" fill="none"/>
-<path d="M111 41C138 41 135 98 164 98H379C408 98 405 41 433 41" stroke="#1858d3" fill="none"/>
-<circle cx="111" cy="41" r="3" fill="#252c33"/>
-<circle cx="225" cy="41" r="3" fill="#252c33"/>
-<circle cx="275" cy="41" r="3" fill="#252c33"/>
-<circle cx="433" cy="41" r="4" fill="#252c33"/>
-<circle cx="187" cy="98" r="3.5" fill="#1858d3"/>
-<circle cx="275" cy="98" r="3.5" fill="#1858d3"/>
-<circle cx="354" cy="98" r="3.5" fill="#1858d3"/>
-<path d="M275 41v47m-5 -6l5 6l5 -6" stroke="#566270" fill="none"/>
-<path d="M423 36l8 5l-5 7" stroke="#1858d3" fill="none"/>
-<text x="111" y="19" fill="#566270" text-anchor="middle">Fork</text>
-<text x="275" y="130" fill="#566270" text-anchor="middle">Update</text>
-<text x="419" y="19" fill="#566270" text-anchor="middle">Publish</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="164" viewBox="0 0 480 164"
+     role="img" aria-labelledby="branch-title" aria-describedby="branch-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="branch-title">Updating and merging a branch</title>
+  <desc id="branch-desc">A branch forks from a selection on Main. An update brings in later Main changes. The owner reviews the combined edits and merges the branch back into Main.</desc>
+  <text x="4" y="50" text-anchor="start">Main</text>
+  <path d="M94 44H475" stroke="currentColor"/>
+  <circle cx="124" cy="44" r="4"/>
+  <circle cx="196" cy="44" r="4"/>
+  <circle cx="256" cy="44" r="4"/>
+  <circle cx="432" cy="44" r="4"/>
+  <g color="var(--blue, #275dcc)">
+    <text x="4" y="126" text-anchor="start">Branch</text>
+    <path d="M124 48V120H432V53m-5 6 5-6 5 6M256 53V111m-5 -6 5 6 5-6" stroke="currentColor" fill="none"/>
+    <circle cx="181" cy="120" r="4"/>
+    <circle cx="256" cy="120" r="4"/>
+    <circle cx="350" cy="120" r="4"/>
+  </g>
+  <g fill="var(--gray-8, #526073)">
+    <text x="124" y="22">Fork</text>
+    <text x="256" y="152">Update</text>
+    <text x="350" y="152">Review</text>
+    <text x="432" y="22">Merge</text>
+  </g>
 </svg>

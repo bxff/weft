@@ -29,10 +29,10 @@ jobs:
           # Manual deploys still enforce the host and editor preflights.
           if [[ "$GITHUB_EVENT_NAME" == workflow_run && "$GITHUB_REPOSITORY" == bxff/weft ]]; then
             state=$(node scripts/pages-smoke.mjs rollout "$RELAY")
-            if [[ "$state" == migration ]]; then
+            if [[ "$state" == incompatible ]]; then
               echo "ready=false" >> "$GITHUB_OUTPUT"
-              echo "::warning::Deployment paused. The hosted relay still requires the PostgreSQL cutover."
-              echo "Production is unchanged. Follow docs/relay-recovery.md, then deploy the relay and Pages from the same green commit." >> "$GITHUB_STEP_SUMMARY"
+              echo "::warning::Deployment paused. The hosted relay did not report encrypted sync protocol 3."
+              echo "Production is unchanged. Verify the relay version before deploying the relay and Pages from the same green commit." >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             [[ "$state" == ready ]]

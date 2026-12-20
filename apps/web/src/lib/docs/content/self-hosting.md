@@ -3,9 +3,7 @@ title: Self-hosting
 description: Run the encrypted Weft editor and relay on one server, set up sign-in and connect a tablet.
 ---
 
-You can run Weft on one server. Docker Compose starts the editor and sync server (the relay), PostgreSQL 18 and a backup service. The database uses a private socket. Your browser and tablet encrypt each save and sync only the parts they’re missing. The relay can see when and how much you sync, but it can’t read your pages.
-
-**Already running Weft with SQLite?** [Move your existing library](/docs/self-hosting-operations#move-an-existing-sqlite-library) before you start this release.
+You can run Weft on one server. Docker Compose starts the editor and sync server (the relay), PostgreSQL 18 and a backup service. The database uses a private socket. Your browser and tablet [encrypt each save](/docs/sync) and sync only the parts they’re missing. The relay can see when and how much you sync, but it can’t read your pages.
 
 You’ll use two passwords.
 
@@ -48,7 +46,7 @@ docker compose -f docker-compose.yml -f docker-compose.selfhost.yml logs backup
 
 If you already run a reverse proxy, serve your domain over HTTPS and forward requests to `127.0.0.1:8080` with the original `Host` header.
 
-To use the included Caddy proxy instead, point your domain at this server, set `WEFT_DOMAIN` to the hostname in `.env`, and open ports 80 and 443. Then run
+To use the included Caddy proxy, point your domain at this server, set `WEFT_DOMAIN` to the hostname in `.env` and open ports 80 and 443. Start Caddy from the repository root.
 
 ```sh
 docker compose -f docker-compose.yml \

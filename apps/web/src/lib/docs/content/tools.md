@@ -5,8 +5,25 @@ description: Work with native pages, back up tablet files and install a companio
 
 ## npm packages
 
-<a id="read-and-write-a-rm-page"></a>
-[`@bxff/rm-format`](https://www.npmjs.com/package/@bxff/rm-format) reads and writes standalone reMarkable v6 pages. Install it with `npm install @bxff/rm-format` and [try the Node.js example](https://github.com/bxff/weft/tree/main/packages/rm-format). For whole notebooks and their history, use the [encrypted SDK](/docs/api#sdk).
+For whole notebooks and their history, use the [Rust SDK](/docs/rust) or [local HTTP API](/docs/api). The npm packages below work with individual pages or a tablet connected over USB.
+
+### Read and write a .rm page
+
+Install [`@bxff/rm-format`](https://www.npmjs.com/package/@bxff/rm-format) with `npm install @bxff/rm-format`. Save the following as `copy.mjs` beside a reMarkable v6 page called `page.rm`. Run `node copy.mjs` to print the layer names and write a separate copy.
+
+```js
+import { readFile, writeFile } from 'node:fs/promises'
+import { RmDocument } from '@bxff/rm-format'
+
+const bytes = await readFile('page.rm')
+const page = RmDocument.parse(bytes, { strictFraming: true })
+console.log(page.layers().map(layer => layer.label))
+await writeFile('copy.rm', page.serialize(), { flag: 'wx' })
+```
+
+The copy keeps the page’s native records. Store any linked images and the original PDF separately. The [codec guide](https://github.com/bxff/weft/tree/main/packages/rm-format) covers text edits, photos and older pages.
+
+### Back up over USB
 
 Use [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) for native USB backups. Run `bunx @bxff/weft@0.1.10` for commands or `bunx @bxff/weft@0.1.10 restore --help` for restore options.
 
@@ -47,6 +64,12 @@ weft-tablet screenshot after.png
 
 - Run `weft-tablet doctor` for the model, software version, and input devices. On the tablet, see **Settings → General → Software** for its version.
 - Generate a native ink fixture with [`weft-notebook make-rm`](https://github.com/bxff/weft/tree/main/tools/weft-tablet). To create an encrypted notebook or edit text, use the [local HTTP API](/docs/api).
+
+## Connect an agent
+
+The [local MCP server](https://github.com/bxff/weft/blob/main/apps/cli/MCP.md) lets an agent inspect a page and preview changes to ink and browser shapes. It starts read-only. To keep the tools focused on one notebook, set `WEFT_DOCUMENT_ID` to its ID.
+
+The underlying API key still gives access to the whole library. Keep it outside your agent’s workspace. Your MCP client may send readable text or images to its model provider.
 
 ## Install a verified tablet release
 

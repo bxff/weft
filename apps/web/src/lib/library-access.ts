@@ -164,7 +164,8 @@ export class LibraryAccess {
     }
 
     get generation() { return this.record.generation ?? 0 }
-    get convert() { return this.record.import === true }
+    // Cached access has no fresh server decision about an unfinished import.
+    get convert() { return this.record.import }
     get transferring() { return this.record.transferring === true && !this.enrolled }
     async transfer() {
         if (!this.transferring || !this.session.signedIn()) throw Error('Sign in to finish setup')
@@ -236,30 +237,28 @@ export class LibraryAccess {
         return (await this.read(this.device.id, this.device.key, prior)).file
     }
 
-    async createApiKey(label: string, initial?: File) {
+    async createApiKey(label: string) {
         const { scope, token, signal } = this.session
-        const { openBrowser, importApiKey } = await import('../../../../device/revisions/client')
+        const { openBrowser } = await import('../../../../device/revisions/client')
         const file = await this.saved()
-        const library = file && await openBrowser(file, scope.relay, token, signal, scope.key, 'online', undefined,
+        if (!file) throw Error('Open your library on this browser first.')
+        const library = await openBrowser(file, scope.relay, token, signal, scope.key, 'online', undefined,
             { generation: this.generation, convert: this.convert })
-        if (library && 'book' in library) {
+        if ('book' in library) {
             library.book.close()
             throw Error('Expected a library.')
         }
         try {
-            const combine = library ? (auth: string) => library.apiKey(auth)
-                : !this.enrolled && initial && await importApiKey(initial, scope.relay)
-            if (!combine) throw Error('Open your library on this browser first.')
             const issued = await this.session.create(label, this.record.tag ?? null).catch(() => {
                 throw Error('No key received. Revoke any new key in the list and reload to try again.')
             })
             try {
-                return { id: issued.id, key: combine(issued.key) }
+                return { id: issued.id, key: library.apiKey(issued.key) }
             } catch (error) {
                 await this.session.revoke('key', issued.id).catch(() => {})
                 throw error
             }
-        } finally { if (library) library.close() }
+        } finally { library.close() }
     }
 
     private async replace(file: string, box: string, slots: Slots, commit = false) {

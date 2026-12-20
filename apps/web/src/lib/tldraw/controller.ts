@@ -94,6 +94,8 @@ import {
     DEVICE_TEXT_LEFT_MARGIN_INK,
 } from './text-metrics'
 import { computeAnchorOffsets } from './text-anchor-layout'
+import { PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT, LEGACY_NOTEBOOK_HEIGHT, LEGACY_NOTEBOOK_WIDTH,
+    PDF_INK_PER_PT, notebookWidth } from './sheet'
 import { drawableRect, pdfHighlightRecord, type PdfHighlightShape } from './PdfHighlightShapeUtil'
 import { imageFrame, imageVertices, type ImageFrame } from './image-texture'
 import { CanvasHistory, guardHistory, isReplayingHistory } from './canvas-history'
@@ -219,10 +221,7 @@ export interface ControllerOptions {
     onDeviceTextConflict?: (draft: DeviceTextConflict | null) => void
 }
 
-export const PAPER_PRO_SCREEN_WIDTH = 1620
-const PAPER_PRO_SCREEN_HEIGHT = 2160
-const LEGACY_NOTEBOOK_WIDTH = 1404
-const LEGACY_NOTEBOOK_HEIGHT = 1872
+export { PAPER_PRO_SCREEN_WIDTH, PDF_INK_PER_PT } from './sheet'
 export interface PageGeometry {
     /** Writable page rect in tldraw page-space px. */
     x: number
@@ -233,9 +232,6 @@ export interface PageGeometry {
     centered: boolean
     templateSize?: [number, number]
 }
-
-/** EVIDENCE E17: ink units per PDF point (exact on Quran customZoom axes). */
-export const PDF_INK_PER_PT = 227 / 72
 
 function sameNativeLine(a: Line, b: Line): boolean {
     return a.tool === b.tool && a.color === b.color && a.thicknessScale === b.thicknessScale &&
@@ -723,9 +719,7 @@ export class StudioController {
         const centered = isPaperProScene || (Number.isFinite(minX) ? minX < -50 : prior)
         if (prior !== centered) void view?.save({ centered }).catch(() => {})
         this.centered = centered
-        const wRm = centered
-            ? (isPaperProScene ? PAPER_PRO_SCREEN_HEIGHT : LEGACY_NOTEBOOK_HEIGHT)
-            : LEGACY_NOTEBOOK_WIDTH
+        const wRm = notebookWidth(isPaperProScene, centered)
         // Pages scroll indefinitely on-device, but the box must end somewhere
         // visible: one nominal screen minimum, modest room below the last
         // stroke; growth keeps extending it.

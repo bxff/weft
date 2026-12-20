@@ -225,33 +225,6 @@ impl Journal {
         verify_inputs: impl FnOnce() -> io::Result<()>,
         verify_commit: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        self.observe(writer, files, false, verify_inputs, verify_commit)
-    }
-
-    /// V1 snapshots explicitly replace the overlay, including shapes that
-    /// disappeared before the old format recorded deletion boundaries.
-    /// Only a private conversion, before any enrollment, can supply one.
-    pub fn import_snapshot(
-        &mut self,
-        files: impl IntoIterator<Item = io::Result<(String, Vec<u8>)>>,
-    ) -> io::Result<()> {
-        if self.state.receipt.is_some()
-            || self.state.originator.is_some()
-            || !self.state.copies.is_empty()
-        {
-            return Err(invalid());
-        }
-        self.observe(&self.log.scope(), files, true, || Ok(()), || Ok(()))
-    }
-
-    fn observe(
-        &mut self,
-        writer: &str,
-        files: impl IntoIterator<Item = io::Result<(String, Vec<u8>)>>,
-        snapshot: bool,
-        verify_inputs: impl FnOnce() -> io::Result<()>,
-        verify_commit: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
         self.check_root()?;
         let copy = self.state.copies.get(writer);
         if writer != self.log.scope() && copy.is_none() || copy.is_some_and(|c| c.pending.is_some())
@@ -378,12 +351,9 @@ impl Journal {
             {
                 actual.entry(key.clone()).or_insert_with(|| after.clone());
             }
-            if snapshot && key.ends_with("/overlay") {
-                batch.resolve(key, before, Some(after))
-            } else {
-                batch.put(key, before, Some(after))
-            }
-            .map_err(io::Error::other)?;
+            batch
+                .put(key, before, Some(after))
+                .map_err(io::Error::other)?;
         }
         verify_inputs()?;
         if bad_source {
@@ -403,7 +373,6 @@ impl Journal {
         let kind = match copy.map(|c| c.provenance) {
             Some(Provenance::Stock) => "stock",
             Some(Provenance::Import) => "import",
-            None if snapshot => "import",
             _ => "tablet",
         };
         let observed = match copy {

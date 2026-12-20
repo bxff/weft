@@ -178,9 +178,10 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
             const { target, proposal } = await proposed(plan, action, choices, true)
             await target.guarded(proposal, guard)
         },
-        async project(source, shared) {
+        async project(source, shared, previewVersion) {
             const branch = source.stream
-            if (!shared.connection.shared || shared.connection.guest || !allowed.has(branch) || branch === main)
+            if (!shared.connection.shared || shared.connection.guest || !allowed.has(branch) ||
+                (previewVersion === undefined ? branch === main : !previewVersion || shared.log.count() !== 0))
                 throw Error('Invalid publication')
             const prior = sent.get(shared)
             const audience = snapshot(shared)
@@ -195,7 +196,8 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
                 prior.audience = audience.version
                 return
             }
-            const state = await publicState(source, audience, paper?.read)
+            const selected = previewVersion === undefined ? source : snapshot(branch, previewVersion)
+            const state = await publicState(selected, audience, paper?.read)
             const updates = new Map<string, Uint8Array | null>(state)
             for (const key of shared.keys(audience.version)) if (!state.has(key)) updates.set(key, null)
             const batch = (await shared.edits(updates, audience.version))()
@@ -203,7 +205,9 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
             // Refresh the signed lifetime receipt even when pixels match.
             if (batch.is_empty() && branch.log.current_projection(shared.log)) batch.free()
             else {
-                branch.log.projection(batch)
+                // Only a live audience needs the private page-lifetime
+                // receipt and clock used to import subsequent guest edits.
+                if (previewVersion === undefined) branch.log.projection(batch)
                 const proposal = await shared.propose(batch, 'project', audience.version)
                 const trial = await shared.simulate(proposal)
                 try {

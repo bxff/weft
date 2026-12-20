@@ -101,62 +101,6 @@ impl Connection {
         feed.request(request, 0).await.map(drop)
     }
 
-    /// A restored relay can lack optional covers despite a local receipt.
-    pub async fn missing_covers(
-        &self,
-        directory: &str,
-        scopes: &[String],
-    ) -> io::Result<Vec<String>> {
-        if scopes.is_empty() {
-            return Ok(vec![]);
-        }
-        let scopes = scopes.iter().collect::<BTreeSet<_>>();
-        if scopes.len() > 48 || scopes.iter().any(|s| !identifier(s, 32)) {
-            return Err(invalid());
-        }
-        let feed = self.connect(directory, None)?.feed;
-        let req = feed
-            .client
-            .post(format!("{}/missing-covers", feed.url))
-            .body(serde_json::to_vec(&scopes)?);
-        let missing: Vec<String> = serde_json::from_slice(&feed.request(req, 2048).await?)?;
-        if missing.iter().any(|s| !scopes.contains(s)) {
-            return Err(invalid());
-        }
-        Ok(missing)
-    }
-
-    /// A cover is optional. The next scan, after checking the local files
-    /// again, handles any refusal or missing reply.
-    pub async fn put_cover(
-        &self,
-        scope: &str,
-        tip: &str,
-        directory: &str,
-        sealed: Vec<u8>,
-        repair: bool,
-    ) -> io::Result<()> {
-        let feed = self.connect(scope, None)?.feed;
-        let mut request = feed.client.put(format!("{}/cover", feed.url));
-        if repair {
-            request = request.header("if-none-match", "*");
-        }
-        let response = request
-            .header("x-device-token", &self.token)
-            .header("x-weft-generation", self.generation.load(Ordering::Acquire))
-            .header("x-base-revision", tip)
-            .header("x-weft-directory", directory)
-            .timeout(Duration::from_secs(10))
-            .body(sealed)
-            .send()
-            .await
-            .map_err(disconnected)?;
-        if response.status() != 204 && !(repair && response.status() == 412) {
-            return Err(invalid());
-        }
-        Ok(())
-    }
-
     /// Advisory batch poll. Absence of a receipt is represented by null.
     pub async fn changed(&self, reports: &[(String, Vec<String>)]) -> io::Result<Vec<String>> {
         let Some((scope, _)) = reports.first() else {

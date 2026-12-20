@@ -1,27 +1,35 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="158" viewBox="0 0 480 158" role="img" aria-labelledby="overlay-title" aria-describedby="overlay-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-<title id="overlay-title">One rectangle, nine strokes</title>
-<desc id="overlay-desc">The overlay connects an editable rectangle in tldraw to one outline and eight diagonal strokes in a reMarkable page.</desc>
-<g transform="translate(12 43)" fill="none">
-  <rect width="80" height="48" stroke="#252c33"/>
-  <path d="M1 7L7 1M1 23L23 1M1 39L39 1M9 47L55 1M25 47L71 1M41 47L79 9M57 47L79 25M73 47L79 41" stroke="#566270"/>
-  <g fill="white" stroke="#1858d3">
-    <rect x="-3.5" y="-3.5" width="7" height="7"/><rect x="76.5" y="-3.5" width="7" height="7"/>
-    <rect x="-3.5" y="44.5" width="7" height="7"/><rect x="76.5" y="44.5" width="7" height="7"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="180" viewBox="0 0 480 180"
+     role="img" aria-labelledby="overlay-title" aria-describedby="overlay-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="overlay-title">One rectangle, nine strokes</title>
+  <desc id="overlay-desc">The browser keeps a single editable 40 by 24 rectangle. Its overlay links the shape ID to nine strokes in the native page, one outline and eight diagonal lines.</desc>
+  <defs>
+    <path id="overlay-hatch" stroke="var(--gray-8, #526073)" fill="none"
+          d="M1 7L7 1M1 23L23 1M1 39L39 1M9 47L55 1M25 47L71 1M41 47L79 9M57 47L79 25M73 47L79 41"/>
+    <rect id="overlay-outline" width="80" height="48" stroke="currentColor" fill="none"/>
+    <rect id="overlay-handle" x="-4" y="-4" width="8" height="8" stroke="var(--blue, #275dcc)" fill="var(--gray-0, #fff)"/>
+  </defs>
+  <g transform="translate(12 48)">
+    <use href="#overlay-outline"/>
+    <use href="#overlay-hatch"/>
+    <use href="#overlay-handle"/>
+    <use href="#overlay-handle" x="80"/>
+    <use href="#overlay-handle" y="48"/>
+    <use href="#overlay-handle" x="80" y="48"/>
   </g>
-</g>
-<g fill="none" stroke="#b6bfc7">
-  <path d="M103 67H127M239 67H248Q258 67 258 56V46Q258 35 269 35H282M248 67Q258 67 258 78V88Q258 99 269 99H282"/>
-  <path d="M277 30L282 35L277 40M277 94L282 99L277 104"/>
-  <rect x="127" y="49.5" width="112" height="35" rx="3" stroke="#1858d3"/>
-</g>
-<rect x="294" y="11" width="80" height="48" stroke="#252c33" fill="none"/>
-<path transform="translate(294 75)" d="M1 7L7 1M1 23L23 1M1 39L39 1M9 47L55 1M25 47L71 1M41 47L79 9M57 47L79 25M73 47L79 41" stroke="#566270" fill="none"/>
-<text x="387" y="40" fill="#252c33">outline</text>
-<text x="387" y="104" fill="#252c33">8 lines</text>
-<g fill="#566270" text-anchor="middle">
-  <text x="183" y="72" fill="#1858d3">Shape ID</text>
-  <text x="52" y="148">tldraw</text>
-  <text x="183" y="148">overlay</text>
-  <text x="334" y="148">.rm</text>
-</g>
+  <path d="M101 72H123M239 72H259M278 33H259V111H278M272 28l6 5-6 5M272 106l6 5-6 5" stroke="var(--gray-6, #657285)" fill="none"/>
+  <g color="var(--blue, #275dcc)">
+    <rect x="123" y="52" width="116" height="40" stroke="currentColor" fill-opacity=".06"/>
+    <text x="181" y="78">Shape ID</text>
+  </g>
+  <use href="#overlay-outline" x="286" y="9"/>
+  <use href="#overlay-hatch" x="286" y="87"/>
+  <text x="422" y="39">Outline</text>
+  <text x="422" y="117">8 lines</text>
+  <g fill="var(--gray-8, #526073)">
+    <text x="52" y="168">tldraw</text>
+    <text x="181" y="168">Overlay</text>
+    <text x="326" y="168">.rm</text>
+  </g>
 </svg>

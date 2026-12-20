@@ -1,10 +1,69 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="90" viewBox="0 0 480 90" role="img" aria-labelledby="folders-title" aria-describedby="folders-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-<title id="folders-title">Preventing a folder loop</title>
-<desc id="folders-desc">A is moved inside B. The reverse move would create a loop, so B keeps its original parent.</desc>
-<text x="12" y="27" fill="#252c33" text-anchor="start">A into B</text>
-<text x="12" y="72" fill="#252c33" text-anchor="start">B into A</text>
-<path d="M138 21H246m-6 -5L246 21l-6 5" stroke="#b6bfc7" fill="none"/>
-<path d="M138 66H246m-6 -5L246 66l-6 5" stroke="#b6bfc7" fill="none"/>
-<text x="272" y="27" fill="#252c33" text-anchor="start">B contains A</text>
-<text x="272" y="72" fill="#1858d3" text-anchor="start">Skip the loop</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="356" viewBox="0 -6 480 356"
+     role="img" aria-labelledby="folders-title" aria-describedby="folders-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="folders-title">Preventing a folder loop</title>
+  <desc id="folders-desc">A and B start side by side. Offline, the tablet moves A into B and the browser moves B into A. Both devices replay moves in the same deterministic order. The tablet’s move happens to come first here. Either writer can come first. The browser’s move would create a loop, so both skip it. Both end with B at the top and A inside B.</desc>
+  <defs>
+    <g id="folders-window" fill="none" stroke="var(--gray-6, #657285)">
+      <rect width="132" height="108"/>
+      <path d="M0 34H132"/>
+    </g>
+    <path id="folders-icon" d="M0 1H8L11 4H22V17H0ZM0 6H22" stroke="currentColor" fill="none"/>
+    <path id="folders-branch" d="M0 0V15H14" stroke="var(--gray-6, #657285)" fill="none"/>
+  </defs>
+
+  <g fill="none" stroke="var(--gray-6, #657285)">
+    <path d="M136 172H154V86H168m-6 -5 6 5-6 5M154 172V258H168m-6 -5 6 5-6 5"/>
+    <path d="M306 86H410V112m-5 -6 5 6 5-6" stroke="var(--blue, #275dcc)"/>
+    <path d="M306 258H410V245" stroke-dasharray="4 4"/>
+    <path d="M405 232l10 10m0 -10-10 10"/>
+  </g>
+  <g transform="translate(4 118)">
+    <use href="#folders-window"/>
+    <text x="66" y="23">Before</text>
+    <use href="#folders-icon" x="18" y="44"/>
+    <text x="58" y="59">A</text>
+    <use href="#folders-icon" x="18" y="76"/>
+    <text x="58" y="91">B</text>
+  </g>
+
+  <g transform="translate(174 32)">
+    <text x="66" y="-11" fill="var(--gray-8, #526073)">A into B</text>
+    <use href="#folders-window"/>
+    <text x="66" y="23">Tablet</text>
+    <use href="#folders-icon" x="18" y="44"/>
+    <text x="58" y="59">B</text>
+    <use href="#folders-branch" x="29" y="70"/>
+    <g color="var(--blue, #275dcc)">
+      <use href="#folders-icon" x="50" y="76"/>
+      <text x="90" y="91">A</text>
+    </g>
+  </g>
+  <g transform="translate(174 204)">
+    <text x="66" y="133" fill="var(--gray-8, #526073)">B into A</text>
+    <use href="#folders-window"/>
+    <text x="66" y="23">Browser</text>
+    <use href="#folders-icon" x="18" y="44"/>
+    <text x="58" y="59">A</text>
+    <use href="#folders-branch" x="29" y="70"/>
+    <g color="var(--blue, #275dcc)">
+      <use href="#folders-icon" x="50" y="76"/>
+      <text x="90" y="91">B</text>
+    </g>
+  </g>
+
+  <g transform="translate(344 118)">
+    <use href="#folders-window"/>
+    <text x="66" y="23">After sync</text>
+    <use href="#folders-icon" x="18" y="44"/>
+    <text x="58" y="59">B</text>
+    <use href="#folders-branch" x="29" y="70"/>
+    <g color="var(--blue, #275dcc)">
+      <use href="#folders-icon" x="50" y="76"/>
+      <text x="90" y="91">A</text>
+    </g>
+    <text x="26" y="-45" fill="var(--blue, #275dcc)">First</text>
+    <text x="26" y="166" fill="var(--gray-8, #526073)">Skip loop</text>
+  </g>
 </svg>

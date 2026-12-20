@@ -9,7 +9,7 @@ import { markBoundary, finishRecovery } from "../src/recovery";
 import { access } from "../src/library-access";
 import { testDatabase } from "./postgres";
 import { copyFixture, feed, libraryId, seed } from "./relay-fixture";
-import { envelope } from "./legacy-fixture";
+import { envelope } from "./encrypted-fixture";
 
 async function withStartupLedger<T>(config: { path: string; identity: string; generation: number } | null, run: () => Promise<T>): Promise<T> {
   const keys = ["WEFT_DELETION_LEDGER_PATH", "WEFT_DELETION_DEPLOYMENT", "WEFT_DELETION_MIN_GENERATION"];

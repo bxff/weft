@@ -7,7 +7,6 @@
 </script>
 
 <svelte:head>
-    <title>{data.title} · Weft</title>
     <meta name="description" content={data.description} />
 </svelte:head>
 

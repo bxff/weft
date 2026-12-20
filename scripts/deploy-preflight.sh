@@ -40,9 +40,9 @@ while IFS= read -r -d '' entry; do
     case "$entry" in
         WEFT_DATABASE_URL=*) db=${entry#WEFT_DATABASE_URL=} ;;
         WEFT_PG_STORAGE_PATH=*) storage=${entry#WEFT_PG_STORAGE_PATH=} ;;
-        CLOUD_DB=?*|WEFT_SYNC_WINDOW_RESTORE=?*|WEFT_SYNC_WINDOW_REFRESH=?*|WEFT_LIBRARY_UPGRADE_DIR=?*)
-            fail "Resolve obsolete SQLite settings with the offline cutover before deploying." ;;
-        WEFT_BACKUP_DIR=*|WEFT_BACKUP_KEY_FILE=*|WEFT_BACKUP_SCRATCH=*|WEFT_DELETION_LEDGER_PATH=*|WEFT_PENDING_TRANSFER_DIR=*|WEFT_PREVIOUS_SQLITE_PATH=*|WEFT_PG_DATA=*|PGDATA=*) data+=("$entry") ;;
+        CLOUD_DB=?*|WEFT_PREVIOUS_SQLITE_PATH=?*|WEFT_SYNC_WINDOW_RESTORE=?*|WEFT_SYNC_WINDOW_REFRESH=?*|WEFT_LIBRARY_UPGRADE_DIR=?*)
+            fail "Remove retired relay storage settings and verify the PostgreSQL deployment." ;;
+        WEFT_BACKUP_DIR=*|WEFT_BACKUP_KEY_FILE=*|WEFT_BACKUP_SCRATCH=*|WEFT_DELETION_LEDGER_PATH=*|WEFT_PENDING_TRANSFER_DIR=*|WEFT_PG_DATA=*|PGDATA=*) data+=("$entry") ;;
         CLOUD_STATIC_DIR=*) static=${entry#CLOUD_STATIC_DIR=} ;;
     esac
 done < <(cat "/proc/$pid/environ")
@@ -54,7 +54,7 @@ while IFS= read -r -d '' entry; do args+=("$entry"); done < <(cat "/proc/$pid/cm
 static_arg=0
 for ((i=0; i<${#args[@]}; i++)); do
     if [[ "${args[i]}" == --db || "${args[i]}" == --db=* ]]; then
-        fail "Remove the retired --db argument after the offline cutover."
+        fail "Remove the retired --db argument and verify the PostgreSQL deployment."
     fi
     if [[ "${args[i]}" == --static-dir ]] && (( ! static_arg )); then
         static=${args[i+1]}

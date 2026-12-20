@@ -155,6 +155,27 @@ async function label(view: Snapshot, id: string) {
     return bytes ? decoder.decode(bytes) : 'Page ' + view.sheets.get(id)!.number
 }
 
+// Describe incoming differences without loading ink or image bytes. A
+// destination-only edit must not be described as part of the proposed change.
+function details(id: string, keys: string[], base: Snapshot, target: Snapshot, incoming: Snapshot, result?: Snapshot) {
+    const changed = (get: (view: Snapshot) => unknown) => {
+        const before = get(target), next = get(incoming)
+        return !equal(before, next) && !equal(get(base), next) || !!result && !equal(before, get(result))
+    }
+    const labels = new Set<string>()
+    if (changed(view => view.sheets.get(id)?.idx)) labels.add('Order')
+    if (changed(view => [view.paper, view.sheets.get(id)?.template, view.sheets.get(id)?.redir])) labels.add('Background')
+    for (const key of keys) {
+        if (!changed(view => identity(view.source, key))) continue
+        if (key === pageName(id)) labels.add('Page name')
+        else if (key === id + '/ink') labels.add('Ink and text')
+        else if (key === id + '/overlay') labels.add('Shapes')
+        else if (key.startsWith(id + '/')) labels.add('Images')
+        else labels.add('Background')
+    }
+    return [...labels]
+}
+
 function restoredAnnotations(id: string, base: Snapshot, kept: Snapshot, removed: Snapshot, result?: Snapshot) {
     const hasMarks = (view: Snapshot) => ['ink', 'overlay'].some(field => identity(view.source, id + '/' + field))
     if (!hasMarks(kept) && !(result && hasMarks(result))) return false
@@ -219,6 +240,7 @@ export async function changes(base: Frozen, main: Frozen, branch: Frozen, action
             }
             continue
         }
+        if (change.kind === 'changed') change.details = details(id, keys, old, target, incoming, result)
         for (const field of Object.keys(registers) as (keyof typeof registers)[]) {
             if (divergent(prior?.[field], a[field], b[field], result ? result.sheets.get(id)?.[field] : unavailable))
                 conflicts.push(conflict('content', ['cPages', 'pages', id, field], registers[field], sheetLabel(a, field), sheetLabel(b, field)))

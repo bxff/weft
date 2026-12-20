@@ -63,7 +63,7 @@ function fixture(t, stageChange) {
   writeFileSync(join(mock, 'docker'), `#!/usr/bin/env node
 const fs=require('node:fs'), p=require('node:path'), cp=require('node:child_process');
 const args=process.argv.slice(2), d=process.env.MOCK_DISK, mode=process.env.MOCK_MODE;
-const original='a'.repeat(64), changed='b'.repeat(64), db='c'.repeat(64);
+const original='a'.repeat(64), changed='b'.repeat(64), db='c'.repeat(64), check='e'.repeat(64);
 const mount=(target,name,rw=false)=>({Destination:target, Type:'volume', Name:'weft-upgrade-fixture_cloud-'+name, RW:rw});
 const current=fs.existsSync(p.join(d, 'activated'))?changed:original;
 const failure=code=>process.exit(code), output=data=>console.log(data);
@@ -73,14 +73,21 @@ if(args[0]==='compose'){
     const r=cp.spawnSync(process.env.REAL_DOCKER,args,{stdio:'inherit'});
     failure(r.status??1);
   }
-  if(args.includes('ps')) output(args.at(-1)==='postgres'?db:current);
-  else if(args.includes('up')){
+  if(args.includes('ps')) output(args.at(-1)==='postgres'?db:args.at(-1)==='check-storage'?check:current);
+  else if(args.includes('run') && args.at(-1)==='check-storage') {
+    if(mode==='unverified') failure(1);
+  }else if(args.includes('up')){
     if(mode==='activation-fail') failure(42);
     fs.writeFileSync(p.join(d,'activated'),'on');
   } else failure(2);
 }else if(args[0]==='inspect'){
   if(args.includes('--format')){
     output(args.includes('{{.Id}}')?args.at(-1):process.env.MOCK_TARGET);
+  }else if(args.at(-1)===check){
+    output(JSON.stringify([{State:{Status:'exited',ExitCode:mode==='failed-check'?1:0},Config:{
+      Labels:{'com.docker.compose.service':'check-storage','com.docker.compose.oneoff':'False'}
+    },Mounts:[mount('/previous',mode==='wrong-previous'?'unexpected':'data',mode==='writable-previous'),
+      mount('/var/run/postgresql','socket')]}]));
   }else if(args.at(-1)===db){
     output(JSON.stringify([{State:{Running:true},Config:{
       Labels:{'com.docker.compose.service':'postgres'},Env:['PGDATA=/var/lib/postgresql/18/docker']
@@ -93,9 +100,9 @@ if(args[0]==='compose'){
     else if(process.env.MOCK_DEPLOYED) labels['page.weft.selfhost.revision']=process.env.MOCK_DEPLOYED;
     output(JSON.stringify([{Image:'sha256:'+'d'.repeat(64),State:{Running:true},Config:{
       Labels:labels,Env:['WEFT_DATABASE_URL=postgres://bun@localhost/weft?host=/var/run/postgresql',
-        'WEFT_PREVIOUS_SQLITE_PATH=/legacy/weft.db','CLOUD_STATIC_DIR=/web']
+        'CLOUD_STATIC_DIR=/web']
     },Mounts:[mount('/storage','postgres'),mount('/var/run/postgresql','socket'),
-      mount('/legacy','data',mode==='writable-legacy'),mount('/archive','archive'),
+      mount('/archive','archive',mode==='writable-archive'),
       {Destination:'/web',Type:'bind',Source:p.join(process.cwd(),'apps/web/build'),RW:false}]}]));
   }
 }else if(args[0]==='exec' && mode==='legacy' && args.some(arg=>arg.includes('encryptedOnly'))) failure(1);
@@ -187,13 +194,28 @@ test('tag/SHA and active managed revision mismatch refuse before build or downti
   assert.match(f.upgrade({ from: '1'.repeat(40) }).stderr, /checkout changed/)
   assert.match(f.upgrade({ from: f.old }).stderr, /require a managed release/)
   assert.match(f.upgrade({ from: f.old, deployed: f.target }).stderr, /does not match the running/)
-  assert.match(f.upgrade({ mode: 'legacy' }).stderr, /Migrate older libraries/)
+  assert.match(f.upgrade({ mode: 'legacy' }).stderr, /protocol 3 relay/)
   assert.equal(f.events().some((args) => ['build', 'stop'].includes(args[0])), false)
+})
+
+for (const [name, search, replacement] of [
+  ['retired setting', '      PORT: "8080"', '      PORT: "8080"\n      WEFT_SYNC_WINDOW_RESTORE: obsolete'],
+  ['custom image', '  check-storage:', '  check-storage:\n    image: example.invalid/check:other'],
+  ['custom platform', '  check-storage:', '  check-storage:\n    platform: linux/amd64'],
+  ['optional check', 'condition: service_completed_successfully', 'condition: service_completed_successfully\n        required: false'],
+]) test('unsupported target refuses before downtime (' + name + ')', (t) => {
+  const f = fixture(t, dir => {
+    const path = join(dir, 'docker-compose.yml')
+    writeFileSync(path, readFileSync(path, 'utf8').replace(search, replacement))
+  })
+  assert.match(f.upgrade().stderr, /target no longer supports/)
+  assert.equal(f.events().some(args => ['build', 'stop'].includes(args[0])), false)
 })
 
 for (const [file, change] of [
   ['apps/cloud/Dockerfile', text => text+'FROM postgres:18.7-bookworm\n'],
   ['docker-compose.yml', text => text.replace('archive_timeout=60', 'archive_timeout=120')],
+  ['apps/cloud/src/check-storage.ts', text => text+"\nconsole.log('different storage check')\n"],
   ['apps/cloud/src/backup-proof.ts', text => text+"\nconsole.log('different verification')\n"],
 ]) test('database or worker changes require manual maintenance before downtime ('+file+')', (t) => {
   const f = fixture(t, dir => {
@@ -207,7 +229,8 @@ for (const [file, change] of [
   assert.equal(f.git('rev-parse', 'HEAD'), f.old)
 })
 
-for (const mode of ['wrong-archive', 'writable-legacy', 'foreign-writer']) test('unsafe deployment refuses before downtime (' + mode + ')', (t) => {
+for (const mode of ['wrong-archive', 'writable-archive', 'foreign-writer', 'unverified',
+  'wrong-previous', 'writable-previous', 'failed-check']) test('unsafe deployment refuses before downtime (' + mode + ')', (t) => {
   const f = fixture(t)
   assert.notEqual(f.upgrade({ mode }).status, 0)
   assert.equal(f.events().some(args => args[0] === 'stop'), false)

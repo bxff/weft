@@ -40,7 +40,7 @@
         message = reason === 'denied' ? 'This link no longer gives access. Ask the owner for a new link.'
             : reason === 'update' ? syncUpdate
             : reason === 'invalid' ? 'This link is incomplete. Open the original link from the owner.'
-            : 'Couldn’t open this branch. Check your connection and try again.'
+            : 'Couldn’t open this notebook. Check your connection and try again.'
     }
 
     async function open() {
@@ -124,13 +124,13 @@
 {:else}
     <main class="grid min-h-dvh place-items-center p-6">
         <div class="max-w-sm">
-            <h1 class="mb-3 text-lg font-semibold text-gray-f">Shared branch</h1>
+            <h1 class="mb-3 text-lg font-semibold text-gray-f">Shared notebook</h1>
             {#if message}
                 <p role="alert">{message}</p>
                 <GuestDownloads {recovery} />
                 {#if retry}<button class="wf-dialog-button mt-4" onclick={open}>Try again</button>{/if}
             {:else}
-                <p role="status">Opening this branch…</p>
+                <p role="status">Opening this notebook…</p>
             {/if}
         </div>
     </main>

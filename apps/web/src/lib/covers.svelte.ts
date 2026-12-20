@@ -1,38 +1,72 @@
 import { onDestroy } from 'svelte'
 import { SvelteSet } from 'svelte/reactivity'
 import type { Library } from '../../../../device/revisions/client'
+import type { Cover } from '../../../../device/revisions/covers'
 
-// Start before a card scrolls into view. Warm the rest of the grid in one
-// background slot, leaving two relay slots free for jumps and fast scrolling.
-export function previews(library: () => Library, online: () => boolean) {
+type Task = () => Promise<void>
+type Probe = { doc: string; tag: string; signal: AbortSignal; queue: (fallback: boolean) => void; done: () => void }
+
+export function previews(library: () => Library, online: () => boolean, revision: () => number) {
     const nearby = new SvelteSet<Element>()
     const observer = new IntersectionObserver(entries => {
         for (const e of entries) if (e.isIntersecting) nearby.add(e.target)
         else nearby.delete(e.target)
-    }, { rootMargin: '1000px 0px' })
+    }, { rootMargin: '700px 0px' })
     const recent = new Map<() => void, number>()
-    let bytes = 0
-    type Task = () => Promise<void>
-    const priority = new Set<Task>(), background = new Set<Task>()
-    let running = 0, warming = false
+    const warm = new Set<Task>(), local = new Map<Task, boolean>(), remote = new Map<Task, boolean>()
+    let bytes = 0, running = 0, warming = false, paperBusy = false
     function pump() {
-        while (!document.hidden && running < 3) {
-            const warm = !priority.size
-            if (warm && (warming || bytes >= (16 << 20) || recent.size >= 512)) return
-            const queue = warm ? background : priority
-            const load = queue.values().next().value
-            if (!load) return
-            queue.delete(load)
+        if (document.hidden) return
+        // Warm only the small encrypted previews. Don't replay the entire
+        // library or hold up a cache hit behind an in-flight PDF.
+        if (!warming && bytes < 16 << 20 && recent.size < 512) {
+            const read = warm.values().next().value
+            if (read) {
+                warm.delete(read)
+                warming = true
+                void read().finally(() => { warming = false; pump() })
+            }
+        }
+        // Run at most one PDF worker or large local replay at a time.
+        for (const queue of [local, remote]) for (const [draw, paper] of queue) {
+            if (running >= 2) return
+            if (paper && paperBusy) continue
+            queue.delete(draw)
             running++
-            if (warm) warming = true
-            void load().finally(() => {
+            if (paper) paperBusy = true
+            void draw().finally(() => {
                 running--
-                if (warm) warming = false
+                if (paper) paperBusy = false
                 pump()
             })
         }
     }
-    // A tablet can replace its cover without changing the directory.
+
+    // Inventory tags change on an edit even when the directory does not.
+    // Batch nearby cards and only request the journal for a small miss.
+    const stop = new AbortController()
+    const probes = new Set<Probe>()
+    let batch: ReturnType<typeof setTimeout> | undefined
+    async function check() {
+        batch = undefined
+        const open = library()
+        const cards = [...probes].filter(card => !card.signal.aborted)
+        probes.clear()
+        const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(15_000)])
+        const tags = new Map(cards.filter(card => card.tag).map(card => [card.doc, [card.tag]]))
+        const changed = tags.size ? await open.searchChanges(tags, signal).catch(() => undefined) : undefined
+        if (signal.aborted || open !== library()) return
+        const needed = cards.filter(card => !card.signal.aborted && (!card.tag || changed?.has(card.doc)))
+        const sizes = needed.length ? await open.syncedSizes(signal, new Set(needed.map(card => card.doc))).catch(() => undefined) : undefined
+        if (signal.aborted || open !== library()) return
+        for (const card of cards) {
+            if (card.signal.aborted) continue
+            const size = sizes?.get(card.doc)
+            if (size === undefined) card.done()
+            else card.queue(size > 4 << 20)
+        }
+        pump()
+    }
     let visible = $state(!document.hidden)
     let refresh = $state(0)
     const timer = setInterval(() => { if (!document.hidden && online()) refresh++ }, 120_000)
@@ -40,17 +74,18 @@ export function previews(library: () => Library, online: () => boolean) {
     function wake() {
         clearTimeout(wakeTimer)
         if (document.hidden) { visible = false; return }
-        // Resume local reads and revalidate nearby cards in the same pass.
         wakeTimer = setTimeout(() => {
             if (document.hidden) return
             visible = true
-            if (online()) refresh++
+            refresh++
         }, 100)
     }
     document.addEventListener('visibilitychange', wake)
     window.addEventListener('pageshow', wake)
     window.addEventListener('focus', wake)
     onDestroy(() => {
+        stop.abort()
+        clearTimeout(batch)
         clearInterval(timer)
         clearTimeout(wakeTimer)
         document.removeEventListener('visibilitychange', wake)
@@ -60,36 +95,36 @@ export function previews(library: () => Library, online: () => boolean) {
     })
 
     return (node: HTMLImageElement) => {
-        let id = '', owner = library(), size = 0, checked = -1
+        let tag = '', owner = library(), size = 0, checked = ''
         function forget() {
             if (recent.delete(release)) bytes -= size
         }
         function keep() {
-            if (id && !recent.has(release)) {
+            if (size && !recent.has(release)) {
                 recent.set(release, size)
                 bytes += size
             }
             for (const drop of recent.keys()) {
-                if (recent.size <= 512 && bytes <= (16 << 20)) break
+                if (recent.size <= 512 && bytes <= 16 << 20) break
                 drop()
             }
         }
         function release() {
             forget()
-            if (id) URL.revokeObjectURL(node.src)
+            if (size) URL.revokeObjectURL(node.src)
             node.removeAttribute('src')
             node.hidden = true
-            id = ''
+            tag = checked = ''
             size = 0
-            checked = -1
         }
-        function show(cover: Awaited<ReturnType<Library['cover']>>) {
-            if (cover?.id === id) return
+        function show(cover?: Cover) {
+            if (cover?.tag === tag) return
             release()
             if (!cover) return
+            tag = cover.tag
+            if (!cover.image) return // a verified blank sheet
             node.src = URL.createObjectURL(new Blob([new Uint8Array(cover.image)], { type: 'image/png' }))
             node.hidden = false
-            id = cover.id
             size = cover.image.length
         }
         node.onerror = release
@@ -99,46 +134,60 @@ export function previews(library: () => Library, online: () => boolean) {
             const open = library()
             if (open !== owner) { release(); owner = open }
             if (!visible) return
-            const near = nearby.has(card), offline = !online()
+            const near = nearby.has(card)
             if (near) forget()
             else {
                 keep()
-                if (id || checked >= 0) return
+                if (tag || checked) return
             }
-            const generation = near ? refresh : -1
-            if (id && (offline || checked === generation)) return
-            const stop = new AbortController()
+            const connected = near && online()
+            const generation = near ? [refresh, revision(), connected].join('/') : ''
+            if (near && checked === generation) return
+            const request = new AbortController()
+            const signal = request.signal
             const doc = node.dataset.document!
-            const load = async () => {
-                const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(15_000)])
+            let slot: Awaited<ReturnType<Library['cover']>>
+            let probe: Probe | undefined, fallback = false
+            function done() {
+                if (!signal.aborted) checked = generation
+                slot = undefined
+            }
+            async function draw(source: 'local' | 'online' | 'legacy') {
                 try {
-                    const cover = await open.cover(doc, 'prefer-online', signal)
-                    if (signal.aborted) return
-                    show(cover)
-                    checked = near ? generation : refresh
-                } catch {
-                    // Keep the last verified image during a transient outage.
-                }
+                    const cover = source === 'legacy' ? await slot?.fallback() :
+                        await slot?.draw(source, (await import('./cover-render')).renderCover)
+                    if (cover && !signal.aborted) show(cover)
+                } catch { /* An incomplete book or missing asset leaves the file icon. */ }
             }
+            const download = async () => { await draw(fallback ? 'legacy' : 'online'); done() }
+            function queue(legacy: boolean) {
+                fallback = legacy
+                remote.set(download, !!slot?.paper)
+            }
+            function inspect() {
+                if (signal.aborted || !connected) return done()
+                probe = { doc, tag, signal, queue, done }
+                probes.add(probe)
+                batch ??= setTimeout(check, 60)
+            }
+            const render = async () => { await draw('local'); inspect() }
             async function hydrate() {
-                if (!id) {
-                    const cached = await open.cover(doc, 'local', stop.signal).catch(() => undefined)
-                    if (stop.signal.aborted) return
-                    show(cached)
-                }
-                if (!near) {
-                    // A cache hit needs no network until the user approaches it.
-                    if (!offline && !id && !document.hidden) await load()
-                    if (!stop.signal.aborted) keep()
-                } else if (!offline) {
-                    priority.add(load)
-                    pump()
-                }
+                slot = await open.cover(doc, signal).catch(() => undefined)
+                if (signal.aborted) return
+                show(slot?.cached)
+                if (!near || !slot) { keep(); return done() }
+                if (!slot.cached && slot.local) { local.set(render, slot.paper); pump() }
+                else inspect()
             }
-            // Nearby local reads never wait behind relay transfers.
             if (near) void hydrate()
-            else { background.add(hydrate); pump() }
-            return () => { priority.delete(load); background.delete(hydrate); stop.abort() }
+            else { warm.add(hydrate); pump() }
+            return () => {
+                request.abort()
+                if (probe) probes.delete(probe)
+                warm.delete(hydrate)
+                local.delete(render)
+                remote.delete(download)
+            }
         })
         return { destroy() {
             observer.unobserve(card)

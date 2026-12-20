@@ -309,6 +309,44 @@ impl ClientLog {
     pub fn changed(&self, id: &str) -> R<Vec<String>> {
         self.0.changed(id)
     }
+    /// Only assignments to the fields being edited can invalidate the
+    /// browser's listing. Keep intervening writes even if they cancel.
+    pub fn listing_versions(
+        &self,
+        from: &str,
+        to: &str,
+        name: bool,
+        parent: bool,
+        pinned: bool,
+    ) -> R<Vec<String>> {
+        let prior = self.0.selection(from)?;
+        let tip = self.0.selection(to)?;
+        let mut revisions = BTreeSet::new();
+        for row in self
+            .0
+            .paths
+            .get("metadata")
+            .into_iter()
+            .flat_map(|p| p.values())
+        {
+            if row.visible(None)
+                && !row.visible(Some(&prior))
+                && row.writes_listing(name, parent, pinned)
+            {
+                revisions.extend(row.publications.iter().filter(|r| r.in_set(&tip)));
+            }
+        }
+        revisions
+            .into_iter()
+            .map(|r| {
+                self.0
+                    .timeline
+                    .get(r)
+                    .map(|row| row.id.clone())
+                    .ok_or(MISSING)
+            })
+            .collect()
+    }
     pub fn separate(&self) -> R<Vec<String>> {
         self.0.separate()
     }

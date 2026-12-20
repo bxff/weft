@@ -1,24 +1,43 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="210" viewBox="0 0 480 210" role="img" aria-labelledby="backup-title" aria-describedby="backup-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-<title id="backup-title">Rebuilding from changed blocks</title>
-<desc id="backup-desc">The first backup contains A, B, C and D. Only B changes in the next six hours. Only D changes in the next six. Rebuilding combines A, the new B, C and the new D. PostgreSQL replays its log after this step.</desc>
-<text x="8" y="28" fill="#252c33" text-anchor="start">Seed</text>
-<text x="8" y="74" fill="#252c33" text-anchor="start">6 hours</text>
-<text x="8" y="120" fill="#252c33" text-anchor="start">12 hours</text>
-<text x="8" y="189" fill="#252c33" text-anchor="start">Rebuilt</text>
-<g transform="translate(140 23)" ><path d="M-30 -16h60v32h-60z" stroke="#b6bfc7" fill="none"/><text x="0" y="5" fill="#252c33" text-anchor="middle">A</text></g>
-<g transform="translate(228 23)" ><path d="M-30 -16h60v32h-60z" stroke="#b6bfc7" fill="none"/><text x="0" y="5" fill="#252c33" text-anchor="middle">B</text></g>
-<g transform="translate(316 23)" ><path d="M-30 -16h60v32h-60z" stroke="#b6bfc7" fill="none"/><text x="0" y="5" fill="#252c33" text-anchor="middle">C</text></g>
-<g transform="translate(404 23)" ><path d="M-30 -16h60v32h-60z" stroke="#b6bfc7" fill="none"/><text x="0" y="5" fill="#252c33" text-anchor="middle">D</text></g>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="225" viewBox="0 0 480 225"
+     role="img" aria-labelledby="backup-title" aria-describedby="backup-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="backup-title">Rebuilding from changed blocks</title>
+  <desc id="backup-desc">The seed has blocks A, B, C and D. The first six-hour backup changes B. The next changes D. To rebuild, take A and C from the seed, the new B from the first increment and the new D from the second. PostgreSQL replays its log afterwards.</desc>
+  <defs>
+    <rect id="backup-block" width="73" height="36" stroke="currentColor" fill="none"/>
+  </defs>
+  <g text-anchor="start">
+    <text x="4" y="30">Seed</text>
+    <text x="4" y="80">6 hours</text>
+    <text x="4" y="130">12 hours</text>
+    <text x="4" y="207">Rebuilt</text>
+  </g>
+  <g color="var(--gray-6, #657285)">
+    <use href="#backup-block" x="114" y="6"/>
+    <use href="#backup-block" x="210" y="6"/>
+    <use href="#backup-block" x="306" y="6"/>
+    <use href="#backup-block" x="402" y="6"/>
+    <path d="M150.5 49V176m-5 -6 5 6 5-6M342.5 49V176m-5 -6 5 6 5-6" fill="none" stroke="currentColor"/>
+    <use href="#backup-block" x="114" y="183"/>
+    <use href="#backup-block" x="306" y="183"/>
+  </g>
+  <text x="150.5" y="30">A</text>
+  <text x="246.5" y="30">B</text>
+  <text x="342.5" y="30">C</text>
+  <text x="438.5" y="30">D</text>
+  <text x="150.5" y="207">A</text>
+  <text x="342.5" y="207">C</text>
 
-<path d="M140 44V158m-4 -5l4 5 4 -5" stroke="#b6bfc7" fill="none"/>
-<g transform="translate(140 184)" ><path d="M-30 -16h60v32h-60z" stroke="#b6bfc7" fill="none"/><text x="0" y="5" fill="#252c33" text-anchor="middle">A</text></g>
-<g transform="translate(228 69)" ><path d="M-30 -16h60v32h-60z" stroke="#1858d3" fill="none"/><text x="0" y="5" fill="#1858d3" text-anchor="middle">B′</text></g>
-<path d="M228 90V158m-4 -5l4 5 4 -5" stroke="#1858d3" fill="none"/>
-<g transform="translate(228 184)" ><path d="M-30 -16h60v32h-60z" stroke="#1858d3" fill="none"/><text x="0" y="5" fill="#1858d3" text-anchor="middle">B′</text></g>
-
-<path d="M316 44V158m-4 -5l4 5 4 -5" stroke="#b6bfc7" fill="none"/>
-<g transform="translate(316 184)" ><path d="M-30 -16h60v32h-60z" stroke="#b6bfc7" fill="none"/><text x="0" y="5" fill="#252c33" text-anchor="middle">C</text></g>
-<g transform="translate(404 115)" ><path d="M-30 -16h60v32h-60z" stroke="#1858d3" fill="none"/><text x="0" y="5" fill="#1858d3" text-anchor="middle">D′</text></g>
-<path d="M404 136V158m-4 -5l4 5 4 -5" stroke="#1858d3" fill="none"/>
-<g transform="translate(404 184)" ><path d="M-30 -16h60v32h-60z" stroke="#1858d3" fill="none"/><text x="0" y="5" fill="#1858d3" text-anchor="middle">D′</text></g>
+  <g color="var(--blue, #275dcc)">
+    <use href="#backup-block" x="210" y="56"/>
+    <use href="#backup-block" x="402" y="106"/>
+    <path d="M246.5 99V176m-5 -6 5 6 5-6M438.5 149V176m-5 -6 5 6 5-6" fill="none" stroke="currentColor"/>
+    <use href="#backup-block" x="210" y="183"/>
+    <use href="#backup-block" x="402" y="183"/>
+    <text x="246.5" y="80">B′</text>
+    <text x="438.5" y="130">D′</text>
+    <text x="246.5" y="207">B′</text>
+    <text x="438.5" y="207">D′</text>
+  </g>
 </svg>

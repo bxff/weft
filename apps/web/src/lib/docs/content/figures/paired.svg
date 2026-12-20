@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="237" viewBox="0 0 480 237"
+     role="img" aria-labelledby="paired-title" aria-describedby="paired-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="paired-title">Two copies on Paper Pro</title>
+  <desc id="paired-desc">Weft syncs the notebook you edit on the tablet. reMarkable Cloud syncs a private copy. The tablet transfers changes between the two copies in both directions.</desc>
+  <defs>
+    <g id="paired-folder" fill="none" stroke="currentColor">
+      <path d="M0 9V0H45L54 9H160V79H0Z"/>
+      <path d="M0 18H160"/>
+    </g>
+    <path id="paired-sync" d="M0 2V54m-5 -6 5 6 5-6M18 54V2m-5 6 5-6 5 6" stroke="var(--gray-8, #526073)" fill="none"/>
+  </defs>
+
+  <rect x="6" y="5" width="210" height="38" stroke="var(--gray-6, #657285)" fill="none"/>
+  <rect x="264" y="5" width="210" height="38" stroke="var(--gray-6, #657285)" fill="none"/>
+  <text x="111" y="30">Weft</text>
+  <text x="369" y="30">reMarkable Cloud</text>
+  <use href="#paired-sync" x="102" y="47"/>
+  <use href="#paired-sync" x="360" y="47"/>
+
+  <g fill="none" stroke="var(--gray-6, #657285)">
+    <path d="M88 72H6V232H474V72H392M135 72H345"/>
+    <path d="M6 194H474"/>
+  </g>
+  <g color="var(--blue, #275dcc)">
+    <use href="#paired-folder" x="31" y="107"/>
+    <text x="111" y="162">Your copy</text>
+  </g>
+  <use href="#paired-folder" x="289" y="107"/>
+  <text x="369" y="162">Private copy</text>
+  <path d="M203 147H277m-6 -5 6 5-6 5M277 165H203m6 -5-6 5 6 5" fill="none" stroke="var(--gray-8, #526073)"/>
+  <text x="240" y="219">Paper Pro</text>
+</svg>

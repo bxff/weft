@@ -1,34 +1,45 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="88" viewBox="0 0 480 88" role="img" aria-labelledby="ranges-title" aria-describedby="ranges-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-<title id="ranges-title">The gap before 6</title>
-<desc id="ranges-desc">The missing save numbers are marked by dashed borders. Newer saves are useful even if an earlier one has yet to arrive.</desc>
-<text x="4" y="28" fill="#252c33" text-anchor="start">Browser</text>
-<rect x="109" y="6" width="40" height="33" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="129" y="28" fill="#566270" text-anchor="middle">1</text>
-<rect x="155" y="6" width="40" height="33" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="175" y="28" fill="#566270" text-anchor="middle">2</text>
-<rect x="201" y="6" width="40" height="33" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="221" y="28" fill="#566270" text-anchor="middle">3</text>
-<rect x="247" y="6" width="40" height="33" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="267" y="28" fill="#566270" text-anchor="middle">4</text>
-<rect x="293" y="6" width="40" height="33" rx="3" fill="none" stroke="#1858d3" stroke-dasharray="3 4"/>
-<text x="313" y="28" fill="#1858d3" text-anchor="middle">5</text>
-<rect x="339" y="6" width="40" height="33" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="359" y="28" fill="#566270" text-anchor="middle">6</text>
-<text x="4" y="70" fill="#252c33" text-anchor="start">Tablet</text>
-<rect x="109" y="48" width="40" height="33" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="129" y="70" fill="#566270" text-anchor="middle">1</text>
-<rect x="155" y="48" width="40" height="33" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="175" y="70" fill="#566270" text-anchor="middle">2</text>
-<rect x="201" y="48" width="40" height="33" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="221" y="70" fill="#566270" text-anchor="middle">3</text>
-<rect x="247" y="48" width="40" height="33" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="267" y="70" fill="#566270" text-anchor="middle">4</text>
-<rect x="293" y="48" width="40" height="33" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="313" y="70" fill="#566270" text-anchor="middle">5</text>
-<rect x="339" y="48" width="40" height="33" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="359" y="70" fill="#566270" text-anchor="middle">6</text>
-<rect x="385" y="48" width="40" height="33" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="405" y="70" fill="#566270" text-anchor="middle">7</text>
-<rect x="431" y="48" width="40" height="33" rx="3" fill="none" stroke="#1858d3" stroke-dasharray="3 4"/>
-<text x="451" y="70" fill="#1858d3" text-anchor="middle">8</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="101" viewBox="0 0 480 101"
+     role="img" aria-labelledby="ranges-title" aria-describedby="ranges-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="ranges-title">The gap before 6</title>
+  <desc id="ranges-desc">Tablet 2 already has browser saves 1 through 4 and 6, plus tablet saves 1 through 7. Dashed squares mark the missing saves, browser 5 and tablet 8.</desc>
+  <defs>
+    <rect id="ranges-save" width="39" height="36" fill="none" stroke="var(--gray-6, #657285)"/>
+    <g id="ranges-four">
+      <use href="#ranges-save"/>
+      <use href="#ranges-save" x="46"/>
+      <use href="#ranges-save" x="92"/>
+      <use href="#ranges-save" x="138"/>
+    </g>
+    <rect id="ranges-gap" width="39" height="36" stroke-dasharray="4 3" stroke="var(--blue, #275dcc)" fill="var(--blue, #275dcc)" fill-opacity=".06"/>
+  </defs>
+  <g transform="translate(110 6)">
+    <text x="-105" y="24" text-anchor="start">Browser</text>
+    <use href="#ranges-four"/>
+    <use href="#ranges-gap" x="184"/>
+    <use href="#ranges-save" x="230"/>
+    <text x="19.5" y="24">1</text>
+    <text x="65.5" y="24">2</text>
+    <text x="111.5" y="24">3</text>
+    <text x="157.5" y="24">4</text>
+    <text x="203.5" y="24" fill="var(--blue, #275dcc)">5</text>
+    <text x="249.5" y="24">6</text>
+  </g>
+  <g transform="translate(110 59)">
+    <text x="-105" y="24" text-anchor="start">Tablet</text>
+    <use href="#ranges-four"/>
+    <use href="#ranges-save" x="184"/>
+    <use href="#ranges-save" x="230"/>
+    <use href="#ranges-save" x="276"/>
+    <use href="#ranges-gap" x="322"/>
+    <text x="19.5" y="24">1</text>
+    <text x="65.5" y="24">2</text>
+    <text x="111.5" y="24">3</text>
+    <text x="157.5" y="24">4</text>
+    <text x="203.5" y="24">5</text>
+    <text x="249.5" y="24">6</text>
+    <text x="295.5" y="24">7</text>
+    <text x="341.5" y="24" fill="var(--blue, #275dcc)">8</text>
+  </g>
 </svg>

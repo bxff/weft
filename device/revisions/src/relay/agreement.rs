@@ -199,7 +199,6 @@ mod tests {
         j.verdict(true, None)?;
         assert_eq!(held, j.progress());
         assert!(j.stage_delivery(&delivery).is_err());
-        assert!(j.begin_cover("cover").is_err());
         let check: window::Check = serde_json::from_value(json!([log.scope(), "00".repeat(16)]))?;
         assert!(check.prove(&j).is_err());
         drop(j);

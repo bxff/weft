@@ -86,17 +86,12 @@ fn changed(root: &Path, path: &Path) -> Option<Change> {
             return None;
         }
         return match ext {
-            "tombstone" | "cloudarchive" | "thumbnails" => Some(Change::Directory),
+            "tombstone" | "cloudarchive" => Some(Change::Directory),
+            "thumbnails" => None,
             _ => Some(Change::Book(doc.into())),
         };
     };
     let next = next.to_string_lossy();
-    if head.strip_suffix(".thumbnails").is_some_and(uuid)
-        && next.strip_suffix(".png").is_some_and(uuid)
-        && parts.next().is_none()
-    {
-        return Some(Change::Directory);
-    }
     // Unknown nested resources have the same durability requirements as
     // native ink. Ignore only this daemon's own unpublished staging names.
     (uuid(head)
@@ -130,14 +125,12 @@ mod tests {
         ] {
             assert_eq!(check(file), Some(Change::Book(doc.into())));
         }
-        for suffix in ["tombstone", "cloudarchive", "thumbnails"] {
+        for suffix in ["tombstone", "cloudarchive"] {
             assert_eq!(check(format!("{doc}.{suffix}")), Some(Change::Directory));
         }
-        assert_eq!(
-            check(format!("{doc}.thumbnails/{page}.png")),
-            Some(Change::Directory)
-        );
         for file in [
+            format!("{doc}.thumbnails"),
+            format!("{doc}.thumbnails/{page}.png"),
             format!("{doc}/.weft-tmp-{page}.rm"),
             format!("{doc}/{page}/.weft-retire-test.png"),
             format!("invalid/{page}.rm"),

@@ -4,29 +4,9 @@ import { Marked } from 'marked'
 import matter from 'gray-matter'
 import { createHighlighter, type Highlighter } from 'shiki'
 
-const ORDER = ['index', 'library', 'editing', 'paired-sync', 'sync', 'self-hosting', 'self-hosting-operations', 'api', 'tools']
 const figures = import.meta.glob<string>('./content/figures/*.svg', { query: '?raw', import: 'default', eager: true })
-const raw = import.meta.glob('./content/*.md', { query: '?raw', import: 'default', eager: true }) as Record<
-    string,
-    string
->
-const bySlug: Record<string, string> = {}
-for (const [path, text] of Object.entries(raw)) {
-    const slug = path.split('/').pop()!.replace(/\.md$/, '')
-    bySlug[slug] = text
-}
-
-export const docSlugs = ORDER.filter((s) => s in bySlug)
-
-/** Sidebar nav: slug + title (from frontmatter) + url, in order. */
-export const docNav = docSlugs.map((slug) => {
-    const { data } = matter(bySlug[slug]!)
-    return {
-        slug,
-        title: (data.title as string) ?? slug,
-        url: slug === 'index' ? '/docs' : `/docs/${slug}`,
-    }
-})
+const docs = import.meta.glob<string>('./content/*.md', { query: '?raw', import: 'default', eager: true })
+export const docSlugs = Object.keys(docs).map(path => path.slice('./content/'.length, -3))
 
 // Terminal syntax colors with contrast against the light documentation surface.
 const weftTerminal = {
@@ -61,7 +41,7 @@ let hlPromise: Promise<Highlighter> | null = null
 function highlighter() {
     hlPromise ??= createHighlighter({
         themes: [weftTerminal],
-        langs: ['typescript', 'javascript', 'json', 'bash', 'http', 'python'],
+        langs: ['typescript', 'javascript', 'json', 'bash', 'http', 'python', 'rust'],
     })
     return hlPromise
 }
@@ -99,7 +79,7 @@ export interface RenderedDoc {
 }
 
 export async function renderDoc(slug: string): Promise<RenderedDoc | null> {
-    const src = bySlug[slug]
+    const src = docs[`./content/${slug}.md`]
     return src ? renderMarkdownDoc(slug, src) : null
 }
 
@@ -113,7 +93,7 @@ export async function renderMarkdownDoc(slug: string, src: string): Promise<Rend
         renderer: {
             image({ href }) {
                 // Only authored figures bundled at build time can become inline SVG.
-                const drawing = figures['./content/' + href.replace(/^\.\//, '')]
+                const drawing = figures['./content/' + href.replace(/^\.\.?\//, '')]
                 return drawing ? '<span class="wf-figure">' + drawing + '</span>' : false
             },
             code({ text, lang }: { text: string; lang?: string }) {

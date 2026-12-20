@@ -1,10 +1,12 @@
 // Only invoked by e2e/v3.ts against the test's isolated self-hosted relay.
 import { init, Library, MemoryStorage, Changes } from '../device/revisions/client'
 import { Vault, Kind, revise_pages } from '../device/target/revisions/weft_revisions.js'
+import { OfflineSession } from '../packages/sync-engine/src/offline-session'
 import { RefResolver } from '../packages/sync-engine/src/refs'
+import { itemRefKey } from '../packages/sync-engine/src/types'
 import { colorPagesPdf } from './pdf-fixture'
 
-const [action, origin, file] = process.argv.slice(2)
+const [action, origin, file, ...offsets] = process.argv.slice(2)
 if (!origin || !file || !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw Error('Expected a disposable local relay')
 const { sync, directory } = await Bun.file(file).json()
 if (sync.relay !== origin) throw Error('Fixture relay mismatch')
@@ -23,20 +25,23 @@ async function inventory(stream: string): Promise<{ generation: number; tag: str
     return response.json()
 }
 
-async function publishCover(id: string) {
-    const { library, book, keyFile } = await owner.open(id)
-    book.close()
-    const vault = Vault.from_hex(library, JSON.parse(keyFile).key)
+async function seedCover(name: string, photo = false) {
+    const id = await owner.createItem('notebook', name)
+    const { book, tip, library } = await owner.open(id)
     try {
-        const image = action === 'replace-cover' ? 'apps/web/static/icons/weft-192.png' : 'fixtures/test-photo.png'
-        const body = vault.seal(Kind.Cover, await Bun.file(image).bytes())
-        const [listing, item] = await Promise.all([inventory(root), inventory(library)])
-        const result = await fetch(endpoint(library) + '/cover', { method: 'PUT', body: new Uint8Array(body), redirect: 'error',
-            headers: { ...headers, 'x-weft-generation': String(item.generation), 'x-base-revision': item.tag,
-                'x-weft-directory': root + '/' + listing.tag } })
-        if (result.status !== 204) throw Error('Could not upload cover (' + result.status + ')')
+        const [page] = await book.pages(tip)
+        if (photo) {
+            const journal = await book.editorPage(page!)
+            const session = new OfflineSession(journal, () => {})
+            const assetUuid = crypto.randomUUID()
+            await session.insertJournalImage({ type: 'insert-image', assetUuid, filename: assetUuid + '.png',
+                vertices: [0, 0, 0, 0, 800, 0, 1, 0, 800, 600, 1, 1, 0, 600, 0, 1] },
+                await Bun.file('fixtures/test-photo.png').bytes())
+            await session.disposeAndDrainLocalWrites()
+            await book.syncEditor()
+        } else await book.updateText(tip, page!, 'Notebook ' + name + ' has typed text.')
         return library
-    } finally { vault.free() }
+    } finally { book.close() }
 }
 
 async function postStatus() {
@@ -76,24 +81,36 @@ async function seedSearch() {
     } finally { book.close() }
 }
 
-async function eraseLabel(suffix: boolean) {
+async function eraseLabel() {
     const { book, tip, library } = await owner.open(owner.list().find(i => i.kind === 'notebook')!.document)
     try {
         const [page] = await book.pages(tip)
         const { doc, overlay } = await book.page(tip, page!)
-        const label = overlay.shapes.find(s => s.kind === 'text' && s.state === 'live')
-        const glyphs = label?.rendered.filter(part => part.partKey.startsWith('glyph:'))
-        const items = suffix ? glyphs?.at(-1)?.items : glyphs?.[1]?.items.slice(0, 1)
-        if (!items?.length) throw Error('Expected a live label')
-        const before = doc.serialize(), refs = new RefResolver(doc)
-        for (const item of items) {
+        const label = overlay.shapes.find(s => s.state === 'live' && (s.kind === 'text' || s.kind === 'geo'))
+        const prefix = label?.kind === 'geo' ? 'label:glyph:' : 'glyph:'
+        const glyphs = action === 'pierce-label' ? ['1'] : offsets
+        const items = glyphs.map(offset => {
+            const strokes = label?.rendered.find(part => part.partKey === prefix + offset)?.items
+            if (!strokes?.length) throw Error('Missing label glyph at ' + offset)
+            return action === 'pierce-label' ? strokes.slice(0, 1) : strokes
+        })
+        if (!items.length) throw Error('Expected at least one glyph')
+        const key = page + '/ink'
+        const before = (await book.read(tip, key))!, refs = new RefResolver(doc)
+        for (const item of items.flat()) {
             const id = refs.toId(item)
             if (!id || !doc.tombstone(id)) throw Error('Missing native stroke')
         }
         // Write only the native page. The binding must follow the tablet erase.
         const changes = new Changes()
-        changes.put(page + '/ink', before, doc.serialize())
-        await book.publish(await book.stage(library, tip, changes))
+        changes.put(key, before, doc.serialize())
+        const revision = await book.stage(library, tip, changes)
+        await book.publish(revision)
+        // Compare the downloaded file with the materialized revision, which
+        // can renumber author slots while applying the native tombstones.
+        const digest = async (id: string) => Bun.SHA256.hash((await book.read(id, key))!, 'hex')
+        const erased = Object.fromEntries(glyphs.map((offset, i) => [offset, items[i]!.map(itemRefKey)]))
+        console.log(JSON.stringify({ before: await digest(tip), after: await digest(revision), erased }))
     } finally { book.close() }
 }
 
@@ -102,7 +119,7 @@ async function replacePaper() {
     if (!item) throw Error('Expected a PDF in this fixture')
     const { book } = await owner.open(item.document)
     try {
-        await book.main.commit(new Map([['pdf', new Uint8Array(colorPagesPdf(['0 1 0']))]]))
+        await book.main.commit(new Map([['pdf', new Uint8Array(colorPagesPdf([action === 'blank-paper' ? '1 1 1' : '0 1 0']))]]))
     } finally { book.close() }
 }
 
@@ -121,16 +138,15 @@ async function removeTag() {
 try {
     switch (action) {
         case 'covers':
-            for (const name of ['A', 'B', 'C', 'D']) await publishCover(await owner.createItem('notebook', name))
+            for (const name of ['A', 'B', 'C', 'D']) console.log(await seedCover(name))
             break
-        case 'one-cover': console.log(await publishCover(await owner.createItem('notebook', 'A'))); break
-        case 'redraw-cover':
-        case 'replace-cover': await publishCover(owner.list().find(i => i.kind === 'notebook')!.document); break
+        case 'photo': console.log(await seedCover('Photo', true)); break
+        case 'blank-paper':
         case 'replace-paper': await replacePaper(); break
         case 'status': await postStatus(); break
         case 'search': console.log(await seedSearch()); break
-        case 'erase-suffix': await eraseLabel(true); break
-        case 'pierce-label': await eraseLabel(false); break
+        case 'erase-glyphs':
+        case 'pierce-label': await eraseLabel(); break
         case 'untag': await removeTag(); break
         default: throw Error('Unknown tablet fixture')
     }

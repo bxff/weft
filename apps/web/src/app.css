@@ -326,32 +326,6 @@
     margin-inline: auto;
     padding: 1rem;
 }
-.wf-docs-header {
-    display: grid;
-    grid-auto-flow: column;
-    align-items: center;
-    justify-content: space-between;
-    height: 2.5rem;
-    gap: 2rem;
-    margin-bottom: 1rem;
-}
-.wf-docs-headnav {
-    display: grid;
-    grid-auto-flow: column;
-    align-items: center;
-    gap: 1rem;
-}
-.wf-docs-headnav a {
-    color: var(--gray-b);
-    text-decoration: none;
-}
-.wf-docs-headnav a:hover {
-    filter: brightness(0.9);
-}
-.wf-sep {
-    color: var(--gray-6);
-}
-
 .wf-docs-grid {
     display: grid;
     gap: 1rem;
@@ -361,18 +335,37 @@
     .wf-docs-grid {
         grid-template-columns: minmax(0, 1fr) var(--wf-content-width) minmax(0, 1fr);
     }
+    .wf-docs-sidebar,
+    .wf-docs-toc {
+        position: sticky;
+        top: 1rem;
+        align-self: start;
+        max-height: calc(100vh - 2rem);
+        overflow-y: auto;
+    }
 }
 
-.wf-docs-sidebar {
+.wf-docs-sidebar,
+.wf-docs-compact-links,
+.wf-docs-group,
+.wf-docs-toc {
     display: grid;
     align-content: start;
-    gap: 1rem; /* tangram: sidebar nav gap-1rem (tight line + airy gap) */
-    font-size: 1rem;
-    line-height: 1;
+    gap: 0.75rem;
+    font-size: 0.9375rem;
+    line-height: 1.4;
+}
+.wf-docs-sidebar,
+.wf-docs-compact-links { gap: 1.75rem; }
+.wf-docs-group h2,
+.wf-docs-toc h2 {
+    color: var(--gray-7);
+    font-size: 0.875rem;
+    font-weight: 600;
 }
 .wf-docs-compact-nav { display: none; }
 @media (width < 1152px) {
-    .wf-docs-shell { grid-template-rows: min-content min-content auto min-content; }
+    .wf-docs-shell:has(.wf-docs-compact-nav) { grid-template-rows: min-content min-content auto min-content; }
     .wf-docs-compact-nav { display: block; }
     .wf-docs-sidebar { display: none; }
 }
@@ -388,7 +381,12 @@
 }
 .wf-docs-nav-trigger::-webkit-details-marker { display: none; }
 .wf-docs-compact-nav[open] .wf-docs-nav-trigger svg { transform: rotate(180deg); }
-.wf-docs-compact-links { padding-block: 0.35rem 0.25rem; }
+.wf-docs-compact-links {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+    gap: 1rem;
+    padding-block: 0.75rem 0.25rem;
+}
+.wf-docs-compact-links .wf-docs-group { gap: 0.25rem; }
 .wf-docs-compact-links .wf-docs-navlink { padding-block: 0.35rem; }
 
 .wf-docs-navlink {
@@ -403,13 +401,7 @@
     color: var(--blue);
 }
 
-.wf-docs-toc {
-    display: grid;
-    align-content: start;
-    gap: 1rem; /* tangram: TOC gap-1rem */
-    font-size: 1rem;
-    line-height: 1;
-}
+.wf-docs-toclink.subtopic { padding-left: 0.875rem; }
 @media (width < 1152px) {
     .wf-docs-toc {
         display: none;
@@ -425,6 +417,7 @@
 
 .wf-docs-article {
     min-width: 0;
+    overflow-wrap: anywhere;
 }
 .wf-page-title {
     font-weight: 400;
@@ -433,21 +426,24 @@
     color: var(--gray-f);
     margin-bottom: 1rem;
 }
-.wf-docs-article h2 {
-    font-weight: 400;
-    font-size: 1rem;
-    line-height: 1;
-    color: var(--gray-f);
-    margin-top: 2rem;
-    margin-bottom: 1rem;
-}
+.wf-docs-article h2,
 .wf-docs-article h3 {
     font-weight: 400;
     font-size: 1rem;
     line-height: 1;
     color: var(--gray-f);
-    margin-top: 2rem;
-    margin-bottom: 1rem;
+    margin-block: 2rem 1rem;
+}
+.wf-article-body h2,
+.wf-article-body h3 {
+    font-weight: 500;
+    line-height: 1.35;
+}
+.wf-article-body h2 { font-size: 1.2rem; }
+.wf-article-body li + li { margin-top: 0.5rem; }
+.wf-docs-article .wf-article-body pre {
+    font-size: 0.875rem;
+    line-height: 1.55;
 }
 .wf-docs-article p,
 .wf-docs-article ul,
@@ -485,6 +481,30 @@
     color: var(--gray-f);
     font-weight: 400;
 }
+.wf-article-body table { font-size: 0.9375rem; }
+.wf-article-body th:first-child { width: 42%; }
+.wf-article-body td { vertical-align: top; }
+
+/* In narrow columns, pair each method with its description on the next line. */
+@media (max-width: 700px) {
+    .wf-article-body table,
+    .wf-article-body tbody,
+    .wf-article-body tr,
+    .wf-article-body td { display: block; }
+    .wf-article-body thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+    }
+    .wf-article-body tr {
+        border-top: 1px solid var(--gray-3);
+        padding-block: 0.75rem;
+    }
+    .wf-article-body td { border: none; padding: 0; }
+    .wf-article-body td + td { margin-top: 0.4rem; }
+}
 /* inline code: --gray-2 chip, text stays --gray-b */
 .wf-docs-article :not(pre) > code {
     overflow-wrap: anywhere;
@@ -509,56 +529,46 @@
     overflow-wrap: anywhere;
 }
 .wf-docs-article pre { margin-block: 1rem; }
-/* Inline line drawings share the article's type and paper. */
+/* The drawings share a 480-unit grid. Increase the type relative to the
+   drawing as the article narrows and keep the rules a constant weight. */
 .wf-docs-article .wf-figure {
     display: block;
-    max-width: 31rem;
-    margin: 1.65rem auto;
+    max-width: 32rem;
+    margin: 1.75rem auto;
     container-type: inline-size;
+    color: var(--gray-f);
 }
-.wf-figure svg { display: block; width: 100%; height: auto; }
-@container (max-width: 430px) {
-    .wf-figure svg { font-size: 17px; }
+.wf-figure svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    font-size: clamp(15px, 30px - 3.2cqi, 20px);
+    font-weight: 400;
 }
-@container (max-width: 350px) {
-    .wf-figure svg { font-size: 19px; }
-}
+.wf-figure :is(path, rect, circle) { vector-effect: non-scaling-stroke; }
+
+/* A still drawing is the final state, including before hydration. */
 @media (prefers-reduced-motion: no-preference) {
-    .wf-figure.in-view .wf-transfers { opacity: 1; }
-    .wf-transfers rect { --to: 88px, -86px; }
-    .wf-transfers .wf-web { --to: 0, -50px; }
-    .wf-transfers .wf-second { --to: -88px, -86px; }
-    .wf-figure.in-view .wf-up { animation: wf-transfer .64s .15s ease-in-out both; }
-    .wf-figure.in-view .wf-up.wf-web { animation-delay: .55s; }
-    .wf-figure.in-view .wf-down { animation: wf-transfer .64s 2.18s ease-in-out reverse both; }
-    .wf-figure.in-view .wf-next { animation-delay: 2.4s; }
-    @keyframes wf-transfer {
-        0% { opacity: 0; }
-        20%, 80% { opacity: 1; }
-        100% { opacity: 0; transform: translate(var(--to)); }
+    .wf-figure.in-view .wf-transfer {
+        --start: .1s;
+        animation: wf-arrive .16s var(--start) ease-out backwards;
+    }
+    .wf-figure.in-view .wf-download { --start: 1s; }
+    .wf-figure.in-view .wf-transfer path {
+        animation: wf-transfer .6s var(--start) ease-in-out backwards;
     }
     .wf-figure.in-view :is(.wf-send-tablet, .wf-send-browser, .wf-receive) {
-        transform-box: fill-box;
-        transform-origin: left center;
-        animation: wf-add-block .42s .55s ease-out backwards;
+        animation: wf-arrive .3s .65s ease-out backwards;
     }
-    .wf-figure.in-view .wf-send-browser { animation-delay: .96s; }
-    .wf-figure.in-view .wf-pack-start { animation: wf-pack-blocks .5s 1.7s ease-in-out backwards; }
-    .wf-figure.in-view .wf-receive { animation-delay: 2.65s; }
-    .wf-figure.in-view .wf-receive:last-child { animation-delay: 2.9s; }
-    .wf-figure.in-view .thin { animation: wf-thin 1.5s ease-out; }
-    @keyframes wf-add-block {
-        from { opacity: 0; transform: scaleX(.15); }
-        to { opacity: 1; transform: scaleX(1); }
+    .wf-figure.in-view .wf-receive { animation-delay: 1.55s; }
+    .wf-figure.in-view .wf-retire { animation: wf-retire 1.3s ease-in-out; }
+    @keyframes wf-transfer {
+        /* Use the path's own length for the dash while tracing the route. */
+        from, to { vector-effect: none; stroke-dasharray: 1; }
+        from { stroke-dashoffset: 1; }
     }
-    @keyframes wf-pack-blocks {
-        from { transform: scaleX(.85); }
-        to { transform: scaleX(1); }
-    }
-    @keyframes wf-thin {
-        0%, 25% { r: 3.6px; fill: #1858d3; }
-        100% { r: 1.25px; fill: #b6bfc7; }
-    }
+    @keyframes wf-arrive { from { opacity: 0; } }
+    @keyframes wf-retire { 0%, 20% { opacity: 1; } 100% { opacity: 0; } }
 }
 .wf-code { min-width: 0; }
 .wf-code code,
@@ -587,7 +597,7 @@
 }
 .wf-topnav { font-size: var(--wf-nav-font-size); }
 .wf-topnav :is(a, button) { white-space: nowrap; }
-.wf-topnav [aria-current="page"] { color: var(--gray-7); text-decoration: underline; text-underline-offset: 0.3em; }
+.wf-topnav [aria-current] { color: var(--gray-7); text-decoration: underline; text-underline-offset: 0.3em; }
 .wf-account-identity {
     min-width: 0;
     color: var(--gray-7);

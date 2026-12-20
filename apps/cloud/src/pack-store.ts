@@ -16,6 +16,8 @@ export async function initializePacks(sql: SQL) {
       revision bigint NOT NULL DEFAULT 0 CHECK(revision >= 0),
       bytes bigint NOT NULL DEFAULT 0 CHECK(bytes >= 0),
       tag bytea CHECK(octet_length(tag) = 32),
+      shared_snapshot boolean NOT NULL DEFAULT false,
+      CONSTRAINT pack_streams_snapshot CHECK (NOT shared_snapshot OR (shared AND revision <= 1)),
       PRIMARY KEY(user_id,stream),
       CHECK((shared AND share_generation IS NOT NULL AND share_generation > 0)
          OR (NOT shared AND NOT shared_closed AND share_generation IS NULL))
@@ -268,10 +270,10 @@ export async function authority(tx: SQL, ctx: PackContext, stream: string, gener
   if (write && ctx.via !== "share") {
     await tx`INSERT INTO pack_streams(user_id,stream) VALUES(${ctx.user},${stream}) ON CONFLICT DO NOTHING`;
   }
-  const [row] = await tx`SELECT shared,shared_closed,share_generation,revision FROM pack_streams
+  const [row] = await tx`SELECT shared,shared_closed,shared_snapshot,share_generation,revision FROM pack_streams
     WHERE user_id=${ctx.user} AND stream=${stream}`;
   if (ctx.via === "share" && (!row?.shared || row.shared_closed || Number(row.share_generation) !== generation) ||
-      write && row?.shared_closed) fail(403, "Access denied");
+      write && (row?.shared_closed || row?.shared_snapshot && Number(row.revision) > 0)) fail(403, "Access denied");
   return { generation: row?.shared ? Number(row.share_generation) : generation, revision: Number(row?.revision ?? 0) };
 }
 

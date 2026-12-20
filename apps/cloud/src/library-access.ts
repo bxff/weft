@@ -1,4 +1,5 @@
 import type { SQL } from "bun";
+import { BACKUP_SERIES, config } from "./account-purge";
 import { appendPack, containsSave, inventoryTags, isStream, type PackContext } from "./packs";
 import type { CloudStore } from "./store";
 
@@ -32,6 +33,30 @@ export function readEnvelope(envelope: unknown) {
   return parsed as [string, Record<string, string>];
 }
 
+const archiveEnabled = (generation: number) => generation === 0 && process.env.WEFT_LEGACY_IMPORT !== "0";
+
+// Only the unlocked owner can verify the original aliases inside signed
+// imports. Bind that deployment attestation to the current recovery series.
+// A missing stream or pending handoff still requires the ordinary reader.
+async function verifiedImport(tx: SQL, user: string, root: string) {
+  const receipt = process.env.WEFT_VERIFIED_IMPORT;
+  if (!hash(receipt)) return false;
+  const series = await config(tx, BACKUP_SERIES);
+  if (!series || receipt !== Bun.SHA256.hash(JSON.stringify(["weft/verified-import/1", series, user, root]), "hex"))
+    return false;
+  const [result] = await tx`SELECT
+    EXISTS(SELECT 1 FROM legacy_ciphertext WHERE user_id=${user} AND library=${root} AND branch=${root})
+    AND NOT EXISTS(SELECT 1 FROM legacy_activity WHERE user_id=${user} AND pending)
+    AND NOT EXISTS(
+      SELECT 1 FROM (SELECT DISTINCT library FROM legacy_ciphertext WHERE user_id=${user}) l
+      WHERE NOT EXISTS(SELECT 1 FROM pack_streams s
+        WHERE s.user_id=${user} AND s.stream=l.library AND NOT s.shared AND s.revision>0
+          AND EXISTS(SELECT 1 FROM pack_runs r WHERE r.user_id=s.user_id AND r.stream=s.stream
+            AND r.prior=0 AND r.generation=0))
+    ) AS complete`;
+  return result.complete;
+}
+
 export async function access(tx: SQL, user: string) {
   const [record] = await tx`SELECT root,tag,envelope FROM library_access WHERE user_id=${user}`;
   if (record && Bun.SHA256.hash(record.envelope, "hex") !== record.tag) throw Error("Invalid library access record");
@@ -44,7 +69,8 @@ export async function access(tx: SQL, user: string) {
   // that key would try to verify its new anchor against the pre-rotation log.
   return { ...record, ...(data.transferring && { transferring:true }),
     existing: !!record || data.active || data.import, generation: data.generation,
-    import: data.import && data.generation===0 && process.env.WEFT_LEGACY_IMPORT !== "0" };
+    import: data.import && archiveEnabled(data.generation) &&
+      !(record && !data.transferring && await verifiedImport(tx, user, record.root)) };
 }
 
 type Admit = (delta: number, scope: string, staging?: boolean) => Promise<void>;
@@ -145,8 +171,9 @@ export async function enroll(
     if (!rotate && previous.existing) throw conflict();
     await appendMarker(root,save);
   } else {
-    // A migrated owner can add a browser slot before conversion finishes.
-    const legacy = previous.import && current === 0 && previous.root === root &&
+    // The sealed profile can still name its original archive anchor when
+    // adding a browser slot after the verified conversion.
+    const legacy = archiveEnabled(current) && previous.root === root &&
       previous.envelope && readEnvelope(previous.envelope)[0] === box &&
       (await tx`SELECT 1 FROM legacy_ciphertext WHERE user_id=${user} AND library=${root}
         AND branch=${root} AND id=${anchor}`).length;

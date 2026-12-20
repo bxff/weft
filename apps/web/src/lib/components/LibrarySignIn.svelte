@@ -5,12 +5,13 @@
     import CreemBilling from './CreemBilling.svelte'
     import { clerkEnabled, guardedAccountEmail } from '$lib/auth'
     import { place, selfHostSignIn } from '$lib/library-link'
-    import { openWithDeadline } from '$lib/open-deadline'
+    import { openLibraryWithDeadline, type ReplayProgress } from '$lib/open-deadline'
     import type { Access } from '$lib/keys'
     import LibraryPassword from './LibraryPassword.svelte'
     import RecoveryCode from './RecoveryCode.svelte'
     import RotationProgress from './RotationProgress.svelte'
     import { LibraryAccess, newCode, codeKey, newPassword, passkey, supportsPasskeys } from '$lib/library-access'
+    import type { ImportProgress } from '../../../../../device/revisions/convert'
     import type { openBrowser, Library, TransferProgress } from '../../../../../device/revisions/client'
 
     type Opened = Awaited<ReturnType<typeof openBrowser>>
@@ -38,10 +39,25 @@
     let enter = $state<'recovery' | 'link'>()
 
     let progress = $state.raw<TransferProgress>()
-    let conversion = $state.raw<{ checked: number; total: number; phase: 'checking' | 'sending' | 'complete' }>()
+    let conversion = $state.raw<ImportProgress>()
     let completed = $state.raw<Library>()
     let checking = $state(false)
     let statusUnknown = $state(false)
+
+    function recoveryError(cause: unknown) {
+        if (cause instanceof Error && (cause.name === 'PreviousEdits' || cause.name === 'ImportFailure')) return cause.message
+        if (!conversion) return
+        const { name, status, capacity } = cause as { name?: string; status?: number; capacity?: boolean }
+        if (name === 'QuotaExceededError') return 'This browser ran out of space. Free up disk space and resume the import.'
+        if (name === 'TimeoutError') return 'The import stopped making progress. Keep this browser’s site data and try again.'
+        if (status === 426) return syncUpdate
+        if (status === 401 || status === 403) return 'Sign in again to continue with this account.'
+        if (status === 423) return 'Sync the missing notebooks on your tablet and resume the import.'
+        if (capacity) return 'This Weft server is at capacity. Resume the import later.'
+        if (status === 507) return 'Your library is out of storage. Free up space in Weft and resume the import.'
+        if (status === 409 || status === 412) return 'Your library changed during import. Resume to check the latest version.'
+        return 'Keep this browser’s site data. Check your connection and resume the import.'
+    }
 
     async function report(next: TransferProgress) {
         await account!.saveProgress(next)
@@ -79,12 +95,13 @@
         const stop = new AbortController()
         const lifetime = AbortSignal.any([journal, stop.signal])
         const signal = AbortSignal.any([access.signal, lifetime])
-        const load = async (keepAlive: () => void) => {
+        const load = async (keepAlive: () => void, replayProgress: ReplayProgress) => {
             const { openBrowser } = await client()
             signal.throwIfAborted()
             const { generation, convert } = account!
+            conversion = convert ? { phase: 'checking', checked: 0, total: 0 } : undefined
             const open = (source: typeof mode) => openBrowser(file, scope.relay, token, lifetime, scope.key, source,
-                undefined, { generation, convert, progress: next => {
+                undefined, { generation, convert, replayProgress, progress: next => {
                     if (signal.aborted || !access.current()) return
                     if (conversion?.phase !== next.phase || conversion.checked < next.checked) keepAlive()
                     conversion = next
@@ -115,7 +132,7 @@
                 throw cause
             }
         }
-        return openWithDeadline(stop, signal, load)
+        return openLibraryWithDeadline(stop, signal, load)
     }
 
     // Svelte teardown can see the previous reactive value of imported
@@ -149,16 +166,14 @@
                 return selfHostSignIn(settings)
             statusUnknown = stage === 'account'
             const { name, status } = cause as { name?: string; status?: number }
-            error = name === 'PreviousEdits' ? (cause as Error).message
-                : name === 'QuotaExceededError' ? 'This browser ran out of space. Free up disk space and try again.'
+            error = recoveryError(cause) ?? (name === 'QuotaExceededError' ? 'This browser ran out of space. Free up disk space and try again.'
                 : status === 426 ? syncUpdate
                 : status === 401 || status === 403 ? 'Sign in again to continue with this account.'
                 : statusUnknown ? 'Couldn’t check your sign-in settings. Check your connection and try again.'
                 : stage === 'browser' ? 'Couldn’t read the saved key in this browser. Keep your site data and try again.'
-                : conversion ? 'Import paused. Keep your browser data and reconnect to resume.'
                 : checking ? 'Your key has changed. Resume to finish verifying your notebooks.'
-                : 'Couldn’t verify the library directory. Try again without clearing your browser data.'
-            if (status && status !== 426) error += ' (HTTP ' + status + ')'
+                : 'Couldn’t verify the library directory. Try again without clearing your browser data.')
+            if (status && status !== 426 && !conversion) error += ' (HTTP ' + status + ')'
         } finally { busy = false }
     }
 
@@ -203,8 +218,9 @@
             show(opened)
         } catch (cause) {
             if (opened && !('book' in opened)) opened.close()
-            if (cause instanceof Error && cause.name === 'PreviousEdits') {
-                error = cause.message
+            const recovery = recoveryError(cause)
+            if (recovery) {
+                error = recovery
                 checking = false
                 return
             }
@@ -242,12 +258,11 @@
             const key = method === 'passkey' ? (await passkey(access, undefined, account.credential)).key : value
             await reopen(await account.connect(method, key))
         } catch (cause) {
-            error = cause instanceof Error && cause.name === 'PreviousEdits' ? cause.message
-                : (cause as { status?: number })?.status === 426 ? syncUpdate
+            error = recoveryError(cause) ?? ((cause as { status?: number })?.status === 426 ? syncUpdate
                 : account?.recognized ? 'Couldn’t open your library. Check your connection and try again.'
                 : method === 'passkey' ? 'Couldn’t use that passkey. Try again or use a code.'
                 : method === 'password' ? 'Couldn’t open your library. Check your Weft password and try again.'
-                : 'Couldn’t open your library. Check the code and try again.'
+                : 'Couldn’t open your library. Check the code and try again.')
         } finally { busy = false }
     }
 
@@ -271,10 +286,9 @@
             }
             else opened.close()
         } catch (cause) {
-            error = cause instanceof Error && cause.name === 'PreviousEdits' ? cause.message
-                : (cause as { status?: number })?.status === 426 ? syncUpdate
+            error = recoveryError(cause) ?? ((cause as { status?: number })?.status === 426 ? syncUpdate
                 : (cause as { status?: number }).status === 423 ? 'Sync the missing notebooks on your tablet and try again.'
-                : 'Couldn’t verify this key with the current account.'
+                : 'Couldn’t verify this key with the current account.')
         }
         finally { busy = false }
     }
@@ -292,10 +306,11 @@
     {:else if statusUnknown && !busy}
         <button class="wf-link" onclick={() => resume(recovering)}>Try again</button>
     {:else if conversion && (busy || account?.recognized && !recovering)}
-        <h2 class="mb-2 text-lg font-semibold">{conversion.phase === 'checking' ? 'Checking your saved notes'
+        <h2 class="mb-2 font-sans text-base font-normal">{!busy ? 'Import paused'
+            : conversion.phase === 'checking' ? 'Checking your saved notes'
             : conversion.phase === 'sending' ? 'Importing your encrypted notes' : 'Opening your library'}</h2>
         {#if conversion.total > 0}
-            <p role="status">{conversion.checked} of {conversion.total}</p>
+            <p class="font-sans font-normal" role="status">{conversion.checked} of {conversion.total} {conversion.total === 1 ? 'notebook' : 'notebooks'} verified</p>
             <progress class="my-3 block h-1.5 w-full accent-[var(--blue)]" aria-label="Import progress"
                 max={conversion.total} value={conversion.checked}></progress>
         {/if}
