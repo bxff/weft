@@ -24,10 +24,23 @@ fn block<'a>(data: &mut &'a [u8]) -> Option<(u8, u8, &'a [u8])> {
 }
 
 pub fn framed(page: &[u8]) -> bool {
+    framed_for(page, None)
+}
+
+/// Capture needs only complete frames. Installation must also respect
+/// the destination reader's minimum versions, including the prelude.
+pub fn framed_for(page: &[u8], reader: Option<crate::codec::Reader>) -> bool {
     let Some(mut data) = page.strip_prefix(HEADER) else {
         return false;
     };
-    while read_frame(&mut data).is_some() {
+    let mut leading = true;
+    while let Some(frame) = read_frame(&mut data) {
+        if let Some(reader) = reader {
+            if !reader.accepts_header(frame.header, leading) {
+                return false;
+            }
+            leading &= crate::codec::prelude_frame(frame.header[3], frame.header[1]);
+        }
         if data.is_empty() {
             return true;
         }

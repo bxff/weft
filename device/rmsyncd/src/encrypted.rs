@@ -246,6 +246,9 @@ type Files = BTreeMap<String, (PathBuf, FileStamp)>;
 // Never include a path, a notebook identifier, an untrusted error, or an
 // encrypted frame in diagnostics. Only an exact, known error gets a label.
 fn pending_reason(error: &io::Error) -> &'static str {
+    if error.kind() == io::ErrorKind::Unsupported && error.to_string() == delivery::READER_UPDATE {
+        return " (tablet software update required)";
+    }
     if error.kind() != io::ErrorKind::Other {
         return "";
     }

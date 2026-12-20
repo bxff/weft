@@ -75,6 +75,15 @@ fn all_body_tags_follow_the_native_gate_and_failure_is_atomic() {
                 let start = input.len();
                 input.extend([2, 0, 0, 0, 3, min, current, kind, 1, 2, 3, 4, 5]);
                 let expected = CURRENT.supports(kind, min);
+                // The capture path only needs framing. Installation must
+                // agree with the appropriate reader on every body tag.
+                assert!(weft_revisions::ink::framed(&input));
+                for reader in [BEFORE, CURRENT] {
+                    assert_eq!(
+                        weft_revisions::ink::framed_for(&input, Some(reader)),
+                        reader.supports(kind, min),
+                    );
+                }
                 decisions.update([u8::from(expected)]);
                 assert_eq!(
                     decode_page(&input, CURRENT, true, &mut output).is_ok(),

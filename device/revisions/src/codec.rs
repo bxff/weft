@@ -54,6 +54,10 @@ impl Reader {
         };
         minimum <= supported
     }
+
+    pub(crate) fn accepts_header(self, [_, min, current, kind]: [u8; 4], leading: bool) -> bool {
+        min <= current && (self.supports(kind, min) || (leading && kind == 0 && min == 1))
+    }
 }
 
 /// Author tables and unfamiliar optional metadata can precede the leading
@@ -95,8 +99,7 @@ pub fn read_frame<'a>(data: &mut &'a [u8]) -> Option<Block<'a>> {
 pub fn read_block<'a>(data: &mut &'a [u8]) -> Option<Block<'a>> {
     let mut rest = *data;
     let block = read_frame(&mut rest)?;
-    let [_, min, current, kind] = block.header;
-    if min > current || !(Reader::PaperPro329.supports(kind, min) || (kind == 0 && min == 1)) {
+    if !Reader::PaperPro329.accepts_header(block.header, true) {
         return None;
     }
     *data = rest;

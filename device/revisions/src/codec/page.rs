@@ -124,8 +124,7 @@ pub fn decode_page(input: &[u8], reader: Reader, strict: bool, result: &mut Fiel
         };
         let [_, min, current, kind] = block.header;
         let migration = prelude && kind == 0;
-        prelude &= super::prelude_frame(kind, min);
-        if min > current || !(reader.supports(kind, min) || (migration && min == 1)) {
+        if !reader.accepts_header(block.header, prelude) {
             result.clear();
             return Err(match kind {
                 14 => "unsupported native image registry version",
@@ -133,6 +132,7 @@ pub fn decode_page(input: &[u8], reader: Reader, strict: bool, result: &mut Fiel
                 _ => UNSUPPORTED,
             });
         }
+        prelude &= super::prelude_frame(kind, min);
         result
             .numbers
             .extend([kind as f64, min as f64, current as f64]);
