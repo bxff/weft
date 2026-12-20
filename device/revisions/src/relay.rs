@@ -1274,6 +1274,18 @@ mod retirement {
         let mut old = Journal::open(dir.path(), vault.clone())?;
         let mut fresh = Journal::open(cache.path(), vault.clone())?;
         let inventory = old.inventory();
+        // A v1 recovery key may have no pin. A restart after the first
+        // receipt must still fetch the remainder of the archive.
+        let partial = tempfile::tempdir()?;
+        let mut first = Journal::open(partial.path(), vault.clone())?;
+        let (row, blobs) = old.package(old.initial().unwrap())?;
+        first.receive(&row, &blobs)?;
+        first.confirm(&first.inventory())?;
+        drop(first);
+        let mut reopened = Journal::open(partial.path(), vault.clone())?;
+        assert!(reopened.fully_confirmed());
+        assert!(reopened.check_import(None, false)?);
+
         let mut prefix = None;
         for id in old.ids() {
             let (save, objects) = old.package(id)?;

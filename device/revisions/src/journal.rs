@@ -1051,7 +1051,15 @@ impl Journal {
     pub(crate) fn check_import(&mut self, pin: Option<&str>, retired: bool) -> io::Result<bool> {
         let needed = self.archive_pending()
             || !self.state.migrated
-                && pin.map_or(self.rows.is_empty(), |id| !self.rows.contains_key(id));
+                && match pin {
+                    Some(id) => !self.rows.contains_key(id),
+                    // An unpinned recovery key can see an imported document
+                    // header while a previous transfer still lacks its tail.
+                    None => {
+                        self.rows.is_empty()
+                            || !retired && self.ids().any(|id| self.log.legacy_pin(id).is_some())
+                    }
+                };
         if !needed || !retired {
             return Ok(needed);
         }
