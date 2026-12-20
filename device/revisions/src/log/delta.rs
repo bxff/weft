@@ -1,6 +1,10 @@
 use super::*;
 use wire::Chunks;
 
+mod pending;
+pub(super) use pending::ArchiveCut;
+use pending::PenPatch;
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum File {
     Inline(#[serde(with = "serde_bytes")] Vec<u8>),
@@ -57,6 +61,12 @@ pub(super) enum Change {
     Converted([u8; 32], ink::NativeChange),
     Fields(fields::Updates),
     Shapes(shapes::Update),
+    // Append only. Keep the original wire tags and accepted imports intact.
+    Pending(PenPatch),
+    // A legacy writer exceeded the native record budget by copying a
+    // restored layer at every append. The exact old state, prefix length
+    // and authenticated complete assignment form one indivisible change.
+    ArchiveAppend([u8; 32], u32, ink::NativeChange),
 }
 impl Change {
     pub fn present(&self) -> bool {
@@ -92,6 +102,17 @@ impl Change {
                     Some(Sha256::digest(before.ok_or(INVALID)?).into()),
                     File::Inline(next),
                 )));
+            }
+            if matches!(held, Some(HeldInk::Replacement)) {
+                let old = before.ok_or(INVALID)?;
+                if ink::pending_successor(old, &next) {
+                    return Ok(Some(Self::Pending(PenPatch::capture(old, &next)?)));
+                }
+                // Rejoin native editing only with a complete materializable
+                // page that supersedes this exact pending selection.
+                let full = ink::native_changes(None, &next).ok_or(INVALID)?;
+                ink::apply_borrowed(None, &[&full]).ok_or(INVALID)?;
+                return Ok(Some(Self::Converted(Sha256::digest(old).into(), full)));
             }
             let observe = if held.is_some() {
                 ink::snapshot_changes
@@ -156,9 +177,16 @@ impl Change {
             {
                 return Err(INVALID)
             }
-            Self::Opaque(..) | Self::Native(_) | Self::Converted(..) if !name.ends_with("/ink") => {
+            Self::Opaque(..)
+            | Self::Native(_)
+            | Self::Converted(..)
+            | Self::Pending(_)
+            | Self::ArchiveAppend(..)
+                if !name.ends_with("/ink") =>
+            {
                 return Err(INVALID)
             }
+            Self::Pending(patch) => patch.validate()?,
             Self::Fields(f) => {
                 if !matches!(name, "directory" | "metadata" | "content") {
                     return Err(INVALID);
@@ -237,25 +265,73 @@ pub(super) fn fold(
     have: Option<&[Have]>,
     archive: Option<(&[u8], &mut bool)>,
 ) -> R<Cached> {
+    fold_selected(log, name, path, have, archive, None)
+}
+
+// Replay the exact visible imports observed by the binding's owner.
+// Run the normal native checks through every format transition, but
+// never use a projected browser erasure as evidence of native history.
+pub(super) fn binding_page(
+    log: &Log,
+    name: &str,
+    path: &Path,
+    have: Option<&[Have]>,
+    observed: &dyn Fn(&Rank) -> bool,
+) -> Option<ink::NativeCheckpoint> {
+    if log.base(name).is_some() {
+        return None;
+    }
+    let Cached::Page(page) = fold_selected(log, name, path, have, None, Some(observed)).ok()?
+    else {
+        return None;
+    };
+    (!page.selected_conversion()).then_some(page)
+}
+
+// Checkpoint expansion and replay must agree on which archive append
+// still applies after a removal or a change in the selected paper.
+pub(super) fn page_boundaries<'a>(
+    rows: impl DoubleEndedIterator<Item = (&'a Rank, &'a Located)>,
+) -> (Option<&'a Rank>, Option<&'a Rank>) {
+    let mut restart = None;
+    for (at, row) in rows.rev() {
+        match row.data {
+            Change::Remove => return (Some(at), restart),
+            Change::ArchiveAppend(..) if restart.is_none() => restart = Some(at),
+            _ => (),
+        }
+    }
+    (None, restart)
+}
+
+fn fold_selected(
+    log: &Log,
+    name: &str,
+    path: &Path,
+    have: Option<&[Have]>,
+    archive: Option<(&[u8], &mut bool)>,
+    binding: Option<&dyn Fn(&Rank) -> bool>,
+) -> R<Cached> {
     let source = have;
-    let paper = paper::page_key(name)
+    // The binding caller has already selected the page's paper domain.
+    let paper = (binding.is_none() && paper::page_key(name))
         .then(|| log.paper_scope(have))
         .transpose()?;
     if paper.as_ref().is_some_and(|p| p.expand.contains(name)) {
         return Err(HISTORY);
     }
     let have = paper.as_ref().and_then(|p| p.for_key(name)).or(have);
-    let last = path.iter().rev().find(|(_, v)| v.visible(have));
+    let visible = || {
+        path.iter()
+            .filter(|(at, v)| v.visible(have) && binding.is_none_or(|seen| seen(at)))
+    };
+    let last = visible().next_back();
     let Some((at, last)) = last else {
         return Ok(log.base(name).cloned().unwrap_or(Cached::Absent));
     };
     let prefix = log.prefix.as_ref();
     let prior = prefix.and_then(|p| p.last.get(name));
-    let visible = || path.iter().filter(|(_, v)| v.visible(have));
-    let last_drop = visible()
-        .rev()
-        .find(|(_, v)| matches!(v.data, Change::Remove))
-        .map(|(at, _)| at);
+    let (last_drop, restart) = page_boundaries(visible());
     let active = || visible().filter(|(r, _)| last_drop.is_none_or(|e| *r > e));
     if name.ends_with("/ink") {
         if let (Some(r), Some(bound)) = (last_drop, prior) {
@@ -309,18 +385,27 @@ pub(super) fn fold(
             Cached::File(File::Inline(bytes))
         }
         Change::Shapes(_) => {
-            let projection = shapes::fold(log, name, path, have, source)?;
+            let mut projection = shapes::fold(log, name, path, have, source)?;
             if !projection.claims.is_empty() {
                 let id = name.strip_suffix("/overlay").ok_or(INVALID)?;
+                let ink = format!("{id}/ink");
                 let page = log
-                    .view(&format!("{id}/ink"), source)?
+                    .view(&ink, source)?
                     .bytes(log, |_| Err(UNREADABLE))?
                     .ok_or(UNREADABLE)?;
-                projection.check(&page)?;
+                if let Err(error) = projection.check(&page) {
+                    projection.bytes = projection
+                        .archived_erases(log, path, &ink, have, &page)
+                        .ok_or(error)?;
+                }
             }
             Cached::File(File::Inline(projection.bytes))
         }
-        Change::Native(_) | Change::Opaque(..) | Change::Converted(..) => {
+        Change::Native(_)
+        | Change::Opaque(..)
+        | Change::Converted(..)
+        | Change::Pending(_)
+        | Change::ArchiveAppend(..) => {
             let mut initial = None;
             let mut opaque = None;
             if last_drop.is_none_or(|r| prior.is_some_and(|p| r < p)) {
@@ -331,6 +416,8 @@ pub(super) fn fold(
                 }
             }
             let mut conversion = None;
+            let mut pending = None;
+            let mut previous_patch = None;
             let mut edits = vec![];
             let mut state = None;
             // A sole, authenticated split enrollment stays opaque. Only
@@ -348,7 +435,146 @@ pub(super) fn fold(
                 }
                 first.split_original()
             };
-            for (_, v) in active() {
+            // A late edit can sort after a reset without having observed it.
+            // Check the selected suffix even when reusing an archive cut.
+            if let Some(reset) = restart {
+                if active()
+                    .rev()
+                    .take_while(|(at, _)| *at > reset)
+                    .any(|(_, v)| {
+                        v.publications.iter().any(|at| {
+                            at.stream == reset.stream
+                                && !log.timeline.get(at).is_some_and(|r| reset.in_set(&r.seen))
+                        })
+                    })
+                {
+                    return Err(UNREADABLE);
+                }
+            }
+            // Only the archive importer can reuse a replacement boundary.
+            // A conversion starts a fresh native run. Keep its exact signed
+            // input, never a projection of the older native contributions.
+            let anchor = if archive.is_some() && log.prefix.is_none() && log.fork.is_none() {
+                active().rev().find_map(|(rank, v)| {
+                    matches!(
+                        v.data,
+                        Change::Opaque(..)
+                            | Change::Pending(..)
+                            | Change::Converted(..)
+                            | Change::ArchiveAppend(..)
+                    )
+                    .then_some(rank)
+                })
+            } else {
+                None
+            };
+            let mut cut = anchor.map(|_| log.archive_cut.borrow_mut());
+            let mut skip = 0;
+            if let Some(existing) = cut.as_deref().and_then(Option::as_ref) {
+                if existing.matches(name, active()) {
+                    skip = existing.rows.len();
+                    let through = existing.rows.last().ok_or(UNREADABLE)?;
+                    match &path.get(through).ok_or(UNREADABLE)?.data {
+                        Change::Pending(patch) => {
+                            previous_patch = Some(patch);
+                            let bytes = existing.pending.as_ref().ok_or(UNREADABLE)?;
+                            pending = Some(Sha256::new().chain_update(bytes));
+                            opaque = Some(File::Inline(bytes.clone()));
+                        }
+                        Change::Opaque(_, f) => opaque = Some(f.clone()),
+                        Change::ArchiveAppend(_, _, edit) => edits.push(edit),
+                        Change::Converted(old, edit) => {
+                            conversion = Some((old, edit.original().ok_or(UNREADABLE)?));
+                            edits.push(edit);
+                        }
+                        _ => return Err(UNREADABLE),
+                    }
+                }
+            }
+            let mut remember = |rank: &Rank, bytes: Option<&[u8]>| {
+                if let Some(slot) = cut.as_deref_mut().filter(|_| Some(rank) == anchor) {
+                    ArchiveCut::record(slot, name, active(), skip, rank, bytes);
+                }
+            };
+            for (rank, v) in active().skip(skip) {
+                let prior_patch = previous_patch.take();
+                if let Change::ArchiveAppend(expected, prefix, full) = &v.data {
+                    let seen = v.imported.as_deref().ok_or(UNREADABLE)?;
+                    if opaque.is_some()
+                        || initial.is_some()
+                        || active().take_while(|(r, _)| *r < rank).any(|(r, prior)| {
+                            r.stream != rank.stream || prior.imported.is_none() || !r.in_set(seen)
+                        })
+                    {
+                        return Err(UNREADABLE);
+                    }
+                    let before = ink::apply_borrowed(None, &edits).ok_or(UNREADABLE)?;
+                    if before.normalized_hash() != *expected
+                        || ink::archive_append(
+                            &before,
+                            full.original().ok_or(UNREADABLE)?,
+                            *prefix as usize,
+                        )
+                        .as_ref()
+                            != Some(full)
+                    {
+                        return Err(UNREADABLE);
+                    }
+                    conversion = None;
+                    edits.clear();
+                    edits.push(full);
+                    remember(rank, None);
+                    continue;
+                }
+                if let Change::Pending(patch) = &v.data {
+                    if pending.is_none() {
+                        // Match the exact signed conversion, or a fully
+                        // materialized page that acquired another missing
+                        // pen list after its previous one was repaired.
+                        if opaque.is_some() {
+                            return Err(UNREADABLE);
+                        }
+                        let raw = if let Some(page) = ink::apply_borrowed(initial, &edits) {
+                            if binding.is_some() && page.selected_conversion() {
+                                return Err(UNREADABLE);
+                            }
+                            let original = if initial.is_none() && edits.len() == 1 {
+                                edits[0].original()
+                            } else {
+                                None
+                            };
+                            original.unwrap_or(page.page()).to_vec()
+                        } else {
+                            if initial.is_some() || conversion.is_none() || edits.len() != 1 {
+                                return Err(UNREADABLE);
+                            }
+                            let raw =
+                                ink::NativeChange::held_original(&edits, Some(patch.before), true)
+                                    .ok_or(UNREADABLE)?;
+                            if !ink::held_replacement(&raw) {
+                                return Err(UNREADABLE);
+                            }
+                            raw
+                        };
+                        initial = None;
+                        edits.clear();
+                        conversion = None;
+                        pending = Some(Sha256::new().chain_update(&raw));
+                        opaque = Some(File::Inline(raw));
+                    }
+                    let Some(File::Inline(raw)) = opaque.as_mut() else {
+                        return Err(UNREADABLE);
+                    };
+                    patch.apply(
+                        raw,
+                        pending.as_mut().ok_or(UNREADABLE)?,
+                        &v.checked_pen,
+                        prior_patch,
+                    )?;
+                    previous_patch = Some(patch);
+                    remember(rank, Some(raw));
+                    continue;
+                }
                 if edits.len() == 1 && matches!(v.data, Change::Opaque(Some(_), _)) {
                     if let Some(raw) = split_original() {
                         opaque = Some(File::Inline(raw.to_vec()));
@@ -360,7 +586,11 @@ pub(super) fn fold(
                 if initial.is_none() && opaque.is_none() {
                     if let Change::Converted(digest, _) | Change::Opaque(Some(digest), _) = &v.data
                     {
-                        if let Some(raw) = ink::NativeChange::held_original(&edits, Some(*digest)) {
+                        if let Some(raw) = ink::NativeChange::held_original(
+                            &edits,
+                            Some(*digest),
+                            conversion.is_some(),
+                        ) {
                             if ink::apply_borrowed(None, &edits).is_none() {
                                 opaque = Some(File::Inline(raw));
                                 edits.clear();
@@ -378,8 +608,14 @@ pub(super) fn fold(
                         if !opaque.as_ref().is_some_and(|f| f.digest() == *old) {
                             return Err(UNREADABLE);
                         }
+                        pending = None;
                         opaque = None;
                         conversion = Some((old, original));
+                        // Only an actual accepted conversion ends the old
+                        // run. An ignored duplicate may follow other edits.
+                        if initial.is_none() && edits.is_empty() {
+                            remember(rank, None);
+                        }
                         edits.push(edit);
                     }
                     Change::Opaque(prior, f) => {
@@ -391,6 +627,9 @@ pub(super) fn fold(
                         }
                         let installed = if !edits.is_empty() || initial.is_some() {
                             let n = ink::apply_borrowed(initial, &edits).ok_or(UNREADABLE)?;
+                            if binding.is_some() && n.selected_conversion() {
+                                return Err(UNREADABLE);
+                            }
                             let raw = if initial.is_none() && edits.len() == 1 {
                                 edits[0].original()
                             } else {
@@ -406,13 +645,33 @@ pub(super) fn fold(
                         if installed != *prior {
                             return Err(UNREADABLE);
                         }
+                        pending = None;
                         conversion = None;
                         opaque = Some(f.clone());
+                        remember(rank, None);
                     }
                     _ => return Err(UNREADABLE),
                 }
             }
             if let Some(f) = opaque {
+                // A checked chain can end with a retired pen sharing its ID
+                // with a declared layer. Keep original bytes and exact splices.
+                // Archive conversion and binding proofs still see the old hold.
+                if archive.is_none() && binding.is_none() {
+                    if let (Change::Pending(patch), File::Inline(bytes)) = (&last.data, &f) {
+                        if ink::recovered_pen(bytes).is_some() {
+                            // PenPatch::apply already verified these exact bytes.
+                            // A pre-existing checkpoint commits to the raw digest.
+                            return Ok(Cached::Original(bytes.clone(), patch.after));
+                        }
+                    }
+                }
+                if let (Some(hash), Some((raw, recovered))) = (pending, archive) {
+                    if Sha256::digest(raw) != hash.finalize() {
+                        return Err(UNREADABLE);
+                    }
+                    *recovered = true;
+                }
                 return Ok(Cached::Opaque(f));
             }
             let Some(page) = ink::apply_borrowed(initial, &edits) else {
@@ -421,7 +680,9 @@ pub(super) fn fold(
                         return Ok(Cached::Opaque(File::Inline(raw.to_vec())));
                     }
                     let expected = archive.as_ref().map(|(raw, _)| Sha256::digest(raw).into());
-                    if let Some(raw) = ink::NativeChange::held_original(&edits, expected) {
+                    if let Some(raw) =
+                        ink::NativeChange::held_original(&edits, expected, conversion.is_some())
+                    {
                         if let Some((_, recovered)) = archive {
                             *recovered = true;
                         }
@@ -430,6 +691,9 @@ pub(super) fn fold(
                 }
                 return Err(UNREADABLE);
             };
+            if binding.is_some() {
+                return Ok(Cached::Page(page));
+            }
             if let Some(id) = name.strip_suffix("/ink") {
                 let overlay = format!("{id}/overlay");
                 if let Some(overlays) = log.paths.get(&overlay) {
@@ -447,4 +711,256 @@ pub(super) fn fold(
             Cached::Page(state.unwrap_or(page))
         }
     })
+}
+
+#[test]
+fn archive_append_requires_the_signed_import_and_its_page_lifetime() -> R<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    const INK: &str = "10000000-1111-4111-8111-111111111111/ink";
+    let fixture: BTreeMap<String, Vec<String>> =
+        serde_json::from_str(include_str!("../../tests/fixtures/restore-v2.json")).unwrap();
+    let vault = Vault::new(&[1; 16], &[2; 32])?;
+    let packet = STANDARD.decode(&fixture["siblings"][0]).unwrap();
+    let pin = Vault::id(&packet);
+    let mut importer = crate::legacy::Importer::new(vault.clone());
+    importer.ingest(&pin, &packet, false)?;
+    let mut saves = vec![];
+    importer.finish(0, |p| {
+        saves.push(p);
+        Ok(())
+    })?;
+    let prior = saves.pop().ok_or(INVALID)?;
+    let branch = prior.save.legacy_origin(&vault, &prior.objects)?;
+    let seed = crate::legacy::writer_seed(&vault, &prior.save, &prior.objects)?;
+    let mut main = Log::new(vault);
+    main.receive(&prior.save, &prior.objects)?;
+    let old = main.read(&pin, INK, |_| Err(MISSING))?.ok_or(INVALID)?;
+    let mut draft = Log::new(Vault::new(&[3; 16], &[4; 32])?);
+    let fork = draft.prepare(
+        WriteContext::new(&[5; 32], 1, (0, 0), 1, 0),
+        "branch",
+        main.fork(&pin)?,
+    )?;
+    draft.receive(&fork.save, &fork.objects)?;
+    draft.link(&main)?;
+    let earlier = draft.clone();
+    let mut remove = Batch::default();
+    remove.put(INK.into(), Some(old.clone()), None)?;
+    let late = draft.prepare(
+        WriteContext::new(&[5; 32], 2, fork.clock, 3, 0),
+        "edit",
+        remove,
+    )?;
+    draft.receive(&late.save, &late.objects)?;
+
+    // A browser may already have combined two imported ink assignments
+    // before the next migration reaches the archive append.
+    let mut again = Batch::default();
+    again.import(&"b".repeat(64), branch, [7; 32])?;
+    again.import_ink(INK.into(), ink::native_changes(None, &old).ok_or(INVALID)?)?;
+    let second = main.prepare(
+        WriteContext::new(&seed, 2, prior.clock, 2, 0),
+        "import",
+        again,
+    )?;
+    main.receive(&second.save, &second.objects)?;
+    let prior_pin = &second.save.commitment;
+    let (summary, objects) = main.checkpoint(&[7; 32], 0)?;
+    let mut reduced = Log::new(main.vault().clone());
+    reduced.resume(&summary.id, &objects)?;
+    assert!(reduced.base(INK).is_some());
+    assert!(reduced.paper_scope(None)?.expand.is_empty());
+    assert_eq!(reduced.read("", INK, |_| Err(MISSING))?, Some(old.clone()));
+
+    // Construct the typed save to test receipt validation independently
+    // of the record limit. This tiny page must still fail materialization.
+    let mut batch = Batch::default();
+    batch.import(&"a".repeat(64), branch, [6; 32])?;
+    let before = main.archived_binding_ink(prior_pin, INK)?.normalized_hash();
+    batch.imported_ink.insert(
+        INK.into(),
+        Change::ArchiveAppend(before, 1, ink::native_changes(None, &old).ok_or(INVALID)?),
+    );
+    let prepare = |key, b| main.prepare(WriteContext::new(key, 3, second.clock, 3, 0), "import", b);
+    let wrong = prepare(&[9; 32], batch.clone())?;
+    assert_eq!(
+        main.clone().receive(&wrong.save, &wrong.objects),
+        Err(INVALID)
+    );
+    let signed = prepare(&seed, batch.clone())?;
+    let Some(Change::ArchiveAppend(_, prefix, _)) = batch.imported_ink.get_mut(INK) else {
+        unreachable!()
+    };
+    *prefix += 1;
+    assert_ne!(
+        signed.save.commitment,
+        prepare(&seed, batch)?.save.commitment
+    );
+
+    let prior_log = main.clone();
+    let previous = main.have();
+    reduced.receive(&signed.save, &signed.objects)?;
+    assert_eq!(reduced.read("", INK, |_| Err(MISSING)), Err(HISTORY));
+    assert!(reduced.paper_scope(None)?.expand.contains(INK));
+    assert_eq!(reduced.keys(""), Err(HISTORY));
+    assert!(reduced.keys_with_prefix("", "metadata").is_ok());
+    assert_eq!(
+        reduced.read(prior_pin, INK, |_| Err(MISSING))?,
+        Some(old.clone())
+    );
+    main.receive(&signed.save, &signed.objects)?;
+    // Stream.expand() checks this same fingerprint before replacing the
+    // checkpoint with the original saves. Their validation still applies.
+    assert_eq!(main.fingerprint(&reduced.have())?, reduced.tag());
+    assert!(!main.same_lifetime(INK, &previous));
+    assert!(main.same_lifetime(INK, &main.have()));
+    assert_eq!(main.read(&pin, INK, |_| Err(MISSING))?, Some(old.clone()));
+    assert_eq!(main.read("", INK, |_| Err(MISSING)), Err(UNREADABLE));
+    assert_eq!(main.checkpoint(&[2; 32], 0).err(), Some(HISTORY));
+    let page = INK.strip_suffix("/ink").unwrap();
+    let other = "20000000-1111-4111-8111-111111111111";
+    assert!(!main.can_merge_page(prior_pin, page)?);
+    assert!(!main.can_merge_order(prior_pin)?);
+    assert!(main.can_merge_page(prior_pin, other)?);
+    assert!(main.can_merge_page(&signed.save.commitment, page)?);
+    assert!(main.removed(&signed.save.commitment)?.is_empty());
+    assert_ne!(main.retirements(page)?, earlier.retirements(page)?);
+
+    // An old fork can change a shape, image or page name without
+    // changing the ink. Every annotation must check the ink receipt.
+    let annotation = |key: String, bytes: &[u8]| -> R<Batch> {
+        let mut source = earlier.clone();
+        let mut edit = Batch::default();
+        edit.put(key, None, Some(bytes.to_vec()))?;
+        let late = source.prepare(
+            WriteContext::new(&[5; 32], 2, fork.clock, 3, 0),
+            "edit",
+            edit,
+        )?;
+        source.receive(&late.save, &late.objects)?;
+        let mut update = Batch::default();
+        main.include(&mut update, &source, "", false, |_| Err(MISSING))?;
+        Ok(update)
+    };
+    let overlay = br#"{"shapes":[],"tombstones":{"stale":{"ts":1,"actor":"a"}}}"#;
+    for (key, value) in [
+        (format!("{page}/overlay"), overlay.as_slice()),
+        (format!("{page}/photo.png"), b"image".as_slice()),
+        (format!("page-{page}/name"), b"renamed".as_slice()),
+    ] {
+        assert_eq!(annotation(key, value).err(), Some(RESTORED_PAGE));
+    }
+    assert!(!annotation(format!("page-{other}/name"), b"another")?.is_empty());
+    // An old offline browser can send the annotation directly to Main,
+    // with no branch inclusion and no ink edit. Keep its original pin and
+    // independent page visible, even when the old files were already cached.
+    let files = [
+        (format!("{page}/overlay"), overlay.as_slice()),
+        (format!("{page}/photo.png"), b"image".as_slice()),
+        (format!("page-{page}/name"), b"renamed".as_slice()),
+    ];
+    let untouched = format!("page-{other}/name");
+    let mut sidecars = Batch::default();
+    for (file, bytes) in &files {
+        sidecars.put(file.clone(), None, Some(bytes.to_vec()))?;
+    }
+    sidecars.put(untouched.clone(), None, Some(b"other".to_vec()))?;
+    let offline = prior_log.prepare(
+        WriteContext::new(&[21; 32], 1, second.clock, 6, 0),
+        "edit",
+        sidecars,
+    )?;
+    for first in [false, true] {
+        let mut log = if first {
+            prior_log.clone()
+        } else {
+            main.clone()
+        };
+        log.receive(&offline.save, &offline.objects)?;
+        if first {
+            for (file, _) in &files {
+                assert!(log.read("", file, |_| Err(MISSING))?.is_some());
+            }
+            log.receive(&signed.save, &signed.objects)?;
+        }
+        let pin = &offline.save.commitment;
+        assert!(log.separate_page(pin, page)?);
+        assert!(!log.separate_page(pin, other)?);
+        assert_eq!(
+            log.read("", &untouched, |_| Err(MISSING))?,
+            Some(b"other".to_vec())
+        );
+        for (file, _) in &files {
+            assert!(log.read("", file, |_| Err(MISSING))?.is_none());
+            assert!(log.read(pin, file, |_| Err(MISSING))?.is_some());
+        }
+        let name = format!("page-{page}/name");
+        let mut change = Batch::default();
+        change.put(name.clone(), None, Some(b"current".to_vec()))?;
+        let next = log.prepare(
+            WriteContext::new(&[22; 32], 1, signed.clock, 7, 0),
+            "edit",
+            change,
+        )?;
+        log.receive(&next.save, &next.objects)?;
+        assert_eq!(
+            log.read("", &name, |_| Err(MISSING))?,
+            Some(b"current".to_vec())
+        );
+
+        // A later retirement acknowledges the offline save without
+        // bringing back marks that were never on this new page.
+        let mut remove = Batch::default();
+        remove.put(INK.into(), Some(old.clone()), None)?;
+        let end = log.prepare(
+            WriteContext::new(&[24; 32], 1, next.clock, 8, 0),
+            "edit",
+            remove,
+        )?;
+        log.receive(&end.save, &end.objects)?;
+        assert!(log.separate_page(pin, page)?);
+        for (file, _) in &files[..2] {
+            assert!(log.read("", file, |_| Err(MISSING))?.is_none());
+            assert!(log.read(pin, file, |_| Err(MISSING))?.is_some());
+        }
+    }
+    let mut clear = Batch::default();
+    clear.put(INK.into(), Some(old), None)?;
+    let removal = main.prepare(
+        WriteContext::new(&[8; 32], 1, signed.clock, 4, 0),
+        "edit",
+        clear,
+    )?;
+    reduced.receive(&removal.save, &removal.objects)?;
+    assert!(reduced.paper_scope(None)?.expand.is_empty());
+    assert_eq!(reduced.read("", INK, |_| Err(MISSING))?, None);
+    assert_eq!(
+        reduced.read(&signed.save.commitment, INK, |_| Err(MISSING)),
+        Err(HISTORY)
+    );
+    // A publication can quote the exact source rank and assignment, but
+    // its own signature cannot supply the original migration receipt.
+    let (at, entry) = main.paths[INK].last_key_value().ok_or(INVALID)?;
+    let mut forwarded = Batch::default();
+    forwarded.inherited.push(Contribution {
+        at: at.clone(),
+        commitment: signed.save.commitment.clone(),
+        edits: Edits::from([(INK.into(), entry.data.clone())]),
+    });
+    let copied = draft.prepare(
+        WriteContext::new(&[5; 32], 3, late.clock, 4, 0),
+        "update",
+        forwarded,
+    )?;
+    assert_eq!(draft.receive(&copied.save, &copied.objects), Err(INVALID));
+    for (target, source) in [(&main, &draft), (&draft, &main)] {
+        let mut update = Batch::default();
+        assert_eq!(
+            target.include(&mut update, source, "", false, |_| Err(MISSING)),
+            Err(RESTORED_PAGE)
+        );
+        assert!(update.is_empty());
+    }
+    Ok(())
 }

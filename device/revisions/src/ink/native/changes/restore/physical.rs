@@ -19,15 +19,113 @@ pub(crate) fn rebind_physical<'a>(
     let mut retained = BTreeMap::new();
     let mut hidden = BTreeMap::new();
     let mut families = BTreeMap::new();
+    let mut preserved = BTreeMap::new();
+    let mut proved = BTreeSet::new();
+    let mut live_origins = BTreeSet::new();
     let mut rivals = BTreeSet::new();
     let mut endings = BTreeMap::new();
     let mut erased = false;
+    let earlier = OnceCell::new();
+    let mut late_rival = false;
+    let mut retired_gap = None;
     let mut bind = |bytes: &'a [u8], prior: bool| {
         let source = OnceCell::new();
-        rebind(bytes, aliases, |raw, row, table, page, ids| {
+        let installed = |table: &mut Table| {
+            let signed = checkpoint.as_ref()?;
+            source
+                .get_or_init(|| {
+                    let names = authors(signed.page())?;
+                    extend_authors(table, &names)?;
+                    Page::view(signed.page(), &Slots::new(&names, table)?, table)
+                })
+                .as_ref()
+        };
+        let result = rebind(bytes, aliases, |raw, row, table, page, ids| {
             let key = row.links.id;
             let old = resolved(raw.links.id, table);
             let reassigned = key != raw.links.id;
+            let previous = |table: &mut Table, live: &Page| {
+                earlier
+                    .get_or_init(|| {
+                        let names = authors(before)?;
+                        extend_authors(table, &names)?;
+                        let previous = Page::view(before, &Slots::new(&names, table)?, table)?;
+                        let prior = ranges(&previous.items)?;
+                        Some((previous, prior, ranges(&page.items)?, ranges(&live.items)?))
+                    })
+                    .as_ref()
+            };
+            // The original singleton and its independent copy have
+            // different insertion links. Only an exact physical retirement
+            // of this origin can erase the copy at its installed position.
+            let active = live_origins.contains(&old);
+            if !prior && active {
+                require(
+                    proved.remove(&old)
+                        && preserved.get(&old)
+                            == Some(&(resolved(key, table), resolved(raw.parent, table))),
+                )?;
+            }
+            if !prior
+                && retired_gap != Some(old)
+                && (active
+                    || reassigned
+                        && raw.value == Value::Empty
+                        && checkpoint
+                            .as_ref()
+                            .is_some_and(|cp| family_winner(cp, old).is_some()))
+            {
+                let signed = checkpoint.as_ref()?;
+                let live = installed(table)?;
+                let original = live.items.get(&raw.links.id);
+                // A missing original has no installed insertion links.
+                // Authenticate the actual previous pen and its direct copy
+                // before translating an exact singleton retirement.
+                let mut retire = active;
+                if original.is_none() {
+                    let first = raw.links.id;
+                    let (previous, prior_spans, next_spans, held_spans) = previous(table, live)?;
+                    let source = previous.items.get(&first)?;
+                    if source.value == Value::Empty {
+                        // An unchanged physical tombstone authors no erase.
+                        require(!active && *source == raw)?;
+                    } else {
+                        direct_copy(aliases, old, resolved(key, table))?;
+                        require(
+                            covering(prior_spans, first) == Some(first)
+                                && covering(next_spans, first) == Some(first)
+                                && covering(held_spans, key) == Some(key)
+                                && (*source == raw || source.erase(source.header) == raw),
+                        )?;
+                        original_family(signed, previous, live, table, first, key, raw.parent)?;
+                        if !active {
+                            let winner = family_winner(signed, old)?;
+                            let id =
+                                erased_winner(signed, live, previous, page, table, first, winner)?;
+                            require(
+                                [prior_spans, next_spans, held_spans]
+                                    .iter()
+                                    .all(|spans| covering(spans, id) == Some(id)),
+                            )?;
+                        }
+                        retire = true;
+                    }
+                }
+                if raw.value == Value::Empty && retire {
+                    let copy = live.items.get(&key)?;
+                    require(
+                        raw.links.deleted == 1
+                            && raw.header == copy.header
+                            && original.is_none_or(|i| raw.erase(i.header) == *i),
+                    )?;
+                    row.links = copy.erase(raw.header).links;
+                    erased = true;
+                    return Some(());
+                }
+                if original.is_some() && active {
+                    original_family(signed, page, live, table, raw.links.id, key, raw.parent)?;
+                }
+            }
             let moved = reassigned && matches!(raw.value, Value::Line(_, _, Some(_)));
             let changed = row.links.left != raw.links.left;
             let forward = (changed || reassigned) && row.links.left.1 >= key.1;
@@ -42,6 +140,126 @@ pub(crate) fn rebind_physical<'a>(
                 _ => None,
             }
             .map(|key| resolved(key, table));
+            // A restored origin can have a later clock than a signed
+            // movement. A physical rival must keep the installed family,
+            // never switch to the alias and leave both movements live.
+            if let (Value::Line(_, t, Some(first)), Value::Line(_, _, Some(bound))) =
+                (raw.value, row.value)
+            {
+                let family = resolved(first, table);
+                if first != bound {
+                    let signed = checkpoint.as_ref()?;
+                    if let Some(winner) = family_winner(signed, family) {
+                        let mapped = resolved(bound, table);
+                        require(
+                            family_winner(signed, mapped).is_none()
+                                && t == key
+                                && first.0 != 0
+                                && first.1 > 0
+                                && first.1 < key.1,
+                        )?;
+                        let assignment = (mapped, resolved(raw.parent, table));
+                        if prior {
+                            require(
+                                preserved
+                                    .insert(family, assignment)
+                                    .is_none_or(|a| a == assignment),
+                            )?;
+                            if winner == old {
+                                let live = installed(table)?;
+                                require(live.items.get(&key) == Some(&raw))?;
+                                let source = page.items.get(&first)?;
+                                if source.value == Value::Empty && !live.items.contains_key(&first)
+                                {
+                                    // The copy was already retired on the tablet.
+                                    // No pen payload remains at the original ID.
+                                    // Only accept an exact erase of this signed
+                                    // winner, with the alias completely unchanged.
+                                    direct_copy(aliases, family, mapped)?;
+                                    absent_origins(live, &BTreeMap::from([(first, raw.parent)]))?;
+                                    let copy = live.items.get(&bound)?;
+                                    let evidence = &signed.view.evidence;
+                                    require([family, mapped].iter().all(|id| {
+                                        evidence.generated.binary_search(id).is_err()
+                                            && !evidence.implicit.contains(id)
+                                            && evidence
+                                                .winners
+                                                .iter()
+                                                .all(|(_, winner)| winner != id)
+                                    }))?;
+                                    require(
+                                        source.links.deleted == 1
+                                            && bound.0 != 0
+                                            && bound.1 > first.1
+                                            && covering(&ranges(&page.items)?, first)
+                                                == Some(first)
+                                            && source.parent == raw.parent
+                                            && copy.parent == raw.parent
+                                            && matches!(source.header, [0, 0 | 2, 2, 5])
+                                            && copy.header == source.header
+                                            && matches!(copy.value, Value::Line(_, stamp, None) if stamp == bound),
+                                    )?;
+                                    let mut retired = before.to_vec();
+                                    retire_lines(&mut retired, [(uuid(old.0), old.1)].into())?;
+                                    require(retired == after)?;
+                                    retired_gap = Some(family);
+                                } else {
+                                    original_family(
+                                        signed, page, live, table, first, bound, raw.parent,
+                                    )?;
+                                    if source.value != Value::Empty {
+                                        live_origins.insert(family);
+                                    }
+                                }
+                                proved.insert(family);
+                            } else {
+                                require(
+                                    signed.view.evidence.generated.binary_search(&old).is_ok()
+                                        && installed(table)?.items.get(&key)
+                                            == Some(&raw.erase(raw.header)),
+                                )?;
+                            }
+                        } else if !preserved.contains_key(&family) {
+                            let live = installed(table)?;
+                            let (previous, prior_spans, next_spans, held_spans) =
+                                previous(table, live)?;
+                            late_rival = true;
+                            let id =
+                                erased_winner(signed, live, previous, page, table, first, winner)?;
+                            let portable = |id: Id| (uuid(id.0), id.1);
+                            direct_copy(aliases, family, mapped)?;
+                            let win = portable(winner);
+                            require(
+                                covering(prior_spans, key).is_none()
+                                    && covering(held_spans, key).is_none()
+                                    && previous.items.get(&first) == page.items.get(&first)
+                                    && covering(prior_spans, first) == Some(first)
+                                    && covering(next_spans, first) == Some(first)
+                                    && covering(held_spans, first).is_none_or(|id| id == first)
+                                    && [prior_spans, next_spans, held_spans]
+                                        .iter()
+                                        .all(|spans| covering(spans, id) == Some(id))
+                                    && !aliases.contains_key(&win)
+                                    && aliases
+                                        .values()
+                                        .all(|to| *to != win && *to != portable(old)),
+                            )?;
+                            original_family(signed, page, live, table, first, bound, raw.parent)?;
+                        } else {
+                            require(preserved.get(&family) == Some(&assignment))?;
+                            // An omitted or altered origin must never let
+                            // a later rival quietly switch to another family.
+                            if !live_origins.contains(&family) && proved.remove(&family) {
+                                let live = installed(table)?;
+                                original_family(
+                                    signed, page, live, table, first, bound, raw.parent,
+                                )?;
+                            }
+                        }
+                        row.value = raw.value;
+                    }
+                }
+            }
             // Mapping a winner also clears its movement link. A new
             // competitor could otherwise become a second independent pen.
             if !prior && !loser && !families.is_empty() {
@@ -66,13 +284,7 @@ pub(crate) fn rebind_physical<'a>(
             // Only consult the immutable signed installation, never the
             // current merged head or the writer's newest unsent observation.
             let signed = checkpoint.as_ref()?;
-            let live = source
-                .get_or_init(|| {
-                    let names = authors(signed.page())?;
-                    extend_authors(table, &names)?;
-                    Page::view(signed.page(), &Slots::new(&names, table)?, table)
-                })
-                .as_ref()?;
+            let live = installed(table)?;
             if crossing {
                 require(prior == compact.is_none() && raw == *row)?;
                 let proof = (
@@ -167,10 +379,15 @@ pub(crate) fn rebind_physical<'a>(
                 row.links.left = saved.links.left;
             }
             Some(())
-        })
+        })?;
+        if prior {
+            require(proved.len() == preserved.len())?;
+        }
+        Some(result)
     };
     let old = bind(before, true)?;
     let new = bind(after, false)?;
+    require(live_origins.is_disjoint(&proved))?;
     require(compact.is_none())?;
     for winner in families.values() {
         // Omission cannot retire a placement. Losing its original
@@ -181,16 +398,77 @@ pub(crate) fn rebind_physical<'a>(
             require(!rivals.contains(winner))?;
         }
     }
-    if erased || repeated {
+    let exact = late_rival || retired_gap.is_some();
+    if erased || repeated || exact {
         // A different migration would replay the whole compact erase.
         let change = native_changes(Some(&old), &new)?;
         require(!change.initial)?;
-        if erased {
+        if exact {
+            // Rebinding must leave the complete signed result unchanged,
+            // including the rank of a winner that is no longer visible.
+            let signed = checkpoint.as_ref()?;
+            let direct = native_changes(Some(before), after)?;
+            require(
+                !direct.initial
+                    && !direct.is_empty()
+                    && !change.is_empty()
+                    && native_apply(Some(signed), &[direct])?
+                        == native_apply(Some(signed), &[change])?,
+            )?;
+        } else if erased {
             require(!change.is_empty())?;
             native_apply(Some(checkpoint.as_ref()?), &[change])?;
         }
     }
     Some((old, new))
+}
+
+fn direct_copy(aliases: &BTreeMap<Portable, Portable>, first: Id, copy: Id) -> Option<()> {
+    let source = (uuid(first.0), first.1);
+    let alias = (uuid(copy.0), copy.1);
+    require(
+        aliases.get(&source) == Some(&alias)
+            && !aliases.contains_key(&alias)
+            && aliases
+                .iter()
+                .all(|(&from, &to)| to != source && (to != alias || from == source)),
+    )
+}
+
+// Once all movement rows are erased, no origin link survives in the file.
+// Keep the signed family only if both observations contain the same winner
+// tombstone. The caller separately verifies the original pen or its erase.
+fn erased_winner(
+    signed: &NativeCheckpoint,
+    live: &Page,
+    previous: &Page,
+    page: &Page,
+    table: &Table,
+    first: Key,
+    winner: Id,
+) -> Option<Key> {
+    let slot = table.iter().find(|(_, u)| **u == winner.0)?.0;
+    let id = (*slot, winner.1);
+    let saved = live.items.get(&id)?;
+    let tomb = previous.items.get(&id)?;
+    let source = previous.items.get(&first)?;
+    require(
+        saved.parent == source.parent
+            && matches!(saved.header, [0, 0 | 2, 2, 5])
+            && *tomb == saved.erase(saved.header)
+            && page.items.get(&id) == Some(tomb)
+            && match saved.value {
+                Value::Line(_, stamp, Some(from)) => stamp == id && from == first,
+                Value::Empty => {
+                    let evidence = &signed.view.evidence;
+                    saved.links.deleted == 1
+                        && evidence.generated.binary_search(&winner).is_err()
+                        && !evidence.implicit.contains(&winner)
+                }
+                _ => false,
+            },
+    )?;
+    Some(id)
 }
 
 // A v2 selection could already have retired the entire original range
@@ -310,4 +588,115 @@ fn old_erase(
     }
     // Layer and tree IDs and the interiors of text runs also occupy clocks.
     page.distinct(targets)
+}
+
+// The physical v2 installation may still contain a glyph inside its
+// compact erase. Only translate a literal, independent pen append after
+// the signed installation has retired every replacement identity.
+pub(crate) fn covered_append(
+    before: &[u8],
+    after: &[u8],
+    aliases: &BTreeMap<Portable, Portable>,
+    signed: &NativeCheckpoint,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    require(signed.conversions.is_empty())?;
+    let tail = after.strip_prefix(before)?;
+    let mut suffix = tail;
+    let frame = read_block(&mut suffix)?;
+    require(frame.header[3] == 5 && frame.extension.is_empty() && suffix.is_empty())?;
+    let names = authors(after)?;
+    let raw = Page::read(after, &Slots::new(&names, &names)?)?;
+    let (&key, item) = raw.items.last()?;
+    require(
+        raw.order.last() == Some(&Record::Item(key))
+            && matches!(item.value, Value::Line(_, stamp, None) if stamp == key)
+            && item.links.right == END
+            && item.links.left.1 < key.1
+            && item.links.left.0 != 0,
+    )?;
+    let pen = (uuid(*names.get(&key.0)?), key.1);
+    let left = (uuid(*names.get(&item.links.left.0)?), item.links.left.1);
+    require(
+        !aliases.contains_key(&pen)
+            && !aliases.contains_key(&left)
+            && !aliases.values().any(|id| *id == pen || *id == left),
+    )?;
+
+    let (projected, pens) = covered_tail(before, &BTreeMap::new(), before)?;
+    let ink = signed.page();
+    unused_aliases(ink, &[pen])?;
+    require(!aliases.values().any(|id| pens.contains(id)))?;
+    let layer = covered_glyph(&projected, before, &pens, &[], ink, aliases)?;
+    let missing = pens
+        .iter()
+        .map(|id| Some((*id, *aliases.get(id)?)))
+        .collect::<Option<BTreeMap<_, _>>>()?;
+    signed.explicit_alias_erases(&missing)?;
+    vacant_covered_pens(ink, &missing, aliases)?;
+    let gone = erased_pen_layers(ink, &missing.values().copied().collect())?;
+    require(missing.values().all(|id| gone.get(id) == Some(&layer)))?;
+
+    // Leave both physical observations alone. The sparse edit on the raw
+    // bytes must produce the same checkpoint as the normalized spelling.
+    let mut next = projected.clone();
+    next.extend_from_slice(tail);
+    appended_to(None, &projected, &next)?;
+    let active = aliases
+        .iter()
+        .filter(|(id, _)| !pens.contains(*id))
+        .map(|(a, b)| (*a, *b))
+        .collect();
+    let (old, new) = rebind_physical(&projected, &next, &active, || Some(signed.clone()))?;
+    let edit = native_changes(Some(&old), &new)?;
+    let original = native_changes(Some(before), after)?;
+    // A change of migration would enroll the whole page. Reject that,
+    // and any re-encoding which would submit a second changed record.
+    let apply = |delta: NativeChange| {
+        require(!delta.initial)?;
+        let mut bytes = delta.records.bytes.strip_prefix(HEADER)?;
+        while !bytes.is_empty() {
+            match read_block(&mut bytes)?.header[3] {
+                0 | 9 => (),
+                5 if bytes.is_empty() => return native_apply(Some(signed), &[delta]),
+                _ => return None,
+            }
+        }
+        None
+    };
+    let expected = apply(original)?;
+    let captured = native_changes(Some(ink), expected.page())?;
+    require(apply(edit)? == expected && apply(captured)? == expected)?;
+    let mut lines = live_lines(ink)?;
+    let after_lines = live_lines(expected.page())?;
+    let added = *after_lines.get(&pen)?;
+    require(
+        lines.get(&left)?.1 == added.1
+            && lines == live_lines(&old)?
+            && lines.insert(pen, added).is_none()
+            && lines == after_lines
+            && after_lines == live_lines(&new)?,
+    )?;
+    // Follow the tablet's order before any ID substitution. Both the
+    // installed page and the new one must keep it under either reader.
+    let mut table = authors(&next)?;
+    let page = Page::view(&next, &Slots::new(&table, &table)?, &table)?;
+    table.insert(0, SYSTEM);
+    let mut rows = BTreeMap::new();
+    for (parent, row) in ordering(&page, &table, true)? {
+        let ids = row
+            .into_iter()
+            .map(|(slot, clock)| {
+                let id = (uuid(table[&slot]), clock);
+                aliases.get(&id).copied().unwrap_or(id)
+            })
+            .collect::<Vec<_>>();
+        rows.insert(parent, ids);
+    }
+    let mut failed = BTreeSet::new();
+    signed_order(expected.page(), &rows, &mut failed)?;
+    let row = rows.get_mut(&added.1)?;
+    require(row.pop() == Some(pen) && row.last() == Some(&left))?;
+    signed_order(ink, &rows, &mut failed)?;
+    require(failed.is_empty())?;
+    Some((ink.to_vec(), expected.page().to_vec()))
 }

@@ -1074,6 +1074,9 @@ impl Journal {
 
     #[cfg(feature = "relay")]
     pub(crate) fn migrated(&mut self) -> io::Result<()> {
+        // After retirement, the closing alias can arrive without the old packets.
+        // Verify the combined selection before recording any success.
+        self.log.state_hash().map_err(io::Error::other)?;
         self.state.migrated = true;
         self.state.key = self.log.generation();
         if !self.receipt().is_empty() {

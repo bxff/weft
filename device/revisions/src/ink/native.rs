@@ -5,6 +5,8 @@ pub(super) mod changes;
 mod clones;
 mod guest;
 pub(crate) use guest::guest_delta;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) use guest::recovered_preview;
 pub use guest::{guest_assets, guest_ink};
 pub(super) mod images;
 #[cfg(test)]
@@ -833,6 +835,194 @@ pub(crate) fn live_placements(ink: &[u8]) -> Option<HashSet<Portable>> {
 // tombstone (including one that covers an implicit clock) retires a claim.
 // Query each requested ID, never enumerate a potentially enormous range.
 pub(crate) fn retired(ink: &[u8], ids: &HashSet<Portable>) -> Option<HashSet<Portable>> {
+    let mut gone = HashSet::new();
+    visit_retired(ink, ids, false, |id, _, _| {
+        gone.insert(id);
+    })?;
+    Some(gone)
+}
+
+// A v2 writer could reuse a contiguous suffix of a compact erase for a
+// new glyph. Inspect the authenticated records before alias rewriting.
+// A repeated old pen or a later erase of a real pen is not this case.
+pub(crate) fn covered_glyph(
+    before: &[u8],
+    after: &[u8],
+    pens: &BTreeSet<Portable>,
+    suffix: &[Portable],
+    signed: &[u8],
+    aliases: &BTreeMap<Portable, Portable>,
+) -> Option<Portable> {
+    let &(author, first) = pens.first()?;
+    let start = first.checked_sub(1)?;
+    require(pens.len() > 1)?;
+    let inspect = |bytes: &[u8], inserted: bool| {
+        let mut names = authors(bytes)?;
+        let page = Page::read(bytes, &Slots::new(&names, &names)?)?;
+        let (&slot, _) = names.iter().find(|(_, id)| uuid(**id) == author)?;
+        let erase = page.items.get(&(slot, start))?;
+        require(
+            erase.header[3] == 5
+                && erase.value == Value::Empty
+                && erase.end() == first + pens.len() as u64,
+        )?;
+        let mut prior = page.items.get_index_of(&(slot, start))?;
+        for (i, &(writer, clock)) in pens.iter().chain(suffix).enumerate() {
+            require(writer == author && clock == first + i as u64)?;
+            let at = page.items.get_index_of(&(slot, clock));
+            require(at.is_some() == inserted)?;
+            if let Some(at) = at {
+                require(at > prior)?;
+                let pen = &page.items[&(slot, clock)];
+                require(
+                    pen.header[3] == 5
+                        && pen.parent == erase.parent
+                        && pen.links.left == (slot, clock - 1)
+                        && pen.links.right == END
+                        && matches!(pen.value,Value::Line(_,time,None) if time==(slot,clock)),
+                )?;
+                prior = at;
+            }
+        }
+        names.insert(0, [0; 16]);
+        let portable = |(slot, clock)| Some((uuid(*names.get(&slot)?), clock));
+        Some((
+            portable(erase.parent)?,
+            erase.header,
+            portable(erase.links.left)?,
+            portable(erase.links.right)?,
+        ))
+    };
+    let tombstone = inspect(before, false)?;
+    require(inspect(after, true)? == tombstone)?;
+    let ids = pens.iter().chain(suffix).copied().collect();
+    let selected = live_lines(signed)?;
+    for (raw, inserted) in [(before, false), (after, true)] {
+        let cp = changes::identity_apply(&[changes::native_changes(None, raw)?])?;
+        let gone = erased_pen_layers(cp.page(), &ids)?;
+        let lines = live_lines(cp.page())?;
+        require(
+            pens.iter()
+                .all(|id| gone.get(id) == Some(&tombstone.0) && !lines.contains_key(id)),
+        )?;
+        require(suffix.iter().all(|id| {
+            !gone.contains_key(id)
+                && if inserted {
+                    lines.get(id).is_some_and(|line| {
+                        line.1 == tombstone.0
+                            && selected.get(aliases.get(id).unwrap_or(id)) == Some(line)
+                    })
+                } else {
+                    !lines.contains_key(id)
+                }
+        }))?;
+        require(
+            !live_line_origins(cp.page())?
+                .values()
+                .any(|id| ids.contains(id)),
+        )?;
+    }
+    Some(tombstone.0)
+}
+
+// The restored identity can be the sole retained tombstone. Prove the
+// direct ID is actually vacant, including disconnected native records.
+pub(crate) fn vacant_covered_pens(
+    ink: &[u8],
+    missing: &BTreeMap<Portable, Portable>,
+    aliases: &BTreeMap<Portable, Portable>,
+) -> Option<()> {
+    let names = authors(ink)?;
+    let page = Page::read(ink, &Slots::new(&names, &names)?)?;
+    require(!page.opaque_bytes() && page.unbound.is_empty())?;
+    page.source_placements()?;
+    let spans = ranges(&page.items)?;
+    let slots = names
+        .iter()
+        .map(|(&s, &u)| (uuid(u), s))
+        .collect::<BTreeMap<_, _>>();
+    let mut keys = Ranges::new();
+    let mut targets = BTreeSet::new();
+    for (&from, &to) in missing {
+        require(
+            aliases.get(&from) == Some(&to) && !aliases.contains_key(&to) && targets.insert(to),
+        )?;
+        if let Some(&slot) = slots.get(&from.0) {
+            let id = (slot, from.1);
+            require(covering(&spans, id).is_none())?;
+            keys.insert(id, id.1 + 1);
+        }
+        let id = (*slots.get(&to.0)?, to.1);
+        let item = page.items.get(&id)?;
+        require(
+            covering(&spans, id) == Some(id)
+                && item.header[3] == 5
+                && item.links.deleted == 1
+                && item.value == Value::Empty,
+        )?;
+        keys.insert(id, id.1 + 1);
+    }
+    require(
+        !aliases
+            .iter()
+            .any(|(a, b)| !missing.contains_key(a) && targets.contains(b)),
+    )?;
+    // Range occupancy misses text references and undeclared tree parents.
+    if let Some(text) = &page.text {
+        require(text.excludes(&keys.keys().copied().collect()))?;
+    }
+    for tree in page.trees.values() {
+        require(!keys.contains_key(&tree.node) && !keys.contains_key(&tree.parent))?;
+    }
+    for node in page.layers.values().chain(page.info.iter()) {
+        require(
+            node.fields
+                .values()
+                .all(|r| !matches!(r.value, Field::Ref(id) if keys.contains_key(&id))),
+        )?;
+    }
+    for item in page.items.values() {
+        let origin = match item.value {
+            Value::Group(node) => Some(node),
+            Value::Line(_, _, origin) => origin,
+            Value::Image(image) => image.origin(),
+            _ => None,
+        };
+        require(
+            !keys.contains_key(&item.parent) && !origin.is_some_and(|id| keys.contains_key(&id)),
+        )?;
+    }
+    // Layer, tree and text identifiers also occupy clocks.
+    page.distinct(keys)
+}
+
+// A historical browser label can only have owned a pen on its own layer.
+// An erased image placement is still retired, but cannot prove this claim.
+pub(crate) fn erased_pen_layers(
+    ink: &[u8],
+    ids: &HashSet<Portable>,
+) -> Option<HashMap<Portable, Portable>> {
+    let mut layers = HashMap::new();
+    visit_retired(ink, ids, true, |id, item, table| {
+        if id.0 == [0; 16] || !matches!(item.header[3], 5 | 8) {
+            return;
+        }
+        let (slot, clock) = item.parent;
+        if slot == 0 {
+            layers.insert(id, ([0; 16], clock));
+        } else if let Some(&name) = table.get(&slot) {
+            layers.insert(id, (uuid(name), clock));
+        }
+    })?;
+    Some(layers)
+}
+
+fn visit_retired(
+    ink: &[u8],
+    ids: &HashSet<Portable>,
+    pens_only: bool,
+    mut visit: impl FnMut(Portable, &Item<'_>, &Table),
+) -> Option<()> {
     let table = authors(ink)?;
     let page = Page::view(ink, &Slots::new(&table, &table)?, &table)?;
     let mut slots = table
@@ -840,6 +1030,19 @@ pub(crate) fn retired(ink: &[u8], ids: &HashSet<Portable>) -> Option<HashSet<Por
         .map(|(&s, &name)| (uuid(name), s))
         .collect::<BTreeMap<_, _>>();
     slots.insert([0; 16], 0);
+    if pens_only {
+        // The range index below collapses older tombstones nested inside
+        // a compact erase. No requested pen can overlap a different kind.
+        let targets = ids
+            .iter()
+            .filter_map(|(id, clock)| Some((*slots.get(id)?, *clock)))
+            .collect::<BTreeSet<_>>();
+        for (&id, item) in &page.items {
+            if item.value == Value::Empty && !matches!(item.header[3], 5 | 8) {
+                require(targets.range(id..(id.0, item.end())).next().is_none())?;
+            }
+        }
+    }
     let spans = if let Some(spans) = ranges(&page.items) {
         spans
     } else {
@@ -852,7 +1055,6 @@ pub(crate) fn retired(ink: &[u8], ids: &HashSet<Portable>) -> Option<HashSet<Por
             .collect();
         ranges(&tombstones)?
     };
-    let mut gone = HashSet::new();
     for &(name, clock) in ids {
         let Some(&slot) = slots.get(&name) else {
             continue;
@@ -869,11 +1071,11 @@ pub(crate) fn retired(ink: &[u8], ids: &HashSet<Portable>) -> Option<HashSet<Por
         if let Some(key) = covering(&spans, target) {
             let item = &page.items[&key];
             if item.value == Value::Empty && matches!(item.header[3], 5 | 8 | 15) {
-                gone.insert((name, clock));
+                visit((name, clock), item, &table);
             }
         }
     }
-    Some(gone)
+    Some(())
 }
 
 pub(crate) fn placement_changes(
@@ -1618,20 +1820,30 @@ impl<'a> Page<'a> {
     }
 
     fn check_ranges(&self, mut spans: Ranges, usage: RangeUse) -> Option<()> {
+        let mut occupied = None;
         for &id in self.layers.keys().chain(
             self.trees
                 .keys()
                 .filter(|id| !self.layers.contains_key(*id)),
         ) {
             if id.0 != 0 {
-                require(spans.insert(id, id.1 + 1).is_none())?
+                if let Some(end) = spans.insert(id, id.1 + 1) {
+                    require(
+                        usage == RangeUse::Recovered
+                            && end == id.1 + 1
+                            && occupied.replace(id).is_none(),
+                    )?;
+                }
             }
+        }
+        if usage == RangeUse::Recovered {
+            self.recovered_layer(occupied?)?;
         }
         if let Some(text) = &self.text {
             // 3.29 looks up each scene list separately from root text.
-            // First prove the scene is unambiguous on its own. Only omit
-            // live pens and complete layer links inside one live string
-            // from this temporary index. The output keeps every record.
+            // Prove the scene is unambiguous on its own before omitting
+            // live pens or complete layer IDs from the temporary index.
+            // The output keeps every record.
             if usage == RangeUse::Display && !self.opaque_bytes() {
                 disjoint(&spans)?;
                 let live: Ranges = text
@@ -1639,21 +1851,46 @@ impl<'a> Page<'a> {
                     .filter(|&(id, _)| id.0 != 0 && text.live_string(id))
                     .collect();
                 let interior = |id| covering(&live, id).filter(|&start| start != id);
+                let mut later = Vec::new();
                 for (&id, item) in &self.items {
-                    let Some(start) = interior(id) else { continue };
                     match item.value {
-                        Value::Line(..) if item.header[3] == 5 => (),
+                        Value::Line(..) if item.header[3] == 5 && interior(id).is_some() => {
+                            spans.remove(&id);
+                        }
                         Value::Group(node)
                             if item.header[3] == 4
-                                && interior(node) == Some(start)
                                 && self.layers.contains_key(&node)
                                 && self.trees.contains_key(&node) =>
                         {
+                            let Some(start) = interior(node) else {
+                                continue;
+                            };
+                            if interior(id) == Some(start) {
+                                spans.remove(&id);
+                            } else if id.0 == node.0 && id.1 >= live[&start] {
+                                // Keep the later membership in the index so
+                                // its own ID must be disjoint from every run.
+                                later.push(node);
+                            } else {
+                                continue;
+                            }
                             spans.remove(&node);
                         }
-                        _ => continue,
+                        _ => (),
                     }
-                    spans.remove(&id);
+                }
+                if !later.is_empty() {
+                    // Every edge to the root must have a unique membership
+                    // and a matching tree declaration, including ancestors.
+                    let attached = self.attached(later)?;
+                    require(attached.values().all(|&live| live))?;
+                    for item in self.items.values() {
+                        if let Value::Group(node) = item.value {
+                            if attached.contains_key(&node) {
+                                require(self.trees.get(&node)?.parent == item.parent)?;
+                            }
+                        }
+                    }
                 }
             }
             for (id, end) in text.spans() {
@@ -1670,6 +1907,7 @@ impl<'a> Page<'a> {
 enum RangeUse {
     Identity,
     Display,
+    Recovered,
 }
 
 #[derive(Clone, Copy, PartialEq)]

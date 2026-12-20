@@ -659,6 +659,23 @@ impl<'a> Text<'a> {
             })
     }
 
+    // Covered pen records can coexist with unrelated text. The scene
+    // range check also proves no character occupies a covered clock.
+    pub(super) fn excludes(&self, keys: &BTreeSet<Key>) -> bool {
+        !self.has_extra()
+            && !keys.contains(&self.shell.id)
+            && self.shell.stamp.is_none_or(|id| !keys.contains(&id))
+            && self
+                .runs
+                .0
+                .values()
+                .all(|r| !keys.contains(&r.links.left) && !keys.contains(&r.links.right))
+            && self
+                .styles
+                .iter()
+                .all(|(k, s)| !keys.contains(k) && !keys.contains(&s.stamp))
+    }
+
     pub(super) fn live_string(&self, start: Key) -> bool {
         self.runs.0.get(&start).is_some_and(|run| {
             run.links.deleted == 0 && !run.value.is_empty() && run.encoding != Encoding::Opaque

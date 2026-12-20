@@ -107,6 +107,14 @@ impl Log {
         let visible = main.paper_scope(Some(&domain))?;
         for (name, path) in &main.paths {
             let selection = visible.for_key(name).unwrap_or(&domain);
+            // Linked rows lose their Main publication receipts. Check the
+            // selected lifetime before dropping that evidence.
+            if path
+                .values()
+                .any(|v| matches!(v.data, Change::ArchiveAppend(..)) && v.visible(Some(selection)))
+            {
+                main.view(name, Some(&domain))?;
+            }
             for (at, entry) in path {
                 if entry.archive && !archive || !entry.visible(Some(selection)) {
                     continue;
@@ -133,6 +141,8 @@ impl Log {
                             _ => entry.data.clone(),
                         },
                         archive: false,
+                        imported: entry.imported.clone(),
+                        checked_pen: Default::default(),
                     },
                 );
             }
@@ -233,6 +243,8 @@ impl Log {
         let mut forwarded: BTreeMap<Rank, Contribution> = BTreeMap::new();
         let mut staged = Objects::new();
         let (domain, visible) = self.inclusion_scope(source, &have, guest)?;
+        let recipient = (!guest).then(|| self.paper_scope(None)).transpose()?;
+        let mut checked = BTreeSet::new();
         for (name, path) in &source.paths {
             let selection = visible.for_key(name).unwrap_or(&domain);
             for (at, v) in path {
@@ -280,6 +292,24 @@ impl Log {
                         return Err(REUSE);
                     }
                     continue;
+                }
+                // A new fork must link the original import receipt directly.
+                if matches!(v.data, Change::ArchiveAppend(..)) {
+                    return Err(RESTORED_PAGE);
+                }
+                // Every annotation uses its ink lifetime. A linked draft
+                // can have a reset which is hidden on Main, or vice versa.
+                if let (Some(target), Some(page)) = (&recipient, paper::annotation(name)) {
+                    if checked.insert(page) {
+                        let ink = format!("{page}/ink");
+                        let here = target.for_key(&ink);
+                        let there = Some(selection);
+                        if self.unshared_restart(&ink, here, source, there)
+                            || source.unshared_restart(&ink, there, self, here)
+                        {
+                            return Err(RESTORED_PAGE);
+                        }
+                    }
                 }
                 if let Some(pages) = public.as_ref() {
                     if self.projected_by(source, at) {
@@ -335,6 +365,24 @@ impl Log {
         batch.staged.extend(staged);
         batch.inherited.extend(forwarded.into_values());
         Ok(())
+    }
+
+    // A recovery depends on its exact signed predecessor. Never turn an
+    // opaque or unverified page into a public picture.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn preview_ink(&self, version: &str, key: &str) -> R<Vec<u8>> {
+        let have = self.selected(version)?;
+        let delta::Cached::Original(raw, digest) = self.view(key, have.as_deref())? else {
+            return Err(UNREADABLE);
+        };
+        let last = self
+            .paths
+            .get(key)
+            .and_then(|path| path.values().rev().find(|v| v.visible(have.as_deref())));
+        if !matches!(last.map(|v| &v.data), Some(Change::Pending(p)) if p.after == digest) {
+            return Err(UNREADABLE);
+        }
+        ink::recovered_preview(&raw).ok_or(UNREADABLE)
     }
 
     pub fn read_objects(&self, version: &str, key: &str) -> R<Vec<String>> {

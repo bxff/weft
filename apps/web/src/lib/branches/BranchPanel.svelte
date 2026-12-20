@@ -74,7 +74,10 @@
         if (status === 426) return syncUpdate
         const sharing = (cause as { sharing?: string })?.sharing
         if (sharing === 'source') return 'Sharing requires a notebook or a PDF with all original pages visible. Hidden layers, attachments, scripts and EPUB files aren’t supported.'
-        if (sharing === 'ink') return 'A page contains hidden layers or unsupported ink. Make the layers visible before sharing.'
+        if (sharing === 'ink') return 'A page contains hidden layers or ink this link can’t share. Check layer visibility or choose another version.'
+        if (sharing === 'recovered') return 'A restored page has shapes that can’t be included safely in a preview. Choose another version to share.'
+        if ((cause instanceof Error ? cause.message : cause) === 'Branch predates a restored page')
+            return 'This branch and Main use different versions of a restored page. Your edits are saved. Start a new branch from Main.'
         if (sharing === 'image') return 'A linked photo is missing or can’t be displayed. Check the photos on this branch.'
         if (sharing === 'shape') return 'A shape can’t be shared safely. Check for external links and unsupported formatting.'
         if ((cause as { paper?: boolean })?.paper) return active?.links.includes('edit')

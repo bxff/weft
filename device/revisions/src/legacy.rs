@@ -11,9 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
 pub(crate) mod disk;
 mod restore;
+#[cfg(test)]
+pub(crate) use restore::check_archived_position;
 mod source;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::{assert_covered_glyph, assert_no_archived_erase};
 pub(crate) const OVERLAP: &str = "Overlapping edits";
 pub(crate) const RETIRED: &str = "Concurrent page retirement";
 pub(crate) const RESTORED: &str = "Draft predates a page restore";
@@ -25,6 +29,13 @@ const MAX_PLAIN: usize = LIMIT - 1 - NONCE - TAG;
 struct Fingerprint {
     digest: [u8; 32],
     len: u32,
+}
+
+impl Fingerprint {
+    fn verified_prefix(self, bytes: &[u8]) -> Option<&[u8]> {
+        let old = bytes.get(..self.len as usize)?;
+        (hash(Some(old)) == Some(self)).then_some(old)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -994,8 +1005,12 @@ fn derive(vault: &Vault, purpose: &str, id: &[u8]) -> [u8; 32] {
 
 pub fn writer_seed(vault: &Vault, save: &Save, objects: &Objects) -> Result3<[u8; 32]> {
     let branch = save.legacy_origin(vault, objects)?;
-    let seed = derive(vault, "writer", &branch);
-    if log::writer(&seed) != save.writer {
+    migration_seed(vault, &branch, &save.writer)
+}
+
+pub(crate) fn migration_seed(vault: &Vault, branch: &[u8; 32], writer: &str) -> Result3<[u8; 32]> {
+    let seed = derive(vault, "writer", branch);
+    if log::writer(&seed) != writer {
         return Err(INVALID);
     }
     Ok(seed)
@@ -1003,6 +1018,53 @@ pub fn writer_seed(vault: &Vault, save: &Save, objects: &Objects) -> Result3<[u8
 
 pub(crate) type Revivals = BTreeMap<ink::Portable, ink::Portable>;
 pub(crate) type InstalledPages = BTreeMap<String, BTreeMap<String, (Vec<u8>, Revivals)>>;
+
+// Re-reading the prior page after a restore must not walk its whole
+// encrypted patch chain. Cache exact verified assignments, including a
+// page and its parent, under the original 32 MiB combined byte budget.
+struct VerifiedPiece {
+    owner: String,
+    key: String,
+    fingerprint: Fingerprint,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Recent {
+    pieces: Vec<VerifiedPiece>,
+    bytes: usize,
+}
+
+impl Recent {
+    fn get(&mut self, owner: &str, key: &str, fingerprint: Fingerprint) -> Option<Vec<u8>> {
+        let at = self
+            .pieces
+            .iter()
+            .rposition(|p| p.owner == owner && p.key == key && p.fingerprint == fingerprint)?;
+        // A branch can switch repeatedly between the same two bases.
+        if at + 1 != self.pieces.len() {
+            let hit = self.pieces.remove(at);
+            self.pieces.push(hit);
+        }
+        Some(self.pieces.last()?.bytes.clone())
+    }
+
+    fn insert(&mut self, owner: &str, key: &str, fingerprint: Fingerprint, bytes: &[u8]) {
+        if bytes.len() > LIMIT {
+            return;
+        }
+        while self.pieces.len() >= 32 || self.bytes + bytes.len() > LIMIT {
+            self.bytes -= self.pieces.remove(0).bytes.len();
+        }
+        self.bytes += bytes.len();
+        self.pieces.push(VerifiedPiece {
+            owner: owner.to_owned(),
+            key: key.to_owned(),
+            fingerprint,
+            bytes: bytes.to_vec(),
+        });
+    }
+}
 
 pub struct Importer {
     original: History,
@@ -1013,9 +1075,7 @@ pub struct Importer {
     destination: Option<(Vault, u32)>,
     #[cfg(any(test, target_arch = "wasm32"))]
     queued_at: Option<usize>,
-    // One recent, verified base per key. Offline branches can always
-    // fall back to the old reader when a different base is required.
-    recent: std::cell::RefCell<IndexMap<String, (Fingerprint, Vec<u8>)>>,
+    recent: std::cell::RefCell<Recent>,
 }
 
 impl Importer {
@@ -1154,24 +1214,26 @@ impl Importer {
         if id == ROOT {
             return Ok(None);
         }
-        let Some(expected) = self.original.version(id, key) else {
+        let Some((owner, file)) = self
+            .original
+            .path(id)
+            .find_map(|(at, entry)| entry.files.get(key).map(|file| (at, file)))
+        else {
+            return Ok(None);
+        };
+        let Some(expected) = file.value else {
             return Ok(None);
         };
         let mut stack = vec![];
-        let mut path = self.original.path(id);
+        let mut path = self.original.path(owner);
         let mut value = None;
         while let Some((cursor, entry)) = path.next() {
             let Some(file) = entry.files.get(key) else {
                 continue;
             };
             let Some(fingerprint) = file.value else { break };
-            if let Some((_, bytes)) = self
-                .recent
-                .borrow()
-                .get(key)
-                .filter(|(fp, _)| *fp == fingerprint)
-            {
-                value = Some(bytes.clone());
+            if let Some(bytes) = self.recent.borrow_mut().get(cursor, key, fingerprint) {
+                value = Some(bytes);
                 break;
             }
             if file.from_source {
@@ -1191,13 +1253,7 @@ impl Importer {
             return Err(INVALID);
         }
         if let Some(bytes) = &value {
-            if bytes.len() <= 1 << 20 {
-                let mut cache = self.recent.borrow_mut();
-                if cache.len() >= 32 {
-                    cache.shift_remove_index(0);
-                }
-                cache.insert(key.into(), (expected, bytes.clone()));
-            }
+            self.recent.borrow_mut().insert(owner, key, expected, bytes);
         }
         Ok(value)
     }

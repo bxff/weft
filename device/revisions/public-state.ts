@@ -12,7 +12,7 @@ const hash = (source: Frozen, key: string) => source.stream.fingerprint(source.v
 type Snapshot = Map<string, Uint8Array>
 type Sheet = { id: string; template?: { value: unknown }; redir?: { value: number } }
 
-function reject(reason: 'source' | 'ink' | 'edit' | 'image' | 'shape' | 'catalogue'): never {
+function reject(reason: 'source' | 'ink' | 'edit' | 'image' | 'shape' | 'catalogue' | 'recovered'): never {
     throw Object.assign(Error('Cannot share this notebook'), { sharing: reason })
 }
 
@@ -120,13 +120,21 @@ async function image(source: Frozen, page: string, name: string) {
     return bytes
 }
 
-async function page(source: Frozen, id: string, output?: Snapshot, sparse = false, privateMerge = false) {
+async function page(source: Frozen, id: string, output?: Snapshot, sparse = false, privateMerge = false, preview = false) {
     const raw = await read(source, id + '/ink')
     let ink: Uint8Array | undefined
-    try {
-        if (raw?.length) ink = guest_ink(raw)
-        else if (raw || !sparse) reject('ink')
-    } catch { reject('ink') }
+    let recovered = false
+    if (raw?.length) {
+        try { ink = guest_ink(raw) }
+        catch {
+            // Fresh IDs are only safe on a frozen view. Editors and guest
+            // validation must still address the original native placements.
+            if (!preview || !output) reject('ink')
+            try { ink = source.stream.log.preview_ink(source.version, id + '/ink') }
+            catch { reject('ink') }
+            recovered = true
+        }
+    } else if (raw || !sparse) reject('ink')
     if (ink) output?.set(id + '/ink', ink)
     const assets = new Set(ink ? guest_assets(ink) : [])
     const overlay = await read(source, id + '/overlay')
@@ -138,23 +146,24 @@ async function page(source: Frozen, id: string, output?: Snapshot, sparse = fals
             // Private tombstones and detached browser objects are history.
             // Their remaining visible strokes already live in the .rm.
             const view = output || privateMerge ? { shapes: value.shapes.filter(shape => shape.state === 'live') } : value
+            if (recovered && view.shapes.length) reject('recovered')
             if (view.shapes.length || !output) {
                 const { safeOverlay } = await import('../../apps/web/src/lib/branches/shape-guard')
                 if (!ink || !safeOverlay(view, ink)) reject('shape')
                 output?.set(id + '/overlay', encode(view))
             }
-        } catch { reject('shape') }
+        } catch { reject(recovered ? 'recovered' : 'shape') }
     }
     return assets
 }
 
 /** Construct only a new visible notebook, never a filtered private history.
  * Read every resource from the same immutable source. */
-export async function publicState(source: Frozen, audience?: Frozen, load?: ReadTemplates): Promise<Snapshot> {
+export async function publicState(source: Frozen, audience?: Frozen, load?: ReadTemplates, preview = false): Promise<Snapshot> {
     if (audience && (!audience.stream.connection.shared || audience.stream.connection.guest)) reject('source')
     const output: Snapshot = new Map()
     for (const id of await catalogue(source, output, false, audience, load)) {
-        const assets = await page(source, id, output, output.has('pdf'))
+        const assets = await page(source, id, output, output.has('pdf'), false, preview)
         for (const name of assets) output.set(id + '/' + name, await image(source, id, name))
         // Retain only tombstones the audience has already seen. A guest's
         // undo may restore one of those IDs after an owner round trip. The

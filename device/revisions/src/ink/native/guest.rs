@@ -15,7 +15,83 @@ pub fn guest_assets(bytes: &[u8]) -> Result<Vec<String>, String> {
 
 fn project(bytes: &[u8]) -> Option<Vec<u8>> {
     let names = authors(bytes)?;
+    let page = Page::read(bytes, &Slots::new(&names, &names)?)?;
+    export(names, page, bytes.len())
+}
+
+// A one-shot picture never accepts updates addressed to its marks. Only
+// copy an entirely visible scene whose erased rows are unreferenced gaps.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn recovered_preview(bytes: &[u8]) -> Option<Vec<u8>> {
+    changes::recovered_pen(bytes)?;
+    let mut names = authors(bytes)?;
     let mut page = Page::read(bytes, &Slots::new(&names, &names)?)?;
+    require(
+        page.images.is_empty() && page.text.iter().all(|t| t.deleted_spans().next().is_none()),
+    )?;
+    require(
+        page.attached(
+            page.layers
+                .keys()
+                .copied()
+                .chain(page.items.values().map(|i| i.parent)),
+        )?
+        .values()
+        .all(|&live| live),
+    )?;
+    let mut order = page.display_order(&names)?;
+    let mut moved = None;
+    for (&id, item) in &mut page.items {
+        match item.value {
+            Value::Line(pen, time, origin) if time == id && id.0 != 0 => {
+                if let Some(old) = origin {
+                    require(page.layers.contains_key(&old) && moved.replace(old).is_none())?;
+                }
+                item.value = Value::Line(pen, id, None);
+            }
+            Value::Empty if item.header[3] == 5 && item.links.deleted == 1 => (),
+            Value::Group(_) => (),
+            _ => return None,
+        }
+    }
+    page.items.retain(|_, item| item.value != Value::Empty);
+    order.retain(|id| page.items.contains_key(id));
+    page.order
+        .retain(|r| !matches!(r, Record::Item(id) if !page.items.contains_key(id)));
+    for item in page.items.values() {
+        for edge in [item.links.left, item.links.right] {
+            require(edge == END || page.items.get(&edge)?.parent == item.parent)?;
+        }
+    }
+    // A portable ID is its author UUID and clock. Fresh names in the same
+    // order retain layer and pen ordering without exporting old identities.
+    let mut used: HashSet<_> = names.values().copied().collect();
+    let mut fresh = Vec::with_capacity(names.len());
+    for _ in 0..names.len() {
+        let name = crate::random::<16>().ok()?;
+        require(name != [0; 16] && used.insert(name))?;
+        fresh.push(name);
+    }
+    fresh.sort_unstable();
+    let mut slots: Vec<_> = names.values_mut().collect();
+    slots.sort_unstable_by_key(|v| **v);
+    for (slot, name) in slots.into_iter().zip(fresh) {
+        *slot = name;
+    }
+    let picture = export(names.clone(), page.clone(), bytes.len())?;
+    let check = aligned(Some(&picture), &names)?;
+    require(
+        check.display_order(&names)? == order
+            && check.items == page.items
+            && check.layers == page.layers
+            && check.trees == page.trees
+            && check.text == page.text
+            && check.info == page.info,
+    )?;
+    Some(picture)
+}
+
+fn export(names: Table, mut page: Page<'_>, size: usize) -> Option<Vec<u8>> {
     require(!page.opaque_bytes() && page.unbound.is_empty())?;
     // A legacy compact erase can overlap a layer membership. The index
     // used to associate overlays is approximate for such pages and must
@@ -90,7 +166,7 @@ fn project(bytes: &[u8]) -> Option<Vec<u8>> {
         }
     }
     let page = Page { order, ..page };
-    let bytes = page.write(&retained, &names, bytes.len())?;
+    let bytes = page.write(&retained, &names, size)?;
     let view = changes::identity_apply(&[changes::native_changes(None, &bytes)?])?;
     images::bindings(view.page())?;
     Some(view.page().to_vec())

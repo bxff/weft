@@ -433,19 +433,22 @@ impl Log {
     // Comparing those ranks across the two complete logs distinguishes a
     // genuinely shared retirement from an ID reused on only one side, even
     // when both live sheets have identical paper and empty native bytes.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub(super) fn retirements(&self, page: &str) -> R<BTreeSet<Rank>> {
         if self.prefix.is_some() {
             return Err(HISTORY);
         }
         let mut cuts = BTreeSet::new();
         let ink = format!("{page}/ink");
+        let visible = self.paper_scope(None)?;
         for (at, row) in self.paths.get(&ink).into_iter().flatten() {
-            if row.visible(None) && matches!(row.data, Change::Remove) {
+            if matches!(row.data, Change::Remove) && row.visible(None)
+                || matches!(row.data, Change::ArchiveAppend(..))
+                    && row.visible(visible.for_key(&ink))
+            {
                 cuts.insert(at.clone());
             }
         }
-        let visible = self.paper_scope(None)?;
         let id = (page.to_owned(), "id".into());
         let deleted = (page.to_owned(), "deleted".into());
         for (at, row) in self.paths.get("content").into_iter().flatten() {

@@ -9,8 +9,9 @@ impl Log {
         if !path.values().rev().any(|v| {
             v.visible(have)
                 && match &v.data {
-                    Change::Opaque(..) => true,
+                    Change::Opaque(..) | Change::Pending(..) => true,
                     Change::Native(edit) => edit.may_split(before),
+                    Change::Converted(_, edit) => edit.original() == Some(before),
                     _ => false,
                 }
         }) {
@@ -27,9 +28,27 @@ impl Log {
             {
                 HeldInk::SplitText
             }
+            Change::Converted(_, edit)
+                if edit.original() == Some(before) && ink::held_replacement(before) =>
+            {
+                HeldInk::Replacement
+            }
+            Change::Pending(patch) if patch.after == digest => HeldInk::Replacement,
             Change::Opaque(_, file) if file.digest() == digest => {
-                let prior = selected.find(|v| !matches!(v.data, Change::Opaque(Some(_), _)));
-                if matches!(
+                let mut repeated = true;
+                let prior = selected.find(|v| {
+                    if let Change::Opaque(Some(_), file) = &v.data {
+                        repeated &= file.digest() == digest;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if repeated
+                    && matches!(prior.map(|v| &v.data), Some(Change::Pending(patch)) if patch.after == digest)
+                {
+                    HeldInk::Replacement
+                } else if matches!(
                     prior.map(|v| &v.data),
                     Some(Change::Native(edit)) if edit.split_original().is_some()
                 ) {
@@ -42,8 +61,17 @@ impl Log {
             }
             _ => return None,
         };
-        matches!(self.view(key, have), Ok(delta::Cached::Opaque(f)) if f.digest() == digest)
-            .then_some(held)
+        match self.view(key, have).ok()? {
+            delta::Cached::Opaque(f) if f.digest() == digest => Some(held),
+            // A witnessed occupied layer is displayable but still needs
+            // exact replacement semantics for every subsequent edit.
+            delta::Cached::Original(raw, _)
+                if matches!(latest.data, Change::Pending(_)) && raw == before =>
+            {
+                Some(held)
+            }
+            _ => None,
+        }
     }
 
     /// Derive editable label/shape consequences from the same native page

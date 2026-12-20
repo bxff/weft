@@ -170,7 +170,7 @@ export async function sendConverted(stream: Pick<Stream, 'stage' | 'send'>, save
 // against the local signed receipt, so the whole sequence is retryable.
 export async function convert(stream: Stream, anchor: string) {
     const generation = stream.generation
-    if (generation) await stream.originals()
+    await stream.originals()
     const input = generation ? PreviousLog.resume(stream.log, generation, JSON.stringify(
         (await stream.cache.saved()).filter(row => row.generation < generation)
             .map(row => [row.generation, row.writer, row.seq]),
@@ -190,13 +190,17 @@ export async function convert(stream: Stream, anchor: string) {
             stream.connection.replayProgress?.transferred?.()
         }
         if (!seen.size) {
-            if (stream.log.contains(anchor)) return pending
+            if (stream.log.contains(anchor)) {
+                stream.replayStep(() => validate(() => stream.log.state_hash()))
+                return pending
+            }
             throw new ImportFailure('Missing notebook history')
         }
         stream.replayStep(() => validate(() => input.convert(stream.generation)))
         // Verify every converted edit and its resources locally before the
         // first append. Other browsers derive the same logical commitments.
         const check = new ClientLog(stream.vault)
+        let combined: ClientLog | undefined
         const staged = new Map<string, Uint8Array>()
         const uploads: Save[] = []
         const commitments: string[] = []
@@ -211,21 +215,35 @@ export async function convert(stream: Stream, anchor: string) {
                     if (!bytes) throw new ImportFailure('Missing resource in converted notebook')
                     return [id, bytes]
                 }))
-                stream.replayStep(() => validate(() => withBlobs(refs, data => check.receive(raw, data))))
+                stream.replayStep(() => validate(() => withBlobs(refs, data => {
+                    check.receive(raw, data)
+                    const missing = stream.log.eligible(raw)
+                    if (missing && stream.log.count()) {
+                        combined ??= stream.log.copy()
+                        combined.receive(raw, data)
+                    }
+                    if (missing || !stream.confirmed(save.commitment)) uploads.push(save)
+                })))
                 stream.connection.replayProgress?.transferred?.()
-                if (stream.log.eligible(raw) || !stream.confirmed(save.commitment)) {
-                    uploads.push(save)
-                }
                 commitments.push(save.commitment)
             }
             if (!(check.contains(anchor) || generation && stream.confirmed(anchor)) || check.held()) {
                 throw new ImportFailure('Incomplete notebook history')
             }
-        } finally { check.free() }
+            // A complete set of individual receipts can still describe an unreadable page.
+            stream.replayStep(() => validate(() => {
+                check.state_hash()
+                if (stream.log.count()) (combined ?? stream.log).state_hash()
+            }))
+        } finally {
+            combined?.free()
+            check.free()
+        }
         await sendConverted(stream, uploads, staged)
         await stream.pull()
         if (commitments.some(id => !stream.confirmed(id)) || !stream.log.contains(anchor))
             throw new ImportFailure('One or more saves still need verification')
+        stream.replayStep(() => validate(() => stream.log.state_hash()))
         return pending
     } finally { input.free() }
 }

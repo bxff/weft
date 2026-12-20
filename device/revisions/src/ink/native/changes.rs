@@ -14,14 +14,15 @@ use std::cmp::Reverse;
 mod items;
 mod restore;
 pub use restore::native_restore;
-#[cfg(unix)]
-pub(crate) use restore::rebind_physical;
 #[cfg(test)]
 pub(crate) use restore::restore_annotation;
 pub(super) use restore::Restore;
 pub(crate) use restore::{
-    append_projected, covered_tail, import_snapshot, rebind_snapshot, recorded_restore,
+    append_projected, archive_append, covered_tail, import_snapshot, rebind_snapshot,
+    recorded_restore, selected_snapshot,
 };
+#[cfg(unix)]
+pub(crate) use restore::{covered_append, rebind_physical};
 mod materialize;
 pub(super) use materialize::sequence_item;
 
@@ -68,6 +69,18 @@ pub struct NativeChange {
 }
 
 impl NativeChange {
+    // Only an actual row of a signed observation is erase evidence. A
+    // materialized checkpoint can also contain hidden competing strokes.
+    pub(crate) fn erased_pens(
+        &self,
+        ids: &HashSet<Portable>,
+    ) -> Option<HashMap<Portable, Portable>> {
+        if self.initial || !self.records.evidence.generated.is_empty() {
+            return None;
+        }
+        erased_pen_layers(&self.records.bytes, ids)
+    }
+
     /// Exact source bytes are available for an initial enrollment only.
     pub fn original(&self) -> Option<&[u8]> {
         self.initial.then_some(self.records.bytes.as_slice())
@@ -108,12 +121,24 @@ impl NativeChange {
     // also has to match an independently authenticated full-file digest:
     // the old archive at selection or the replacement's signed predecessor.
     // Never expose an inferred concatenation as an original.
-    pub(crate) fn held_original(edits: &[&Self], expected: Option<[u8; 32]>) -> Option<Vec<u8>> {
+    pub(crate) fn held_original(
+        edits: &[&Self],
+        expected: Option<[u8; 32]>,
+        converted: bool,
+    ) -> Option<Vec<u8>> {
         let (&first, tail) = edits.split_first()?;
         let raw = first.original()?;
         if tail.is_empty() {
             require(expected.is_none_or(|hash| <[u8; 32]>::from(Sha256::digest(raw)) == hash))?;
-            require(observe(None, raw, |p| p.unattached_ink())? == *first)?;
+            // A complete conversion already matched its exact predecessor.
+            // Recapture every record and witness before exposing its bytes.
+            // The older enrollment and sparse append rules stay unchanged.
+            let check = if converted {
+                observe(None, raw, |p| p.unattached_ink() || p.missing_pen_layer())
+            } else {
+                observe(None, raw, |p| p.unattached_ink())
+            };
+            require(check? == *first)?;
             return Some(raw.to_vec());
         }
         let expected = expected?;
@@ -166,6 +191,32 @@ pub struct NativeCheckpoint {
 impl NativeCheckpoint {
     pub fn page(&self) -> &[u8] {
         &self.view.bytes
+    }
+
+    // Empty rows generated for hidden rivals or split from a compact
+    // erase do not certify an independent retirement of a revived pen.
+    pub(crate) fn explicit_alias_erases(
+        &self,
+        aliases: &BTreeMap<Portable, Portable>,
+    ) -> Option<()> {
+        let ids = aliases
+            .iter()
+            .flat_map(|(&a, &b)| [a, b])
+            .map(|(name, clock)| (uuid(name), clock))
+            .collect::<HashSet<_>>();
+        let e = &self.view.evidence;
+        require(
+            !self.selected_conversion()
+                && !e
+                    .generated
+                    .iter()
+                    .chain(&e.implicit)
+                    .any(|p| ids.contains(p))
+                && !e
+                    .winners
+                    .iter()
+                    .any(|(a, b)| ids.contains(a) || ids.contains(b)),
+        )
     }
 
     /// Domain-separated input to the caller's keyed, encrypted receipt.
@@ -451,6 +502,162 @@ impl<'a> Page<'a> {
             })
     }
 
+    // Complete replacements can retain any number of pen lists on
+    // missing layers, including strokes by other writers and singleton
+    // tombstones. An absent node supplies no membership or visibility.
+    // Keep the older enrollment test separate: changing it would change
+    // existing import commitments.
+    fn missing_pen_layer(&self) -> bool {
+        self.valid_undeclared_pens(false) && self.occupied_layers().next().is_none()
+    }
+
+    fn occupied_layers(&self) -> impl Iterator<Item = Key> + '_ {
+        self.layers
+            .keys()
+            .chain(self.trees.keys())
+            .filter(|id| self.items.contains_key(*id))
+            .copied()
+    }
+
+    fn valid_undeclared_pens(&self, allow_empty: bool) -> bool {
+        let mut missing = BTreeSet::new();
+        for item in self.items.values() {
+            let parent = item.parent;
+            if item.header[3] == 6 || self.declared_parent(parent) {
+                continue;
+            }
+            if parent.0 == 0
+                || parent.1 == 0
+                || item.header[0] != 0
+                || item.header[3] != 5
+                || parent == item.links.id
+                // The native reader stops at a missing parent before
+                // ordering this list. Keep dangling and rewritten links
+                // byte-for-byte. Never use them to resolve the parent.
+                || item.links.id.1 == 0
+                || item.links.left == item.links.id
+                || item.links.right == item.links.id
+                || !(matches!(item.value, Value::Line(..))
+                    || matches!(item.value, Value::Empty) && item.links.deleted == 1)
+            {
+                return false;
+            }
+            missing.insert(parent);
+        }
+        // Check range interiors across *all* affected IDs. Membership
+        // references, in contrast, are expected on the declared layers.
+        let mut guarded = missing.clone();
+        if allow_empty {
+            guarded.extend(self.occupied_layers());
+        }
+        let occupied = |start: Key, end: u64| {
+            guarded
+                .range(start..)
+                .next()
+                .is_some_and(|id| id.0 == start.0 && id.1 < end)
+        };
+        (allow_empty || !missing.is_empty())
+            && !self.trees.is_empty()
+            && !self
+                .trees
+                .values()
+                .any(|node| missing.contains(&node.parent))
+            && !self.items.values().any(|item| {
+                matches!(item.value, Value::Group(node) if missing.contains(&node))
+                    // A different ordinary pen can use this exact ID.
+                    // It is never a layer. Reject overlapping ranges and
+                    // membership IDs rather than interpreting either one.
+                    || occupied(item.links.id, item.end())
+                        && !self.occupying_pen(item)
+                        && !(allow_empty && !missing.contains(&item.links.id)
+                            && self.occupying_erase(item))
+            })
+            && !self
+                .info
+                .as_ref()
+                .and_then(|i| i.target(0x1c))
+                .is_some_and(|id| missing.contains(&id))
+            && !self
+                .text
+                .as_ref()
+                .is_some_and(|t| t.spans().any(|(start, end)| occupied(start, end)))
+    }
+
+    // 3.29 indexes the layer declaration separately from the pen list.
+    // A pending splice already proved the original pen and its exact
+    // retirement. Require its single surviving move and a complete,
+    // independently reachable layer. Never use this for global ID lookup.
+    pub(super) fn recovered_layer(&self, id: Key) -> Option<()> {
+        let old = self.items.get(&id)?;
+        require(
+            id.0 != 0
+                && self.occupying_erase(old)
+                && !self.opaque_bytes()
+                && self.unbound.is_empty(),
+        )?;
+        let mut declared = HashSet::from([ROOT]);
+        let mut moved = None;
+        let mut child = false;
+        for &record in &self.order {
+            match record {
+                Record::Tree(node) | Record::Layer(node) => {
+                    declared.insert(node);
+                }
+                Record::Item(key) => {
+                    let item = self.items.get(&key)?;
+                    // The reader skips rows preceding both declarations.
+                    require(
+                        declared.contains(&item.parent)
+                            && item.links.left != id
+                            && item.links.right != id,
+                    )?;
+                    if item.parent == id {
+                        require(self.occupying_erase(item))?;
+                        child = true;
+                    }
+                    if matches!(item.value, Value::Line(_, _, Some(origin)) if origin == id) {
+                        require(
+                            item.parent != old.parent
+                                && item.parent != id
+                                && self.occupying_pen(item)
+                                && moved.replace(item.parent).is_none(),
+                        )?;
+                    }
+                }
+                _ => (),
+            }
+        }
+        require(child)?;
+        let attached = self.attached([id, old.parent, moved?])?;
+        require(attached.values().all(|&live| live))?;
+        for item in self.items.values() {
+            if let Value::Group(node) = item.value {
+                if attached.contains_key(&node) {
+                    require(self.trees.get(&node)?.parent == item.parent)?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn occupying_pen(&self, item: &Item) -> bool {
+        self.pen_slot(item) && matches!(item.value, Value::Line(..))
+    }
+
+    fn occupying_erase(&self, item: &Item) -> bool {
+        self.pen_slot(item) && item.links.deleted == 1 && item.value == Value::Empty
+    }
+
+    fn pen_slot(&self, item: &Item) -> bool {
+        item.header[0] == 0
+            && item.header[3] == 5
+            && item.parent != item.links.id
+            && item.links.id.1 != 0
+            && item.links.id != item.links.left
+            && item.links.id != item.links.right
+            && self.declared_parent(item.parent)
+    }
+
     fn declared_parent(&self, id: Key) -> bool {
         id == ROOT || self.layers.contains_key(&id) || self.trees.contains_key(&id)
     }
@@ -572,6 +779,90 @@ pub fn native_changes(installed: Option<&[u8]>, observed: &[u8]) -> Option<Nativ
 
 pub(crate) fn unattached_ink(raw: &[u8]) -> bool {
     observe(None, raw, |page| page.unattached_ink()).is_some()
+}
+
+pub(crate) fn pending_ink(raw: &[u8]) -> bool {
+    observe(None, raw, |page| page.missing_pen_layer()).is_some()
+}
+
+// A subsequent save may finally declare the layer but keep the pen
+// that already used that ID. The normal identity check must still fail.
+// Require a signed pen occupying that slot on both sides and an actual
+// layer, tree and membership. Its payload and stamp can be rewritten.
+// Do not infer that these are equivalent strokes or merge their bytes.
+pub(crate) fn pending_successor(old: &[u8], new: &[u8]) -> bool {
+    if pending_ink(new) {
+        return true;
+    }
+    fn continued(old: &[u8], new: &[u8]) -> Option<()> {
+        let names = authors(new)?;
+        let mut table = names.clone();
+        table.insert(0, SYSTEM);
+        let next = Page::view(new, &Slots::new(&names, &table)?, &table)?;
+        let ids = next.occupied_layers().collect::<BTreeSet<_>>();
+        require(!ids.is_empty() && next.valid_undeclared_pens(true))?;
+        let prior_names = authors(old)?;
+        extend_authors(&mut table, &prior_names)?;
+        let prior = Page::view(old, &Slots::new(&prior_names, &table)?, &table)?;
+        let previous = prior
+            .items
+            .values()
+            .filter(|i| i.header[3] == 5)
+            .map(|i| i.parent)
+            .collect::<BTreeSet<_>>();
+        let members = next
+            .items
+            .values()
+            .filter_map(|i| match i.value {
+                Value::Group(node) => Some(node),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        for id in ids {
+            let pen = next.items.get(&id)?;
+            let old = prior.items.get(&id)?;
+            let established = prior.layers.contains_key(&id) && prior.trees.contains_key(&id);
+            // A singleton deletion cannot initiate the collision. It must
+            // retire a previously proven occupant with identical header,
+            // parent and insertion links, or repeat that exact tombstone.
+            let live = next.occupying_pen(pen) && prior.occupying_pen(old);
+            let retired = established
+                && next.occupying_erase(pen)
+                && (prior.occupying_pen(old) && old.erase(old.header) == *pen
+                    || prior.occupying_erase(old) && old == pen);
+            require(
+                id.0 != 0
+                    && id.1 != 0
+                    && next.trees.contains_key(&id)
+                    && next.layers.contains_key(&id)
+                    && members.contains(&id)
+                    && (live || retired)
+                    && (established || !prior.declared_parent(id) && previous.contains(&id)),
+            )?;
+        }
+        native_changes(None, new)?;
+        Some(())
+    }
+    continued(old, new).is_some()
+}
+
+// Only a checked pending chain may request this view. Check both physical
+// order and the canonical re-emission. The raw file stays authoritative.
+pub(crate) fn recovered_pen(raw: &[u8]) -> Option<NativeCheckpoint> {
+    let edit = observe(None, raw, |page| {
+        page.occupied_layers().next().is_some()
+            && ranges(&page.items)
+                .and_then(|spans| page.check_ranges(spans, RangeUse::Recovered))
+                .is_some()
+    })?;
+    apply(None, std::iter::once(&edit), RangeUse::Recovered)
+}
+
+pub(crate) fn held_replacement(raw: &[u8]) -> bool {
+    observe(None, raw, |page| {
+        page.missing_pen_layer() && !page.unattached_ink()
+    })
+    .is_some()
 }
 
 // Both arguments are complete files here. Never turn an unsupported
@@ -719,8 +1010,8 @@ pub(crate) fn identity_apply(changes: &[NativeChange]) -> Option<NativeCheckpoin
     apply(None, changes.iter(), RangeUse::Identity)
 }
 
-pub(crate) fn identity_hash(page: &[u8]) -> Option<[u8; 32]> {
-    Some(identity_apply(&[native_changes(None, page)?])?.normalized_hash())
+pub(crate) fn identity_hash(initial: NativeChange) -> Option<[u8; 32]> {
+    Some(identity_apply(&[initial])?.normalized_hash())
 }
 
 // A journal path owns all of its source bytes and witnesses already.
