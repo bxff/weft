@@ -56,8 +56,8 @@
         <p class="mt-2 mb-4">
             Install <a href="https://bun.sh/docs/installation" class="wf-link">Bun</a>,
             <a href="https://nodejs.org/" class="wf-link">Node.js</a> 22.2 or later and OpenSSH.
-            For the verified release, install a recent <a href="https://cli.github.com/" class="wf-link">GitHub CLI</a>
-            and run <code class="wf-icode">gh auth login</code> for GitHub.com.
+            Install a recent <a href="https://cli.github.com/" class="wf-link">GitHub CLI</a> to verify the tablet release.
+            You don’t need to sign in to GitHub.
             You can also <a class="wf-link" href="/docs/tools#build-from-source">build from source</a>.
         </p>
         <p class="my-4">
