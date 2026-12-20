@@ -124,6 +124,7 @@ jobs:
       - name: Smoke test the packed npm installer
         run: npm run test:package --workspace @bxff/weft
       - run: bun test --timeout 180000 apps/cli
+      - run: bun test tools/weft-tablet/notebook.test.ts
 
   native:
     env:
@@ -149,15 +150,22 @@ jobs:
         working-directory: device
       - name: Check bounded history batches and interrupted retries
         run: python3 -B scripts/test-history-batches.py
+
+  tablet-tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
       - name: Test the private tablet toolkit and check its Paper Pro target
         run: |
           cargo test --locked
           cargo check --locked --target aarch64-unknown-linux-musl
         working-directory: tools/weft-tablet
-      - uses: ./.github/actions/postgres
-      - uses: oven-sh/setup-bun@v2
-      - run: bun install --frozen-lockfile
-      - run: bun test tools/weft-tablet/notebook.test.ts
 
   daemon:
     runs-on: ubuntu-24.04
