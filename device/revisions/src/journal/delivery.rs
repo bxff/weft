@@ -23,11 +23,19 @@ pub struct OriginalInk {
     key: String,
     bytes: Vec<u8>,
     prior_hash: String,
+    earlier: BTreeSet<String>,
     verified_at: String,
 }
 
 impl OriginalInk {
-    /// Only the two authenticated physical files can precede the new ink.
+    /// The native index may lag the page by more than one interrupted save.
+    pub fn index_hashes(&self) -> Vec<String> {
+        let mut hashes = self.earlier.clone();
+        hashes.extend(self.predecessor_hashes());
+        hashes.into_iter().collect()
+    }
+
+    /// The two authenticated physical files at the interrupted save.
     pub fn predecessor_hashes(&self) -> [String; 2] {
         [
             self.prior_hash.clone(),
@@ -378,7 +386,7 @@ impl Journal {
             return Err(invalid());
         }
         let observed = self.read(&copy.view.id, key)?.ok_or_else(invalid)?;
-        let bytes =
+        let (bytes, earlier) =
             crate::legacy::disk::installed_before_upgrade(self, &d.writer, d, key, &observed)?;
         let signed = self
             .log
@@ -427,6 +435,7 @@ impl Journal {
             key: key.into(),
             bytes,
             prior_hash: hex::encode(Sha256::digest(&observed)),
+            earlier,
             verified_at: self.log.tag(),
         })
     }

@@ -711,7 +711,7 @@ impl Notebook {
                     // rename. Compare every verified predecessor under one
                     // tree lock, without retrying a failed lock or file check.
                     let prior = match &original {
-                        Some(proof) => proof.predecessor_hashes().to_vec(),
+                        Some(proof) => proof.index_hashes(),
                         None => c.prior.iter().chain(&c.continued).cloned().collect(),
                     };
                     store
