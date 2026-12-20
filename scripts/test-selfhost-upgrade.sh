@@ -35,6 +35,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# When moving from unmanaged to managed at the same commit, both browser
+# builds compile the same Rust source. Reuse only that disposable Cargo
+# output. A real version change must build against its own target tree.
+if [[ "$previous" == "$WEFT_UPGRADE_COMMIT" ]]; then
+    export CARGO_TARGET_DIR="$scratch/cargo-target"
+fi
+
 port=$(node -e 'require("node:net").createServer().listen(0, "127.0.0.1", function() { console.log(this.address().port); this.close() })')
 origin="http://127.0.0.1:$port"
 export WEFT_HEALTH_URL="$origin/api/health"

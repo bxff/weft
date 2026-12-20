@@ -43,12 +43,11 @@ jobs:
 
   web-and-cloud:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: ./.github/actions/postgres
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
@@ -72,6 +71,51 @@ jobs:
           test -z "$(git ls-files 'apps/web/static/fonts/native-profile/**')"
       - run: bun test scripts/stage-native-font-profile.test.mjs scripts/home-hero.test.mjs
       - run: bunx tsc -b --force
+      - run: bun test --timeout 180000 packages apps/web infra/deletion-witness
+
+  cloud:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/postgres
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.3"
+      - run: bun install --frozen-lockfile
+      - run: bun test --timeout 180000 --shard=${{ matrix.part }}/2 apps/cloud
+
+  web-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: device
+          shared-key: device-release
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cache/weft/wasm-bindgen-*/bin
+          key: bindgen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('device/Cargo.lock') }}
+      - uses: ./.github/actions/postgres
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.3"
+      - run: bun install --frozen-lockfile
       - run: bun run check
         working-directory: apps/web
         env:
@@ -79,11 +123,53 @@ jobs:
           PUBLIC_CLERK_PUBLISHABLE_KEY: ""
       - name: Smoke test the packed npm installer
         run: npm run test:package --workspace @bxff/weft
-      - run: bun test --timeout 180000 packages apps/cli apps/cloud apps/web infra/deletion-witness
+      - run: bun test --timeout 180000 apps/cli
+      - run: bun test tools/weft-tablet/notebook.test.ts
+
+  native:
+    env:
+      # Keep debug checks. Unoptimized native page replay dominates this suite.
+      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
+      CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: device
+          shared-key: device-tests
+      - run: cargo test
+        working-directory: device
+      - name: Check bounded history batches and interrupted retries
+        run: python3 -B scripts/test-history-batches.py
+
+  tablet-tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - name: Test the private tablet toolkit and check its Paper Pro target
+        run: |
+          cargo test --locked
+          cargo check --locked --target aarch64-unknown-linux-musl
+        working-directory: tools/weft-tablet
 
   daemon:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -91,31 +177,28 @@ jobs:
       - uses: ./.github/actions/postgres
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-unknown-linux-musl,wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: device
           shared-key: device-release
-      - run: cargo test
-        working-directory: device
-      - name: Check bounded history batches and interrupted retries
-        run: python3 -B scripts/test-history-batches.py
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cache/weft/wasm-bindgen-*/bin
+          key: bindgen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('device/Cargo.lock') }}
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.3"
+      - run: bun install --frozen-lockfile
       - run: cargo build --release
         working-directory: device
-      - name: Test the private tablet toolkit and check its Paper Pro target
-        run: |
-          cargo test --locked
-          cargo check --locked --target aarch64-unknown-linux-musl
-        working-directory: tools/weft-tablet
-      - uses: oven-sh/setup-bun@v2
-      - run: bun install --frozen-lockfile
       - name: Build and test the encrypted notebook client
         run: |
           sh device/revisions/build.sh
           bunx tsc --noEmit --target es2022 --lib esnext,dom,dom.iterable --module esnext --moduleResolution bundler --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes --typeRoots apps/cloud/node_modules/@types --types bun device/revisions/*.ts device/revisions/examples/*.ts apps/cli/src/mcp.ts apps/cli/test/{mcp,planner,scene,shapes}.test.ts
           cargo build --manifest-path device/Cargo.toml --locked -p weft-revisions --example bridge
           bun test --timeout 180000 device/revisions/*.test.ts
-      - run: bun test tools/weft-tablet/notebook.test.ts
       - run: bun test apps/cli/test/native-capture.test.ts apps/cli/test/manual-rollback.test.ts
         env:
           WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
@@ -138,6 +221,10 @@ jobs:
         with:
           workspaces: device
           shared-key: device-release
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cache/weft/wasm-bindgen-*/bin
+          key: bindgen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('device/Cargo.lock') }}
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
@@ -159,6 +246,41 @@ jobs:
           overwrite: true
           retention-days: 30
 
+  # This drill builds both revisions itself. Waiting for the web artifact
+  # would put two full browser builds on the same critical path.
+  upgrade:
+    needs: browser-scope
+    if: needs.browser-scope.outputs.required == 'true'
+    env:
+      WEFT_E2E_FULL_CHROMIUM: "1"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cache/weft/wasm-bindgen-*/bin
+          key: bindgen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('device/Cargo.lock') }}
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.3"
+      - run: bun install --frozen-lockfile
+      - name: Install Chromium
+        run: |
+          # Playwright only needs Ubuntu packages. A failed Microsoft feed can block apt update.
+          for feed in /etc/apt/sources.list.d/*.{list,sources}; do
+            if grep -qsF 'packages.microsoft.com/ubuntu/' "$feed"; then
+              sudo mv "$feed" "$feed.disabled"
+            fi
+          done
+          node node_modules/@playwright/test/cli.js install --with-deps --no-shell chromium
+      - name: Upgrade a running self-host install with pending browser edits
+        run: bash scripts/test-selfhost-upgrade.sh
+
   e2e:
     needs: prepare-e2e
     runs-on: ubuntu-24.04
@@ -166,15 +288,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [browser, self-host]
+        suite: [browser]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        include:
+          - suite: self-host
+            shard: 0
     env:
       WEFT_E2E_FULL_CHROMIUM: "1"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: ${{ matrix.suite != 'self-host' && 1 || 0 }}
       - uses: ./.github/actions/postgres
+        if: matrix.suite == 'browser'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: e2e-inputs
@@ -197,12 +323,9 @@ jobs:
       - name: Smoke test password-based self-hosting without Weft’s hosted servers
         if: matrix.suite == 'self-host'
         run: bash scripts/test-selfhost.sh
-      - name: Upgrade a running self-host install with pending browser edits
-        if: matrix.suite == 'self-host'
-        run: bash scripts/test-selfhost-upgrade.sh
       - name: Exercise the encrypted library and editor
         if: matrix.suite == 'browser'
-        run: node node_modules/@playwright/test/cli.js test --workers=1
+        run: node node_modules/@playwright/test/cli.js test --workers=1 --shard=${{ matrix.shard }}/8
       - name: Verify an encrypted notebook opens with visible ink in a fresh browser
-        if: matrix.suite == 'browser'
+        if: matrix.suite == 'browser' && matrix.shard == 1
         run: WEFT_BENCH_RUNS=1 bun --no-env-file apps/web/bench/cold.ts
