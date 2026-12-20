@@ -43,6 +43,39 @@ try {
     assert.equal(state.protocol, 3)
     assert.equal((await page.request.post(origin + '/api/encrypted/v3/changes', { data: [] })).status(), 401)
 
+    async function interruptedLoad(page, attempt, stage) {
+        const failed = (await page.requests()).filter(r => r.failure() || !r.existingResponse()?.ok())
+        const errors = await page.pageErrors()
+        // Chromium can drop imports when Docker changes a network interface.
+        // Never retry a failed write, HTTP error, or application exception.
+        const interrupted = failed.some(r => ['document', 'script', 'fetch', 'xhr'].includes(r.resourceType())) &&
+            failed.every(r => r.method() === 'GET' && new URL(r.url()).origin === origin &&
+                r.failure()?.errorText === 'net::ERR_NETWORK_CHANGED')
+        console.error(stage, 'unavailable at', new URL(page.url()).pathname, 'attempt', attempt + 1, 'JS errors', errors.length)
+        for (const r of failed) {
+            console.error(r.resourceType(), new URL(r.url()).pathname, r.existingResponse()?.status() ?? '-', r.failure()?.errorText ?? '')
+        }
+        return !attempt && interrupted && errors.every(e =>
+            e.message.startsWith('Failed to fetch dynamically imported module: ' + origin + '/_app/'))
+    }
+
+    async function recoveryForm(page) {
+        const recovery = page.getByRole('button', { name: 'Use a recovery code', exact: true })
+        for (let attempt = 0; ; attempt++) {
+            try {
+                await recovery.waitFor({ state: 'visible' })
+                break
+            } catch (error) {
+                if (!await interruptedLoad(page, attempt, 'Recovery form') || page.url() !== origin + '/library') throw error
+                // Keep the fresh browser and its signed-in session. No recovery
+                // code has been entered and the login POST is never repeated.
+                const response = await page.reload()
+                assert.equal(response?.status(), 200, 'Self-host library page')
+            }
+        }
+        await recovery.click()
+    }
+
     async function loginForm(context, page) {
         for (let attempt = 0; ; attempt++) {
             try {
@@ -53,22 +86,9 @@ try {
                 return page
             } catch (error) {
                 if (error.code === 'ERR_ASSERTION') throw error
-                const failed = (await page.requests()).filter(r => r.failure() || !r.existingResponse()?.ok())
-                const errors = await page.pageErrors()
-                // Chromium can drop the first imports when Docker adds a network interface.
-                const interrupted = failed.some(r => ['document', 'script'].includes(r.resourceType())) &&
-                    failed.every(r => new URL(r.url()).origin === origin && r.failure()?.errorText === 'net::ERR_NETWORK_CHANGED')
-                if (!attempt && interrupted && errors.every(e =>
-                    e.message.startsWith('Failed to fetch dynamically imported module: ' + origin + '/_app/'))) {
-                    await page.close()
-                    page = await context.newPage()
-                    continue
-                }
-                console.error('Login form unavailable at', new URL(page.url()).pathname, 'attempt', attempt + 1, 'JS errors', errors.length)
-                for (const r of failed) {
-                    console.error(r.resourceType(), new URL(r.url()).pathname, r.existingResponse()?.status() ?? '-', r.failure()?.errorText ?? '')
-                }
-                throw error
+                if (!await interruptedLoad(page, attempt, 'Login form')) throw error
+                await page.close()
+                page = await context.newPage()
             }
         }
     }
@@ -180,7 +200,7 @@ try {
     const fresh = await loginForm(freshContext, await freshContext.newPage())
     await fresh.getByTestId('selfhost-login').click()
     await fresh.waitForURL(origin + '/library')
-    await fresh.getByRole('button', { name: 'Use a recovery code' }).click()
+    await recoveryForm(fresh)
     await fresh.getByLabel('Recovery code', { exact: true }).fill(code)
     await fresh.getByRole('button', { name: 'Open library' }).click()
     await notebook(fresh).click()
