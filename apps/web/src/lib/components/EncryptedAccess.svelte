@@ -213,7 +213,11 @@
         return time > 0 ? new Date(time).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
             : sortMode === 'lastOpened' ? 'Never opened' : ''
     }
-    const visible = $derived([...(inTrash ? trash : entries).values()].filter(item => here(item) === folder))
+    // Hide just this card while the directory write is pending. Keep the
+    // verified maps intact so a rejected move reveals the latest listing.
+    let trashing = $state.raw<Item>()
+    const visible = $derived([...(inTrash ? trash : entries).values()].filter(item =>
+        here(item) === folder && item.document !== trashing?.document))
     const folders = $derived(visible.filter(item => item.kind === 'folder').sort(byName))
     const notebooks = $derived(visible.filter(item => item.kind !== 'folder').sort((a, b) =>
         Number(!!b.metadata.pinned) - Number(!!a.metadata.pinned) || order(b) - order(a) || byName(a, b)))
@@ -1107,11 +1111,31 @@
         if (saved) status = 'Created “' + name + '”.'
     }
 
-    function trashFolder(item: Item) {
-        if (!confirm('Move “' + item.metadata.visibleName + '” and its contents to Weft Trash? You can restore them here. To delete the originals, use your tablet.')) return
-        return directory(lib => lib.trashFolder(item.document, item.listingRevision), code => code === 409
-            ? 'This folder changed. Refresh the library and try again.'
-            : 'Couldn’t move this folder to Trash. Check your connection and try again.')
+    async function trashFolder(item: Item) {
+        if (busy || !access.current()) return
+        const name = item.metadata.visibleName
+        if (!confirm('Move “' + name + '” and its contents to Weft Trash? You can restore them here. To delete the originals, use your tablet.')) return
+        trashing = item
+        status = ''
+        try {
+            const moved = await directory(async lib => {
+                try {
+                    await lib.trashFolder(item.document, item.listingRevision)
+                } catch (cause) {
+                    // A lost reply can follow a successful write. Reconcile
+                    // once, without submitting another move or restoring a snapshot.
+                    if (!access.current()) throw cause
+                    await lib.refresh(AbortSignal.any([access.signal, AbortSignal.timeout(4000)])).catch(() => {})
+                    if (!access.current() || !lib.list().some(i => i.document === item.document && i.trashed && !i.excluded)) throw cause
+                }
+            }, code => code === 409 || code === 412
+                ? 'This folder changed. Refresh the library and try again.'
+                : 'Couldn’t confirm the move. Check Trash before trying again.')
+            if (moved && access.current()) {
+                if (trash.has(item.document)) status = '“' + name + '” is in Trash.'
+                else error = 'This folder changed. Check its current location before trying again.'
+            }
+        } finally { trashing = undefined }
     }
 
     function update(item: Item, patch: Parameters<Library['updateItem']>[2]) {
@@ -1551,7 +1575,9 @@
     {/if}
 </dialog>
 
-{#if opening}
+{#if trashing}
+    <p class="open-status text-sm" role="status">Moving “{trashing.metadata.visibleName}” to Trash…</p>
+{:else if opening}
     <p class="open-status z-[1000]! text-sm" role="status">Opening {opening.name}…
         <button class="wf-link ml-2" onclick={() => opening?.stop.abort(cancelledOpen)}>Cancel</button>
     </p>
@@ -1943,7 +1969,7 @@
                             readOnly={inTrash || access.localOnly || !connected || !!imports.length} {caption} {syncLabel} menu={inTrash ? restoreAction : actions} {visit}
                             {move} bind:error />
                     {/key}
-                {:else if folder || access.localOnly || !connected}
+                {:else if !trashing && (folder || access.localOnly || !connected)}
                     <p class="text-gray-7">{folder === 'trash' ? 'Trash is empty.' : folder ? 'This folder is empty.' : 'No notes were saved in this browser.'}</p>
                 {/if}
             {:else}

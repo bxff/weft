@@ -465,6 +465,7 @@ test('folder Trash preserves the subtree and restores it after a reload', async 
     await remove(false)
     await expect(button(page, 'Research')).toBeVisible()
     await remove(true)
+    await expect(button(page, 'Trash')).toBeEnabled()
     await expect(button(page, 'Research')).toHaveCount(0)
     await page.reload()
     await button(page, 'Trash').click()
@@ -500,4 +501,54 @@ test('the entire Sort tooltip fits at the right edge and closes when the menu op
         expect(await sort.evaluate(node => getComputedStyle(node, '::after').content)).toBe('none')
         await page.keyboard.press('Escape')
     }
+})
+
+test('folder Trash responds before the commit and restores the card on rejection', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Field trip', 'folder')
+    await button(page, 'Field trip').click()
+    await createItem(page, 'Itinerary')
+    await button(page, 'Back to Library').click()
+    await createItem(page, 'Neighbour', 'folder')
+    const pending = page.getByRole('status').filter({ hasText: 'Moving “Field trip” to Trash' })
+    const folder = button(page, 'Field trip')
+    const writes = trackWrites(page)
+    for (const reject of [true, false]) {
+        let hold!: (route: Route) => void
+        const held = new Promise<Route>(resolve => hold = resolve)
+        await page.route(commit, hold, { times: 1 })
+        await button(page, 'Actions for Field trip').click()
+        page.once('dialog', dialog => dialog.accept())
+        await menu(page, 'Move to Trash').click()
+        const route = await held
+        try {
+            await expect(pending).toBeVisible({ timeout: 1000 })
+            await expect(folder).toHaveCount(0)
+            await expect(button(page, 'Neighbour')).toBeVisible()
+            await expect(button(page, 'Trash')).toHaveCount(0)
+        } finally {
+            if (reject) await route.fulfill({ status: 409 })
+            else {
+                // Commit for real, then lose the response. Only readback
+                // can establish that the folder is now in Trash.
+                expect((await route.fetch()).ok()).toBe(true)
+                await route.abort()
+            }
+        }
+        await expect(pending).toHaveCount(0)
+        if (reject) {
+            await expect(page.getByRole('alert')).toContainText('folder changed')
+            await expect(folder).toBeEnabled()
+            await folder.click()
+            await expect(button(page, 'Itinerary')).toBeVisible()
+            await button(page, 'Back to Library').click()
+        }
+    }
+    await expect(page.getByRole('alert')).toHaveCount(0)
+    await expect(page.getByRole('status').filter({ hasText: '“Field trip” is in Trash.' })).toBeVisible()
+    expect(writes).toEqual(['/api/encrypted/v3/commit', '/api/encrypted/v3/commit'])
+    await expect(folder).toHaveCount(0)
+    await button(page, 'Trash').click()
+    await folder.click()
+    await expect(button(page, 'Itinerary')).toBeVisible()
 })
