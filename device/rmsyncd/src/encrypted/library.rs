@@ -148,11 +148,22 @@ struct Openings<T> {
     completed: Arc<tokio::sync::Notify>,
     deadline: tokio::time::Instant,
     resuming: bool,
+    #[cfg(any(test, target_os = "linux"))]
+    stock_batch: Option<StockBatch>,
     active: Option<Activity>,
     seen: Option<std::time::Instant>,
     requested: BTreeSet<String>,
     waiting: std::collections::VecDeque<String>,
     jobs: BTreeMap<String, Option<Opening<T>>>,
+}
+
+// A scheduling deadline only. Neither a previous success nor a retry
+// deadline grants permission to read or release the private stock copy.
+#[cfg(any(test, target_os = "linux"))]
+struct StockBatch {
+    head: String,
+    until: tokio::time::Instant,
+    deferred: bool,
 }
 
 struct Activity {
@@ -187,6 +198,8 @@ impl<T: Send + 'static> Openings<T> {
             completed: Arc::default(),
             deadline: tokio::time::Instant::now(),
             resuming: false,
+            #[cfg(any(test, target_os = "linux"))]
+            stock_batch: None,
             active: None,
             seen: None,
             requested: BTreeSet::new(),
@@ -223,7 +236,52 @@ impl<T: Send + 'static> Openings<T> {
         .then_some(hint.until)
     }
 
+    #[cfg(any(test, target_os = "linux"))]
+    fn defer_stock(&mut self, head: &str, changed: bool, now: tokio::time::Instant) -> bool {
+        let Some(batch) = &mut self.stock_batch else {
+            return false;
+        };
+        batch.deferred = self.resuming
+            && !self.jobs.is_empty()
+            && !changed
+            && head == batch.head
+            && now < batch.until;
+        batch.deferred
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn stock_attempted(&mut self, head: &str, now: tokio::time::Instant) {
+        self.stock_batch = Some(StockBatch {
+            head: head.to_owned(),
+            until: now + Duration::from_secs(2),
+            deferred: false,
+        });
+    }
+
     async fn ready(&mut self, latest: impl Fn() -> Option<(String, std::time::Instant)>) {
+        // A slow last journal must not strand an earlier deferred pass,
+        // including while an unrelated relay pull is outstanding.
+        #[cfg(any(test, target_os = "linux"))]
+        if let Some(until) = self
+            .stock_batch
+            .as_ref()
+            .filter(|b| b.deferred)
+            .map(|b| b.until)
+        {
+            if tokio::time::timeout_at(until, self.reader_ready(latest))
+                .await
+                .is_err()
+            {
+                // Consume the wake even if the next pass fails before it
+                // reaches stock. A failed pull must retain its own backoff.
+                self.stock_batch.as_mut().unwrap().deferred = false;
+            }
+            return;
+        }
+        self.reader_ready(latest).await
+    }
+
+    async fn reader_ready(&mut self, latest: impl Fn() -> Option<(String, std::time::Instant)>) {
         while let Some(until) = self.reserved_until() {
             // Avoid a fresh directory pass while the same editor is
             // still writing. Any reader completion wakes us immediately.
@@ -928,6 +986,9 @@ impl Directory {
             self.local.settle(&self.journal.lock().unwrap());
             self.dirty = true;
         }
+        #[cfg(target_os = "linux")]
+        let prior_hidden =
+            (self.paired.is_some() && self.opening.resuming).then(|| self.hidden.clone());
         let changed = self
             .follow(&mut entries, sync, state, registry, !offline)
             .await?;
@@ -940,12 +1001,26 @@ impl Directory {
         scanned?;
         #[cfg(target_os = "linux")]
         if let Some((peer, stock)) = self.paired.clone() {
-            if let Err(e) = self
-                .project(&entries, registry, &peer, &stock, sync, &mut additions)
-                .await
+            // An internal replay completion can open just one more book.
+            // Coalesce the expensive stopped inventory only while other
+            // readers remain. Ordinary requests and the final drain run now.
+            let changed_inputs = changed
+                || self.dirty
+                || !additions.is_empty()
+                || prior_hidden.as_ref().is_some_and(|old| old != &self.hidden);
+            if !self
+                .opening
+                .defer_stock(&head, changed_inputs, tokio::time::Instant::now())
             {
-                if e.kind() != io::ErrorKind::WouldBlock {
-                    eprintln!("Encrypted paired sync pending: {}", e.kind());
+                let attempt = self
+                    .project(&entries, registry, &peer, &stock, sync, &mut additions)
+                    .await;
+                self.opening
+                    .stock_attempted(&head, tokio::time::Instant::now());
+                if let Err(e) = attempt {
+                    if e.kind() != io::ErrorKind::WouldBlock {
+                        eprintln!("Encrypted paired sync pending: {}", e.kind());
+                    }
                 }
             }
         }
@@ -2170,6 +2245,36 @@ fn failed_open_retries_new_input_and_rechecks_unchanged_journals() -> io::Result
         assert!(FailedOpen::new(Some(&book), &root, &kind.into(), prior).is_none());
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn internal_openings_batch_stock_until_a_deadline_or_the_final_reader() {
+    use tokio::time::Instant;
+    let mut openings = Openings::<()>::new();
+    let now = Instant::now();
+    openings.jobs.insert("last".into(), None);
+    openings.resuming = true;
+    assert!(!openings.defer_stock("a", false, now));
+    openings.stock_attempted("a", now);
+    for ms in [0, 100, 800, 1999] {
+        assert!(openings.defer_stock("a", false, now + Duration::from_millis(ms)));
+    }
+    assert!(!openings.defer_stock("a", false, now + Duration::from_secs(2)));
+    assert!(!openings.defer_stock("b", false, now));
+    assert!(!openings.defer_stock("a", true, now));
+    openings.resuming = false;
+    assert!(!openings.defer_stock("a", false, now));
+    openings.resuming = true;
+    assert!(openings.defer_stock("a", false, now));
+    openings.stock_batch.as_mut().unwrap().until = now;
+    tokio::time::timeout(Duration::from_secs(1), openings.ready(|| None))
+        .await
+        .unwrap();
+    assert!(!openings.stock_batch.as_ref().unwrap().deferred);
+    openings.stock_attempted("a", now);
+    openings.finish();
+    assert!(openings.jobs.is_empty());
+    assert!(!openings.defer_stock("a", false, now));
 }
 
 #[tokio::test]
