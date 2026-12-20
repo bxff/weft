@@ -590,7 +590,7 @@ export class Stream {
             const before = await this.store.get(this.epochKey)
             await original.replay()
             if (missing(this.have, original.have).length) {
-                if (!allowNetwork) throw Error('Reconnect to open this document')
+                if (!allowNetwork) throw new RelayUnavailable('Reconnect to open this document')
                 await original.fetchPages(await original.inventory(signal), signal)
             }
             // Another tab or this editor could have saved during the fetch.
@@ -910,7 +910,7 @@ export class Stream {
     }
 
     async checkpoint(signal?: AbortSignal) {
-        if (this.connection.guest || this.connection.shared || this.connection.lineage || this.log.held() ||
+        if (this.connection.guest || this.connection.shared || this.connection.lineage || !this.log.can_checkpoint() ||
             this.disagreement || this.unsaved.size || this.last?.tag !== this.log.tag() ||
             (this.log.count() < this.checkpoints + 256 && this.sealedSinceCheckpoint < 1024 * 1024)) return
         const tag = this.last.tag

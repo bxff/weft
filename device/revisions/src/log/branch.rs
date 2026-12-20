@@ -150,6 +150,7 @@ impl Log {
         self.linked = Some(main.vault.clone());
         self.page_order.take();
         self.paper.take();
+        self.point_groups = None;
         self.cache.get_mut().clear();
         Ok(())
     }

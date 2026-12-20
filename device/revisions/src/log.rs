@@ -304,6 +304,7 @@ pub struct Log {
     origins: BTreeMap<(String, String, u64), (Clock, String)>,
     paths: BTreeMap<String, Path>,
     remembered: BTreeMap<String, Vec<Have>>,
+    point_groups: Option<timeline::PointGroups>,
     clock: Clock,
     fork: Option<(Rank, Fork)>,
     linked: Option<Vault>,
@@ -333,6 +334,7 @@ impl Log {
             origins: BTreeMap::new(),
             paths: BTreeMap::new(),
             remembered: BTreeMap::new(),
+            point_groups: None,
             clock: (0, 0),
             fork: None,
             linked: None,
@@ -954,6 +956,7 @@ impl Log {
             || keys.iter().any(|k| paper::page_key(k))
         {
             self.paper.take();
+            self.point_groups = None;
         }
         if keys.contains("content") {
             self.page_order.take();

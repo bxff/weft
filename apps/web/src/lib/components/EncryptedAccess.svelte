@@ -1341,7 +1341,7 @@
             if (!access.current()) return
             if (restore) await readPage()
             else {
-                const history = await book.editorHistory(page, held ?? [])
+                const history = await book.editorHistory(page, held ?? [], undefined, held === null ? 'local' : 'online')
                 const origin = !branch && library ? await library.originalHistory(session!.document, book, history.parent, page) : undefined
                 if (access.current()) await readPage(undefined, { ...history, origin })
             }

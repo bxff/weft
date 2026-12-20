@@ -6,6 +6,82 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 const PAGE_SIZE: usize = 30;
 
+pub(super) const POINT: &str = "origin/point";
+const GROUP_ABOVE: usize = 1_000;
+
+// The v1 writer gave every op in one database transaction the same
+// timestamp. The exporter recorded a separate revision for each op.
+// Other uses of origin/point, including notebook copies, are unrelated.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Origin<'a> {
+    document: &'a str,
+    page: &'a str,
+    floor: u64,
+    #[serde(borrow)]
+    point: Operation<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Operation<'a> {
+    kind: &'a str,
+    seq: u64,
+    ts: u64,
+    author: &'a str,
+}
+
+impl<'a> Origin<'a> {
+    fn read(row: &'a Located, rank: &Rank, page: &str) -> Option<Self> {
+        let Change::File(delta::File::Inline(bytes)) = &row.data else {
+            return None;
+        };
+        if !row.publications.contains(rank) {
+            return None;
+        }
+        let origin: Self = serde_json::from_slice(bytes).ok()?;
+        (origin.page == page
+            && crate::catalogue::uuid(origin.document)
+            && origin.point.kind == "op"
+            && !origin.point.author.is_empty()
+            && origin.point.ts <= MAX_SEQ
+            && origin.point.seq > origin.floor
+            && origin.point.seq <= MAX_SEQ)
+            .then_some(origin)
+    }
+
+    fn follows(&self, previous: &Self) -> bool {
+        self.document == previous.document
+            && self.floor == previous.floor
+            && self.point.author == previous.point.author
+            && self.point.ts == previous.point.ts
+            && self.point.seq == previous.point.seq + 1
+    }
+}
+
+// One frozen selection only. Store skipped ranges, never page bodies or
+// synthetic IDs. The ordinary cursor and prefix tags still name real saves.
+#[derive(Clone)]
+pub(super) struct PointGroups {
+    page: String,
+    frozen: Vec<Have>,
+    skip: Vec<Have>,
+}
+
+fn point_candidate(entry: &Receipt, ink: &str, overlay: &str) -> bool {
+    entry.kind == "import"
+        && !entry.legacy.is_empty()
+        && entry.owner.is_some()
+        && entry.intent.is_none()
+        && entry.named_draft.is_none()
+        && entry.removed.is_empty()
+        && entry.changed.iter().any(|key| key == POINT)
+        && entry
+            .changed
+            .iter()
+            .all(|key| key == POINT || key == ink || key == overlay)
+}
+
 #[derive(Serialize)]
 pub struct PageSave {
     pub version: String,
@@ -45,9 +121,130 @@ impl Log {
         }))
     }
 
+    // Old summaries sometimes kept only the final origin marker. Only
+    // expand those summaries for a page that could benefit from grouping.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(super) fn history_needs_originals(&self, page: &str, version: &str) -> R<bool> {
+        if self.base(POINT).is_none() || self.timeline.len() <= GROUP_ABOVE {
+            return Ok(false);
+        }
+        let frozen = self.selection(version)?;
+        let ink = format!("{page}/ink");
+        let overlay = format!("{page}/overlay");
+        Ok(self
+            .timeline
+            .iter()
+            .filter(|(rank, entry)| {
+                rank.in_set(&frozen)
+                    && entry.changed.len() > 1
+                    && point_candidate(entry, &ink, &overlay)
+            })
+            .nth(GROUP_ABOVE)
+            .is_some())
+    }
+
+    fn group_points(
+        &self,
+        page: &str,
+        frozen: &[Have],
+        mask: &paper::Scope,
+        points: &Path,
+    ) -> PointGroups {
+        let ink = format!("{page}/ink");
+        let overlay = format!("{page}/overlay");
+        let mut writers = BTreeMap::new();
+        let mut previous: Option<(&Rank, Origin)> = None;
+        let mut last_change = None;
+        let mut count = 0;
+        let mut skip = Vec::new();
+        for (rank, entry) in &self.timeline {
+            if !rank.in_set(frozen) {
+                continue;
+            }
+            let origin = points
+                .get(rank)
+                .filter(|_| point_candidate(entry, &ink, &overlay) && !mask.hides(page, rank))
+                .and_then(|row| Origin::read(row, rank, page));
+            let (Some(origin), Some((branch, _))) = (origin, &entry.owner) else {
+                previous = None;
+                continue;
+            };
+            // Derive the migration identity once per writer, never per op.
+            if !*writers.entry((&rank.writer, branch)).or_insert_with(|| {
+                crate::legacy::migration_seed(&self.vault, branch, &rank.writer).is_ok()
+            }) {
+                previous = None;
+                continue;
+            }
+            if !previous.as_ref().is_some_and(|(prior, op)| {
+                prior.writer == rank.writer
+                    && prior.seq + 1 == rank.seq
+                    && prior.in_set(&entry.seen)
+                    && origin.follows(op)
+            }) {
+                last_change = None;
+            }
+            previous = Some((rank, origin));
+            // Marker-only no-ops can join two records from the same write.
+            // They cannot displace the last actual page change.
+            if entry.changed.len() > 1 {
+                count += 1;
+                if let Some(prior) = last_change.replace(rank) {
+                    inventory::add(&mut skip, &prior.writer, prior.seq);
+                }
+            }
+        }
+        PointGroups {
+            page: page.to_owned(),
+            frozen: frozen.to_owned(),
+            skip: if count > GROUP_ABOVE { skip } else { vec![] },
+        }
+    }
+
     /// The first call pins the displayed selection outside this query.
     /// A late save can sort before the cursor but cannot enter a frozen view.
     pub fn page_history(&mut self, page: &str, version: &str, before: &str) -> R<PageHistory> {
+        self.page_entries(page, version, before, true)
+    }
+
+    // A saved address from an earlier listing can be inside a group.
+    // Validate it against the same paper, branch, and frozen selection.
+    // The first entry denotes the current page, never a restore target.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(super) fn prior_page_version(
+        &mut self,
+        page: &str,
+        version: &str,
+        source: &str,
+    ) -> R<bool> {
+        if source == version {
+            return Ok(false);
+        }
+        let mut cursor = String::new();
+        loop {
+            let entries = self.page_entries(page, version, &cursor, false)?;
+            if entries
+                .saves
+                .iter()
+                .skip(usize::from(cursor.is_empty()))
+                .any(|entry| entry.version == source)
+            {
+                return Ok(true);
+            }
+            let Some(next) = entries.before else {
+                return Ok(false);
+            };
+            cursor = next;
+        }
+    }
+
+    pub(super) fn page_entries(
+        &mut self,
+        page: &str,
+        version: &str,
+        before: &str,
+        grouped: bool,
+    ) -> R<PageHistory> {
         if !crate::catalogue::uuid(page) {
             return Err(INVALID);
         }
@@ -65,6 +262,19 @@ impl Log {
         } else {
             self.paper_scope(Some(&missing(&frozen, &self.archived)?))?
         };
+        if let Some(points) = self
+            .paths
+            .get(POINT)
+            .filter(|path| grouped && path.len() > GROUP_ABOVE)
+        {
+            if self
+                .point_groups
+                .as_ref()
+                .is_none_or(|g| g.page != page || g.frozen != frozen)
+            {
+                self.point_groups = Some(self.group_points(page, &frozen, &mask, points));
+            }
+        }
         let stop = if before.is_empty() {
             Unbounded
         } else {
@@ -86,11 +296,19 @@ impl Log {
             .filter(|v| !matches!(&v.data, Change::Fields(f) if !f.touches_layout(page)))
             .flat_map(|v| v.publications.iter())
             .collect();
+        let skipped = self
+            .point_groups
+            .as_ref()
+            .filter(|g| grouped && g.page == page && g.frozen == frozen)
+            .map(|g| g.skip.as_slice());
         let mut changes = vec![];
         let mut blank = None;
         let mut check_background = true;
         for (rank, entry) in self.timeline.range::<Rank, _>((Unbounded, stop)).rev() {
-            if !rank.in_set(&frozen) || entry.named_draft.is_some() {
+            if !rank.in_set(&frozen)
+                || entry.named_draft.is_some()
+                || skipped.is_some_and(|ranges| rank.in_set(ranges))
+            {
                 continue;
             }
             let layout = layouts.contains(rank)
@@ -191,6 +409,217 @@ mod tests {
             .unwrap();
         add(log, 1, 1, 10, create, "edit")
     }
+
+    // Use the same disposable migration writer as the signed restore fixture.
+    fn imported_writer(vault: &Vault) -> R<([u8; 32], [u8; 32])> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let fixtures: BTreeMap<String, Vec<String>> =
+            serde_json::from_str(include_str!("../../tests/fixtures/restore-v2.json")).unwrap();
+        let packet = STANDARD.decode(&fixtures["siblings"][0]).unwrap();
+        let mut importer = crate::legacy::Importer::new(vault.clone());
+        importer.ingest(&Vault::id(&packet), &packet, false)?;
+        let mut pair = None;
+        importer.finish(0, |p| {
+            pair = Some((
+                p.save.legacy_origin(vault, &p.objects)?,
+                crate::legacy::writer_seed(vault, &p.save, &p.objects)?,
+            ));
+            Ok(())
+        })?;
+        pair.ok_or(INVALID)
+    }
+
+    fn visible(log: &mut Log, pin: &str) -> R<Vec<String>> {
+        let mut versions = Vec::new();
+        let mut before = String::new();
+        loop {
+            let batch = log.page_history(PAGE, pin, &before)?;
+            if batch.before.is_some() {
+                assert_eq!(batch.saves.len(), PAGE_SIZE);
+            }
+            versions.extend(batch.saves.into_iter().map(|s| s.version));
+            let Some(cursor) = batch.before else {
+                return Ok(versions);
+            };
+            assert_ne!(cursor, before);
+            before = cursor;
+        }
+    }
+
+    #[test]
+    fn complete_imported_writes_survive_pagination_late_delivery_and_checkpoints() -> R<()> {
+        const OTHER: &str = "20000000-0000-0000-0000-000000000002";
+        let vault = Vault::new(&[1; 16], &[2; 32])?;
+        let (branch, seed) = imported_writer(&vault)?;
+        let mut log = Log::new(vault);
+        let mut ids = vec![signed_root(&mut log).save.commitment];
+        let mut peer = log.clone();
+        let overlay = format!("{PAGE}/overlay");
+        let ink = format!("{PAGE}/ink");
+        let mut mark = None;
+        let mut point = None;
+        for seq in 1..=1050_u64 {
+            let mut edit = Batch::default();
+            let alias = Vault::id(&seq.to_le_bytes());
+            edit.import(&alias, branch, [1; 32])?;
+            let mut origin = serde_json::json!({
+                "document": OTHER, "page": PAGE, "floor": 0,
+                "point": {"kind": "op", "seq": seq, "ts": seq.div_ceil(10), "author": "tablet"}
+            });
+            match seq {
+                1002 => origin["point"]["author"] = "editor".into(),
+                1003 => origin["point"]["kind"] = "snapshot".into(),
+                1004 => origin["point"]["kind"] = "revert".into(),
+                1005 => origin["page"] = OTHER.into(),
+                1006 => origin["point"] = serde_json::Value::Null,
+                1012 => origin["document"] = PAGE.into(),
+                1015 => origin["floor"] = 3.into(),
+                1022 => origin["point"]["ts"] = serde_json::Value::Null,
+                1025 => origin["point"]["seq"] = 1023.into(),
+                1032 => origin["point"]["extra"] = true.into(),
+                1035 => edit.put("other".into(), None, Some(vec![3]))?,
+                _ => {}
+            }
+            if seq != 1007 {
+                let bytes = origin.to_string().into_bytes();
+                edit.put(POINT.into(), point, Some(bytes.clone()))?;
+                point = Some(bytes);
+            }
+            if seq == 1 {
+                edit.put(
+                    ink.clone(),
+                    None,
+                    Some(ink::empty_page(PAGE).ok_or(INVALID)?),
+                )?;
+            } else if seq != 1009 {
+                let next =
+                    format!(r#"{{"shapes":[],"tombstones":{{"a":{{"ts":{seq},"actor":"x"}}}}}}"#)
+                        .into_bytes();
+                edit.put(overlay.clone(), mark, Some(next.clone()))?;
+                mark = Some(next);
+            }
+            // A consecutive run of unverified migration writers stays intact.
+            let key = if (1042..=1044).contains(&seq) {
+                &[17; 32]
+            } else {
+                &seed
+            };
+            let save = log.prepare(
+                WriteContext::new(key, seq, log.clock(), 10 + seq, 0),
+                "import",
+                edit,
+            )?;
+            log.receive(&save.save, &save.objects)?;
+            ids.push(save.save.commitment);
+        }
+
+        let pin = log.pin();
+        let state = log.state_hash()?;
+        let first = log.page_history(PAGE, &pin, "")?;
+        let next = first.before.as_ref().ok_or(INVALID)?;
+        let first_group = log.point_groups.as_ref().unwrap().skip.as_ptr();
+        let second = log.page_history(PAGE, &pin, next)?;
+        assert_eq!(
+            log.point_groups.as_ref().unwrap().skip.as_ptr(),
+            first_group
+        );
+        assert_eq!(second.saves.len(), PAGE_SIZE);
+        // Ordinary writes include their complete page state. Every unknown
+        // point and every break in sequence also keeps both surrounding ends.
+        let mut ends = (1..=105).map(|i| i * 10).collect::<BTreeSet<_>>();
+        ends.extend([
+            0, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1011, 1012, 1014, 1015, 1021, 1022, 1024,
+            1025, 1031, 1032, 1034, 1035, 1041, 1042, 1043, 1044,
+        ]);
+        let expected = ends
+            .into_iter()
+            .rev()
+            .map(|i| log.until(&ids[i]))
+            .collect::<R<Vec<_>>>()?;
+        let shown = visible(&mut log, &pin)?;
+        assert_eq!(shown.len(), expected.len());
+        assert!(shown == expected);
+        assert_eq!(log.state_hash()?, state);
+        assert_eq!(log.versions(), ids);
+        // A partial drawing stays available by its own original address.
+        let intermediate = log.until(&ids[5])?;
+        assert!(!shown.contains(&intermediate));
+        assert!(log.prior_page_version(PAGE, &pin, &intermediate)?);
+        assert!(!log.prior_page_version(PAGE, &pin, &pin)?);
+        assert!(!log.prior_page_version(OTHER, &pin, &intermediate)?);
+        assert!(!log.prior_page_version(PAGE, &ids[3], &intermediate)?);
+        assert!(!log.prior_page_version(PAGE, &pin, &"e".repeat(64))?);
+        assert!(visible(&mut log, &pin)? == expected);
+        assert_eq!(
+            log.read(&intermediate, &overlay, |_| Err(MISSING))?,
+            log.read(&Vault::id(&5_u64.to_le_bytes()), &overlay, |_| Err(MISSING))?
+        );
+        assert!(log.read(&intermediate, &ink, |_| Err(MISSING))?.is_some());
+        let short = log.page_history(PAGE, &ids[1000], "")?;
+        assert_eq!(short.saves[1].version, log.until(&ids[999])?);
+        assert!(visible(&mut log, &pin)? == expected);
+
+        let (snapshot, objects) = log.checkpoint(&[11; 32], 0)?;
+        let mut resumed = Log::new(log.vault().clone());
+        resumed.resume(&snapshot.id, &objects)?;
+        let mut old = resumed.clone();
+        assert!(!resumed.history_needs_originals(PAGE, &pin)?);
+        assert!(visible(&mut resumed, &pin)? == expected);
+        assert_eq!(resumed.tag(), pin);
+        assert_eq!(resumed.state_hash()?, state);
+
+        // A previous reader reduced all point assignments to the final file.
+        let marker = old.view(POINT, None)?;
+        let path = old.paths.get_mut(POINT).unwrap();
+        let prefix = old.prefix.as_mut().unwrap();
+        prefix.values.insert(POINT.into(), marker);
+        prefix
+            .first
+            .insert(POINT.into(), path.first_key_value().unwrap().0.clone());
+        prefix
+            .last
+            .insert(POINT.into(), path.last_key_value().unwrap().0.clone());
+        path.clear();
+        assert!(old.history_needs_originals(PAGE, &pin)?);
+        assert!(!old.history_needs_originals(OTHER, &pin)?);
+        assert!(!old.history_needs_originals(PAGE, &ids[1000])?);
+        assert_eq!(
+            old.page_history(PAGE, &pin, "")?.saves[1].version,
+            log.until(&ids[1049])?
+        );
+        let (reduced, files) = old.checkpoint(&[11; 32], 0)?;
+        let mut reopened = Log::new(old.vault().clone());
+        reopened.resume(&reduced.id, &files)?;
+        assert!(reopened.history_needs_originals(PAGE, &pin)?);
+        assert_eq!(reopened.tag(), pin);
+        assert_eq!(reopened.state_hash()?, state);
+
+        let mut late = Batch::default();
+        late.put(
+            overlay.clone(),
+            None,
+            Some(br#"{"shapes":[],"tombstones":{"late":{"ts":1,"actor":"b"}}}"#.to_vec()),
+        )?;
+        let late = add(&mut peer, 22, 1, 15, late, "edit");
+        log.receive(&late.save, &late.objects)?;
+        assert!(visible(&mut log, &pin)? == expected);
+        let latest = log.pin();
+        let after = visible(&mut log, &latest)?;
+        assert!(after.contains(&log.until(&late.save.commitment)?));
+        assert!(after.contains(&log.until(&ids[4])?) || after.contains(&log.until(&ids[5])?));
+        let restore = log.restore(&intermediate, PAGE, |_| Err(MISSING))?;
+        assert!(!restore.is_empty());
+        add(&mut log, 23, 1, 2000, restore, "restore");
+        let newest = log.pin();
+        let rows = log.page_history(PAGE, &newest, "")?;
+        assert_eq!(
+            rows.saves[0].restored.as_deref(),
+            Some(intermediate.as_str())
+        );
+        assert!(visible(&mut log, &pin)? == expected);
+        Ok(())
+    }
+
     #[test]
     fn restore_annotated_pdf_back_and_forth_through_a_virtual_blank() {
         let mut log = blank();
