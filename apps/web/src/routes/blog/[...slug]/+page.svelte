@@ -9,7 +9,7 @@
 
 <svelte:head>
     {#if data.posts}
-        <meta name="description" content="Notes on building Weft, a browser editor for reMarkable notebooks." />
+        <meta name="description" content={data.description} />
     {/if}
 </svelte:head>
 
@@ -19,10 +19,13 @@
         {#if data.posts}
             <h1 class="wf-page-title">{data.title}</h1>
             {#each data.posts as post (post.slug)}
-                <article>
-                    <time datetime={post.date}>{post.dateLabel}</time>
-                    <h2><a href={`/blog/${post.slug}`}>{post.title}</a></h2>
+                <article class="post">
+                    <a href={`/blog/${post.slug}`} class="cover">
+                        <img src={post.cover.src} alt="" width="1200" height="420" />
+                        <h2>{post.title}</h2>
+                    </a>
                     <p>{post.description}</p>
+                    <time datetime={post.date}>{post.dateLabel}</time>
                 </article>
             {/each}
         {:else}
@@ -31,6 +34,7 @@
                     <a href="/blog">← Blog</a>
                     <time datetime={data.published.date}>{data.published.dateLabel}</time>
                 </div>
+                <img class="front" src={data.published.cover.src} alt={data.published.cover.alt} width="1200" height="420" />
                 <Article data={data.article} />
             </article>
         {/if}
@@ -42,7 +46,13 @@
     article { margin-block: 1.5rem; }
     time { color: var(--gray-7); font-size: 0.875rem; }
     .byline { display: flex; flex-wrap: wrap; justify-content: space-between; margin-bottom: 1.25rem; }
-    article h2 { margin-block: 0.4rem; font-size: 1.25rem; line-height: 1.35; }
-    article p { margin-top: 0.5rem; }
-    article + article { border-top: 1px solid var(--gray-2); padding-top: 1.5rem; }
+    .cover { display: block; color: var(--gray-f); text-decoration: none; }
+    img { width: 100%; height: auto; border-radius: 0.375rem; display: block; }
+    .front { margin-bottom: 1.75rem; }
+    .post { margin-block: 2rem 3.5rem; }
+    .post h2, article :global(h1) { text-wrap: balance; }
+    .post h2 { margin-block: 1.1rem 0.45rem; font-size: clamp(1.125rem, 4vw, 1.35rem); line-height: 1.35; font-weight: 500; }
+    .post .cover:is(:hover, :focus-visible) h2 { color: var(--blue); }
+    .post p { margin: 0 0 0.45rem; line-height: 1.55; color: var(--gray-b); }
+    .post time { display: block; }
 </style>

@@ -1,6 +1,7 @@
 import { expect, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { itemRefKey } from '../packages/sync-engine/src/types'
@@ -148,7 +149,7 @@ test('a wrapped label reopens with the same two native lines as the editable bro
     expect(Math.abs(rows[1]! / rows[0]! - widths[1]! / widths[0]!)).toBeLessThan(0.06)
 })
 
-async function labelEditor(page: Page, origin: string, name: string) {
+async function labelEditor(page: Page, origin: string, name: string, pages?: Map<string, Buffer>) {
     await createLibrary(page)
     const tablet = await tabletFixture(page, origin)
     await page.goto('/library')
@@ -177,9 +178,12 @@ async function labelEditor(page: Page, origin: string, name: string) {
         const layers = doc.layers().map(({ nodeId, label, visible }) => ({
             id: refs.toLayerRef(nodeId), label, visible,
             lines: [...tree.walk(tree.get(nodeId)!)].flatMap(([id, mark]) => mark.kind === 'line'
-                ? [{ key: itemRefKey(refs.toRef(id)!), points: mark.points }] : []),
+                ? [{ key: itemRefKey(refs.toRef(id)!), points: mark.points,
+                    tool: mark.tool, color: mark.color, thickness: mark.thicknessScale, start: mark.startingLength }] : []),
         }))
-        return { hash: createHash('sha256').update(bytes).digest('hex'), layers }
+        const hash = createHash('sha256').update(bytes).digest('hex')
+        pages?.set(hash, bytes)
+        return { hash, layers }
     }
     const erase = async (saved: Awaited<ReturnType<typeof snapshot>>, ...action: LabelErase) => {
         await close()
@@ -336,3 +340,109 @@ test('a centered box label requires review after a prefix or suffix erase', asyn
         else expect(rebuilt.length).toEqual(partial.layers[0]!.lines.length)
     }
 })
+
+// Only the generated fixture page and the SDK's visible pen order leave
+// the test. No connection details, credentials, or browser storage.
+async function exportBinding(seed: number, frames: [string, ...string[]], pages: Map<string, Buffer>) {
+    const directory = process.env.WEFT_BINDING_EXPORT
+    if (!directory) return
+    const files = frames.map(hash => pages.get(hash)!)
+    const expected = files.map(bytes => {
+        const doc = RmDocument.parse(bytes)
+        const refs = new RefResolver(doc)
+        const tree = doc.tree()
+        return doc.layers().filter(layer => layer.visible).flatMap(({ nodeId }) => {
+            const parent = refs.toLayerRef(nodeId)!
+            return [...tree.walk(tree.get(nodeId)!)].flatMap(([id, mark]) => mark.kind === 'line' ? [{
+                ...refs.toRef(id)!,
+                parentAuthorUuid: parent.authorUuid ?? '00000000-0000-0000-0000-000000000000',
+                parentClock: parent.clock,
+                points: mark.points.map(p => [p.x, p.y, p.speed, p.width, p.direction, p.pressure]),
+            }] : [])
+        })
+    })
+    const encoded = files.map(file => file.toString('base64'))
+    const row = {
+        name: 'label', seed: String(seed),
+        original: encoded[0], trims: encoded.slice(1, -1), rebuilt: encoded.at(-1), expected,
+    }
+    await writeFile(join(directory, `label-${seed}.jsonl`), JSON.stringify(row) + '\n', { flag: 'wx', mode: 0o600 })
+}
+
+// Each seed is an independent notebook. The tablet process only receives
+// a disposable profile. Re-run an individual case with WEFT_BINDING_SEED.
+const firstSeed = Number(process.env.WEFT_BINDING_SEED ?? 0)
+const cases = Number(process.env.WEFT_BINDING_CASES ?? (process.env.WEFT_BINDING_SEED ? 1 : 2))
+if (!Number.isSafeInteger(firstSeed) || firstSeed < 0 || firstSeed > 0xffffffff
+    || !Number.isSafeInteger(cases) || cases < 1 || cases > 4096 || firstSeed + cases > 0x100000000) {
+    throw new Error('Use a 32-bit WEFT_BINDING_SEED and 1 to 4096 binding cases')
+}
+for (let seed = firstSeed; seed < firstSeed + cases; seed++) {
+    test(`binding history seed ${seed}`, async ({ page, baseURL }) => {
+        // Mix adjacent seeds so the first choice also varies on short CI runs.
+        let word = Math.imul(seed ^ (seed >>> 16), 0x9e3779b1) >>> 0
+        const draw = (n: number) => {
+            word = (Math.imul(word, 1664525) + 1013904223) >>> 0
+            return Math.floor(word * n / 0x100000000)
+        }
+        const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXZ'
+        const original = Array.from({ length: 6 + draw(4) }, () => alphabet[draw(alphabet.length)]!).join('')
+        const shortened = original.slice(0, -1 - draw(2))
+        const suffix = Array.from({ length: original.length - shortened.length }, (_, i) => shortened.length + i)
+        // Always leave a gap followed by at least one surviving character.
+        const middle = 1 + draw(shortened.length - 2)
+        const holes = Array.from({ length: shortened.length - 1 }, (_, i) => i)
+            .filter(i => i === middle || draw(3) === 0)
+        const offsets: [number, ...number[]] = [middle, ...holes.filter(i => i !== middle)]
+        if (draw(2)) offsets.reverse()
+        const pages = process.env.WEFT_BINDING_EXPORT ? new Map<string, Buffer>() : undefined
+        const name = 'Bindings ' + seed
+        const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, name, pages)
+        await createItem(page, name)
+        await open()
+        await addText(page, original)
+        await expect(text).toHaveText(original)
+        const saved = await snapshot()
+        // Even seeds get both edits in one tablet save. Odd seeds have a
+        // browser reopen in between, so a real editable suffix must survive.
+        const separated = seed % 2 === 1
+        const trim = separated ? await erase(saved, 'erase-glyphs', suffix[0]!, ...suffix.slice(1)) : null
+        if (trim) {
+            await expect(text).toHaveText(shortened)
+            await expect(actions).toHaveCount(0)
+        }
+        const remove: [number, ...number[]] = [offsets[0], ...offsets.slice(1), ...(separated ? [] : suffix)]
+        const patch = await erase(trim?.partial ?? saved, 'erase-glyphs', ...remove)
+        await expect(actions.locator('strong')).toHaveText(shortened)
+        await expect(text).toHaveCount(0)
+        if (seed % 3 === 0) {
+            await button(page, 'Re-attach').click()
+            await button(page, 'Cancel').click()
+            expect(await snapshot()).toEqual(patch.partial)
+        }
+        await button(page, 'Re-attach').click()
+        await button(page, 'Apply replacement').click()
+        await expect(text).toHaveText(shortened)
+        await expect(actions).toHaveCount(0)
+        const removed = new Set(suffix.flatMap(i => (trim ?? patch).erased[i]!))
+        const rebuilt = await snapshot()
+        const initial = saved.layers[0]!.lines
+        const old = new Set(initial.map(line => line.key))
+        const replay = rebuilt.layers[0]!.lines
+        expect(rebuilt.layers).toEqual(saved.layers.map((layer, i) =>
+            i === 0 ? { ...layer, lines: replay } : layer))
+        const stroke = ({ key: _key, ...ink }: typeof initial[number]) => ink
+        expect(replay.map(stroke)).toEqual(initial.filter(line => !removed.has(line.key)).map(stroke))
+        expect(replay.some(line => old.has(line.key))).toBe(false)
+        expect(new Set(replay.map(line => line.key)).size).toBe(replay.length)
+        await close()
+        await open()
+        await expect(text).toHaveText(shortened)
+        await expect(actions).toHaveCount(0)
+        expect(await snapshot()).toEqual(rebuilt)
+        if (pages) {
+            const earlier = trim ? [trim.partial.hash] : []
+            await exportBinding(seed, [saved.hash, ...earlier, patch.partial.hash, rebuilt.hash], pages)
+        }
+    })
+}

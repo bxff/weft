@@ -1,0 +1,111 @@
+---
+title: Relay protocol
+description: Trace a missing save from an HTTP request to the bytes PostgreSQL reads and the checks a client makes.
+---
+
+A device has saves 1 and 3 from one writer. Save 2 arrives late. Here’s how a client finds and verifies just that save. The IDs and byte counts come from the [Rust client’s signed example](https://github.com/bxff/weft/blob/main/apps/cloud/test/pack-v3.json).
+
+For readable pages, use the [local HTTP API](/docs/api).
+
+## Ask for save 2
+
+Use the stream ID from the unlocked library. The examples omit credentials. Browsers use `Authorization: Bearer <session>`, tablets use `x-device-token` and API clients can use `x-api-key`. Keep the decryption key on the client.
+
+```http
+GET /api/encrypted/v3/0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d/inventory HTTP/1.1
+```
+
+The reply includes `version` (3), the key `generation`, each writer’s ranges in `have`, a history `tag` and the available `checkpoints`, newest first. Each writer uses an Ed25519 public key in lowercase hex and numbers its saves from 1.
+
+For the writer starting with `ca93`, the relay now has `[[1,3]]`. Subtract the local `[[1,1],[3,3]]`. Both endpoints count, so `[2,2]` asks for one save.
+
+```http
+POST /api/encrypted/v3/0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d/read HTTP/1.1
+Content-Type: application/json
+
+{
+  "want": [{
+    "writer": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+    "ranges": [[2, 2]]
+  }]
+}
+```
+
+Expect `more: false` and one entry in `saves`, identical to `saves[3]` in the example. Its `header` and `body` are base64. To list history without fetching ink, add `"headers": true` beside `want`. The relay sends an empty `body` and its `bodyHash`.
+
+For larger gaps, the [reader](https://github.com/bxff/weft/blob/main/device/revisions/stream.ts) verifies and stores each page, subtracts those saves and asks again. A page contains at most 500 saves. An empty page with an outstanding gap is an error. At the end the client checks the signed receipts for the requested inventory against its tag.
+
+## Find the bytes in PostgreSQL
+
+The [relay schema and read query](https://github.com/bxff/weft/blob/main/apps/cloud/src/pack-store.ts) use `user_id` and `stream` throughout. The [range codec](https://github.com/bxff/weft/blob/main/apps/cloud/src/pack-codec.ts) converts between inclusive JSON ranges and PostgreSQL’s exclusive upper bounds.
+
+| Table | What to look for |
+| --- | --- |
+| `pack_streams` | `revision` advances on publication. `tag` identifies the logical history. `bytes` tracks usage. |
+| `pack_writers` | For `writer` starting with `ca93`, `coverage` changes from `{[1,2),[3,4)}` to `{[1,4)}` as save 2 arrives. |
+| `pack_runs` | `prior = 0` selects the current copy. `first_seq` and `n` locate consecutive saves by the same writer and `generation`. |
+| `pack_blocks` | Each `digest` covers one writer’s `bucket` of up to 500 sequence numbers. The tag uses the stream ID and these digests ordered by writer and bucket. |
+| `pack_objects` | `id` is the SHA-256 digest of the encrypted `bytes`. `expires_at` marks a staged upload. `in_history`, `active_refs` and `checkpoint_refs` track which copies still need it. |
+| `pack_checkpoints` | `id` points to the manifest. `publication` holds the signed reference list. `ordinal` counts published checkpoints for retention. |
+
+All three saves from `ca93` fit in one run. Each body takes 296 bytes. The `body_offsets` array is `{0,296,592,888}`. PostgreSQL counts from 1, so the second body starts at `body_offsets[2] + 1` and occupies `592 - 296` bytes.
+
+```text
+substring(bodies FROM 297 FOR 296)
+```
+
+The `head_offsets` array locates the encrypted header, sealer, signature, body hash and object references in `metadata`. Each slot in `evidence` takes exactly 104 bytes, split between the sequence number (8), commitment (32) and writer’s signature (64). Repacking leaves that evidence unchanged.
+
+## Publish a save
+
+Use the same [stream prefix](https://github.com/bxff/weft/blob/main/apps/cloud/src/packs.ts) as for `/read`.
+
+1. For each attachment chunk, `PUT /objects/{id}` with up to 4 MiB of encrypted bytes. Uncommitted chunks expire 24 hours after their last upload. Readers fetch them with `GET /objects/{id}`.
+2. `POST /append` with a JSON object containing `saves`, up to 500 signed entries and 8 MiB per request. If the edit depends on an exact history, send its tag in `If-Match`. The transaction pins the chunks and updates the ranges and tag.
+3. If the reply is lost, retry the same signed save. A different commitment for the same writer and number returns `409`. A stale `If-Match` returns `412`. Fetch the inventory and check the new history before retrying.
+
+For a directory update spanning several streams, `POST /api/encrypted/v3/commit` checks each stream’s tag and writes all changes together.
+
+## Separate accounts and keys
+
+The [route](https://github.com/bxff/weft/blob/main/apps/cloud/src/server.ts) derives the owner from [authentication](https://github.com/bxff/weft/blob/main/apps/cloud/src/auth.ts). On hosted Weft that’s the Clerk user ID. A password relay has one shared account, `self`. Registered tokens resolve to their owner. A stream ID alone grants no access.
+
+The example test appends the same signed saves to two accounts in opposite orders. Their tags match. Each inventory query still selects only the authenticated owner’s rows. Signatures bind a save to a stream, writer, number and commitment. They don’t identify the account.
+
+### Unlock a library
+
+A signed-in browser posts JSON `null` to `/api/account/library`. For a configured library, [`library_access.envelope`](https://github.com/bxff/weft/blob/main/apps/cloud/src/library-access.ts) holds the encrypted profile and slots that unlock its master key. A [password slot](https://github.com/bxff/weft/blob/main/apps/web/src/lib/password.worker.ts) uses Argon2id with a salt, 64 MiB, three iterations and parallelism four.
+
+The [browser](https://github.com/bxff/weft/blob/main/apps/web/src/lib/library-access.ts) uses AES-GCM with the relay address, account selection and root ID in the authenticated data. Each slot also binds its name. Moving an envelope to another account changes this input and the unlock fails. The profile opens the encrypted directory containing the notebook keys.
+
+For each stream the [Rust vault](https://github.com/bxff/weft/blob/main/device/revisions/src/lib.rs) uses XChaCha20-Poly1305 with a 32-byte key and fresh 24-byte nonces. A [second signature](https://github.com/bxff/weft/blob/main/device/revisions/src/log/wire.rs) binds the encrypted header and body hashes, generation, sealer and object IDs to the original save. During a key change the owner can `POST /replace` to reseal an existing save. The relay retains the previous copy with `prior > 0`. The original signature and history tag survive.
+
+### Switch accounts or open a link
+
+The [browser cache](https://github.com/bxff/weft/blob/main/device/revisions/client.ts) uses `weft-encrypted/` followed by an [account scope](https://github.com/bxff/weft/blob/main/apps/web/src/lib/auth.ts) derived from the relay, sign-in provider, owner and selected account. A [local transaction](https://github.com/bxff/weft/blob/main/device/revisions/browser.ts) records an ordinary edit, its receipt and a queue entry under `v3/send/{stream}/` together.
+
+Signing out clears the cached unlock envelope. The [browser key](https://github.com/bxff/weft/blob/main/apps/web/src/lib/trusted-browser.ts) and encrypted notebook data can remain in IndexedDB.
+
+A [sharing link](https://github.com/bxff/weft/blob/main/apps/web/src/lib/branches/link.ts) carries a token and a separate key in its URL fragment. The browser sends only the token to `/api/shares/access` and checks the stream, role and generation. Viewers use memory. Editors can keep local changes under `weft-guest/{stream}`.
+
+The [relay](https://github.com/bxff/weft/blob/main/apps/cloud/src/shares.ts) looks up `share_grants.token_hash` and rechecks the grant inside each transaction. It limits the guest to one stream. Writes require the edit role. A new view snapshot accepts only its initial publication.
+
+The relay sees identifiers, sizes, ranges and request times. [Free sync](/docs/library#free-sync) also tracks opens and tablet confirmations. For earlier accounts awaiting transfer and older readable backups, see [Privacy](/privacy#information-we-use).
+
+## Resume from a checkpoint
+
+Once a private stream matches the relay tag and has no pending writes or missing dependencies, an idle browser can [publish a checkpoint](https://github.com/bxff/weft/blob/main/device/revisions/stream.ts) after 256 more saves or 1 MiB of sealed headers and bodies. It stages the encrypted parts and manifest, then posts `id`, `writer`, `generation`, `signature` and `objects` to `/checkpoints`.
+
+A client with an empty log tries the newest checkpoint first. [Rust](https://github.com/bxff/weft/blob/main/device/revisions/src/log/checkpoint.rs) checks the manifest digest, opens the snapshot, verifies its signature and each original receipt, and reconstructs the ranges and tag. If the snapshot fails these checks, the client can try an older one or replay original saves.
+
+A checkpoint built from 1 and 3 still needs 2. The reader subtracts its verified ranges just as it did above. The relay can retire a checkpoint and release its unneeded objects while preserving every original save. A separate [database backup](/docs/self-hosting-operations#back-up-and-restore-the-relay) protects against losing the relay itself.
+
+## Check another implementation
+
+From a checkout with Bun dependencies installed, point `WEFT_TEST_PG_BIN` at PostgreSQL 18’s binary directory. The [transport test](https://github.com/bxff/weft/blob/main/apps/cloud/test/packs.test.ts) runs the signed example against a disposable local cluster.
+
+```sh
+bun test apps/cloud/test/packs.test.ts -t 'Rust v3 signed transport vector'
+```
+
+Compare your implementation’s inventory tag after each append with `tags[0]` through `tags[3]` in the fixture. Then send the read above. The fourth save must fill the gap while leaving the other writer’s range unchanged.

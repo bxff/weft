@@ -19,7 +19,7 @@ In the other direction, Weft waits until reMarkable’s sync service is idle. Th
 
 ## Existing tablets
 
-[Install Weft](/install) and check that your library opens. Back up both tablet libraries and leave room for the second copy. Before uninstalling, [switch back to Weft alone](/docs/paired-sync#return-to-weft-alone).
+[Install Weft](/install) and check that your library opens. Back up both tablet libraries and leave room for the second copy. To pause paired sync, [switch back to Weft alone](/docs/paired-sync#return-to-weft-alone). Both libraries remain on the tablet. To protect them, `weft uninstall` stays blocked even after this switch.
 
 Follow the [Paper Pro pairing instructions](https://github.com/bxff/weft/blob/main/device/revisions/README.md#try-paired-sync-on-paper-pro). Keep `paired.json` for updates. Open a notebook in the official app to check that it reached reMarkable Cloud.
 

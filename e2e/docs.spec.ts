@@ -29,9 +29,9 @@ for (const width of [320, 1440]) {
         const header = page.getByRole('banner')
         await header.getByRole('link', { name: 'Blog' }).click()
         await expect(page).toHaveTitle('Blog · weft')
-        await page.getByRole('link', { name: 'What the eraser remembers' }).click()
-        await expect(page).toHaveURL(/\/blog\/what-the-eraser-remembers$/)
-        await expect(page).toHaveTitle('What the eraser remembers · weft')
+        await page.getByRole('link', { name: 'How we fuzzed Weft against xochitl' }).click()
+        await expect(page).toHaveURL(/\/blog\/fuzzing-weft-against-xochitl$/)
+        await expect(page).toHaveTitle('How we fuzzed Weft against xochitl · weft')
         await expect(page.locator('main time')).toHaveAttribute('datetime', '2026-12-20')
         await expect(page.locator('main .wf-figure svg')).toHaveCount(2)
         await page.getByRole('link', { name: '← Blog' }).click()
@@ -52,7 +52,16 @@ test('the prerendered articles resolve every docs and blog link without JavaScri
             await expect(page.locator('head title')).toHaveCount(1)
             await expect(page.locator('head meta[name="description"]')).toHaveCount(1)
             await expect(page.locator('main h1')).toHaveCount(1)
-            await expect(page.locator('main img')).toHaveCount(0)
+            const images = page.locator('main img')
+            if (route.startsWith('/blog')) {
+                const count = route === '/blog' ? await page.locator('main article').count() : 1
+                await expect(images).toHaveCount(count)
+                for (const image of await images.all()) {
+                    await expect(image).toHaveAttribute('src', /^\/posts\/[a-z0-9-]+\.png$/)
+                    await expect(image).toHaveJSProperty('naturalWidth', 1200)
+                    await expect(image).toHaveJSProperty('naturalHeight', 420)
+                }
+            } else await expect(images).toHaveCount(0)
             await expect.poll(() => page.evaluate(() => document.fonts.status)).toBe('loaded')
             expect(await page.evaluate(() => document.documentElement.scrollWidth), route).toBe(320)
             const names = await page.locator('[id]').evaluateAll(nodes => nodes.map(node => node.id))

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Weft Figures"
+  short_description: "Draw and verify inline diagrams for Weft docs"
+  default_prompt: "Use $weft-figures to create a labeled SVG for this Weft guide and check the result at phone and desktop sizes."

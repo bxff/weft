@@ -1551,3 +1551,4 @@ fn offline_photo_erase_with_concurrent_ink() -> std::io::Result<()> {
 }
 
 mod checkpoints;
+mod histories;
