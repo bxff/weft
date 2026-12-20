@@ -545,16 +545,38 @@ impl Journal {
         tip: &str,
         inputs: impl Iterator<Item = io::Result<(String, Vec<u8>)>>,
     ) -> io::Result<Option<&str>> {
-        let mut wanted = BTreeMap::new();
-        for file in inputs {
-            let (k, v) = file?;
-            if wanted.insert(k, Vault::id(&v)).is_some() {
-                return Err(invalid());
-            }
-        }
         if !self.live_range(&self.log.scope(), first, tip) || !self.is_confirmed(tip) {
             return Err(stale());
         }
+        let mut wanted = BTreeMap::new();
+        let mut extensions = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut listing = BTreeMap::new();
+        for file in inputs {
+            let (k, v) = file?;
+            // A Connect copy can have a new pen tail on an older revision.
+            // Keep only hashes of proven predecessors, never a book's worth
+            // of page bytes. One signed save must still fit the entire copy.
+            if native_ink(&k) && !self.verify_entry(tip, &k, &v)? {
+                for id in self.file_saves_since(tip, "new", &k) {
+                    if let Some(prior) = self.read(&id, &k)? {
+                        if crate::ink::appended_to(None, &prior, &v).is_some() {
+                            extensions
+                                .entry(k.clone())
+                                .or_default()
+                                .insert(Vault::id(&prior));
+                        }
+                    }
+                }
+            }
+            let hash = Vault::id(&v);
+            if matches!(k.as_str(), "metadata" | "content" | "pagedata") {
+                listing.insert(k.clone(), v);
+            }
+            if wanted.insert(k, hash).is_some() {
+                return Err(invalid());
+            }
+        }
+        let mut best = None;
         let mut fallback = None;
         let mut catalogue = None;
         for id in self.log.versions().into_iter().rev() {
@@ -576,21 +598,48 @@ impl Journal {
             }
             fallback.get_or_insert(id);
             let mut exact = true;
+            let mut same_native = true;
+            let mut extended = true;
+            let mut same_catalogue = true;
+            let mut same_listing = true;
             for (key, hash) in &wanted {
-                if self
-                    .read(id, key)?
-                    .is_none_or(|bytes| Vault::id(&bytes) != *hash)
-                {
-                    exact = false
-                } else if key == "content" {
-                    catalogue.get_or_insert(id);
+                let digest = self.read(id, key)?.as_deref().map(Vault::id);
+                if digest.as_ref() == Some(hash) {
+                    if key == "content" {
+                        catalogue.get_or_insert(id);
+                    }
+                    continue;
+                }
+                exact = false;
+                match key.as_str() {
+                    "metadata" => {
+                        same_listing = self.independent_file(id, key, &listing[key])?;
+                    }
+                    "content" | "pagedata" => {
+                        same_catalogue &= self.independent_file(id, key, &listing[key])?
+                            || self.initialized_file(id, key, &listing[key])?;
+                    }
+                    _ => {
+                        same_native = false;
+                        extended &= digest
+                            .is_some_and(|h| extensions.get(key).is_some_and(|v| v.contains(&h)));
+                    }
                 }
             }
             if exact {
                 return Ok(Some(id));
             }
+            // Newer saves can keep all the sheets but change their order or
+            // rename the document. Break ties using the observed catalogue
+            // and listing, allowing the same view changes as capture.
+            if extended {
+                let rank = (same_native, same_catalogue, same_listing);
+                if best.is_none_or(|(prior, _)| rank > prior) {
+                    best = Some((rank, id));
+                }
+            }
         }
-        Ok(catalogue.or(fallback))
+        Ok(best.map(|(_, id)| id).or(catalogue).or(fallback))
     }
 
     pub fn enrollment_metadata(&self, pin: &str, bytes: &[u8]) -> io::Result<bool> {

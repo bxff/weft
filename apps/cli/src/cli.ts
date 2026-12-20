@@ -238,6 +238,7 @@ if [ -f ${INSTALL_DIR}/cloud.json ]; then
     # Old profiles have literal fields. Treat escaped JSON keys as private too.
     if grep -qE '"(directory|encrypted)"|\\\\u' ${INSTALL_DIR}/cloud.json; then encrypted=1; else [ "$?" = 1 ] || exit 1; fi
 fi`
+const tabletState = 'cloud-state.json cloud-state.json.corrupt recovery-v1 initial-asset-installs-v1 initial-page-installs-v1 document-reloads-v1'
 const requireWeftOnly = `if grep -qxF '# weft-sync-mode=paired' ${PAIRED_GENERATOR} 2>/dev/null; then
     echo 'Use weft setup --weft-only before changing the Weft-only installation.' >&2
     exit 1
@@ -447,16 +448,20 @@ unlock_setup() {
 }
 trap unlock_setup 0`
 
+const stopWeft = `weft_stopped() {
+    state=$(systemctl show -p ActiveState -p ControlPID -p MainPID weft.service) || return 1
+    test "$(printf '%s\\n' "$state" | sort)" = "$(printf 'ActiveState=inactive\\nControlPID=0\\nMainPID=0')"
+}
+stop_weft() {
+    systemctl stop weft.service && weft_stopped
+}`
+
 // The new daemon can convert the root journal before it claims D-Bus.
 // The old reader rejects v3 files. While both writers are stopped, note
 // which roots can be rolled back without moving any prior history.
 const setupJournals = `journal_guard=''
 journals_ready=0
-stop_weft() {
-    systemctl stop weft.service || return 1
-    state=$(systemctl show -p ActiveState -p ControlPID -p MainPID weft.service) || return 1
-    test "$(printf '%s\\n' "$state" | sort)" = "$(printf 'ActiveState=inactive\\nControlPID=0\\nMainPID=0')"
-}
+${stopWeft}
 visit_journals() {
     for tree in ${histories}; do
         label=\${tree##*/history-}
@@ -589,7 +594,7 @@ set -- ${config ? incoming : installed}
 if [ -e ${installed} ] || [ -L ${installed} ]; then
     set -- "$@" --cloud-config ${installed}
 else
-    for state in cloud-state.json cloud-state.json.corrupt recovery-v1 initial-asset-installs-v1 initial-page-installs-v1 document-reloads-v1; do
+    for state in ${tabletState}; do
         if [ "$encrypted" = 1 ] || [ -e "${INSTALL_DIR}/$state" ] || [ -L "${INSTALL_DIR}/$state" ]; then
             echo 'Restore the original profile for this tablet history.' >&2
             exit 1
@@ -819,6 +824,18 @@ async function setup(): Promise<void> {
                 `Nothing was installed or changed.`,
         )
         process.exit(1)
+    }
+    // A browser connection creates a new writer. Check before issuing a
+    // credential, then validate the identity again under the activation lock.
+    if (flags.connect !== undefined && !DRY) {
+        setupStep('check for a retained tablet profile', ssh(`set -e
+${encryptedState}
+for state in cloud.json ${tabletState}; do
+    if [ "$encrypted" = 1 ] || [ -e "${INSTALL_DIR}/$state" ] || [ -L "${INSTALL_DIR}/$state" ]; then
+        echo 'This tablet has Weft state. Repeat your setup command without --connect, keeping any --release TAG --no-auto-reinstall or --companion PATH options. If the profile is missing, restore the original tablet profile first.' >&2
+        exit 1
+    fi
+done`))
     }
     const targetArch = isArm32 ? 'armv7' : 'aarch64'
     const release = !DRY && flags.release !== undefined
@@ -1117,9 +1134,25 @@ function uninstall(): void {
                     echo 'This installation has a separate stock library. Reconcile both libraries before restoring stock sync.' >&2
                     exit 1
                 fi`,
-                'systemctl disable weft.service 2>/dev/null || true',
-                'systemctl stop weft.service 2>/dev/null || true',
+                stopWeft,
+                `if ! weft_stopped && ! stop_weft; then
+                    echo 'Could not verify that Weft stopped. Stock sync was left untouched. Check weft.service, then retry uninstall.' >&2
+                    exit 1
+                fi`,
+                // A firmware update may already have staged an enabled unit
+                // on the other slot. Make its persistent ExecCondition skip
+                // startup until an explicit setup restores the real guard.
+                `if [ -e ${INSTALL_DIR}/boot-guard.sh ] || [ -L ${INSTALL_DIR}/boot-guard.sh ]; then
+                    test ! -d ${INSTALL_DIR}/boot-guard.sh
+                    guard=$(mktemp ${INSTALL_DIR}/.uninstall-guard.XXXXXX)
+                    printf '#!/bin/sh\\n# Weft uninstalled\\nexit 1\\n' > "$guard"
+                    chmod 700 "$guard"
+                    mv -f "$guard" ${INSTALL_DIR}/boot-guard.sh
+                fi`,
                 'mount -o remount,rw / 2>/dev/null || true',
+                `if [ -e /usr/lib/systemd/system/weft.service ] || [ -e /etc/systemd/system/weft.service ]; then
+                    systemctl disable weft.service
+                fi`,
                 'rm -f /usr/lib/systemd/system/weft.service /etc/systemd/system/weft.service',
                 'rm -f /usr/lib/systemd/system/multi-user.target.wants/weft.service /etc/systemd/system/multi-user.target.wants/weft.service',
                 'rm -f /usr/lib/systemd/system/xochitl.service.d/weft.conf /etc/systemd/system/xochitl.service.d/weft.conf',
@@ -1135,7 +1168,11 @@ function uninstall(): void {
             ].join('; '),
         ),
     )
-    console.log(`\nDaemon removed. Files in ${INSTALL_DIR} were kept; delete manually if desired.`)
+    if (!DRY) {
+        console.log(`\nDaemon removed. Stock sync is running. Native notebooks remain on the tablet.`)
+        console.log(`Keep ${INSTALL_DIR}. It contains your profile, history, unsent changes and any verified release receipt.`)
+        console.log('To reconnect, repeat setup without --connect. Keep any --release TAG --no-auto-reinstall or --companion PATH options.')
+    }
 }
 
 if (flags.companion !== undefined && (command !== 'setup' || flags.release !== undefined || flags['paired-profile'] !== undefined || flags['weft-only'])) {

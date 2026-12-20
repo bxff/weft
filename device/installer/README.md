@@ -48,9 +48,32 @@ Update the companion over USB using a
 [verified release](https://weft.page/docs/tools#install-a-verified-tablet-release)
 or a [local build](https://weft.page/docs/self-hosting#build-the-tablet-companion).
 
-On a standard installation, `weft uninstall` removes the service and editor overrides
-and attempts to restore stock sync. It leaves the files under `/home/root/weft` in place.
-Check the tablet after uninstalling to confirm stock sync resumed.
+## Uninstall and reinstall
+
+On a standard installation, close open notebooks, let changes sync and back
+up your native files. Run `weft uninstall` over USB. It verifies that the
+daemon stopped before returning sync to reMarkable. It checks that stock
+sync owns the bus name before restarting the editor. If it fails, check the
+reported service and retry. Check that stock sync resumes on the tablet.
+
+Keep `/home/root/weft`. It holds your tablet profile, local history, unsent
+changes and any verified release receipt. Your native notebooks remain in
+the editor’s library. To reinstall on this tablet, repeat your setup command
+without `--connect` or `--profile`. Keep any `--release TAG --no-auto-reinstall`
+or `--companion PATH` options. For expired access, [refresh the same
+profile](https://weft.page/docs/self-hosting#reconnect-a-tablet). Run
+`weft doctor` and check your history after reconnecting.
+
+If only reMarkable Connect files remain, wait for the native downloads and
+back them up. With no local Weft state, connect a new tablet profile to
+the same Weft library. Weft can match an earlier signed revision and
+recover editable shapes and history from that library. A new document ID
+requires [explicit shape recovery](https://weft.page/docs/library#recover-shapes-on-a-duplicate).
+Native files alone cannot recreate the Weft history or an erased unsent edit.
+
+The optional [weft-tablet helper](../../tools/weft-tablet/README.md#install-over-wi-fi)
+has its own install, update and removal commands. Firmware repair applies
+only to the sync companion.
 
 If you set up paired sync, uninstall stops to protect the separate libraries.
 [Switching to Weft alone](https://weft.page/docs/paired-sync#return-to-weft-alone)

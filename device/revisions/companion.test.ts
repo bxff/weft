@@ -1,7 +1,7 @@
 // Exercise the shipped companion against a disposable relay and simulated
 // xochitl directories. A separate WASM peer verifies actual signed saves.
 import { beforeAll, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
@@ -677,6 +677,113 @@ test('a tablet move keeps editable shapes and a new tablet ID needs explicit rec
             } finally { recovered.book.close() }
         } finally { library.close() }
     }), 60_000)
+
+for (const mode of ['native only', 'stock timestamp', 'stock pen', 'unsent edit'] as const) {
+    test('reinstall keeps editable history with ' + mode, () =>
+        trial(async ({ tablet, cloud, peer, sync, intercept }) => {
+            const api = peer().api
+            const library = await Library.create(sync.relay, async () => api, new MemoryStorage())
+            const fresh = new Tablet()
+            try {
+                const doc = await library.createItem('notebook', 'Design')
+                const { book, tip, library: scope } = await library.open(doc)
+                const [page] = await book.pages(tip) as [string]
+                const add = async (shapeId: string, x: number) => {
+                    await book.saveOps(book.editorTip(), page, [{
+                        type: 'upsert-shape', parts: [{ partKey: 'glyph:0', strokes: [{ color: 'black',
+                            points: [{ x, y: 10, speed: 0, width: 20, direction: 0, pressure: 128 }] }] }],
+                        shape: { shapeId, kind: 'text', props: { text: 'I' }, x, y: 10, rotation: 0,
+                            renderRevision: 'a', version: { ts: x, actor: 'browser' } },
+                    }])
+                    expect(await book.syncEditor()).toEqual([])
+                }
+                const hasPen = mode === 'unsent edit' || mode === 'stock pen'
+                const sheet = (device: Tablet) => join(device.live, doc, page + '.rm')
+                try {
+                    const second = crypto.randomUUID()
+                    const reordered = mode === 'stock timestamp' || mode === 'stock pen'
+                    if (reordered) {
+                        await book.saveOrder(book.editorTip(), [page, second], { add: second })
+                        expect(await book.syncEditor()).toEqual([])
+                    }
+                    await add('earlier', 12)
+                    const earlier = bytes(await book.read(book.editorTip(), page + '/ink'))
+                    const profile = library.tabletProfile(sync.token)
+                    tablet.start(profile)
+                    await tablet.until('initial install', () => Bun.file(join(tablet.live, doc + '.metadata')).exists())
+                    await tablet.stop()
+                    expect(readFileSync(sheet(tablet))).toEqual(earlier)
+                    let device = fresh
+                    if (mode === 'unsent edit') {
+                        device = tablet
+                        let blocked = false
+                        intercept(async request => {
+                            if (request.url.endsWith('/' + scope + '/append')) {
+                                blocked = true
+                                return new Response(null, { status: 503 })
+                            }
+                            return cloud.fetch(request)
+                        })
+                        tablet.start()
+                        writeFileSync(sheet(tablet), pen(earlier, 87, crypto.randomUUID()).ink)
+                        await tablet.until('durable offline edit', () => blocked)
+                        await tablet.stop()
+                        intercept(async request => cloud.fetch(request))
+                    } else {
+                        // A stock download includes the native document, not the Weft journal.
+                        cpSync(tablet.live, fresh.live, { recursive: true })
+                        expect(readdirSync(fresh.root)).toEqual(['tablet'])
+                        if (mode === 'stock pen') {
+                            writeFileSync(sheet(fresh), pen(earlier, 87, crypto.randomUUID()).ink)
+                        }
+                        if (mode === 'stock timestamp' || mode === 'stock pen') {
+                            const catalog = join(fresh.live, doc + '.content')
+                            writeFileSync(catalog, encode({ ...await Bun.file(catalog).json(), lastOpenedPage: 1 }))
+                            const path = join(fresh.live, doc + '.metadata')
+                            writeFileSync(path, encode({ ...await Bun.file(path).json(), lastOpened: String(Date.now()) }))
+                        }
+                    }
+                    if (reordered) {
+                        // The newer order has identical native sheets but was
+                        // never observed by this stock copy.
+                        await book.saveOrder(book.editorTip(), [second, page])
+                        expect(await book.syncEditor()).toEqual([])
+                    }
+                    await add('later', 39)
+                    const latest = bytes(await book.read(book.editorTip(), page + '/ink'))
+                    const replacement = await cloud.store.mintDeviceToken(user, 'reconnected')
+                    if (device === fresh) fresh.start(library.tabletProfile(replacement))
+                    else tablet.start({ ...profile, sync: { ...profile.sync, token: replacement } })
+                    await device.until('signed history to reconcile', () => {
+                        const current = readFileSync(sheet(device))
+                        return hasPen ? [12, 39, 87].every(x => marks(current).includes(x)) : current.equals(latest)
+                    })
+                    await device.until('native save to reach the relay', async () => {
+                        await book.syncEditor()
+                        return !hasPen || marks(await book.read(book.editorTip(), page + '/ink')).includes(87)
+                    })
+                    await device.stop()
+                    const installed = readFileSync(sheet(device))
+                    if (hasPen) expect(marks(installed).sort((a, b) => a - b)).toEqual([12, 39, 87])
+                    else expect(installed.equals(latest)).toBe(true)
+                    if (reordered) expect(await book.pages(book.editorTip())).toEqual([second, page])
+                    const restored = await book.page(book.editorTip(), page)
+                    expect(restored.overlay.shapes.map(shape => [shape.shapeId, shape.state]).sort()).toEqual([
+                        ['earlier', 'live'], ['later', 'live'],
+                    ])
+                    const history = book.pageVersions(book.editorTip(), page)
+                    expect(history.length).toBeGreaterThanOrEqual(3)
+                    const versions = await Promise.all(history.map(async ({ id }) => {
+                        const raw = await book.read(id, page + '/ink')
+                        return raw && bytes(raw).equals(earlier)
+                    }))
+                    expect(versions).toContain(true)
+                    if (hasPen) expect(marks(await book.read(book.editorTip(), page + '/ink')).sort()).toEqual([12, 39, 87])
+                    expect(library.list().filter(d => d.document === doc)).toHaveLength(1)
+                } finally { book.close() }
+            } finally { await fresh.close(); library.close() }
+        }), 60_000)
+}
 
 test('a fresh profile restores native pages inside the original folder and validates its replacement', () =>
     trial(async ({ tablet, cloud, peer, sync }) => {
