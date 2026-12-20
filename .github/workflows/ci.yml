@@ -167,38 +167,107 @@ jobs:
           cargo check --locked --target aarch64-unknown-linux-musl
         working-directory: tools/weft-tablet
 
-  daemon:
+  daemon-build:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [server, client]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: ./.github/actions/postgres
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: device
-          shared-key: device-release
+          # Web builds cache only WASM. Keep native and bridge dependencies too.
+          shared-key: daemon-${{ matrix.part }}
       - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        if: matrix.part == 'client'
         with:
           path: ~/.cache/weft/wasm-bindgen-*/bin
           key: bindgen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('device/Cargo.lock') }}
+      - name: Build the release daemon
+        if: matrix.part == 'server'
+        working-directory: device
+        run: |
+          cargo build --release
+          tar -cf "$RUNNER_TEMP/server.tar" target/release/rmsyncd
+      - name: Build the browser client and native bridge
+        if: matrix.part == 'client'
+        working-directory: device
+        run: |
+          sh revisions/build.sh
+          cargo build --locked -p weft-revisions --example bridge
+          tar -cf "$RUNNER_TEMP/client.tar" target/revisions target/debug/examples/bridge
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: daemon-${{ matrix.part }}
+          path: ${{ runner.temp }}/${{ matrix.part }}.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  daemon:
+    needs: daemon-build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - if: needs.daemon-build.result != 'success'
+        run: exit 1
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/postgres
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: daemon-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/daemon
+      - name: Restore both builds with executable permissions
+        working-directory: device
+        run: |
+          tar -xf "$RUNNER_TEMP/daemon/server.tar"
+          tar -xf "$RUNNER_TEMP/daemon/client.tar"
+          test -x target/release/rmsyncd
+          test -x target/debug/examples/bridge
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
           node-version: "22.22.3"
       - run: bun install --frozen-lockfile
-      - run: cargo build --release
-        working-directory: device
-      - name: Build and test the encrypted notebook client
+      - name: Check the encrypted notebook client
         run: |
-          sh device/revisions/build.sh
           bunx tsc --noEmit --target es2022 --lib esnext,dom,dom.iterable --module esnext --moduleResolution bundler --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes --typeRoots apps/cloud/node_modules/@types --types bun device/revisions/*.ts device/revisions/examples/*.ts apps/cli/src/mcp.ts apps/cli/test/{mcp,planner,scene,shapes}.test.ts
-          cargo build --manifest-path device/Cargo.toml --locked -p weft-revisions --example bridge
-          bun test --timeout 180000 device/revisions/*.test.ts
+      - name: Test the encrypted notebook client
+        run: |
+          set -euo pipefail
+          # Tablet polling dominates companion.test.ts. Separate Bun processes
+          # isolate its environment, clocks, temporary tablets and databases.
+          companion=device/revisions/companion.test.ts
+          deferred='Free |the migrated child '
+          sync='the first directory |idle tablets '
+          bun test --timeout 180000 -t "^($deferred)" "$companion" & a=$!
+          bun test --timeout 180000 -t "^($sync)" "$companion" & b=$!
+          # The complement includes every new companion test.
+          bun test --timeout 180000 -t "^(?!$deferred|$sync)" "$companion" & c=$!
+          status_tests=device/revisions/status.test.ts
+          bun test --timeout 180000 "$status_tests" & d=$!
+          files=()
+          for file in device/revisions/*.test.ts; do
+            [[ "$file" == "$companion" || "$file" == "$status_tests" ]] || files+=("$file")
+          done
+          bun test --timeout 180000 "${files[@]}" & e=$!
+          status=0
+          for pid in "$a" "$b" "$c" "$d" "$e"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
       - run: bun test apps/cli/test/native-capture.test.ts apps/cli/test/manual-rollback.test.ts
         env:
           WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
@@ -217,6 +286,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: device
@@ -241,6 +312,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-inputs
+          compression-level: 1
           path: ${{ runner.temp }}/e2e-inputs.tar
           if-no-files-found: error
           overwrite: true
@@ -325,7 +397,9 @@ jobs:
         run: bash scripts/test-selfhost.sh
       - name: Exercise the encrypted library and editor
         if: matrix.suite == 'browser'
-        run: node node_modules/@playwright/test/cli.js test --workers=1 --shard=${{ matrix.shard }}/8
+        run: >-
+          node node_modules/@playwright/test/cli.js test --workers=1 --shard=${{ matrix.shard }}/8
+          --reporter=list,./scripts/e2e-shards.mjs
       - name: Verify an encrypted notebook opens with visible ink in a fresh browser
         if: matrix.suite == 'browser' && matrix.shard == 1
         run: WEFT_BENCH_RUNS=1 bun --no-env-file apps/web/bench/cold.ts
