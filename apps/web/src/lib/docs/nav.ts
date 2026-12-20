@@ -18,6 +18,7 @@ export const docNav: { title: string; pages: DocLink[] }[] = [
         title: 'Developers',
         pages: [
             { title: 'How sync works', url: '/docs/sync' },
+            { title: 'Relay protocol', url: '/docs/relay' },
             { title: 'HTTP API', url: '/docs/api' },
             { title: 'Rust SDK', url: '/docs/rust' },
             { title: 'Packages and tablet tools', url: '/docs/tools' },

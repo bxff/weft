@@ -51,19 +51,29 @@ See [Restore and check your notebooks](/install#restore) for folder options. For
 
 ## Tablet tools
 
-Use [`weft-tablet`](https://github.com/bxff/weft/tree/main/tools/weft-tablet#build) over SSH to draw, tap or export a PDF. To compare the screen before and after a tap, run these commands.
+The optional [`weft-tablet` helper](https://github.com/bxff/weft/tree/main/tools/weft-tablet#install-over-wi-fi) can capture the tablet’s screen, send a gesture or export a PDF. Weft sync works without it. Setup, companion updates, firmware repair and `weft uninstall` leave it alone.
+
+On Paper Pro, [back up the tablet before enabling Developer Mode](/install). That change erases the tablet. Use an awake tablet with a trusted Wi-Fi SSH connection, key authentication and a verified host key. Replace `192.0.2.11` with your Wi-Fi address or use an SSH alias. This tool refuses the USB address.
+
+With Rust, Zig and `cargo-zigbuild` installed, run these commands from your Weft checkout. The first install adds the command to your computer. Check for `"reachable":true` before building and installing the Paper Pro helper.
 
 ```sh
-weft-tablet wake
+cd tools/weft-tablet
+cargo install --locked --path .
+export WEFT_TABLET_HOST=root@192.0.2.11
+weft-tablet status
+rustup target add aarch64-unknown-linux-musl
+cargo zigbuild --locked --release --target aarch64-unknown-linux-musl
+weft-tablet install target/aarch64-unknown-linux-musl/release/weft-tablet
+weft-tablet doctor
 weft-tablet screenshot before.png
-weft-tablet tap 0.5 0.5
-weft-tablet screenshot after.png
 ```
 
-`0.5 0.5` taps the center. Coordinates are fractions measured from the top left of the screenshot.
+The last line of `doctor` shows the helper version. Check the screenshot before sending a real gesture. On a disposable page, try `weft-tablet tap 0.5 0.5`, then `weft-tablet screenshot after.png`. `0.5 0.5` taps the center. Coordinates are fractions measured from the top left of the screenshot.
 
-- Run `weft-tablet doctor` for the model, software version, and input devices. On the tablet, see **Settings → General → Software** for its version.
-- Generate a native ink fixture with [`weft-notebook make-rm`](https://github.com/bxff/weft/tree/main/tools/weft-tablet). To create an encrypted notebook or edit text, use the [local HTTP API](/docs/api).
+After a firmware update, check `weft-tablet doctor` again. The helper can remain under `/home/root`. To update it, repeat the install steps. To remove it, run `weft-tablet uninstall`, check that `doctor` reports `missing`, then run `cargo uninstall weft-tablet` on the computer. See [removal instructions](https://github.com/bxff/weft/tree/main/tools/weft-tablet#update-or-remove-the-helper) if you also use private relay services.
+
+Generate a native ink fixture with [`weft-notebook make-rm`](https://github.com/bxff/weft/tree/main/tools/weft-tablet). To create an encrypted notebook or edit text, use the [local HTTP API](/docs/api).
 
 ## Connect an agent
 
@@ -105,6 +115,16 @@ If you switched off paired sync, resume it with the same release and the origina
 ```sh
 bunx @bxff/weft@0.1.10 setup --paired-profile paired.json --release tablet-v0.3.5 --no-auto-reinstall
 ```
+
+## Uninstall and reconnect
+
+On a standard installation, close the notebook on the tablet, let pending changes sync and [back up the native files](#back-up-over-usb). Over USB, run `bunx @bxff/weft@0.1.10 uninstall`. Check that reMarkable sync resumes. The installer stops if it detects a [paired installation](/docs/paired-sync#return-to-weft-alone). Switching to Weft alone keeps both libraries on disk, so uninstall stays blocked.
+
+**Keep `/home/root/weft`.** Uninstall leaves your native notebooks, Weft profile, local history, pending edits and any verified release receipt on the tablet. To reinstall with a verified release, [repeat the update commands](#update-an-encrypted-tablet) without `--connect`. For a local build, choose **Reinstall Weft** and use the same companion options. If access expired, [refresh the existing tablet profile](/docs/self-hosting#reconnect-a-tablet).
+
+**If only reMarkable Connect files remain**, let them finish downloading and back them up. With no Weft state left, [connect as a new tablet](#install-a-verified-tablet-release) to the same Weft library. Weft compares native files with its signed revisions. A matching notebook can recover its editable shapes and History from Weft. If a file is incomplete, keep both copies while sync catches up. A duplicate with a new ID needs [Recover shapes](/docs/library#recover-shapes-on-a-duplicate).
+
+Native files alone cannot recreate Weft’s editable shapes or history. Only a backup can recover edits erased before they reached either service. Check the notebook and its History in Weft before discarding any backup.
 
 ## Build from source
 

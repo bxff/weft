@@ -17,6 +17,19 @@ weft_backup() {
 }
 ```
 
+## Follow a request through Compose
+
+The [same-origin override](https://github.com/bxff/weft/blob/main/docker-compose.selfhost.yml) mounts `apps/web/build` read-only at `/web`. The `cloud` service serves the editor there and handles [encrypted requests](/docs/relay) on the same origin. In the [base Compose file](https://github.com/bxff/weft/blob/main/docker-compose.yml), the host listens on `127.0.0.1:8080`. The optional `tls` profile puts Caddy in front.
+
+| Service | Where it reads or writes |
+| --- | --- |
+| `cloud` | Connects as `bun` through the `cloud-socket` volume. It mounts the database and archive read-only for storage checks. It has no backup key mount. |
+| `postgres` | Stores live data in `cloud-postgres`. PostgreSQL 18 listens only on the Unix socket and [archives WAL](https://github.com/bxff/weft/blob/main/apps/cloud/src/archive.ts) to `cloud-archive`. |
+| `backup` | Connects as `postgres` over the socket. It writes to `cloud-archive` and mounts `cloud-keys` read-only. |
+| `check-storage` | Checks the previous `cloud-data` volume read-only before the relay starts. If it finds old data without a matching receipt, [the check](https://github.com/bxff/weft/blob/main/apps/cloud/src/check-storage.ts) blocks startup. |
+
+If the site fails to start, use `weft_compose ps --all` and `weft_compose logs --tail 30 check-storage cloud`. A successful one-time check exits with status 0. Keep the same project and volumes while investigating.
+
 ## Back up and restore the relay
 
 Compose starts the `backup` service automatically. It takes one full backup, then copies changed blocks every six hours. PostgreSQL continuously archives its write-ahead log (WAL) so you can replay changes made between backups.
@@ -31,6 +44,16 @@ weft_backup verify
 ```
 
 Check that `verified` is `true`. Run `weft_backup scheduled` to take an extra backup. If a job is already running, let it finish first.
+
+The [backup worker](https://github.com/bxff/weft/blob/main/apps/cloud/src/backup.ts) reads the list of images in `current-<series>.wft`. Each `backup-<id>.wft` holds a full image or an increment. To check the WAL since the latest image, run this while the relay stays online.
+
+```sh
+weft_backup verify-wal
+```
+
+The worker creates a restore point, switches WAL and waits for the corresponding `wal-<segment>.wft`. It replays the chain to that point on a private socket. Look for `verified: true`, the timeline and the log position (`lsn`). This verifies the configured archive through that position. Check the off-host copy separately.
+
+For [Free sync](/docs/library#free-sync), scheduled backups record a proof in `recovery_receipts` for each matching private stream revision. Before moving a synced notebook to tablet-only access, the [relay](https://github.com/bxff/weft/blob/main/apps/cloud/src/sync-window.ts) checks the revision, proof, archive file sizes and timestamps alongside the tablet’s confirmation. The encrypted history stays in PostgreSQL.
 
 - Copy the entire published `/archive` directory from the `postgres` service to independent storage. Preserve names, modes and timestamps. Skip unfinished `.writing-*` files. Keep the WAL and every file required by your recovery receipts.
 - Keep a separate protected copy of `/keys/recovery.key` from the same service. Losing that 32-byte file makes the archive unreadable. It can’t replace a library owner’s [personal recovery key](/docs/self-hosting#update-or-back-up-weft).
@@ -59,7 +82,9 @@ bun --no-env-file apps/cloud/src/restore-backup.ts --offline \
   --receipt "$RECEIPT_ID" --destination "$NEW_DIRECTORY"
 ```
 
-The command checks the archive, replays WAL through the receipt, applies deletions and verifies the encrypted history. It publishes `$NEW_DIRECTORY/data` only after all checks pass.
+The [restore command](https://github.com/bxff/weft/blob/main/apps/cloud/src/restore-backup.ts) opens `seal-<receipt>.wft`, rebuilds the specified chain and replays WAL to the sealed point. It checks the deployment identity and applies recorded deletions. [Verification](https://github.com/bxff/weft/blob/main/apps/cloud/src/backup-proof.ts) checks signed saves, object references, encrypted profile checksums and storage totals for each owner. Only then does the tool shut down the temporary database and publish `$NEW_DIRECTORY/data`.
+
+[Recovery](https://github.com/bxff/weft/blob/main/apps/cloud/src/recovery.ts) starts a new backup series and discards unfinished uploads. It retains library password, passkey and recovery slots. On hosted deployments it also clears paid-through dates and flags billing for reconciliation.
 
 1. Use the published directory as PostgreSQL’s data directory. Restore the original service settings, permissions, private socket and WAL archiving. Start PostgreSQL privately and take a fresh verified seed. Replace any externally supplied `WEFT_JWT_SECRET`. Reconcile hosted billing and deletions before reopening.
 2. Check health and sign in again. Use your existing library password, passkey or recovery code. Restoring revokes remembered browser sessions, tablet credentials, API keys and public links.

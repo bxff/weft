@@ -27,6 +27,8 @@ A **version vector** usually gives one number per writer. Here the browser has a
 
 The device gets the relay’s list of ranges and subtracts what it already has, one writer at a time.
 
+See [how to read a signed save](/docs/relay#ask-for-save-2) from the browser request to the PostgreSQL lookup.
+
 ![Browser 1–6 minus 1–4 and 6 leaves 5. Tablet 1–8 minus 1–7 leaves 8.](./figures/vectors.svg)
 
 It requests just those two saves, verifies the signatures and checks the attachments. A retry can use the same calculation.
@@ -61,13 +63,17 @@ The **overlay** links the shape ID to all nine strokes. It uses a stable author 
 
 A label can have dozens of strokes. Erasing whole letters from the end can shorten the text. If only part of a letter survives, Weft keeps the remaining ink so you can decide whether to reconnect the text.
 
+When you resize the rectangle, [`projectShape`](https://github.com/bxff/weft/blob/main/apps/web/src/lib/tldraw/controller.ts) saves its properties and position alongside the [new ink strokes](https://github.com/bxff/weft/blob/main/apps/web/src/lib/tldraw/shape-projection.ts) in one `upsert-shape` operation. A move keeps the shape on its original layer.
+
+On read, `renderSceneShapes` uses the [overlay’s stroke references](https://github.com/bxff/weft/blob/main/device/revisions/src/overlay.rs) to skip the nine strokes when drawing loose ink. It rebuilds the editable rectangle once. If a tablet edit detaches the shape, the browser can show the surviving ink.
+
 ## When both devices edit
 
 Suppose two people move the same photo while offline. In this example, placement A wins. Someone then erases A. Even if B arrives last, the photo must stay gone.
 
 ![After the winning placement is erased, the other placement stays hidden.](./figures/placement.svg)
 
-Weft keeps the link between the competing moves and the erase. A picture of the final page alone would lose that information. [What the eraser remembers](/blog/what-the-eraser-remembers) shows how the same rule lets a duplicate survive.
+Weft keeps the link between the competing moves and the erase. A picture of the final page alone would lose that information. We [tested the same three page versions in every order](/blog/fuzzing-weft-against-xochitl).
 
 Now move folder A into B on the tablet. Offline in the browser, move B into A. Applying both moves would create a loop.
 
@@ -88,6 +94,8 @@ All readers use that same pack. To send save 5 to our third device, the relay lo
 ![The fifth encrypted body starts at 480 and ends just before 560.](./figures/offsets.svg)
 
 In this example, save 5 starts at byte 480. Save 6 starts at 560. The relay sends those 80 bytes with the matching header and signatures. The other five bodies stay put.
+
+See [the tables and byte offsets](/docs/relay#find-the-bytes-in-postgresql) for a worked example from the test suite.
 
 <details>
 <summary>What changes when a pack is rebuilt?</summary>
@@ -119,7 +127,7 @@ Opening a long notebook would be slow if you had to start at the first stroke. A
 
 ![The browser builds a checkpoint from tablet saves 1–7 and browser saves 1–6.](./figures/checkpoint.svg)
 
-After 256 saves or 1 MiB of sealed changes, an idle device can make another checkpoint. Attachments don’t count towards that threshold. A new browser can start there and ask for what came later. If the checkpoint is missing or fails verification, it can rebuild from the original saves.
+After 256 saves or 1 MiB of sealed changes, an idle device can make another checkpoint. Attachments don’t count towards that threshold. A new browser can start there and ask for what came later. If the checkpoint is missing or [fails verification](/docs/relay#resume-from-a-checkpoint), it can rebuild from the original saves.
 
 ![All original edits remain. The relay keeps more recent checkpoints than old ones.](./figures/snapshots.svg)
 
@@ -154,9 +162,15 @@ The [WebAssembly client](https://github.com/bxff/weft/blob/main/device/revisions
 
 A branch starts from the exact saves you were looking at on Main. It records their ranges, so you can start between checkpoints. If a missing save turns up later, you decide when to bring it into the branch.
 
+The [Rust client](https://github.com/bxff/weft/blob/main/device/revisions/src/log/branch.rs) records the source stream, selection tag and ranges in a `Fork`. For example, a fork containing B1–B4 and B6 still skips B5 after it arrives on Main. The client uses that frozen selection as the starting point for comparison.
+
 ![Create a branch, update it from Main, review the changes and merge them into Main.](./figures/branch.svg)
 
 **Update from Main** brings later changes into the branch. The edits keep their original IDs so the next update can recognize them. **Review changes** shows what would go back to Main. When you choose **Merge into Main**, Weft archives the branch and closes its public links.
+
+The [review](https://github.com/bxff/weft/blob/main/device/revisions/branches.ts) compares Main and the branch against their common starting point. It records the current tags for Main, the branch, the branch catalogue and any shared inputs. If a guest edits a reviewed copy before you merge, [`POST /api/shares/merge`](https://github.com/bxff/weft/blob/main/apps/cloud/src/shares.ts) returns `412`. Main, the catalogue and the links stay unchanged. Review the new changes before trying again.
+
+The relay commits the Main save, catalogue update and link closures together. If the reply gets lost, sending the identical request with the same `requestId` returns the recorded success without adding a second save.
 
 ![A view link captures a preview of Main. An edit link sends guest changes to a separate branch for review.](./figures/access.svg)
 

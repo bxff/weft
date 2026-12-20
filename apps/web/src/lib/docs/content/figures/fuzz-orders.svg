@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="248" viewBox="0 0 480 248"
+     role="img" aria-labelledby="fuzz-orders-title" aria-describedby="fuzz-orders-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="fuzz-orders-title">Six deliveries of the same three pages</title>
+  <desc id="fuzz-orders-desc">The tablet reader shows the second move only when B arrives after both A and its erase. Weft retains the old move evidence and keeps both moves hidden in all six orders.</desc>
+  <defs>
+    <g id="fuzz-orders-row" stroke="var(--gray-5, #98a3ac)" fill="none">
+      <rect x="5" y="0" width="56" height="28"/><rect x="73" y="0" width="56" height="28"/>
+      <rect x="141" y="0" width="56" height="28"/><path d="M61 14h12m56 0h12"/>
+    </g>
+    <g id="fuzz-orders-empty"><text x="407" y="20">none</text></g>
+    <g id="fuzz-orders-both"><text x="290" y="20">none</text><use href="#fuzz-orders-empty"/></g>
+    <g id="fuzz-orders-rival">
+      <rect x="253" y="0" width="74" height="28" fill="none" stroke="var(--blue, #2759dc)"/>
+      <text x="290" y="20" fill="var(--blue, #2759dc)">B</text>
+      <use href="#fuzz-orders-empty"/>
+    </g>
+  </defs>
+  <text x="101" y="21">Order received</text>
+  <text x="290" y="21">3.29</text><text x="407" y="21">Weft</text>
+  <path d="M223 4v236" stroke="var(--gray-5, #98a3ac)"/>
+  <g transform="translate(0 35)">
+    <use href="#fuzz-orders-row"/><text x="33" y="20">A</text><text x="101" y="20">B</text><text x="169" y="20">−A</text>
+    <use href="#fuzz-orders-both"/>
+  </g>
+  <g transform="translate(0 70)">
+    <use href="#fuzz-orders-row"/><text x="33" y="20">A</text><text x="101" y="20">−A</text><text x="169" y="20">B</text>
+    <use href="#fuzz-orders-rival"/>
+  </g>
+  <g transform="translate(0 105)">
+    <use href="#fuzz-orders-row"/><text x="33" y="20">B</text><text x="101" y="20">A</text><text x="169" y="20">−A</text>
+    <use href="#fuzz-orders-both"/>
+  </g>
+  <g transform="translate(0 140)">
+    <use href="#fuzz-orders-row"/><text x="33" y="20">B</text><text x="101" y="20">−A</text><text x="169" y="20">A</text>
+    <use href="#fuzz-orders-both"/>
+  </g>
+  <g transform="translate(0 175)">
+    <use href="#fuzz-orders-row"/><text x="33" y="20">−A</text><text x="101" y="20">A</text><text x="169" y="20">B</text>
+    <use href="#fuzz-orders-rival"/>
+  </g>
+  <g transform="translate(0 210)">
+    <use href="#fuzz-orders-row"/><text x="33" y="20">−A</text><text x="101" y="20">B</text><text x="169" y="20">A</text>
+    <use href="#fuzz-orders-both"/>
+  </g>
+</svg>

@@ -9,6 +9,8 @@ Your script can list notebooks, edit text and restore a page over HTTP. Run the 
 
 The adapter and browser run the tablet’s [Rust SDK](/docs/rust) as WebAssembly. You can close the browser while the adapter runs.
 
+For the encrypted requests the adapter sends upstream, see the [relay protocol](/docs/relay).
+
 ## Connect
 
 In [Settings → Devices and API keys](/settings#devices), name your app. Choose **Create API key**, then **Save as file**. Anyone with the file can read and edit your library. Revoking it stops future requests. The app keeps any copies it saved. Replace the API key if you change your library key.

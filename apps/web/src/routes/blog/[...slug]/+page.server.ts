@@ -12,12 +12,13 @@ const articles = import.meta.glob<string>('$lib/docs/content/posts/*.md', {
 const dateFormat = new Intl.DateTimeFormat('en-GB', { dateStyle: 'long', timeZone: 'UTC' })
 const posts = Object.entries(articles).map(([path, source]) => {
     const slug = path.split('/').pop()!.slice(0, -3)
-    const { title, description, date } = matter(source).data
+    const { title, description, date, coverAlt } = matter(source).data
     const published = new Date(date)
     return {
         source,
         summary: {
             title: String(title), description: String(description), slug,
+            cover: { src: '/posts/' + slug + '.png', alt: String(coverAlt) },
             date: published.toISOString().slice(0, 10),
             dateLabel: dateFormat.format(published),
         },
@@ -26,11 +27,21 @@ const posts = Object.entries(articles).map(([path, source]) => {
 
 export const entries: EntryGenerator = () => [{ slug: '' }, ...posts.map(({ summary }) => ({ slug: summary.slug }))]
 
-export const load: PageServerLoad = async ({ params }) => {
-    if (!params.slug) return { title: 'Blog', posts: posts.map(({ summary }) => summary) }
+export const load: PageServerLoad = async ({ params, locals }) => {
+    if (!params.slug) {
+        const title = 'Blog'
+        const description = 'Notes on building Weft, a browser editor for reMarkable notebooks.'
+        locals.preview = { path: '/blog', title, description }
+        return { title, description, posts: posts.map(({ summary }) => summary) }
+    }
 
     const post = posts.find(({ summary }) => summary.slug === params.slug)
     if (!post) error(404, 'Post not found')
     const article = await renderMarkdownDoc(params.slug, post.source)
+    const path = '/blog/' + encodeURIComponent(post.summary.slug)
+    locals.preview = {
+        path, title: article.title, description: article.description,
+        cover: { src: '/posts/' + post.summary.slug + '-card.png', alt: post.summary.cover.alt },
+    }
     return { title: article.title, article, published: post.summary }
 }

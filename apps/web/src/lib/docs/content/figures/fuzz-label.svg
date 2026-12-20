@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="176" viewBox="0 0 480 176"
+     role="img" aria-labelledby="fuzz-label-title" aria-describedby="fuzz-label-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15"
+     fill="currentColor" stroke-width="1.2">
+  <title id="fuzz-label-title">The two erases in seed 1</title>
+  <desc id="fuzz-label-desc">Deleting DX shortens ETBMCDX to ETBMC. Erasing T leaves a gap. Reattaching restores the T and keeps DX erased.</desc>
+  <defs>
+    <g id="fuzz-label-live" fill="none" stroke="var(--gray-5, #98a3ac)">
+      <rect width="29" height="29"/><rect x="34" width="29" height="29"/>
+      <rect x="68" width="29" height="29"/><rect x="102" width="29" height="29"/>
+      <rect x="136" width="29" height="29"/>
+    </g>
+    <g id="fuzz-label-letters" text-anchor="middle">
+      <text x="14.5" y="20">E</text><text x="82.5" y="20">B</text><text x="116.5" y="20">M</text><text x="150.5" y="20">C</text>
+    </g>
+  </defs>
+  <g transform="translate(12 6)">
+    <text y="20">In the browser</text>
+    <g transform="translate(218 0)" text-anchor="middle">
+      <use href="#fuzz-label-live"/>
+      <path d="M170 0h29v29h-29zM204 0h29v29h-29z" fill="none" stroke="var(--gray-5, #98a3ac)"/>
+      <use href="#fuzz-label-letters"/><text x="48.5" y="20">T</text><text x="184.5" y="20">D</text><text x="218.5" y="20">X</text>
+    </g>
+  </g>
+  <g transform="translate(12 50)">
+    <text y="20">Erase the end</text>
+    <g transform="translate(218 0)" text-anchor="middle">
+      <use href="#fuzz-label-live"/><use href="#fuzz-label-letters"/><text x="48.5" y="20">T</text>
+    </g>
+  </g>
+  <g transform="translate(12 94)">
+    <text y="20">Erase the T</text>
+    <g transform="translate(218 0)">
+      <path d="M0 0h29v29H0zM68 0h29v29H68zM102 0h29v29h-29zM136 0h29v29h-29z" fill="none" stroke="var(--gray-5, #98a3ac)"/>
+      <rect x="34" width="29" height="29" fill="none" stroke="currentColor" stroke-dasharray="4 5"/>
+      <use href="#fuzz-label-letters"/>
+    </g>
+  </g>
+  <g transform="translate(12 138)">
+    <text y="20">Re-attach</text>
+    <g transform="translate(218 0)" text-anchor="middle">
+      <use href="#fuzz-label-live"/><use href="#fuzz-label-letters"/>
+      <rect x="34" width="29" height="29" fill="none" stroke="var(--blue, #2759dc)"/>
+      <text x="48.5" y="20" fill="var(--blue, #2759dc)">T</text>
+    </g>
+  </g>
+</svg>

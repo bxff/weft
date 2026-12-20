@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="222" viewBox="0 0 400 222"
+     role="img" aria-labelledby="dbus-paths-title" aria-describedby="dbus-paths-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="16" fill="currentColor">
+  <title id="dbus-paths-title">Two paths in a(ay) and (aay)</title>
+  <desc id="dbus-paths-desc">Square brackets enclose an array. In a(ay), each path gets its own pair of parentheses. In (aay), one pair of parentheses encloses the whole array of paths.</desc>
+  <text x="12" y="24">a(ay)</text>
+  <text x="388" y="24" text-anchor="end">one struct per path</text>
+  <text x="12" y="145">(aay)</text>
+  <text x="388" y="145" text-anchor="end">one struct in all</text>
+  <g fill="none" stroke-width="1.5">
+    <path stroke="currentColor" d="M25 44H13V96H25M375 44H387V96H375M53 165H41V217H53M347 165H359V217H347"/>
+    <path stroke="var(--blue, #275dcc)" d="M52 47Q34 70 52 93M162 47Q180 70 162 93M211 47Q193 70 211 93M352 47Q370 70 352 93M22 165Q2 191 22 217M378 165Q398 191 378 217"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="107" y="76">D/P.rm</text>
+    <text x="187" y="76">,</text>
+    <text x="281" y="76">D.metadata</text>
+    <text x="107" y="197">D/P.rm</text>
+    <text x="187" y="197">,</text>
+    <text x="281" y="197">D.metadata</text>
+  </g>
+</svg>
