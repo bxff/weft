@@ -4,7 +4,7 @@ Clerk identifies the account. Creem handles checkout and recurring payments. The
 
 ## Configure a test store
 
-Use a separate Clerk test instance, Creem test store, HTTPS site and relay database. Create two recurring products without trials at US$3.99 monthly and US$39.99 annually. The relay checks both amounts. Use a store key that can read products, checkouts, customers, subscriptions and transactions, create checkouts and open the customer portal. Weft does not issue refunds or edit products.
+Use a separate Clerk test instance, Creem test store, HTTPS site and relay database. Create two recurring products without trials at US$5.99 monthly and US$59.99 annually. The relay checks both amounts. Use a store key that can read products, checkouts, customers, subscriptions and transactions, create checkouts and open the customer portal. Weft does not issue refunds or edit products.
 
 Register a [webhook](https://docs.creem.io/code/webhooks) at `https://YOUR_RELAY/api/creem/webhook` for these events.
 

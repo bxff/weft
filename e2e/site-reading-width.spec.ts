@@ -127,8 +127,8 @@ for (const width of [320, 790, 791, 1440]) {
         await expect(pricing.getByText('Start free. Upgrade anytime in Settings.')).toBeVisible()
         await expect(pricing.getByRole('link', { name: 'Start free' })).toHaveAttribute('href', '/install')
         const plus = cards.nth(1)
-        await expect(plus).toContainText('US$3.99')
-        await expect(plus).toContainText('US$39.99 per year')
+        await expect(plus).toContainText('US$5.99')
+        await expect(plus).toContainText('US$59.99 per year')
         await expect(plus.getByRole('link')).toHaveCount(0)
         const first = (await cards.first().boundingBox())!
         const second = (await cards.nth(1).boundingBox())!

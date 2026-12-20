@@ -1543,7 +1543,7 @@
         <a class="plus-plan" href={access.scope.clerkAccount ? '/settings#weft-plus' : '/#pricing'} target="_blank" rel="noopener">
             <span class="flex items-center gap-1 font-semibold">Weft+ <ArrowUpRight size={15} aria-hidden="true" /></span>
             <span>Sync your whole library with more space and no 50-day limit.</span>
-            <span class="text-xs text-(--library-muted)">US$3.99/month or US$39.99/year</span>
+            <span class="text-xs text-(--library-muted)">US$5.99/month or US$59.99/year</span>
         </a>
     {/if}
 </dialog>
