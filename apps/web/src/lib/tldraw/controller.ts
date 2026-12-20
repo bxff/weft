@@ -36,6 +36,7 @@ import {
     hasLayer,
     itemRefKey,
     layerIdToRef,
+    layerKey,
     shapeOpacity,
     type InkTransform,
     type ItemRef,
@@ -2522,7 +2523,7 @@ export class StudioController {
         const activeKey = this.activeLayerKey(layers)
         return layers.map((l, i) => {
             const ref = layerIdToRef(doc, l.nodeId)
-            const key = `${ref.authorUuid ?? '@'}:${ref.clock}`
+            const key = layerKey(ref)
             return {
                 ref,
                 key,
@@ -2534,13 +2535,11 @@ export class StudioController {
     }
 
     private activeLayerKey(layers: { nodeId: { part1: number; part2: number } }[]): string {
-        if (this.activeLayer) {
-            return `${this.activeLayer.authorUuid ?? '@'}:${this.activeLayer.clock}`
-        }
+        if (this.activeLayer) return layerKey(this.activeLayer)
         const first = layers[0]
         if (!first) return ''
         const ref = layerIdToRef(this.session.document, first.nodeId as never)
-        return `${ref.authorUuid ?? '@'}:${ref.clock}`
+        return layerKey(ref)
     }
 
     setActiveLayer(ref: LayerRef): void {
@@ -2655,21 +2654,20 @@ export class StudioController {
             return this.setHiddenShapes(new Set())
         }
         // Resolve each native group to its containing layer once for the page.
+        const resolver = new RefResolver(doc)
         const owners = new Map(layers.map(layer => [crdtIdKey(layer.nodeId), {
-            ref: layerIdToRef(doc, layer.nodeId), visible: layer.visible,
+            ref: resolver.toLayerRef(layer.nodeId), visible: layer.visible,
         }]))
         // Only new drawings follow the active layer. Keep the user's
         // selection unless it is hidden and another layer can accept ink.
         if (this.hasHiddenLayers) {
             const active = this.activeLayer
             const roots = [...owners.values()]
-            const selected = active ? roots.find(({ ref }) =>
-                ref.authorUuid === active.authorUuid && ref.clock === active.clock) : roots[0]
+            const selected = active ? roots.find(({ ref }) => ref && layerKey(ref) === layerKey(active)) : roots[0]
             if (!selected?.visible) this.activeLayer = roots.find(layer => layer.visible)?.ref ?? active
         }
         const children = new Map<string, string[]>()
         const parentOf = new Map<string, string>()
-        const resolver = new RefResolver(doc)
         for (const block of doc.blocks) {
             if (block.type === 'sceneGroupItem' && !block.deletedLength && block.nodeId) {
                 const parent = crdtIdKey(block.parentId)
@@ -2710,13 +2708,13 @@ export class StudioController {
             for (const part of shape.rendered) for (const item of part.items) {
                 const owner = layerOf(itemRefKey(item))
                 if (!owner) continue
-                if (!this.overlayLayers.has(shape.shapeId)) this.overlayLayers.set(shape.shapeId, owner.ref)
+                if (owner.ref && !this.overlayLayers.has(shape.shapeId)) this.overlayLayers.set(shape.shapeId, owner.ref)
                 if (!owner.visible) masked.add(shape.shapeId as TLShapeId)
             }
             if (!this.overlayLayers.has(shape.shapeId) && shape.layer) {
-                const { authorUuid, clock } = shape.layer
-                const owner = [...owners.values()].find(({ ref }) => ref.authorUuid === authorUuid && ref.clock === clock)
-                if (owner) {
+                const id = resolver.toLayerId(shape.layer)
+                const owner = id && owners.get(crdtIdKey(id))
+                if (owner?.ref && layerKey(owner.ref) === layerKey(shape.layer)) {
                     this.overlayLayers.set(shape.shapeId, owner.ref)
                     if (!owner.visible) masked.add(shape.shapeId as TLShapeId)
                 }
@@ -3125,11 +3123,13 @@ export class StudioController {
         const refs = new RefResolver(doc)
         const parent = new Map<string, string>()
         const ancestors = new Map<string, string>()
-        const layerKey = (id: LayerRef) => (id.authorUuid?.toLowerCase() ?? '@') + ':' + id.clock
         const parentKeys = new Map<string, string>()
         const key = (id: Parameters<typeof layerIdToRef>[1]) => {
             const local = crdtIdKey(id)
-            if (!parentKeys.has(local)) parentKeys.set(local, layerKey(layerIdToRef(doc, id)))
+            if (!parentKeys.has(local)) {
+                const ref = refs.toLayerRef(id)
+                parentKeys.set(local, ref ? layerKey(ref) : 'local:' + local)
+            }
             return parentKeys.get(local)!
         }
         for (const block of doc.blocks) {

@@ -31,7 +31,7 @@ import {
     tombstoneItem,
 } from '@weft/rm-format'
 import { tldrawColorToPenColor, type InkStroke } from '@weft/rm-ink/pure'
-import { RefResolver } from './refs'
+import { layerKey, RefResolver } from './refs'
 import { PaintEdit } from './paint-order'
 import { sameBytes } from './storage'
 import { compareVersion, currentObjectVersion, mergeBrowserOrder, mergeShapeOpacity } from './ops'
@@ -44,22 +44,34 @@ export interface ProjectedPart {
     strokes: InkStroke[]
 }
 
+const missingLayerAuthor = 'This layer has a missing or ambiguous author. Reopen the page after syncing.'
+
+export function hasUnresolvedLayer(doc: RmDocument): boolean {
+    const refs = new RefResolver(doc)
+    return doc.layers().some(({ nodeId }) => !refs.toLayerRef(nodeId))
+}
+
+function liveLayer(doc: RmDocument, id: CrdtId) {
+    return doc.layers().find(({ nodeId }) => crdtIdEquals(nodeId, id))?.nodeId ?? null
+}
+
 export function layerRefToId(doc: RmDocument, ref: LayerRef): CrdtId | null {
-    // An author and node record can outlive the layer's group membership.
-    const slot = ref.authorUuid === null ? 0 : [...doc.authorTable()].find(
-        ([, uuid]) => uuid.toLowerCase() === ref.authorUuid?.toLowerCase(),
-    )?.[0]
-    return doc.layers().find(({ nodeId }) => nodeId.part1 === slot && nodeId.part2 === ref.clock)?.nodeId ?? null
+    // A missing membership can mean a peer retired the layer. Only
+    // a known owner can take that path and redirect a new drawing.
+    const id = new RefResolver(doc).toLayerId(ref)
+    if (!id) throw Error(missingLayerAuthor)
+    return liveLayer(doc, id)
 }
 
 export function hasLayer(doc: RmDocument, ref: LayerRef) {
-    return layerRefToId(doc, ref) !== null
+    const id = new RefResolver(doc).toLayerId(ref)
+    return !!id && !!liveLayer(doc, id)
 }
 
 export function layerIdToRef(doc: RmDocument, id: CrdtId): LayerRef {
-    if (id.part1 === 0) return { authorUuid: null, clock: id.part2 }
-    const uuid = doc.authorTable().get(id.part1)
-    return { authorUuid: uuid?.toLowerCase() ?? null, clock: id.part2 }
+    const ref = new RefResolver(doc).toLayerRef(id)
+    if (!ref) throw Error(missingLayerAuthor)
+    return ref
 }
 
 type CanvasPlacement = {
@@ -224,15 +236,18 @@ export function applyOps(
     ops: LocalOp[],
     opts: ApplyOptions,
 ): ApplyResult {
-    if (ops.length > 1) {
+    const usesDefault = ops.some(op => (op.type === 'upsert-shape' || op.type === 'paste-ink' ||
+        op.type === 'insert-image') && !op.layer && !('onNewLayer' in op && op.onNewLayer))
+    const parent = usesDefault ? doc.defaultLayerId() : null
+    if (parent) layerIdToRef(doc, parent)
+    if (ops.length > 1 && parent) {
         const existing = new Set(overlay.shapes.map((shape) => shape.shapeId))
         const freshShapes = ops.every((op) => {
             if (op.type !== 'upsert-shape' || op.layer || existing.has(op.shape.shapeId)) return false
             existing.add(op.shape.shapeId)
             return true
         })
-        const parent = freshShapes ? doc.defaultLayerId() : null
-        if (parent) {
+        if (freshShapes) {
             return doc.withLineAppender(opts.authorUuid, (_append, appendBatch) =>
                 applyLocalOps(doc, overlay, ops, opts, (lines) => appendBatch(lines, parent)))
         }
@@ -511,7 +526,7 @@ function applyLocalOps(
                 // shape is being reattached and needs new native lines.
                 if (
                     existing &&
-                    (!op.layer || (existing.layer?.authorUuid === layer?.authorUuid && existing.layer?.clock === layer?.clock)) &&
+                    (!op.layer || (existing.layer && layer && layerKey(existing.layer) === layerKey(layer))) &&
                     existing.state !== 'detached' &&
                     !op.exactProjection && !op.onNewLayer && op.shape.renderRevision !== '' &&
                     existing.renderRevision === op.shape.renderRevision

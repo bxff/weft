@@ -1,19 +1,25 @@
 /**
- * ItemRef <-> CrdtId resolution against a specific document's author table.
+ * Portable item and layer reference resolution against a specific document's author table.
  */
 
 import { type CrdtId, type RmDocument, crdtId } from '@weft/rm-format'
-import { type ItemRef } from './types'
+import { type ItemRef, type LayerRef } from './types'
 
 /** Native legacy conversions place their initial marks in slot zero,
  * which has no author-table entry. */
 export const SYSTEM_AUTHOR = '00000000-0000-0000-0000-000000000000'
 
+/** Native overlay readers accept either spelling of the system author. */
+export function layerKey(ref: LayerRef) {
+    const author = ref.authorUuid === null || ref.authorUuid === SYSTEM_AUTHOR ? '@' : ref.authorUuid.toLowerCase()
+    return author + ':' + ref.clock
+}
+
 export class RefResolver {
     private byIndex: Map<number, string>
     private byUuid: Map<string, number>
 
-    constructor(doc: RmDocument) {
+    constructor(doc: Pick<RmDocument, 'authorTable'>) {
         this.byIndex = new Map(doc.authorTable())
         this.byIndex.set(0, SYSTEM_AUTHOR)
         this.byUuid = new Map()
@@ -22,6 +28,19 @@ export class RefResolver {
             // The same portable identity must not resolve to two slots.
             this.byUuid.set(author, this.byUuid.has(author) ? -1 : index)
         }
+    }
+
+    get ambiguousAuthors() { return this.byIndex.size !== this.byUuid.size }
+
+    // LayerRef uses null for the real system slot. An unbound slot
+    // has no portable identity, even if a system layer has the same clock.
+    toLayerRef(id: CrdtId): LayerRef | null {
+        const ref = this.toRef(id)
+        return ref && { authorUuid: id.part1 === 0 ? null : ref.authorUuid, clock: ref.clock }
+    }
+
+    toLayerId(ref: LayerRef): CrdtId | null {
+        return this.toId({ authorUuid: ref.authorUuid === null ? SYSTEM_AUTHOR : ref.authorUuid, clock: ref.clock })
     }
 
     toRef(id: CrdtId): ItemRef | null {

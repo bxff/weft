@@ -1,5 +1,5 @@
 import { assertNoOpaqueRootText, RmDocument } from '@weft/rm-format'
-import { applyOps, type ApplyResult, type InkTransform, type NativeReplacement, type LocalOp } from './apply-ops'
+import { applyOps, hasUnresolvedLayer, type ApplyResult, type InkTransform, type NativeReplacement, type LocalOp } from './apply-ops'
 import { checkText, requireTextLayout, textFits } from './page-text'
 import { itemRefKey, type ItemRef, type OverlayDocument } from './types'
 
@@ -82,6 +82,9 @@ export class OfflineSession {
         if (this.closed || this.queued || this.pending.length || this.localRevision !== parent) {
             throw Error('Page changed during refresh')
         }
+        // Reopen through the read-only viewer before adopting a page
+        // whose layer controls can no longer use portable identities.
+        if (hasUnresolvedLayer(view.doc)) throw Error('Layer author unavailable')
         const before = this.base.overlay
         this.base = view
         this.invalidate()

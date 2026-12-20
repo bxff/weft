@@ -45,13 +45,13 @@ export function edits(view: Scene, operations: typeof ops.Type, seed?: string): 
             added = true
         } else if (op.type === 'visibility') {
             const target = view.layers.find(l => l.id === op.layer)
-            if (!target?.editable || toggled.has(op.layer)) throw new InputError('Choose an editable layer once per batch.')
+            if (!target?.editable || !target.ref || toggled.has(op.layer)) throw new InputError('Choose an editable layer once per batch.')
             toggled.add(op.layer)
             result.push({ type: 'set-layer-visible', layer: target.ref, visible: op.visible })
         } else if (op.type === 'update_shape' || op.type === 'delete_shape') {
             const entry = view.shapes.find(s => s.shapeId === op.shapeId)
             const target = view.layers.find(l => l.id === entry?.layer)
-            if (!entry?.editable || !target || touchedShapes.has(op.shapeId))
+            if (!entry?.editable || !target?.ref || touchedShapes.has(op.shapeId))
                 throw new InputError('Choose an editable browser shape once per batch.')
             touchedShapes.add(op.shapeId)
             modified.add(target.id)
@@ -61,7 +61,7 @@ export function edits(view: Scene, operations: typeof ops.Type, seed?: string): 
         } else if (op.type === 'draw' || op.type === 'raw' || op.type === 'create_shape') {
             const target = view.layers.find(l => l.id === op.layer)
             const layer = op.layer === '$new' && added ? { onNewLayer: true as const }
-                : target?.visible && target.editable ? { layer: target.ref } : null
+                : target?.visible && target.editable && target.ref ? { layer: target.ref } : null
             if (!layer) throw new InputError('Choose a visible editable layer or add a layer first and use "$new".')
             modified.add(op.layer)
             if (op.type === 'create_shape') {

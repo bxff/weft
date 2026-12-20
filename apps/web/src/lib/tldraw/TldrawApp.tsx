@@ -1,3 +1,4 @@
+import { hasUnresolvedLayer } from '@weft/sync-engine'
 import { downloadBytes } from '../download'
 import { PaperProInk } from './PaperProInk'
 import { DeviceTextDraft } from './DeviceTextDraft'
@@ -492,8 +493,10 @@ export interface TldrawAppProps {
 
 const fonts = new ProjectionFontLoader(editorAssets.fonts)
 
-export function TldrawApp({ pageId, notebook, onController, menuTarget, draftTarget, suspended, inline, failed }: TldrawAppProps) {
+export function TldrawApp({ pageId, notebook: source, onController, menuTarget, draftTarget, suspended, inline, failed }: TldrawAppProps) {
     const [failure, setFailure] = useState('')
+    const unresolved = useMemo(() => hasUnresolvedLayer(source.journal.doc), [source])
+    const notebook = useMemo(() => unresolved && !source.preview ? { ...source, preview: true } : source, [source, unresolved])
     const preview = !!notebook.preview
     const [hiddenText, setHiddenText] = useState(false)
     const [conflictDraft, setConflict] = useState<DeviceTextConflict | null>(null)
@@ -661,10 +664,11 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, draftTar
     const { image, panel } = useTemplates(notebook.templates, canvasPage)
     const underlay = useMemo(() => canvasPage && { geo: canvasPage, visiblePdf: notebook.paper?.data, template: image },
         [canvasPage, notebook, image])
-    const textNotice = hiddenText && (
+    const textNotice = (hiddenText || unresolved) && (
         <div role="status" className="wf-panel">
             <div className="wf-panel-body" style={panelProse}>
-                This page has too many text edits to display Device text. The text stays in the .rm file.
+                {unresolved && <div>This page is read-only because a layer’s author is missing or ambiguous. Some marks may be hidden. Reopen the page after syncing.</div>}
+                {hiddenText && <div>This page has too many text edits to display Device text. The text stays in the .rm file.</div>}
             </div>
         </div>
     )

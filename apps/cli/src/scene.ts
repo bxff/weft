@@ -4,8 +4,7 @@ import type { Notebook } from '../../../device/revisions/client'
 import { crdtIdKey, PenColor, type SceneItem } from '../../../packages/rm-format/src/index'
 import { rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk } from '../../../packages/rm-ink/src/paper-pro'
 import { RM_SCALE } from '../../../packages/rm-ink/src/pen'
-import { layerIdToRef } from '../../../packages/sync-engine/src/apply-ops'
-import { RefResolver } from '../../../packages/sync-engine/src/refs'
+import { layerKey, RefResolver } from '../../../packages/sync-engine/src/refs'
 import { itemRefKey } from '../../../packages/sync-engine/src/types'
 import { matchesProjection, shapeDetails } from './shapes'
 import { colors, pens } from './planner'
@@ -61,10 +60,7 @@ function geometry({ doc, source }: Page, inkBounds: Bounds | null, images: Bound
 export function scene(page: Page) {
     const { doc, overlay, source, template } = page
     const refs = new RefResolver(doc)
-    // The reverse lookup in RefResolver cannot distinguish two author slots
-    // for one UUID. Keep these imports viewable without retargeting mutations.
-    const authors = [...doc.authorTable().values()].map(id => id.toLowerCase())
-    let ambiguous = new Set(authors).size !== authors.length
+    let ambiguous = refs.ambiguousAuthors
     // Tombstoning is global, even across layers and non-line placements.
     const placements = new Set<string>()
     for (const block of doc.blocks) {
@@ -120,11 +116,12 @@ export function scene(page: Page) {
     const tree = doc.tree()
     for (const [, group] of tree.root.children.entries()) {
         if (group.kind !== 'group') { skip(group); continue }
-        const ref = layerIdToRef(doc, group.nodeId)
+        const ref = refs.toLayerRef(group.nodeId)
+        if (!ref) warnings.add('A layer has a missing or ambiguous author and is read-only. Reopen the page after syncing.')
         const layer = {
-            id: ref.authorUuid ? itemRefKey({ ...ref, authorUuid: ref.authorUuid }) : crdtIdKey(group.nodeId),
+            id: ref?.authorUuid ? itemRefKey({ ...ref, authorUuid: ref.authorUuid }) : crdtIdKey(group.nodeId),
             name: group.label?.value ?? '', visible: group.visible?.value ?? true,
-            editable: !ambiguous && !group.anchorId && (group.nodeId.part1 === 0 || ref.authorUuid !== null), ref,
+            editable: !!ref && !ambiguous && !group.anchorId, ref,
         }
         layers.push(layer)
         if (group.anchorId) { if (layer.visible) skip(group); continue }
@@ -189,8 +186,7 @@ export function scene(page: Page) {
         const savedLayer = record.layer
         const actualLayer = layer && layerRefs.get(layer)
         if (known && intact && state === 'live' && !protectedIds.has(shapeId) &&
-            (!savedLayer || (actualLayer && savedLayer.authorUuid === actualLayer.authorUuid &&
-                savedLayer.clock === actualLayer.clock)) &&
+            actualLayer && (!savedLayer || layerKey(savedLayer) === layerKey(actualLayer)) &&
             strokeIds.every(id => byId.get(id) === layer)) {
             try {
                 const details = shapeDetails(record)
