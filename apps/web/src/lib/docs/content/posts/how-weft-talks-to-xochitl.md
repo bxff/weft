@@ -1,56 +1,70 @@
 ---
 title: How reMarkable sync works over D-Bus
 date: 2026-12-20
-description: Weft downloaded a page, wrote it to the right place, then uploaded it straight back. The one thing it forgot to do was tell the editor.
+description: Where does the reMarkable app get the ink you drew in a browser? I stopped Weft halfway through a download to find out what I’d missed.
 coverAlt: Blue signal paths converge on a reMarkable D-Bus message.
 ---
 
-Weft had downloaded the page correctly. I could read the file back and see the new ink. For some reason it never sent the editor the message to read that file again. If you already had the page open on your reMarkable, you could still be looking at the old one.
+If you have a reMarkable handy, open a notebook on it and draw something on the same page in Weft from your browser. There’s a small detail here which took a disproportionate amount of work to get right. You can leave the notebook open.
 
-The funny bit was what happened if you restarted the sync service. It **uploaded** the page.
+Getting the drawing *onto* the tablet is fairly straightforward once you can write a `.rm` file. You can even read the file back and check that the stroke you just drew is in it. Except the app on the reMarkable already read that file when you opened the notebook. How do you get it to read it again? And what happens to the stuff you’ve been writing in the meantime?
 
-I could reproduce this on my Mac without a reMarkable. That probably needs a bit of explaining.
+reMarkable already has to solve this for its own apps. I wanted to see how much of their implementation I could reuse.
 
-## The two programs on the tablet
+## Who’s syncing the notebook?
 
-The app you write in is called `xochitl`. If you open a notebook, put the tablet in airplane mode and draw a line, `xochitl` can save the line just fine. It’s another program, `rm-sync`, that talks to reMarkable Cloud.
+There are two processes I’m interested in on the tablet. `xochitl` is the app you spend pretty much all your time in. `rm-sync` talks to reMarkable Cloud. You can stop `rm-sync` altogether and continue writing, closing notebooks and reopening them. All the files are still there under `/home/root/.local/share/remarkable/xochitl/`.
 
-The two programs talk to each other over D-Bus. If you’ve used D-Bus on Linux before, these are the three names you’d need to follow along.
+The two talk to each other over D-Bus, which is convenient because you can have an entirely different program answer the same calls. This is what the regular Weft install does. It stops `rm-sync`, so you lose reMarkable Cloud sync, and starts `rmsyncd` with the same name on the system bus.
 
 ```text
-service     no.remarkable.sync
+name        no.remarkable.sync
 object      /Synchronizer
 interface   no.remarkable.sync.Synchronizer
 ```
 
-I’ll call the notebook `D` and the page `P`. They’re both UUIDs. The only file I need for the line itself is `D/P.rm`, relative to `/home/root/.local/share/remarkable/xochitl/`. If I rename the notebook I’ll also change `D.metadata`. If I move the page up a few places I’ll change the position of `P` in `D.content`. The filename stays the same.
+I’d expect the interesting bit of a sync service to be the method that starts a sync. It’s called [`execute`](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus/current.rs). If you take out the code for running both services together, this is the entire body of ours.
 
-So if I were to implement the sync side of this interface, where do I get the data to upload? There’s a method called `execute`. This is [a call we make in the test](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus/tests.rs), with the types written out.
+```rust
+let _ = (conn, header);
+Ok(())
+```
+
+That’s enough for the tablet to sync with Weft.
+
+Here’s why. Say I draw a line on the tablet. I’ll use two made-up UUIDs from [the D-Bus test](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus/tests.rs) for the document and page, and abbreviate them to `D` and `P`. This is an example of what a request for that document looks like.
 
 ```text
 D = 11111111-1111-4111-a111-111111111111
 P = 22222222-2222-4222-a222-222222222222
 
-METHOD_CALL execute (asasasb)
-  ([D], [], [], false)
-METHOD_RETURN <empty>
+execute (asasasb)
+    ([D], [], [], false)
+reply ()
 ```
 
-Those are three arrays of strings and a boolean, all in one struct. You get the ID of the document. You don’t even get the ID of the page I drew on.
+Three lists of strings and a boolean. We got the document ID. We still have to go through the files to figure out which page changed, let alone what was drawn on it. We can do that whether or not we get the call.
 
-In the standard Weft install, I stop the stock service and have Weft’s `rmsyncd` take its name on the system bus. That pauses reMarkable Cloud. The editor stays exactly where it is.
+```text
+D.metadata       name, parent folder, …
+D.content        the pages and their order
+D/
+    P.rm         the page I drew on
+```
 
-The [implementation of `execute`](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus/current.rs) in this mode does practically nothing. Weft would happily sync that line if the editor never called it.
+Move the page from the end of the notebook to the beginning and `P.rm` keeps its name. Draw on it and the *name* stays the same again, but you might now have a different file. `xochitl` can write out a temporary file and rename it over the old one. If you were watching the original file, good luck finding out about the **next** stroke.
 
-I [watch the directory](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/watch.rs) instead. Watching `P.rm` itself works right up until the editor saves to a temporary file and renames it over the one I’m watching. Sometimes a whole directory moves into place. The watcher collects the affected notebook IDs and waits for a 120 ms gap in the events, up to a second. By then we usually have several notifications for the same notebook and only have to read it once.
+So [the watcher](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/watch.rs) watches directories. A single save can produce several events and sometimes an entire directory arrives in one go. We collect the affected document IDs until there’s been a 120 ms gap, or a second has elapsed. Weft checks that the files stayed put while it read them and works out what changed.
 
-For a notebook you sync, Weft checks that the files stayed put during the read, records the edit locally, signs and encrypts the save and uploads it. The browser can now [fetch the change](/docs/sync).
+On a v6 page the line has an ID. Part of it is a small number which you look up in the page’s table of authors to get a UUID. The other part is a clock. This matters even for something as simple as erasing that line. A later save can tell us which line was erased after the points that made up the line are gone. It also means we can recognise the same line if another tablet gets a copy with a different number for that author.
 
-## Going the other way
+Weft records the change locally, signs and encrypts it and sends it to [the relay](/docs/relay). There’s no D-Bus traffic between the tablet and your browser. Everything so far that’s involved D-Bus has happened on the tablet.
 
-Draw a second line in the browser and rename the notebook. Weft on the tablet gets the encrypted save and works out the new contents of `D/P.rm` and `D.metadata`. We want the editor to pick up both changes while the notebook is still open.
+## The call in the other direction
 
-Here’s the message Weft sends to do that. I’m writing `bytes` for the UTF-8 bytes and using a trailing comma for a struct with one field.
+Now I draw a second line in my browser and rename the notebook. Weft on the tablet downloads the save, decrypts it and updates two files. This is where I actually need D-Bus.
+
+Here’s the message from the same test, written out with `bytes` for a UTF-8 string converted to bytes. The trailing commas are intentional.
 
 ```text
 SIGNAL documentFinished
@@ -64,76 +78,78 @@ changed  ([
 deleted  ([],)
 ```
 
-There are three copies of the notebook ID in this message. Once on its own and twice in the paths. The first is 36 bytes long, hyphens included. The filenames are relative to the library. If I’d only drawn the line, the changed list would contain just `D/P.rm`.
+The same UUID turns up three times. Once as a 36-byte string, hyphens and all, and twice as part of a relative path. You don’t send the contents of either file. The editor has access to the same directory and knows which files it needs to read.
 
-I want to spend a minute on the parentheses around the second argument. On some versions, looking at the interface description would lead you to send `a(ay)`. Weft sends `(aay)`.
+There’s a particularly annoying detail if you’re trying to implement this yourself. One of the interface descriptions you’ll come across for the list of changed paths says `a(ay)`. What we send is `(aay)`. Both look something like `["D/P.rm", "D.metadata"]` if you print the paths.
 
-![The same two paths encoded two different ways](../figures/dbus-paths.svg)
+![Two ways of putting the same filenames into a D-Bus message](../figures/dbus-paths.svg)
 
-In a [D-Bus signature](https://dbus.freedesktop.org/doc/dbus-specification.html#type-system), `y` means a byte, `a` means an array of the next thing and parentheses group the contents of a struct. Here’s how the two would look in Rust using `zbus`.
+In [D-Bus’s notation](https://dbus.freedesktop.org/doc/dbus-specification.html#type-system) `y` is a byte, `a` makes an array out of whatever follows, and parentheses make a struct. Here’s what you’d give `zbus` in Rust.
 
 ```rust
-// a(ay)    Each filename gets its own struct.
-Vec<(Vec<u8>,)>
-
-// (aay)    The whole list gets one struct.
-(Vec<Vec<u8>>,)
+Vec<(Vec<u8>,)>    // a(ay)
+(Vec<Vec<u8>>,)    // (aay)
 ```
 
-It’s easy to miss if all you’re logging are the filenames. Weft [recognises both descriptions](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus.rs) in the stock binary. It sends the second form on the current interface. There’s also an older interface where `execute` takes an extra string for a base path. On that one, Weft sends progress signals around `documentFinished` and puts the document ID itself at the start of the changed list.
+With two files the first one gives you two structs and the second gives you one. Weft [looks for both signatures](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus.rs) when identifying the interface in the stock binary. There’s also an older one where `execute` takes a base path, the list starts with the document ID itself and you get a couple of progress signals around `documentFinished`.
 
-That extra progress signal turned out to be quite handy for reproducing the bug.
+I ended up using one of those signals to reproduce an old Weft bug.
 
-## Killing Weft at exactly the wrong time
+## A download that turned into an upload
 
-I ran the old daemon against a local HTTP server, a temporary notebook directory and a private D-Bus. A second process could listen to the bus and kill the daemon as soon as the first progress signal arrived. At that point I knew three things.
+I checked out [the version before the fix](https://github.com/bxff/weft/commit/faff2e166a2086db62d3e21d8a99e3a5ed618f5b) and ran it on my Mac. This was before the encrypted relay, so a local HTTP server, a directory with a notebook in it and a private D-Bus were enough. I could pretend to be the editor by listening for the same signals it would have received.
 
-1. The new page was already on disk.
-2. Weft’s saved index still pointed to the old page.
-3. The editor hadn’t been told to reload it.
-
-I started the daemon again with the same directory and counted the HTTP requests and D-Bus messages. These are the counts **after** the restart.
-
-| Build | Page downloads | Page uploads | Reload signals |
-| --- | ---: | ---: | ---: |
-| [faff2e16](https://github.com/bxff/weft/commit/faff2e166a2086db62d3e21d8a99e3a5ed618f5b) | 0 | 1 | 0 |
-| [2e9ee2ba](https://github.com/bxff/weft/commit/2e9ee2ba205a90449414be333ffcda350f1eeae3) | 1 | 0 | 1 |
-
-The first row makes sense if you forget, for a second, that it was Weft that wrote the file. You have a local page that differs from the one you last synced. Someone must have been writing on the tablet. Better upload that first.
-
-There was already code to remember an interrupted install of a **new** page. [The fix](https://github.com/bxff/weft/pull/190) extended that to a page you already had. That’s why the second run could recognise its own write and finish the download. The most useful number in that table is the last 1. The server and the disk agreed even on the broken build.
-
-This was the older HTTP sync path. I didn’t have a copy of the editor running on the Mac. What I could measure was whether a listener received the right path. A D-Bus signal doesn’t give you a reply saying the screen repainted.
-
-## What if you keep writing?
-
-In [the current encrypted version](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/encrypted/delivery.rs) we record the delivery before replacing the files. For an existing page we write and sync a temporary file in the same directory, recheck the old file, rename the new one into place and sync the directory. That’s atomic for one file. The tablet can still turn off between the rename of the page and the rename of the metadata.
-
-There’s a more interesting case. Say I put a dot over an i on the tablet just after Weft installed the page. The page I’m about to tell the editor to reload may already have changed again.
-
-Weft waits for 600 ms of quiet after the last write it noticed. It leaves a notebook alone while the editor has a `D.lock` or `D.dirty` file. On a retry, if the pen marks are a continuation of what Weft installed, it can leave the newer page alone, omit that path from the reload and pick up the dot on the next read. If it can’t establish that, it leaves the newer file in place. It can withdraw a single-page delivery. A delivery with other files still has to wait. If there’s a hash in [the tablet’s `.tree` file](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/store.rs), that has to agree with either the old page or the new one as well.
-
-## Running both sync services
-
-I said earlier that Weft could ignore `execute`. There’s one exception. On Paper Pro we also have an experimental [paired mode](/docs/paired-sync). There are two working copies of the library. Weft owns the name on the system bus and the stock program owns it on a second, private bus. The stock program can sync the whole library to reMarkable Cloud, including notebooks you leave out of Weft.
-
-The editor’s request is useful as a hint that there’s work to do. Its list of files describes the wrong directory though. After reconciling the private copy, Weft [asks the stock process](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/paired.rs) to do its own scan. Here’s one successful sequence, with the status strings left out.
+I gave the server a newer copy of a page that was already on disk. As soon as Weft sent the first progress signal I killed it. This gave me a fairly reliable way of stopping it in a window I’d otherwise have a hard time hitting.
 
 ```text
-execute (asasasb)
-  ([], [], [], false)
-METHOD_RETURN <empty>
-syncStatusChanged (i)s
-  (0,), …
-syncStatusChanged (i)s
-  (1,), …
+                          before    when I killed it
+page on the server          B              B
+page on disk                A              B
+last page Weft recorded     A              A
+page the editor knew of     A              A
 ```
 
-Weft starts listening **before** the method call and ignores status messages through the method reply. Otherwise the success from the last sync could finish this one. A 0 means the worker is busy, 1 means success and 2 through 9 end the batch unsuccessfully. After 90 seconds without a final status, Weft has to stop the worker and check the files before bringing changes back.
+Then I started Weft again without touching anything else. I did the same thing with [the next build](https://github.com/bxff/weft/commit/2e9ee2ba205a90449414be333ffcda350f1eeae3). These are the requests and signals I got **after restarting**.
 
-That’s how you can already see your line in the browser while the reMarkable app is still waiting for it.
+| Build | Downloads | Uploads | Reloads |
+| --- | ---: | ---: | ---: |
+| `faff2e16` | 0 | 1 | 0 |
+| `2e9ee2ba` | 1 | 0 | 1 |
 
-To check the actual message, run the [test I used for the current interface](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus/tests.rs). Run it from a Weft checkout. A passing run prints no message body. The first command matters because the test skips the wire check if `dbus-daemon` is missing.
+Look at the middle two rows of the first table. How do you distinguish that from someone opening page A on the tablet and writing on it while Weft was off? In either case you last saw A, you now see B and you should probably get those changes off the device before replacing the file.
+
+Weft already kept track of interrupted downloads if it was creating a page. [I’d missed the case where the page existed](https://github.com/bxff/weft/pull/190). Once it remembered that it was in the middle of replacing A with B it could retry the download and send the signal. A test that compared the contents of the two files at the end would have passed on both builds.
+
+This is one of the things I liked about [Dropbox’s write-up of their sync engine](https://dropbox.tech/infrastructure/rewriting-the-heart-of-our-sync-engine). Having control over when something happens makes a fairly obscure bug easy to reproduce. In this case I could do it without the tablet. What I could measure on the Mac was the message delivered to my listener. There’s no reply to a signal telling me that a particular pixel on the screen changed.
+
+## What if I was actually writing on the tablet?
+
+Suppose I’ve received B and I put a dot over an i before Weft gets to send the signal. By the time it retries, my page is C. Downloading B again would be a fairly terrible fix.
+
+[The current implementation](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/encrypted/delivery.rs) records what it’s about to install before it replaces anything. It checks for `D.lock` and `D.dirty` and waits for 600 ms of quiet after a write. For a page it writes a temporary file in the same directory, syncs it, checks the file it’s replacing, renames it and syncs the directory. Then it checks for activity again before sending the signal. There’s a reason we need both checks. The rename takes care of one file. The tablet can still turn off between replacing `P.rm` and `D.metadata`.
+
+On a retry, if Weft can establish that C continues from B, it can leave C alone, leave that path out of the reload and pick up my dot on the next read. If it can’t, it leaves the newer file in place. A single-page delivery can be withdrawn. With other files outstanding it has to wait. Where the tablet has [a hash in its `.tree` file](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/store.rs), we also check it against the versions on either side of the replacement.
+
+## Keeping reMarkable Cloud
+
+There’s one place where that almost empty `execute` method does something useful. I wanted to be able to run both services on a Paper Pro. Both want the same bus name and both would quite reasonably assume they can replace the file I’ve been writing on.
+
+[Paired mode](/docs/paired-sync) gives the stock service its own bus and its own working copy of the library. `xochitl` still talks to Weft on the system bus. The stock service still talks to reMarkable Cloud, including for notebooks you don’t sync with Weft.
+
+If I get an `execute` request from the editor I now know I should wake up the other service. Passing on the arguments verbatim would be wrong though. They describe the editor’s directory. The stock service has a different one, so after reconciling the two copies [Weft asks it to do a scan](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/paired.rs). A successful exchange can look like this.
+
+```text
+execute (asasasb)                ([], [], [], false)
+reply                           ()
+syncStatusChanged (i)s          (0,), …
+syncStatusChanged (i)s          (1,), …
+```
+
+The empty reply just means the call returned. `0` means busy and `1` means success. Values from `2` through `9` end the batch with an error. We start listening before making the call and ignore statuses up to the reply, otherwise we can end up counting the previous sync’s success twice. After 90 seconds without a final status Weft stops the worker and checks the files before bringing changes back.
+
+That’s quite a lot of machinery for the second line I drew. You can see it in the browser, have it saved on the tablet, and still be waiting for it in reMarkable’s desktop app. Each of those steps has its own idea of what “finished” means.
+
+If you want to play with the message itself, this [test](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus/tests.rs) starts its own bus. You’ll need `dbus-daemon` installed or it skips the wire check.
 
 ```sh
 command -v dbus-daemon &&
@@ -143,4 +159,4 @@ cargo test --manifest-path device/Cargo.toml --locked \
   -- --exact --nocapture
 ```
 
-Try swapping the two filenames in the expected list. The lengths, ID and signature will still match. You’ll see exactly which part of the message you changed.
+Try changing `&[PAGE, META]` in the assertion to `&[META, PAGE]`. The ID, the signature, even the number of bytes in the message are all still right. You’ll now have a failing test.

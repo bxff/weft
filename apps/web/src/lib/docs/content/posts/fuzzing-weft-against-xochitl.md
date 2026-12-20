@@ -1,110 +1,130 @@
 ---
 title: How we fuzzed Weft against xochitl
 date: 2026-12-20
-description: I loaded three versions of a page in all six orders. In two, the other writer’s copy of an erased line survived.
-coverAlt: Six permutations of three marks. The two rows in orange leave an extra line in the reMarkable reader.
+description: I gave reMarkable’s editor the same three files six times. In two of the runs I got an extra line back.
+coverAlt: Six ways of receiving three pages. Two leave a line behind.
 ---
 
-I thought the first problem with testing Weft against the reMarkable editor would be getting the editor to run. The part I spent a lot more time on was figuring out what to compare.
+I can get a line to show up on a reMarkable page by changing the order in which I open three files.
 
-Take a text box in Weft. To make it editable on the tablet we turn the letters into pen strokes. I generated 32 of these text boxes, erased bits of them and put them back together. I got 512 files out of the reMarkable reader and writer. **All 512 disagreed with Weft** when I compared their file hashes.
+In the first file I’ve moved the line. In the second, someone else has moved the same line somewhere else. In the third I’ve erased mine. I’d have been fine with either of two answers here. Maybe I’ve erased the line for both of us. Maybe I don’t get to erase the other person’s change because I hadn’t seen it yet. What I didn’t expect was to get **both** answers out of the same build of reMarkable’s software.
 
-I checked the coordinates of every point. They were fine.
+I came across this while trying to answer a slightly different question. [Weft](https://weft.page/) lets you edit a reMarkable notebook from your browser, so I have my own implementation of quite a bit of the code that runs on the tablet. If the two of us open the same notebook, make a few edits offline and sync, how do I know we’ll agree on what’s on the page?
 
-## The smallest useful test
+## Generating a couple of bad drawings
 
-I liked the way [json-joy tests its text CRDT](https://jsonjoy.com/blog/fuzz-testing-rga-crdt/). Generate a small editing session, check the states in between, and if anything goes wrong, keep an example you can run again. [Loro goes a step further](https://github.com/loro-dev/loro/blob/main/crates/fuzz/src/crdt_fuzzer.rs) and treats syncing one copy with another as an action you can test alongside the edits.
+I quite like the example in [json-joy’s post on fuzzing a text CRDT](https://jsonjoy.com/blog/fuzz-testing-rga-crdt/). You can do a surprising amount of testing with a string and a second, very boring implementation of editing a string. After an insert you know exactly what you expect to read back. If you wait until the end to check, the very next edit might delete the evidence.
 
-For Weft I wanted the input to look something like this.
+For a drawing I used a list of lines. There are four to begin with, two on each layer. I give two people a copy of that drawing and let them work offline. Initially I cheat a little. Each person gets to mess with one of the two lines on each layer. They can draw new ones wherever they like.
+
+Here's an actual run, seed 340, with the JSON pretty-printed.
 
 ```json
 [
-  [{"Move":[0,"Upper"]}],
-  [{"Erase":0}]
+  [
+    {"Draw": ["Lower", 41]},
+    {"Draw": ["Lower", 133]},
+    {"Draw": ["Upper", 20]},
+    {"Hide": "Upper"}
+  ],
+  [
+    {"Move": [0, "Upper"]},
+    {"Move": [0, "Upper"]},
+    {"Erase": 0}
+  ]
 ]
 ```
 
-Each row is a writer who has gone offline. Both have the same page with four strokes spread across two layers. In this particular test I give each writer two different strokes to play with. The 0 is an index into that writer’s list of live strokes. So the two people above are working on **different** strokes. I wanted to get that case right before letting them touch the same one.
+The numbers after `Draw` pick the pen samples. The zeroes in the second list all refer to the same line. Move it from the lower layer to the upper one, move it again, then erase it. If I look at the drawing after that last edit, do I really care that the line was moved twice?
 
-The [generator](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories.rs) picks a layer, draws lines, moves them, erases them and occasionally hides a layer. Each time it erases something, the list of strokes it can choose from gets shorter. A simple model keeps track of what ought to be on the page. We check the page after every edit.
+It turns out I do. On disk, between the initial drawing and the two moves, there are three IDs for that one line. If I merge in the first person’s page, it still has the line in its original position. I don’t want it back. Also, the upper layer is hidden. I could get this wrong and still produce a pixel-perfect screenshot.
 
-I also swap the numbers assigned to authors in one of the files. A stroke might belong to author 2 in my copy and author 4 in yours. Both numbers refer to the same UUID in the two files’ author tables. Comparing the numbers directly would turn one stroke into two.
+[The small implementation](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories/scene.rs) appends a line to a list, changes a few coordinates when you move it, and clears its ink when you erase it. After each edit I write out the page and check what Weft makes of it. On one copy I even shuffle the author numbers. Author 2 in one file might be author 4 in the other. You need to look up the UUID in each file before you decide you have two different lines.
 
-Then I give Weft the same work several different ways.
+The other thing I wanted to vary was *how* the files get to each other. I borrowed this from [Loro’s fuzzer](https://github.com/loro-dev/loro/blob/main/crates/fuzz/src/crdt_fuzzer.rs), where syncing two replicas is itself something you can do in a test. A tablet can hand Weft an entire page. Two Weft clients can be exchanging just the changes. And a brand new browser can start from a checkpoint that already includes some of them.
 
-- Merge the two whole pages.
-- Apply the individual edits in a batch, reverse the batch and try again.
-- Send the signed, encrypted saves to a fresh copy. Stop after the first writer, load a checkpoint into another copy, then finish the sync on both. Deliver the same saves twice.
+So I merge the two completed files, apply the edits in batches in either order, then [go through the signed, encrypted sync path](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories/exchange.rs). I stop after the first writer, start another copy from a checkpoint and finish the sync on both. I send them saves they already have. I compare the bytes Weft wrote, the state hash and the version each copy would advertise on the next sync.
 
-For that [last test](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories/exchange.rs) I can be quite strict. The page bytes, Weft’s state hash and the version we report to another device all have to agree. Otherwise the bug might only show up the next time somebody edits the notebook.
+4,096 runs of [that test](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories.rs) came to 47,700 edits. They passed. At this point both implementations being compared were ones I’d written.
 
-I ran 4,096 of these histories, 47,700 edits in all. That tells me quite a bit about Weft agreeing with itself. I could still have made exactly the same mistake in the model and the implementation.
+## Getting a second opinion
 
-## Running the other editor
+`xochitl` is the app that’s running when you’re writing on a reMarkable. I don’t have the source for it. I do have the binary, and buried in there is a very useful bit of code which reads a `.rm` file into a scene. You can call it a second time on the same scene with another file. You can then ask it to write the page out.
 
-The bit of the tablet software I wanted was the code that reads a complete `.rm` page, reads a second one into the same scene, then writes the result out again.
+I ran those ARM64 routines from the Paper Pro build `3.29.1-1831` in [Unicorn](https://www.unicorn-engine.org/), using a stream in memory and stand-ins for the parts of Qt and the standard library they call. I never had to start the UI. The inputs were regular v6 pages exported by the Rust test. In particular, the random part here is what the two people do to the drawing. I’m interested in finding two perfectly ordinary edits that the two implementations put together differently.
 
-I used the ARM64 routines from one archived Paper Pro build of `xochitl`, 3.29.1-1831. They ran in [Unicorn](https://www.unicorn-engine.org/) with an in-memory stream and stand-ins for the bits of Qt and the standard library they called. Each case started with an empty scene. The inputs were ordinary version 6 files generated by the Rust test. No network, account or screen was involved.
-
-I kept the generated files so I could feed exactly the same bytes to both readers. For each of the first 512 histories I asked the tablet code to save four pages.
+For the first 512 runs I kept the left page, the right page and the page Weft came up with. Starting with an empty scene each time, I asked `xochitl` to do the following.
 
 ```text
-read left, read right       → save 1
-read right, read left       → save 2
-read Weft’s merged page     → save 3
-read save 1 again           → save 4
+1. open left, then right, save
+2. open right, then left, save
+3. open Weft’s result, save
+4. open the file from step 1, save
 ```
 
-That’s 3,072 reads and 2,048 saves. The drawings agreed on every save. I used the reader’s sequence routine to get the stroke order. The records don’t have to appear in that order on disk. In 506 of those histories both writers added something to the same gap in a layer, so the order of the lines mattered too.
+That’s six reads and four saves per drawing. I used the tablet code to work out the order of the strokes in each layer too. Reading the records from the start of the file to the end doesn’t give you that order. In 506 of the 512 runs the two writers had put something into the same gap in a layer.
 
-I’d given the two writers separate strokes. What happens if I give them the same one?
+All 2,048 drawings agreed. I still had that restriction on who could touch which line.
 
-## Moving the same line twice
+## Letting both people move the line
 
-Move a line to the left on one copy of a page. Move it to the right on another. I’ll call the placement that wins when the two are merged **A**, and the other one **B**.
+Take one line and give it an ID, say `7`. Save two copies of the page after moving it independently on each. I’ll call the new positions `A` and `B`, picking the names so that `A` wins when I open the two files together. The interesting part of those files looks roughly like this.
 
-Now go back to the device that made A. Before it sees B, erase A. Save that version of the page as well. I’ve got three files now. The last one, **−A**, is a complete page saved after the erase. I can quite reasonably receive it before the copy that shows A.
+```text
+first file         7 erased      A moved from 7
+second file        7 erased      B moved from 7
+```
 
-I fed all six permutations to the same reader, starting from scratch each time. Here’s which placement of that line survived. The other three strokes stayed put.
+Now go back to the first copy *before it’s seen the second one*, erase A and save again. I’ll call that whole file `−A`.
 
-![The three files are identical in every run. Only their delivery order changes.](../figures/fuzz-orders.svg)
+```text
+third file         7 erased      A erased
+```
 
-What caught me out was that the erase **was** present. I could still find A’s ID in the saved page. The empty record at that ID no longer told me which stroke A had been moved from.
+This is the bit I missed. There is still a record for A. You can look it up by ID. What’s missing from that record is the bit that said “moved from 7”.
 
-If the reader sees A and B together it can tell that both were moves of the same line. By the time I erase A, B has already lost. If I give it A and the erase first, then B, I’ve taken away the information it used to make that decision. B survives.
+![Which line is left after opening the three files in each possible order](../figures/fuzz-orders.svg)
 
-I repeated this with 16 pairs of moves and reopened the saved files. Same two orders each time. That accounts for all 32 differences in a larger set of 672 comparisons, which also included a move against a deletion and stale copies arriving after a merge.
+In the first row the reader has seen A and B together. They both point back to 7, so it can discard B. Erasing A leaves an empty space.
 
-Weft keeps the link it learned from A in its checkpoint. When it has all three reports, it leaves the line erased in all six orders. That’s a deliberate difference from this build of the editor. I don’t want a retry to move a line across the page. If all I ever get is the erased file, there’s no way to read the missing link out of it.
+Now look at the second row. By the time B turns up, the reader knows that A was erased. How’s it supposed to know that A and B have anything to do with each other? B stays on the page. I saved the result, opened it again and the line was still there.
 
-## Back to the 512 files
+I tried 16 pairs of moves, varying the layer and the clocks on the two placements. Same two orders every time. That’s where all 32 differences in the 672 comparisons involving overlapping edits came from. Moving a line against a deletion and sending an old copy after a completed merge both agreed.
 
-Here’s one of those text boxes. It’s the actual string the [browser test](https://github.com/bxff/weft/blob/main/e2e/editor-bindings.spec.ts) picked for seed 1.
+Weft keeps the association between A and 7 when it has seen it, including when it saves a checkpoint. With all three files, Weft ends up with the line erased in every order. This is one place where matching every result from the tablet would mean two browsers could disagree forever. There’s a limit to what we can do here too. If all we ever get from a tablet is the third file, that association is already gone.
 
-![The letters in seed 1 before and after each edit.](../figures/fuzz-label.svg)
+## The test that failed every single time
 
-There’s a useful difference between erasing the end of a word and picking a letter out of the middle. After I erase DX I can still edit `ETBMC` as text. Erase the T as well and I’m left with ink and a hole. Changing the text to `EBMC` would close the gap and move the B. Weft leaves the ink where it is and offers **Re-attach**. If I choose **Apply replacement**, I get the T back. I shouldn’t get DX back.
+I also wanted to try this with something people actually put in their notebooks. One of the first bugs I had with text in Weft was that you’d see the text box in the browser and be missing the letters on the tablet.
 
-The browser test checks that the rebuilt strokes have fresh IDs, that the right letters made it back onto the page and that the surviving marks kept their positions and styles. I exported 112 complete pages from the 32 sessions. Opening and reopening each page gave me 224 saves. Trying the 144 pairs of versions from the same session in both orders gave me another 288.
+A text box in tldraw is a single object. On the reMarkable it can be hundreds of pen strokes. Weft keeps a separate map between the two so you can edit the text again. It’s fairly easy to write a test where the text box survives a round trip and every one of those strokes is missing.
 
-So why did all 512 comparisons fail?
+This is the string [the browser test](https://github.com/bxff/weft/blob/main/e2e/editor-bindings.spec.ts) picked for seed 1.
 
-I’d compared Weft’s native file hash for each reader save with the hash of the corresponding browser export. There’s a block called `PageInfo`. These were the two counters I found there.
+![Erasing the last two letters, picking out the T and repairing the label](../figures/fuzz-label.svg)
 
-| File | Loads | Merges |
+If I rub out DX, `ETBMC` is still a perfectly good text box. If I rub out the T as well and set the text to `EBMC`, I’ve just moved the B and everything to its right. I didn’t do that on the tablet. So Weft leaves the surviving ink where it is and offers **Re-attach**. If I choose **Apply replacement** I expect to get the T back. I’d be quite annoyed if I also got DX back.
+
+I exported 112 pages from 32 of these sessions. Opening each page and reopening the result gave me 224 saves. I also had 144 pairs of pages from different points in the same session. Reading those in both orders gave me another 288 saves.
+
+**All 512 native hashes differed.** Here’s part of the first difference, in a block called `PageInfo`.
+
+| | Loads | Merges |
 | --- | ---: | ---: |
-| Browser export | 1 | 0 |
-| After one read and save | 2 | 0 |
-| Open that save again | 3 | 0 |
-| Read two exports together | 2 | 1 |
+| Page from the browser | 1 | 0 |
+| Open it and save | 2 | 0 |
+| Open the result and save | 3 | 0 |
+| Open two versions together | 2 | 1 |
 
-The tablet code also wrote a default `SceneInfo` record. In 448 saves it had packed adjacent erased IDs into runs. I checked the lines in order against the browser export and had Weft’s Rust reader reopen the tablet saves. I checked the counters and that extra record separately, expanded the erase runs and compared the drawing records, including the links on either side of an erasure. Across the browser exports that covered 2,822 stroke instances and 61,906 pen samples.
+I’d asked the editor to open a file and then checked whether the number of times it had been opened had changed.
 
-I kept both comparisons. The native hash is over the file as Weft’s reader understands it. The test for a file arriving intact is simpler still. Hash the actual bytes before writing, read them back and compare. Once I’ve asked another editor to open and save the file, I also want to know what changed in the drawing.
+The reader also wrote a default `SceneInfo` record and in 448 saves it packed adjacent erasures together. I checked those differences separately, expanded the runs of erased IDs and compared the lines in order, including the links on either side of a deletion. The browser exports contained 2,822 stroke instances and 61,906 pen samples. The drawings agreed.
 
-## Replaying a failure
+I still want the file hash. If Weft writes a file to the tablet and reads it straight back, I want every byte I sent. Once I’ve let another program save the page, I want to know which of those bytes I’m complaining about.
 
-From the [Weft checkout](https://github.com/bxff/weft), this runs one history.
+## Trying it
+
+This runs the seven edits from the first example in a [Weft checkout](https://github.com/bxff/weft).
 
 ```sh
 cd device
@@ -112,6 +132,6 @@ WEFT_HISTORY_SEED=340 cargo test --locked --no-default-features -p weft-revision
   --lib ordinary_edit_histories -- --nocapture
 ```
 
-If a comparison fails, the test tries removing edits while keeping the history legal and the same failure reproducible. It prints a `WEFT_HISTORY_REPLAY` value. I can paste that into the same command in place of the seed. I tested the separate reader harness by deliberately comparing a merge with just the left writer’s page. Its reducer got three edits down to one, keeping the delivery order and the same differences.
+If it fails, the test removes edits one at a time, checking that the shorter input still makes sense and still fails the same way. It prints the JSON you can pass back as `WEFT_HISTORY_REPLAY` in place of the seed. I tested the separate reader comparison by deliberately giving it just the left page where it expected the merge. It got a three-edit example down to one.
 
-The public tests run the Rust and browser sides. The reader comparison needs the separate tablet binary and the local harness. These numbers cover the saved scenes on that one build. They can tell me a T went missing. They won’t tell me whether the T looks right on an e-ink screen.
+The Rust tests and the browser tests are in the repo. The comparison with `xochitl` needs the separate local harness and that particular firmware binary. The numbers above are for the files it saved. I’d still want to look at that T on an actual screen.

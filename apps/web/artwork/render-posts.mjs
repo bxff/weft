@@ -42,11 +42,11 @@ function permutations() {
 
 const articles = [
     { slug: 'how-weft-talks-to-xochitl', title: ['D-Bus on the', 'reMarkable'], lines: signal(),
-        ink: '#1a36c8', paper: '#f7f4eb', header: 'X O C H I T L   /   S Y N C' },
+        ink: '#1a36c8', paper: '#f7f4eb' },
     { slug: 'fuzzing-weft-against-xochitl', title: ['Fuzzing', 'xochitl'], lines: permutations(),
-        ink: '#f8f6ec', paper: '#1936b0', header: 'W E F T   /   T E S T I N G' },
+        ink: '#f8f6ec', paper: '#1936b0' },
 ]
-for (const { slug, title, lines, ink, paper, header } of articles) {
+for (const { slug, title, lines, ink, paper } of articles) {
     for (const height of [420, 630]) {
         const social = height === 630
         const top = (height - 420) / 2
@@ -61,7 +61,6 @@ for (const { slug, title, lines, ink, paper, header } of articles) {
                 <g fill="${ink}" font-family="STIX Two Text, serif" font-size="99">
                     <text x="56" y="164">${title[0]}</text><text x="56" y="256">${title[1]}</text>
                 </g>
-                <text x="60" y="58" font-family="Menlo, monospace" font-size="15" fill="${ink}">${header}</text>
             </g>
             <g transform="translate(52 ${height - 120}) scale(0.265625)">${pearl}</g>
         </svg>`
