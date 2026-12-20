@@ -1667,11 +1667,26 @@ export class Library {
         child.book[guard] = () => this.#guard(document)
         // Only an owner opening a library child can supply paper. Pin the
         // same root selection as the editor without passing on the root key.
-        child.book[sharedTemplates] = () => {
-            this.#guard(document)
-            const { root, tip } = this.#current
-            if (root.directoryHead(tip) !== tip) throw Object.assign(Error('Library changed'), { status: 412 })
-            return { revision: root.main.fingerprint(tip, 'templates'), read: () => root.read(tip, 'templates') }
+        child.book[sharedTemplates] = {
+            prepare: async () => {
+                // A cancelled poll can advance the verified root before installing
+                // its listing. Finish that refresh before pinning the paper.
+                const { root, tip } = this.#current
+                if (root.directoryHead(tip) !== tip) {
+                    await this.#pullDirectory(lifetime)
+                    await this.#checkWindow(undefined, lifetime)
+                }
+            },
+            current: () => {
+                lifetime.throwIfAborted()
+                this.#guard(document)
+                if (this.#unavailable[library]) throw new TabletRequired()
+                const { root, tip, entries } = this.#current
+                const book = entries.find(item => item.document === document)?.book
+                if (book?.library !== library || book.key !== key || book.revision !== revision || root.directoryHead(tip) !== tip)
+                    throw Object.assign(Error('Library changed'), { status: 412 })
+                return { revision: root.main.fingerprint(tip, 'templates'), read: () => root.read(tip, 'templates') }
+            },
         }
         return child
     }
