@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -11,46 +11,83 @@ const NO_LEGACY_UPDATER = '7aa37e65361bb219f579ea4926f73e7fa364fc59'
 const SHA = /^[0-9a-f]{40}$/
 
 export type TabletArch = 'aarch64' | 'armv7'
-type GitHubCli = (args: string[]) => string
 type Asset = { path: string; remove(): void; tag: string; commit: string; sha256: string }
 
-function gh(args: string[]): string {
+function verifyAttestation(args: string[]): void {
+    const env: NodeJS.ProcessEnv = { ...process.env, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1' }
+    // Local bundle verification needs no GitHub API token.
+    delete env.GH_TOKEN
+    delete env.GITHUB_TOKEN
+    delete env.GH_ENTERPRISE_TOKEN
+    delete env.GITHUB_ENTERPRISE_TOKEN
     const run = spawnSync('gh', args, {
-        encoding: 'utf8', timeout: 120_000,
-        env: { ...process.env, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1' },
+        encoding: 'utf8', timeout: 120_000, maxBuffer: 2 * 1024 * 1024, env,
     })
     if (run.error || run.status !== 0) {
         const exit = run.error?.name ?? run.status ?? 'timeout'
-        throw Error(`GitHub CLI ${args.slice(0, 2).join(' ')} failed (${exit}). Install a trusted recent gh, sign in on github.com and retry.`)
+        throw Error(`GitHub CLI ${args.slice(0, 2).join(' ')} failed (${exit}). Use a trusted recent gh and check your connection. GitHub sign-in is not required.`)
     }
-    return run.stdout.trim()
 }
 
-type Release = { tagName: string; isDraft: boolean; isPrerelease: boolean }
-
-function stableTag(c: Release): boolean {
-    return c.isDraft === false && c.isPrerelease === false && typeof c.tagName === 'string' && TAG.test(c.tagName)
+async function publicBytes(url: string, limit: number): Promise<Buffer> {
+    const response = await fetch(url, {
+        credentials: 'omit',
+        headers: url.startsWith('https://api.github.com/')
+            ? { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' }
+            : { Accept: 'application/octet-stream' },
+        signal: AbortSignal.timeout(120_000),
+    })
+    if (!response.ok || !response.body) {
+        if (response.body) await response.body.cancel()
+        const retry = response.status === 403 || response.status === 429 ? ' GitHub may be rate limiting public requests; retry later.' : ''
+        throw Error(`Public GitHub release request failed (HTTP ${response.status}).${retry}`)
+    }
+    const reader = response.body.getReader()
+    const chunks: Uint8Array[] = []
+    let size = 0
+    try {
+        while (true) {
+            const { value, done } = await reader.read()
+            if (done) break
+            size += value.byteLength
+            if (size > limit) {
+                await reader.cancel()
+                throw Error('Public GitHub release response exceeds the size limit.')
+            }
+            chunks.push(value)
+        }
+    } finally {
+        reader.releaseLock()
+    }
+    return Buffer.concat(chunks, size)
 }
 
-function requireStableRelease(run: GitHubCli, tag: string): void {
+async function api<T>(path: string): Promise<T> {
+    // Public release metadata and attestations are available without credentials.
+    return JSON.parse((await publicBytes(`https://api.github.com/repos/${REPO}/${path}`, 8 * 1024 * 1024)).toString('utf8'))
+}
+
+type Release = { tag_name: string; draft: boolean; prerelease: boolean }
+
+async function requireStableRelease(tag: string): Promise<void> {
     if (!TAG.test(tag)) throw Error('Use a release tag of the form tablet-vMAJOR.MINOR.PATCH.')
-    const release: Release = JSON.parse(run(['release', 'view', tag, '--repo', REPO, '--json', 'tagName,isDraft,isPrerelease']))
-    if (!stableTag(release) || release.tagName !== tag) throw Error('The requested tablet release is not published as stable.')
+    const release = await api<Release>(`releases/tags/${tag}`)
+    if (release?.draft !== false || release?.prerelease !== false || release.tag_name !== tag) {
+        throw Error('The requested tablet release is not published as stable.')
+    }
 }
 
-function sourceCommit(run: GitHubCli, tag: string): string {
+async function sourceCommit(tag: string): Promise<string> {
     type GitObject = { type?: string; sha?: string }
-    const read = (path: string): GitObject =>
-        JSON.parse(run(['api', '--hostname', 'github.com', `repos/${REPO}/git/${path}`])).object
-    let obj = read(`ref/tags/${tag}`)
+    const read = async (path: string) => (await api<{ object: GitObject }>(`git/${path}`))?.object
+    let obj = await read(`ref/tags/${tag}`)
     // Handle both lightweight and annotated tags with a bounded peel.
-    for (let i = 0; i < 8 && obj?.type === 'tag' && SHA.test(obj.sha ?? ''); i++) obj = read(`tags/${obj.sha}`)
+    for (let i = 0; i < 8 && obj?.type === 'tag' && SHA.test(obj.sha ?? ''); i++) obj = await read(`tags/${obj.sha}`)
     if (obj?.type !== 'commit' || !SHA.test(obj.sha ?? '')) throw Error('Could not resolve the release tag to its exact source commit.')
     const commit = obj.sha!
-    const ancestry = JSON.parse(run(['api', '--hostname', 'github.com',
-        `repos/${REPO}/compare/${NO_LEGACY_UPDATER}...${commit}?per_page=1`,
-        '--jq', '{status, merge_base_commit: {sha: .merge_base_commit.sha}}']))
-    if (!['ahead', 'identical'].includes(ancestry.status) || ancestry.merge_base_commit?.sha !== NO_LEGACY_UPDATER) {
+    const ancestry = await api<{ status: string; merge_base_commit?: { sha: string } }>(
+        `compare/${NO_LEGACY_UPDATER}...${commit}?per_page=1`)
+    if (!['ahead', 'identical'].includes(ancestry?.status) || ancestry.merge_base_commit?.sha !== NO_LEGACY_UPDATER) {
         throw Error('The release predates the verified distribution build guard.')
     }
     return commit
@@ -69,21 +106,31 @@ function verifyElf(path: string, arch: TabletArch): void {
     }
 }
 
-export function stageTabletDaemon(arch: TabletArch, tag: string, run = gh): Asset {
-    requireStableRelease(run, tag)
-    const commit = sourceCommit(run, tag)
+export async function stageTabletDaemon(arch: TabletArch, tag: string): Promise<Asset> {
+    await requireStableRelease(tag)
+    const commit = await sourceCommit(tag)
     const dir = mkdtempSync(join(tmpdir(), 'weft-daemon-'))
     const path = join(dir, `rmsyncd-${arch}`)
     function remove() { rmSync(dir, { recursive: true, force: true }) }
     try {
-        run(['release', 'download', tag, '--repo', REPO, '--pattern', `rmsyncd-${arch}`, '--output', path])
+        const name = `rmsyncd-${arch}`
+        writeFileSync(path, await publicBytes(`https://github.com/${REPO}/releases/download/${tag}/${name}`, 64 * 1024 * 1024))
         verifyElf(path, arch)
-        run([
+        const sha256 = createHash('sha256').update(readFileSync(path)).digest('hex')
+        const result = await api<{ attestations?: { bundle?: object }[] }>(`attestations/sha256:${sha256}?per_page=100`)
+        const bundles = Array.isArray(result?.attestations)
+            ? result.attestations.flatMap(entry => entry?.bundle && typeof entry.bundle === 'object' ? [entry.bundle] : [])
+            : []
+        if (!bundles.length) throw Error('GitHub has no public attestations for this tablet binary.')
+        const bundlePath = join(dir, 'attestations.jsonl')
+        writeFileSync(bundlePath, bundles.map(bundle => JSON.stringify(bundle)).join('\n') + '\n')
+        // Verify the local bundle using gh's normal trusted roots, not roots from the release.
+        verifyAttestation([
             'attestation', 'verify', path, '--hostname', 'github.com', '--repo', REPO,
             '--signer-workflow', WORKFLOW, '--source-ref', `refs/tags/${tag}`,
             '--source-digest', commit, '--deny-self-hosted-runners',
+            '--bundle', bundlePath,
         ])
-        const sha256 = createHash('sha256').update(readFileSync(path)).digest('hex')
         return { path, tag, commit, sha256, remove }
     } catch (error) {
         remove()

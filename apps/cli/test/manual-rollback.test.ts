@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test.each(['truncated', 'profile', 'profile-update', 'profile-refused', 'profile-health', 'release-profile', 'release-old-journal', 'auto-old-journal', 'auto-wrong-journal', 'release-failed-journal', 'success', 'mask', 'stop', 'restart', 'health', 'writer-not-stopped-health', 'stock-failed-health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-replaced-binary', 'release-same', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
+test.each(['truncated', 'profile', 'profile-update', 'profile-refused', 'profile-health', 'release-profile', 'release-old-journal', 'auto-old-journal', 'auto-wrong-journal', 'release-failed-journal', 'success', 'mask', 'stop', 'restart', 'health', 'writer-not-stopped-health', 'stock-failed-health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-replaced-binary', 'release-same', 'release-untrusted', 'release-no-attestation', 'release-rate-limit', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-manual-rollback-'))
     const path = (name: string) => join(dir, name)
     try {
@@ -128,28 +128,42 @@ case "$1" in
 esac
 exec /bin/mv "$@"
 `)
+        const publicGitHub = path('public-github.ts')
+        writeFileSync(publicGitHub, `
+import { appendFileSync, readFileSync } from 'node:fs'
+globalThis.fetch = async (url, options) => {
+    if (options?.credentials !== 'omit' || new Headers(options?.headers).has('authorization')) {
+        throw Error('Expected anonymous public GitHub requests')
+    }
+    appendFileSync(process.env.TABLET + '/public-github.log', url + '\\n')
+    const api = 'https://api.github.com/repos/bxff/weft/'
+    switch (url) {
+        case api + 'releases/tags/tablet-v2.10.0':
+            return Response.json({ tag_name: 'tablet-v2.10.0', draft: process.env.FAILURE === 'release-draft', prerelease: false })
+        case api + 'git/ref/tags/tablet-v2.10.0':
+            return Response.json({ object: { type: 'tag', sha: '${'b'.repeat(40)}' } })
+        case api + 'git/tags/${'b'.repeat(40)}':
+            return Response.json({ object: { type: 'commit', sha: '${commit}' } })
+        case api + 'compare/7aa37e65361bb219f579ea4926f73e7fa364fc59...${commit}?per_page=1':
+            return Response.json({ status: process.env.FAILURE === 'release-old-source' ? 'behind' : 'ahead',
+                merge_base_commit: { sha: '7aa37e65361bb219f579ea4926f73e7fa364fc59' } })
+        case 'https://github.com/bxff/weft/releases/download/tablet-v2.10.0/rmsyncd-aarch64':
+            return new Response(readFileSync(process.env.TABLET + '/signed-daemon'))
+        case api + 'attestations/sha256:${sha256}?per_page=100':
+            if (process.env.FAILURE === 'release-rate-limit') return new Response(null, { status: 429 })
+            return Response.json({ attestations: process.env.FAILURE === 'release-no-attestation'
+                ? [] : [{ bundle: { fakeBundle: 'test-only' } }] })
+        default: throw Error('Unexpected public GitHub URL ' + url)
+    }
+}
+`)
         mock('gh', `
 printf '%s\\n' "$*" >> "$TABLET/gh.log"
-case "$1 $2" in
-    "release view")
-        if [ "$FAILURE" = release-draft ]; then draft=true; else draft=false; fi
-        printf '{"tagName":"tablet-v2.10.0","isDraft":%s,"isPrerelease":false}' "$draft" ;;
-    "api --hostname")
-        case "$4" in
-            *git/ref/tags/tablet-v2.10.0) echo '{"object":{"type":"tag","sha":"${'b'.repeat(40)}"}}' ;;
-            *git/tags/${'b'.repeat(40)}) echo '{"object":{"type":"commit","sha":"${commit}"}}' ;;
-            *compare/7aa37e65361bb219f579ea4926f73e7fa364fc59...${commit}[?]per_page=1)
-                if [ "$FAILURE" = release-old-source ]; then status=behind; else status=ahead; fi
-                printf '{"status":"%s","merge_base_commit":{"sha":"7aa37e65361bb219f579ea4926f73e7fa364fc59"}}' "$status" ;;
-            *) exit 1 ;;
-        esac ;;
-    "release download") for arg do target=$arg; done; cp "$TABLET/signed-daemon" "$target" ;;
-    "attestation verify")
-        [ "$FAILURE" != release-untrusted ] &&
-        [ "$4 $5 $6 $7 $8 $9 ${'\$'}{10} ${'\$'}{11} ${'\$'}{12} ${'\$'}{13} ${'\$'}{14}" = "--hostname github.com --repo bxff/weft --signer-workflow bxff/weft/.github/workflows/release-tablet.yml --source-ref refs/tags/tablet-v2.10.0 --source-digest ${commit} --deny-self-hosted-runners" ] &&
-        cmp "$3" "$TABLET/signed-daemon" ;;
-    *) exit 1 ;;
-esac
+[ "$1 $2" = "attestation verify" ] && [ "$FAILURE" != release-untrusted ] &&
+[ -z "${'\$'}{GH_TOKEN-}${'\$'}{GITHUB_TOKEN-}${'\$'}{GH_ENTERPRISE_TOKEN-}${'\$'}{GITHUB_ENTERPRISE_TOKEN-}" ] &&
+[ "$4 $5 $6 $7 $8 $9 ${'\$'}{10} ${'\$'}{11} ${'\$'}{12} ${'\$'}{13} ${'\$'}{14} ${'\$'}{15}" = "--hostname github.com --repo bxff/weft --signer-workflow bxff/weft/.github/workflows/release-tablet.yml --source-ref refs/tags/tablet-v2.10.0 --source-digest ${commit} --deny-self-hosted-runners --bundle" ] &&
+[ "$(cat "${'\$'}{16}")" = '{"fakeBundle":"test-only"}' ] &&
+cmp "$3" "$TABLET/signed-daemon"
 `)
         mock('dbus-send', `
 printf 'probe\\n' >> "$TABLET/dbus.log"
@@ -257,10 +271,10 @@ case "$*" in
                 printf encrypted > "$current/saves.v3"
                 printf data > "$current/object-${'a'.repeat(64)}" ;;
               auto-vs-release)
-                if FAILURE=contest-release "$CLI_BUN" "$CLI_ENTRY" setup --no-auto-reinstall --release tablet-v2.10.0 --profile "$TABLET/tablet.json" > "$TABLET/contender.log" 2>&1; then exit 1; fi
+                if FAILURE=contest-release "$CLI_BUN" --preload "$TABLET/public-github.ts" "$CLI_ENTRY" setup --no-auto-reinstall --release tablet-v2.10.0 --profile "$TABLET/tablet.json" > "$TABLET/contender.log" 2>&1; then exit 1; fi
                 grep -q 'Could not lock setup activation' "$TABLET/contender.log" || exit 1 ;;
               release-vs-auto)
-                if FAILURE=contest-auto "$CLI_BUN" "$CLI_ENTRY" setup --profile "$TABLET/tablet.json" > "$TABLET/contender.log" 2>&1; then exit 1; fi
+                if FAILURE=contest-auto "$CLI_BUN" --preload "$TABLET/public-github.ts" "$CLI_ENTRY" setup --profile "$TABLET/tablet.json" > "$TABLET/contender.log" 2>&1; then exit 1; fi
                 grep -q 'Could not lock setup activation' "$TABLET/contender.log" || exit 1 ;;
             esac
         fi
@@ -281,13 +295,13 @@ esac
         // uses the local daemon fixture laid out relative to the source entry.
         const packedCli = process.env.PACKED_CLI ?? cli
         const install = (scenario: string) => Bun.spawnSync([
-            process.execPath, verified ? packedCli : cli, 'setup',
+            process.execPath, '--preload', publicGitHub, verified ? packedCli : cli, 'setup',
             ...(auto ? [] : ['--no-auto-reinstall']),
             ...(verified ? ['--release', 'tablet-v2.10.0'] : []),
             ...(failure === 'auto-no-config-health' || failure === 'profile-update' ? []
                 : ['--profile', path('tablet.json')]),
         ], {
-            env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: scenario, RM_SSH_PASS: '', CLI_BUN: process.execPath, CLI_ENTRY: failure === 'auto-vs-release' ? packedCli : cli },
+            env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: scenario, GH_CONFIG_DIR: path('empty-gh-config'), GH_TOKEN: 'unused-test-token', RM_SSH_PASS: '', CLI_BUN: process.execPath, CLI_ENTRY: failure === 'auto-vs-release' ? packedCli : cli },
         })
         if (failure === 'profile') {
             for (let i = 0; i < 2; i++) {
@@ -379,7 +393,7 @@ esac
                 expect(calls).toBe('')
                 if (failure === 'release-replaced-binary') expect(run.stderr.toString()).toContain('Verified release is older, replaced')
             }
-            if (['release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft'].includes(failure)) expect(existsSync(path('scp.log'))).toBe(false)
+            if (['release-untrusted', 'release-no-attestation', 'release-rate-limit', 'release-old-source', 'release-wrong-arch', 'release-draft'].includes(failure)) expect(existsSync(path('scp.log'))).toBe(false)
             expect(existsSync(path('stock-mask'))).toBe(upgrade)
             expect(existsSync(path('stock-active'))).toBe(!upgrade && !runtimeMask && !stockFailed)
             expect(existsSync(path('stock-mask-runtime'))).toBe(runtimeMask)
@@ -417,7 +431,11 @@ esac
         if (failure === 'auto-config-stage' || fallbackBusy || flockBusy) expect(calls).toBe('')
         if (fallbackBusy) expect(run.stderr.toString()).toContain('restart the tablet if setup was interrupted')
         if (flockBusy) expect(run.stderr.toString()).toContain('another setup may be in progress')
-        expect(existsSync(path('gh.log'))).toBe(verified || failure === 'auto-vs-release')
+        expect(existsSync(path('public-github.log'))).toBe(verified || failure === 'auto-vs-release')
+        const failedBeforeVerifier = ['release-old-source', 'release-wrong-arch', 'release-draft', 'release-no-attestation', 'release-rate-limit'].includes(failure)
+        expect(existsSync(path('gh.log'))).toBe((verified && !failedBeforeVerifier) || failure === 'auto-vs-release')
+        if (failure === 'release-no-attestation') expect(run.stderr.toString()).toContain('no public attestations')
+        if (failure === 'release-rate-limit') expect(run.stderr.toString()).toContain('retry later')
         if (failure.includes('-vs-')) {
             expect(readFileSync(path('contender.log'), 'utf8')).toContain('Could not lock setup activation')
             const staged = readFileSync(path('scp.log'), 'utf8').trim().split('\n')
