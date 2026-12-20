@@ -26,13 +26,17 @@ The [round trip](../e2e/tablet-delivery.e2e.ts) runs Chromium, a disposable Post
 | [An erase has two encodings](../device/revisions/src/ink/native/changes/restore/physical.rs) | Spell the same deleted range as one run or several. Add a pen with its default timestamp. | The earlier page and both views must account for the same drawing. A reused identity, detached layer, stale proof or changed placement must fail. |
 | [A deleted photo leaves a marker](../device/revisions/src/log.rs) | Vary the filename, marker bytes, page references and the last signed PNG. | Only a recognized empty marker with no live reference can be local metadata. A conflicting image stays visible as pending. |
 | [An immediate restart reports a busy journal](../device/revisions/src/journal/storage.rs) | Keep a duplicate directory handle alive as the last journal owner exits. | Keep the lock while any owner is active and release it when the last owner finishes. |
+| [An insertion changes position](../packages/rm-format/test/typed-page-flow.ts) | Insert `XY` between `A` and `B`. Erase `X` and reopen the page. | The page reads `AYB`. Replaying signed saves in reverse must give the same result. Check every character ID, including both clocks of a deleted emoji. |
+| [A page the reader cannot edit](../device/revisions/src/ink/native/tests.rs) | Append a pen on a page containing old, unsupported erase records. Send an unchanged copy, then a different edit from a second writer. | Keep each signed original. An unchanged retry creates no save. Two incompatible revisions must remain recoverable without installing either over the other. |
 | [A character is split](../device/revisions/src/ink/native/tests/checkpoints.rs) | An older edit puts another run between the two UTF-16 units of a character. | Retain the exact source. Don't assign a replacement character a guessed identity. |
 | [A bound arrow changes layers](../e2e/editor-bindings.spec.ts) | Reopen with another layer selected, move one box and reopen again. | Both endpoints stay attached. The browser and the downloaded page agree about the order of overlapping strokes. |
 | [Free rotation](../device/revisions/rotation-flow.test.ts) | Compare one millisecond before the cutoff and the cutoff itself. Lose an acknowledgement and expire a return proof. | A new open invalidates the old survey. An offline draft survives reopening and a fresh profile sees one copy of the edit. |
 
 Two checks came from reviewing the tests themselves. A checkpoint taken **before** the photo marker can hide proof of the earlier PNG. The browser must fetch the signed originals before classifying that marker. Adding an author to a page can also give an old timestamp a different meaning. Comparing the old stroke bytes alone misses this change.
 
-The round trip tries two new pen authors. If the author sorts last, the installed page already has the right bytes and one reload is enough. If it sorts first, Weft renumbers the page's author slots. In that case there must be one more reload, and the resulting bytes must match the fresh browser export and the tablet index.
+The text generator keeps a list of characters independent of Weft. One prior test erased a character in a single run. It missed the case where a deletion splits a run that was itself inserted between two existing characters. Only the final piece keeps the right neighbor. Weft now checks the order of the whole sequence after a split, including erased characters. The test prints the seed and the length of the first failing prefix.
+
+The round trip tries two new pen authors. If the author sorts last, the installed page already has the right bytes and one reload is enough. If it sorts first, Weft renumbers the page's author slots. In that case there must be one more reload, and the resulting bytes must match the fresh browser export and the tablet index. Wait for that signal before stopping the process. Stopping as soon as the index changes would interrupt the very reload being measured.
 
 ## Run the checks
 
@@ -49,6 +53,7 @@ bunx playwright test e2e/browser-watch.spec.ts e2e/editor-bindings.spec.ts --wor
 [History batches](history-batches.md) explains the seed ranges, resume file, shrinking and optional comparison against a separate reader. The other tests use short default runs in CI. To repeat one flow, set `WEFT_FLOW_SEED`. Set `WEFT_FLOW_CASES` to run up to 512 consecutive cases. Label tests use `WEFT_BINDING_SEED` and `WEFT_BINDING_CASES`.
 
 ```sh
+WEFT_FLOW_SEED=0 bun test -t 'typed page keeps' packages/rm-format/test/text-edit.test.ts device/revisions/scene.test.ts
 WEFT_FLOW_SEED=8 bunx playwright test e2e/browser-watch.spec.ts --grep 'tab handoff seed' --workers=1
 WEFT_BINDING_SEED=320 bunx playwright test e2e/editor-bindings.spec.ts --grep 'binding history seed' --workers=1
 ```

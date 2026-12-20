@@ -1,4 +1,5 @@
 import { flowSeeds } from '../../scripts/flow-seeds'
+import { typedPageFlow } from '../../packages/rm-format/test/typed-page-flow'
 import { nativePage, widthPage } from '../../packages/rm-format/test/column-fixtures'
 import { beforeAll, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
@@ -61,6 +62,32 @@ test('signed replay and checkpoint resume preserve every byte of untouched table
         for (const { name, key, hash } of pages)
             expect(Bun.SHA256.hash(log.read(pin, key, objects)!, 'hex'), name).toBe(hash)
     }
+})
+
+for (const seed of flowSeeds(6)) test(`signed typed page keeps every character across edits and replay, seed ${seed}`, () => {
+    using vault = new Vault(uuidToBytesLE(owner), Vault.generate_key())
+    using log = new ClientLog(vault)
+    using blobs = new Blobs()
+    const history: string[] = []
+    typedPageFlow(seed, (before, after, step) => {
+        const batch = new EditSet()
+        batch.put(inkKey, before, after)
+        const writer = Bun.SHA256.hash(`typed/${seed}/${step}`, 'hex')
+        const reservation = { seed: writer, seq: 1, previous: [0, 0], now: step + 1, generation: 0, kind: 'edit' }
+        const outgoing = log.prepare(JSON.stringify(reservation), batch, '')
+        const save = outgoing.save()
+        using data = outgoing.blobs()
+        for (const id of data.ids()) blobs.add(id, data.take(id))
+        expect(log.receive(save, blobs)).toBeTrue()
+        history.push(save)
+        expect(log.pending()).toEqual([])
+        return log.read('', inkKey, blobs)!
+    })
+    using cold = new ClientLog(vault)
+    for (const save of history.reverse()) expect(cold.receive(save, blobs)).toBeTrue()
+    expect(cold.pending()).toEqual([])
+    expect(cold.state_hash()).toBe(log.state_hash())
+    expect(cold.read('', inkKey, blobs)).toEqual(log.read('', inkKey, blobs))
 })
 
 // Use the native log for the entire branch lifetime. The checkpoint and

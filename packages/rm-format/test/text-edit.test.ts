@@ -4,6 +4,8 @@
  * stable across run splits, and merge with tablet-authored edits.
  */
 import { describe, expect, test } from 'bun:test'
+import { flowSeeds } from '../../../scripts/flow-seeds'
+import { typedPageFlow } from './typed-page-flow'
 import {
     RmDocument,
     createRootText,
@@ -52,6 +54,22 @@ test('insert after a specific char lands mid-text and survives roundtrip', () =>
     // after 'A' (first id) insert 'X' -> AXB
     insertText(doc, first, 'X', { authorUuid: WEB })
     expect(textOf(roundtrip(doc))).toBe('AXB')
+})
+
+test('deleting the start of a mid-run insertion leaves the suffix between its neighbors', () => {
+    const doc = RmDocument.empty(WEB)
+    createRootText(doc)
+    const a = insertText(doc, null, 'AB', { authorUuid: WEB })
+    const x = insertText(doc, a, 'XY', { authorUuid: TABLET })
+    const copy = roundtrip(doc)
+    expect(textOf(copy)).toBe('AXYB')
+    deleteText(copy, [x])
+    expect(textOf(copy)).toBe('AYB')
+    const reopened = roundtrip(copy)
+    expect(textOf(reopened)).toBe('AYB')
+    expect(rootTextCharPositions(reopened.tree().rootText!).map(p => p.id)).toEqual([
+        a, x, crdtId(x.part1, x.part2 + 1), crdtId(a.part1, a.part2 + 1),
+    ])
 })
 
 function independentRuns() {
@@ -434,4 +452,8 @@ test('browser paragraph size changes preserve native indent and opaque propertie
     expect(roundtrip(changed).rootTextBlock!.text.styles.get(key)?.extra).toEqual(
         Uint8Array.of(...indent, ...nativeProperty, ...opaqueTail),
     )
+})
+
+for (const seed of flowSeeds(6)) test(`typed page keeps every character identity across reopens, seed ${seed}`, () => {
+    typedPageFlow(seed)
 })

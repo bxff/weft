@@ -105,13 +105,14 @@ for (const [order, authorUuid] of [
         // D-Bus delivers a sender's messages in order. The service name is
         // released on exit, after its last refresh. Drain through that signal
         // before checking for a spurious refresh or a duplicate on retry.
+        const refreshes = () => notices.split(/(?=^signal )/m).filter(m =>
+            m.includes('member=documentFinished') && m.includes(relative))
         const drain = async (boot: number) => {
             await stop(companion)
             await expect.poll(() => [...notices.matchAll(
                 /member=NameOwnerChanged\s+string "no\.remarkable\.sync"\s+string ":[^"]+"\s+string ""/g,
             )].length, { timeout }).toBe(boot)
-            return notices.split(/(?=^signal )/m).filter(m =>
-                m.includes('member=documentFinished') && m.includes(relative))
+            return refreshes()
         }
         const start = async () => {
             let log = ''
@@ -183,10 +184,14 @@ for (const [order, authorUuid] of [
         // encoding needs another install and reload on this tablet.
         await expect.poll(() => digest(readFileSync(file)), { timeout }).toEqual(digest(canonical))
         await expect.poll(() => readFileSync(tree), { timeout }).toEqual(index(canonical))
-        const matched = await drain(2)
         const normalized = !canonical.equals(edited)
         expect(normalized).toBe(order === 'first')
-        expect(matched).toHaveLength(normalized ? 2 : 1)
+        // The index is durable *before* the daemon emits its signal.
+        // Stopping at the index write would manufacture a crash here.
+        const reloads = normalized ? 2 : 1
+        await expect.poll(() => refreshes().length, { timeout }).toBe(reloads)
+        const matched = await drain(2)
+        expect(matched).toHaveLength(reloads)
         for (const signal of matched) expect(signal).toContain('"' + spot.id + '"')
     } finally {
         await stop(companion)
