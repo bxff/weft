@@ -61,6 +61,7 @@ impl Log {
             ..Default::default()
         };
         let mut history = BTreeMap::new();
+        let evidence = &self.photo_markers().evidence;
         let paper = self.paper_scope(None)?;
         for (name, path) in &self.paths {
             let mut rank = path.last_key_value().map(|(r, _)| r);
@@ -79,6 +80,7 @@ impl Log {
             // A later recognized sidecar cannot vouch for earlier
             // unknown values. Preserve each assignment as evidence.
             let reduce = !name.starts_with("native/")
+                && !evidence.contains(name)
                 && paper.for_key(name).is_none()
                 && !matches!(name.as_str(), "content" | "metadata" | "pdf" | "epub")
                 // Imported points identify individual writes and reverts.
@@ -230,6 +232,11 @@ impl Log {
         result.prefix = Some(snapshot.prefix);
         if result.state_hash()? != snapshot.hash {
             return Err(INVALID);
+        }
+        // Earlier summaries can retain the marker but lose the signed page
+        // that owned it. Request the original saves before classifying it.
+        if result.folded_photo_evidence() {
+            return Err(HISTORY);
         }
         *self = result;
         Ok(())

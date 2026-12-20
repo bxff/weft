@@ -628,6 +628,7 @@ impl Store {
             return Ok(()); // already current (a prior patch or xochitl's own save)
         }
         if !predecessors.iter().any(|old| stored == old.as_slice()) {
+            crate::timing::index_mismatch();
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 ".tree does not match this install's predecessor",

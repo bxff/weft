@@ -832,3 +832,148 @@ pub(crate) fn installed_tail(
     require(live_lines(merged.page())? == expected)?;
     Some(Tail { ids, saved, merged })
 }
+
+// The editor can keep a page of compact erasures while replay expands
+// them into singletons. A later save may grow the final erase before adding
+// pens. Prove both spellings of the old page and the exact new checkpoint.
+impl NativeCheckpoint {
+    pub(crate) fn coalesced_parent(&self, before: &[u8], after: &[u8]) -> Option<Self> {
+        let mut table = authors(before)?;
+        require(table == authors(after)? && table == authors(self.page())?)?;
+        let slots = Slots::new(&table, &table)?;
+        let old = Page::read(before, &slots)?;
+        let new = Page::read(after, &slots)?;
+        let signed = Page::read(self.page(), &slots)?;
+        for page in [&old, &new, &signed] {
+            require(
+                page.text.is_none()
+                    && page.images.is_empty()
+                    && page.unbound.is_empty()
+                    && !page.opaque_bytes()
+                    && page.extensions.is_empty()
+                    && page.layers == old.layers
+                    && page.trees == old.trees
+                    && page.format == old.format
+                    && page.info == old.info
+                    && page.opaque == old.opaque,
+            )?;
+            let spans = ranges(&page.items)?;
+            require(spans.len() == page.items.len())?;
+            page.distinct(spans)?;
+        }
+        let (&last, tail) = old.items.last()?;
+        let extended = new.items.get(&last)?;
+        require(
+            last.0 != 0
+                && tail.links.deleted == 1
+                && tail.links.right == END
+                && tail.parent != ROOT
+                && extended.links.deleted > 1
+                && extended.erase(extended.header) == *tail
+                && old.order.last() == Some(&Record::Item(last)),
+        )?;
+        // All original frames except the lengthened terminal tombstone
+        // must still be byte-for-byte present, including local PageInfo.
+        let mut rows = scene::rows(after);
+        require(
+            scene::rows(before)
+                .take(old.order.len() - 1)
+                .all(|row| Some(row) == rows.next()),
+        )?;
+        require(rows.all(|row| matches!(row[7], 5 | 8)))?;
+
+        // The signed page must consist of exactly the same memberships and
+        // deleted pen positions, including insertion links inside each run.
+        let mut count = 0;
+        for (&id, item) in &old.items {
+            if matches!(item.value, Value::Group(_)) {
+                require(signed.items.get(&id) == Some(item))?;
+                count += 1;
+                continue;
+            }
+            require(
+                item.header[3] == 5
+                    && item.value == Value::Empty
+                    && item.parent == tail.parent
+                    && id.0 == last.0
+                    && item.end() <= tail.end(),
+            )?;
+            let mut single = item.erase(item.header);
+            for clock in id.1..item.end() {
+                single.links.id = (id.0, clock);
+                require(signed.items.get(&single.links.id) == Some(&single))?;
+                count += 1;
+                single.links.left = single.links.id;
+            }
+        }
+        require(count == signed.items.len() && count > old.items.len())?;
+
+        // One contiguous clock run, including erased clocks. A deleted
+        // insertion between two erased positions does not move the pen tip.
+        let mut next = extended.end();
+        let mut left = (last.0, next - 1);
+        let mut pens = 0;
+        for (&id, item) in new.items.iter().skip(old.items.len()) {
+            require(id == (last.0, next) && item.parent == tail.parent)?;
+            next = item.end();
+            match item.value {
+                Value::Empty if item.links.right != END => {
+                    let (a, t) = item.links.left;
+                    require(
+                        item.links.deleted == 1
+                            && a == last.0
+                            && t >= tail.end()
+                            && item.links.right == (a, t + 1)
+                            && t + 1 <= left.1
+                            && new.items.get(&item.links.right)?.links.left == item.links.left
+                            && pens == 0,
+                    )?;
+                    continue;
+                }
+                Value::Empty => (),
+                Value::Line((mut data, _), stamp, None) if stamp == ROOT || stamp == id => {
+                    pen_payload(&mut data, item.header[2], false)?;
+                    pens += 1;
+                }
+                _ => return None,
+            }
+            require(item.links.left == left && item.links.right == END)?;
+            left = (id.0, next - 1);
+        }
+        require(pens > 0 && next - tail.end() <= 65536)?;
+        let author = *table.get(&last.0)?;
+        self.check_move_evidence(&(last.1..next).map(|t| (author, t)).collect())?;
+
+        // Compare hidden evidence as well as visible lines. The actual
+        // capture will submit only the delta against the physical parent.
+        let apply = |base| {
+            let edit = native_changes(Some(base), after)?;
+            require(!edit.initial)?;
+            native_apply(Some(self), &[edit])
+        };
+        let result = apply(before)?;
+        // A detached layer can still have a valid tree and pen records.
+        // The parent had no live lines, so all new pens must be visible.
+        let visible = live_lines(after)?;
+        require(
+            visible.len() == pens
+                && result == apply(self.page())?
+                && live_lines(result.page())? == visible
+                && live_line_origins(result.page())? == live_line_origins(after)?,
+        )?;
+        table.insert(0, SYSTEM);
+        let order = ordering(&new, &table, true)?
+            .into_iter()
+            .map(|(parent, row)| {
+                (
+                    parent,
+                    row.into_iter().map(|(s, t)| (uuid(table[&s]), t)).collect(),
+                )
+            })
+            .collect();
+        let mut failed = BTreeSet::new();
+        signed_order(result.page(), &order, &mut failed)?;
+        require(failed.is_empty())?;
+        Some(result)
+    }
+}

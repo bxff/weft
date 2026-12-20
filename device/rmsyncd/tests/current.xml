@@ -1,0 +1,18 @@
+<interface name="no.remarkable.sync.Synchronizer">
+    <method name="execute"><arg type="(asasasb)"/></method>
+    <method name="releaseEntryLock"><arg type="(ay)"/></method>
+    <method name="authTokenChanged"><arg type="(bay(is))"/></method>
+    <method name="networkAvailabilityChanged"><arg type="b"/></method>
+    <method name="setProtocolFlag"><arg type="u"/></method>
+    <method name="setAvailableDiskSpace"><arg type="x"/></method>
+    <method name="requestAbortAndCleanup"/>
+    <signal name="documentFinished"><arg type="(ay)"/><arg type="a(ay)"/><arg type="a(ay)"/></signal>
+    <signal name="syncStatusChanged"><arg type="(i)"/><arg type="s"/></signal>
+    <signal name="syncProgressChanged"><arg type="(iidiibi)"/></signal>
+    <signal name="documentProgress"><arg type="(ay)"/><arg type="d"/><arg type="(i)"/></signal>
+    <signal name="pathsDeleted"><arg type="a(ay)"/></signal>
+    <signal name="inactiveEntriesChanged"><arg type="a(ay)" name="entries"/></signal>
+    <signal name="entryFailed"><arg type="(ay)"/></signal>
+    <signal name="updateRequired"/>
+    <signal name="requestTokenRefresh"/>
+  </interface>

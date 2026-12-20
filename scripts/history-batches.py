@@ -128,7 +128,7 @@ def rust_cases(binary, test, first, count, run, **extra):
 
 def install(binary, first, count, run):
     output = rust_cases(binary, INSTALL, first, count, run, WEFT_REQUIRE_DBUS="1")
-    summary = f"checked {count} tablet installs, first seed {first}"
+    summary = f"checked {count} tablet installs and {count} worker exits, first seed {first}"
     require(output.count(summary) == 1, f"Missing installer summary: {summary}")
 
 
@@ -195,6 +195,7 @@ def resume(path, options):
             "next": str(first),
             "checked": 0,
             "installs": 0,
+            "exits": 0,
             "batches": 0,
             "pending": 0,
             "comparator": options.compare,
@@ -202,8 +203,9 @@ def resume(path, options):
     state = json.loads(path.read_text())
     first = int(state["first"])
     checked, pending = state["checked"], state["pending"]
-    # Earlier runs only exercised the codec. Never award them install coverage.
+    # Earlier runs covered the codec or a reconstructed install only.
     state.setdefault("installs", 0)
+    state.setdefault("exits", 0)
     require(
         state["version"] == 1
         and 0 <= first < LIMIT
@@ -211,7 +213,8 @@ def resume(path, options):
         and type(checked) is int
         and checked >= 0
         and type(state["installs"]) is int
-        and 0 <= state["installs"] <= checked
+        and type(state["exits"]) is int
+        and 0 <= state["exits"] <= state["installs"] <= checked
         and type(state["batches"]) is int
         and 0 <= state["batches"] <= checked
         and state["next"] == str((first + checked) % LIMIT)
@@ -282,6 +285,7 @@ def batches(options, lock):
             pending=0,
             checked=state["checked"] + count,
             installs=state["installs"] + count,
+            exits=state["exits"] + count,
             batches=state["batches"] + 1,
         )
         save(path, state)
@@ -297,6 +301,7 @@ def batches(options, lock):
                     "next": state["next"],
                     "checked": state["checked"],
                     "installs": state["installs"],
+                    "exits": state["exits"],
                 }
             ),
             flush=True,

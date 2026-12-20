@@ -5,6 +5,8 @@ use crate::dbus::tests::ReloadProbe;
 use sha2::{Digest, Sha256};
 use weft_revisions::{codec, ink, Kind};
 
+mod crash;
+
 const LIVE: &str = "01010101010101010101010101010101";
 const WRITER: &str = "02020202020202020202020202020202";
 const RECORDING: &[u8] = include_bytes!("../../../../../../fixtures/ferrari-poc-append-history.rm");
@@ -149,6 +151,11 @@ fn a_block_of_seeds_covers_every_interruption_and_input_combination() {
     for seed in 0..360 {
         let s = Schedule::generate(seed);
         assert!(seen.insert((s.stop as u8, s.depth, s.extra, s.rename)));
+    }
+    // Pair a 360-case v2 schedule with a 350-case worker schedule.
+    let mut paired = BTreeSet::new();
+    for seed in 0..12_600 {
+        assert!(paired.insert((seed % 360, crash::Crash::generate(seed))));
     }
 }
 
@@ -469,15 +476,19 @@ async fn interrupted_installs_converge() {
     for i in 0..count {
         let seed = first.wrapping_add(i);
         let case = Schedule::generate(seed);
-        let result = AssertUnwindSafe(exercise(&case, &mut probe))
-            .catch_unwind()
-            .await;
+        let crash = crash::Crash::generate(seed);
+        let result = AssertUnwindSafe(async {
+            exercise(&case, &mut probe).await?;
+            crash.run(&mut probe).await
+        })
+        .catch_unwind()
+        .await;
         if !matches!(result, Ok(Ok(()))) {
-            panic!("WEFT_HISTORY_SEED={seed} WEFT_HISTORY_CASES=1 {case:?} {result:?}");
+            panic!("WEFT_HISTORY_SEED={seed} WEFT_HISTORY_CASES=1 {case:?} {crash:?} {result:?}");
         }
     }
     if seed.is_some() || requested.is_some() {
-        eprintln!("checked {count} tablet installs, first seed {first}");
+        eprintln!("checked {count} tablet installs and {count} worker exits, first seed {first}");
     }
 }
 
@@ -494,4 +505,78 @@ async fn a_reencoded_parent_preserves_the_pending_receipt() -> io::Result<()> {
         &mut probe,
     )
     .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_reload_retries_the_installed_page_after_restart() -> io::Result<()> {
+    let Some(disconnected) = ReloadProbe::start().await else {
+        return Ok(());
+    };
+    let mut f = Fixture::new()?;
+    let native = f.state.store.xochitl_dir.clone();
+    let page = f.page();
+    let index = native.join(".tree");
+    let prior = fs::read(&page)?;
+    assert!(prior != f.projection);
+    fs::write(&index, tree(&prior))?;
+    let (ids, delivery) = {
+        let log = f.book.journal.lock().unwrap();
+        (
+            log.ids().cloned().collect::<Vec<_>>(),
+            log.delivery(&f.writer, false)?.unwrap(),
+        )
+    };
+
+    // Close the real connection. The first send happens only after the
+    // guarded page rename and index update, before the receipt is committed.
+    f.state.dbus = Some(disconnected.bus());
+    disconnected
+        .bus()
+        .connection()
+        .clone()
+        .close()
+        .await
+        .unwrap();
+    let err = f.step(&mut Worker::default()).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(err.to_string(), "Editor reload pending");
+    assert!(fs::read(&page)? == f.projection);
+    assert_eq!(fs::read(&index)?, tree(&f.projection));
+    let stamps = || -> io::Result<_> {
+        Ok([
+            FileStamp::from_metadata(&page.symlink_metadata()?).unwrap(),
+            FileStamp::from_metadata(&index.symlink_metadata()?).unwrap(),
+        ])
+    };
+    let installed = stamps()?;
+    drop(disconnected);
+
+    let mut connected = ReloadProbe::start().await.expect("restart private bus");
+    for retry in [true, false] {
+        // Rebuild the worker from disk. Neither the already installed page
+        // nor the repaired index should be rewritten just to send a signal.
+        drop(f.book.journal);
+        let log = Journal::open(&f._temp.path().join("history"), vault())?;
+        assert!(log.ids().eq(&ids));
+        assert!(log.delivery(&f.writer, true)?.as_ref() == retry.then_some(&delivery));
+        f.signal = relay::Signal::new(&log);
+        f.book.journal = Arc::new(Mutex::new(log));
+        f.book.stamps.clear();
+        f.state.store = Store::new(native.clone());
+        f.state.dbus = Some(connected.bus());
+        f.step(&mut Worker::default()).await?;
+        if retry {
+            connected.expect(DOC, &[&format!("{DOC}/{PAGE}.rm")]).await;
+        } else {
+            connected.silent().await;
+        }
+        assert!(stamps()? == installed);
+        assert!(fs::read(&page)? == f.projection);
+        assert_eq!(fs::read(&index)?, tree(&f.projection));
+        let log = f.book.journal.lock().unwrap();
+        assert!(log.ids().eq(&ids));
+        assert!(log.delivery(&f.writer, true)?.is_none());
+        assert!(log.fully_confirmed());
+    }
+    Ok(())
 }

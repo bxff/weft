@@ -7,6 +7,14 @@ use std::{
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn index_mismatch() {
+    if ENABLED.load(Relaxed) {
+        INDEX_MISMATCHES.fetch_add(1, Relaxed);
+    }
+}
+
+static INDEX_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn enable() {
     ENABLED.store(true, Relaxed);
 }
@@ -17,6 +25,7 @@ macro_rules! stages {
 
         pub(crate) fn report(health: &mut serde_json::Value) {
             if ENABLED.load(Relaxed) {
+                health["indexMismatches"] = INDEX_MISMATCHES.load(Relaxed).into();
                 health["syncTimings"] = serde_json::json!({
                     $($label: $name.snapshot()),+
                 });

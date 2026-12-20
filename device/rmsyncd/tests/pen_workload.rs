@@ -133,6 +133,10 @@ fn local_timing_probe_is_opt_in_and_only_reports_aggregates() -> io::Result<()> 
         let response = probe(addr)?;
         assert_eq!(response["daemon"], "rmsyncd");
         assert_eq!(response.get("syncTimings").is_some(), enabled);
+        assert_eq!(response.get("indexMismatches").is_some(), enabled);
+        if enabled {
+            assert_eq!(response["indexMismatches"], 0);
+        }
         if enabled {
             let timings = &response["syncTimings"];
             assert_eq!(timings.as_object().unwrap().len(), 6);

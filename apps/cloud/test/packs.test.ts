@@ -1,3 +1,4 @@
+import { flowSeeds } from "../../../scripts/flow-seeds";
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import type { SQL } from "bun";
@@ -938,3 +939,64 @@ test("result comparisons are private, bounded and scoped to an exact inventory",
   await sql`DELETE FROM accounts WHERE user_id='alice'`;
   expect(await sql`SELECT * FROM pack_agreements`).toHaveLength(1);
 });
+
+// The model only knows the individual saves it has seen. It never calls the
+// packer's range, byte offset, inventory or compaction implementations.
+for (const seed of flowSeeds(4)) {
+  test(`relay gaps, lost acknowledgements and quota rollback seed ${seed}`, async () => {
+    let state = seed;
+    const pick = (n: number) => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return Math.floor((state / 2 ** 32) * n);
+    };
+    const first = [1, 494, 997, 10_496][seed % 4]!;
+    const allSaves = [a, b].flatMap(key => Array.from({ length: 10 + pick(6) }, (_, i) =>
+      save(key, stream, first + i, 0, [], Buffer.alloc(1 + pick(512), i))));
+    const queue = allSaves.slice();
+    const accepted: Save[] = [];
+    const here = new Set<string>();
+    let cost = 0;
+    while (queue.length) {
+      const batch: Save[] = [];
+      const size = Math.min(2 + pick(5), queue.length);
+      while (batch.length < size) batch.push(queue.splice(pick(queue.length), 1)[0]!);
+      if (accepted.length) batch.push(accepted[pick(accepted.length)]!);
+      if (!accepted.length || pick(3) === 0) {
+        // Nothing in a partially duplicated append may escape a failed charge.
+        await sql`UPDATE accounts SET quota=bytes WHERE user_id='alice'`;
+        await append(batch, 507);
+        expect(await inventoryTag(sql, "alice", stream)).toBe(tag(stream, accepted));
+        expect((await read([a.writer, b.writer])).saves).toEqual(sorted(accepted));
+        await sql`UPDATE accounts SET quota=999999999 WHERE user_id='alice'`;
+      }
+      await append(batch);
+      accepted.push(...batch.slice(0, size));
+      for (const row of batch.slice(0, size)) if (pick(2)) here.add(row.commitment);
+      cost = await charge();
+      // The response was lost. A retry may use different grouping or order.
+      await append([...batch].reverse());
+      expect(await charge()).toBe(cost);
+      expect(await inventoryTag(sql, "alice", stream)).toBe(tag(stream, accepted));
+      // The missing counters can be on either side of ones we already hold.
+      const missing = sorted(accepted.filter(row => !here.has(row.commitment)));
+      const request = [a, b].flatMap(({ writer }) => {
+        const gaps = missing.filter(e => e.writer === writer).map(e => [e.seq, e.seq] as [number, number]);
+        return gaps.length ? [want(writer, ...gaps)] : [];
+      });
+      if (request.length) {
+        const reply = await json("read", { want: request });
+        expect(reply).toEqual({ saves: missing, more: false });
+        for (const row of reply.saves) here.add(row.commitment);
+      }
+      expect(here.size).toBe(accepted.length);
+    }
+    // A second account receives the same multiset in a single batch.
+    // Physical run boundaries and account histories must not affect the bill.
+    expect(await inventoryTag(sql, "bob", stream)).toBe(tag(stream, []));
+    await append(allSaves, 200, bob);
+    const [row] = await sql`SELECT bytes FROM accounts WHERE user_id='bob'`;
+    expect(Number(row.bytes)).toBe(cost);
+    expect((await read([a.writer, b.writer])).saves).toEqual(sorted(allSaves));
+    expect(await inventoryTag(sql, "bob", stream)).toBe(tag(stream, allSaves));
+  });
+}

@@ -7,6 +7,7 @@ use std::{
     io::Read,
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::PathBuf,
+    sync::Arc,
 };
 
 const STATE: &str = "journal.v3";
@@ -84,9 +85,20 @@ fn stamp(data: &File) -> io::Result<(u64, i64, i64)> {
     Ok((stat.len(), stat.ctime(), stat.ctime_nsec()))
 }
 
+// A concurrent spawn may hold a duplicate of the directory descriptor
+// until exec. Explicitly release ownership on the final journal or replay
+// handle, so a restart need not wait for that unrelated child.
+struct DirectoryLock(File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct Disk {
     root: PathBuf,
-    lock: File,
+    lock: Arc<DirectoryLock>,
     data: File,
     data_version: (u64, i64, i64),
     dirty: bool,
@@ -101,7 +113,8 @@ impl Disk {
         let root = dir.canonicalize()?;
         let lock = File::open(&root)?;
         lock.try_lock()?;
-        same_file(&lock, dir)?;
+        let lock = Arc::new(DirectoryLock(lock));
+        same_file(&lock.0, dir)?;
         let path = root.join(DATA);
         let data = match path.symlink_metadata() {
             Ok(m) if m.is_file() && m.nlink() == 1 => {
@@ -130,7 +143,7 @@ impl Disk {
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
-        same_file(&self.lock, &self.root)?;
+        same_file(&self.lock.0, &self.root)?;
         same_file(&self.data, &self.root.join(DATA))?;
         if self.data.metadata()?.nlink() != 1 || stamp(&self.data)? != self.data_version {
             return Err(invalid());
@@ -143,7 +156,7 @@ impl Disk {
     }
 
     pub(super) fn identity(&self) -> io::Result<(u64, u64)> {
-        identity(&self.lock)
+        identity(&self.lock.0)
     }
 
     fn write(&self, name: &str, bytes: &[u8], replace: bool) -> io::Result<()> {
@@ -160,7 +173,7 @@ impl Disk {
             tmp.persist_noclobber(dest)
         }
         .map_err(|e| e.error)?;
-        self.lock.sync_all()?;
+        self.lock.0.sync_all()?;
         self.check()
     }
 
@@ -211,7 +224,7 @@ impl Disk {
             .map_err(io::Error::other)?;
         let state = postcard::from_bytes(&plain).map_err(|_| invalid())?;
         let prefix = vault.generation(&bytes).map_err(io::Error::other)? + 1;
-        self.lock.sync_all()?;
+        self.lock.0.sync_all()?;
         Ok((Some(state), prefix))
     }
 
@@ -264,7 +277,7 @@ impl Disk {
     ) -> io::Result<impl FnOnce() -> io::Result<Log> + Send + 'static> {
         let disk = Self {
             root: self.root.clone(),
-            lock: self.lock.try_clone()?,
+            lock: self.lock.clone(),
             data: self.data.try_clone()?,
             data_version: self.data_version,
             dirty: false,
@@ -366,4 +379,22 @@ impl Disk {
             })
             .collect()
     }
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn only_the_last_journal_handle_releases_the_directory() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let disk = Disk::open(dir.path())?;
+    // Model the file description briefly inherited by a child before exec.
+    let inherited = disk.lock.0.try_clone()?;
+    let replay = disk.recheck(Vault::new(&[1; 16], &[2; 32]).unwrap(), Boundary::default())?;
+    drop(disk);
+    assert!(Disk::open(dir.path()).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock));
+    replay()?;
+    let next = Disk::open(dir.path())?;
+    drop(inherited);
+    assert!(Disk::open(dir.path()).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock));
+    drop(next);
+    Ok(())
 }

@@ -203,6 +203,7 @@ export interface NotebookPage {
     pendingText?(text: string, final?: boolean): Promise<void>
     hiddenShapes?(shapes: OverlayShape[]): void
     editingText?(active: boolean): void
+    pendingShapes?(pending: boolean): void
 }
 
 export interface DetachedPreview {
@@ -1745,6 +1746,9 @@ export class StudioController {
 
     private schedule(): void {
         if (this.debounce) clearTimeout(this.debounce)
+        // A previous save can still be visible during the debounce. Keep
+        // this separate from the journal status since an edit can be canceled.
+        if (this.pending.size) this.opts.notebook.pendingShapes?.(true)
         // A burst of edits shares a single journal revision.
         this.debounce = setTimeout(() => void this.flush().catch(() => {}), EDIT_DEBOUNCE_MS)
     }
@@ -1894,7 +1898,11 @@ export class StudioController {
         }
         const work = this.flushBatch(stageDraw)
         this.flushing = work
-        const clear = () => { if (this.flushing === work) this.flushing = null }
+        const clear = () => {
+            if (this.flushing !== work) return
+            this.flushing = null
+            if (!this.disposed && !this.pending.size) this.opts.notebook.pendingShapes?.(false)
+        }
         void work.then(() => {
             clear()
             this.rebuildSceneWhenIdle()

@@ -2,6 +2,7 @@ import { expect, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { flowSeeds } from '../scripts/flow-seeds'
 import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { itemRefKey } from '../packages/sync-engine/src/types'
@@ -446,3 +447,110 @@ for (let seed = firstSeed; seed < firstSeed + cases; seed++) {
         }
     })
 }
+
+for (const seed of flowSeeds(2)) test(`layered arrow stays bound after reopen, seed ${seed}`, async ({ page }) => {
+    const doc = RmDocument.parse(await readFile('fixtures/ferrari-bridge-real-page.rm'))
+    const authorUuid = 'faefc001-8322-4f36-8840-4d8015b7274a'
+    doc.setLayerVisible(doc.defaultLayerId()!, false, { authorUuid })
+    const parentId = doc.createLayer('Links', { authorUuid })
+    const top = seed % 2, target = (seed ^ (seed >>> 1)) & 1
+    const distance = 45 + (Math.imul(seed, 0x9e3779b1) >>> 0) % 45
+    const dx = target ? distance : -distance
+    for (const [i, color] of [PenColor.BLUE, PenColor.RED].entries()) doc.appendLine({
+        kind: 'line', color, tool: Pen.FINELINER_2, thicknessScale: 1, startingLength: 0,
+        timestamp: { part1: 0, part2: 0 }, moveId: null,
+        points: Array.from({ length: 21 }, (_, k) => ({
+            x: -110 + i * 220, y: 260 + k * 46, speed: 2, direction: 0, width: 40, pressure: 150,
+        })),
+    }, { authorUuid, parentId })
+    await createLibrary(page)
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Target.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
+    })
+    await openNotebook(page, 'Target')
+    const drag = async (x: number, y: number, dx: number, dy: number) => {
+        await page.mouse.move(x, y)
+        await page.mouse.down()
+        await page.mouse.move(x + dx, y + dy, { steps: 12 })
+        await page.mouse.up()
+    }
+    await page.keyboard.press('r')
+    await page.getByTestId('style.dash.solid').click()
+    await drag(320, 250, 120, 100)
+    await page.keyboard.press('r')
+    await drag(780, 250, 120, 100)
+    await page.keyboard.press('a')
+    await drag(380, 300, 460, 0)
+    const arrow = page.locator('.tl-shape[data-shape-type=arrow]')
+    await expect(arrow).toHaveCount(1)
+    const width = (await arrow.boundingBox())!.width
+    expect(width).toBeGreaterThan(300)
+
+    // Both native strokes cross the shaft. Bring one above the arrow.
+    const pens = await page.locator('.tl-shape[data-shape-type=draw]').evaluateAll(nodes =>
+        nodes.map(node => node.getBoundingClientRect()).map(r => r.x + r.width / 2).sort((a, b) => a - b))
+    expect(pens).toHaveLength(2)
+    await page.keyboard.press('Escape')
+    await page.keyboard.press('v')
+    await page.mouse.click(pens[top]!, 200)
+    await page.keyboard.press(']')
+    const lines = (file: RmDocument, index: number) => {
+        const tree = file.tree()
+        return [...tree.walk(tree.get(file.layers()[index]!.nodeId)!)].flatMap(([, mark]) =>
+            mark.kind === 'line' ? [{ points: mark.points, color: mark.color, tool: mark.tool }] : [])
+    }
+    const ink = lines(doc, 1)
+    const check = async (moved: boolean) => {
+        const file = await downloadPage(page)
+        const saved = RmDocument.parse(file)
+        expect(saved.layers().map(l => [l.label, l.visible])).toEqual([['Layer 1', moved], ['Links', true]])
+        expect(lines(saved, 0)).toEqual(lines(doc, 0))
+        // Two solid boxes, the shaft and its head must stay between the pens.
+        const marks = lines(saved, 1)
+        expect(marks).toHaveLength(6)
+        expect([marks[0], marks[5]]).toEqual([ink[1 - top], ink[top]])
+        expect(marks[3]!.points).toHaveLength(2)
+        expect(marks[4]!.points).toHaveLength(3)
+        // DOM insertion order can differ from the scene's paint order.
+        const stack = await page.locator('.tl-shape').evaluateAll(nodes => nodes
+            .sort((a, b) => Number(getComputedStyle(a).zIndex) - Number(getComputedStyle(b).zIndex))
+            .slice(-5).map(node => {
+                const type = node.getAttribute('data-shape-type')
+                const rect = node.getBoundingClientRect()
+                return [type, type === 'arrow' ? rect.width : rect.x + rect.width / 2]
+            }))
+        expect(stack).toEqual([
+            ['draw', expect.closeTo(pens[1 - top]!, 0)],
+            ['geo', expect.closeTo(380 + (moved && !target ? dx : 0), 0)],
+            ['geo', expect.closeTo(840 + (moved && target ? dx : 0), 0)],
+            ['arrow', expect.closeTo(width + (moved ? distance : 0), 0)],
+            ['draw', expect.closeTo(pens[top]!, 0)],
+        ])
+        return { hash: createHash('sha256').update(file).digest('hex'),
+            shaft: marks[3]!.points, boxes: marks.slice(1, 3) }
+    }
+    const reopen = async () => {
+        await button(page, 'Close').click()
+        await openNotebook(page, 'Target')
+        await expect(arrow).toHaveCount(1)
+    }
+    const first = await check(false)
+    await reopen()
+    expect(await check(false)).toEqual(first)
+    // Activating a different layer must not steal an existing shape or
+    // the arrow that gets redrawn when its target moves.
+    await page.getByTestId('layers-toggle').click()
+    await page.getByTestId('layer-row-Layer 1').click()
+    await drag(target ? 840 : 380, 251, dx, 0)
+    const moved = await check(true)
+    const scale = (first.shaft[1]!.x - first.shaft[0]!.x) / width
+    expect(moved.boxes[1 - target]).toEqual(first.boxes[1 - target])
+    // The shaft's second sample encodes speed from its new length.
+    for (const [i, point] of moved.shaft.entries()) {
+        expect(point.x).toBeCloseTo(first.shaft[i]!.x + (i === target ? dx * scale : 0), 0)
+        expect(point.y).toBe(first.shaft[i]!.y)
+    }
+    expect(moved.boxes[target]!.points[0]!.x).toBeCloseTo(first.boxes[target]!.points[0]!.x + dx * scale, 0)
+    await reopen()
+    expect(await check(true)).toEqual(moved)
+})

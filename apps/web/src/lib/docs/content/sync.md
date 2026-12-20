@@ -83,6 +83,8 @@ Devices replay the moves in the same order. In this example the tablet’s move 
 
 To check the result, devices compare encrypted fingerprints for the same saves, key generation and merge rules. One covers the reconstructed notebook, including erasures. Another covers the native page bytes. A different author table can change the bytes while leaving the drawing intact. Rendering fonts and colors needs a separate visual test.
 
+A save can reach the relay while the tablet still shows an older page. The companion checks which page the tablet’s `.tree` index describes before replacing any ink. If the index names a known earlier page, Weft can check for later pen strokes and keep them. If the index is unrelated, it leaves the page alone. After updating the files and index, it asks the tablet to reload the page over D-Bus. [Follow one edit through the tests](https://github.com/bxff/weft/blob/main/docs/sync-verification.md).
+
 ## How the relay packs saves
 
 Imagine browser save 5 had reached the relay late, too. Until it arrived, the relay had two runs, 1–4 and 6. With the gap filled, it can fit all six into one **pack**. Each save stays sealed.

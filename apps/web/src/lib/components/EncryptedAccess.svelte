@@ -285,7 +285,9 @@
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let header = $state.raw<ReturnType<typeof NotebookHeader>>()
     let status = $state('')
-    const message = $derived(status === 'saved' ? 'Saved in this browser.' : status === 'synced' ? 'Synced with Weft.' : status)
+    let pendingShapes = $state(false)
+    const message = $derived(pendingShapes && (status === 'saved' || status === 'synced') ? 'Saving…'
+        : status === 'saved' ? 'Saved in this browser.' : status === 'synced' ? 'Synced with Weft.' : status)
     let notice = $state<'saving' | { error: string }>()
     let pendingText = $state(false)
     let hiddenShapes = $state.raw<unknown[]>([])
@@ -806,6 +808,7 @@
                 } else notice = message
             },
             editingText: active => { if (canvas === view) typing = active },
+            pendingShapes: pending => { if (canvas === view) pendingShapes = pending },
             hiddenShapes: shapes => { if (canvas === view) hiddenShapes = shapes },
             pendingText: async (text, final) => {
                 if (final) {
@@ -836,7 +839,7 @@
             },
         }
         notice = undefined
-        pendingText = typing = false
+        pendingText = typing = pendingShapes = false
         canvas = view
         if (!retained) {
             recovered = []
