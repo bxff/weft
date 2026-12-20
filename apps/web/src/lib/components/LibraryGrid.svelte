@@ -6,11 +6,12 @@
     import LibraryDialog, { type Card } from './LibraryDialog.svelte'
 
     type Item = ReturnType<Library['list']>[number]
-    let { library, online, revision, folders, notebooks, docs, busy, readOnly, fileTarget, caption, syncLabel, visit, menu, move,
+    let { library, online, revision, opening, folders, notebooks, docs, busy, readOnly, fileTarget, caption, syncLabel, visit, menu, move,
         error = $bindable('') }: {
         library: Library
         online: boolean
         revision: number
+        opening: boolean
         folders: Item[]
         notebooks: Item[]
         docs: Card[]
@@ -25,7 +26,7 @@
         error: string
     } = $props()
 
-    const cover = previews(() => library, () => online, () => revision)
+    const cover = previews(() => library, () => online, () => revision, () => opening)
     let selected = $state.raw<string[]>([])
     let moving = $state.raw<Item[]>()
     let dragged = $state.raw<Item>()

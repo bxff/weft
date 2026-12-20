@@ -476,7 +476,13 @@ export class Library {
         const authorization = 'Bearer ' + await credential(token, lifetime)
         const response = await fetch(key.relay + '/api/encrypted/v3/' + key.library + '/status', {
             headers: { authorization }, signal: lifetime, credentials: 'omit', cache: 'no-store', redirect: 'error',
+        }).catch(error => {
+            if (error instanceof TypeError || lifetime.reason?.name === 'TimeoutError')
+                throw new RelayUnavailable('Tablet status unavailable')
+            throw error
         })
+        if (response.status === 408 || response.status === 429 || response.status >= 500)
+            throw new RelayUnavailable('Tablet status unavailable')
         if (!response.ok) throw Error('Tablet status unavailable')
         const reports = await response.json()
         lifetime.throwIfAborted()
@@ -2286,6 +2292,7 @@ export class Notebook {
             replayProgress:options.replayProgress,budget:preview ? access.budget : undefined }
         const stream=new Stream(key,connection)
         const book=new Notebook(key,stream,preview)
+        stream.preparingPdf=typeof access!=='string' && 'pdf' in access
         try {
             if(store instanceof IdbStorage && globalThis.navigator?.locks) {
                 book.release=await store.hold(book.prefix,book.signal)
@@ -2314,6 +2321,7 @@ export class Notebook {
                 }
             }
             if(holds(await store.get(window)).status[key.library]) throw new TabletRequired()
+            stream.preparingPdf=false
             if(stream.log.held()) throw Error('Missing notebook edits. Reconnect to finish syncing.')
             return book
         } catch(error) {book.close(); throw error}
@@ -2687,6 +2695,17 @@ export class Notebook {
         return [...new Set([...separate, ...stream.log.versions().filter(id=>
             stream.log.changed(id).some(k=>pending.has(k)))])]
     }
+    // Never change the History selection or the install guard for a
+    // compatibility warning. Distinguish it from two competing edits.
+    retainedPage(held: readonly string[]): string | undefined {
+        const log = this.active.log
+        if (held.length !== 1 || log.separate().length) return
+        const pending = log.pending()
+        const key = pending[0]
+        if (pending.length === 1 && key && log.changed(held[0]!).includes(key)
+            && log.retained_original(held[0]!, key)) return key.slice(0, -4)
+    }
+
     async syncEditor(live=this.library,signal?:AbortSignal){
         const held=await this.exchangeEditor(live,signal)
         const next=this.editorUpdate()

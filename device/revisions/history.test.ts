@@ -570,3 +570,77 @@ test('History groups one writer through 90 seconds and pins the next page across
         expect(book.pageVersions(updated.parent, p).map(row => row.id)).toEqual(updated.earlier!().versions)
     } finally { book.close() }
 })
+
+test('PDF replay hands the selected verified file to the first read once and checkpoints its references', async () => {
+    await using db = await testDatabase()
+    const previous = process.env.WEFT_PASSWORD
+    const clerk = process.env.CLERK_SECRET_KEY
+    const password = crypto.randomUUID()
+    process.env.WEFT_PASSWORD = password
+    delete process.env.CLERK_SECRET_KEY
+    const app = await startCloud({ db: db.url, port: 0, testLocal: true }).finally(() => {
+        if (previous === undefined) delete process.env.WEFT_PASSWORD
+        else process.env.WEFT_PASSWORD = previous
+        if (clerk !== undefined) process.env.CLERK_SECRET_KEY = clerk
+    })
+    const url = 'http://127.0.0.1:' + app.port
+    const profile = newNotebookKey(url)
+    const login = await fetch(url + '/api/login', { method: 'POST', body: JSON.stringify({ password }) })
+    const { token: key } = await login.json()
+    const disk = new MemoryStorage()
+    const open = () => Notebook.open(profile, async () => key, disk, undefined, { pdf: 'local' })
+    const owner = await Notebook.open(profile, async () => key, new MemoryStorage())
+    const source = new Uint8Array((4 << 20) + 2).fill(65)
+    source.set(encode('%PDF-1.7'))
+    try {
+        await owner.main.commit(new Map([['pdf', source]]))
+        const imported = await Notebook.open(profile, async () => key, disk, undefined, { pdf: 'online' })
+        try {
+            const stream = imported.main
+            const tip = stream.version()
+            const read = stream.cache.object.bind(stream.cache)
+            let visits = 0
+            stream.cache.object = id => { visits++; return read(id) }
+            expect(await stream.read(tip, 'pdf')).toEqual(source)
+            expect(visits).toBe(0)
+            expect(await stream.read(tip, 'pdf')).toEqual(source)
+            expect(visits).toBe(2)
+            await stream.checkpoint()
+            const checkpoints = await stream.cache.checkpoints()
+            expect(checkpoints).toHaveLength(1)
+            const manifest = (await stream.cache.checkpointObject(checkpoints[0]!))!
+            const refs = stream.log.checkpoint_objects(checkpoints[0]!, manifest)
+            expect(refs.some(id => stream.log.read_objects(tip, 'pdf').includes(id))).toBe(false)
+        } finally { imported.close() }
+        const resumed = await open()
+        try {
+            expect(resumed.main.log.reduced()).toBe(true)
+            expect(await resumed.main.read(resumed.main.version(), 'pdf')).toEqual(source)
+        } finally { resumed.close() }
+    } finally { owner.close(); await app.stop(); app.store.close() }
+}, 60_000)
+
+test('a PDF decoded during opening cannot substitute a different revision or survive a rejected save', async () => {
+    const profile = newNotebookKey('http://127.0.0.1:1')
+    const stream = new Stream(profile, { store: new MemoryStorage(), token: async () => { throw Error('offline') }, generation: 1 })
+    try {
+        const add = async (byte: number) => {
+            const contents = new Uint8Array(64 << 10).fill(byte)
+            const edit = await stream.edits(new Map([['pdf', contents]]))
+            const packet = stream.prepare(edit(), 'edit')
+            const receive = (objects: ReadonlyMap<string, Uint8Array>) =>
+                withBlobs(objects, b => stream.log.receive_for_pdf(JSON.stringify(packet.save), b))
+            expect(() => receive(new Map())).toThrow()
+            expect(stream.log.take_pdf(stream.version())).toBeUndefined()
+            expect(receive(packet.objects!)).toBe(true)
+            for (const [id, bytes] of packet.objects!) await stream.cache.cache(id, bytes)
+            return stream.version()
+        }
+        const first = await add(1)
+        expect(stream.log.take_pdf(first)?.[0]).toBe(1)
+        const second = await add(2)
+        expect(stream.log.take_pdf(first)).toBeUndefined()
+        expect((await stream.read(first, 'pdf'))?.[0]).toBe(1)
+        expect((await stream.read(second, 'pdf'))?.[0]).toBe(2)
+    } finally { stream.close() }
+})

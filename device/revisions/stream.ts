@@ -200,6 +200,7 @@ export class Stream {
     readonly relay: string
     private serial: Promise<unknown> = Promise.resolve()
     private checkpoints = 0
+    preparingPdf = false
     private sealedSinceCheckpoint = 0
     private lastCheck?: { tag: string; at: number }
     private inspected?: { tag: string; at: number }
@@ -333,6 +334,10 @@ export class Stream {
 
     async read(version: string, key: string): Promise<Uint8Array | undefined> {
         try {
+            if (key === 'pdf') {
+                const verified = this.log.take_pdf(version)
+                if (verified) return verified
+            }
             const refs = this.log.read_objects(version, key)
             if (!refs.length) return withBlobs(new Map(), b => this.log.read(version, key, b))
             const objects = await this.objects(refs)
@@ -356,8 +361,14 @@ export class Stream {
         const retry = network && this.unsaved.has(save.commitment)
         if (!this.log.eligible(raw) && !retry) return
         const objects = await this.objects(save.objects, given, network, signal, false, !!repair)
-        const fresh = this.replayStep(() => withBlobs(objects, blobs => this.log.receive(raw, blobs)))
-        if (fresh) this.sealedSinceCheckpoint += byteLength(save.header) + byteLength(save.body)
+        const fresh = this.replayStep(() => withBlobs(objects, blobs =>
+            this.preparingPdf && objects.size ? this.log.receive_for_pdf(raw, blobs) : this.log.receive(raw, blobs)))
+        if (fresh) {
+            this.sealedSinceCheckpoint += byteLength(save.header) + byteLength(save.body)
+            // A large PDF can have a very small signed manifest. The
+            // checkpoint records its references, never another full PDF.
+            for (const bytes of objects.values()) this.sealedSinceCheckpoint += bytes.byteLength
+        }
         if (network && (fresh || retry)) {
             this.unsaved.set(save.commitment, { writer: save.writer, seq: save.seq })
             await this.cache.receive([save], objects, { repair })

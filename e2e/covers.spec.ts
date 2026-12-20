@@ -101,8 +101,22 @@ test('a replaced PDF re-renders without a directory edit and a blank replacement
     const image = page.locator('.wf-library-cover img')
     await expect.poll(async () => (await pixels(image))?.red ?? 0).toBeGreaterThan(20_000)
     const wake = () => page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
-    await tablet('replace-paper')
-    await wake()
+    // A second refresh can cancel a PDF while its worker is starting.
+    // A pending worker must not hold the cover queue after cancellation.
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    let starts = 0
+    await page.route('**/pdf.worker*.mjs', async route => {
+        if (++starts === 1) await held
+        await route.continue().catch(() => {})
+    })
+    try {
+        await tablet('replace-paper')
+        await wake()
+        await expect.poll(() => starts).toBeGreaterThan(0)
+        await wake()
+        await expect.poll(() => starts).toBeGreaterThan(1)
+    } finally { release() }
     await expect.poll(async () => (await pixels(image))?.green ?? 0, { timeout: 15_000 }).toBeGreaterThan(20_000)
     expect((await pixels(image))?.red).toBe(0)
     await tablet('blank-paper')
@@ -153,7 +167,7 @@ test('large PDFs draw from a local import or normal open, never from a backgroun
     const selector = '.wf-library-cover img'
     await expect.poll(async () => (await pixels(page.locator(selector)))?.red ?? 0, { timeout: 90_000 }).toBeGreaterThan(20_000)
 
-    const cold = await browser.newPage({ baseURL, serviceWorkers: 'block' })
+    const cold = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
     try {
         const downloads: string[] = []
         const fallback = cold.waitForResponse(response => response.url().endsWith('/cover'))
@@ -168,10 +182,45 @@ test('large PDFs draw from a local import or normal open, never from a backgroun
         expect(response.status()).toBe(404)
         await expect(cold.locator(selector)).toBeHidden()
         expect(downloads).toEqual([])
+        // The PDF worker should start while encrypted data is still in flight.
+        let release!: () => void
+        const held = new Promise<void>(resolve => { release = resolve })
+        let workers = 0, closed = 0
+        cold.on('worker', worker => {
+            if (!worker.url().includes('pdf.worker')) return
+            workers++
+            worker.on('close', () => { closed++ })
+        })
+        await cold.route('**/objects/**', async route => {
+            await held
+            await route.continue().catch(() => {})
+        })
+        try {
+            await button(cold, 'Large').click()
+            await expect.poll(() => downloads.length).toBeGreaterThan(0)
+            await expect.poll(() => workers).toBe(1)
+            await expect(canvas(cold)).toBeHidden()
+            await button(cold, 'Cancel').click()
+            await expect.poll(() => closed).toBe(1)
+        } finally { release() }
+        downloads.length = 0
+        // While the PDF worker loads, the downloaded document can become
+        // available to the cover queue. It must not start a second render.
+        let scripts = 0
+        await cold.route('**/pdf.worker*.mjs', async route => {
+            scripts++
+            await new Promise(resolve => setTimeout(resolve, 1_000))
+            await route.continue().catch(() => {})
+        })
         await button(cold, 'Large').click()
         await expect(canvas(cold)).toBeVisible({ timeout: 25_000 })
+        expect(workers).toBe(2)
+        expect(scripts).toBe(1)
+        await cold.unroute('**/pdf.worker*.mjs')
+        expect(new Set(downloads).size).toBe(downloads.length)
         await expect(cold.locator('.wf-editor-opening').first()).toBeHidden({ timeout: 25_000 })
         await button(cold, 'Close').click()
+        await expect.poll(() => closed).toBeGreaterThanOrEqual(2)
         await expect.poll(async () => (await pixels(cold.locator(selector)))?.red ?? 0, { timeout: 60_000 }).toBeGreaterThan(20_000)
         expect(downloads.length).toBeGreaterThan(0)
         // Simulate the browser's confirmed-file prune in this disposable

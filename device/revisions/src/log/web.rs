@@ -103,7 +103,7 @@ impl EncryptedCheckpoint {
 }
 
 #[wasm_bindgen]
-pub struct ClientLog(Log);
+pub struct ClientLog(Log, Option<(wire::Chunks, Vec<u8>)>);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,13 +135,13 @@ struct ReadHeader {
 impl ClientLog {
     #[wasm_bindgen(constructor)]
     pub fn new(vault: &Vault) -> Self {
-        Self(Log::new(vault.clone()))
+        Self(Log::new(vault.clone()), None)
     }
     pub fn scope(&self) -> String {
         self.0.scope()
     }
     pub fn copy(&self) -> Self {
-        Self(self.0.clone())
+        Self(self.0.clone(), None)
     }
     pub fn rotate(&self, next: &Vault, catalogue_parent: Option<String>) -> R<Self> {
         let prev = &self.0.vault;
@@ -155,7 +155,7 @@ impl ClientLog {
         }
         let mut updated = self.0.clone();
         updated.vault = next.clone();
-        Ok(Self(updated))
+        Ok(Self(updated, None))
     }
     pub fn count(&self) -> usize {
         self.0.timeline.len()
@@ -378,6 +378,9 @@ impl ClientLog {
     pub fn separate_page(&self, id: &str, page: &str) -> R<bool> {
         self.0.separate_page(id, page)
     }
+    pub fn retained_original(&self, id: &str, key: &str) -> bool {
+        self.0.retained_original(id, key)
+    }
     pub fn pending(&self) -> Vec<String> {
         self.0.pending()
     }
@@ -424,6 +427,29 @@ impl ClientLog {
     }
     pub fn receive(&mut self, save: &str, objects: &Blobs) -> R<bool> {
         self.0.receive(&parse(save)?, &objects.0)
+    }
+    pub fn receive_for_pdf(&mut self, save: &str, objects: &Blobs) -> R<bool> {
+        let save: Save = parse(save)?;
+        check_size(&objects.0, save.objects.iter())?;
+        let mut pdf = None;
+        let fresh = self
+            .0
+            .receive_opening(&save, |id| objects.read(id), Some(&mut pdf))?;
+        if fresh && pdf.is_some() {
+            self.1 = pdf;
+        }
+        Ok(fresh)
+    }
+    pub fn take_pdf(&mut self, v: &str) -> R<Option<Vec<u8>>> {
+        let Some((chunks, bytes)) = self.1.take() else {
+            return Ok(None);
+        };
+        // Replay order need not match the version the editor selected.
+        let have = self.0.selected(v)?;
+        Ok(match self.0.view("pdf", have.as_deref())? {
+            delta::Cached::File(delta::File::External(current)) if current == chunks => Some(bytes),
+            _ => None,
+        })
     }
     pub fn header(&self, encoded: &str) -> R<String> {
         let h: ReadHeader = parse(encoded)?;
