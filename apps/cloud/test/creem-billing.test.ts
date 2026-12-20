@@ -73,7 +73,7 @@ async function fixture(flags: NodeJS.ProcessEnv = {}) {
   };
   const tx: Data = {
     id: "tran_fixture", subscription: "sub_fixture", customer: "cust_fixture", mode: "test",
-    currency: "USD", amount: 399, type: "invoice", status: "paid", period_start: from, period_end: end,
+    currency: "USD", amount: 599, type: "invoice", status: "paid", period_start: from, period_end: end,
   };
   const faults = { transactionDown: false, wrongPrice: false, lostCheckout: false, providerDown: false, outbound: false, duringCreate: undefined as (() => void) | undefined };
   const fakeProvider: CreemProvider = async (path, body) => {
@@ -82,7 +82,7 @@ async function fixture(flags: NodeJS.ProcessEnv = {}) {
     if (/^products\/prod_(monthly|annual)$/.test(path)) {
       const id = path.split("/")[1];
       const monthly = id === "prod_monthly";
-      return { id, mode: "test", status: "active", currency: "USD", price: faults.wrongPrice ? 1 : monthly ? 399 : 3999,
+      return { id, mode: "test", status: "active", currency: "USD", price: faults.wrongPrice ? 1 : monthly ? 599 : 5999,
         billing_type: "recurring", billing_period: monthly ? "every-month" : "every-year" };
     }
     if (path === "checkouts") {
@@ -132,7 +132,7 @@ async function fixture(flags: NodeJS.ProcessEnv = {}) {
     checkout.subscription = sub.id;
     sub.metadata = { referenceId: checkout.request_id };
     sub.product = checkout.product;
-    tx.amount = checkout.product === "prod_annual" ? 3999 : 399;
+    tx.amount = checkout.product === "prod_annual" ? 5999 : 599;
     return { id, request_id: checkout.request_id };
   }
   return { request, event, complete, sub, tx, subscriptions, invoices, calls, faults, checkouts, requests, end, fakeProvider,
@@ -397,10 +397,10 @@ test("a bundled annual purchase on a monthly checkout uses the final product and
       f.checkouts.get("ch_fixture_1")!.product = "prod_annual";
       const completed = f.complete();
       const notify = () => first === "checkout" ? f.event("checkout.completed", completed) : f.event("subscription.paid", f.sub);
-      f.tx.amount = 399;
+      f.tx.amount = 599;
       expect((await notify()).status).toBe(503);
       expect((await f.usage()).limit).toBe(free);
-      f.tx.amount = 3999;
+      f.tx.amount = 5999;
       f.sub.product = "prod_monthly";
       expect((await notify()).status).toBe(503);
       f.sub.product = "prod_annual";
@@ -422,7 +422,7 @@ test("a signed checkout needs an authoritative invoice for the matching product 
     const completed = f.complete();
     const invoice = { ...f.tx };
     for (const mismatch of [
-      { type: "payment" }, { currency: "EUR" }, { amount: 3999 }, { subscription: "sub_other" },
+      { type: "payment" }, { currency: "EUR" }, { amount: 5999 }, { subscription: "sub_other" },
       { customer: "cust_other" }, { mode: "prod" }, { amount_paid: 0 },
     ]) {
       Object.assign(f.tx, invoice, mismatch);

@@ -78,7 +78,7 @@ On [Free](/docs/library#free-sync), files you haven’t opened for 50 days can s
 
 ### Is Weft free? What’s Weft+?
 
-You start on Free. Weft+ adds storage and removes the 50-day limit for US$3.99 a month or US$39.99 a year. Choose **Upgrade to Weft+** in [Settings](/settings#weft-plus).
+You start on Free. Weft+ adds storage and removes the 50-day limit for US$5.99 a month or US$59.99 a year. Choose **Upgrade to Weft+** in [Settings](/settings#weft-plus).
 
 <a id="can-i-use-my-own-server"></a>
 

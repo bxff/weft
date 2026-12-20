@@ -134,8 +134,8 @@
                         <fieldset disabled={busy}>
                             <legend>Weft+ keeps your whole library in sync{plan.plusLimit ? ', up to ' + capacity : ''}.</legend>
                             <div class="my-3 flex flex-wrap gap-x-6 gap-y-3">
-                                <label><input type="radio" bind:group={period} value="month" /> US$3.99 a month</label>
-                                <label><input type="radio" bind:group={period} value="annual" /> US$39.99 a year</label>
+                                <label><input type="radio" bind:group={period} value="month" /> US$5.99 a month</label>
+                                <label><input type="radio" bind:group={period} value="annual" /> US$59.99 a year</label>
                             </div>
                             {#if plan.pendingPeriod}
                                 <p>Close any other checkout tabs before paying. Earlier links may still work.</p>

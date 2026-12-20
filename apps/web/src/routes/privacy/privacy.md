@@ -3,7 +3,7 @@ title: Privacy Notice
 description: How hosted Weft handles sign-in, synced notebooks, and privacy requests.
 ---
 
-Last revised 15 December 2026.
+Last revised 20 December 2026.
 
 ## Who runs Weft and what this notice covers
 
@@ -11,25 +11,38 @@ I’m Musaab Khan. I operate hosted Weft at weft.page. This notice covers the we
 
 For privacy questions or requests, email me at [musaab.khan@protonmail.com](mailto:musaab.khan@protonmail.com). You do not need a Weft account.
 
+## Who can read your notes
+
+Your tablet and browser encrypt your private library before it leaves the device. Weft stores the encrypted files and edits. Once you’ve set up your own library password, I can’t read your private notes or reset that password for you.
+
+A [sharing link](/docs/editing#branches-and-links) gives anyone who has it access to the shared copy, without a password. The link includes a separate key that opens that copy in the recipient’s browser. It doesn’t unlock your library or your private history.
+
+- A new view link shows the version you chose. Older live links keep updating until you revoke them.
+- An edit link lets people work on a branch and see later changes to that branch. You choose what to merge into Main.
+
+Both kinds of link can include original PDFs, images and their embedded metadata. Revoking a link stops future access through Weft. It can’t recall copies someone saved.
+
 ## Information we use
 
 - **Earlier beta registrations.** Before the beta opened, Clerk collected the email address you provided if you asked to hear about joining. The purpose was to manage invitations and contact people about their requests. If you want to ask about that information or have it removed, email me.
 
 - **Account and sign-in information.** Clerk handles sign-in, including Google sign-in. The relay uses your Clerk account ID to associate your synced notebooks with your account. When you’re signed in, Weft displays your primary email address, or your username or account ID if no primary email address is available.
 
-- **Your synced library.** This version of the browser and tablet software encrypts notebook names, folders, handwriting, text, images, cover thumbnails, source files and edit history before uploading them. The relay stores encrypted revisions. It sees your account and device identifiers, when you sync, upload sizes and which revisions follow one another. It can group saves from the same writer.
+- **Your synced library.** End-to-end encryption covers notebook names, folders, handwriting, text, images, cover previews, source files and edit history. The relay sees account and device identifiers, transfer times, sizes and ranges of saves from each writer. It uses that information to send missing edits and measure storage.
 
-- **Moving an existing account to encrypted sync.** Earlier versions stored readable notebooks. To move them, Weft encrypts the old library and holds a temporary key for your account. After a fresh sign-in, your browser downloads that key over HTTPS, checks the library and creates new keys. Weft retires the temporary key when you finish setup. Until then, Weft can read the imported notes. Earlier copies and backups can also contain readable notes until they’re retired.
+- **Shared copies.** The relay keeps a hash of the link’s access token, the permissions, the link status and how much data guests have added. Revoking a link disables it. The encrypted copy and the link record stay on the relay.
+
+- **Earlier accounts.** The first version of Weft stored readable notebooks. For a library awaiting its first encrypted sign-in, Weft holds a temporary key and can still read those imported notes. Your browser downloads the key over HTTPS and sets up your own keys. Weft retires the temporary key when setup finishes. Older backups may still contain readable notes.
 
 - **Free sync.** For accounts using the [50-day window](/docs/library#free-sync), the relay records which encrypted items belong to a library, when you last opened them, requests to sync them and which tablet confirmed a copy. It uses these records to decide what to keep available in the browser.
 
-- **Tablet progress.** The relay keeps the latest encrypted progress report from each tablet in memory. It can see when the tablet last reported. Your browser decrypts the file counts.
+- **Tablet progress.** The relay stores the latest encrypted status report for each tablet and the time it arrived. Your browser decrypts the file counts.
 
 - **Subscriptions.** If you choose Weft+, Weft sends Creem a product ID, a random checkout reference and your account email to fill in a new checkout. For returning customers, Weft sends the Creem customer ID instead of the email. Weft records these references, subscription and payment IDs, plan dates and payment status to manage your storage. Weft saves the checkout link so you can resume payment. It removes the link once it confirms the checkout is complete or expired. Weft sends no notebook data or library keys to Creem.
 
 - **Library access.** Your browser uses your Weft password to open an encrypted copy of your library key. The relay stores that copy, a random salt, browser identifiers and the sign-in methods you’ve set up. If you save a passkey, it stores the public credential ID. The relay never receives your Weft password, recovery code, link code or passkey secret. Anyone with a copy of the encrypted key can try to guess your password. Use a long, unique password.
 
-- **API keys.** The [SDK](/docs/api) reads your key on your computer. It sends the authorization token to Weft and keeps the decryption key local. Revoking a key blocks future requests. It can’t erase copies an app already downloaded.
+- **API keys.** The relay stores the names of your tablets and API keys, when you added them and when you last used them. The [SDK](/docs/api) reads your key on your computer. It sends the authorization token to Weft and keeps the decryption key local. Revoking a key blocks future requests. It can’t erase copies an app already downloaded.
 
 - **Tablet files.** The tablet profile contains the library key and a device token. The relay receives the token during sync. If you use the profile for recovery, your browser reads the key locally and leaves the tablet token unused. Your tablet keeps readable notebook files. If you choose [paired sync](/docs/paired-sync), reMarkable’s service gets a separate readable copy and can sync your whole account.
 
@@ -63,13 +76,15 @@ Nürnberg is the location of the primary notebook relay. Service administration,
 
 ## Browser storage
 
-Weft and its sign-in provider use browser storage to keep you signed in and support offline editing. Your browser keeps recent encrypted files and their last viewing times for offline use. Signing out removes offline access. Encrypted files, pending edits and a browser key can remain on the device. The key lets this browser reopen your library after sign-in. **Settings → Forget this browser** removes that key. Sync edits before clearing site data. Clearing site data leaves downloaded keys and exports on your computer.
+Weft and its sign-in provider use browser storage to keep you signed in and support offline editing. Your browser keeps recent encrypted files and their last viewing times for offline use. It caches encrypted page previews separately. Signing out removes offline access. Encrypted files, pending edits and a browser key can remain on the device. The key lets this browser reopen your library after sign-in. **Settings → Forget this browser** removes that key. Sync edits before clearing site data. Clearing site data leaves downloaded keys and exports on your computer.
 
 ## How long information stays
 
 Disconnecting a tablet leaves the encrypted library on the relay. The beta does not automatically delete inactive accounts. On Free sync, a previously synced item marked **Not syncing** can still have an encrypted copy in the recovery archive. It remains part of your account export.
 
-When you import a large file, the relay holds encrypted pieces until it receives the complete upload. Unfinished uploads expire after 15 minutes of inactivity.
+When you import a large file, the relay holds encrypted pieces until it receives the complete upload. Unused pieces expire after 24 hours.
+
+Weft backs up the database incrementally and encrypts the backup files. The main backup stays with the hosting provider. I also keep an encrypted copy on independently managed storage. Updates to that copy are paused, so it may lack recent changes.
 
 Deleting your account removes the hosted library. Copies may remain in backups until those backups rotate. Backups made before the switch to encrypted sync may contain readable notes. Deleting hosted data leaves files on your tablet and in your browser.
 

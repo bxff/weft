@@ -94,8 +94,8 @@
                         </article>
                         <article class="plan plus">
                             <h3>Weft+</h3>
-                            <p class="price">US$3.99 <span>/ month</span></p>
-                            <p class="plan-note">or US$39.99 per year</p>
+                            <p class="price">US$5.99 <span>/ month</span></p>
+                            <p class="plan-note">or US$59.99 per year</p>
                             <p>Keep your whole library in sync with more storage and no 50-day limit.</p>
                             {#if checkout}<a class="wf-cta" href="/settings#weft-plus">Upgrade to Weft+</a>{/if}
                         </article>
