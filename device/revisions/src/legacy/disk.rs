@@ -235,6 +235,44 @@ pub(crate) fn converted_writer(vault: &Vault, writer: &str) -> String {
     log::writer(&derive(vault, "writer", &branch))
 }
 
+// The v2 pending receipt and both files are authenticated by the original
+// journal. A similarly named page from a different install is not evidence.
+pub(crate) fn installed_before_upgrade(
+    journal: &Journal,
+    writer: &str,
+    d: &crate::Delivery,
+    key: &str,
+    observed: &[u8],
+) -> io::Result<Vec<u8>> {
+    let (importer, installs) = archive(journal)?.ok_or_else(invalid)?;
+    let pending = installs
+        .into_iter()
+        .find(|i| {
+            i.writer == writer
+                && i.provenance == Provenance::Editor
+                && i.installed == d.parent
+                && journal.attached(writer) == Some(i.first.as_str())
+        })
+        .and_then(|i| i.pending)
+        .ok_or_else(invalid)?;
+    if pending.committed
+        || pending.parent != d.parent
+        || pending.source != d.source
+        || pending.keys != d.keys
+        || importer
+            .read(&d.parent, key)
+            .map_err(io::Error::other)?
+            .as_deref()
+            != Some(observed)
+    {
+        return Err(invalid());
+    }
+    importer
+        .read(&d.source, key)
+        .map_err(io::Error::other)?
+        .ok_or_else(invalid)
+}
+
 pub(crate) fn recover(
     journal: &Journal,
     expected: &BTreeMap<String, String>,

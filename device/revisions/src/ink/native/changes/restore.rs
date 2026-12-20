@@ -2080,7 +2080,7 @@ pub(crate) fn covered_tail(
 #[cfg(unix)]
 mod physical;
 #[cfg(unix)]
-pub(crate) use physical::{covered_append, rebind_physical};
+pub(crate) use physical::{covered_append, installed_tail, rebind_physical};
 
 fn rebind<'a>(
     bytes: &'a [u8],

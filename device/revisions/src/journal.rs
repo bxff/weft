@@ -23,7 +23,7 @@ pub(crate) mod storage;
 #[cfg(feature = "relay")]
 pub use capture::SiblingCapture;
 pub use capture::{source_files, Provenance, MAX_SOURCE_BYTES};
-pub use delivery::Delivery;
+pub use delivery::{Delivery, OriginalInk};
 use storage::{Boundary, Disk, Slot};
 
 fn invalid() -> io::Error {

@@ -700,3 +700,135 @@ pub(crate) fn covered_append(
     require(failed.is_empty())?;
     Some((ink.to_vec(), expected.page().to_vec()))
 }
+
+pub(crate) struct Tail {
+    pub ids: BTreeSet<Portable>,
+    pub saved: NativeCheckpoint,
+    pub merged: NativeCheckpoint,
+}
+
+// An interrupted v2 install can be followed by more writing before the
+// upgrade. The first save may update PageInfo counters, use the native
+// default timestamp, and coalesce *new* erased pens into runs. No existing
+// record, origin, extension or author declaration may change.
+pub(crate) fn installed_tail(
+    before: &[u8],
+    after: &[u8],
+    signed: &NativeCheckpoint,
+    current: &NativeCheckpoint,
+    parents: [&[u8]; 2],
+) -> Option<Tail> {
+    let mut table = authors(before)?;
+    require(table == authors(after)?)?;
+    let slots = Slots::new(&table, &table)?;
+    let old = Page::read(before, &slots)?;
+    let new = Page::read(after, &slots)?;
+    // xochitl can consolidate or reorder the author dictionary.
+    require(old.extensions == new.extensions && old.opaque == new.opaque)?;
+    let body = |b| scene::rows(b).filter(|r| r[7] != 9);
+    let mut rows = body(after);
+    for row in body(before) {
+        let saved = rows.next()?;
+        require(row == saved || (row[7] == 10 && saved[7] == 10 && old.format == new.format))?;
+    }
+    let mut count = 0;
+    for row in rows {
+        require(row[7] == 5)?;
+        count += 1;
+    }
+    let start = old.items.len();
+    require(count > 0 && new.items.len() == start + count)?;
+    let (&first, initial) = new.items.get_index(start)?;
+    let author = uuid(*table.get(&first.0)?);
+    require(first.0 != 0 && author != SYSTEM && initial.parent != ROOT)?;
+    let mut left = initial.links.left;
+    require(left.1 < first.1 && old.items.get(&left)?.parent == initial.parent)?;
+    let mut ids = BTreeSet::new();
+    let mut pens = BTreeSet::new();
+    let mut next = first;
+    for (&id, item) in new.items.iter().skip(start) {
+        require(
+            id == next
+                && item.parent == initial.parent
+                && item.links.left == left
+                && item.links.right == END,
+        )?;
+        match item.value {
+            Value::Empty if item.links.deleted > 0 => (),
+            Value::Line((mut payload, _), stamp, None) if stamp == (0, 1) || stamp == id => {
+                pen_payload(&mut payload, item.header[2], false)?;
+                pens.insert((author, id.1));
+            }
+            _ => return None,
+        }
+        next.1 = item.end();
+        // Keep range expansion bounded even for a single large erase.
+        require(next.1 > id.1 && next.1 - first.1 <= 65536)?;
+        ids.extend((id.1..next.1).map(|t| (author, t)));
+        left = (id.0, next.1 - 1);
+    }
+    require(!pens.is_empty())?;
+    let names = ids.iter().copied().collect::<Vec<_>>();
+    let wire = names
+        .iter()
+        .map(|&(name, clock)| (uuid(name), clock))
+        .collect();
+    for view in [signed, current] {
+        view.check_move_evidence(&wire)?;
+        unused_aliases(view.page(), &names)?;
+    }
+    for parent in parents {
+        unused_aliases(parent, &names)?;
+    }
+    let change = native_changes(Some(before), after)?;
+    require(!change.initial)?;
+    let mut frames = change.records.bytes.strip_prefix(HEADER)?;
+    let mut added = 0;
+    while !frames.is_empty() {
+        match read_block(&mut frames)?.header[3] {
+            0 | 9 => (),
+            5 => added += 1,
+            _ => return None,
+        }
+    }
+    require(added == count)?;
+    // Replaying the actual sparse edit and the converted spelling must
+    // agree, including hidden erasures. Only capture the sparse one.
+    let normalized = native_changes(Some(signed.page()), after)?;
+    require(!normalized.initial)?;
+    let apply = |base| {
+        let result = native_apply(Some(base), std::slice::from_ref(&change))?;
+        require(native_apply(Some(base), std::slice::from_ref(&normalized))? == result)?;
+        Some(result)
+    };
+    let saved = apply(signed)?;
+    let merged = apply(current)?;
+    table.insert(0, SYSTEM);
+    for (source, materialized, page) in [(before, signed.page(), old), (after, saved.page(), new)] {
+        require(
+            live_lines(source)? == live_lines(materialized)?
+                && live_line_origins(source)? == live_line_origins(materialized)?,
+        )?;
+        let order = ordering(&page, &table, true)?
+            .into_iter()
+            .map(|(parent, row)| {
+                (
+                    parent,
+                    row.into_iter()
+                        .map(|(slot, t)| (uuid(table[&slot]), t))
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut failed = BTreeSet::new();
+        signed_order(materialized, &order, &mut failed)?;
+        require(failed.is_empty())?;
+    }
+    let mut expected = live_lines(current.page())?;
+    let visible = live_lines(after)?;
+    for pen in pens {
+        require(expected.insert(pen, *visible.get(&pen)?).is_none())?;
+    }
+    require(live_lines(merged.page())? == expected)?;
+    Some(Tail { ids, saved, merged })
+}

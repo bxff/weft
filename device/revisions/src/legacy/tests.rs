@@ -1282,6 +1282,126 @@ fn v3_rotations_require_proven_cuts_and_recover_under_the_current_key() -> Resul
     Ok(())
 }
 
+#[cfg(all(unix, feature = "relay"))]
+#[test]
+fn interrupted_v2_install_keeps_the_physical_predecessor_across_restart() -> std::io::Result<()> {
+    use crate::Journal;
+    use std::{fs, io};
+
+    let tmp = tempfile::tempdir()?;
+    let key = "10000000-1111-4111-8111-111111111111/ink";
+    // Three consecutive pen boundaries from an actual tablet recording.
+    // The last stroke has the native default timestamp.
+    let raw = include_bytes!("../../../../fixtures/ferrari-poc-append-history.rm");
+    let (before, installed, after) = (&raw[..2450], &raw[..3437], &raw[..3878]);
+    let seal = |bytes: Vec<u8>| vault().seal(Kind::Revision, &bytes).unwrap();
+    let save = |i: usize, bytes| -> io::Result<String> {
+        let sealed = seal(bytes);
+        let id = Vault::id(&sealed);
+        fs::write(tmp.path().join(format!("{i:016x}.{id}")), sealed)?;
+        Ok(id)
+    };
+    let base = save(0, packet((LIVE, ROOT, 0, ""), [(key, None, before)]))?;
+    let parent = save(1, packet((WRITER, &base, 5, ""), None))?;
+    let source = save(
+        2,
+        packet((LIVE, &base, 0, ""), [(key, Some(before), installed)]),
+    )?;
+    let adoption = seal(packet((WRITER, &parent, 4, &source), None));
+    let pending = tmp.path().join(".pending-delivery");
+    fs::write(&pending, &adoption)?;
+
+    let mut j = Journal::open(tmp.path(), vault())?;
+    let d = j.delivery(WRITER, true)?.unwrap();
+    assert_eq!(d.parent, parent);
+    assert_eq!(d.source, source);
+    assert!(j.original_ink(&d, key, after).is_err());
+    j.migrated()?;
+    j.confirm(&j.inventory())?;
+    assert_eq!(
+        j.continued_ink(&d, key, after).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    let signed = j.read(&source, key)?.unwrap();
+    assert_ne!(signed.as_slice(), installed);
+    // A cached v3 delivery alone cannot attest which v2 file was installed.
+    fs::remove_file(&pending)?;
+    assert!(j.original_ink(&d, key, after).is_err());
+    fs::write(&pending, &adoption)?;
+    // Confirmation can advance between probing the file and committing the install.
+    let stale = j.original_ink(&d, key, after)?;
+    let mut edit = Batch::default();
+    edit.put("api/peer".into(), None, Some(b"peer".to_vec()))
+        .unwrap();
+    let peer = j
+        .log()
+        .prepare(
+            log::WriteContext::new(&[11; 32], 1, (0, 0), 1, 0),
+            "edit",
+            edit,
+        )
+        .unwrap();
+    j.receive(&peer.save, &peer.objects)?;
+    j.confirm(&j.inventory())?;
+    assert!(j.fully_confirmed());
+    assert_eq!(
+        j.finish_install(&d, Some(stale), || panic!("cleaned up a stale proof"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let count = j.ids().len();
+    assert_eq!(count, 4);
+    let proof = j.original_ink(&d, key, after)?;
+    assert_eq!(
+        proof.predecessor_hashes(),
+        [before, installed].map(|bytes| hex::encode(Sha256::digest(bytes)))
+    );
+    let interrupted = j.finish_install(&d, Some(proof), || {
+        Err(io::Error::from(io::ErrorKind::Interrupted))
+    });
+    assert_eq!(interrupted.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    drop(j);
+
+    let mut j = Journal::open(tmp.path(), vault())?;
+    let committed = j.delivery(WRITER, true)?.unwrap();
+    assert!(committed.committed);
+    assert!(j.original_ink(&committed, key, after).is_err());
+    assert_eq!(
+        j.read(&j.head(WRITER).unwrap(), key)?.as_deref(),
+        Some(installed)
+    );
+    let capture =
+        |j: &mut Journal| j.capture(WRITER, [Ok((key.into(), after.to_vec()))], || Ok(()));
+    assert!(capture(&mut j).is_err());
+    j.finish_delivery(&committed, || Ok(()))?;
+    assert_eq!(j.ids().len(), count);
+    capture(&mut j)?;
+    drop(j);
+
+    let mut j = Journal::open(tmp.path(), vault())?;
+    assert!(j.delivery(WRITER, true)?.is_none());
+    capture(&mut j)?;
+    assert_eq!(j.ids().len(), count + 1);
+    assert!(j.pending_keys().is_empty());
+    assert!(j.verify_entry("", "api/peer", b"peer")?);
+    assert_eq!(j.read(&source, key)?, Some(signed));
+    assert_eq!(
+        j.read(&j.head(WRITER).unwrap(), key)?.as_deref(),
+        Some(after)
+    );
+    let latest = j.ids().last().unwrap();
+    let scope = j.log().scope();
+    assert!(j.live_range(&scope, &source, latest));
+    assert!(!j.live_range(&scope, &peer.save.commitment, latest));
+    for pin in [latest.as_str(), ""] {
+        let page = j.read(pin, key)?.unwrap();
+        assert!(ink::live_lines(&page).unwrap() == ink::live_lines(after).unwrap());
+    }
+    assert_eq!(fs::read(pending)?, adoption);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn installed_v2_restore_tracks_an_offline_physical_erase_across_restart() -> std::io::Result<()> {

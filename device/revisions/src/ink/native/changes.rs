@@ -22,7 +22,7 @@ pub(crate) use restore::{
     recorded_restore, selected_snapshot,
 };
 #[cfg(unix)]
-pub(crate) use restore::{covered_append, rebind_physical};
+pub(crate) use restore::{covered_append, installed_tail, rebind_physical};
 mod materialize;
 pub(super) use materialize::sequence_item;
 
@@ -204,6 +204,10 @@ impl NativeCheckpoint {
             .flat_map(|(&a, &b)| [a, b])
             .map(|(name, clock)| (uuid(name), clock))
             .collect::<HashSet<_>>();
+        self.check_move_evidence(&ids)
+    }
+
+    fn check_move_evidence(&self, ids: &HashSet<Id>) -> Option<()> {
         let e = &self.view.evidence;
         require(
             !self.selected_conversion()
