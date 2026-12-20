@@ -6,11 +6,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
+import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import type { OverlayDocument } from '../../packages/sync-engine/src/types'
 import { auditOverlay } from '../../packages/sync-engine/test/audit-overlay'
 import { shapeEdit } from '../../apps/cli/src/shapes'
-import { Library, MemoryStorage } from './client'
+import { Library, MemoryStorage, Notebook } from './client'
 import { openLibraryWithDeadline } from '../../apps/web/src/lib/open-deadline'
 import { checkpoint, convert, sendConverted } from './convert'
 import { json, Stream } from './stream'
@@ -343,6 +344,113 @@ test('the companion retains offline undo and distinct peer edits across a lost r
         expect(marks(book.read(first + '/ink'))).toEqual([20])
         expect(marks(book.read(second + '/ink'))).toEqual([30])
         expect((await book.pull()).length).toBe(5)
+    }), 60_000)
+
+test('a browser batch stays one save across a lost reply, tablet echo and restart', () =>
+    trial(async ({ tablet, peer, sync, intercept, cloud }) => {
+        const witness = peer(), page = crypto.randomUUID(), other = crypto.randomUUID()
+        const document = tablet.document([[page, blank(page)], [other, blank(other)]])
+        const path = join(tablet.live, document, page + '.rm')
+        tablet.start({ encrypted: [{ ...witness.key, document }], sync })
+        await tablet.until('initial tablet save', async () => (await witness.pull()).length === 1)
+        await tablet.stop()
+        const initial = witness.log.versions()[0]!
+        const browser = await Notebook.open({ ...witness.key, relay: sync.relay },
+            async () => witness.api, new MemoryStorage(), undefined, 'online')
+        try {
+            const saved: string[] = []
+            const session = new OfflineSession(await browser.editorPage(page), () => {}, id => saved.push(id))
+            // A single editor flush can project over a thousand native pens.
+            const edits = Array.from({ length: 96 }, (_, i) => {
+                const text = i % 2 === 0 ? 'BATCH' : 'ECHO'
+                const op = shapeEdit({ type: 'create_shape', kind: 'text', layer: 'Layer 1',
+                    x: 50 + (i % 8) * 150, y: 50 + Math.floor(i / 8) * 100, text, font: 'sans' }, undefined, { points: 10000 })
+                if (op.type !== 'upsert-shape') throw Error('Expected a projected label')
+                return op
+            })
+            const strokes = edits.flatMap(op => op.parts.flatMap(part => part.strokes)).length
+            expect(strokes).toBeGreaterThan(1000)
+            await session.apply(edits)
+            const revision = session.localRevision
+            expect(browser.main.log.changed(revision)).toEqual([page + '/ink', page + '/overlay'])
+            expect(marks(session.document.serialize())).toHaveLength(strokes)
+            expect(auditOverlay(session.document, session.currentOverlay)).toEqual([])
+            await session.apply(edits)
+            await session.savePending()
+            await session.disposeAndDrainLocalWrites()
+            expect(saved).toEqual([revision])
+            expect(await browser.pending()).toEqual([revision])
+
+            let appends = 0
+            intercept(async req => {
+                const res = await cloud.fetch(req)
+                if (req.url.endsWith('/append') && res.ok && ++appends === 1) return new Response(null, { status: 502 })
+                return res
+            })
+            await expect(browser.syncEditor()).rejects.toMatchObject({ status: 502 })
+            expect(await browser.pending()).toEqual([revision])
+            expect(await witness.pull()).toEqual([initial, revision])
+            await browser.syncEditor()
+            await browser.syncEditor()
+            expect(appends).toBe(1)
+            expect(await browser.pending()).toEqual([])
+            expect(browser.trace().map(row => row.revision)).toEqual([initial, revision])
+            expect(browser.pageVersions(browser.editorTip(), page)).toHaveLength(2)
+
+            intercept(async req => cloud.fetch(req))
+            const drawn = bytes(witness.read(page + '/ink', revision))
+            tablet.start()
+            await tablet.until('browser batch installed', () => readFileSync(path).equals(drawn))
+            await tablet.stop()
+            // Observe the unchanged projection and a JSON formatting change
+            // alongside a real tablet edit, which must be the only new delta.
+            writeFileSync(path, drawn)
+            for (const suffix of ['.content', '.metadata']) {
+                const file = join(tablet.live, document + suffix)
+                writeFileSync(file, JSON.stringify(JSON.parse(readFileSync(file, 'utf8')), null, 2))
+            }
+            let added = blank(other)
+            for (const x of [10, 20, 30]) added = pen(added, x, other).ink
+            writeFileSync(join(tablet.live, document, other + '.rm'), added)
+            tablet.start()
+            await tablet.until('tablet strokes committed', async () => {
+                await witness.pull()
+                return marks(witness.read(other + '/ink')).length === 3
+            })
+            await tablet.stop()
+            const versions = await witness.pull()
+            expect(versions).toHaveLength(3)
+            expect(witness.log.changed(versions[2]!)).toEqual([other + '/ink'])
+            expect(bytes(witness.read(page + '/ink'))).toEqual(drawn)
+            expect(bytes(witness.read(page + '/overlay'))).toEqual(bytes(witness.read(page + '/overlay', revision)))
+            expect(marks(witness.read(other + '/ink'))).toEqual([10, 20, 30])
+            await browser.syncEditor()
+            const nav = await browser.navigation(browser.editorTip())
+            await nav.remember(other)
+            await nav.camera(other).save({ x: 0, y: 0, z: 2 })
+            const reopened = await browser.navigation(browser.editorTip())
+            expect(reopened.index).toBe(1)
+            expect(reopened.camera(other).initial?.z).toBe(2)
+            expect(await browser.pending()).toEqual([])
+            expect(browser.pageVersions(browser.editorTip(), page)).toHaveLength(2)
+
+            // Separate draw commits each add a single signed version.
+            const draws = new OfflineSession(await browser.editorPage(page), () => {})
+            for (const x of [20, 40]) {
+                const op = shapeEdit({ type: 'create_shape', kind: 'draw', layer: 'Layer 1',
+                    x, y: 400, points: [[0, 0], [4, 6], [8, 0]] }, undefined, { points: 10000 })
+                await draws.apply([op])
+            }
+            await draws.disposeAndDrainLocalWrites()
+            const pending = await browser.pending()
+            expect(pending).toHaveLength(2)
+            await browser.syncEditor()
+            const fresh = peer(witness.key)
+            expect(await fresh.pull()).toEqual([...versions, ...pending])
+            expect(marks(fresh.read(page + '/ink', pending[0]!))).toHaveLength(strokes + 1)
+            expect(marks(fresh.read(page + '/ink', pending[1]!))).toHaveLength(strokes + 2)
+            expect(marks(fresh.read(other + '/ink'))).toEqual([10, 20, 30])
+        } finally { browser.close() }
     }), 60_000)
 
 test('the companion preserves signed RM bytes through a native label erase and explicit reattachment', () =>

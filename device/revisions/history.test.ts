@@ -391,6 +391,20 @@ test('a checkpoint can split a two-page save after another device retires only t
                 expect((await offline.navigation(version)).pages).toEqual([q])
                 expect(await offline.text(version,q)).toBe('second')
                 expect((await offline.editorHistory(q)).removed).toEqual([{revision:id,page:p,number:1}])
+                if (store !== disk) {
+                    // Simulate a checkpoint that needs the older import markers.
+                    // The complete signed versions remain browsable without a token.
+                    const log = offline.main.log
+                    const previous = log.history_needs_originals
+                    log.history_needs_originals = () => true
+                    try {
+                        const cached = await offline.editorHistory(q, [], undefined, 'local')
+                        expect(cached.removed).toEqual([{revision:id,page:p,number:1}])
+                        expect(cached.versions.length).toBeGreaterThan(0)
+                        expect(log.reduced()).toBe(true)
+                        await expect(offline.editorHistory(q)).rejects.toThrow('offline')
+                    } finally { log.history_needs_originals = previous }
+                }
             } finally { offline.close() }
             const fresh = await open(store)
             try {

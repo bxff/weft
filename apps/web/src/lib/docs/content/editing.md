@@ -55,6 +55,8 @@ For a page someone deleted while you were offline, open **History** on another p
 
 **Undo** and **Redo** apply to your edits on the open page. Reconnect before opening **History** so it can sync your offline edits. A save may contain several strokes.
 
+Older versions of Weft sometimes saved the strokes in one drawing as hundreds of separate entries. On pages with over 1,000 of these imported edits, **History** groups consecutive strokes saved together. The original records stay in your encrypted export.
+
 Preview a version, then choose **Back** or **Restore**. Restoring brings back the page and its images. You need a matching page background and a browser with Web Locks.
 
 Suppose you added one line in each of three saves, A, B and C. Restoring A creates a fourth save, D, with just the first line. B and C stay in History, so you can still bring back the other lines.

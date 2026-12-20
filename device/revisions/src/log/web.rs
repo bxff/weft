@@ -297,8 +297,24 @@ impl ClientLog {
     pub fn until(&mut self, id: &str) -> R<String> {
         self.0.until(id)
     }
-    pub fn page_history(&mut self, page: &str, version: &str, before: &str) -> R<String> {
-        json(&self.0.page_history(page, version, before)?)
+    pub fn history_needs_originals(&self, page: &str, version: &str) -> R<bool> {
+        self.0.history_needs_originals(page, version)
+    }
+    pub fn prior_page_version(&mut self, page: &str, version: &str, source: &str) -> R<bool> {
+        self.0.prior_page_version(page, version, source)
+    }
+    pub fn page_history(
+        &mut self,
+        page: &str,
+        version: &str,
+        before: &str,
+        grouped: Option<bool>,
+    ) -> R<String> {
+        json(
+            &self
+                .0
+                .page_entries(page, version, before, grouped.unwrap_or(true))?,
+        )
     }
     pub fn versions(&self) -> Vec<String> {
         self.0.versions()
@@ -454,6 +470,9 @@ impl ClientLog {
         self.0
             .reseal(&key, generation, &s, &objects.0)
             .map(Outgoing)
+    }
+    pub fn can_checkpoint(&self) -> bool {
+        self.0.can_checkpoint()
     }
     pub fn checkpoint(&self, seed: &str, generation: u32) -> R<EncryptedCheckpoint> {
         let (info, blobs) = self.0.checkpoint(&wire::raw(seed)?, generation)?;

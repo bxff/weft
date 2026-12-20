@@ -41,8 +41,18 @@ fn signature(scope: &str, who: &str, generation: u32, data: &[u8]) -> String {
 }
 
 impl Log {
+    // A page restarted by an archive append needs its original receipt
+    // even after removal. Use the index to skip idle work before copying
+    // the log. The encoder still checks every assignment below.
+    pub(crate) fn can_checkpoint(&self) -> bool {
+        self.restarts.is_empty()
+            && self.waiting.is_empty()
+            && self.fork.is_none()
+            && !self.timeline.is_empty()
+    }
+
     pub fn checkpoint(&self, seed: &[u8; 32], generation: u32) -> R<(Checkpoint, Objects)> {
-        if !self.waiting.is_empty() || self.fork.is_some() || self.timeline.is_empty() {
+        if !self.can_checkpoint() {
             return Err(HISTORY);
         }
         let scope = self.scope();
@@ -71,6 +81,9 @@ impl Log {
             let reduce = !name.starts_with("native/")
                 && paper.for_key(name).is_none()
                 && !matches!(name.as_str(), "content" | "metadata" | "pdf" | "epub")
+                // Imported points identify individual writes and reverts.
+                // Only renew a reduced prefix if it has no new assignments.
+                && (name != timeline::POINT || self.base(name).is_some() && path.is_empty())
                 && !(paper::page_key(name)
                     && (self.paths.contains_key("pdf") || self.paths.contains_key("epub")))
                 && (path.len() != 1 || !name.ends_with("/ink"))

@@ -766,6 +766,7 @@ fn archive_append_requires_the_signed_import_and_its_page_lifetime() -> R<()> {
     )?;
     main.receive(&second.save, &second.objects)?;
     let prior_pin = &second.save.commitment;
+    assert!(main.can_checkpoint());
     let (summary, objects) = main.checkpoint(&[7; 32], 0)?;
     let mut reduced = Log::new(main.vault().clone());
     reduced.resume(&summary.id, &objects)?;
@@ -801,6 +802,7 @@ fn archive_append_requires_the_signed_import_and_its_page_lifetime() -> R<()> {
     let prior_log = main.clone();
     let previous = main.have();
     reduced.receive(&signed.save, &signed.objects)?;
+    assert!(!reduced.can_checkpoint());
     assert_eq!(reduced.read("", INK, |_| Err(MISSING)), Err(HISTORY));
     assert!(reduced.paper_scope(None)?.expand.contains(INK));
     assert_eq!(reduced.keys(""), Err(HISTORY));
@@ -817,6 +819,7 @@ fn archive_append_requires_the_signed_import_and_its_page_lifetime() -> R<()> {
     assert!(main.same_lifetime(INK, &main.have()));
     assert_eq!(main.read(&pin, INK, |_| Err(MISSING))?, Some(old.clone()));
     assert_eq!(main.read("", INK, |_| Err(MISSING)), Err(UNREADABLE));
+    assert!(!main.can_checkpoint());
     assert_eq!(main.checkpoint(&[2; 32], 0).err(), Some(HISTORY));
     let page = INK.strip_suffix("/ink").unwrap();
     let other = "20000000-1111-4111-8111-111111111111";
@@ -919,6 +922,7 @@ fn archive_append_requires_the_signed_import_and_its_page_lifetime() -> R<()> {
             remove,
         )?;
         log.receive(&end.save, &end.objects)?;
+        assert!(!log.can_checkpoint());
         assert!(log.separate_page(pin, page)?);
         for (file, _) in &files[..2] {
             assert!(log.read("", file, |_| Err(MISSING))?.is_none());

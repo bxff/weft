@@ -26,6 +26,9 @@ impl Progress {
     }
 
     fn due(&self, j: &Journal) -> bool {
+        if !j.log().can_checkpoint() {
+            return false;
+        }
         let new = j.ids().len().saturating_sub(self.count);
         new >= INTERVAL
             || new > 0 && self.pending_bytes + j.edit_bytes(self.inspected, &[]) >= EDIT_BYTES

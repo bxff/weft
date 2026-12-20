@@ -45,8 +45,8 @@ type PageTimeline = {
     earlier: (() => PageTimeline) | undefined
 }
 
-function timeline(stream: Stream, page: string, parent: string, prior: PageSave[] = [], before = ''): PageTimeline {
-    const batch: HistoryBatch = JSON.parse(stream.log.page_history(page, parent, before))
+function timeline(stream: Stream, page: string, parent: string, grouped: boolean, prior: PageSave[] = [], before = ''): PageTimeline {
+    const batch: HistoryBatch = JSON.parse(stream.log.page_history(page, parent, before, grouped))
     const saves = prior.concat(batch.saves)
     const versions = saves.map(row => row.version)
     // Include changes to other pages and the latest reading position in
@@ -68,7 +68,7 @@ function timeline(stream: Stream, page: string, parent: string, prior: PageSave[
     const cursor = batch.before
     return {
         versions, sources: saves.map(row => row.restored ?? undefined), groups,
-        earlier: cursor ? () => timeline(stream, page, parent, saves, cursor) : undefined,
+        earlier: cursor ? () => timeline(stream, page, parent, grouped, saves, cursor) : undefined,
     }
 }
 type Upload = {stream: string; tag: string | null; save: Save}
@@ -1847,7 +1847,7 @@ export class Library {
                 this.#guard(link.source)
                 const source = await this.#open(link.source, { preview: mode })
                 try {
-                    const history = await source.book.editorHistory(link.page, [], link.pin)
+                    const history = await source.book.editorHistory(link.page, [], link.pin, mode)
                     this.#guard(document)
                     this.#guard(link.source)
                     return { book: source.book, document: link.source, page: link.page, history }
@@ -2859,12 +2859,24 @@ export class Notebook {
             ['ink','overlay'].every(k=>s.fingerprint(a,page+'/'+k)===s.fingerprint(b,page+'/'+k))
     }
 
-    async editorHistory(page:string,held:readonly string[]=[],frozen?:string){
+    async editorHistory(page:string,held:readonly string[]=[],frozen?:string,mode:Access = 'online'){
         const stream=this.active
         if(frozen && !this.preview) throw Error('Only previews may read a frozen history')
         const parent=frozen ? stream.log.remember(frozen) : stream.version()
         const pages=new Set(await this.pages(parent))
         if(!pages.has(page)) throw Error('Page is no longer in this notebook')
+        // Older checkpoints may lack the per-operation write records.
+        // Keep their ungrouped dates available while offline.
+        let grouped = true
+        if (stream.log.history_needs_originals(page, parent)) {
+            try { await stream.originals(undefined, mode !== 'local') }
+            catch (cause) {
+                if (!(cause instanceof RelayUnavailable)) throw cause
+                // Keep paging this listing in the same order if a later
+                // sync fills the cache while the panel is still open.
+                grouped = false
+            }
+        }
         const {source:paper,template}=await this.pageInfo(parent,page)
         const removed:{revision:string;page:string;number:number}[]=[]
         const pendingKeys = new Set(held.length ? stream.log.pending() : [])
@@ -2883,7 +2895,7 @@ export class Notebook {
             })
         }
         if(stream!==this.active || !frozen && stream.version()!==parent) throw Error('Page changed')
-        return {parent,...timeline(stream,page,parent),separate,removed,pending:!frozen && (await this.pending()).length>0,template,
+        return {parent,...timeline(stream,page,parent,grouped),separate,removed,pending:!frozen && (await this.pending()).length>0,template,
             matchesPaper:(other?:PageSource)=>samePaper(paper,other),
             matchesCurrent:(id:string)=>this.pageMatches(parent,id,page)}
     }
@@ -2927,7 +2939,7 @@ export class Notebook {
             if (mode === 'exact') {
                 await this.pull()
                 this.exactParent(parent)
-                if (source === parent || !this.pageVersions(parent, page).some(v => v.id === source))
+                if (!s.log.prior_page_version(page, parent, source))
                     throw new PageTextError(409, 'Choose a prior version from page_history')
             }
             await s.originals()

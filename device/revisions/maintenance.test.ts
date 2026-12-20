@@ -128,11 +128,29 @@ test('a failed upload cancels its other workers before the trailing pass', async
     } finally { s.close() }
 })
 
+test('a history that needs original saves still checks each peer selection without checkpoint work', async () => {
+    const s = scheduler()
+    let repairs = 0
+    try {
+        Object.assign(s.stream.log, { held: () => false, can_checkpoint: () => false, count: () => 256 })
+        Object.assign(s.stream, {
+            unsaved: new Map(), checkpoints: 0, checkpoint: Stream.prototype.checkpoint,
+            async unchanged() { repairs++; return false },
+        })
+        for (const tag of ['a', 'b']) {
+            s.queue(tag)
+            await s.tick()
+        }
+        expect(s.checks).toEqual(['a', 'b'])
+        expect(repairs).toBe(0)
+    } finally { s.close() }
+})
+
 test('a selection changed during the local repair check is never sealed', async () => {
     const last = { tag: 'a' }
     const stream: Stream = Object.assign(Object.create(Stream.prototype), {
         connection: {}, signal: new AbortController().signal, last, unsaved: new Map(), checkpoints: 0,
-        state: { held: () => false, count: () => 256, tag: () => last.tag },
+        state: { held: () => false, can_checkpoint: () => true, count: () => 256, tag: () => last.tag },
         async unchanged() { last.tag = 'b'; return true },
     })
     await stream.checkpoint()
