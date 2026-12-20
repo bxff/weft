@@ -145,6 +145,26 @@ for (const width of [320, 790, 791, 1440]) {
     })
 }
 
+for (const { width, javaScriptEnabled, paths } of [
+    { width: 320, javaScriptEnabled: false, paths: ['/docs', '/privacy', '/terms'] },
+    { width: 1440, javaScriptEnabled: true, paths: ['/', '/docs', '/privacy'] },
+]) {
+    test(`the X logo links to Weft at ${width}px`, async ({ browser, baseURL }) => {
+        const page = await browser.newPage({ baseURL, javaScriptEnabled, viewport: { width, height: 800 },
+            colorScheme: javaScriptEnabled ? 'dark' : 'light' })
+        try {
+            for (const path of paths) {
+                await page.goto(path)
+                const footer = page.locator('footer.wf-bottombar')
+                const link = footer.getByRole('link', { name: 'Weft on X' })
+                await expect(link).toHaveAttribute('href', 'https://x.com/weftpage')
+                await expect(link.locator('svg[aria-hidden=true]')).toBeVisible()
+                expect(await footer.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
+            }
+        } finally { await page.close() }
+    })
+}
+
 test('Settings replaces Access in the site header on small screens', async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 800 })
     for (const path of ['/', '/install', '/docs', '/privacy', '/terms', '/login']) {
