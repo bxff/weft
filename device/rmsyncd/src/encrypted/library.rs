@@ -146,9 +146,13 @@ struct Openings<T> {
     jobs: BTreeMap<String, Option<Opening<T>>>,
 }
 
+enum Replay<T> {
+    Ready(T),
+    Running(tokio::task::JoinHandle<(tokio::sync::OwnedSemaphorePermit, T)>),
+}
+
 struct Opening<T> {
-    book: Book,
-    registered: bool,
+    registration: Option<(Book, bool)>,
     ready: tokio::sync::oneshot::Receiver<io::Result<(tokio::sync::OwnedSemaphorePermit, T)>>,
 }
 
@@ -184,13 +188,12 @@ impl<T: Send + 'static> Openings<T> {
         !self.resuming || self.jobs.contains_key(doc)
     }
 
-    async fn read(
+    fn request(
         &mut self,
         doc: &str,
-        book: &Book,
-        registered: bool,
+        registration: Option<(&Book, bool)>,
         read: impl FnOnce() -> T + Send + 'static,
-    ) -> io::Result<T> {
+    ) -> io::Result<Replay<T>> {
         // An internal completion drains only this pass's queue. A replay
         // that succeeds but cannot yet pass admission (e.g. held pins)
         // must not keep re-enqueuing itself on other books' completions.
@@ -199,14 +202,16 @@ impl<T: Send + 'static> Openings<T> {
         }
         self.requested.insert(doc.to_owned());
         if let Some(Some(job)) = self.jobs.get_mut(doc) {
-            if job.book == *book && job.registered == registered {
+            if job.registration.as_ref().map(|(book, from)| (book, *from)) == registration {
                 use tokio::sync::oneshot::error::TryRecvError;
                 let ready = job.ready.try_recv();
                 if matches!(ready, Err(TryRecvError::Empty)) {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 self.jobs.remove(doc);
-                return ready.map_err(io::Error::other)?.map(|(_, value)| value);
+                return ready
+                    .map_err(io::Error::other)?
+                    .map(|(_, value)| Replay::Ready(value));
             }
             self.jobs.remove(doc);
         }
@@ -225,7 +230,23 @@ impl<T: Send + 'static> Openings<T> {
             .try_acquire_owned()
             .map_err(|_| io::ErrorKind::WouldBlock)?;
         self.waiting.pop_front();
-        let mut work = tokio::task::spawn_blocking(move || (slot, read()));
+        Ok(Replay::Running(tokio::task::spawn_blocking(move || {
+            (slot, read())
+        })))
+    }
+
+    async fn read(
+        &mut self,
+        doc: &str,
+        book: &Book,
+        registered: bool,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> io::Result<T> {
+        let registration = Some((book, registered));
+        let mut work = match self.request(doc, registration, read)? {
+            Replay::Ready(value) => return Ok(value),
+            Replay::Running(work) => work,
+        };
         // One allowance for the whole directory pass, never per book.
         if tokio::time::Instant::now() < self.deadline {
             if let Ok(result) = tokio::time::timeout_at(self.deadline, &mut work).await {
@@ -233,13 +254,29 @@ impl<T: Send + 'static> Openings<T> {
                 return result.map(|(_, value)| value).map_err(io::Error::other);
             }
         }
+        self.track(doc, registration, work)
+    }
 
+    // Pending enrollments have immutable scope IDs (32 hex digits),
+    // distinct from the document UUIDs used for registered books.
+    fn pending(&mut self, scope: &str, read: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+        match self.request(scope, None, read)? {
+            Replay::Ready(value) => Ok(value),
+            Replay::Running(work) => self.track(scope, None, work),
+        }
+    }
+
+    fn track(
+        &mut self,
+        doc: &str,
+        registration: Option<(&Book, bool)>,
+        work: tokio::task::JoinHandle<(tokio::sync::OwnedSemaphorePermit, T)>,
+    ) -> io::Result<T> {
         let (send, ready) = tokio::sync::oneshot::channel();
         self.jobs.insert(
             doc.to_owned(),
             Some(Opening {
-                book: book.clone(),
-                registered,
+                registration: registration.map(|(book, from)| (book.clone(), from)),
                 ready,
             }),
         );
@@ -260,6 +297,29 @@ struct Parsed {
     result: io::Result<(Journal, Option<relay::Relay>)>,
     failed: Option<FailedOpen>,
     prior: Option<OpenRetry>,
+}
+
+impl Parsed {
+    fn replay(
+        enrollment: Enrollment,
+        root: &Path,
+        home: &File,
+        sync: Option<&relay::Connection>,
+        book: Option<&Book>,
+        prior: Option<OpenRetry>,
+    ) -> Self {
+        let result = enrollment.journal(root, Home::Library(home), sync);
+        let failed = result
+            .as_ref()
+            .err()
+            .and_then(|error| FailedOpen::new(book, &root.join(&enrollment.library), error, prior));
+        Self {
+            enrollment,
+            result,
+            failed,
+            prior,
+        }
+    }
 }
 
 // A failure before a worker exists cannot use worker::Failure. In
@@ -790,9 +850,12 @@ impl Directory {
             .follow(&mut entries, sync, state, registry, !offline)
             .await?;
         let mut additions = Vec::new();
-        tokio::task::block_in_place(|| {
+        let scanned = tokio::task::block_in_place(|| {
             self.scan(&entries, sync, state, registry, None, &mut additions)
-        })?;
+        });
+        // Drop completed readers if the book is no longer eligible.
+        self.opening.finish();
+        scanned?;
         #[cfg(target_os = "linux")]
         if let Some((peer, stock)) = self.paired.clone() {
             if let Err(e) = self
@@ -1181,7 +1244,6 @@ impl Directory {
                 books.push(entry);
             }
         }
-        self.opening.finish();
         self.offline.0.lock().unwrap().writers = writers;
         for doc in unseen {
             if let Some(job) = self.renewing.remove(&doc) {
@@ -1406,17 +1468,7 @@ impl Directory {
             let prepared = self
                 .opening
                 .read(doc, book, enrollment.from.is_some(), move || {
-                    let result = enrollment.journal(&root, Home::Library(&home), Some(&sync));
-                    let failed = result
-                        .as_ref()
-                        .err()
-                        .and_then(|error| FailedOpen::new(Some(&key), &path, error, prior));
-                    Parsed {
-                        enrollment,
-                        result,
-                        failed,
-                        prior,
-                    }
+                    Parsed::replay(enrollment, &root, &home, Some(&sync), Some(&key), prior)
                 })
                 .await?;
             self.failed_open.remove(doc);
@@ -1987,5 +2039,44 @@ async fn cold_open_prioritizes_waiting_books_over_retries() -> io::Result<()> {
     reads.finish();
     assert!(reads.jobs.is_empty());
     assert!(reads.waiting.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_replay_shares_the_queue_and_drops_ineligible_results() -> io::Result<()> {
+    let mut reads = Openings::new();
+    let (release, gate) = std::sync::mpsc::channel();
+    let pending = reads.pending("old", move || {
+        gate.recv_timeout(Duration::from_secs(5)).unwrap()
+    });
+    assert_eq!(pending.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(reads.slots.available_permits(), 1);
+    let book = Book {
+        library: "a".repeat(32),
+        key: "b".repeat(64),
+        revision: "c".repeat(64),
+        kind: "notebook".into(),
+    };
+    let other = reads.read("listed", &book, true, || 42).await;
+    assert_eq!(other.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    tokio::time::timeout(Duration::from_secs(2), reads.completed.notified()).await?;
+    assert_eq!(reads.slots.available_permits(), 0);
+    assert_eq!(reads.read("listed", &book, true, || panic!()).await?, 42);
+    reads.begin();
+    reads.resuming = true;
+    let duplicate = reads.pending("old", || panic!("duplicate replay"));
+    assert_eq!(duplicate.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    release.send(7).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), reads.completed.notified()).await?;
+    assert_eq!(reads.pending("old", || panic!())?, 7);
+    assert_eq!(reads.slots.available_permits(), 2);
+    reads.resuming = false;
+    assert!(reads.pending("hidden", || 9).is_err());
+    tokio::time::timeout(Duration::from_secs(2), reads.completed.notified()).await?;
+    // Discovery did not request this book again.
+    reads.begin();
+    reads.finish();
+    assert!(!reads.jobs.contains_key("hidden"));
+    assert_eq!(reads.slots.available_permits(), 2);
     Ok(())
 }

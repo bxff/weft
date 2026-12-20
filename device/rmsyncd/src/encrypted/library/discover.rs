@@ -668,21 +668,55 @@ impl Directory {
                     key: pending.key.clone(),
                     from: None,
                 };
-                match enrollment.open(
-                    &self.path,
-                    Home::Library(&self.home),
-                    Some(sync),
-                    Some(pending.kind.clone()),
-                    writer.as_deref(),
-                ) {
+                let mut rejected = None;
+                let open = || {
+                    let kind = Some(pending.kind.clone());
+                    // Fresh scopes have no replay. Stock must preserve its
+                    // physical files in this stopped generation.
+                    if pending.stock
+                        || (!self.opening.jobs.contains_key(&pending.library)
+                            && restore::absent(&path)?)
+                    {
+                        return enrollment.open(
+                            &self.path,
+                            Home::Library(&self.home),
+                            Some(sync),
+                            kind,
+                            writer.as_deref(),
+                        );
+                    }
+                    let root = self.path.clone();
+                    let home = self.home.clone();
+                    let prepared = self.opening.pending(&pending.library, move || {
+                        Parsed::replay(enrollment, &root, &home, None, None, prior)
+                    })?;
+                    // Only a current discovery pass may attach a writer.
+                    let enrollment = prepared.enrollment;
+                    if enrollment.document != *doc || enrollment.key != pending.key {
+                        return Err(invalid());
+                    }
+                    rejected = prepared.failed;
+                    let (journal, _) = prepared.result?;
+                    crate::native_capture::private_child(&self.home, &path)?;
+                    journal.check_root()?;
+                    let mut remote = sync.connect(&pending.library, None)?;
+                    remote.select_book();
+                    enrollment.finish(journal, Some(remote), kind, None)
+                };
+                match open() {
                     Ok(book) => {
                         pending.failed_open = None;
                         pending.log = Some(book.journal.clone());
                         // Capture locally until the directory and first save commit together.
                         pending.task = Some(start(book, state, registry, true));
                     }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        failed();
+                        continue;
+                    }
                     Err(e) => {
-                        pending.failed_open = FailedOpen::new(None, &path, &e, prior);
+                        pending.failed_open =
+                            rejected.or_else(|| FailedOpen::new(None, &path, &e, prior));
                         failed();
                         eprintln!("Encrypted capture pending: {}", e.kind());
                         continue;
