@@ -231,6 +231,12 @@ impl Local<'_> {
     }
 }
 
+enum Join {
+    Waiting,
+    Untouched,
+    Recheck,
+}
+
 struct Notebook {
     document: String,
     library: String,
@@ -243,9 +249,16 @@ struct Notebook {
 
 type Files = BTreeMap<String, (PathBuf, FileStamp)>;
 
+fn reader_update(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported && error.to_string() == delivery::READER_UPDATE
+}
+
 // Never include a path, a notebook identifier, an untrusted error, or an
 // encrypted frame in diagnostics. Only an exact, known error gets a label.
 fn pending_reason(error: &io::Error) -> &'static str {
+    if reader_update(error) {
+        return " (tablet reader incompatible)";
+    }
     if error.kind() != io::ErrorKind::Other {
         return "";
     }
@@ -270,6 +283,14 @@ fn pending_reason(error: &io::Error) -> &'static str {
 
 #[test]
 fn pending_reason_is_redacted() {
+    let update = io::Error::new(io::ErrorKind::Unsupported, delivery::READER_UPDATE);
+    assert!(reader_update(&update));
+    assert_eq!(
+        pending_reason(&update),
+        " (tablet reader incompatible)"
+    );
+    assert!(!reader_update(&io::Error::other(delivery::READER_UPDATE)));
+    assert!(!reader_update(&io::ErrorKind::Unsupported.into()));
     assert_eq!(pending_reason(&invalid()), " (notebook validation)");
     assert_eq!(
         pending_reason(&io::Error::other(
@@ -1082,7 +1103,20 @@ impl Notebook {
 
     // Local enrollment never waits for the network. While one copy is
     // waiting for an editor reload the other can still exchange changes.
+    #[cfg(any(test, target_os = "linux"))]
     async fn join(&mut self, local: Local<'_>, pin: &str, deferred: bool) -> io::Result<bool> {
+        Ok(!matches!(
+            self.join_state(local, pin, deferred).await?,
+            Join::Waiting
+        ))
+    }
+
+    async fn join_state(
+        &mut self,
+        local: Local<'_>,
+        pin: &str,
+        deferred: bool,
+    ) -> io::Result<Join> {
         local.verify_document(&self.document)?;
         let writer = local.writer.ok_or_else(invalid)?;
         let root = &local.state.store.xochitl_dir;
@@ -1108,10 +1142,10 @@ impl Notebook {
             && restore::absent(&root.join(format!("{}.metadata", self.document)))?
             && restore::absent(&marker)?
         {
-            return Ok(false);
+            return Ok(Join::Waiting);
         }
         if joined && !staged && restore::absent(&marker)? {
-            return Ok(true);
+            return Ok(Join::Untouched);
         }
         let slot = relay::SCANS.acquire().await.unwrap();
         let selected = tokio::task::block_in_place(|| {
@@ -1131,7 +1165,7 @@ impl Notebook {
         drop(slot);
         local.verify_document(&self.document)?;
         self.finish_restore(local.state, writer, &selected).await?;
-        Ok(true)
+        Ok(Join::Recheck)
     }
 
     fn capture(&mut self, local: Local<'_>, join: Option<&mut Pins>) -> io::Result<bool> {
@@ -1600,6 +1634,38 @@ fn start(
     })
 }
 
+// A missed save must get a repair pass even without more editor events.
+// Spread only the timer over the original cycle. A real overflow or a
+// requested rescan still notifies everyone immediately.
+struct RepairSweep {
+    groups: usize,
+    turn: usize,
+    step: Duration,
+}
+
+impl RepairSweep {
+    fn new(watching: bool) -> Self {
+        let (groups, step) = if watching {
+            (30, Duration::from_secs(2))
+        } else {
+            (20, Duration::from_millis(250))
+        };
+        Self {
+            groups,
+            turn: groups,
+            step,
+        }
+    }
+
+    fn advance(&mut self) {
+        self.turn = self.turn.checked_sub(1).unwrap_or(self.groups - 1);
+    }
+
+    fn due(&self, registration: usize) -> bool {
+        registration % self.groups == self.turn
+    }
+}
+
 pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState, watching: bool) {
     let mut events = state.events.subscribe();
     let registry = Registry::default();
@@ -1631,13 +1697,24 @@ pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState, watching:
         use crate::watch::Change;
         use tokio::sync::broadcast::error::RecvError;
         // A missed event cannot strand a save, even with a busy editor.
-        let mut scan = tokio::time::interval(Duration::from_secs(if watching { 60 } else { 5 }));
-        scan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut repairs = RepairSweep::new(watching);
+        let mut scan = tokio::time::interval(repairs.step);
+        // A delayed tablet task must not replay a burst of missed ticks
+        // or skip an unlucky registration on every slow cycle.
+        scan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         scan.tick().await;
         loop {
             let next = tokio::select! {
                 event = events.recv() => event,
-                _ = scan.tick() => Ok(Change::Rescan),
+                _ = scan.tick() => {
+                    repairs.advance();
+                    for (_, signal) in registry.lock().unwrap().values() {
+                        if repairs.due(signal.registration) {
+                            signal.received.notify_one();
+                        }
+                    }
+                    continue;
+                },
             };
             let clients = registry.lock().unwrap();
             match next {
@@ -1664,6 +1741,30 @@ pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState, watching:
             }
         }
     });
+}
+
+#[test]
+fn periodic_repairs_visit_each_writer_once_without_a_startup_burst() {
+    for watching in [true, false] {
+        let mut sweep = RepairSweep::new(watching);
+        assert_eq!(
+            sweep.step * sweep.groups as u32,
+            Duration::from_secs(if watching { 60 } else { 5 })
+        );
+        let mut visits = [0; 270];
+        for _ in 0..sweep.groups * 2 {
+            sweep.advance();
+            let mut count = 0;
+            for (registration, visits) in visits.iter_mut().enumerate() {
+                if sweep.due(registration) {
+                    *visits += 1;
+                    count += 1;
+                }
+            }
+            assert!(count <= if watching { 9 } else { 14 });
+        }
+        assert_eq!(visits, [2; 270]);
+    }
 }
 
 #[cfg(test)]

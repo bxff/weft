@@ -11,6 +11,7 @@ struct Counts {
     transferring: u32,
     paired: u32,
     oversized: bool,
+    reader_update: bool,
     checking: bool,
 }
 
@@ -18,6 +19,13 @@ impl Counts {
     fn encode(self, stalled: bool) -> [u8; 9] {
         // Extended progress shares the fixed encrypted envelope. Preserve
         // full-width legacy counts for large inventories and error reports.
+        // The low nibble holds the phase, bits 4 and 5 the display.
+        // Only signal the reason within this tablet's encrypted report.
+        let flags = if self.reader_update && (self.pending > 0 || self.paired > 0) {
+            0x40
+        } else {
+            0
+        };
         let counts = [self.scanned, self.pending, self.transferring, self.paired];
         if !self.oversized
             && !self.checking
@@ -25,11 +33,12 @@ impl Counts {
             && counts.iter().all(|&n| n <= u16::MAX as u32)
         {
             let mut body = [0; 9];
-            body[0] = if stalled && self.transferring == 0 {
-                6
-            } else {
-                5
-            };
+            body[0] = flags
+                | if stalled && self.transferring == 0 {
+                    6
+                } else {
+                    5
+                };
             for (field, count) in body[1..].chunks_exact_mut(2).zip(counts) {
                 field.copy_from_slice(&(count as u16).to_be_bytes());
             }
@@ -49,7 +58,7 @@ impl Counts {
             (1, self.pending)
         };
         let mut body = [0u8; 9];
-        body[0] = phase;
+        body[0] = flags | phase;
         body[1..5].copy_from_slice(&self.scanned.to_be_bytes());
         body[5..].copy_from_slice(&count.to_be_bytes());
         body
@@ -220,6 +229,7 @@ impl Directory {
                 pending: 0,
                 transferring: 0,
                 oversized: true,
+                reader_update: false,
                 checking: true,
             }));
             return;
@@ -240,6 +250,7 @@ impl Directory {
             }
         }
         let mut confirmed = 0;
+        let mut reader_update = false;
         for entry in entries {
             let Some(key) = &entry.book else { continue };
             let doc = &entry.document;
@@ -254,16 +265,26 @@ impl Directory {
                 paired.remove(doc);
                 continue;
             }
-            if pending.contains(doc) {
-                continue;
-            }
             if let (Some(Some(book)), Some(signal)) =
                 (self.opened.get(doc), writer.and_then(|w| w.upgrade()))
             {
-                if book.stock_state != StockState::Clear {
+                let queued = pending.contains(doc);
+                let stock_waiting = book.stock_state != StockState::Clear;
+                if stock_waiting && !queued {
                     paired.insert(doc);
                 }
-                if signal.sample(&book.journal) {
+                let current = !queued && signal.sample(&book.journal);
+                // Only an included, unconfirmed copy can raise a warning.
+                // A worker can finish while this directory is being sampled.
+                if !self.hidden.contains(doc) && !signal.hidden() && book.key.library == key.library
+                {
+                    reader_update |= stock_waiting && book.stock_reader_update
+                        || !current
+                            && signal
+                                .reader_update
+                                .load(std::sync::atomic::Ordering::Acquire);
+                }
+                if current {
                     confirmed += 1;
                     continue;
                 }
@@ -310,6 +331,7 @@ impl Directory {
             paired: paired.len() as u32,
             pending,
             oversized,
+            reader_update,
             // Completed local captures can be shown during paired discovery.
             // Never claim a final count before the stock scan succeeds.
             checking: progress.stock_pending,
@@ -325,18 +347,28 @@ fn report_separates_stock_waits_from_weft_and_preserves_error_precedence() {
         pending: 0,
         paired: 16,
         oversized: false,
+        reader_update: false,
         checking: false,
     };
     assert_eq!(c.encode(true), [3, 0, 0, 1, 17, 0, 0, 0, 16]);
+    let update = |c| Counts {
+        reader_update: true,
+        ..c
+    };
+    assert_eq!(update(c).encode(true), [0x43, 0, 0, 1, 17, 0, 0, 0, 16]);
+    assert_eq!(update(Counts { paired: 0, ..c }).encode(true)[0], 1);
     c.pending = 1;
     assert_eq!(c.encode(false), [5, 1, 17, 0, 1, 0, 0, 0, 16]);
     assert_eq!(c.encode(true)[0], 6);
+    assert_eq!(update(c).encode(true), [0x46, 1, 17, 0, 1, 0, 0, 0, 16]);
     c.transferring = 1;
     assert_eq!(c.encode(false), [5, 1, 17, 0, 1, 0, 1, 0, 16]);
     c.checking = true;
     assert_eq!(c.encode(true)[0], 0);
+    assert_eq!(update(c).encode(true)[0], 0x40);
     c.oversized = true;
     assert_eq!(c.encode(true)[0], 2);
+    assert_eq!(update(c).encode(true)[0], 0x42);
 }
 
 #[tokio::test]

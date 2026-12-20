@@ -54,6 +54,10 @@ impl Reader {
         };
         minimum <= supported
     }
+
+    pub(crate) fn accepts_header(self, [_, min, current, kind]: [u8; 4], leading: bool) -> bool {
+        min <= current && (self.supports(kind, min) || (leading && kind == 0 && min == 1))
+    }
 }
 
 /// Author tables and unfamiliar optional metadata can precede the leading
@@ -95,8 +99,7 @@ pub fn read_frame<'a>(data: &mut &'a [u8]) -> Option<Block<'a>> {
 pub fn read_block<'a>(data: &mut &'a [u8]) -> Option<Block<'a>> {
     let mut rest = *data;
     let block = read_frame(&mut rest)?;
-    let [_, min, current, kind] = block.header;
-    if min > current || !(Reader::PaperPro329.supports(kind, min) || (kind == 0 && min == 1)) {
+    if !Reader::PaperPro329.accepts_header(block.header, true) {
         return None;
     }
     *data = rest;
@@ -134,6 +137,7 @@ pub fn write_var(out: &mut Vec<u8>, mut value: u64) {
 
 #[path = "codec/page.rs"]
 mod page;
+pub use page::tablet_text_compatible;
 pub use page::{
     decode_page, decode_text_value, encode_page, encode_text_value, scene_stamps, Fields,
 };
@@ -202,6 +206,62 @@ pub fn image_corners(vertices: &[f32; 16], indices: &[u32; 6]) -> Option<[usize;
     let h = y[0].hypot(y[1]);
     let cosine = (x[0] / w) * (y[0] / h) + (x[1] / w) * (y[1] / h);
     (dx * dx + dy * dy <= 0.01 && cosine.abs() <= 0.01).then_some(corners)
+}
+
+pub(crate) const TEXT_BUFFER: usize = 8192;
+
+/// Check interior UTF-8 decoder boundaries. An original signature can
+/// precede the text. New leading markers are refused by the edit path.
+pub fn continued_bytes(prefix: usize, text: &str) -> Option<usize> {
+    let first = if prefix == 0 {
+        TEXT_BUFFER
+    } else {
+        (TEXT_BUFFER - prefix % TEXT_BUFFER) % TEXT_BUFFER
+    };
+    for next in (first..text.len()).step_by(TEXT_BUFFER) {
+        if text.get(next..)?.starts_with('\u{feff}') {
+            return None;
+        }
+    }
+    prefix.checked_add(text.len())
+}
+
+/// The initial UTF-8 signature disappears on the first native save.
+/// Both the original bytes and the saved text must survive a fresh read.
+pub fn safe_literal(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|raw| {
+        continued_bytes(0, raw).is_some()
+            && raw
+                .strip_prefix('\u{feff}')
+                .is_none_or(|v| continued_bytes(0, v).is_some())
+    })
+}
+
+/// Paper Pro decodes each 8 KiB of a literal with a fresh UTF-8 decoder.
+/// End a new run on a scalar boundary and never expose an interior BOM
+/// to a fresh decoder. Positions and the preceding span count UTF-16 units.
+pub fn text_spans(mut text: &str, preceding: usize) -> Result<(bool, Vec<usize>), &'static str> {
+    const UNSAFE: &str = "The tablet would drop U+FEFF at the start of this text run";
+    if text.starts_with('\u{feff}') {
+        return Err(UNSAFE);
+    }
+    // The native writer can concatenate a predecessor with consecutive
+    // clocks. Leave a gap if its UTF-8 size could cross the first boundary.
+    let gap =
+        preceding != 0 && preceding.saturating_mul(3).saturating_add(text.len()) > TEXT_BUFFER;
+    let mut lengths = Vec::new();
+    while !text.is_empty() {
+        let mut end = text.floor_char_boundary(TEXT_BUFFER);
+        while text[end..].starts_with('\u{feff}') {
+            end = text.floor_char_boundary(end - 1);
+            if end == 0 {
+                return Err(UNSAFE);
+            }
+        }
+        lengths.push(text[..end].encode_utf16().count());
+        text = &text[end..];
+    }
+    Ok((gap, lengths))
 }
 
 #[path = "codec/roots.rs"]

@@ -119,6 +119,36 @@ pub fn assemble_with_text<'a>(
     })
 }
 
+/// On 3.29 an empty list accepts a strictly older origin. A duplicate
+/// covers no new UTF-16 clocks, so the first row and its origin survive
+/// either order. Display one plain copy, leaving both originals intact.
+pub fn duplicate_view<'a>(frames: &[Frame], text: impl Fn(usize, usize) -> &'a str) -> bool {
+    let [a, b] = frames else { return false };
+    let ([(x, false)], [(y, false)]) = (a.runs.as_slice(), b.runs.as_slice()) else {
+        return false;
+    };
+    let Id(actor, left) = match (x.left, y.left) {
+        (None, Some(id)) | (Some(id), None) => id,
+        _ => return false,
+    };
+    let value = text(0, 0);
+    frames.iter().all(|f| f.width.is_none() && f.styles.is_empty())
+        && x.id == y.id
+        && x.id.0 != [0; 16]
+        && x.right.is_none()
+        && y.right.is_none()
+        && actor != [0; 16]
+        && actor != x.id.0
+        && left > 0
+        && left < x.id.1
+        && !value.is_empty()
+        && value.len() <= 8192 // One native UTF-8 decode buffer.
+        && value == text(1, 0)
+        && x.len == y.len
+        && value.encode_utf16().count() as u64 == x.len
+        && x.id.1.saturating_add(x.len) <= super::CLOCK_LIMIT
+}
+
 type Row = (usize, usize);
 
 // When two isolated rows overlap, a right origin past the fragment's

@@ -75,6 +75,15 @@ fn all_body_tags_follow_the_native_gate_and_failure_is_atomic() {
                 let start = input.len();
                 input.extend([2, 0, 0, 0, 3, min, current, kind, 1, 2, 3, 4, 5]);
                 let expected = CURRENT.supports(kind, min);
+                // The capture path only needs framing. Installation must
+                // agree with the appropriate reader on every body tag.
+                assert!(weft_revisions::ink::framed(&input));
+                for reader in [BEFORE, CURRENT] {
+                    assert_eq!(
+                        weft_revisions::ink::framed_for(&input, Some(reader)),
+                        reader.supports(kind, min),
+                    );
+                }
                 decisions.update([u8::from(expected)]);
                 assert_eq!(
                     decode_page(&input, CURRENT, true, &mut output).is_ok(),
@@ -593,4 +602,39 @@ fn repeated_root_captures_preserve_sources_and_reopen_stably() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn native_text_decoders_restart_on_byte_boundaries() {
+    use weft_revisions::codec::text_spans;
+    let prefix = "a".repeat(8191);
+    for (tail, units) in [("é", 1), ("中", 1), ("🌱", 2), ("a\u{feff}", 2)] {
+        assert_eq!(
+            text_spans(&format!("{prefix}{tail}"), 0),
+            Ok((false, vec![8191, units]))
+        );
+    }
+    assert_eq!(text_spans("a", 8191), Ok((true, vec![1])));
+    assert_eq!(text_spans("abc", 20), Ok((false, vec![3])));
+    assert_eq!(text_spans(&"a".repeat(8192), 0), Ok((false, vec![8192])));
+    assert!(text_spans(&format!("a{}", "\u{feff}".repeat(2731)), 0).is_err());
+}
+
+#[test]
+fn old_literal_cuts_preserve_unicode_on_the_next_open() {
+    use weft_revisions::codec::{continued_bytes, safe_literal, text_spans};
+    for tail in ["é", "中", "🌱"] {
+        let before = format!("{}{tail}", "a".repeat(8192));
+        assert!(safe_literal(before.as_bytes()));
+        assert!(!safe_literal(&before.as_bytes()[1..]));
+        assert!(continued_bytes(8191, tail).is_none());
+        assert!(continued_bytes(8192, tail).is_some());
+        let signed = format!("\u{feff}{}", &before[1..]);
+        assert!(!safe_literal(signed.as_bytes()));
+    }
+    let marker = format!("{}\u{feff}", "a".repeat(8193));
+    assert!(safe_literal(marker.as_bytes()));
+    assert!(!safe_literal(&marker.as_bytes()[1..]));
+    assert_eq!(text_spans("\n", 2730), Ok((false, vec![1])));
+    assert_eq!(text_spans("\n", 2731), Ok((true, vec![1])));
 }

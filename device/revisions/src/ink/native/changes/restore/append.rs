@@ -36,6 +36,44 @@ fn row(page: &Page, table: &Table, parent: Key, check_file: bool) -> Option<Vec<
     )
 }
 
+// The authenticated suffix is exactly one pen. A registration for a
+// discarded photo can outlive its last placement. Compare every referenced
+// registration and every placement, including ones on other layers. Never
+// interpret an image edit or rewrite its original movement here.
+fn unchanged_photos(a: &Page, b: &Page, pen: Key, origin: Option<Key>) -> Option<()> {
+    let photos = |p: &Page| {
+        p.items
+            .iter()
+            .filter_map(|(&id, row)| match row.value {
+                Value::Image(image) => Some((id, image.asset())),
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let placements = photos(a);
+    require(placements == photos(b))?;
+    let used = placements.values().copied().collect::<HashSet<_>>();
+    for id in placements.keys() {
+        let item = a.items.get(id)?;
+        require(b.items.get(id) == Some(item) && Some(*id) != origin)?;
+        let Value::Image(image) = item.value else {
+            return None;
+        };
+        require(image.origin() != Some(pen) && (origin.is_none() || image.origin() != origin))?;
+    }
+    let linked = |p: &mut Vec<Registry>| {
+        for item in p.iter_mut() {
+            item.keep_linked(&used);
+        }
+        p.retain(|item| item.records() != 0);
+    };
+    let mut left = a.images.clone();
+    let mut right = b.images.clone();
+    linked(&mut left);
+    linked(&mut right);
+    require(left == right)
+}
+
 pub(crate) fn append_projected(
     before: &[u8],
     after: &[u8],
@@ -71,14 +109,13 @@ pub(crate) fn append_projected(
             !page.opaque_bytes()
                 && page.unbound.is_empty()
                 && page.text.is_none()
-                && page.images.is_empty()
                 && page.attached([parent])?.get(&parent) == Some(&true),
         )?;
         page.valid_ranges(RangeUse::Identity)?;
+        page.verify_placements()?;
         for (&id, i) in &page.items {
             require(
                 i.parent != key
-                    && !matches!(i.value, Value::Image(_))
                     && i.links.left != key
                     && i.links.right != key
                     && (i.links.left == END || i.links.left.1 != 0)
@@ -120,6 +157,8 @@ pub(crate) fn append_projected(
         &Slots::new(&authors(normalized.page())?, &table)?,
         &table,
     )?;
+    unchanged_photos(&raw, &selected, key, origin)?;
+    unchanged_photos(&selected, &live, key, origin)?;
     let mut expected = row(&selected, &table, parent, false)?;
     require(expected.pop() == Some(key) && selected.items.get(&key) == Some(&tail))?;
     let expected = expected
@@ -191,6 +230,8 @@ pub(crate) fn append_projected(
         &Slots::new(&authors(output.page())?, &table)?,
         &table,
     )?;
+    actual.verify_placements()?;
+    unchanged_photos(&live, &actual, key, origin)?;
     require(
         row(&actual, &table, parent, true)?
             .into_iter()

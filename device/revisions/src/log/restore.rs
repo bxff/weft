@@ -229,6 +229,11 @@ impl Log {
                 .then_some(current.is_none());
             let (after, aliases) =
                 ink::recorded_restore(live, desired, author, source, absent).ok_or(UNREADABLE)?;
+            // Fresh IDs can make formerly separate literals contiguous.
+            // Check the final restore before recording any changes.
+            if !ink::tablet_text_compatible(&after) {
+                return Err("The tablet cannot safely reopen this restored text");
+            }
             changes.put(key, current, Some(after))?;
             mapping = aliases;
         }

@@ -1,4 +1,5 @@
 export const syncUpdate = 'Update Weft to resume syncing.'
+export const unsafeRestoreText = 'The tablet cannot safely reopen this restored text'
 
 // Use a verified local copy during rate limits and temporary outages.
 // Authorization, missing history and invalid data must still fail.

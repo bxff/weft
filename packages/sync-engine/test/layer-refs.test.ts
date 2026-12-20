@@ -40,3 +40,16 @@ test('layer references distinguish the system slot, retired membership and unres
     expect(both.toLayerRef(group.nodeId)).toBeNull()
     expect(both.toLayerRef(moved)).toBeNull()
 })
+
+test('a photo move link needs a known author and no unrecognized trailing fields', () => {
+    const mako = new RefResolver(page('mako-p1'))
+    const bridge = new RefResolver(page('ferrari-bridge-real-page'))
+    // The inner field 5 from the native moved-photo control. Slot 2 is
+    // registered on mako, but the original placement need no longer exist.
+    const moved = Uint8Array.of(0x5f, 2, 15)
+    expect(mako.knownImageLink(moved)).toBe(true)
+    expect(bridge.knownImageLink(moved)).toBe(false)
+    expect(bridge.knownImageLink(Uint8Array.of(0x5f, 0, 0))).toBe(true)
+    expect(mako.knownImageLink(Uint8Array.of(...moved, 0x6c, 1))).toBe(false)
+    expect(() => mako.knownImageLink(Uint8Array.of(0x5f, 1))).toThrow()
+})
