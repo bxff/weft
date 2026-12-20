@@ -94,7 +94,11 @@ After 50 days, you may still see the title and folder with **Not syncing** besid
 
 Open the file when it returns. You have at least five minutes to do this. Requesting the file alone doesn’t restart the 50 days.
 
-**If storage fills up**, older files can pause sooner. Weft checks that your tablet and a separate backup have the current version before taking a synced file out of active storage. Large uploads leave room for small edits. At the limit, new uploads wait. Check your usage in **Settings → Storage & sync**.
+**Free includes 1 GiB of active sync.** If space runs low, older files can pause sooner. Weft checks that your tablet and a separate backup have the current version before moving a synced file out of active storage. Large uploads leave room for small edits.
+
+**The total limit is 2 GiB.** This includes active files, encrypted recovery copies, edit history and uploads in progress. Pausing a file leaves the stored copy in that total. Bringing a recovery copy back uses active space and counts only once toward the total. Unused upload pieces expire after 24 hours.
+
+Check both amounts in **Settings → Storage & sync**. At the total limit, new uploads and edits wait. Keep any unsynced edits on your device. Weft keeps your existing notes and you can [export them](/docs/editing#download-your-notes).
 
 [Weft+](/settings#weft-plus) removes the time limit and gives you more storage. If you switch back to Free, you get a fresh 50 days, subject to available space.
 

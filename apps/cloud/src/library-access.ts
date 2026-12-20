@@ -1,6 +1,6 @@
 import type { SQL } from "bun";
 import { BACKUP_SERIES, config } from "./account-purge";
-import { appendPack, containsSave, inventoryTags, isStream, type PackContext } from "./packs";
+import { appendPack, type Charge, containsSave, inventoryTags, isStream, type PackContext } from "./packs";
 import type { CloudStore } from "./store";
 
 const hash = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
@@ -73,8 +73,6 @@ export async function access(tx: SQL, user: string) {
       !(record && !data.transferring && await verifiedImport(tx, user, record.root)) };
 }
 
-type Admit = (delta: number, scope: string, staging?: boolean) => Promise<void>;
-
 // Check framing before checking inventories or appending markers. The transaction still checks
 // ownership and inventory, and appendPack verifies each signed marker.
 export function rotationInputs(root: string, expected: unknown, additional: unknown) {
@@ -98,7 +96,7 @@ export function rotationInputs(root: string, expected: unknown, additional: unkn
 /** Lock the owner before checking the old profile. A rotation commits its
  * new directory marker, access, generation and grant retirement together. */
 export async function enroll(
-  store: CloudStore, tx: SQL, ctx: PackContext, admit: Admit, current: number, input: unknown, claiming = false,
+  store: CloudStore, tx: SQL, ctx: PackContext, admit: Charge, current: number, input: unknown, claiming = false,
 ) {
   const user = ctx.user;
   const { root, before, envelope, anchor, generation, rotate, revokeDevice, expected, save, additional = [] } =
@@ -149,6 +147,7 @@ export async function enroll(
         (await inventoryTags(tx, user, streams)).some((v, i) => v !== tags.get(streams[i]!))) {
       throw conflict();
     }
+    await admit(0, streams);
     if (catalogues.size) {
       // Check all catalogue addresses in one query before the first append.
       // The owner lock keeps their authority and inventory stable throughout.

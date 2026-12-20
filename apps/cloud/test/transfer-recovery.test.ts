@@ -2,14 +2,14 @@ import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { verifyReplayedContents } from "../src/backup-proof";
-import { enroll } from "../src/library-access";
+import { access, enroll } from "../src/library-access";
 import { CloudStore } from "../src/store";
 import { transfers } from "../src/transfers";
 import { Usage } from "../src/usage";
 import { envelope, fixture, hash, primaryOwner, secondOwner } from "./encrypted-fixture";
 import { identity, save, tag } from "./pack-fixture";
 import { testDatabase } from "./postgres";
-import { copyFixture, directory, libraryId, recoverFixture, seed } from "./relay-fixture";
+import { copyFixture, directory, entryBytes, libraryId, recoverFixture, seed } from "./relay-fixture";
 
 const issuer = "https://issuer.invalid", origin = "https://relay.invalid";
 const hosted = {WEFT_ACCOUNT_PROVIDER_ISSUER:issuer, WEFT_ACCOUNT_AUTHORIZED_ORIGIN:origin, CLERK_SECRET_KEY:"synthetic"};
@@ -92,6 +92,7 @@ test("independent spent receipts survive two transfers, recovery, retirement and
 test("a crash after burning a receipt cannot reissue a rolled-back transfer",async () => {
   await using db = await testDatabase();
   using data = await fixture(db);
+  await data.packet(primaryOwner, libraryId, 2, data.anchor, 4096);
   const env = await pending(data);
   const claims = (await transfers(db.sql,env))!;
   const store = await CloudStore.open(db.url,false);
@@ -110,3 +111,58 @@ test("a crash after burning a receipt cannot reissue a rolled-back transfer",asy
     expect(()=>claims.issue(secondOwner)).toThrow();
   } finally { await store.close(); }
 });
+
+test("neither Free limit spends a transfer receipt before the entire claim fits", async () => {
+  await using db = await testDatabase();
+  using data = await fixture(db);
+  await data.packet(primaryOwner, libraryId, 2, data.anchor, 4096);
+  const env = await pending(data);
+  const claims = (await transfers(db.sql, env))!;
+  const store = await CloudStore.open(db.url, false);
+  const user = primaryOwner;
+  const previous = process.env.WEFT_FREE_SYNC_WINDOW_ACCOUNTS;
+  process.env.WEFT_FREE_SYNC_WINDOW_ACCOUNTS = user;
+  try {
+    const usage = await Usage.open(store, undefined, { capacity: 0, quota507: 0 }, true);
+    const ctx = usage.context({ userId: user, via: "selfhost" }, true);
+    const { ticket } = claims.issue(user);
+    const root = await seed(store, user, directory);
+    const book = await seed(store, user, libraryId);
+    const marker = save(identity(), directory, 1, 1, [], Buffer.alloc(1000));
+    const active = entryBytes(root) + entryBytes(book);
+    const total = active + entryBytes(marker);
+    const legacy = await store.usageTotal(user);
+    expect(legacy).toBeGreaterThan(total);
+    const input = { root: directory, anchor: marker.commitment, envelope, before: null, rotate: true,
+      generation: 0, save: marker, ticket, expected: [
+        { stream: directory, tag: tag(directory, [root]) }, { stream: libraryId, tag: tag(libraryId, [book]) },
+      ] };
+    const claim = () => {
+      let burn: () => void;
+      return ctx.transaction(true, async (tx, admit, generation) => {
+        burn = await claims.claim(tx, user, input);
+        return enroll(store, tx, ctx, admit, generation, input, true);
+      }, undefined, () => burn());
+    };
+    for (const [limit, reason] of [[active + 1, "retained"], [total - 1, "quota"]] as const) {
+      await store.setUserQuota(user, limit);
+      const failure = await claim().catch(error => error);
+      expect(failure.status).toBe(507);
+      expect(await failure.json()).toMatchObject({ reason });
+      expect(await access(db.sql, user)).toMatchObject({ generation: 0, import: true, transferring: true });
+      expect(readdirSync(env.WEFT_PENDING_TRANSFER_DIR)).toContain(user + ".json");
+      expect(readdirSync(env.WEFT_PENDING_TRANSFER_DIR)).not.toContain(receipt(user));
+      expect(claims.issue(user).ticket).toBe(ticket);
+    }
+    await store.setUserQuota(user, total);
+    expect((await claim()).generation).toBe(1);
+    claims.purge(user);
+    expect(readdirSync(env.WEFT_PENDING_TRANSFER_DIR)).toContain(receipt(user));
+    expect(await usage.report(user)).toEqual({ bytes: legacy, limit: total,
+      combined: { active: total, bytes: total, limit: 2 * total } });
+  } finally {
+    if (previous === undefined) delete process.env.WEFT_FREE_SYNC_WINDOW_ACCOUNTS;
+    else process.env.WEFT_FREE_SYNC_WINDOW_ACCOUNTS = previous;
+    await store.close();
+  }
+}, 90_000);

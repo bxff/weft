@@ -4,9 +4,10 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { CloudStore } from "../src/store";
 import { Usage } from "../src/usage";
+import { access, enroll } from "../src/library-access";
 import { SyncWindow } from "../src/sync-window";
 import { authorizeShare, handleShares } from "../src/shares";
-import { inventoryTag, handlePacks, pruneStaged } from "../src/packs";
+import { exportPacks, inventoryTag, handlePacks, pruneStaged } from "../src/packs";
 import { proof, seed, sizedSave, entryBytes, verifiedFixture } from "./relay-fixture";
 import { digest, identity, save } from "./pack-fixture";
 import { testDatabase } from "./postgres";
@@ -50,7 +51,20 @@ async function fixture() {
     };
     type Survey = { checks?: [string, string][]; status?: string[][]; holders?: Record<string, string> };
     const run = (input: object, ctx = tablet): Promise<Survey> => window.handle(ctx, root, { head, ...input });
-    return { store, db, usage, owner, tablet, run, device, backup, [Symbol.asyncDispose]: close };
+    const hold = async (...sizes: [string, number][]) => {
+      const rows = new Map<string, ReturnType<typeof save>>();
+      for (const [stream, size] of sizes) rows.set(stream, await seed(store, user, stream, sizedSave(stream, 1, size)));
+      await backup();
+      const items = Array.from(rows, ([stream, row]) => [stream, row.commitment, replica, old, "seen"]);
+      const checks = (await run({ items })).checks!;
+      expect(checks).toHaveLength(items.length);
+      for (const [stream, nonce] of checks) {
+        const hash = proof(nonce, [rows.get(stream)!]);
+        expect((await run({ confirm: [nonce, hash] })).status).toEqual([[stream, "tablet"]]);
+      }
+      return rows;
+    };
+    return { store, db, usage, owner, tablet, run, device, backup, hold, [Symbol.asyncDispose]: close };
   } catch (error) { await close(); throw error; }
 }
 
@@ -58,6 +72,7 @@ async function rejected(promise: Promise<unknown>, status: number) {
   const result = await promise.catch(error => error);
   expect(result).toBeInstanceOf(Response);
   expect(result).toHaveProperty("status", status);
+  return result as Response;
 }
 
 test("Free requires a fresh independent copy and current tablet proof before withholding a notebook", async () => {
@@ -442,6 +457,7 @@ test("retained legacy bytes do not keep a funded editor save under pressure", as
   expect(await usage.need(db.sql, user, bytes)).toBeDefined();
   await owner.transaction(true, tx => usage.charge(tx, user, first, -entryBytes(row)));
   expect(await store.usageTotal(user)).toBe(bytes);
+  expect(await usage.report(user)).toMatchObject({ bytes, combined: { active: bytes - entryBytes(row), bytes: bytes - entryBytes(row), limit: 2 * bytes } });
   expect(await usage.need(db.sql, user, bytes)).toBeUndefined();
   expect((await post())?.status).toBe(200);
 });
@@ -467,7 +483,279 @@ test("a guest edit that reaches quota cannot displace the owner's recent noteboo
   await rejected(post(), 507);
   const items = [[first, personal.commitment, replica, Date.now() - day, "seen"]];
   expect(await run({ items })).toMatchObject({ paused: false, checks: [] });
+  // An archived notebook fills the combined allowance even though there
+  // is now enough active space. Never expose the owner's totals to guests.
+  await store.setUserQuota(user, null);
+  await f.hold(["55".repeat(16), bytes + entryBytes(edit) + 1]);
   await store.setUserQuota(user, bytes + entryBytes(edit));
+  expect(await (await rejected(post(), 507)).json()).toEqual({ error: "shared storage limit reached" });
+  expect(await run({ items })).toMatchObject({ paused: false, checks: [] });
+  await store.setUserQuota(user, bytes + entryBytes(edit) + 1);
   expect((await post())?.status).toBe(200);
   expect(await store.usageTotal(user)).toBe(bytes + entryBytes(edit));
+}, 90_000);
+
+test("Free counts retained history once, serializes new saves and still returns a verified copy over the ceiling", async () => {
+  await using f = await fixture();
+  const { owner, store, db, usage, run } = f;
+  const limit = 4096, size = 512, active = await store.usageTotal(user);
+  const held = await f.hold([first, 1024], [second, 3072], ["55".repeat(16), limit - active - size]);
+  const writes = await Promise.all([root, first].map(async stream => ({
+    stream, tag: await inventoryTag(db.sql, user, stream), save: save(identity(), stream, 1),
+  })));
+  await rejected(handlePacks(new Request(url + "commit", {
+    method: "POST", body: JSON.stringify({ items: writes }),
+  }), owner), 423);
+  await store.setUserQuota(user, limit);
+  const stream = "66".repeat(16);
+  const append = (row: ReturnType<typeof save>) => handlePacks(new Request(url + stream + "/append", {
+    method: "POST", body: JSON.stringify({ saves: [row] }),
+  }), owner).catch(error => error as Response);
+  const rows = [sizedSave(stream, 1, size), sizedSave(stream, 1, size)];
+  const results = await Promise.all(rows.map(append));
+  expect(results.map(r => r?.status).sort()).toEqual([200, 507]);
+  expect(await results.find(r => r?.status === 507)!.json()).toMatchObject({
+    reason: "retained", usage: limit * 2, limit: limit * 2,
+  });
+  const winner = rows[results.findIndex(r => r?.status === 200)]!;
+  expect((await append(winner))?.status).toBe(200);
+  expect(await usage.report(user)).toEqual({ bytes: active + size, limit, combined: { active: active + size, bytes: limit * 2, limit: limit * 2 } });
+  expect(await usage.physical(db.sql)).toBe(limit * 2);
+  expect(await usage.need(db.sql, user, limit)).toBeUndefined();
+  const exported = async () => {
+    const files = [];
+    for await (const { path, bytes } of exportPacks(db.sql, user)) files.push([path, digest(bytes)]);
+    return files;
+  };
+  const before = await exported();
+  expect(before.length).toBeGreaterThan(3);
+  await store.setUserQuota(user, limit - 1);
+  await run({ request: first }, owner);
+  const row = held.get(first)!;
+  const resume = () => run({ items: [[first, row.commitment, replica, old, "resume"]] });
+  expect((await resume()).status).toEqual([[first, "upload"]]);
+  const nonce = (await resume()).checks![0]![1];
+  expect((await run({ confirm: [nonce, proof(nonce, [row])] })).status).toEqual([]);
+  expect(await usage.report(user)).toMatchObject({ bytes: active + size + 1024,
+    combined: { bytes: limit * 2, limit: (limit - 1) * 2 } });
+  expect(await exported()).toEqual(before);
+  expect((await append(save(identity(), stream, 1)))?.status).toBe(507);
+  expect(await usage.physical(db.sql)).toBe(limit * 2);
+}, 90_000);
+
+test("temporary pieces share Free retained room with edits, expire and are charged once on promotion", async () => {
+  await using f = await fixture();
+  const { store, db, usage, owner } = f;
+  const limit = 4096, active = await store.usageTotal(user);
+  const data = Buffer.alloc(448, 1), id = digest(data), staged = data.length + 64;
+  const edit = save(identity(), root, 1, 0, [id]);
+  const room = staged + entryBytes(edit);
+  await f.hold([first, 3072], [second, 3072], ["55".repeat(16), 2048 - active - room]);
+  await store.setUserQuota(user, limit);
+  const put = (bytes: Buffer) => handlePacks(new Request(url + root + "/objects/" + digest(bytes),
+    { method: "PUT", body: bytes }), owner);
+  const append = (row: typeof edit) => handlePacks(new Request(url + root + "/append", {
+    method: "POST", body: JSON.stringify({ saves: [row] }),
+  }), owner);
+  const results = await Promise.all([put(data), put(Buffer.alloc(data.length, 2))].map(p => p.catch(error => error as Response)));
+  expect(results.map(r => r?.status).sort()).toEqual([200, 507]);
+  expect(await usage.physical(db.sql)).toBe(2 * limit - entryBytes(edit));
+  const byOne = sizedSave(root, 1, entryBytes(edit) + 1);
+  expect(await (await rejected(append(byOne), 507)).json()).toMatchObject({ reason: "retained" });
+  await db.sql`UPDATE pack_objects SET expires_at=now()-interval '1 minute' WHERE user_id=${user}`;
+  expect((await put(data))?.status).toBe(200);
+  expect((await put(data))?.status).toBe(200);
+  expect((await append(edit))?.status).toBe(200);
+  expect(await usage.report(user)).toEqual({ bytes: active + room, limit, combined: { active: active + room, bytes: 2 * limit, limit: 2 * limit } });
+  await rejected(put(Buffer.alloc(1)), 507);
+  await owner.transaction(true, tx => pruneStaged(tx, user));
+  expect(await usage.physical(db.sql)).toBe(2 * limit);
+}, 90_000);
+
+test("an impossible combined save cannot displace recent notebooks even after a pressure challenge", async () => {
+  await using f = await fixture();
+  const { owner, run, db, store } = f;
+  const limit = 2048;
+  const a = await seed(store, user, first, sizedSave(first, 1, 1400));
+  const active = await store.usageTotal(user);
+  const room = 2 * limit - active - 1536;
+  await f.hold([second, 1536]);
+  await store.setUserQuota(user, limit);
+  const items = [[first, a.commitment, replica, Date.now() - day, "seen"]];
+  await run({ items });
+  const fresh = "55".repeat(16);
+  const writes = [{ stream: fresh, tag: null, save: sizedSave(fresh, 1, 400) },
+    { stream: root, tag: await inventoryTag(db.sql, user, root), save: sizedSave(root, 1, room - 399) }];
+  const commit = () => handlePacks(new Request(url + "commit", {
+    method: "POST", body: JSON.stringify({ items: writes }),
+  }), owner);
+  expect(await (await rejected(commit(), 507)).json()).toMatchObject({ reason: "retained" });
+  expect((await run({ items })).checks).toEqual([]);
+  writes[1]!.save = sizedSave(root, 1, room - 400);
+  expect(await (await rejected(commit(), 507)).json()).toMatchObject({ reason: "quota" });
+  const nonce = (await run({ items })).checks![0]![1];
+  const data = Buffer.alloc(80);
+  expect((await handlePacks(new Request(url + root + "/objects/" + digest(data),
+    { method: "PUT", body: data }), owner))?.status).toBe(200);
+  await rejected(run({ confirm: [nonce, proof(nonce, [a])] }), 409);
+  expect((await run({ items })).checks).toEqual([]);
+  expect(await store.usageTotal(user)).toBe(active);
+}, 90_000);
+
+test("an expiring attachment invalidates a refused atomic save even when another upload takes its place", async () => {
+  await using f = await fixture();
+  const { store, db, run, owner } = f;
+  const limit = 4096, active = 3000;
+  const recent = await seed(store, user, first, sizedSave(first, 1, active - await store.usageTotal(user)));
+  const file = Buffer.alloc(960, 1), id = digest(file), fresh = "55".repeat(16);
+  const entries = [{ stream: fresh, tag: null, save: sizedSave(fresh, 1, 1100) },
+    { stream: root, tag: await inventoryTag(db.sql, user, root), save: save(identity(), root, 1, 0, [id]) }];
+  const room = file.length + 64 + entries.reduce((n, item) => n + entryBytes(item.save), 0);
+  await f.hold([second, 2 * limit - active - room]);
+  await store.setUserQuota(user, limit);
+  const items = [[first, recent.commitment, replica, Date.now() - day, "seen"]];
+  await run({ items });
+  const put = (bytes: Buffer) => handlePacks(new Request(url + root + "/objects/" + digest(bytes),
+    { method: "PUT", body: bytes }), owner);
+  const commit = () => handlePacks(new Request(url + "commit", {
+    method: "POST", body: JSON.stringify({ items: entries }),
+  }), owner);
+  expect((await put(file))?.status).toBe(200);
+  await db.sql`UPDATE pack_objects SET expires_at=statement_timestamp()+interval '2 seconds'
+    WHERE user_id=${user} AND stream=${root} AND id=${id}`;
+  // The first stream fails the active allowance. Its second dependency
+  // would promote the staged file and exactly fill the combined budget.
+  expect(await (await rejected(commit(), 507)).json()).toMatchObject({ reason: "quota" });
+  const nonce = (await run({ items })).checks![0]![1];
+  await db.sql`SELECT pg_sleep(greatest(0, extract(epoch FROM expires_at-statement_timestamp())))
+    FROM pack_objects WHERE user_id=${user} AND stream=${root} AND id=${id}`;
+  expect((await put(Buffer.alloc(file.length, 2)))?.status).toBe(200);
+  await rejected(commit(), 409);
+  await rejected(run({ confirm: [nonce, proof(nonce, [recent])] }), 409);
+  expect((await run({ items })).checks).toEqual([]);
+  expect(await store.usageTotal(user)).toBe(active);
+}, 90_000);
+
+test("an earlier bulk step protects its reserve throughout a failed atomic save", async () => {
+  await using f = await fixture();
+  const { owner, run, store, db } = f;
+  const active = 300_000, limit = 1 << 20;
+  const recent = await seed(store, user, first, sizedSave(first, 1, active - await store.usageTotal(user)));
+  const data = [Buffer.alloc(600_000 - 64, 1), Buffer.alloc(limit - active - 600_000 - 64, 2)];
+  const items = ["55".repeat(16), "66".repeat(16)].map((stream, i) => ({
+    stream, tag: null, save: save(identity(), stream, 1, 0, [digest(data[i]!)]),
+  }));
+  const initialPeak = entryBytes(items[0]!.save) + Math.floor(limit / 100);
+  await f.hold([second, limit - initialPeak]);
+  await store.setUserQuota(user, limit);
+  const survey = { items: [[first, recent.commitment, replica, Date.now() - day, "seen"]] };
+  await run(survey);
+  for (const [i, bytes] of data.entries()) {
+    const req = new Request(url + items[i]!.stream + "/objects/" + digest(bytes), { method: "PUT", body: bytes });
+    expect((await handlePacks(req, owner))?.status).toBe(200);
+  }
+  const commit = () => handlePacks(new Request(url + "commit", {
+    method: "POST", body: JSON.stringify({ items }),
+  }), owner);
+  expect(await (await rejected(commit(), 507)).json()).toMatchObject({ reason: "quota" });
+  const nonce = (await run(survey)).checks![0]![1];
+  const other = "77".repeat(16);
+  expect((await handlePacks(new Request(url + other + "/append", {
+    method: "POST", body: JSON.stringify({ saves: [sizedSave(other, 1, 1000)] }),
+  }), owner))?.status).toBe(200);
+  expect(await (await rejected(commit(), 507)).json()).toMatchObject({ reason: "retained" });
+  await rejected(run({ confirm: [nonce, proof(nonce, [recent])] }), 409);
+  expect((await run(survey)).checks).toEqual([]);
+  expect((await db.sql`SELECT count(*)::int AS n FROM pack_objects WHERE expires_at IS NOT NULL`)[0].n).toBe(2);
+}, 90_000);
+
+test("global capacity is checked before offering a move and again after another owner writes", async () => {
+  const previous = process.env.WEFT_CAPACITY_BYTES;
+  process.env.WEFT_CAPACITY_BYTES = "5000";
+  try {
+    await using f = await fixture();
+    const { owner, run, store, db, usage } = f;
+    const active = 3500;
+    const recent = await seed(store, user, first, sizedSave(first, 1, active - await store.usageTotal(user)));
+    await f.hold([second, 400]);
+    await store.setUserQuota(user, 3600);
+    const survey = { items: [[first, recent.commitment, replica, Date.now() - day, "seen"]] };
+    await run(survey);
+    const stream = "55".repeat(16);
+    const append = (size: number) => handlePacks(new Request(url + stream + "/append", {
+      method: "POST", body: JSON.stringify({ saves: [sizedSave(stream, 1, size)] }),
+    }), owner);
+    // 85% is 4250. A hold changes no physical bytes.
+    await rejected(append(600), 507);
+    expect((await run(survey)).checks).toEqual([]);
+    await rejected(append(350), 507);
+    const nonce = (await run(survey)).checks![0]![1];
+    await seed(store, "peer", root, sizedSave(root, 1, 350));
+    expect(await usage.physical(db.sql)).toBe(4250);
+    await rejected(run({ confirm: [nonce, proof(nonce, [recent])] }), 409);
+    expect((await run(survey)).checks).toEqual([]);
+    expect(await store.usageTotal(user)).toBe(active);
+  } finally {
+    if (previous === undefined) delete process.env.WEFT_CAPACITY_BYTES;
+    else process.env.WEFT_CAPACITY_BYTES = previous;
+  }
+}, 90_000);
+
+test("key changes and shared reviews protect all expected streams and count every marker", async () => {
+  await using f = await fixture();
+  const { owner, run, store, db } = f;
+  const active = 3800, catalogue = "55".repeat(16);
+  const profile = (box: string) => JSON.stringify([box.repeat(160), { recovery: "r".repeat(80) }]);
+  await db.sql`INSERT INTO library_access(user_id,root,tag,envelope)
+    VALUES (${user},${root},${digest(profile("A"))},${profile("A")})`;
+  await seed(store, user, catalogue, sizedSave(catalogue, 1, 450));
+  const recent = await seed(store, user, first, sizedSave(first, 1, active - await store.usageTotal(user)));
+  await f.hold([second, 3500]);
+  await store.setUserQuota(user, 4096);
+  const survey = { items: [[first, recent.commitment, replica, Date.now() - day, "seen"]] };
+  await run(survey);
+  const expected = await Promise.all([catalogue, root, first].map(async stream =>
+    ({ stream, tag: await inventoryTag(db.sql, user, stream) })));
+  const rotate = (row: ReturnType<typeof save>) => owner.transaction(true, (tx, admit, generation) =>
+    enroll(store, tx, owner, admit, generation, { generation, root, anchor: row.commitment, save: row,
+      before: digest(profile("A")), envelope: profile("B"), rotate: true, expected,
+      additional: [{ stream: catalogue, save: save(identity(), catalogue, 1, 1) }] }));
+  const large = save(identity(), root, 1, 1, [], Buffer.alloc(900));
+  expect(await (await rejected(rotate(large), 507)).json()).toMatchObject({ reason: "retained" });
+  expect((await run(survey)).checks).toEqual([]);
+  expect(await (await rejected(rotate(save(identity(), root, 1, 1)), 507)).json()).toMatchObject({ reason: "quota" });
+  expect((await run(survey)).checks).toEqual([]);
+  expect((await access(db.sql, user)).generation).toBe(0);
+  const head = await inventoryTag(db.sql, user, root);
+  const directed = f.usage.context({ via: "selfhost", userId: user }, true, undefined, root + "/" + head);
+  const merge = (ctx: typeof owner, size: number) => handleShares(new Request("http://fixture.invalid/api/shares/merge", {
+    method: "POST", body: JSON.stringify({ target: catalogue, saves: [save(identity(), catalogue, 1)], expected,
+      requestId: digest("review"), revoke: [], finalize: { target: root, saves: [sizedSave(root, 1, size)] } }),
+  }), ctx);
+  for (const ctx of [owner, directed]) {
+    expect(await (await rejected(merge(ctx, 900), 507)).json()).toMatchObject({ reason: "retained" });
+    expect(await (await rejected(merge(ctx, 400), 507)).json()).toMatchObject({ reason: "quota" });
+    expect((await run(survey)).checks).toEqual([]);
+  }
+  expect(await store.usageTotal(user)).toBe(active);
+}, 90_000);
+
+test("another stream’s staging can prevent a move from funding an otherwise eligible upload", async () => {
+  await using f = await fixture();
+  const { store, owner, run, db } = f;
+  const recent = await seed(store, user, first, sizedSave(first, 1, 500));
+  await seed(store, user, second, sizedSave(second, 1, 2000 - await store.usageTotal(user)));
+  await f.backup();
+  await store.setUserQuota(user, 4096);
+  const survey = { items: [[first, recent.commitment, replica, Date.now() - day, "seen"]] };
+  await run(survey);
+  const put = (scope: string, size: number) => {
+    const bytes = Buffer.alloc(size - 64);
+    return handlePacks(new Request(url + scope + "/objects/" + digest(bytes), { method: "PUT", body: bytes }), owner);
+  };
+  expect((await put(second, 1000))?.status).toBe(200);
+  await rejected(put("55".repeat(16), 2500), 507);
+  expect((await run(survey)).checks).toEqual([]);
+  await db.sql`UPDATE pack_objects SET expires_at=now()-interval '1 minute' WHERE user_id=${user} AND stream=${second}`;
+  expect((await run(survey)).checks?.map(([scope]) => scope)).toEqual([first]);
 }, 90_000);

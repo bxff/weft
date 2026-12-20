@@ -83,10 +83,9 @@ export class SyncWindow {
     const { scope, used, state, revision, expires } = grant;
     const record = await book(tx, user, scope);
     const current = await active(tx, user, scope);
-    const need = state === "online" ? await this.usage.need(tx, user, limit) : undefined;
     if (!record || !current || record.used !== used || record.state !== state || current.staged ||
         current.revision !== revision || expires <= Date.now() ||
-        (state === "returning" ? record.device !== device : !await this.eligible(tx, user, scope, record, need)) ||
+        state === "returning" && record.device !== device ||
         !await anchored(tx, user, scope, record.anchor) || await streamProof(tx, user, scope, nonce) !== digest) throw retry();
     if (state === "returning") {
       // Requesting a return does not count as a successful open.
@@ -101,6 +100,10 @@ export class SyncWindow {
           await verifiedBackup(tx, this.directory) !== backup) {
         throw Response.json({ error: "Recovery copy not current", reason: "backup" }, { status: 409 });
       }
+      // Another account may have used the remaining capacity while the
+      // tablet or the backup was being verified.
+      const need = await this.usage.need(tx, user, limit, true);
+      if (!await this.eligible(tx, user, scope, record, need)) throw retry();
       // Keep the complete history in PostgreSQL. Exclude held bytes from
       // the online allowance, but continue to count them against disk capacity.
       await tx`UPDATE sync_window SET state='tablet',charge=${current.bytes},device=${device},replica=${grant.replica}
@@ -269,7 +272,7 @@ export class SyncWindow {
           attempted(scope);
           try {
             // Restore a verified copy at its original charge, without bulk reserve.
-            if (entry.charge) await this.usage.charge(tx, user, scope, entry.charge, { useReserve: true });
+            if (entry.charge) await this.usage.charge(tx, user, scope, entry.charge, { useReserve: true, returning: true });
           } catch (error) {
             if (error instanceof Response && error.status === 507) continue;
             throw error;

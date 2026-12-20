@@ -149,9 +149,9 @@ async function reviewed(req: Request, ctx: PackContext) {
       if (prior.fingerprint !== fingerprint) fail(409, "request changed");
       return json({ ok: true });
     }
+    await admit(0, [...tags.keys()]);
     let projection = false, source = false;
     for (const [stream, tag] of tags) {
-      if (stream !== target) await admit(0, stream);
       const [address] = await tx`SELECT shared, shared_closed FROM pack_streams
         WHERE user_id = ${user} AND stream = ${stream}`;
       if (stream === catalogue?.target && address?.shared) fail(403, "access denied");

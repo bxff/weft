@@ -852,7 +852,8 @@ test("multi-stream writes reject partial authority, public addresses and unsuppo
     ...alice,
     transaction: (write, fn, scope) => alice.transaction(write, (tx, admit, generation) =>
       fn(tx, async (delta, target, staging) => {
-        if (target === other) throw Response.json({ error: "Tablet only" }, { status: 423 });
+        if (Array.isArray(target) ? target.includes(other) : target === other)
+          throw Response.json({ error: "Tablet only" }, { status: 423 });
         return admit(delta, target, staging);
       }, generation), scope),
   };

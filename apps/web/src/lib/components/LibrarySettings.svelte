@@ -6,7 +6,7 @@
     import AccountDevices from './AccountDevices.svelte'
     import CreemBilling from './CreemBilling.svelte'
     import RecoveryCode from './RecoveryCode.svelte'
-    import { type LibraryAccess, newCode, newPassword, passkey, supportsPasskeys } from '$lib/library-access'
+    import { type LibraryAccess, type StorageUsage, newCode, newPassword, passkey, supportsPasskeys } from '$lib/library-access'
 
     let { account, access, identity, busy, pair, manage, storage, onPlan }: {
         account: LibraryAccess
@@ -16,7 +16,7 @@
         pair: () => void
         manage: () => void
         storage: () => void
-        onPlan: (free: boolean, usage: { bytes: number; limit: number }) => void
+        onPlan: (free: boolean, usage: StorageUsage) => void
     } = $props()
     type Choice = 'password' | 'passkey' | 'recovery' | 'link' | 'forget'
     let working = $state(false)
