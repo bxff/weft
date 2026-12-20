@@ -98,6 +98,8 @@ jobs:
           shared-key: device-release
       - run: cargo test
         working-directory: device
+      - name: Check bounded history batches and interrupted retries
+        run: python3 -B scripts/test-history-batches.py
       - run: cargo build --release
         working-directory: device
       - name: Test the private tablet toolkit and check its Paper Pro target
