@@ -235,6 +235,33 @@ pub(crate) fn converted_writer(vault: &Vault, writer: &str) -> String {
     log::writer(&derive(vault, "writer", &branch))
 }
 
+// xochitl can leave its page index several pen saves behind. Only admit
+// earlier spellings on both authenticated paths of this interrupted install.
+// Stop at removal or restore, even when the new page reuses its UUID.
+pub(super) fn common_ink_hashes(
+    history: &History,
+    parent: &str,
+    source: &str,
+    key: &str,
+) -> BTreeSet<String> {
+    let path = |pin: &str| {
+        history
+            .path(pin)
+            .filter_map(|(id, e)| e.files.get(key).map(|f| (id, e.header.action, f)))
+            .map_while(|(id, action, f)| {
+                if action == Action::Restore {
+                    return None;
+                }
+                Some((id, f.value?.digest))
+            })
+    };
+    let source: BTreeSet<_> = path(source).map(|(id, _)| id).collect();
+    path(parent)
+        .filter(|(id, _)| source.contains(id))
+        .map(|(_, digest)| hex::encode(digest))
+        .collect()
+}
+
 // The v2 pending receipt and both files are authenticated by the original
 // journal. A similarly named page from a different install is not evidence.
 pub(crate) fn installed_before_upgrade(
@@ -243,7 +270,7 @@ pub(crate) fn installed_before_upgrade(
     d: &crate::Delivery,
     key: &str,
     observed: &[u8],
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(Vec<u8>, BTreeSet<String>)> {
     let (importer, installs) = archive(journal)?.ok_or_else(invalid)?;
     let pending = installs
         .into_iter()
@@ -267,10 +294,14 @@ pub(crate) fn installed_before_upgrade(
     {
         return Err(invalid());
     }
-    importer
+    let bytes = importer
         .read(&d.source, key)
         .map_err(io::Error::other)?
-        .ok_or_else(invalid)
+        .ok_or_else(invalid)?;
+    Ok((
+        bytes,
+        common_ink_hashes(importer.history(), &d.parent, &d.source, key),
+    ))
 }
 
 pub(crate) fn recover(

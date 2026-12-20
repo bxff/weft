@@ -1282,6 +1282,31 @@ fn v3_rotations_require_proven_cuts_and_recover_under_the_current_key() -> Resul
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn stale_index_belongs_to_both_ink_paths() -> Result3<()> {
+    const KEY: &str = "10000000-1111-4111-8111-111111111111/ink";
+    let raw = include_bytes!("../../../../fixtures/ferrari-poc-append-history.rm");
+    let (first, base, later, last) = (&raw[..2450], &raw[..3437], &raw[..3878], &raw[..4193]);
+    let mut j = Importer::new(vault());
+    let a = add(&mut j, (LIVE, ROOT, 0, ""), Some((KEY, None, first)))?;
+    let b = add(&mut j, (LIVE, &a, 0, ""), Some((KEY, Some(first), base)))?;
+    let fork = add(&mut j, (WRITER, &b, 5, ""), None)?;
+    let c = add(&mut j, (LIVE, &b, 0, ""), Some((KEY, Some(base), later)))?;
+    let d = add(&mut j, (LIVE, &c, 0, ""), Some((KEY, Some(later), last)))?;
+    let shared = BTreeSet::from([first, base].map(|v| hex::encode(Sha256::digest(v))));
+    for (parent, source) in [(&fork, &d), (&d, &fork)] {
+        assert_eq!(
+            disk::common_ink_hashes(j.history(), parent, source, KEY),
+            shared
+        );
+        assert!(disk::common_ink_hashes(j.history(), parent, source, "other/ink").is_empty());
+    }
+    let restore = add(&mut j, (LIVE, &d, 3, &a), Some((KEY, Some(last), first)))?;
+    assert!(disk::common_ink_hashes(j.history(), &fork, &restore, KEY).is_empty());
+    Ok(())
+}
+
 #[cfg(all(unix, feature = "relay"))]
 #[test]
 fn interrupted_v2_install_keeps_the_physical_predecessor_across_restart() -> std::io::Result<()> {
