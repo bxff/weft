@@ -259,6 +259,18 @@ pub fn frame() -> bool {
 }
 
 #[no_mangle]
+pub fn text_spans(preceding: usize) -> bool {
+    run(|input, output| {
+        let value =
+            std::str::from_utf8(&input.bytes).map_err(|_| "Invalid Unicode in text insertion")?;
+        let (gap, spans) = codec::text_spans(value, preceding)?;
+        output.numbers.push(gap as u8 as f64);
+        output.numbers.extend(spans.into_iter().map(|n| n as f64));
+        Ok(())
+    })
+}
+
+#[no_mangle]
 pub fn text_value(read: bool) -> bool {
     run(|input, output| {
         if read {

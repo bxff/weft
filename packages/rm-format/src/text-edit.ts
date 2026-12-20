@@ -100,7 +100,6 @@ export function insertText(
 ): CrdtId {
     if (text.length === 0) throw new Error('empty insert')
     if (/[\ud800-\udfff]/u.test(text)) throw new RootTextWireConflict('Invalid Unicode in text insertion')
-    checkTextBoundary(text, 0)
     return insertTextItem(doc, afterId, text, opts.authorUuid)
 }
 
@@ -170,6 +169,17 @@ function insertionAnchor(block: RootTextBlock, after: CrdtId): CrdtId {
     return after
 }
 
+// The insertion position bounds the preceding run even if another tab
+// reserved our provisional clocks. Replay must skip the same number of IDs.
+function insertSpans(value: string | number, at: number): number[] {
+    if (typeof value === 'number') return [0, 1]
+    try {
+        return Array.from(transfer(new TextEncoder().encode(value), [], api => api.text_spans(at)).numbers)
+    } catch (error) {
+        throw new RootTextWireConflict((error as Error).message)
+    }
+}
+
 function insertTextItem(
     doc: RmDocument,
     afterId: CrdtId | null,
@@ -184,27 +194,40 @@ function insertTextItem(
     const ids = expandedIds(block, before)
     const at = afterId ? ids.findIndex(id => crdtIdEquals(id, afterId)) + 1 : 0
     if (afterId && !at) throw new Error(`unknown afterId ${crdtIdKey(afterId)}`)
-    const itemId = doc.nextId(authorUuid, typeof value === 'string' ? value.length : 1)
+    const [gap, ...spans] = insertSpans(value, at)
+    // Reserve every clock before creating any rows. Leave a spare clock
+    // between pieces so a subsequent native save cannot join them again.
+    const count = typeof value === 'string' ? value.length : 1
+    const first = doc.nextId(authorUuid, count + gap! + spans.length - 1)
     const authors = doc.authorTable()
-    const leftId = ids[at - 1] ?? ZERO
+    const inserted: TextItem[] = []
+    let leftId = ids[at - 1] ?? ZERO
     const rightId = ids[at] ?? ZERO
-    const inserted = { itemId, leftId, rightId, deletedLength: 0, value }
+    let offset = 0, clock = first.part2 + gap!
+    for (const length of spans) {
+        const itemId = crdtId(first.part1, clock)
+        inserted.push({ itemId, leftId, rightId, deletedLength: 0,
+            value: typeof value === 'number' ? value : value.slice(offset, offset + length) })
+        offset += length
+        leftId = crdtId(first.part1, clock + length - 1)
+        clock += length + 1
+    }
     if (block.storedTextOrder) insertInStoredText(block.textItems, afterId, inserted)
-    else block.textItems.push(inserted)
+    else block.textItems.push(...inserted)
     reindex(block, authors)
     // A trailing format code can also attach to the last physical run.
     if (!block.storedTextOrder && (at < ids.length || typeof value === 'number')) {
-        preserveOrder(doc, block, ids.slice(0, at).concat(charsIn(inserted).map(c => c.itemId), ids.slice(at)))
+        preserveOrder(doc, block, ids.slice(0, at).concat(inserted.flatMap(charsIn).map(c => c.itemId), ids.slice(at)))
     }
     saveColumn(doc, block)
-    return itemId
+    return inserted[0]!.itemId
 }
 
 /** Insert at the same physical boundary the native snapshot reader will visit.
  * Keep unmodified rows intact, including their native value bytes. */
-function insertInStoredText(items: TextItem[], after: CrdtId | null, inserted: TextItem): void {
+function insertInStoredText(items: TextItem[], after: CrdtId | null, inserted: TextItem[]): void {
     if (!after) {
-        items.unshift(inserted)
+        items.unshift(...inserted)
         return
     }
     for (const [index, item] of items.entries()) {
@@ -214,11 +237,11 @@ function insertInStoredText(items: TextItem[], after: CrdtId | null, inserted: T
         const length = runLength(item)
         if (offset > length) continue
         if (offset === length) {
-            items.splice(index + 1, 0, inserted)
+            items.splice(index + 1, 0, ...inserted)
         } else {
             const first = sliceStoredText(item, 0, offset)
             const last = sliceStoredText(item, offset, length)
-            items.splice(index, 1, first, inserted, last)
+            items.splice(index, 1, first, ...inserted, last)
         }
         return
     }

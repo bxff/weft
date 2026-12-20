@@ -207,6 +207,33 @@ pub fn image_corners(vertices: &[f32; 16], indices: &[u32; 6]) -> Option<[usize;
     (dx * dx + dy * dy <= 0.01 && cosine.abs() <= 0.01).then_some(corners)
 }
 
+/// Paper Pro decodes each 8 KiB of a literal with a fresh UTF-8 decoder.
+/// End a new run on a scalar boundary and never expose an interior BOM
+/// to a fresh decoder. Positions and the preceding span count UTF-16 units.
+pub fn text_spans(mut text: &str, preceding: usize) -> Result<(bool, Vec<usize>), &'static str> {
+    const LIMIT: usize = 8192;
+    const UNSAFE: &str = "The tablet would drop U+FEFF at the start of this text run";
+    if text.starts_with('\u{feff}') {
+        return Err(UNSAFE);
+    }
+    // The native writer can concatenate a predecessor with consecutive
+    // clocks. Leave a gap if its UTF-8 size could cross the first boundary.
+    let gap = preceding != 0 && preceding.saturating_mul(3).saturating_add(text.len()) > LIMIT;
+    let mut lengths = Vec::new();
+    while !text.is_empty() {
+        let mut end = text.floor_char_boundary(LIMIT);
+        while text[end..].starts_with('\u{feff}') {
+            end = text.floor_char_boundary(end - 1);
+            if end == 0 {
+                return Err(UNSAFE);
+            }
+        }
+        lengths.push(text[..end].encode_utf16().count());
+        text = &text[end..];
+    }
+    Ok((gap, lengths))
+}
+
 #[path = "codec/roots.rs"]
 pub mod roots;
 

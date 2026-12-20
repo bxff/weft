@@ -603,3 +603,19 @@ fn repeated_root_captures_preserve_sources_and_reopen_stably() {
         );
     }
 }
+
+#[test]
+fn native_text_decoders_restart_on_byte_boundaries() {
+    use weft_revisions::codec::text_spans;
+    let prefix = "a".repeat(8191);
+    for (tail, units) in [("é", 1), ("中", 1), ("🌱", 2), ("a\u{feff}", 2)] {
+        assert_eq!(
+            text_spans(&format!("{prefix}{tail}"), 0),
+            Ok((false, vec![8191, units]))
+        );
+    }
+    assert_eq!(text_spans("a", 8191), Ok((true, vec![1])));
+    assert_eq!(text_spans("abc", 20), Ok((false, vec![3])));
+    assert_eq!(text_spans(&"a".repeat(8192), 0), Ok((false, vec![8192])));
+    assert!(text_spans(&format!("a{}", "\u{feff}".repeat(2731)), 0).is_err());
+}

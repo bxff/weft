@@ -28,6 +28,7 @@ interface Native {
     scene_stamps(): number
     varuint(): number
     frame(): number
+    text_spans(preceding: number): number
     text_value(read: boolean): number
     style(requireKnown?: boolean): number
     membership_wins(next: number, current: number, authorOrder: number): number
