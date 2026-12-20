@@ -103,7 +103,8 @@
             const open = (source: typeof mode) => openBrowser(file, scope.relay, token, lifetime, scope.key, source,
                 undefined, { generation, convert, replayProgress, progress: next => {
                     if (signal.aborted || !access.current()) return
-                    if (conversion?.phase !== next.phase || conversion.checked < next.checked) keepAlive()
+                    if (conversion?.phase !== next.phase || conversion.checked < next.checked ||
+                        (conversion.deferred ?? 0) < (next.deferred ?? 0)) keepAlive()
                     conversion = next
                 } })
             // A known deep link can use the same verified local directory as
@@ -313,6 +314,9 @@
             <p class="font-sans font-normal" role="status">{conversion.checked} of {conversion.total} {conversion.total === 1 ? 'notebook' : 'notebooks'} verified</p>
             <progress class="my-3 block h-1.5 w-full accent-[var(--blue)]" aria-label="Import progress"
                 max={conversion.total} value={conversion.checked}></progress>
+            {#if conversion.deferred}
+                <p role="status">{conversion.deferred} {conversion.deferred === 1 ? 'notebook is' : 'notebooks are'} waiting for tablet sync. Weft will check them when they return.</p>
+            {/if}
         {/if}
         {#if !busy}
             <button class="wf-link" onclick={() => resume()}>Resume import</button>

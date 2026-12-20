@@ -332,6 +332,7 @@ const activityKey = (key: NotebookKey) => 'activity/' + key.relay + '/' + key.li
 const scopeBatch = 8192
 type WindowAction = { request: string } | { open: string[]; openedAt: number }
 const windowControl = Symbol()
+const verifyImport = Symbol()
 const usage = Symbol()
 
 function availability(value: unknown): Availability {
@@ -850,48 +851,69 @@ export class Library {
             const known = new Set([library, ...books.map(b => b.library)])
             for (const scope of local.scopes.keys()) if (!known.has(scope)) throw new PreviousEdits(true)
         }
+        let blockedEdits = false
         const work = books.flatMap(entry => {
             const tips = local?.scopes.get(entry.library)
             if (pending?.get(entry.library) === entry.revision) {
-                if (tips) throw new PreviousEdits(false)
+                if (tips) blockedEdits = true
                 // Tablet-only books remain subject to the availability window.
                 // A deferral is never a verified receipt.
                 return []
             }
             return [{ entry, ...saved.receipt(entry, tips) }]
         })
-        const total = work.length
+        const total = books.length
+        let deferred = total - work.length
         let checked = work.filter(item => item.checked).length
-        options.progress?.({ phase: 'sending', checked, total })
+        const report = (phase: 'sending' | 'complete') =>
+            options.progress?.({ phase, checked, total, ...(deferred && { deferred }) })
+        report('sending')
         const failures: Error[] = []
         for (const item of work) {
             if (item.checked) continue
             signal.throwIfAborted()
             const { entry } = item
-            const child = await Notebook.open({ ...entry, relay }, token, store, signal, 'online',
-                { generation: root.generation, replayProgress: options.replayProgress })
             try {
-                await verify(child.main, entry.revision, full)
-                if (!child.coversProof(proof, true) || !child.main.confirmed(entry.revision))
-                    throw new migration.ImportFailure('Unconfirmed notebook or recovery proof')
+                const child = await Notebook.open({ ...entry, relay }, token, store, signal, 'online', {
+                    generation: root.generation, replayProgress: options.replayProgress,
+                    async [verifyImport](book) {
+                        await verify(book.main, entry.revision, full)
+                        if (!book.coversProof(proof, true) || !book.main.confirmed(entry.revision))
+                            throw new migration.ImportFailure('Unconfirmed notebook or recovery proof')
+                    },
+                })
+                child.close()
             } catch (cause) {
                 signal.throwIfAborted()
+                if (cause instanceof TabletRequired) {
+                    // Holds can change after the directory was fetched. Leave
+                    // this child out of the receipt and retry it next time.
+                    // The first hold may have appeared after the directory
+                    // inventory. Ask the relay for current status before listing.
+                    root.main.policy = true
+                    if (local?.scopes.has(entry.library)) blockedEdits = true
+                    deferred++
+                    report('sending')
+                    continue
+                }
                 if (!(cause instanceof migration.ImportFailure)) throw cause
                 failures.push(cause)
                 continue
-            } finally { child.close() }
+            }
             await saved.save(item.id)
-            options.progress?.({ phase: 'sending', checked: ++checked, total })
+            checked++
+            report('sending')
         }
         signal.throwIfAborted()
         if (failures.length) throw new migration.ImportFailure(failures[0], failures.length)
+        if (blockedEdits) throw new PreviousEdits(false)
         await local?.acknowledge()
         // Re-read after conversion. No old pointer that changed during
         // import can be counted as part of the verified snapshot.
         if (await previousEdits(root.main)) throw new PreviousEdits(false)
         signal.throwIfAborted()
-        await saved.finish(full && work.length === books.length)
-        options.progress?.({ phase: 'complete', checked, total })
+        await saved.finish(full && !deferred)
+        report('complete')
         return directory
     }
 
@@ -2256,7 +2278,8 @@ export class Notebook {
         catch (error) { s.close(); throw error }
     }
 
-    static async open(key:NotebookKey,token:Token,store:KeyValueStorage,signal?:AbortSignal,access:OpenMode='local',options:OpenOptions={}) {
+    static async open(key:NotebookKey,token:Token,store:KeyValueStorage,signal?:AbortSignal,access:OpenMode='local',
+        options:OpenOptions & { [verifyImport]?: (book:Notebook)=>Promise<void> }={}) {
         const preview=typeof access!=='string' && 'preview' in access
         const mode=typeof access==='string' ? access : preview ? access.preview : access.pdf
         const connection={ store,token:(s:AbortSignal)=>credential(token,s),signal,generation:options.generation,
@@ -2276,6 +2299,10 @@ export class Notebook {
             if(mode!=='local') {
                 try {
                     await stream.pull()
+                    // The relay has authorized this read, but a first import
+                    // can still have an empty signed stream and an old local
+                    // hold. Verify it before clearing the unchanged hold.
+                    if (options[verifyImport]) await options[verifyImport](book)
                     if(holds(prior).status[key.library] && stream.log.count()) {
                         const next=holds(prior)
                         delete next.status[key.library]
