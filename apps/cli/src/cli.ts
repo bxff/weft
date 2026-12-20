@@ -822,7 +822,7 @@ async function setup(): Promise<void> {
     }
     const targetArch = isArm32 ? 'armv7' : 'aarch64'
     const release = !DRY && flags.release !== undefined
-        ? (await import('./tablet-release')).stageTabletDaemon(targetArch, flags.release)
+        ? await (await import('./tablet-release')).stageTabletDaemon(targetArch, flags.release)
         : undefined
     const daemonBin = release?.path ?? daemonBinary(targetArch)
     if (release) console.log(`  verified GitHub release ${release.tag}`)
@@ -877,7 +877,7 @@ async function setupPaired(profile: string): Promise<void> {
         throw Error('Build the Paper Pro daemon locally or use --release with a paired tablet release.')
     }
     const release = !DRY && flags.release !== undefined
-        ? (await import('./tablet-release')).stageTabletDaemon('aarch64', flags.release)
+        ? await (await import('./tablet-release')).stageTabletDaemon('aarch64', flags.release)
         : undefined
     const deployment = `${pairedDirectory}/${crypto.randomUUID()}`
     try {
