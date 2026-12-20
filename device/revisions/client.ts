@@ -2046,7 +2046,8 @@ export class Notebook {
         if (this.preview || this.closed || store !== this.store) throw Error('Notebook unavailable')
         if (!(store instanceof IdbStorage) && !markers) return
         const key = this.prefix + 'view'
-        const opened = Math.trunc(performance.timeOrigin + performance.now())
+        // Visit dates sort against other devices' wall clocks even after sleep.
+        const opened = Date.now()
         await store.update([key], ([prior]) => {
             const cached = prior && Number(new TextDecoder().decode(prior))
             const time = cached && Number.isFinite(cached) ? Math.max(opened, Math.trunc(cached)) : opened

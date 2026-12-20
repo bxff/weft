@@ -16,9 +16,9 @@ export function previews(library: () => Library, online: () => boolean) {
     const priority = new Set<Task>(), background = new Set<Task>()
     let running = 0, warming = false
     function pump() {
-        while (running < 3) {
+        while (!document.hidden && running < 3) {
             const warm = !priority.size
-            if (warm && (warming || document.hidden || bytes >= (16 << 20) || recent.size >= 512)) return
+            if (warm && (warming || bytes >= (16 << 20) || recent.size >= 512)) return
             const queue = warm ? background : priority
             const load = queue.values().next().value
             if (!load) return
@@ -33,15 +33,19 @@ export function previews(library: () => Library, online: () => boolean) {
         }
     }
     // A tablet can replace its cover without changing the directory.
+    let visible = $state(!document.hidden)
     let refresh = $state(0)
     const timer = setInterval(() => { if (!document.hidden && online()) refresh++ }, 120_000)
     let wakeTimer: ReturnType<typeof setTimeout>
     function wake() {
         clearTimeout(wakeTimer)
-        if (document.hidden) return
-        pump()
-        // Coalesce focus, visibility and pageshow for one conditional read.
-        wakeTimer = setTimeout(() => { if (!document.hidden && online()) refresh++ }, 100)
+        if (document.hidden) { visible = false; return }
+        // Resume local reads and revalidate nearby cards in the same pass.
+        wakeTimer = setTimeout(() => {
+            if (document.hidden) return
+            visible = true
+            if (online()) refresh++
+        }, 100)
     }
     document.addEventListener('visibilitychange', wake)
     window.addEventListener('pageshow', wake)
@@ -94,6 +98,7 @@ export function previews(library: () => Library, online: () => boolean) {
         $effect(() => {
             const open = library()
             if (open !== owner) { release(); owner = open }
+            if (!visible) return
             const near = nearby.has(card), offline = !online()
             if (near) forget()
             else {
@@ -123,7 +128,7 @@ export function previews(library: () => Library, online: () => boolean) {
                 }
                 if (!near) {
                     // A cache hit needs no network until the user approaches it.
-                    if (!offline && !id) await load()
+                    if (!offline && !id && !document.hidden) await load()
                     if (!stop.signal.aborted) keep()
                 } else if (!offline) {
                     priority.add(load)
