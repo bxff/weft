@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { readFile, readdir, writeFile } from 'node:fs/promises'
+import { readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 /** Add the built notebook's startup dependencies, not a list of all routes.
  * @param {import('@sveltejs/kit').Adapter} adapter */
@@ -9,6 +9,11 @@ export function withNotebookOfflineManifest(adapter) {
         /** @param {import('@sveltejs/kit').Builder} builder */
         async adapt(builder) {
             await adapter.adapt(builder)
+            if (process.env.PUBLIC_WEFT_HIDE_BLOG === '1') {
+                // Pages would otherwise serve the SPA fallback for old blog links.
+                await writeFile('build/_redirects', '/blog / 302\n/blog/* / 302\n', { flag: 'ax' })
+                await rm('build/posts', { recursive: true, force: true })
+            }
             const { outDir, version, paths } = builder.config.kit
             const manifest = JSON.parse(await readFile(join(outDir, 'output/client/.vite/manifest.json'), 'utf8'))
             const notebookPath = 'build/library.html'

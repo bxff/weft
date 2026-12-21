@@ -73,7 +73,7 @@ Suppose two people move the same photo while offline. In this example, placement
 
 ![After the winning placement is erased, the other placement stays hidden.](./figures/placement.svg)
 
-Weft keeps the link between the competing moves and the erase. A picture of the final page alone would lose that information. We [tested the same three page versions in every order](/blog/fuzzing-weft-against-xochitl).
+Weft keeps the link between the competing moves and the erase. A picture of the final page alone would lose that information. We tested the same three page versions in every order.
 
 Now move folder A into B on the tablet. Offline in the browser, move B into A. Applying both moves would create a loop.
 

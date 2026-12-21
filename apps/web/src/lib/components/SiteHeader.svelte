@@ -32,7 +32,9 @@
             <a href={page.url.pathname === '/library' ? '/library#' : '/library'} class="wf-nav" aria-current={current('/library')}>Library</a>
         {:else}
             <a href="/docs" class="wf-nav" aria-current={current('/docs')}>Docs</a>
-            <a href="/blog" class="wf-nav" aria-current={current('/blog')}>Blog</a>
+            {#if import.meta.env.PUBLIC_WEFT_HIDE_BLOG !== '1'}
+                <a href="/blog" class="wf-nav" aria-current={current('/blog')}>Blog</a>
+            {/if}
             <a href="/install" class="wf-nav" aria-current={current('/install')}>Setup</a>
         {/if}
         {#if account?.offline}

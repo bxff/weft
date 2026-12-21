@@ -4,7 +4,8 @@ import { renderMarkdownDoc } from '$lib/docs/render'
 import type { EntryGenerator, PageServerLoad } from './$types'
 
 export const ssr = true
-export const prerender = true
+const hidden = import.meta.env.PUBLIC_WEFT_HIDE_BLOG === '1'
+export const prerender = !hidden
 
 const articles = import.meta.glob<string>('$lib/docs/content/posts/*.md', {
     query: '?raw', import: 'default', eager: true,
@@ -25,9 +26,10 @@ const posts = Object.entries(articles).map(([path, source]) => {
     }
 }).sort((a, b) => b.summary.date.localeCompare(a.summary.date))
 
-export const entries: EntryGenerator = () => [{ slug: '' }, ...posts.map(({ summary }) => ({ slug: summary.slug }))]
+export const entries: EntryGenerator = () => hidden ? [] : [{ slug: '' }, ...posts.map(({ summary }) => ({ slug: summary.slug }))]
 
 export const load: PageServerLoad = async ({ params, locals }) => {
+    if (hidden) error(404, 'Not found')
     if (!params.slug) {
         const title = 'Blog'
         const description = 'Notes on building Weft, a browser editor for reMarkable notebooks.'
