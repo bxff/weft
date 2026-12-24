@@ -101,8 +101,22 @@ test('a replaced PDF re-renders without a directory edit and a blank replacement
     const image = page.locator('.wf-library-cover img')
     await expect.poll(async () => (await pixels(image))?.red ?? 0).toBeGreaterThan(20_000)
     const wake = () => page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
-    await tablet('replace-paper')
-    await wake()
+    // A second refresh can cancel a PDF while its worker is starting.
+    // A pending worker must not hold the cover queue after cancellation.
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    let starts = 0
+    await page.route('**/pdf.worker*.mjs', async route => {
+        if (++starts === 1) await held
+        await route.continue().catch(() => {})
+    })
+    try {
+        await tablet('replace-paper')
+        await wake()
+        await expect.poll(() => starts).toBeGreaterThan(0)
+        await wake()
+        await expect.poll(() => starts).toBeGreaterThan(1)
+    } finally { release() }
     await expect.poll(async () => (await pixels(image))?.green ?? 0, { timeout: 15_000 }).toBeGreaterThan(20_000)
     expect((await pixels(image))?.red).toBe(0)
     await tablet('blank-paper')
@@ -153,7 +167,7 @@ test('large PDFs draw from a local import or normal open, never from a backgroun
     const selector = '.wf-library-cover img'
     await expect.poll(async () => (await pixels(page.locator(selector)))?.red ?? 0, { timeout: 90_000 }).toBeGreaterThan(20_000)
 
-    const cold = await browser.newPage({ baseURL, serviceWorkers: 'block' })
+    const cold = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
     try {
         const downloads: string[] = []
         const fallback = cold.waitForResponse(response => response.url().endsWith('/cover'))
@@ -168,10 +182,45 @@ test('large PDFs draw from a local import or normal open, never from a backgroun
         expect(response.status()).toBe(404)
         await expect(cold.locator(selector)).toBeHidden()
         expect(downloads).toEqual([])
+        // The PDF worker should start while encrypted data is still in flight.
+        let release!: () => void
+        const held = new Promise<void>(resolve => { release = resolve })
+        let workers = 0, closed = 0
+        cold.on('worker', worker => {
+            if (!worker.url().includes('pdf.worker')) return
+            workers++
+            worker.on('close', () => { closed++ })
+        })
+        await cold.route('**/objects/**', async route => {
+            await held
+            await route.continue().catch(() => {})
+        })
+        try {
+            await button(cold, 'Large').click()
+            await expect.poll(() => downloads.length).toBeGreaterThan(0)
+            await expect.poll(() => workers).toBe(1)
+            await expect(canvas(cold)).toBeHidden()
+            await button(cold, 'Cancel').click()
+            await expect.poll(() => closed).toBe(1)
+        } finally { release() }
+        downloads.length = 0
+        // While the PDF worker loads, the downloaded document can become
+        // available to the cover queue. It must not start a second render.
+        let scripts = 0
+        await cold.route('**/pdf.worker*.mjs', async route => {
+            scripts++
+            await new Promise(resolve => setTimeout(resolve, 1_000))
+            await route.continue().catch(() => {})
+        })
         await button(cold, 'Large').click()
         await expect(canvas(cold)).toBeVisible({ timeout: 25_000 })
+        expect(workers).toBe(2)
+        expect(scripts).toBe(1)
+        await cold.unroute('**/pdf.worker*.mjs')
+        expect(new Set(downloads).size).toBe(downloads.length)
         await expect(cold.locator('.wf-editor-opening').first()).toBeHidden({ timeout: 25_000 })
         await button(cold, 'Close').click()
+        await expect.poll(() => closed).toBeGreaterThanOrEqual(2)
         await expect.poll(async () => (await pixels(cold.locator(selector)))?.red ?? 0, { timeout: 60_000 }).toBeGreaterThan(20_000)
         expect(downloads.length).toBeGreaterThan(0)
         // Simulate the browser's confirmed-file prune in this disposable
@@ -208,4 +257,76 @@ test('large PDFs draw from a local import or normal open, never from a backgroun
         await expect.poll(async () => (await pixels(cold.locator(selector)))?.red ?? 0).toBeGreaterThan(20_000)
         expect(downloads).toEqual([])
     } finally { await cold.close() }
+})
+
+test('a slow local cover lets other tabs evict the book while an editor protects it', async ({ page }) => {
+    await createLibrary(page)
+    const readers = () => page.evaluate(async () => (await navigator.locks.query()).held!
+        .filter(lock => lock.mode === 'shared' && lock.name?.includes('/api/encrypted/')).length)
+    const directory = await readers()
+    await page.evaluate(() => {
+        const encode = HTMLCanvasElement.prototype.toBlob
+        HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+            if (this.width !== 288 || this.height !== 384) return encode.call(this, callback, ...args)
+            HTMLCanvasElement.prototype.toBlob = encode
+            document.body.dataset.encoding = 'cover'
+            window.addEventListener('finish-cover', () => encode.call(this, callback, ...args), { once: true })
+        }
+    })
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Slow.pdf', mimeType: 'application/pdf', buffer: colorPagesPdf(['1 0 0']),
+    })
+    await expect(page.locator('body')).toHaveAttribute('data-encoding', 'cover')
+    try { expect(await readers()).toBe(directory) }
+    finally { await page.evaluate(() => window.dispatchEvent(new Event('finish-cover'))) }
+    await expect(page.locator('.wf-library-cover img')).toBeVisible()
+    await openNotebook(page, 'Slow')
+    await expect(page.getByTestId('pdf-underlay')).toBeVisible()
+    expect(await readers()).toBe(directory + 1)
+})
+
+test('cancelling a PDF while its worker starts releases it without transferring the file', async ({ page }) => {
+    await createLibrary(page)
+    const buffer = onePagePdf(120, 120, 0, 128 << 10)
+    await page.getByLabel('Import files').setInputFiles({ name: 'Fixture.pdf', mimeType: 'application/pdf', buffer })
+    await expect(page.locator('.wf-library-cover img')).toBeVisible()
+    // Count transfers from the next PDF worker. Never record file contents.
+    const counts = await page.evaluateHandle(size => {
+        const state = { transferred: 0, closed: false }
+        const Base = Worker
+        window.Worker = class extends Base {
+            constructor(url: string | URL, options?: WorkerOptions) {
+                super(url, options)
+                if (!String(url).includes('pdf.worker')) return
+                window.Worker = Base
+                this.postMessage = new Proxy(this.postMessage, {
+                    apply(send, receiver, args) {
+                        if (Array.isArray(args[1]) && args[1].some(v => v instanceof ArrayBuffer && v.byteLength === size))
+                            state.transferred++
+                        return Reflect.apply(send, receiver, args)
+                    },
+                })
+                this.terminate = () => { state.closed = true; super.terminate() }
+            }
+        }
+        return state
+    }, buffer.length)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const request = page.waitForRequest('**/pdf.worker*.mjs')
+    await page.route('**/pdf.worker*.mjs', async route => {
+        await gate
+        await route.continue().catch(() => {})
+    }, { times: 1 })
+    try {
+        await button(page, 'Fixture').click()
+        await request
+        await expect(canvas(page)).toBeHidden()
+        await button(page, 'Cancel').click()
+        await expect(button(page, 'Cancel')).toHaveCount(0)
+    } finally { release() }
+    await expect.poll(() => counts.evaluate(state => state.closed)).toBe(true)
+    expect(await counts.evaluate(state => state.transferred)).toBe(0)
+    await openNotebook(page, 'Fixture')
+    await expect(page.getByTestId('pdf-underlay')).toBeVisible()
 })

@@ -170,7 +170,13 @@ impl Change {
     pub fn refs(&self) -> &[String] {
         self.chunks().map_or(&[], |c| &c.ids)
     }
-    pub fn verify(&self, log: &Log, name: &str, fetch: impl FnMut(&str) -> R<Vec<u8>>) -> R<()> {
+    pub fn verify(
+        &self,
+        log: &Log,
+        name: &str,
+        fetch: impl FnMut(&str) -> R<Vec<u8>>,
+        pdf: Option<&mut Option<(Chunks, Vec<u8>)>>,
+    ) -> R<()> {
         match self {
             Self::File(_)
                 if name.ends_with("/ink") || name.ends_with("/overlay") || name == "directory" =>
@@ -203,7 +209,13 @@ impl Change {
         }
         if let Some(c) = self.chunks() {
             if !log.assets.get(&c.digest).is_some_and(|p| p == c) {
-                c.verify(&log.vault, ASSET, fetch)?;
+                // Both paths use Chunks::visit, including the final digest.
+                if let Some(out) = pdf.filter(|_| name == "pdf" && c.len <= 128 << 20) {
+                    *out = None;
+                    *out = Some((c.clone(), c.read(&log.vault, ASSET, fetch)?));
+                } else {
+                    c.verify(&log.vault, ASSET, fetch)?;
+                }
             }
         }
         Ok(())

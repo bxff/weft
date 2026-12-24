@@ -103,7 +103,7 @@ impl EncryptedCheckpoint {
 }
 
 #[wasm_bindgen]
-pub struct ClientLog(Log);
+pub struct ClientLog(Log, Option<(wire::Chunks, Vec<u8>)>);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,13 +135,13 @@ struct ReadHeader {
 impl ClientLog {
     #[wasm_bindgen(constructor)]
     pub fn new(vault: &Vault) -> Self {
-        Self(Log::new(vault.clone()))
+        Self(Log::new(vault.clone()), None)
     }
     pub fn scope(&self) -> String {
         self.0.scope()
     }
     pub fn copy(&self) -> Self {
-        Self(self.0.clone())
+        Self(self.0.clone(), None)
     }
     pub fn rotate(&self, next: &Vault, catalogue_parent: Option<String>) -> R<Self> {
         let prev = &self.0.vault;
@@ -155,7 +155,7 @@ impl ClientLog {
         }
         let mut updated = self.0.clone();
         updated.vault = next.clone();
-        Ok(Self(updated))
+        Ok(Self(updated, None))
     }
     pub fn count(&self) -> usize {
         self.0.timeline.len()
@@ -378,6 +378,9 @@ impl ClientLog {
     pub fn separate_page(&self, id: &str, page: &str) -> R<bool> {
         self.0.separate_page(id, page)
     }
+    pub fn retained_original(&self, id: &str, key: &str) -> bool {
+        self.0.retained_original(id, key)
+    }
     pub fn pending(&self) -> Vec<String> {
         self.0.pending()
     }
@@ -424,6 +427,29 @@ impl ClientLog {
     }
     pub fn receive(&mut self, save: &str, objects: &Blobs) -> R<bool> {
         self.0.receive(&parse(save)?, &objects.0)
+    }
+    pub fn receive_for_pdf(&mut self, save: &str, objects: &Blobs) -> R<bool> {
+        let save: Save = parse(save)?;
+        check_size(&objects.0, save.objects.iter())?;
+        let mut pdf = None;
+        let fresh = self
+            .0
+            .receive_opening(&save, |id| objects.read(id), Some(&mut pdf))?;
+        if fresh && pdf.is_some() {
+            self.1 = pdf;
+        }
+        Ok(fresh)
+    }
+    pub fn take_pdf(&mut self, v: &str) -> R<Option<Vec<u8>>> {
+        let Some((chunks, bytes)) = self.1.take() else {
+            return Ok(None);
+        };
+        // Replay order need not match the version the editor selected.
+        let have = self.0.selected(v)?;
+        Ok(match self.0.view("pdf", have.as_deref())? {
+            delta::Cached::File(delta::File::External(current)) if current == chunks => Some(bytes),
+            _ => None,
+        })
     }
     pub fn header(&self, encoded: &str) -> R<String> {
         let h: ReadHeader = parse(encoded)?;
@@ -481,8 +507,62 @@ impl ClientLog {
     pub fn checkpoint_objects(&self, id: &str, bytes: &[u8]) -> R<Vec<String>> {
         self.0.checkpoint_objects(id, bytes)
     }
-    pub fn resume(&mut self, id: &str, objects: &Blobs) -> R<()> {
-        self.0.resume(id, &objects.0)
+    pub fn resume(&mut self, id: &str, objects: &Blobs, available: Option<String>) -> R<()> {
+        if !self.0.timeline.is_empty() {
+            return Err(HISTORY);
+        }
+        // Validate a remote snapshot before adopting its state. A stale
+        // inventory can list an index built from a newer selection.
+        let mut candidate = Self::new(&self.0.vault);
+        candidate.0.resume(id, &objects.0)?;
+        if let Some(ranges) = available {
+            if !candidate.checkpoint_covered(&ranges)? {
+                return Err(HISTORY);
+            }
+        }
+        *self = candidate;
+        Ok(())
+    }
+    // Only the verified prefix is confirmed by the checkpoint. Later
+    // entries in the live inventory can include local, unsent changes.
+    pub fn checkpoint_covered(&self, available: &str) -> R<bool> {
+        let Some(prefix) = &self.0.prefix else {
+            return Ok(true);
+        };
+        let ranges: Vec<Have> = parse(available)?;
+        Ok(missing(&prefix.have, &ranges)?.is_empty())
+    }
+    // A browser can cache PDF chunks directly from a checkpoint without
+    // the corresponding save bodies. Locate just the signed publications
+    // to recheck before evicting those chunks, not the entire history.
+    pub fn checkpoint_sources(&self, ids: Vec<String>) -> R<String> {
+        let mut wanted = BTreeSet::from_iter(ids);
+        let mut sources = BTreeSet::new();
+        let mut include = |rank: &Rank, refs: &[String]| {
+            if refs.iter().any(|id| wanted.contains(id)) {
+                if let Some(receipt) = self.0.timeline.get(rank) {
+                    sources.insert((rank.writer.clone(), rank.seq, receipt.id.clone()));
+                    for id in refs {
+                        wanted.remove(id);
+                    }
+                }
+            }
+        };
+        for row in self.0.paths.values().flat_map(|path| path.values()) {
+            if let Some(rank) = row.publications.first() {
+                include(rank, row.data.refs());
+            }
+        }
+        if let Some(prefix) = &self.0.prefix {
+            for (name, value) in &prefix.values {
+                if let delta::Cached::File(delta::File::External(chunks)) = value {
+                    if let Some(rank) = prefix.last.get(name) {
+                        include(rank, &chunks.ids);
+                    }
+                }
+            }
+        }
+        json(&sources)
     }
     pub fn reduced(&self) -> bool {
         self.0.prefix.is_some()
