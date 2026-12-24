@@ -1,3 +1,4 @@
+import { inkRasterInbox } from './ink-raster-inbox'
 import { inkBitmapWriter, presentOnSheet } from './ink-bitmap'
 import { hasPaperProGrain, rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import { PenColor, type Line } from '@weft/rm-format'
@@ -9,7 +10,7 @@ import type { NativeNotesRaster } from './native-font-profile'
 export type PackedStroke = { line: Omit<Line, 'points'>; points: Float64Array }
 type Scene = { revision: number; foreground?: number; notes?: NotesTextPaint; order: { id: number; argb?: number }[]; insert: { id: number; stroke: PackedStroke }[] }
 export type NotesCamera = NativeCamera & { facePhases?: Record<string, NotesFacePhase>; landscape?: boolean }
-type RasterRequest = Scene | { id: number; camera: NotesCamera; skipEmpty?: boolean; liveInk?: boolean; retain?: { baseId?: number } }
+export type RasterRequest = Scene | { id: number; camera: NotesCamera; skipEmpty?: boolean; liveInk?: boolean; retain?: { baseId?: number } }
 export type InkRequest = RasterRequest | { primeNotesRaster: NativeNotesRaster }
 type Entry = { line: Line; left: number; right: number; top: number; bottom: number }
 let foreground: number | undefined
@@ -18,7 +19,6 @@ let wasmUrl: string | undefined
 let drawNativeText: ReturnType<typeof createGlyphRaster> | undefined
 const fallbackFaces = new Map<string, Promise<string>>()
 let fallbackSurface: OffscreenCanvas | undefined
-let pending: Promise<void> = Promise.resolve()
 let lines = new Map<number, Entry>()
 type SceneStroke = Entry & NativeStroke & {id: number}
 let scene: SceneStroke[] = []
@@ -381,6 +381,8 @@ async function onInkRequest(data: RasterRequest) {
     }
 }
 
+const submitRaster = inkRasterInbox(onInkRequest)
+
 self.onmessage = ({ data }: MessageEvent<InkRequest>) => {
     if ('primeNotesRaster' in data) {
         // The actual paint request reports initialization errors through the
@@ -388,5 +390,5 @@ self.onmessage = ({ data }: MessageEvent<InkRequest>) => {
         void glyphRaster(data.primeNotesRaster).prime().catch(() => {})
         return
     }
-    pending = pending.then(() => onInkRequest(data))
+    void submitRaster(data)
 }
