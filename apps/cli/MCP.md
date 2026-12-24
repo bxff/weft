@@ -46,7 +46,9 @@ Try this request on a spare notebook.
 
 > Inspect page one. Find a clear space and preview a small robot holding a pencil on a new layer. Use a blue marker for shadows and thin black outlines. Show me the preview before saving.
 
-Add `"--write"` after `"mcp"` in the arguments to enable saves, text replacement and whole-page restore. An unrestricted writer can also create a notebook. Keep confirmation enabled in your client. A writer can save directly without previewing.
+Add `"--write"` after `"mcp"` in the arguments to enable saves, text replacement and whole-page restore. An unrestricted writer can also create a notebook and move items between folders. Keep confirmation enabled in your client. A writer can save directly without previewing.
+
+With `--write` and no `WEFT_DOCUMENT_ID`, `move_item` moves a notebook, PDF or folder to a folder ID, or to the library root with `parent: ""`. Moving a folder moves its contents; a folder cannot be moved into itself or a child folder.
 
 ## Draw a stroke
 

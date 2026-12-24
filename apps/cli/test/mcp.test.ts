@@ -54,7 +54,12 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
                 expect(result.isError).toBe(true)
                 expect(first.text).not.toContain(account.key)
                 expect(first.text).not.toContain('internal server error')
-                return
+                let text = first.text
+                try {
+                    const parsed = JSON.parse(text)
+                    if (typeof parsed === 'string') text = parsed
+                } catch { /* plain text error */ }
+                return { error: text }
             }
             if (result.isError) throw Error(first.text)
             const image = result.content[1]
@@ -83,13 +88,36 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         writeFileSync(file, key + '\n', { mode: 0o600 })
         const reader = await connect(false)
         expect(reader.names).toContain('preview_ops')
-        for (const name of ['apply_ops', 'apply_preview', 'restore_page', 'replace_text', 'create_notebook']) {
+        for (const name of ['apply_ops', 'apply_preview', 'restore_page', 'replace_text', 'create_notebook', 'move_item']) {
             expect(reader.names).not.toContain(name)
         }
         const writer = await connect(true)
         const { document } = await writer.call('create_notebook', { name: 'Sketch' })
+        const folder = await library.createItem('folder', 'Archive')
+        const child = await library.createItem('folder', 'Child', folder)
+        expect(await writer.call('move_item', { document, parent: folder })).toEqual({ document, parent: folder })
+        expect((await writer.call('list_documents', { query: 'Sketch' })).items)
+            .toEqual([expect.objectContaining({ document, parent: folder })])
+        await writer.call('move_item', { document, parent: '' })
+        expect((await writer.call('list_documents', { query: 'Sketch' })).items)
+            .toEqual([expect.objectContaining({ document, parent: '' })])
+        expect(await writer.call('move_item', { document, parent: '' })).toEqual({ document, parent: '' })
+        expect(await writer.call('move_item', { document: crypto.randomUUID(), parent: '' }, true))
+            .toEqual({ error: 'Unknown item. Check list_documents.' })
+        expect(await writer.call('move_item', { document, parent: crypto.randomUUID() }, true))
+            .toEqual({ error: 'Choose a folder from list_documents.' })
+        expect(await writer.call('move_item', { document, parent: other }, true))
+            .toEqual({ error: 'Choose a folder from list_documents.' })
+        expect(await writer.call('move_item', { document: folder, parent: folder }, true))
+            .toEqual({ error: 'Cannot move a folder into itself or a child folder.' })
+        expect(await writer.call('move_item', { document: folder, parent: child }, true))
+            .toEqual({ error: 'Cannot move a folder into itself or a child folder.' })
+        await writer.call('move_item', { document: child, parent: '' })
+        expect((await writer.call('list_documents', { query: 'Child' })).items)
+            .toEqual([expect.objectContaining({ document: child, parent: '' })])
         const { names, call } = await connect(true, document)
         expect(names).not.toContain('create_notebook')
+        expect(names).not.toContain('move_item')
         expect((await call('list_documents', {})).items.map((i: { document: string }) => i.document)).toEqual([document])
         await call('list_pages', { document: other }, true)
         const { items, revision } = await call('list_pages', { document })

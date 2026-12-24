@@ -14,6 +14,7 @@ import { MAX_TEXT_UNITS, PageTextError, parseTextPage } from '../../../packages/
 
 const uuid = S.String.check(S.isPattern(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/))
 const revision = S.String.check(S.isPattern(/^[a-f0-9]{64}$/))
+const folderParent = S.Union([uuid, S.Literal('')])
 const page = { document: uuid, page: uuid }
 const change = { ...page, revision }
 const read = { ...page, revision: S.optionalKey(revision) }
@@ -150,9 +151,37 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
             return { revision: tip, ...batch(book.pageVersions(tip, input.page), input) }
         }))
 
-    if (!scope) add('create_notebook', 'Create a blank synced notebook at the library root. Check list_documents before retrying.',
-        { name }, async (lib, input) =>
-            ({ document: await lib.createItem('notebook', input.name) }), true)
+    if (!scope) {
+        add('create_notebook', 'Create a blank synced notebook at the library root. Check list_documents before retrying.',
+            { name }, async (lib, input) =>
+                ({ document: await lib.createItem('notebook', input.name) }), true)
+        add('move_item', 'Move a notebook, PDF or folder to another folder. Use an empty parent for the library root.',
+            { document: uuid, parent: folderParent }, async (lib, input) => {
+                const items = lib.list(true)
+                const item = items.find(d => d.document === input.document)
+                if (!item) throw new InputError('Unknown item. Check list_documents.')
+                if (item.availability) throw new InputError('Open this item on your tablet to sync it before moving.')
+                if (input.parent) {
+                    if (!items.some(d => d.document === input.parent && d.kind === 'folder'))
+                        throw new InputError('Choose a folder from list_documents.')
+                    for (let id = input.parent; id;) {
+                        if (id === input.document)
+                            throw new InputError('Cannot move a folder into itself or a child folder.')
+                        id = items.find(d => d.document === id)?.metadata.parent ?? ''
+                    }
+                }
+                try {
+                    await lib.updateItem(input.document, item.listingRevision, { parent: input.parent })
+                } catch (error) {
+                    if (error instanceof Error && 'status' in error && (error.status === 409 || error.status === 412))
+                        throw new InputError('Item or folder changed. Check list_documents and try again.')
+                    if (error instanceof Error && 'status' in error && error.status === 423)
+                        throw new InputError('Open this item on your tablet to sync it before moving.')
+                    throw error
+                }
+                return { document: input.document, parent: input.parent }
+            }, true)
+    }
 
     function save(lib: Library, input: Plan | Compiled) {
         return open(lib, input, async (book, tip) => {
