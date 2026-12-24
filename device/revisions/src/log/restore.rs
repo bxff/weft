@@ -23,10 +23,13 @@ impl Log {
         let latest = selected.next()?;
         let digest: [u8; 32] = Sha256::digest(before).into();
         let held = match &latest.data {
+            // The observed bytes may be the union of several signed pens,
+            // so the last assignment alone need not have their digest.
+            Change::Opaque(..) if ink::retained_page(before) => HeldInk::Retained,
             Change::Native(edit)
                 if edit.original() == Some(before) && edit.split_original().is_some() =>
             {
-                HeldInk::SplitText
+                HeldInk::Retained
             }
             Change::Converted(_, edit)
                 if edit.original() == Some(before) && ink::held_replacement(before) =>
@@ -36,10 +39,12 @@ impl Log {
             Change::Pending(patch) if patch.after == digest => HeldInk::Replacement,
             Change::Opaque(_, file) if file.digest() == digest => {
                 let mut repeated = true;
+                let mut retained = false;
                 let prior = selected.find(|v| {
-                    if let Change::Opaque(Some(_), file) = &v.data {
+                    if let Change::Opaque(_, file) = &v.data {
+                        retained |= file.retained(self).is_some_and(ink::retained_page);
                         repeated &= file.digest() == digest;
-                        false
+                        v.imported.is_some() || matches!(v.data, Change::Opaque(None, _))
                     } else {
                         true
                     }
@@ -48,11 +53,13 @@ impl Log {
                     && matches!(prior.map(|v| &v.data), Some(Change::Pending(patch)) if patch.after == digest)
                 {
                     HeldInk::Replacement
-                } else if matches!(
-                    prior.map(|v| &v.data),
-                    Some(Change::Native(edit)) if edit.split_original().is_some()
-                ) {
-                    HeldInk::SplitText
+                } else if retained
+                    || matches!(
+                        prior.map(|v| &v.data),
+                        Some(Change::Native(edit)) if edit.split_original().is_some()
+                    )
+                {
+                    HeldInk::Retained
                 } else if ink::unattached_ink(before) {
                     HeldInk::Orphan
                 } else {
@@ -66,7 +73,9 @@ impl Log {
             // A witnessed occupied layer is displayable but still needs
             // exact replacement semantics for every subsequent edit.
             delta::Cached::Original(raw, _)
-                if matches!(latest.data, Change::Pending(_)) && raw == before =>
+                if (matches!(latest.data, Change::Pending(_))
+                    || matches!(held, HeldInk::Retained))
+                    && raw == before =>
             {
                 Some(held)
             }

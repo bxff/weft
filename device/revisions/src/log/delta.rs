@@ -2,6 +2,7 @@ use super::*;
 use wire::Chunks;
 
 mod pending;
+mod retained;
 pub(super) use pending::ArchiveCut;
 use pending::PenPatch;
 
@@ -10,6 +11,7 @@ pub(super) enum File {
     Inline(#[serde(with = "serde_bytes")] Vec<u8>),
     External(Chunks),
 }
+
 pub(super) const ASSET: &str = "weft/asset/3";
 impl File {
     fn capture(log: &Log, bytes: Vec<u8>, objects: &mut Objects) -> R<Self> {
@@ -25,6 +27,15 @@ impl File {
         Ok(Self::External(Chunks::store(
             &log.vault, ASSET, &bytes, objects,
         )?))
+    }
+    pub(super) fn retained<'a>(&'a self, log: &'a Log) -> Option<&'a [u8]> {
+        match self {
+            Self::Inline(raw) => Some(raw),
+            Self::External(c) => {
+                let raw = log.retained.get(&c.digest)?;
+                (raw.len() as u64 == c.len).then_some(raw)
+            }
+        }
     }
     pub fn digest(&self) -> [u8; 32] {
         match self {
@@ -95,7 +106,7 @@ impl Change {
             // The browser may still add ink to the page. Keep a complete
             // replacement pending against its exact predecessor, even if
             // an external writer has rewritten the text into readable runs.
-            if matches!(held, Some(HeldInk::SplitText)) {
+            if matches!(held, Some(HeldInk::Retained)) {
                 // Overlay claims need these bytes during replay without an
                 // asset fetcher. The signed frame already chunks large pages.
                 return Ok(Some(Self::Opaque(
@@ -176,7 +187,7 @@ impl Change {
         name: &str,
         fetch: impl FnMut(&str) -> R<Vec<u8>>,
         pdf: Option<&mut Option<(Chunks, Vec<u8>)>>,
-    ) -> R<()> {
+    ) -> R<Option<Vec<u8>>> {
         match self {
             Self::File(_)
                 if name.ends_with("/ink") || name.ends_with("/overlay") || name == "directory" =>
@@ -209,16 +220,42 @@ impl Change {
         }
         if let Some(c) = self.chunks() {
             if !log.assets.get(&c.digest).is_some_and(|p| p == c) {
-                // Both paths use Chunks::visit, including the final digest.
-                if let Some(out) = pdf.filter(|_| name == "pdf" && c.len <= 128 << 20) {
-                    *out = None;
-                    *out = Some((c.clone(), c.read(&log.vault, ASSET, fetch)?));
-                } else {
-                    c.verify(&log.vault, ASSET, fetch)?;
+                // A later save can reuse the same asset as ink, so inspect
+                // the first authenticated chunk regardless of the first key.
+                // Only collect native candidates and a requested PDF.
+                let mut opening = pdf.filter(|_| name == "pdf" && c.len <= 128 << 20);
+                if let Some(out) = &mut opening {
+                    **out = None;
+                }
+                let mut first = true;
+                let mut bytes = None;
+                c.visit(&log.vault, ASSET, fetch, |chunk| {
+                    if first
+                        && (opening.is_some()
+                            || c.len <= 32 << 20 && chunk.starts_with(crate::codec::HEADER))
+                    {
+                        bytes = Some(Vec::with_capacity(c.len as usize));
+                    }
+                    first = false;
+                    if let Some(raw) = &mut bytes {
+                        raw.extend_from_slice(chunk);
+                    }
+                    Ok(())
+                })?;
+                if let Some(raw) = bytes {
+                    if c.len <= 32 << 20
+                        && raw.starts_with(crate::codec::HEADER)
+                        && ink::retained_page(&raw)
+                    {
+                        return Ok(Some(raw));
+                    }
+                    if let Some(out) = opening {
+                        *out = Some((c.clone(), raw));
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
     pub fn rewrap(
         &self,
@@ -432,8 +469,10 @@ fn fold_selected(
             let mut previous_patch = None;
             let mut edits = vec![];
             let mut state = None;
-            // A sole, authenticated split enrollment stays opaque. Only
-            // complete replacements with the exact prior digest may follow.
+            let mut intact = false;
+            let mut retained_budget = MAX_OBJECT_BYTES;
+            // Preserve a sole split enrollment as a complete observation.
+            // Only complete files can follow it, never sparse text deltas.
             let split_original = || {
                 if archive.is_some() || log.base(name).is_some() {
                     return None;
@@ -482,6 +521,23 @@ fn fold_selected(
             };
             let mut cut = anchor.map(|_| log.archive_cut.borrow_mut());
             let mut skip = 0;
+            // A linked draft has no Main receipts. Reuse only the exact
+            // selection verified at link time, never a newer Main head.
+            if let Some(raw) = log.linked_retained.get(name) {
+                skip = active()
+                    .take_while(|(_, row)| row.publications.is_empty())
+                    .count();
+                if active()
+                    .skip(skip)
+                    .any(|(_, row)| row.publications.is_empty())
+                {
+                    return Err(UNREADABLE);
+                }
+                if skip > 0 {
+                    intact = true;
+                    opaque = Some(File::Inline(raw.to_vec()));
+                }
+            }
             if let Some(existing) = cut.as_deref().and_then(Option::as_ref) {
                 if existing.matches(name, active()) {
                     skip = existing.rows.len();
@@ -589,6 +645,7 @@ fn fold_selected(
                 }
                 if edits.len() == 1 && matches!(v.data, Change::Opaque(Some(_), _)) {
                     if let Some(raw) = split_original() {
+                        intact = ink::retained_page(raw);
                         opaque = Some(File::Inline(raw.to_vec()));
                         edits.clear();
                     }
@@ -655,7 +712,52 @@ fn fold_selected(
                             opaque.as_ref().map(File::digest)
                         };
                         if installed != *prior {
-                            return Err(UNREADABLE);
+                            if !intact
+                                || archive.is_some()
+                                || binding.is_some()
+                                || pending.is_some()
+                                || conversion.is_some()
+                            {
+                                return Err(UNREADABLE);
+                            }
+                            let current = opaque
+                                .as_ref()
+                                .and_then(|old| old.retained(log))
+                                .ok_or(UNREADABLE)?;
+                            let joined = retained::concurrent(
+                                log,
+                                name,
+                                last_drop,
+                                active().take_while(|(at, _)| *at <= rank),
+                                current,
+                                &mut retained_budget,
+                            )?;
+                            opaque = Some(File::Inline(joined));
+                            continue;
+                        }
+                        // A preceding digest alone cannot prove that an
+                        // edit kept the column, earlier strokes and erases.
+                        // Require a complete enrollment or signed migration
+                        // followed by observations of that exact selection.
+                        if archive.is_none() && binding.is_none() {
+                            let follows = || {
+                                let old = opaque.as_ref()?.retained(log)?;
+                                let seen =
+                                    retained::observed(log, name, last_drop, rank, v).ok()?;
+                                if !active()
+                                    .take_while(|(at, _)| *at < rank)
+                                    .all(|(_, earlier)| earlier.visible(Some(seen)))
+                                {
+                                    return None;
+                                }
+                                ink::retained_join(old, old, f.retained(log)?)
+                            };
+                            intact = v.imported.is_some()
+                                || prior.is_none()
+                                    && (last_drop.is_none()
+                                        || retained::observed(log, name, last_drop, rank, v)
+                                            .is_ok())
+                                || intact && follows().is_some();
                         }
                         pending = None;
                         conversion = None;
@@ -678,6 +780,11 @@ fn fold_selected(
                         }
                     }
                 }
+                if intact && archive.is_none() && binding.is_none() && pending.is_none() {
+                    if let Some(raw) = f.retained(log).filter(|raw| ink::retained_page(raw)) {
+                        return Ok(Cached::Original(raw.to_vec(), f.digest()));
+                    }
+                }
                 if let (Some(hash), Some((raw, recovered))) = (pending, archive) {
                     if Sha256::digest(raw) != hash.finalize() {
                         return Err(UNREADABLE);
@@ -689,6 +796,9 @@ fn fold_selected(
             let Some(page) = ink::apply_borrowed(initial, &edits) else {
                 if initial.is_none() {
                     if let Some(raw) = split_original() {
+                        if binding.is_none() && ink::retained_page(raw) {
+                            return Ok(Cached::Original(raw.to_vec(), Sha256::digest(raw).into()));
+                        }
                         return Ok(Cached::Opaque(File::Inline(raw.to_vec())));
                     }
                     let expected = archive.as_ref().map(|(raw, _)| Sha256::digest(raw).into());

@@ -115,6 +115,16 @@ impl Log {
             {
                 main.view(name, Some(&domain))?;
             }
+            if path
+                .values()
+                .any(|v| matches!(v.data, Change::Opaque(..)) && v.visible(Some(selection)))
+            {
+                if let Ok(delta::Cached::Original(raw, _)) = main.view(name, Some(&domain)) {
+                    if ink::retained_page(&raw) {
+                        self.linked_retained.insert(name.clone(), raw.into());
+                    }
+                }
+            }
             for (at, entry) in path {
                 if entry.archive && !archive || !entry.visible(Some(selection)) {
                     continue;

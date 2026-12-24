@@ -73,7 +73,7 @@ type FileChange = (Option<Vec<u8>>, Option<Vec<u8>>);
 #[derive(Clone, Copy)]
 enum HeldInk {
     Orphan,
-    SplitText,
+    Retained,
     Replacement,
 }
 
@@ -323,6 +323,13 @@ pub struct Log {
     // their frozen input, and summaries cannot contain a restart.
     restarts: BTreeMap<String, BTreeSet<Rank>>,
     assets: BTreeMap<[u8; 32], wire::Chunks>,
+    // Older writers put large ink observations in external objects. Keep
+    // verified retained scenes by content so each branch can prove its own
+    // predecessor even when a later file arrived first.
+    retained: BTreeMap<[u8; 32], std::sync::Arc<[u8]>>,
+    // Private cache of exact frozen Main selections. This is never an
+    // assignment and never enters a published draft or guest edit.
+    linked_retained: BTreeMap<String, std::sync::Arc<[u8]>>,
     inherited_assets: BTreeSet<String>,
     prefix: Option<checkpoint::Prefix>,
     cache: std::cell::RefCell<BTreeMap<String, delta::Cached>>,
@@ -353,6 +360,8 @@ impl Log {
             restarts: BTreeMap::new(),
             prefix: None,
             assets: BTreeMap::new(),
+            retained: BTreeMap::new(),
+            linked_retained: BTreeMap::new(),
             inherited_assets: BTreeSet::new(),
             page_order: Default::default(),
             paper: Default::default(),
@@ -854,6 +863,7 @@ impl Log {
         }
         let mut changed = BTreeSet::new();
         let mut removed = BTreeSet::new();
+        let mut retained = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for (r, id, edits) in body
             .inherited
@@ -888,7 +898,9 @@ impl Log {
                 {
                     return Err(INVALID);
                 }
-                change.verify(self, name, &mut load, pdf.as_deref_mut())?;
+                if let Some(bytes) = change.verify(self, name, &mut load, pdf.as_deref_mut())? {
+                    retained.insert(change.chunks().ok_or(INVALID)?.digest, bytes.into());
+                }
                 if let Some(known) = self.paths.get(name).and_then(|m| m.get(r)) {
                     if !known.data.same(change) {
                         return Err(REUSE);
@@ -946,6 +958,7 @@ impl Log {
                 slot.publications.insert(rank.clone());
             }
         }
+        self.retained.extend(retained);
         self.invalidate(&changed, &removed);
         let receipt = Receipt {
             intent: body.intent,
@@ -1398,7 +1411,12 @@ impl Log {
     #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn needs_originals(&self) -> R<bool> {
         Ok(self.folded_photo_evidence()
-            || self.prefix.is_some() && !self.paper_scope(None)?.expand.is_empty())
+            || self.prefix.is_some() && !self.paper_scope(None)?.expand.is_empty()
+            // Older summaries had no inline proof for large retained
+            // originals. A subsequent inline edit cannot supply that proof.
+            || self.prefix.as_ref().is_some_and(|prefix| self.paths.values().any(|path|
+                path.values().any(|v| matches!(v.data, Change::Opaque(_, delta::File::External(_)))
+                    && v.visible(Some(&prefix.have))))))
     }
 
     // A retained tablet original is readable as one exact file. It is

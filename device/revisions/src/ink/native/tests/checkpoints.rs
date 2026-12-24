@@ -1182,7 +1182,13 @@ fn split_pair_keeps_the_signed_original_and_complete_replacements() {
         let pkg = log.prepare(ctx, "edit", batch).unwrap();
         log.receive(&pkg.save, &pkg.objects).unwrap();
         saves.push(pkg);
-        assert_eq!(log.pending(), [key]);
+        // A frozen column can carry independent pens. The unrelated
+        // full rewrite still has no matching character identities.
+        if bytes == &rewrite {
+            assert_eq!(log.pending(), [key]);
+        } else {
+            assert!(log.pending().is_empty());
+        }
         assert_eq!(log.file_hash("", key).unwrap(), Some(Vault::id(bytes)));
         assert_eq!(read(&log, "").as_ref(), Some(bytes));
     }
@@ -1855,6 +1861,7 @@ mod import;
 mod variants;
 
 mod repeated;
+mod retained;
 mod scene_info;
 
 mod unattached;

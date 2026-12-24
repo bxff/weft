@@ -479,7 +479,11 @@ async fn interrupted_installs_converge() {
         let crash = crash::Crash::generate(seed);
         let result = AssertUnwindSafe(async {
             exercise(&case, &mut probe).await?;
-            crash.run(&mut probe).await
+            crash.run(&mut probe).await?;
+            if seed % 16 == 0 {
+                crash::indexed_restart(seed / 16, &mut probe).await?;
+            }
+            Ok::<_, io::Error>(())
         })
         .catch_unwind()
         .await;

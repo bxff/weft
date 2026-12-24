@@ -738,7 +738,27 @@ impl Notebook {
                     #[cfg(test)]
                     exit_after("before-index");
                     store
-                        .certify_page_for_refresh(doc, page, &prior, &c.target)
+                        .certify_page_for_refresh(doc, page, &prior, &c.target, |digest, size| {
+                            // This exception certifies only a completed install.
+                            // Never authorize a page write, cancellation or
+                            // acknowledgement of a later pen from index data.
+                            complete
+                                && !cancel
+                                && original.is_none()
+                                && changes.iter().all(|part| {
+                                    part.continued.is_none()
+                                        && matches!(
+                                            part.target_file,
+                                            Target::Ink(_) | Target::Metadata(_)
+                                        )
+                                })
+                                && tokio::task::block_in_place(|| {
+                                    self.journal
+                                        .lock()
+                                        .unwrap()
+                                        .matches_earlier_index(&delivery, doc, c.key, digest, size)
+                                })
+                        })
                         .await?;
                     #[cfg(test)]
                     exit_after("after-index");
