@@ -1,4 +1,4 @@
-import { expect, type Page } from '@playwright/test'
+import { expect, type Browser, type Page } from '@playwright/test'
 import { flowSeeds } from '../scripts/flow-seeds'
 import { directoryId, notebookAppend } from './v3'
 import { button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
@@ -86,6 +86,18 @@ async function show(page: Page, visible: boolean) {
     }, visible)
 }
 
+async function countOutboxWrites(page: Page) {
+    await page.evaluate(() => {
+        const add = IDBObjectStore.prototype.add
+        const directory = 'v3/send/' + location.hash.slice(1).split('/')[0] + '/'
+        IDBObjectStore.prototype.add = function (value, key) {
+            if (typeof key === 'string' && key.startsWith('v3/send/') && !key.startsWith(directory))
+                this.transaction.addEventListener('complete', () => window.weftWatch.writes++)
+            return add.call(this, value, key)
+        }
+    })
+}
+
 async function writeLabel(page: Page, text: string, y: number) {
     await button(page, 'Text — T').click()
     const box = (await canvas(page).boundingBox())!
@@ -94,6 +106,7 @@ async function writeLabel(page: Page, text: string, y: number) {
     await expect(shape.locator('[contenteditable=true]')).toBeFocused()
     await page.keyboard.type(text)
     await canvas(page).click({ position: { x: 210, y: 340 } })
+    await expect(shape.locator('[contenteditable=true]')).toHaveCount(0)
     await expect(shape.filter({ hasText: text })).toHaveText(text)
 }
 
@@ -103,10 +116,20 @@ async function label(page: Page, text: string) {
     await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
 }
 
-test('three visible tabs without Web Locks leave connections for edits and poll for updates', async ({ page, context }) => {
+async function checkFreshReader(browser: Browser, code: string, name: string, text: string) {
+    const reader = await browser.newPage()
+    try {
+        await login(reader)
+        await unlock(reader, code)
+        await openNotebook(reader, name)
+        await expect(reader.locator('.tl-shape[data-shape-type=text]')).toHaveText(text)
+    } finally { await reader.close() }
+}
+
+test('three visible tabs without Web Locks leave connections for edits and poll for updates', async ({ page, context, browser }) => {
     await context.addInitScript(() => Object.defineProperty(navigator, 'locks', { value: undefined, configurable: true }))
     await observe(page)
-    await createLibrary(page)
+    const code = await createLibrary(page)
     await createItem(page, 'Shared')
     await openNotebook(page, 'Shared')
     const tabs = [page]
@@ -118,12 +141,54 @@ test('three visible tabs without Web Locks leave connections for edits and poll 
         tabs.push(tab)
     }
     const before = await count(tabs[2]!, 'pulls')
-    await label(page, 'Staged text')
+    await countOutboxWrites(page)
+    const directory = directoryId(page)
+    let accepted = false
+    context.on('response', r => { if (r.ok() && notebookAppend(r.request(), directory)) accepted = true })
+    await writeLabel(page, 'Staged text', 260)
+    await expect.poll(async () => ({
+        committed: await count(page, 'writes') > 0,
+        accepted,
+        synced: await page.getByText('Synced with Weft.', { exact: true }).isVisible(),
+    }), { timeout: 5000 }).toEqual({ committed: true, accepted: true, synced: true })
     await expect.poll(() => count(tabs[2]!, 'pulls'), { timeout: 12_000 }).toBeGreaterThan(before)
     for (const tab of tabs) {
         expect(await count(tab, 'opened')).toBe(0)
         await expect(tab.locator('.tl-shape[data-shape-type=text]')).toHaveText('Staged text', { timeout: 12_000 })
     }
+    await checkFreshReader(browser, code, 'Shared', 'Staged text')
+})
+
+test('a receipt that arrives during a pointer gesture is rechecked when the gesture ends', async ({ page, context, browser }) => {
+    await context.addInitScript(() => Object.defineProperty(navigator, 'locks', { value: undefined, configurable: true }))
+    await observe(page)
+    const code = await createLibrary(page)
+    await createItem(page, 'While pointing')
+    await openNotebook(page, 'While pointing')
+    const directory = directoryId(page)
+    await page.evaluate(() => { window.weftWatch.hold = 'append' })
+    const accepted = page.waitForResponse(r => r.ok() && notebookAppend(r.request(), directory))
+    await writeLabel(page, 'On the move', 260)
+    await accepted
+    await expect.poll(() => page.evaluate(() => window.weftWatch.held)).toBe(true)
+    const box = (await canvas(page).boundingBox())!
+    await page.mouse.move(box.x + 145, box.y + 360)
+    await page.mouse.down()
+    const seen = await count(page, 'pulls')
+    await page.evaluate(() => window.weftWatch.release!())
+    await expect.poll(() => count(page, 'pulls')).toBeGreaterThan(seen)
+    await quiet(page)
+    await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+    let rechecked = false
+    page.on('response', r => {
+        const match = /^\/api\/encrypted\/v3\/([a-f0-9]{32})\/inventory$/.exec(new URL(r.url()).pathname)
+        if (match && match[1] !== directory && r.ok()) rechecked = true
+    })
+    await page.mouse.up()
+    await expect.poll(async () => ({
+        rechecked, synced: await page.getByText('Synced with Weft.', { exact: true }).isVisible(),
+    }), { timeout: 2500 }).toEqual({ rechecked: true, synced: true })
+    await checkFreshReader(browser, code, 'While pointing', 'On the move')
 })
 
 test('simultaneous tabs share owner connections, hand off on hide, and stop offline or in Settings',
@@ -377,15 +442,7 @@ for (const seed of flowSeeds(2)) test(`tab handoff seed ${seed} keeps edits acro
         await feeds(peer, 0)
         // Each label needs its own committed outbox entry before we can
         // terminate this tab. A stale previous status must never count.
-        await peer.evaluate(() => {
-            const add = IDBObjectStore.prototype.add
-            const directory = 'v3/send/' + location.hash.slice(1).split('/')[0] + '/'
-            IDBObjectStore.prototype.add = function (value, key) {
-                if (typeof key === 'string' && key.startsWith('v3/send/') && !key.startsWith(directory))
-                    this.transaction.addEventListener('complete', () => window.weftWatch.writes++)
-                return add.call(this, value, key)
-            }
-        })
+        await countOutboxWrites(peer)
         for (let i = 1; i < local; i++) {
             const prior = await count(peer, 'writes')
             await writeLabel(peer, labels[i]!, y(i))

@@ -419,6 +419,14 @@
     }
 
     let receiptView: NotebookPage | undefined
+    // A receipt and its follow-up can both arrive while the pen is down.
+    // Recheck that canvas once on release, without polling through a gesture.
+    let waitingForIdle: NotebookPage | undefined
+    function resumeHandoff() {
+        if (!waitingForIdle || waitingForIdle !== canvas) return
+        waitingForIdle = undefined
+        hint()
+    }
     const awaitingReceipt = () => status === 'saved' || paused || deferred
     let outgoing = false
     function interval() {
@@ -512,8 +520,13 @@
             }
         }
         const held = await book.exchangeEditor(undefined, signal)
-        if (!current() || !editor?.idleNotebook()) return
+        if (!current()) return
         const target = book.editorUpdate()
+        if (!editor?.idleNotebook()) {
+            if (target || status === 'saved') waitingForIdle = view
+            return
+        }
+        waitingForIdle = undefined
         if (target) {
             const repair = book.editorRepair
             // Keep accepting input throughout the download. A pen stroke
@@ -524,7 +537,9 @@
             const next = order.indexOf(page)
             const data = next < 0 ? undefined : await book.page(target, page, true)
             const idle = editor?.idleNotebook()
-            if (!current() || header?.picking() || idle?.localRevision !== parent || repair !== book.editorRepair) return
+            if (!current()) return
+            if (!idle) waitingForIdle = view
+            if (header?.picking() || idle?.localRevision !== parent || repair !== book.editorRepair) return
             const foreground = busy
             // A background handoff also replaces the header. Keep keyboard
             // focus after a rename unless the user moved to another control.
@@ -697,7 +712,7 @@
         session?.book.close()
         inspecting = branchDialog = false
         branches = branch = undefined
-        receiptView = undefined
+        receiptView = waitingForIdle = undefined
         session = canvas = preview = retained = undefined
         tools = {}
         recovered = []
@@ -821,8 +836,17 @@
                     status = message
                 } else notice = message
             },
-            editingText: active => { if (canvas === view) typing = active },
-            pendingShapes: pending => { if (canvas === view) pendingShapes = pending },
+            pointerReleased: () => { if (canvas === view) resumeHandoff() },
+            editingText: active => {
+                if (canvas !== view) return
+                typing = active
+                if (!active) resumeHandoff()
+            },
+            pendingShapes: pending => {
+                if (canvas !== view) return
+                pendingShapes = pending
+                if (!pending) resumeHandoff()
+            },
             hiddenShapes: shapes => { if (canvas === view) hiddenShapes = shapes },
             pendingText: async (text, final) => {
                 if (final) {
@@ -854,6 +878,7 @@
         }
         notice = undefined
         pendingText = typing = pendingShapes = false
+        waitingForIdle = undefined
         canvas = view
         if (!retained) {
             recovered = []
