@@ -46,20 +46,17 @@ This restriction buys us a particularly useful property. We can work out which l
 
 Here’s one of the generated pairs of editing sessions, from seed 340.
 
-```json
-[
-  [
-    {"Draw": ["Lower", 41]},
-    {"Draw": ["Lower", 133]},
-    {"Draw": ["Upper", 20]},
-    {"Hide": "Upper"}
-  ],
-  [
-    {"Move": [0, "Upper"]},
-    {"Move": [0, "Upper"]},
-    {"Erase": 0}
-  ]
-]
+```text
+Seed 340 · four lines on two layers
+├── Left
+│   ├── Draw 41 on Lower
+│   ├── Draw 133 on Lower
+│   ├── Draw 20 on Upper
+│   └── Hide Upper
+└── Right
+    ├── Move line 0 to Upper
+    ├── Move line 0 on Upper again
+    └── Erase line 0
 ```
 
 The number in each `Draw` determines the pen color and coordinates. Zero selects the first line in the second person’s list. Moving it twice updates that slot, so the final erase still refers to the same line. That line has had three IDs by the time it’s erased. The other person’s page still contains the original. Merging it mustn’t bring the line back.
@@ -145,5 +142,15 @@ WEFT_HISTORY_SEED=340 cargo test --locked --no-default-features -p weft-revision
 On failure the test removes one edit at a time, retaining a shorter history only if it’s valid and fails the same way. Pass the resulting JSON as `WEFT_HISTORY_REPLAY` in place of the seed.
 
 We also tried deliberately giving the separate tablet reader test one person’s page in place of the merged result. Its reducer cut the failing case from three edits to one.
+
+A pull request samples a few histories. For a two-hour run on a development machine, start in the repository root.
+
+```sh
+python3 scripts/history-batches.py \
+  "$HOME/.cache/weft/histories" \
+  --release --seconds 7200
+```
+
+Running the command again resumes at the first unconfirmed batch. Omit `--seconds 7200` to keep going until interrupted. A seed selects both a pair of drawings and a separate installation fault. The two tests use different pages. [The runner](https://github.com/bxff/weft/blob/main/docs/history-batches.md) needs an explicit comparator to check a second reader.
 
 The repository includes the Rust and browser tests. The comparison with `xochitl` used a separate local harness and that specific firmware build. It checks the pages the editor saves. Whether the letters appeared in the right place on the physical display is a separate test.

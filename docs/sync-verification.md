@@ -2,7 +2,7 @@
 
 A browser label once reached the relay with every stroke intact. The tablet had newer handwriting, but its `.tree` file still named an older version of the page. The installer wouldn't replace a page it couldn't account for. Replaying the page merge a million times would have missed the failure. The first test ended before the installer ran.
 
-Follow the same save through four checks.
+Four tests ask different questions about a save. They use separate fixtures.
 
 1. **Saved locally.** Close the writing tab. A second tab must be able to find the edit in IndexedDB.
 2. **Received.** Start a client with no browser cache. Verify the signed ranges it can actually read from the relay. A missing acknowledgement can cause a retry. It can't create a second save.
@@ -64,6 +64,19 @@ Weft now uses the sealed local observation to reconstruct one possible earlier e
 A character such as 🌱 occupies two UTF-16 positions. Some early text runs allocated one. Moving the next character to make the numbers line up would also move the targets of later edits. Weft keeps that column byte for byte. It can still combine independent strokes on the page and replay a witnessed pen erase. If two writers replaced the column differently, both signed versions remain in History.
 
 Update each reader before opening a merged page of this kind. An older reader can still recover individual versions from the signed saves. It can reject a checkpoint containing the new combined drawing.
+
+## What if xochitl saves different bytes?
+
+Open a page and save it without drawing. Even that can increment `PageInfo`. A whole-file hash tells us the file changed. What Weft does next depends on the comparison.
+
+| Question | Decision |
+| --- | --- |
+| Did the editor make an edit? | [Capture](../device/revisions/src/journal/capture.rs) compares against the writer’s last physical copy. It keeps the exact observation. A different numbering of authors can produce an empty edit after resolving their UUIDs. Missing ink alone does not prove an erase. |
+| Can the installer acknowledge this delivery? | [Delivery](../device/rmsyncd/src/encrypted/delivery.rs) checks the exact target and the recorded predecessor. Matching visible strokes cannot clear the receipt. Unexpected bytes require another observation. See the index check above. |
+| Did two clients replay the same saves? | [Agreement](../device/revisions/src/log/agreement.rs) compares the same signed selection under the same rules. It checks the exact ink files and the reconstructed state, including evidence of moves and erasures that can be absent from a standalone page. Equal state with different bytes is accepted here. |
+| What if the states differ? | The [browser](../device/revisions/stream.ts) protects the local copy and replays original saves without the checkpoint. The [tablet](../device/revisions/src/relay/agreement.rs) rechecks its journal. Persistent disagreement holds installation. The relay cannot decide which drawing is right. |
+
+A [checkpoint that fails validation](../device/revisions/src/log/checkpoint.rs) can be skipped. Rebuilding the page needs the original saves, which may require a connection.
 
 ## Run the checks
 
