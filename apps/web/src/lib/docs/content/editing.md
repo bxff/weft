@@ -45,6 +45,10 @@ Each save lists the edits the device had already seen. That lets both devices co
 
 Retrying a save won’t duplicate a stroke. If two tablets reuse a stroke ID, Weft checks the ink and layer position. You can erase the marks independently when Weft can tell them apart.
 
+**Saved in its original tablet format** means Weft kept the page intact. [Update the companion](/docs/tools#update-an-encrypted-tablet) and reload the browser. On some older pages, Weft can combine new pen strokes while leaving the original typed text alone.
+
+**Weft couldn’t merge** means there are separate versions. Open **History** on that page to compare them. Checking for updates again won’t choose between them.
+
 If an offline edit would undo a restore, Weft keeps it under **History → Saved separately**. You can keep editing the restored page.
 
 For a page someone deleted while you were offline, open **History** on another page. Choose **Saved separately · Removed page** and look for the old page number. Choose **Back** to leave the read-only preview.

@@ -84,9 +84,13 @@ Each page must match exactly one original page, including its background and pho
 
 Weft syncs automatically. The cloud button in the editor checks for updates immediately.
 
-Tap the ring in Library or hover over it for counts. Green means synced with Weft, blue means transferring, gray means waiting and red means **Not syncing**. A notebook can count as synced with Weft while its reMarkable copy is pending.
+Tap the ring in Library or hover over it. Green means synced with Weft, blue means transferring, gray means waiting and red means **Not syncing**.
 
-During a scan, the ring shows the files counted so far. **Last known counts** means the tablet hasn’t sent new numbers yet. A page saved in its original tablet format can be backed up even if Weft can’t combine its edits. If a version needs review, open **History** on the affected page.
+- **Checking files** means the tablet is scanning your library. Counts may be partial. **Last known counts** come from an earlier report.
+- **Queued** files are waiting for a turn. **Last synced** appears when the tablet confirms it’s caught up.
+- **Local copies to sync** means Weft is still checking or updating files in reMarkable’s folder on the tablet. A notebook can already be backed up in Weft while its second copy waits.
+
+If the editor asks you to check a version, open [History on that page](/docs/editing#when-edits-overlap).
 
 In [Settings](/settings), open **Storage & sync**. Uncheck a file or folder to hide it from **My files** and pause sync. Weft keeps any copies you’ve already synced. Check it again to resume. Resuming a folder leaves individually paused files alone.
 
