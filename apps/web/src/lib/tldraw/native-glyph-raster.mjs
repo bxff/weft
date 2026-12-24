@@ -23,7 +23,14 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
     return api
   }
   function prime() {
-    return runtime ??= initializeRuntime()
+    if (!runtime) {
+      const pending = initializeRuntime()
+      runtime = pending
+      // An optional warm-up may fail before the network recovers. Keep
+      // sharing successful or in-flight loads, not a permanently failed one.
+      void pending.catch(() => { if (runtime === pending) runtime = undefined })
+    }
+    return runtime
   }
 
   async function warmFaces(rows) {
