@@ -46,3 +46,7 @@ Start the authenticated document request earlier and overlap it with the editor 
 The standalone `@weft/rm-ink/paper-pro` entry point paints ordered native strokes into a white Paper Pro backing. Its synthetic pixel tests run under the existing repository CI. The full editor uses this worker for supported ink stacks on blank notebook pages. The synthetic SDK benchmark above mounts a shape renderer directly and measures the SVG paint path.
 
 For a future editor adapter, retain tldraw geometry and editing in the existing shape records. Build ordered visible tiles off the camera and input path. Use one page surface for eligible layer stacks. Cache by document revision, backing, scale and tile origin. Keep exact tile sampling during zoom and show a new generation only when the matching viewport is ready. Index strokes by bounds, query the visible region first, and send only the necessary point ranges to workers. Repaint from backing in stroke order after edits, including strokes that overlap the dirty region.
+
+## Resident renderer milestone and reproducibility
+
+See [the retained-ink milestone](../../../tools/benchmarks/retained-renderer/README.md) for the 96-page synthetic two-editor experiment, full-DPR pixel proof, preserved measurement data and independent strict presentation audit. The recorded 16.667 ms p95 is a Chrome feedback upper-bound result, not certification of the 120 Hz goal.

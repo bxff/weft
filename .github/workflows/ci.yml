@@ -53,6 +53,8 @@ jobs:
         with:
           node-version: "22.22.3"
       - run: bun install --frozen-lockfile
+      - name: Replay the recorded retained-renderer benchmark audit
+        run: python3 -B tools/benchmarks/retained-renderer/verify-results.py recorded
       - run: node --test scripts/pages-smoke.test.mjs scripts/selfhost-update-channel.test.mjs scripts/selfhost-upgrade.test.mjs
       - name: Install and use the packed page codec
         run: npm run test:package --workspace @weft/rm-format

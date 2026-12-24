@@ -1,0 +1,262 @@
+[
+  {
+    "artifact": "results/compound-quiet-control.json",
+    "headless": false,
+    "views": [
+      {
+        "inputs": 287,
+        "sent": 288,
+        "trusted": 287,
+        "eager": {
+          "True": 286
+        },
+        "proposals": 286,
+        "exact288InputGate": false,
+        "targetAlgebraMatches": true,
+        "settleCheck": {
+          "cameraFinal": {
+            "x": 441.2195479630118,
+            "y": 122.20550714497921,
+            "z": 1.0153675241006261
+          },
+          "target": {
+            "x": 441.2195479630118,
+            "y": 122.20550714497921,
+            "z": 1.0153675241006261
+          },
+          "reconstructed": {
+            "x": 441.2195479630111,
+            "y": 122.2055071449793,
+            "z": 1.0153675241006261
+          },
+          "deltas": 287,
+          "nonzero": 286,
+          "deltaTargetError": 6.821210263296962e-13,
+          "finalTargetError": 0
+        },
+        "inWindowExactAppMarks": 278,
+        "appCommits": 282,
+        "fallbackCount": 0,
+        "propGapsMs": {
+          "p50": 8.40499997138977,
+          "p95": 10.5799999833107,
+          "p99": 12.910000026226044
+        },
+        "propBurstsUnder4ms": 3,
+        "propGapsOver12ms": 4,
+        "listenerToProposalMs": {
+          "p50": 0.06511718034744263,
+          "p95": 0.10997068881988525,
+          "p99": 0.14998048543930054
+        },
+        "validatedGpuCallbackGapsMs": {
+          "p50": 8.745000004768372,
+          "p95": 11.639999985694885,
+          "p99": 15.479999959468842
+        },
+        "workToCommitMs": {
+          "p50": 9.759999990463257,
+          "p95": 13.995000004768372,
+          "p99": 21.224999964237213
+        },
+        "readyToCommitMs": {
+          "p50": 1.7049999833106995,
+          "p95": 2.4100000262260437,
+          "p99": 4.160000026226044
+        }
+      },
+      {
+        "inputs": 286,
+        "sent": 288,
+        "trusted": 286,
+        "eager": {
+          "True": 285
+        },
+        "proposals": 285,
+        "exact288InputGate": false,
+        "targetAlgebraMatches": true,
+        "settleCheck": {
+          "cameraFinal": {
+            "x": 441.21967625393313,
+            "y": 122.20565462226597,
+            "z": 1.0153672288680191
+          },
+          "target": {
+            "x": 441.21967625393313,
+            "y": 122.20565462226597,
+            "z": 1.0153672288680191
+          },
+          "reconstructed": {
+            "x": 441.2196762539325,
+            "y": 122.2056546222662,
+            "z": 1.0153672288680191
+          },
+          "deltas": 286,
+          "nonzero": 285,
+          "deltaTargetError": 6.252776074688882e-13,
+          "finalTargetError": 0
+        },
+        "inWindowExactAppMarks": 276,
+        "appCommits": 279,
+        "fallbackCount": 0,
+        "propGapsMs": {
+          "p50": 8.399999976158142,
+          "p95": 10.560000002384186,
+          "p99": 14.840000033378601
+        },
+        "propBurstsUnder4ms": 4,
+        "propGapsOver12ms": 5,
+        "listenerToProposalMs": {
+          "p50": 0.0748828649520874,
+          "p95": 0.1151074767112732,
+          "p99": 0.1550586223602295
+        },
+        "validatedGpuCallbackGapsMs": {
+          "p50": 8.675000011920929,
+          "p95": 11.360000014305115,
+          "p99": 16.089999973773956
+        },
+        "workToCommitMs": {
+          "p50": 10.659999966621399,
+          "p95": 14.300000011920929,
+          "p99": 20.42500001192093
+        },
+        "readyToCommitMs": {
+          "p50": 1.824999988079071,
+          "p95": 2.725000023841858,
+          "p99": 6.164999961853027
+        }
+      }
+    ]
+  },
+  {
+    "artifact": "results/compound-quiet-candidate.json",
+    "headless": false,
+    "views": [
+      {
+        "inputs": 287,
+        "sent": 288,
+        "trusted": 287,
+        "eager": {
+          "True": 286
+        },
+        "proposals": 286,
+        "exact288InputGate": false,
+        "targetAlgebraMatches": true,
+        "settleCheck": {
+          "cameraFinal": {
+            "x": 441.22401086606874,
+            "y": 122.21063749112892,
+            "z": 1.015357253837185
+          },
+          "target": {
+            "x": 441.22401086606874,
+            "y": 122.21063749112892,
+            "z": 1.015357253837185
+          },
+          "reconstructed": {
+            "x": 441.22401086607016,
+            "y": 122.21063749112976,
+            "z": 1.0153572538371822
+          },
+          "deltas": 287,
+          "nonzero": 286,
+          "deltaTargetError": 1.4210854715202004e-12,
+          "finalTargetError": 0
+        },
+        "inWindowExactAppMarks": 279,
+        "appCommits": 282,
+        "fallbackCount": 0,
+        "propGapsMs": {
+          "p50": 8.510000050067902,
+          "p95": 16.12000000476837,
+          "p99": 17.719999969005585
+        },
+        "propBurstsUnder4ms": 28,
+        "propGapsOver12ms": 28,
+        "listenerToProposalMs": {
+          "p50": 0.06988281011581421,
+          "p95": 0.1349511742591858,
+          "p99": 0.18507808446884155
+        },
+        "validatedGpuCallbackGapsMs": {
+          "p50": 8.745000004768372,
+          "p95": 13.030000030994415,
+          "p99": 17.235000014305115
+        },
+        "workToCommitMs": {
+          "p50": 9.479999959468842,
+          "p95": 14.280000030994415,
+          "p99": 19.480000019073486
+        },
+        "readyToCommitMs": {
+          "p50": 1.7099999785423279,
+          "p95": 2.7699999809265137,
+          "p99": 4.655000030994415
+        }
+      },
+      {
+        "inputs": 288,
+        "sent": 288,
+        "trusted": 288,
+        "eager": {
+          "True": 287
+        },
+        "proposals": 287,
+        "exact288InputGate": true,
+        "targetAlgebraMatches": true,
+        "settleCheck": {
+          "cameraFinal": {
+            "x": 441.2194835533623,
+            "y": 122.20543310263679,
+            "z": 1.0153676723249652
+          },
+          "target": {
+            "x": 441.2194835533623,
+            "y": 122.20543310263679,
+            "z": 1.0153676723249652
+          },
+          "reconstructed": {
+            "x": 441.2194835533612,
+            "y": 122.20543310263625,
+            "z": 1.015367672324966
+          },
+          "deltas": 288,
+          "nonzero": 287,
+          "deltaTargetError": 1.0800249583553523e-12,
+          "finalTargetError": 0
+        },
+        "inWindowExactAppMarks": 278,
+        "appCommits": 282,
+        "fallbackCount": 0,
+        "propGapsMs": {
+          "p50": 8.430000007152557,
+          "p95": 16.435000002384186,
+          "p99": 18.25
+        },
+        "propBurstsUnder4ms": 29,
+        "propGapsOver12ms": 31,
+        "listenerToProposalMs": {
+          "p50": 0.06504881381988525,
+          "p95": 0.12999022006988525,
+          "p99": 0.16004878282546997
+        },
+        "validatedGpuCallbackGapsMs": {
+          "p50": 8.600000023841858,
+          "p95": 12.48499995470047,
+          "p99": 14.879999995231628
+        },
+        "workToCommitMs": {
+          "p50": 9.969999969005585,
+          "p95": 14.679999947547913,
+          "p99": 22.299999952316284
+        },
+        "readyToCommitMs": {
+          "p50": 1.9800000190734863,
+          "p95": 3.2450000047683716,
+          "p99": 5.275000035762787
+        }
+      }
+    ]
+  }
+]

@@ -1,3 +1,4 @@
+import type { Band } from './command-bands'
 import { orderedOps, gpuGrain } from './ordered-ops'
 import { PaperProPen, Pen } from '@weft/rm-format'
 import { type NativeStroke, type NativeCamera } from '@weft/rm-ink/paper-pro'
@@ -320,6 +321,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
         gl!.deleteBuffer(c.vb)
     }
     function clear() {
+        ops.clear()
         chunks.forEach(release)
         chunks = []
     }
@@ -528,7 +530,12 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             old.forEach(release)
             allocated = true
         },
-        paint(v: NativeCamera) {
+        nativeResidentGeometry:()=>ops.nativeResidentGeometry(),
+        nativeResidentIsGrainOnly:()=>!needsCompositing,
+        canOverlap(v:NativeCamera,count:number){return needsCompositing&&ops.canOverlap(v,count)},
+        warm(v:NativeCamera){return needsCompositing&&ops.warm(v)},
+        prepare(v:NativeCamera){return needsCompositing?ops.prepare(v):undefined},
+        paint(v: NativeCamera,bands?:Band[]) {
             if (
                 v.width > maxSize || v.height > maxSize ||
                 !Number.isFinite(v.scale) ||
@@ -716,7 +723,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                     }
                 }
             gl.disable(gl.SCISSOR_TEST)
-            if (needsCompositing) ops.finish(v)
+            if (needsCompositing) ops.finish(v,bands)
             if (allocated) {
                 allocated = false
                 if (gl.getError() !== gl.NO_ERROR) throw Error('Ink geometry allocation failed')

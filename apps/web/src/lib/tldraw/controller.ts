@@ -634,50 +634,60 @@ export class StudioController {
     }
 
     private centered?: boolean
+    private nativeExtentCache?: { key:string; minX:number; maxY:number; isPaperProScene:boolean; centeredHint?: { rootX?: number } }
+
 
     /** Page rect derived from the native paper size and visible content. */
     getPageGeometry(): PageGeometry {
-        let minX = Infinity
-        let maxY = -Infinity
-        let isPaperProScene = false
-        // text-anchored ink renders at (x + anchorX, y + anchor line Y); extents
-        // must use the rendered positions or the centered latch reads the wrong
-        // minX and the page bottom lands mid-drawing
-        const anchorOff = this.anchorOffsetByItem()
-        for (const block of this.session.document.blocks) {
-            if (block.type === 'sceneInfo' && block.paperSize) {
-                isPaperProScene ||= block.paperSize.includes(PAPER_PRO_SCREEN_WIDTH) &&
-                    block.paperSize.includes(PAPER_PRO_SCREEN_HEIGHT)
-            } else if (block.type === 'sceneGlyphItem' && !block.deletedLength && block.glyph) {
-                const off = anchorOff.get(crdtIdKey(block.itemId))
-                for (const rect of block.glyph.rectangles) {
-                    if (!drawableRect(rect)) continue
-                    minX = Math.min(minX, rect.x + (off?.dx ?? 0))
-                    maxY = Math.max(maxY, rect.y + rect.h + (off?.dy ?? 0))
-                }
-            } else if (block.type === 'sceneLineItem' && block.deletedLength === 0 && block.line) {
-                const off = anchorOff.get(crdtIdKey(block.itemId))
-                const dx = off?.dx ?? 0
-                const dy = off?.dy ?? 0
-                for (const p of block.line.points) {
-                    if (p.x + dx < minX) minX = p.x + dx
-                    if (p.y + dy > maxY) maxY = p.y + dy
-                }
-            } else if (
-                block.type === 'sceneImageItem' &&
-                block.deletedLength === 0 &&
-                block.image
-            ) {
-                // an image near the bottom must grow the page like ink.
-                const off = anchorOff.get(crdtIdKey(block.itemId))
-                const dx = off?.dx ?? 0
-                const dy = off?.dy ?? 0
-                const v = block.image.vertices
-                for (let i = 0; i + 1 < v.length; i += 4) {
-                    if (v[i]! + dx < minX) minX = v[i]! + dx
-                    if (v[i + 1]! + dy > maxY) maxY = v[i + 1]! + dy
+        const key = `${this.session.viewKey}|f${this.layoutGen}`
+        const force = import.meta.env.MODE === 'benchmark' && (globalThis as any).__weftColdGeo === true
+        const cached = !force && this.nativeExtentCache?.key === key ? this.nativeExtentCache : undefined
+        let minX = cached?.minX ?? Infinity
+        let maxY = cached?.maxY ?? -Infinity
+        let isPaperProScene = cached?.isPaperProScene ?? false
+        if (!cached) {
+            // text-anchored ink renders at (x + anchorX, y + anchor line Y); extents
+            // must use the rendered positions or the centered latch reads the wrong
+            // minX and the page bottom lands mid-drawing
+            const anchorOff = this.anchorOffsetByItem()
+            for (const block of this.session.document.blocks) {
+                if (block.type === 'sceneInfo' && block.paperSize) {
+                    isPaperProScene ||= block.paperSize.includes(PAPER_PRO_SCREEN_WIDTH) &&
+                        block.paperSize.includes(PAPER_PRO_SCREEN_HEIGHT)
+                } else if (block.type === 'sceneGlyphItem' && !block.deletedLength && block.glyph) {
+                    const off = anchorOff.get(crdtIdKey(block.itemId))
+                    for (const rect of block.glyph.rectangles) {
+                        if (!drawableRect(rect)) continue
+                        minX = Math.min(minX, rect.x + (off?.dx ?? 0))
+                        maxY = Math.max(maxY, rect.y + rect.h + (off?.dy ?? 0))
+                    }
+                } else if (block.type === 'sceneLineItem' && block.deletedLength === 0 && block.line) {
+                    const off = anchorOff.get(crdtIdKey(block.itemId))
+                    const dx = off?.dx ?? 0
+                    const dy = off?.dy ?? 0
+                    for (const p of block.line.points) {
+                        if (p.x + dx < minX) minX = p.x + dx
+                        if (p.y + dy > maxY) maxY = p.y + dy
+                    }
+                } else if (
+                    block.type === 'sceneImageItem' &&
+                    block.deletedLength === 0 &&
+                    block.image
+                ) {
+                    // an image near the bottom must grow the page like ink.
+                    const off = anchorOff.get(crdtIdKey(block.itemId))
+                    const dx = off?.dx ?? 0
+                    const dy = off?.dy ?? 0
+                    const v = block.image.vertices
+                    for (let i = 0; i + 1 < v.length; i += 4) {
+                        if (v[i]! + dx < minX) minX = v[i]! + dx
+                        if (v[i + 1]! + dy > maxY) maxY = v[i + 1]! + dy
+                    }
                 }
             }
+            // A temporary layout failure can return old anchor offsets. Don't cache that fallback.
+            if (!force && this.anchorOffCache?.key === key)
+                this.nativeExtentCache = { key, minX, maxY, isPaperProScene }
         }
         // the typed-text column's bottom is content too: a long text page with
         // little ink must still grow past its last line. Cached per doc
@@ -716,7 +726,10 @@ export class StudioController {
         // guides are separate. Older pages can store the classic size even
         // when viewed on a Paper Pro, so only its explicit size proves that a
         // right-only or empty page uses the newer centered coordinates.
-        const rootTextPosX = this.session.document.tree().rootText?.posX
+        const extents = !force && this.nativeExtentCache?.key===key ? this.nativeExtentCache : undefined
+        const hint = extents?.centeredHint ?? { rootX:this.session.document.tree().rootText?.posX }
+        if (extents && !extents.centeredHint) extents.centeredHint=hint
+        const rootTextPosX = hint.rootX
         if (rootTextPosX !== undefined && rootTextPosX < minX) minX = rootTextPosX
         // Erasing the last mark removes our only clue on a classic page.
         // Keep its coordinate system alongside the encrypted view, even at fit zoom.

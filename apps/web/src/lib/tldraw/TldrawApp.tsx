@@ -6,6 +6,7 @@ import { DetachedActions } from './DetachedActions'
 
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
+import type { CameraDriver } from '../../../bench/notebook-camera'
 import { createPortal } from 'react-dom'
 import { Eye, EyeOff } from 'lucide-react'
 import { env } from '$env/dynamic/public'
@@ -516,6 +517,34 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
         },
     }), [notebook])
     const pageBlocked = !canvasPage || !!failure
+    useEffect(() => {
+        // Normal production bundles must not expose a camera control interface.
+        if (import.meta.env.MODE !== 'benchmark' || window.location.hostname !== '127.0.0.1' ||
+            !editor || pageBlocked || preview || suspended) return
+        const camera: CameraDriver = {
+            get: () => {
+                const { x, y, z } = editor.getCamera()
+                return { x, y, z }
+            },
+            set: pose => {
+                const commit = (v: typeof pose) => { editor.setCamera(v, { immediate: true }) }
+                const gate=(window as any).__weftApplyAtomicPose
+                if(gate)gate(pose,commit)
+                else commit(pose)
+            },
+            viewport: () => {
+                const { w, h } = editor.getViewportScreenBounds()
+                return { width: w, height: h, dpr: devicePixelRatio }
+            },
+        }
+        window.__weftNotebookCamera = camera
+        const extents=()=>controller.getPageGeometry()
+        ;(window as any).__weftBenchExtents=extents
+        return () => {
+            if (window.__weftNotebookCamera === camera) delete window.__weftNotebookCamera
+            if((window as any).__weftBenchExtents===extents)delete (window as any).__weftBenchExtents
+        }
+    }, [editor, pageBlocked, preview, suspended])
     // Report readiness only after React has installed the usable page. A
     // controller can exist while fonts, the camera or the page still fail.
     useLayoutEffect(() => {

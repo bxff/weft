@@ -1,0 +1,121 @@
+{
+  "artifact": "results/compound-quiet-candidate.json",
+  "referenceInput": "results/compound-quiet-control.json",
+  "targetPeriodMs": 8.333333333333334,
+  "displayTimestampToleranceMs": 0.005,
+  "requestedFixedSlots": 288,
+  "diagnosticOnly": true,
+  "views": [
+    {
+      "view": 0,
+      "calibratedSink": "13:14",
+      "input": {
+        "checks": {
+          "denseMetaMatches": true,
+          "visibleThroughout": true,
+          "twoRetinaBackings": true,
+          "fixedHostSlotGrid": true,
+          "trustedInputWithoutLossOrCoalescing": false,
+          "exactSettledCameraAndReconstructedDeltas": false,
+          "noSampledInkPoseMismatch": true
+        },
+        "trustedDelivered": 287,
+        "tailDelivered": 2,
+        "firstDeliveredAtMs": 18.335,
+        "lastDeliveredAtMs": 2409.415,
+        "deliveryOffsetFromHostP95Ms": 27.563477,
+        "requestedWheelDigest": "505ac0451a4f378ad67da275cf871114a0c4b0e0e738931f15cf7dc8975bd90a",
+        "observedWheelDigest": "1b5ed2a3bbe72d2024a0620cc75d9170eb56b3aa8c6ad825ce644ac1a2f821e1",
+        "submittedExactCommits": 282,
+        "unlinkedOrSupersededInputsAtLeast": 7,
+        "requestedToExactCommitLegacyMatchedOnlyP95Ms": 32.38499,
+        "samePoseMisses": 0
+      },
+      "legacyMotionWindowAuthoritative": false,
+      "uniqueCompositorFeedback": 208,
+      "eligibleReporterRows": 220,
+      "sameTimestampExtraReporterRows": 12,
+      "ambiguousTimestampsWithMultipleDistinctReferenceIds": 12,
+      "observedAcceptedInkMarks": 278,
+      "upperBoundFreshTimestamps": 207,
+      "reusedOrNoInWindowInkFeedback": 1,
+      "candidateMarksNeverRepresentedAtLeast": 71,
+      "coverageCeilingPct": 71.875,
+      "bestCaseMissingFixedOpportunities": 81,
+      "provisionalFixedGridOccupiedSlots": 202,
+      "observedFreshUpperBoundIntervalsMs": {
+        "p50": 8.334,
+        "p95": 16.667,
+        "p99": 16.667,
+        "max": 25.0,
+        "overOnePeriod": 75,
+        "firstGap": 77.987,
+        "lastGap": 13.658
+      },
+      "minPerPaneCoverage": 274,
+      "necessaryChecks": {
+        "upperBoundEnoughFixedCoverage": false,
+        "legacyUpperBoundIntervalsWithinTarget": false,
+        "noWorkloadInputOrSampleChange": false
+      },
+      "eligibleToPass": false,
+      "ineligibility": "Legacy latest-marker association does not prove viz frame contains same native pixels; missing workload hash/cross-clock fixed host bounds and pose lineage."
+    },
+    {
+      "view": 1,
+      "calibratedSink": "14:6",
+      "input": {
+        "checks": {
+          "denseMetaMatches": true,
+          "visibleThroughout": true,
+          "twoRetinaBackings": true,
+          "fixedHostSlotGrid": true,
+          "trustedInputWithoutLossOrCoalescing": false,
+          "exactSettledCameraAndReconstructedDeltas": true,
+          "noSampledInkPoseMismatch": true
+        },
+        "trustedDelivered": 288,
+        "tailDelivered": 2,
+        "firstDeliveredAtMs": 18.425,
+        "lastDeliveredAtMs": 2409.625,
+        "deliveryOffsetFromHostP95Ms": 19.768311,
+        "requestedWheelDigest": "889e5e273ac551ba3fb4017795cb86fed498a1d114b82f7d6fa006274cf2d4fd",
+        "observedWheelDigest": "cc8ac1af8353329f02fdd1eebdbd50dab722f27f1bda716f9227b52cf898dca0",
+        "submittedExactCommits": 282,
+        "unlinkedOrSupersededInputsAtLeast": 9,
+        "requestedToExactCommitLegacyMatchedOnlyP95Ms": 33.069932,
+        "samePoseMisses": 0
+      },
+      "legacyMotionWindowAuthoritative": false,
+      "uniqueCompositorFeedback": 206,
+      "eligibleReporterRows": 219,
+      "sameTimestampExtraReporterRows": 13,
+      "ambiguousTimestampsWithMultipleDistinctReferenceIds": 13,
+      "observedAcceptedInkMarks": 278,
+      "upperBoundFreshTimestamps": 205,
+      "reusedOrNoInWindowInkFeedback": 1,
+      "candidateMarksNeverRepresentedAtLeast": 73,
+      "coverageCeilingPct": 71.181,
+      "bestCaseMissingFixedOpportunities": 83,
+      "provisionalFixedGridOccupiedSlots": 203,
+      "observedFreshUpperBoundIntervalsMs": {
+        "p50": 8.334,
+        "p95": 16.667,
+        "p99": 16.701,
+        "max": 25.0,
+        "overOnePeriod": 74,
+        "firstGap": 69.654,
+        "lastGap": 13.658
+      },
+      "minPerPaneCoverage": 274,
+      "necessaryChecks": {
+        "upperBoundEnoughFixedCoverage": false,
+        "legacyUpperBoundIntervalsWithinTarget": false,
+        "noWorkloadInputOrSampleChange": false
+      },
+      "eligibleToPass": false,
+      "ineligibility": "Legacy latest-marker association does not prove viz frame contains same native pixels; missing workload hash/cross-clock fixed host bounds and pose lineage."
+    }
+  ],
+  "result": "FAIL_NECESSARY_GATES"
+}

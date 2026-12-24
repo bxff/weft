@@ -1,0 +1,360 @@
+{
+  "browser": "159.0.8154.113",
+  "gpu": {
+    "device": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4 Max, Version 15.7.8 (Build 24G824))",
+    "webgl": "enabled"
+  },
+  "style": "notes",
+  "pens": "mixed",
+  "headed": false,
+  "channel": "chrome",
+  "scenario": "single",
+  "windowCount": 1,
+  "viewport": [
+    1280,
+    800
+  ],
+  "dpr": 2,
+  "pages": 96,
+  "densePages": [
+    1,
+    2,
+    96
+  ],
+  "ordinaryStrokes": 120,
+  "denseStrokes": 10000,
+  "pointsPerStroke": 24,
+  "backgroundStrokes": 41160,
+  "encodedInkBytes": 16661460,
+  "clock": "browser rAF, input and native updates; compositor trace separately measures display",
+  "switchEndpoint": "browser click event to destination URL, page control, no loading overlay, visible retained WebGL surface",
+  "stockSdk": "5.7.0",
+  "stockBundleSha256": "1a88f54eada9fa2a29e92a07c7a96c6cf24e253eacb306b6b356e851ef9a953b",
+  "scope": "matched motion only; each stock window loads the active page as native tldraw draw shapes",
+  "input": "trusted Chrome DevTools physical wheel events scheduled from shared host clock, not setCamera frames",
+  "fixturePages": [
+    1
+  ],
+  "pathDurationMs": 2400,
+  "proofTwo": [
+    {
+      "i": 0,
+      "candidate": [
+        {
+          "pose": {
+            "x": 437.68029456403195,
+            "y": 118.1369457599921,
+            "z": 1.0235781815268776
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 1,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": true,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.304382815397083,\"rasterScale\":1.304382815397083,\"landscape\":false,\"x\":896,\"y\":242}",
+          "sha": "b17df5c57dd7afb5c7e01708fcc5f852e9f788ee7372290041f32fd8dacc8ea5"
+        },
+        {
+          "pose": {
+            "x": 435.37281874922223,
+            "y": 115.48437869609262,
+            "z": 1.029003145596122
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 2,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": true,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.3112960439455004,\"rasterScale\":1.3112960439455004,\"landscape\":false,\"x\":896,\"y\":238}",
+          "sha": "61ed9e009880fb406e4d30caa5b063289eed2ace18c7a1eaf11fd518918df378"
+        },
+        {
+          "pose": {
+            "x": 433.07750808030113,
+            "y": 112.84579611909629,
+            "z": 1.0344568619733812
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 3,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": true,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.3182459126032469,\"rasterScale\":1.3182459126032469,\"landscape\":false,\"x\":896,\"y\":233}",
+          "sha": "e1a88f34ddf541f61ed59dcd74238153e061596df2a3151f47addc4e675aac6d"
+        },
+        {
+          "pose": {
+            "x": 430.7942984219162,
+            "y": 110.22112430197967,
+            "z": 1.0399394830458797
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 4,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": true,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.3252326155628908,\"rasterScale\":1.3252326155628908,\"landscape\":false,\"x\":896,\"y\":229}",
+          "sha": "d3244a7393367b0a39c1575ffb89956b24e34951b315f4bc7716ef66302149b4"
+        },
+        {
+          "pose": {
+            "x": 428.5231259768404,
+            "y": 107.61028990641256,
+            "z": 1.0454511620084939
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 5,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": true,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.3322563480462222,\"rasterScale\":1.3322563480462222,\"landscape\":false,\"x\":896,\"y\":225}",
+          "sha": "106c4b67336fc55371b396d3e1ebe4ece8a48256f1820cdf5ecfe5555e2b1599"
+        },
+        {
+          "pose": {
+            "x": 426.26392728418926,
+            "y": 105.01321998070864,
+            "z": 1.050992052868033
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 6,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": true,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.3393173063097057,\"rasterScale\":1.3393173063097057,\"landscape\":false,\"x\":896,\"y\":221}",
+          "sha": "6bb40e70ee84b95c0ed753acc4be2f4e6ea6def0d9e3003a546c0ab28e1429f7"
+        },
+        {
+          "pose": {
+            "x": 424.01663921764776,
+            "y": 102.42984195778706,
+            "z": 1.0565623104475423
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 7,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": true,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.3464156876499656,\"rasterScale\":1.3464156876499656,\"landscape\":false,\"x\":896,\"y\":216}",
+          "sha": "731d9ac8828bee0d740a59bbc4ecdff410146ede2485130894b914fe61f4b360"
+        },
+        {
+          "pose": {
+            "x": 421.78119898370676,
+            "y": 99.86008365314495,
+            "z": 1.0621620903906295
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 8,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": true,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.3535516904092977,\"rasterScale\":1.3535516904092977,\"landscape\":false,\"x\":896,\"y\":212}",
+          "sha": "e3df4d9f8b6293ffca711a6032a067b3271c20f8092a03cb98a8ba291b4344c0"
+        }
+      ],
+      "ref": [
+        {
+          "pose": {
+            "x": 437.68029456403195,
+            "y": 118.1369457599921,
+            "z": 1.0235781815268776
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 26,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": false,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.304382815397083,\"rasterScale\":1.304382815397083,\"landscape\":false,\"x\":896,\"y\":242}",
+          "sha": "b17df5c57dd7afb5c7e01708fcc5f852e9f788ee7372290041f32fd8dacc8ea5"
+        },
+        {
+          "pose": {
+            "x": 435.37281874922223,
+            "y": 115.48437869609262,
+            "z": 1.029003145596122
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 26,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": false,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.3112960439455004,\"rasterScale\":1.3112960439455004,\"landscape\":false,\"x\":896,\"y\":238}",
+          "sha": "61ed9e009880fb406e4d30caa5b063289eed2ace18c7a1eaf11fd518918df378"
+        },
+        {
+          "pose": {
+            "x": 433.07750808030113,
+            "y": 112.84579611909629,
+            "z": 1.0344568619733812
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 26,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": false,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.3182459126032469,\"rasterScale\":1.3182459126032469,\"landscape\":false,\"x\":896,\"y\":233}",
+          "sha": "e1a88f34ddf541f61ed59dcd74238153e061596df2a3151f47addc4e675aac6d"
+        },
+        {
+          "pose": {
+            "x": 430.7942984219162,
+            "y": 110.22112430197967,
+            "z": 1.0399394830458797
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 26,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": false,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.3252326155628908,\"rasterScale\":1.3252326155628908,\"landscape\":false,\"x\":896,\"y\":229}",
+          "sha": "d3244a7393367b0a39c1575ffb89956b24e34951b315f4bc7716ef66302149b4"
+        },
+        {
+          "pose": {
+            "x": 428.5231259768404,
+            "y": 107.61028990641256,
+            "z": 1.0454511620084939
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 26,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": false,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.3322563480462222,\"rasterScale\":1.3322563480462222,\"landscape\":false,\"x\":896,\"y\":225}",
+          "sha": "106c4b67336fc55371b396d3e1ebe4ece8a48256f1820cdf5ecfe5555e2b1599"
+        },
+        {
+          "pose": {
+            "x": 426.26392728418926,
+            "y": 105.01321998070864,
+            "z": 1.050992052868033
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 26,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": false,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.3393173063097057,\"rasterScale\":1.3393173063097057,\"landscape\":false,\"x\":896,\"y\":221}",
+          "sha": "6bb40e70ee84b95c0ed753acc4be2f4e6ea6def0d9e3003a546c0ab28e1429f7"
+        },
+        {
+          "pose": {
+            "x": 424.01663921764776,
+            "y": 102.42984195778706,
+            "z": 1.0565623104475423
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 26,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": false,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.3464156876499656,\"rasterScale\":1.3464156876499656,\"landscape\":false,\"x\":896,\"y\":216}",
+          "sha": "731d9ac8828bee0d740a59bbc4ecdff410146ede2485130894b914fe61f4b360"
+        },
+        {
+          "pose": {
+            "x": 421.78119898370676,
+            "y": 99.86008365314495,
+            "z": 1.0621620903906295
+          },
+          "dpr": 2,
+          "strictGl": true,
+          "workersPrepared": 26,
+          "canvasFormat": "bgra8unorm",
+          "balance": "pose-weighted",
+          "fusedProducer": true,
+          "arithmetic": "dominance-guarded-v1",
+          "directMode": "guarded",
+          "directCapability": "witness pass",
+          "usesGPU": false,
+          "inkCamera": "{\"width\":1792,\"height\":2060,\"scale\":1.3535516904092977,\"rasterScale\":1.3535516904092977,\"landscape\":false,\"x\":896,\"y\":212}",
+          "sha": "e3df4d9f8b6293ffca711a6032a067b3271c20f8092a03cb98a8ba291b4344c0"
+        }
+      ],
+      "wrong": [],
+      "initialResident": null,
+      "exactCull": {
+        "used": 37,
+        "fallback": 2,
+        "oracleChecks": 0,
+        "mismatches": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,327 @@
+--- a/Editor.mjs
++++ b/Editor.mjs
+@@ -2527,12 +2527,17 @@
+   }
+   /** @internal */
+   _setCamera(point, opts) {
++    const probe=globalThis.__weftResidentCaptureSdk;
++    const start=probe?performance.now():0;
++    let batch=0,put=0,coords=0,pointer=0,tick=0;
+     const currentCamera = this.getCamera();
+     const { x, y, z } = this.getConstrainedCamera(point, opts);
+     if (currentCamera.x === x && currentCamera.y === y && currentCamera.z === z) {
+       return this;
+     }
++    const before=probe?performance.now():0;
+     transact(() => {
++      if(probe)batch=performance.now();
+       const camera = { ...currentCamera, x, y, z };
+       this.run(
+         () => {
+@@ -2540,16 +2545,21 @@
+         },
+         { history: "ignore" }
+       );
++      if(probe)put=performance.now();
+       const currentScreenPoint = this.inputs.getCurrentScreenPoint();
+       const currentPagePoint = this.inputs.getCurrentPagePoint();
++      if(probe)coords=performance.now();
+       if (currentScreenPoint.x / z - x !== currentPagePoint.x || currentScreenPoint.y / z - y !== currentPagePoint.y) {
+         this.updatePointer({
+           immediate: opts?.immediate,
+           pointerId: INTERNAL_POINTER_IDS.CAMERA_MOVE
+         });
+       }
++      if(probe)pointer=performance.now();
+       this._tickCameraState();
++      if(probe)tick=performance.now();
+     });
++    if(probe)globalThis.__weftResidentSdkPhases=[start,before,batch,put,coords,pointer,tick,performance.now()];
+     return this;
+   }
+   /**
+@@ -4256,6 +4266,9 @@
+   _notVisibleShapes = notVisibleShapes(this);
+   _culledShapesCache = null;
+   getCulledShapes() {
++    const wf = globalThis.__weftResidentSdkDetails;
++    const wfBegin = wf ? performance.now() : 0;
++    try {
+     const notVisibleShapes2 = this.getNotVisibleShapes();
+     const selectedShapeIds = this.getSelectedShapeIds();
+     const editingId = this.getEditingShapeId();
+@@ -4282,6 +4295,14 @@
+     }
+     this._culledShapesCache = nextValue;
+     return nextValue;
++    } finally {
++      if (wf) {
++        const key = "culled";
++        const entry = wf[key] ??= [0, 0];
++        entry[0] += (performance.now() - wfBegin);
++        entry[1]++;
++      }
++    }
+   }
+   getCurrentPageBounds() {
+     let commonBounds;
+@@ -4338,6 +4359,9 @@
+    * @returns The shape at the given point, or undefined if there is no shape at the point.
+    */
+   getShapeAtPoint(point, opts = {}) {
++    const wf = globalThis.__weftResidentSdkDetails;
++    const wfBegin = wf ? performance.now() : 0;
++    try {
+     const viewportPageBounds = this.getViewportPageBounds();
+     const {
+       filter,
+@@ -4451,6 +4475,14 @@
+       }
+     }
+     return inMarginClosestToEdgeHit || inHollowSmallestAreaHit || void 0;
++    } finally {
++      if (wf) {
++        const key = "hitOne";
++        const entry = wf[key] ??= [0, 0];
++        entry[0] += (performance.now() - wfBegin);
++        entry[1]++;
++      }
++    }
+   }
+   /**
+    * Get the shapes, if any, at a given page point.
+@@ -4499,7 +4531,18 @@
+    * @public
+    */
+   getShapeIdsInsideBounds(bounds) {
++    const wf = globalThis.__weftResidentSdkDetails;
++    const wfBegin = wf ? performance.now() : 0;
++    try {
+     return this._spatialIndex.getShapeIdsInsideBounds(bounds);
++    } finally {
++      if (wf) {
++        const key = "indexViewport";
++        const entry = wf[key] ??= [0, 0];
++        entry[0] += (performance.now() - wfBegin);
++        entry[1]++;
++      }
++    }
+   }
+   /**
+    * Test whether a point (in the current page space) will will a shape. This method takes into account masks,
+@@ -4570,18 +4613,40 @@
+     return Array.from(this.getCurrentPageShapeIds(), (id) => this.store.get(id));
+   }
+   getCurrentPageShapesSorted() {
++    const wf = globalThis.__weftResidentSdkDetails;
++    const wfBegin = wf ? performance.now() : 0;
++    try {
+     const result = [];
+     const topLevelShapes = this.getSortedChildIdsForParent(this.getCurrentPageId());
+     for (let i = 0, n = topLevelShapes.length; i < n; i++) {
+       pushShapeWithDescendants(this, topLevelShapes[i], result);
+     }
+     return result;
++    } finally {
++      if (wf) {
++        const key = "allSorted";
++        const entry = wf[key] ??= [0, 0];
++        entry[0] += (performance.now() - wfBegin);
++        entry[1]++;
++      }
++    }
+   }
+   getCurrentPageRenderingShapesSorted() {
++    const wf = globalThis.__weftResidentSdkDetails;
++    const wfBegin = wf ? performance.now() : 0;
++    try {
+     const culledShapes = this.getCulledShapes();
+     return this.getCurrentPageShapesSorted().filter(
+       ({ id }) => !culledShapes.has(id) && !this.isShapeHidden(id)
+     );
++    } finally {
++      if (wf) {
++        const key = "renderingSorted";
++        const entry = wf[key] ??= [0, 0];
++        entry[0] += (performance.now() - wfBegin);
++        entry[1]++;
++      }
++    }
+   }
+   isShapeOfType(arg, type) {
+     const shape = typeof arg === "string" ? this.getShape(arg) : arg;
+@@ -7990,6 +8055,29 @@
+    */
+   dispatch(info) {
+     this._pendingEventsForNextTick.push(info);
++    // Only expedite a standalone, accepted native zoom event. Existing
++    // SDK queue, normalization, constraints, root listeners and other
++    // event types are untouched. Never reenter an active SDK flush.
++    if (!this.__weftFlushingEvents && this._pendingEventsForNextTick.length === 1 &&
++        info.type === "wheel" && this.__weftNativeZoom?.eager?.()) {
++      const options = this._cameraOptions.__unsafe__getWithoutCapture();
++      const inputs = this.inputs;
++      const instance = this.store.unsafeGetWithoutCapture(TLINSTANCE_ID);
++      if (options && !options.isLocked && !instance?.followingUserId &&
++          !this._viewportAnimation && this.listenerCount('stop-camera-animation')===0 &&
++          !inputs.getIsPinching() && !inputs.getIsPointing() && !inputs.getIsEditing()) {
++        let behavior = options.wheelBehavior;
++        const mode = this.user.getUserPreferences().inputMode;
++        if (mode !== null && behavior !== "none") behavior = mode === "trackpad" ? "pan" : "zoom";
++        if (info.ctrlKey && behavior !== "none") behavior = behavior === "pan" ? "zoom" : "pan";
++        if (behavior === "zoom") {
++          this.__weftEagerWheel = true;
++          try { this._flushEventsForTick(0); }
++          finally { this.__weftEagerWheel = false; }
++          return this;
++        }
++      }
++    }
+     if (!(info.type === "pointer" && info.name === "pointer_move" || info.type === "wheel" || info.type === "pinch")) {
+       this._flushEventsForTick(0);
+     }
+@@ -7997,7 +8085,9 @@
+   }
+   _pendingEventsForNextTick = [];
+   _flushEventsForTick(elapsed) {
+-    this.run(() => {
++    const priorWeftFlush = this.__weftFlushingEvents;
++    this.__weftFlushingEvents = true;
++    try { this.run(() => {
+       if (this._pendingEventsForNextTick.length > 0) {
+         const events = [...this._pendingEventsForNextTick];
+         this._pendingEventsForNextTick.length = 0;
+@@ -8009,7 +8099,8 @@
+         this.root.handleEvent({ type: "misc", name: "tick", elapsed });
+       }
+       this.scribbles.tick(elapsed);
+-    });
++    }); }
++    finally { this.__weftFlushingEvents = priorWeftFlush; }
+   }
+   _flushEventForTick(info) {
+     if (this.getCrashingError()) return this;
+@@ -8150,7 +8241,8 @@
+           if (instanceState.followingUserId) {
+             this.stopFollowingUser();
+           }
+-          const { x: cx, y: cy, z: cz } = unsafe__withoutCapture(() => this.getCamera());
++          const renderer = this.__weftNativeZoom;
++          const { x: cx, y: cy, z: cz } = renderer?.target() ?? unsafe__withoutCapture(() => this.getCamera());
+           const { x: dx, y: dy, z: dz = 0 } = info.delta;
+           let behavior = wheelBehavior;
+           if (info.ctrlKey) behavior = wheelBehavior === "pan" ? "zoom" : "pan";
+@@ -8169,9 +8261,13 @@
+               const deltaValue = delta ?? 0;
+               const finalDelta = isZoomDirectionInverted ? -deltaValue : deltaValue;
+               const zoom = cz + finalDelta * zoomSpeed * cz;
+-              this._setCamera(new Vec(cx + x / zoom - x / cz, cy + y / zoom - y / cz, zoom), {
+-                immediate: true
+-              });
++              {
++                const proposal = new Vec(cx + x / zoom - x / cz, cy + y / zoom - y / cz, zoom);
++                const opts = { immediate: true };
++                if (!renderer?.submit(this.getConstrainedCamera(proposal, opts), target => this._setCamera(target, opts))) {
++                  this._setCamera(proposal, opts);
++                }
++              }
+               this.maybeTrackPerformance("Zooming");
+               this.performance._notifyCameraOperation("zooming");
+               this.root.handleEvent(info);
+--- a/derivations/notVisibleShapes.mjs
++++ b/derivations/notVisibleShapes.mjs
+@@ -3,9 +3,79 @@
+ function notVisibleShapes(editor) {
+   const emptySet = /* @__PURE__ */ new Set();
+   const defaultCanCull = ShapeUtil.prototype.canCull;
++  // Private exact ablation: caches only immutable bounds from the SDK's own index.
++  // Same inclusive RBush intersection, same ordered out-of-view IDs and equality.
++  const wfExactCullTape = computed("weft exact cull tape", () => {
++    const allIds = editor.getCurrentPageShapeIds();
++    const index = editor._spatialIndex;
++    if (!index || allIds.size < 1000 || allIds.size > 40000) return null;
++    index.spatialIndexComputed.get(); // includes ordinary shape/binding/font invalidation
++    const raw = index.rbush;
++    if (raw.getSize() !== allIds.size) return null;
++    const records = editor.getCurrentPageShapesSorted(); // invalidates on record edits, incl type
++    if (records.length !== allIds.size) return null;
++    const usedTypes=new Set();
++    for(const shape of records){
++      if(!allIds.has(shape.id))return null;
++      usedTypes.add(shape.type);
++    }
++    const utilities=[...usedTypes].map(type=>editor.getShapeUtil(type));
++    if(utilities.some(util=>util.canCull!==defaultCanCull))return null;
++    const ids = Array.from(allIds);
++    const b = new Float64Array(ids.length * 4);
++    for (let i = 0, q = 0; i < ids.length; i++, q += 4) {
++      const e = raw.getElement(ids[i]);
++      if (!e || ![e.minX,e.minY,e.maxX,e.maxY].every(Number.isFinite) || e.minX>e.maxX || e.minY>e.maxY) return null;
++      b[q] = e.minX; b[q+1] = e.minY; b[q+2] = e.maxX; b[q+3] = e.maxY;
++    }
++    return {allIds,ids,b,utilities};
++  });
+   return computed("notVisibleShapes", function(prevValue) {
++    const wf = globalThis.__weftResidentSdkDetails;
++    const wfBegin = wf ? performance.now() : 0;
++    try {
+     const allShapeIds = editor.getCurrentPageShapeIds();
+     const viewportPageBounds = editor.getViewportPageBounds();
++    if (globalThis.__weftExactCull) {
++      const log=globalThis.__weftExactCullStats ??= {used:0, fallback:0, oracleChecks:0, mismatches:0};
++      const tape = wfExactCullTape.get();
++      const {minX,minY,maxX,maxY}=viewportPageBounds;
++      if(tape && tape.allIds===allShapeIds && !tape.utilities.some(u=>u.canCull!==defaultCanCull) && [minX,minY,maxX,maxY].every(Number.isFinite) && minX<=maxX && minY<=maxY){
++        const {ids,b}=tape;
++        let n=0, differs=isUninitialized(prevValue);
++        for(let i=0,q=0;i<ids.length;i++,q+=4){
++          if(minX>b[q+2] || minY>b[q+3] || maxX<b[q] || maxY<b[q+1]){
++            n++;
++            if(!differs && !prevValue.has(ids[i]))differs=true;
++          }
++        }
++        let result;
++        if (!differs && n===prevValue.size) result=prevValue;
++        else if(n===0)result=emptySet;
++        else{
++          result=new Set();
++          for(let i=0,q=0;i<ids.length;i++,q+=4){
++            if(minX>b[q+2] || minY>b[q+3] || maxX<b[q] || maxY<b[q+1])result.add(ids[i]);
++          }
++        }
++        if(globalThis.__weftExactCullOracle){
++          const originalVisible=editor.getShapeIdsInsideBounds(viewportPageBounds);
++          const original=new Set();
++          for(const id of allShapeIds)if(!originalVisible.has(id))original.add(id);
++          let witness=original;
++          if(!isUninitialized(prevValue)&&prevValue.size===original.size&&[...original].every(id=>prevValue.has(id)))witness=prevValue;
++          const actual=[...result],expected=[...witness];
++          log.oracleChecks++;
++          if(actual.length!==expected.length||actual.some((id,i)=>id!==expected[i])){
++            log.mismatches++;
++            return witness;
++          }
++        }
++        log.used++;
++        return result;
++      }
++      log.fallback++;
++    }
+     const visibleIds = editor.getShapeIdsInsideBounds(viewportPageBounds);
+     if (visibleIds.size === allShapeIds.size) {
+       if (isUninitialized(prevValue) || prevValue.size > 0) {
+@@ -42,6 +112,14 @@
+       if (same) return prevValue;
+     }
+     return notVisibleIds;
++    } finally {
++      if (wf) {
++        const key = "notVisible";
++        const entry = wf[key] ??= [0, 0];
++        entry[0] += (performance.now() - wfBegin);
++        entry[1]++;
++      }
++    }
+   });
+ }
+ export {
