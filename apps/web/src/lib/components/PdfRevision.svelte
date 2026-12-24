@@ -5,6 +5,7 @@
     import type { NotebookPage } from '../tldraw/controller'
     import type { Access } from '../keys'
     import { inspectPdf, paintPage } from '../pdf-render'
+    import { renderRequest } from '../render-request'
 
     let { library, access, original, file, close }: {
         library: Library; access: Access; file?: File | undefined; original: { id: string; name: string; parent: string }; close: () => void
@@ -25,6 +26,27 @@
     const missing = $derived(choices.filter(n => n === undefined).length)
     const selected = $derived(choices.filter(n => n != null))
     const duplicate = $derived(new Set(selected).size !== selected.length)
+    let originalPreview = $state.raw<Promise<{ id: string; notebook: NotebookPage }>>()
+    let revisedPreview = $state.raw<ReturnType<typeof preview>>()
+
+    $effect(() => {
+        const run = review
+        const page = run?.marked[index]?.id
+        originalPreview = undefined
+        if (!run || !page) return
+        const request = renderRequest(run.signal, async signal => ({ id: page, notebook: await annotated(run, page, signal) }))
+        originalPreview = request.promise
+        return request.cancel
+    })
+    $effect(() => {
+        const run = review
+        const page = destination
+        revisedPreview = undefined
+        if (!run || page == null) return
+        const request = renderRequest(run.signal, signal => preview(run.next, page, signal))
+        revisedPreview = request.promise
+        return request.cancel
+    })
 
     onMount(() => {
         const mounted = dialog
@@ -34,6 +56,7 @@
     })
 
     async function preview(doc: Pdf, i: number, signal: AbortSignal, compare = false) {
+        signal.throwIfAborted()
         const page = await doc.pdf.getPage(i + 1)
         try {
             signal.throwIfAborted()
@@ -92,10 +115,13 @@
     }
 
     // The history viewer reads the same pinned native page and assets we copy.
-    async function annotated({ old, book, tip, signal }: NonNullable<typeof review>, id: string): Promise<NotebookPage> {
+    async function annotated({ old, book, tip }: NonNullable<typeof review>, id: string, signal: AbortSignal): Promise<NotebookPage> {
+        signal.throwIfAborted()
         const journal = await book.editorPage(id, tip)
+        signal.throwIfAborted()
         const n = journal.source?.fileIndex
         const paper = n != null ? await preview(old, n, signal) : undefined
+        signal.throwIfAborted()
         return { preview: 'fit', journal, paper, current: () => !signal.aborted,
             asset: name => book.read(tip, id + '/' + name), status() {} }
     }
@@ -141,7 +167,6 @@
     {#if review}
         <label>New PDF name<input class="wf-dialog-input" bind:value={name} disabled={saving} maxlength="256" /></label>
         {#if review.marked.length}
-            {@const current = review.marked[index]!}
             <p class="my-3">Check where each page’s notes will go. They’ll stay in the same position.</p>
             <div class="wf-notebook grid grid-cols-2 gap-3 [--preview:min(20rem,56vw)]">
                 <label>Original page
@@ -159,13 +184,15 @@
                     </select>
                 </label>
                 <div class="h-(--preview) bg-gray-2 [contain:paint]" aria-label="Original with notes">
-                    {#await annotated(review, current.id)}Loading…
-                    {:then notebook}<Editor docId={original.id} pageId={current.id} {notebook} />
+                    {#if originalPreview}
+                    {#await originalPreview}Loading…
+                    {:then result}<Editor docId={original.id} pageId={result.id} notebook={result.notebook} />
                     {:catch}Preview unavailable{/await}
+                    {/if}
                 </div>
                 <div class="wf-editor-surface grid h-(--preview) justify-items-center items-start overflow-hidden p-4">
-                    {#if destination != null}
-                        {#await preview(review.next, destination, review.signal)}Loading…
+                    {#if revisedPreview}
+                        {#await revisedPreview}Loading…
                         {:then image}<img class="wf-editor-paper max-h-[calc(var(--preview)-2rem)] max-w-full" src={image.data} alt="New background" />
                         {:catch}Preview unavailable{/await}
                     {/if}

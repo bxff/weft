@@ -11,6 +11,7 @@ function pageSize(page: PDFPageProxy) {
 }
 
 export async function paintPage(page: PDFPageProxy, signal: AbortSignal, preview = false): Promise<PaperImage> {
+    signal.throwIfAborted()
     const { w, h, scale } = pageSize(page)
     const viewport = page.getViewport({ scale: preview ? Math.min(scale, 320 / Math.max(w, h)) : scale })
     const canvas = document.createElement('canvas')
@@ -69,34 +70,73 @@ export async function inspectPdf(file: File | (() => Promise<Uint8Array | undefi
 }
 
 // One open PDF per unlocked book. Only encrypted bytes may survive a lock.
+type PdfReader = {
+    id: string
+    stop: AbortController
+    opening: Promise<PDFDocumentLoadingTask>
+    task?: PDFDocumentLoadingTask
+    users: number
+}
+
 export class NotebookPdf {
-    private reader?: { id: string; task: PDFDocumentLoadingTask } | undefined
+    private reader?: PdfReader | undefined
+
+    constructor(private readonly open = openPdf, private readonly paint = paintPage) {}
 
     close() {
-        void this.reader?.task.destroy().catch(() => {})
+        const reader = this.reader
         this.reader = undefined
+        if (!reader) return
+        reader.stop.abort()
+        void reader.task?.destroy().catch(() => {})
+    }
+
+    private select(id: string, read: () => Promise<Uint8Array | undefined>) {
+        if (this.reader?.id === id) return this.reader
+        this.close()
+        const stop = new AbortController()
+        const reader: PdfReader = { id, stop, users: 0, opening: this.open(read, stop.signal).then(task => {
+            // close() may have run while the asynchronous opener was pending.
+            if (stop.signal.aborted) {
+                void task.destroy().catch(() => {})
+                stop.signal.throwIfAborted()
+            }
+            reader.task = task
+            return task
+        }) }
+        return this.reader = reader
     }
 
     async render(id: string, index: number, read: () => Promise<Uint8Array | undefined>, signal: AbortSignal, preview = false) {
+        signal.throwIfAborted()
+        const reader = this.select(id, read)
+        const active = AbortSignal.any([signal, reader.stop.signal])
+        reader.users++
+        let failed = false
         try {
-            if (this.reader?.id !== id) {
-                this.close()
-                this.reader = { id, task: await openPdf(read, signal) }
-            }
-            const pdf = await this.reader.task.promise
+            const task = await reader.opening
+            active.throwIfAborted()
+            const pdf = await task.promise
+            active.throwIfAborted()
             const page = await pdf.getPage(index + 1)
-            signal.throwIfAborted()
-            const paper = await paintPage(page, signal, preview)
+            active.throwIfAborted()
+            const paper = await this.paint(page, active, preview)
+            active.throwIfAborted()
             if (preview) return paper
             // Verify the browser can display the sheet before enabling ink.
             const image = new Image()
             image.src = paper.data
             await image.decode()
-            signal.throwIfAborted()
+            active.throwIfAborted()
             return paper
         } catch {
-            this.close()
+            failed = true
             throw Error('Could not display this PDF page')
+        } finally {
+            reader.users--
+            // A delayed failure from a retired reader must never destroy a newer PDF.
+            // Nor should one cancelled page take down concurrent reads of the same file.
+            if (failed && !reader.users && this.reader === reader) this.close()
         }
     }
 }

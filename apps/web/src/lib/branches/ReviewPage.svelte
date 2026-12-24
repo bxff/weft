@@ -28,9 +28,18 @@
         const { signal } = stop
         let dispose: (() => void) | undefined
         status('loading')
+        function release() {
+            stop.abort()
+            pdf.close()
+            const close = dispose
+            dispose = undefined
+            close?.()
+        }
         function fail() {
             if (signal.aborted) return
             failure = true
+            clearTimeout(timer)
+            release()
             status('failed')
         }
         const timer = setTimeout(fail, 30_000)
@@ -63,13 +72,11 @@
             view.ready = ready
             view.hiddenShapes = shapes => { if (shapes.length) fail() }
             view.status = event => { if (typeof event === 'object') fail() }
-            canvas = view
+            if (!signal.aborted) canvas = view
         })().catch(fail)
         return () => {
             clearTimeout(timer)
-            stop.abort()
-            pdf.close()
-            dispose?.()
+            release()
         }
     })
 </script>
