@@ -28,6 +28,7 @@ The [round trip](../e2e/tablet-delivery.e2e.ts) runs Chromium, a disposable Post
 | [Reload fails](../device/rmsyncd/src/encrypted/worker/tests/installation.rs) | Disconnect the private bus after the files are written. Reconnect after restart. | Keep the outstanding delivery. Retry the reload for that page without rewriting the files. |
 | [An erase has two encodings](../device/revisions/src/ink/native/changes/restore/physical.rs) | Spell the same deleted range as one run or several. Add a pen with its default timestamp. | The earlier page and both views must account for the same drawing. A reused identity, detached layer, stale proof or changed placement must fail. |
 | [A deleted photo leaves a marker](../device/revisions/src/log.rs) | Vary the filename, marker bytes, page references and the last signed PNG. | Only a recognized empty marker with no live reference can be local metadata. A conflicting image stays visible as pending. |
+| [A second browser edit never arrives](../device/revisions/tests/disk.rs) | Enroll two copies at different times. Add an older offline save between them. Advance both installed views and the receipt, then reopen. | The original registration of each copy must still resolve to its own set of saves. The next edit must install on both copies. |
 | [An immediate restart reports a busy journal](../device/revisions/src/journal/storage.rs) | Keep a duplicate directory handle alive as the last journal owner exits. | Keep the lock while any owner is active and release it when the last owner finishes. |
 | [An insertion changes position](../packages/rm-format/test/typed-page-flow.ts) | Insert `XY` between `A` and `B`. Erase `X` and reopen the page. | The page reads `AYB`. Replaying signed saves in reverse must give the same result. Check every character ID, including both clocks of a deleted emoji. |
 | [A page the reader cannot edit](../device/revisions/src/ink/native/tests.rs) | Append a pen on a page containing old, unsupported erase records. Send an unchanged copy, then a different edit from a second writer. | Keep each signed original. An unchanged retry creates no save. Two incompatible revisions must remain recoverable without installing either over the other. |
@@ -51,7 +52,26 @@ Two checks came from reviewing the tests themselves. A checkpoint taken **before
 
 The text generator keeps a list of characters independent of Weft. One prior test erased a character in a single run. It missed the case where a deletion splits a run that was itself inserted between two existing characters. Only the final piece keeps the right neighbor. Weft now checks the order of the whole sequence after a split, including erased characters. The test prints the seed and the length of the first failing prefix.
 
-The round trip tries two new pen authors. If the author sorts last, the installed page already has the right bytes and one reload is enough. If it sorts first, Weft renumbers the page's author slots. In that case there must be one more reload, and the resulting bytes must match the fresh browser export and the tablet index. Wait for that signal before stopping the process. Stopping as soon as the index changes would interrupt the very reload being measured.
+## Why the second edit matters
+
+The first delivery worked. Both browsers could read the new pen stroke. Then someone edited the label again and restarted the companion. The second edit stayed on the relay.
+
+A tablet joins a notebook at a particular set of saves. Weft kept that set’s fingerprint. Once the installed page and relay receipt had both advanced, the journal no longer had the ranges behind the fingerprint. The next startup couldn’t prove that the original registration included the notebook. It stopped before reading the new page.
+
+The [encrypted journal](../device/revisions/src/journal.rs) now keeps those original ranges separately. For an older journal, it looks for the exact fingerprint among the inventories it can prove, including each prefix of the saved append order. It records a match on the first open. A later save with an earlier clock still belongs to the later inventory. If the evidence is missing, the registration stays pending. Substituting the latest inventory would incorrectly authorize changes the tablet had never installed.
+
+The [browser test](../e2e/tablet-delivery.e2e.ts) covers four cases. The first reload in each row is the original browser edit after the stale index is repaired.
+
+| Pen author in the sorted table | Save on the tablet | Reloads before editing the label again |
+| --- | --- | ---: |
+| First | Append pen | 2 |
+| Last | Append pen | 1 |
+| First | Append pen and reopen | 2 |
+| Last | Append pen and reopen | 2 |
+
+Sorting a new author first changes the slot numbers in the file. Opening the page also advances the editor’s local load counter. Weft keeps the signed counter when merging a pen, so even the last author can require a reload. The test predicts the whole file, checks every pen and compares it with both the browser export and the tablet index. It waits for the signal before stopping the process.
+
+In the last two cases a fresh browser edits the same text shape. The third startup has to install that edit and send one reload. A fourth startup must scan the file, run a relay exchange and stay quiet. The activity counters show the worker ran. The page, index and browser exports establish what it delivered.
 
 ## Why the page and the index need separate checks
 
@@ -86,6 +106,7 @@ Start with the [SDK setup](../device/revisions/README.md#try-it-locally). Use di
 python3 -B scripts/history-batches.py "$HOME/.cache/weft/delivery" --release --seed 0 --count 360
 bun test --timeout 180000 device/revisions/import-flow.test.ts device/revisions/scene.test.ts
 bun test --timeout 180000 apps/cloud/test/packs.test.ts device/revisions/rotation-flow.test.ts
+cargo build --manifest-path device/Cargo.toml --locked --release -p rmsyncd
 bunx playwright test --config=playwright.delivery.config.ts --workers=1
 bunx playwright test e2e/browser-watch.spec.ts e2e/editor-bindings.spec.ts --workers=1
 ```
@@ -97,6 +118,19 @@ WEFT_FLOW_SEED=0 bun test -t 'typed page keeps' packages/rm-format/test/text-edi
 WEFT_FLOW_SEED=8 bunx playwright test e2e/browser-watch.spec.ts --grep 'tab handoff seed' --workers=1
 WEFT_BINDING_SEED=320 bunx playwright test e2e/editor-bindings.spec.ts --grep 'binding history seed' --workers=1
 ```
+
+### Running a local page reader
+
+CI changes the load counter in a generated file to exercise the extra reload. To check an actual editor save, set `WEFT_TEST_PAGE_READER` to the absolute path of a trusted offline adapter. It receives one generated v6 page on standard input and writes one complete v6 page to standard output after one load and no merge. It gets an empty environment. The [wrapper](../e2e/page-resave.ts) limits output to 4 MiB and runtime to 15 seconds. A reader that echoes its input fails.
+
+```sh
+export WEFT_TEST_PAGE_READER=/absolute/path/to/reader
+bunx playwright test --config=playwright.delivery.config.ts --workers=1 --grep resaved
+WEFT_BINDING_SEED=512 WEFT_BINDING_CASES=32 bunx playwright test \
+  e2e/editor-bindings.spec.ts --grep 'binding history seed' --workers=1
+```
+
+The first command checks the exact author table, scene information and load count observed on Paper Pro 3.29.1-1831. The second passes generated glyph erasures through the reader before the tablet fixture signs them. A changed reader version needs its own comparison. The repository contains no firmware.
 
 ## When a check fails
 

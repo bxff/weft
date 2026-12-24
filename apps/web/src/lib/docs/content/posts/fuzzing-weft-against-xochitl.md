@@ -131,7 +131,15 @@ Our test stopped at the merged drawing. It would have passed every time.
 
 We added a [second test](https://github.com/bxff/weft/blob/main/docs/history-batches.md) that reopens a half-finished installation. With seed 0 the worker finds two more pen strokes and an old index. The old worker stops there. The fix checks the earlier drawing against both histories, keeps the new strokes and finishes the install. Substitute an unrelated drawing and the worker still has to stop.
 
-On the tablet we read the file back. All 237 strokes were there.
+We read the file back from the tablet. It had all 237 strokes, plus nine pen strokes written since the failed install.
+
+Back in the local test, we edited a label again in the second browser. The relay accepted the edit. We restarted the tablet companion and checked the file on disk. It still had the old text.
+
+This time the file index was right. In fact, the companion hadn’t even opened the notebook.
+
+When a tablet first downloads a notebook, it records a fingerprint of the set of saves it received. While the companion was running, it remembered which saves that fingerprint covered. Our test stopped as soon as the pen stroke made it back to both browsers. By then, the tablet had already replaced the list on disk with a more recent one. It still had the original fingerprint. On restart, the companion refused to open the notebook.
+
+Keeping that list fixed the bug. The [test now starts the companion four times](https://github.com/bxff/weft/blob/main/e2e/tablet-delivery.e2e.ts). On the last run, the page should stay exactly as it is. Of course, a companion that refuses to start would pass that test too. So we also check that it scanned the notebook and ran an exchange with the relay.
 
 ## Reproducing a run
 
