@@ -336,6 +336,84 @@ impl Journal {
         self.commit()
     }
 
+    /// Check a stale editor index only after every file is already installed.
+    /// The sealed local observation and its confirmed signed selection must
+    /// independently describe the same page, in the same generation.
+    pub fn matches_earlier_index(
+        &self,
+        d: &Delivery,
+        document: &str,
+        key: &str,
+        digest: &[u8],
+        size: u64,
+    ) -> bool {
+        self.indexed_observation(d, document, key)
+            .is_some_and(|(signed, physical)| {
+                signed.earlier_index(&physical, digest, size).is_some()
+            })
+    }
+
+    fn indexed_observation(
+        &self,
+        d: &Delivery,
+        document: &str,
+        key: &str,
+    ) -> Option<(ink::NativeCheckpoint, Vec<u8>)> {
+        self.verify_continuation(d, key).ok()?;
+        let copy = self.state.copies.get(&d.writer)?;
+        let latest = copy.latest.as_deref()?;
+        let prior = &d.previous.basis;
+        let page = page(key);
+        let unrelated = |k: &str| {
+            let other = capture::page(k);
+            other != page && catalogue::uuid(other)
+        };
+        if self.install_blocked()
+            || !self.fully_confirmed()
+            || self.state.receipt.as_ref() != Some(&d.selection)
+            || d.source != d.selection.tag
+            || copy.provenance != Provenance::Editor
+            || copy.view != d.previous
+            || copy.view.id != d.parent
+            || !matches!(copy.view.files.get(key), Some(Value::Exact(_)))
+            || d.parent != observation(&d.writer, latest)
+            || self.log.kind(latest) != Some("tablet")
+            || !self.log.changed(latest).ok()?.iter().any(|k| k == key)
+            || !self.included(latest, &d.selection.have)
+            || !self.included(&prior.tag, &self.log.selection(latest).ok()?)
+            || self.log.selection(&prior.tag).ok()? != prior.have
+            || !self.log.same_lifetime(key, &[])
+            // A separate held page retains its exact local view. Any
+            // uncertainty on this page or the document still blocks it.
+            || self.pending_keys().iter().any(|k| !unrelated(k))
+            || d.held.iter().any(|k| !unrelated(k)
+                && self.log.local_markers().get(k.as_str()) != Some(&true))
+            || self.file_saves_since(&d.source, "new", key).iter().any(|id| self.log.kind(id) == Some("restore"))
+        {
+            return None;
+        }
+        let overlay = format!("{page}/overlay");
+        let content = self.read(&d.source, "content").ok()??;
+        if catalogue::document_kind(&serde_json::from_slice(&content).ok()?)? != "notebook" {
+            return None;
+        }
+        let signed = self.log.archived_ink(&d.source, key).ok()?;
+        for pin in [&d.parent[..], latest, &d.source] {
+            let shapes = self.read(pin, &overlay).ok()?;
+            let drawing = crate::overlay::Overlay::read(shapes.as_deref())?;
+            if !drawing.shapes.is_empty()
+                || !drawing.tombstones.is_empty()
+                || self.read(pin, "document").ok()?? != document.as_bytes()
+                || self.read(pin, "content").ok()?? != content
+                || pin != d.source && self.log.archived_ink(self.selected(pin), key).ok()? != signed
+            {
+                return None;
+            }
+        }
+        let physical = self.read(&d.parent, key).ok()??;
+        Some((signed, physical))
+    }
+
     /// A pen save can race a partially installed page. Determine which
     /// exact physical predecessor it extends before completing or cancelling.
     pub fn continued_ink(&self, d: &Delivery, key: &str, after: &[u8]) -> io::Result<bool> {

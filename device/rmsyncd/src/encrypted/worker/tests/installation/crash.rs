@@ -414,3 +414,5 @@ async fn replay(
     assert_eq!(fs::read(&content)?, unchanged);
     Ok(())
 }
+
+mod index;

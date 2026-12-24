@@ -3,6 +3,8 @@
 use super::*;
 use std::cell::{LazyCell, OnceCell};
 
+mod index;
+
 pub(crate) fn rebind_physical<'a>(
     before: &'a [u8],
     after: &'a [u8],
