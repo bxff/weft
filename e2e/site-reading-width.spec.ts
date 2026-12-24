@@ -161,7 +161,11 @@ for (const { width, javaScriptEnabled, paths } of [
                 const mark = link.locator('svg[aria-hidden=true]')
                 await expect(mark).toBeVisible()
                 await expect(mark).toHaveAttribute('viewBox', '0 0 1200 1227')
-                expect((await mark.boundingBox())!.width).toBeGreaterThanOrEqual(18)
+                const privacy = footer.getByRole('link', { name: 'Privacy', exact: true })
+                await expect(mark).toHaveCSS('fill', await privacy.evaluate(node => getComputedStyle(node).color))
+                expect((await mark.boundingBox())!.width).toBeLessThan(
+                    await privacy.evaluate(node => parseFloat(getComputedStyle(node).fontSize))
+                )
                 expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(24)
                 await expect(link).toHaveText('')
                 expect(await footer.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
