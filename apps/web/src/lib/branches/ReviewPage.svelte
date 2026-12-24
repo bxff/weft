@@ -21,6 +21,7 @@
     let missing = $state(false)
     let failure = $state(false)
     let caption = $state('')
+    let failPreview: (() => void) | undefined
 
     onMount(() => {
         const pdf = new NotebookPdf()
@@ -42,6 +43,7 @@
             release()
             status('failed')
         }
+        failPreview = fail
         const timer = setTimeout(fail, 30_000)
         function ready() {
             clearTimeout(timer)
@@ -76,6 +78,7 @@
         })().catch(fail)
         return () => {
             clearTimeout(timer)
+            failPreview = undefined
             release()
         }
     })
@@ -88,7 +91,7 @@
         <p>{side === 'after' ? 'Page removed' : 'Page absent'}</p>
     {:else if canvas}
         <Editor inline docId={review.branch.id} pageId={page.id} notebook={canvas}
-            failed={() => { failure = true; status('failed') }} />
+            failed={() => failPreview?.()} />
     {:else}
         <p role="status">Opening preview…</p>
     {/if}
