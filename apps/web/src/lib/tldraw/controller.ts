@@ -202,6 +202,7 @@ export interface NotebookPage {
     committed?(revision: string): void
     pendingText?(text: string, final?: boolean): Promise<void>
     hiddenShapes?(shapes: OverlayShape[]): void
+    pointerReleased?(): void
     editingText?(active: boolean): void
     pendingShapes?(pending: boolean): void
 }
@@ -434,7 +435,11 @@ export class StudioController {
             { scope: 'document', source: 'user' },
         )
         const completeDraw = (info: TLEventInfo) => {
-            if (this.disposed || info.type !== 'pointer' || info.name !== 'pointer_up' || info.button !== 0 ||
+            if (this.disposed) return
+            // The editor filters palm events before emitting a pointer release.
+            if ((info.name === 'pointer_up' || info.name === 'cancel' || info.name === 'complete') &&
+                !this.editor.inputs.getIsPointing()) notebook.pointerReleased?.()
+            if (info.type !== 'pointer' || info.name !== 'pointer_up' || info.button !== 0 ||
                 this.editor.getCurrentToolId() !== 'draw') return
             // The post-event hook sees the settled draw. Process the SDK's
             // deferred store listeners now rather than a frame after release.
