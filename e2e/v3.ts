@@ -25,7 +25,7 @@ export type LabelErase = ['pierce-label'] | ['erase-glyphs', number, ...number[]
 
 // Hand the disposable profile to a separate Bun process. Keep the owner
 // token and key out of the test arguments, diagnostics and browser storage.
-export async function tabletFixture(page: Page, origin: string) {
+export async function tabletFixture(page: Page, origin: string, generatedLabels = false) {
     if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw Error('Expected a disposable local relay')
     await page.getByRole('link', { name: 'Settings' }).click()
     await button(page, 'Add tablet').click()
@@ -33,8 +33,12 @@ export async function tabletFixture(page: Page, origin: string) {
     await button(page, 'Save tablet profile').click()
     const file = await (await save).path()
     return async (...[action, ...offsets]: [Action] | LabelErase) => {
+        const env: NodeJS.ProcessEnv = { HOME: homedir() }
+        if (generatedLabels && (action === 'erase-glyphs' || action === 'pierce-label')
+            && process.env.WEFT_TEST_PAGE_READER !== undefined)
+            env.WEFT_TEST_PAGE_READER = process.env.WEFT_TEST_PAGE_READER
         const { stdout } = await promisify(execFile)(homedir() + '/.bun/bin/bun',
-            ['--no-env-file', 'e2e/tablet-fixture.ts', action, origin, file, ...offsets.map(String)], { env: { HOME: homedir() } })
+            ['--no-env-file', 'e2e/tablet-fixture.ts', action, origin, file, ...offsets.map(String)], { env })
         return stdout.trim()
     }
 }
