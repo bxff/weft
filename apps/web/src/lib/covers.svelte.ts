@@ -1,4 +1,5 @@
-import { onDestroy } from 'svelte'
+import { onDestroy, untrack } from 'svelte'
+import { CoverRefresh } from './cover-refresh'
 import { SvelteSet } from 'svelte/reactivity'
 import type { Library } from '../../../../device/revisions/client'
 import type { Cover } from '../../../../device/revisions/covers'
@@ -96,6 +97,8 @@ export function previews(library: () => Library, online: () => boolean, revision
 
     return (node: HTMLImageElement) => {
         let tag = '', owner = library(), size = 0, checked = ''
+        const work = new CoverRefresh()
+        let completed = $state(0)
         function forget() {
             if (recent.delete(release)) bytes -= size
         }
@@ -131,17 +134,20 @@ export function previews(library: () => Library, online: () => boolean, revision
         const card = node.parentElement!
         observer.observe(card)
         $effect(() => {
+            void completed
             const open = library()
-            if (open !== owner) { release(); owner = open }
-            if (!visible) return
+            if (open !== owner) { work.cancel(); release(); owner = open }
+            if (!visible) { work.cancel(); return }
             const near = nearby.has(card)
             if (near) forget()
             else {
                 keep()
-                if (tag || checked) return
+                if (tag || checked) { work.cancel(); return }
             }
             const connected = near && online()
             const generation = near ? [refresh, revision(), connected].join('/') : ''
+            const scope = [near, connected].join('/')
+            if (!work.request(scope, generation)) return
             if (near && checked === generation) return
             const request = new AbortController()
             const signal = request.signal
@@ -149,23 +155,37 @@ export function previews(library: () => Library, online: () => boolean, revision
             let slot: Awaited<ReturnType<Library['cover']>>
             let probe: Probe | undefined, fallback = false
             function done() {
-                if (!signal.aborted) checked = generation
+                if (!signal.aborted && work.publish(attempt)) checked = generation
                 slot = undefined
+                if (work.finish(attempt)) untrack(() => completed++)
             }
             async function draw(source: 'local' | 'online' | 'legacy') {
                 try {
-                    const cover = source === 'legacy' ? await slot?.fallback() :
-                        await slot?.draw(source, (await import('./cover-render')).renderCover)
-                    if (cover && !signal.aborted) show(cover)
+                    if (!work.publish(attempt)) return
+                    // Do not delay a newer check behind import or probing. Only
+                    // already-started native drawing is retained across hints.
+                    let cover: Cover | undefined
+                    if (source === 'legacy') cover = await slot?.fallback()
+                    else {
+                        const { renderCover } = await import('./cover-render')
+                        if (!work.publish(attempt)) return
+                        cover = await slot?.draw(source, (data, read, stop) => {
+                            if (!work.startRender(attempt)) throw new DOMException('Cover check superseded', 'AbortError')
+                            return renderCover(data, read, stop)
+                        })
+                    }
+                    if (cover && !signal.aborted && work.publish(attempt)) show(cover)
                 } catch { /* An incomplete book or missing asset leaves the file icon. */ }
+                finally { attempt.rendering = false }
             }
             const download = async () => { await draw(fallback ? 'legacy' : 'online'); done() }
             function queue(legacy: boolean) {
+                if (!work.publish(attempt)) return done()
                 fallback = legacy
                 remote.set(download, !!slot?.paper)
             }
             function inspect() {
-                if (signal.aborted || !connected) return done()
+                if (signal.aborted || !connected || !work.publish(attempt)) return done()
                 probe = { doc, tag, signal, queue, done }
                 probes.add(probe)
                 batch ??= setTimeout(check, 60)
@@ -174,22 +194,24 @@ export function previews(library: () => Library, online: () => boolean, revision
             async function hydrate() {
                 slot = await open.cover(doc, signal).catch(() => undefined)
                 if (signal.aborted) return
+                if (!work.publish(attempt)) return done()
                 show(slot?.cached)
                 if (!near || !slot) { keep(); return done() }
                 if (!slot.cached && slot.local) { local.set(render, slot.paper); pump() }
                 else inspect()
             }
-            if (near) void hydrate()
-            else { warm.add(hydrate); pump() }
-            return () => {
+            const attempt = work.begin(scope, generation, () => {
                 request.abort()
                 if (probe) probes.delete(probe)
                 warm.delete(hydrate)
                 local.delete(render)
                 remote.delete(download)
-            }
+            })
+            if (near) void hydrate()
+            else { warm.add(hydrate); pump() }
         })
         return { destroy() {
+            work.cancel()
             observer.unobserve(card)
             nearby.delete(card)
             release()
