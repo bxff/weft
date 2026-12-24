@@ -11,6 +11,8 @@ pub use guest::{guest_assets, guest_ink};
 pub(super) mod images;
 #[cfg(test)]
 mod observation;
+mod retained;
+pub(crate) use retained::{retained_join, retained_page, retained_replay};
 mod scene;
 #[cfg(unix)]
 pub(crate) use scene::{appended_to, extended_parent};
@@ -1592,21 +1594,26 @@ impl<'a> Page<'a> {
     }
 
     fn read(bytes: &'a [u8], s: &Slots) -> Option<Self> {
-        Self::parse(bytes, s, None)
+        Self::parse(bytes, s, None, None)
     }
 
     // Keep byte-sensitive historical proofs conservative on duplicate
     // records. A fresh native observation can instead integrate repeated
     // register frames in the physical order the reader saw them.
     fn view(bytes: &'a [u8], s: &Slots, table: &Table) -> Option<Self> {
-        let page = Self::parse(bytes, s, Some(table))?;
+        let page = Self::parse(bytes, s, Some(table), None)?;
         if page.opaque.iter().any(|o| matches!(o, Opaque::Raw(_))) {
             page.check_anchors()?;
         }
         Some(page)
     }
 
-    fn parse(bytes: &'a [u8], s: &Slots, table: Option<&Table>) -> Option<Self> {
+    fn parse(
+        bytes: &'a [u8],
+        s: &Slots,
+        table: Option<&Table>,
+        mut retained: Option<&mut retained::Frames>,
+    ) -> Option<Self> {
         let mut page = Self::default();
         let mut roots = Vec::new();
         let mut remaining = MAX_RECORDS;
@@ -1681,7 +1688,12 @@ impl<'a> Page<'a> {
                     Record::Info
                 }
                 7 => {
-                    let mut text = Text::read(header, b, s, &mut remaining)?;
+                    let mut text = if let Some(context) = &mut retained {
+                        require(roots.is_empty())?;
+                        Text::retained(header, b, s, &mut remaining, &context.names)?
+                    } else {
+                        Text::read(header, b, s, &mut remaining)?
+                    };
                     if table.is_some() {
                         text.canonicalize_width();
                     }
@@ -1694,7 +1706,11 @@ impl<'a> Page<'a> {
                     Record::Images(page.images.len() - 1)
                 }
                 3..=6 | 8 | 15 => {
-                    let (mut item, missing) = Item::read(header, b, s)?;
+                    let Some((mut item, missing)) = Item::read(header, b, s) else {
+                        retained.as_deref_mut()?.retired(&page, header, b)?;
+                        page.order.push(Record::Raw(raw));
+                        continue;
+                    };
                     if table.is_some() {
                         if let Value::Glyph(glyph) = &mut item.value {
                             glyph.canonicalize()

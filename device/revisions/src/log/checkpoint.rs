@@ -111,7 +111,18 @@ impl Log {
                 if self.base(name).is_some() {
                     return Err(HISTORY);
                 }
-                history.insert(name.clone(), path.clone());
+                let mut retained = path.clone();
+                // A summary can be opened without a fetcher for the older
+                // external object. Carry its verified original in the
+                // existing inline form. The signed Save is never changed.
+                for row in retained.values_mut() {
+                    if let Change::Opaque(_, file @ delta::File::External(_)) = &mut row.data {
+                        if let Some(raw) = file.retained(self) {
+                            *file = delta::File::Inline(raw.to_vec());
+                        }
+                    }
+                }
+                history.insert(name.clone(), retained);
             }
         }
         let snapshot = Snapshot {

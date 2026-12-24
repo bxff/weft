@@ -161,7 +161,7 @@ impl Chunks {
         Ok(self.len as usize)
     }
 
-    fn visit(
+    pub(super) fn visit(
         &self,
         vault: &Vault,
         kind: &str,
