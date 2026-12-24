@@ -331,17 +331,20 @@ export class Stream {
         return map
     }
 
-    async read(version: string, key: string): Promise<Uint8Array | undefined> {
+    async read(version: string, key: string, signal?: AbortSignal): Promise<Uint8Array | undefined> {
         try {
+            signal?.throwIfAborted()
             const refs = this.log.read_objects(version, key)
             if (!refs.length) return withBlobs(new Map(), b => this.log.read(version, key, b))
-            const objects = await this.objects(refs)
+            const objects = await this.objects(refs, undefined, true, signal)
+            signal?.throwIfAborted()
             return withBlobs(objects, b => this.log.read(version, key, b))
         } catch (cause) {
+            signal?.throwIfAborted()
             if (!this.log.reduced() || !String(cause).includes('Read the original saves')) throw cause
             const pin = this.log.freeze(version)
-            await this.originals()
-            return this.read(this.log.remember(pin), key)
+            await this.originals(signal)
+            return this.read(this.log.remember(pin), key, signal)
         }
     }
 

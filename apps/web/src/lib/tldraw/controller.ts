@@ -86,6 +86,7 @@ import {
     type RichLine,
 } from './device-text-richtext'
 import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
+import { ImageLoads, imageDataUrl } from './image-load'
 import {
     nativeTextFontSpecs,
     canvasMeasure,
@@ -196,7 +197,8 @@ export interface NotebookPage {
         source?: import('../../../../../device/revisions/client').PageSource | undefined
     }
     current(): boolean
-    asset(name: string): Promise<Uint8Array | undefined>
+    asset(name: string, signal?: AbortSignal): Promise<Uint8Array | undefined>
+    assetFingerprint?(name: string): string | undefined
     status(message: 'saving' | 'saved' | { error: string }): void
     ready?(): void
     committed?(revision: string): void
@@ -575,7 +577,7 @@ export class StudioController {
         this.storeUnsub = null
         this.completedDrawUnsub?.()
         this.completedDrawUnsub = undefined
-        for (const loading of this.loadingNativeImages.values()) loading.abort()
+        this.loadingNativeImages.clear()
         this.onMetaChanged = null
         this.onLayersChanged = null
         if (this.debounce) clearTimeout(this.debounce)
@@ -1578,47 +1580,41 @@ export class StudioController {
     }
 
     private readonly nativeImageFiles = new Map<TLAssetId, string>()
-    private readonly loadingNativeImages = new Map<TLAssetId, AbortController>()
+    private readonly loadingNativeImages = new ImageLoads<TLAssetId>()
 
     private loadNativeImage(id: TLAssetId, filename: string, refresh = false): void {
-        if (!this.opts.notebook.current()) return
+        const notebook = this.opts.notebook
+        if (!notebook.current()) return
         const asset = this.editor.getAsset(id)
         if (asset?.type !== 'image' || asset.props.name !== filename) {
             this.nativeImageFiles.delete(id)
+            this.loadingNativeImages.forget(id)
             return
         }
-        const existing = this.loadingNativeImages.get(id)
-        if (refresh) existing?.abort()
-        else if (existing || asset.props.src !== EMPTY_PHOTO_SRC) return
+        let fingerprint: string | undefined
+        try { fingerprint = notebook.assetFingerprint?.(filename) }
+        catch { /* An unavailable fingerprint must retain full refresh behavior. */ }
         this.nativeImageFiles.set(id, filename)
-        const loading = new AbortController()
-        this.loadingNativeImages.set(id, loading)
-        const install = (url: string | null) => {
-            if (this.disposed || !this.opts.notebook.current() || loading.signal.aborted || !url) return
+        const loading = this.loadingNativeImages.start(id, filename, fingerprint, asset.props.src ?? '', EMPTY_PHOTO_SRC, refresh)
+        if (!loading) return
+        const signal = loading.stop.signal
+        const install = (url: string) => {
+            if (this.disposed || !notebook.current() || signal.aborted || !url) return
             const live = this.editor.getAsset(id)
-            if (live?.type === 'image' && live.props.name === filename && live.props.src !== url) {
+            if (live?.type === 'image' && live.props.name === filename) {
                 // An authenticated image may finish loading in a read-only preview.
-                this.remote(() => this.editor.store.put([{ ...live, props: { ...live.props, src: url } }]))
+                if (live.props.src !== url) this.remote(() => this.editor.store.put([{ ...live, props: { ...live.props, src: url } }]))
+                this.loadingNativeImages.installed(id, loading, url)
             }
         }
-        void this.notebookImage(this.opts.notebook, filename).then(install).catch(() => {
-            if (!this.disposed && !loading.signal.aborted) this.opts.notebook.status({ error: 'Couldn’t load an image.' })
-        }).finally(() => {
-            if (this.loadingNativeImages.get(id) === loading) this.loadingNativeImages.delete(id)
-        })
-    }
-
-    private async notebookImage(notebook: NotebookPage, name: string): Promise<string> {
-        if (!/^[a-z0-9_-]{1,128}\.(png|jpe?g)$/i.test(name)) throw Error()
-        const data = await notebook.asset(name)
-        if (!data) throw Error()
-        const blob = new Blob([data.slice()], { type: /\.png$/i.test(name) ? 'image/png' : 'image/jpeg' })
-        return new Promise((resolve, reject) => {
-            const reader = new FileReader()
-            reader.onload = () => resolve(reader.result as string)
-            reader.onerror = () => reject(reader.error)
-            reader.readAsDataURL(blob)
-        })
+        if (!/^[a-z0-9_-]{1,128}\.(png|jpe?g)$/i.test(filename)) {
+            this.loadingNativeImages.finished(id, loading)
+            notebook.status({ error: 'Couldn’t load an image.' })
+            return
+        }
+        void imageDataUrl(() => notebook.asset(filename, signal), filename, signal).then(install).catch(() => {
+            if (!this.disposed && !signal.aborted) notebook.status({ error: 'Couldn’t load an image.' })
+        }).finally(() => this.loadingNativeImages.finished(id, loading))
     }
 
     // ----- local edits -> engine -----

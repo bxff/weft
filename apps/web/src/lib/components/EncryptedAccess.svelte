@@ -800,9 +800,13 @@
                 if (!view.preview && typeof requested === 'number') void nav.remember(page).catch(() => {})
                 viewed()
             },
-            asset: async name => {
+            assetFingerprint: name => {
+                if (originalUnavailable(history)) return
+                return reader.fileFingerprint(view === canvas ? displayed : journal.revision, page + '/' + name)
+            },
+            asset: async (name, signal) => {
                 if (originalUnavailable(history)) throw Error('Original unavailable')
-                return reader.read(view === canvas ? displayed : journal.revision, page + '/' + name)
+                return reader.read(view === canvas ? displayed : journal.revision, page + '/' + name, signal)
             },
             status: message => {
                 if (canvas !== view) return
