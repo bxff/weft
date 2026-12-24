@@ -280,6 +280,35 @@ jobs:
         env:
           WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
 
+  # Resolve the pinned PGDG packages in parallel with the web build.
+  # No browser runner installs a package from another job as root.
+  browser-postgres:
+    needs: browser-scope
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+    if: needs.browser-scope.outputs.required == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/postgres
+      - name: Bundle the server, tools and shared data
+        id: pack
+        run: |
+          cd "$RUNNER_TEMP"
+          tar --dereference -cf pg.tar -C / usr/lib/postgresql/18 usr/share/postgresql/18 usr/lib/x86_64-linux-gnu/liburing.so.2
+          echo "digest=$(sha256sum pg.tar | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: browser-postgres
+          compression-level: 1
+          path: ${{ runner.temp }}/pg.tar
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
   prepare-e2e:
     needs: browser-scope
     if: needs.browser-scope.outputs.required == 'true'
@@ -400,14 +429,16 @@ jobs:
         run: node node_modules/@playwright/test/cli.js test --config=playwright.delivery.config.ts --workers=1 --reporter=list
 
   e2e:
-    needs: prepare-e2e
+    needs: [prepare-e2e, browser-postgres]
+    # Self-host uses its own database even if the browser bundle failed.
+    if: ${{ !cancelled() && needs.prepare-e2e.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         suite: [browser]
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         include:
           - suite: self-host
             shard: 0
@@ -417,8 +448,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: matrix.suite == 'browser'
+        with:
+          name: browser-postgres
+          path: ${{ runner.temp }}
+      - name: Verify PostgreSQL bundle
+        if: matrix.suite == 'browser'
+        env:
+          DIGEST: ${{ needs.browser-postgres.outputs.digest }}
+        run: |
+          cd "$RUNNER_TEMP"
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          echo "$DIGEST  pg.tar" | sha256sum -c -
       - uses: ./.github/actions/postgres
         if: matrix.suite == 'browser'
+        with:
+          bundle: ${{ runner.temp }}/pg.tar
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: e2e-inputs
@@ -444,7 +490,7 @@ jobs:
       - name: Exercise the encrypted library and editor
         if: matrix.suite == 'browser'
         run: >-
-          node node_modules/@playwright/test/cli.js test --workers=1 --shard=${{ matrix.shard }}/8
+          node node_modules/@playwright/test/cli.js test --workers=1 --shard=${{ matrix.shard }}/12
           --reporter=list,./scripts/e2e-shards.mjs
       - name: Verify an encrypted notebook opens with visible ink in a fresh browser
         if: matrix.suite == 'browser' && matrix.shard == 1
