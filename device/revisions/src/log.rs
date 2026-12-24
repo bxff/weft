@@ -749,10 +749,17 @@ impl Log {
 
     /// Verify each referenced object as it is needed, without holding an
     /// entire sealed attachment in memory. Fetch must return stable bytes.
-    pub fn receive_with(
+    pub fn receive_with(&mut self, save: &Save, fetch: impl FnMut(&str) -> R<Vec<u8>>) -> R<bool> {
+        self.receive_opening(save, fetch, None)
+    }
+
+    // An editor which is about to display a PDF may consume the bytes
+    // verified during replay once. A failed receive must discard the output.
+    fn receive_opening(
         &mut self,
         save: &Save,
         mut fetch: impl FnMut(&str) -> R<Vec<u8>>,
+        mut pdf: Option<&mut Option<(wire::Chunks, Vec<u8>)>>,
     ) -> R<bool> {
         let mut seen = BTreeSet::new();
         let mut left = MAX_OBJECT_BYTES;
@@ -891,7 +898,7 @@ impl Log {
                 {
                     return Err(INVALID);
                 }
-                if let Some(bytes) = change.verify(self, name, &mut load)? {
+                if let Some(bytes) = change.verify(self, name, &mut load, pdf.as_deref_mut())? {
                     retained.insert(change.chunks().ok_or(INVALID)?.digest, bytes.into());
                 }
                 if let Some(known) = self.paths.get(name).and_then(|m| m.get(r)) {
@@ -1410,6 +1417,22 @@ impl Log {
             || self.prefix.as_ref().is_some_and(|prefix| self.paths.values().any(|path|
                 path.values().any(|v| matches!(v.data, Change::Opaque(_, delta::File::External(_)))
                     && v.visible(Some(&prefix.have))))))
+    }
+
+    // A retained tablet original is readable as one exact file. It is
+    // still unsafe to combine or install, but it is not a second version.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn retained_original(&self, id: &str, key: &str) -> bool {
+        if !key.ends_with("/ink") || !self.ids.contains_key(id) {
+            return false;
+        }
+        let Ok(selection) = self.selected(id) else {
+            return false;
+        };
+        let Ok(delta::Cached::Opaque(current)) = self.view(key, None) else {
+            return false;
+        };
+        matches!(self.view(key, selection.as_deref()), Ok(delta::Cached::Opaque(saved)) if saved == current)
     }
 
     pub fn pending(&self) -> Vec<String> {

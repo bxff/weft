@@ -6,7 +6,7 @@ import type { Cover } from '../../../../device/revisions/covers'
 type Task = () => Promise<void>
 type Probe = { doc: string; tag: string; signal: AbortSignal; queue: (fallback: boolean) => void; done: () => void }
 
-export function previews(library: () => Library, online: () => boolean, revision: () => number) {
+export function previews(library: () => Library, online: () => boolean, revision: () => number, opening: () => boolean) {
     const nearby = new SvelteSet<Element>()
     const observer = new IntersectionObserver(entries => {
         for (const e of entries) if (e.isIntersecting) nearby.add(e.target)
@@ -133,7 +133,9 @@ export function previews(library: () => Library, online: () => boolean, revision
         $effect(() => {
             const open = library()
             if (open !== owner) { release(); owner = open }
-            if (!visible) return
+            // Opening a PDF can populate the local file cache before the
+            // editor paints. Keep existing covers and let the editor draw first.
+            if (!visible || opening()) return
             const near = nearby.has(card)
             if (near) forget()
             else {

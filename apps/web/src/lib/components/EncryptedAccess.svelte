@@ -473,8 +473,16 @@
     }
 
     function syncStatus(held: string[]) {
-        return held.length ? (held.length === 1 ? 'One version is' : held.length + ' versions are') + ' still saved separately.'
-            : 'synced'
+        if (!held.length) return 'synced'
+        const retained = session?.book.retainedPages(held) ?? []
+        if (retained.length > 1)
+            return retained.length + ' pages are saved in their original tablet format. Weft can’t merge edits on those pages yet.'
+        if (retained.length) {
+            const n = pages.indexOf(retained[0]!)
+            return (n < 0 ? 'One page' : 'Page ' + (n + 1)) + ' is saved in its original tablet format. Weft can’t merge edits on that page yet.'
+        }
+        return held.length === 1 ? 'Weft couldn’t merge one version. Check History.'
+            : 'Weft couldn’t merge ' + held.length + ' versions. Check History.'
     }
 
     async function exchange(signal: AbortSignal) {
@@ -758,9 +766,11 @@
         attempt?.signal.throwIfAborted()
         progress?.()
         const paper = source && source.fileIndex !== null
-            ? await sheet.render(source.pdfId!, source.fileIndex, () => reader.read(revision, 'pdf'), attempt?.signal ?? access.signal)
+            ? await sheet.render([reader.editingScope, reader.editorRepair, source.pdfId].join('/'), source.fileIndex,
+                () => reader.read(revision, 'pdf'), attempt?.signal ?? access.signal)
             : undefined
         if (!access.current() || session?.book !== book || attempt?.signal.aborted) return sheet.close()
+        if (attempt && !paper) sheet.close()
         if (repair !== book.editorRepair) return readPage(requested, history, choice)
         // Only keep a fully saved editor if syncing for History did not
         // replace its journal. Restore and page switches open a fresh one.
@@ -1251,6 +1261,7 @@
             let ready!: () => void
             const painted = new Promise<void>(resolve => { ready = resolve })
             opening = { name: item.metadata.visibleName, signal, ready, stop }
+            if (item.kind === 'pdf' && !branchId) pdf.prepare()
             const load = async (progress: () => void, replay: ReplayProgress) => {
                 const open = (source: ReturnType<typeof mode>) =>
                     library!.open(item.document, item.kind === 'pdf' ? { pdf: source } : source, stop.signal, replay)
@@ -1690,8 +1701,9 @@
                         <span class="max-sm:sr-only">{syncLabel(active)}</span>
                     </button>
                 {:else if !access.localOnly && !excluded}
-                    <button class="wf-path-button compact" disabled={busy} onclick={() => sync()} aria-label="Sync">
-                        <Cloud size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">Sync</span>
+                    <button class="wf-path-button compact" disabled={busy} onclick={() => sync()} aria-label="Sync"
+                        title="Weft syncs automatically. Check for updates now.">
+                        <Cloud size={18} aria-hidden="true" />
                     </button>
                 {/if}
                 <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">
@@ -1965,7 +1977,7 @@
                         online={connected && !access.localOnly} close={toggleSearch} />
                 {:else if visible.length}
                     {#key folder}
-                        <LibraryGrid bind:this={grid} {library} revision={searchRevision} online={!access.localOnly && connected} {folders} {notebooks} docs={cards} {busy} {fileTarget}
+                        <LibraryGrid bind:this={grid} {library} opening={!!opening} revision={searchRevision} online={!access.localOnly && connected} {folders} {notebooks} docs={cards} {busy} {fileTarget}
                             readOnly={inTrash || access.localOnly || !connected || !!imports.length} {caption} {syncLabel} menu={inTrash ? restoreAction : actions} {visit}
                             {move} bind:error />
                     {/key}

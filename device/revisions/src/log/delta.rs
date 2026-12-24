@@ -186,6 +186,7 @@ impl Change {
         log: &Log,
         name: &str,
         fetch: impl FnMut(&str) -> R<Vec<u8>>,
+        pdf: Option<&mut Option<(Chunks, Vec<u8>)>>,
     ) -> R<Option<Vec<u8>>> {
         match self {
             Self::File(_)
@@ -219,22 +220,39 @@ impl Change {
         }
         if let Some(c) = self.chunks() {
             if !log.assets.get(&c.digest).is_some_and(|p| p == c) {
-                // A second file can reuse this exact object as ink. Check
-                // the first authenticated chunk regardless of which key
-                // arrived first. Other attachments still stream through.
-                let mut first = c.len <= 32 << 20;
-                let mut page = None;
+                // A later save can reuse the same asset as ink, so inspect
+                // the first authenticated chunk regardless of the first key.
+                // Only collect native candidates and a requested PDF.
+                let mut opening = pdf.filter(|_| name == "pdf" && c.len <= 128 << 20);
+                if let Some(out) = &mut opening {
+                    **out = None;
+                }
+                let mut first = true;
+                let mut bytes = None;
                 c.visit(&log.vault, ASSET, fetch, |chunk| {
-                    if first && chunk.starts_with(crate::codec::HEADER) {
-                        page = Some(Vec::new());
+                    if first
+                        && (opening.is_some()
+                            || c.len <= 32 << 20 && chunk.starts_with(crate::codec::HEADER))
+                    {
+                        bytes = Some(Vec::with_capacity(c.len as usize));
                     }
                     first = false;
-                    if let Some(raw) = &mut page {
+                    if let Some(raw) = &mut bytes {
                         raw.extend_from_slice(chunk);
                     }
                     Ok(())
                 })?;
-                return Ok(page.filter(|raw| ink::retained_page(raw)));
+                if let Some(raw) = bytes {
+                    if c.len <= 32 << 20
+                        && raw.starts_with(crate::codec::HEADER)
+                        && ink::retained_page(&raw)
+                    {
+                        return Ok(Some(raw));
+                    }
+                    if let Some(out) = opening {
+                        *out = Some((c.clone(), raw));
+                    }
+                }
             }
         }
         Ok(None)

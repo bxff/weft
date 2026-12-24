@@ -270,6 +270,11 @@ export class LocalLog {
 
     object(id: string) { return this.store.get(this.objectKey(id)) }
 
+    async objectIds() {
+        const prefix = this.root + 'object/'
+        return (await this.store.keys(prefix)).map(key => key.slice(prefix.length))
+    }
+
     // The caller verified this checkpoint or asset chunk before caching it.
     // An overlapping response must never overwrite an existing local object.
     async cache(id: string, bytes: Uint8Array) {
@@ -559,7 +564,7 @@ export class LocalLog {
 
     // Only evict a complete, reverified remote copy. Read the protection
     // sets off the hot path, then compare the epoch in the deleting transaction.
-    async prune(confirmed: Save[], idle?: () => boolean): Promise<boolean> {
+    async prune(confirmed: Save[], idle?: () => boolean, verified?: ReadonlySet<string>): Promise<boolean> {
         const current = await this.store.get(this.epoch)
         const keep = new Set<string>()
         const proofs = new Map(confirmed.map(save => [checkSave(save), save]))
@@ -582,7 +587,10 @@ export class LocalLog {
         // Includes temporary checkpoint downloads and old representations
         // from a reseal, provided no retained record still depends on them.
         const objects = this.root + 'object/'
-        const unreferenced = (names: string[]) => names.filter(name => !keep.has(name.slice(objects.length)))
+        const unreferenced = (names: string[]) => names.filter(name => {
+            const id = name.slice(objects.length)
+            return !keep.has(id) && (!verified || verified.has(id))
+        })
         // Even rewriting a small epoch can fail at quota. A deletion cannot
         // create new dependencies. Every operation that can does change the
         // epoch, which is compared within the deleting transaction.
