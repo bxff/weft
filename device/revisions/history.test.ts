@@ -645,6 +645,93 @@ test('a PDF decoded during opening cannot substitute a different revision or sur
     } finally { stream.close() }
 })
 
+function offlineReaders() {
+    const profile = newNotebookKey('http://127.0.0.1:1')
+    return () => new Stream(profile, {
+        store: new MemoryStorage(), generation: 1,
+        token: async () => { throw Error('offline') },
+    })
+}
+
+// A content address can be shared by keys with different interpretations.
+// The PDF fast path must never swallow a native column needed by a later save.
+test('opening a PDF and an old page that reuse one object works in either order', async () => {
+    const open = offlineReaders()
+    const ink = p + '/ink'
+    const text = 'A🌱B' + 'z'.repeat(36_000)
+    const doc = parseTextPage(annotated(p, 'A'))
+    const row = doc.rootTextBlock!.textItems[0]!
+    row.value = text
+    // An early writer counted the supplementary character as one native clock.
+    const { part1: author, part2: start } = row.itemId
+    const next = start + [...text].length
+    doc.rootTextBlock!.textItems.push({
+        ...row, itemId: crdtId(author, next), leftId: crdtId(author, next - 1), value: 'X',
+    })
+    const raw = doc.serialize()
+    for (const [a, b] of [['pdf', ink], [ink, 'pdf']] as const) {
+        const authoring = open()
+        try {
+            const write = async (key: string) => {
+                const change = await authoring.edits(new Map([[key, raw]]))
+                return authoring.prepare(change(), 'edit')
+            }
+            const first = await write(a)
+            const objects = new Map(first.objects)
+            withBlobs(objects, b => authoring.log.receive(JSON.stringify(first.save), b))
+            const second = await write(b)
+            for (const [id, bytes] of second.objects!) objects.set(id, bytes)
+            expect(first.save.objects.some(id => second.save.objects.includes(id))).toBe(true)
+            for (const order of [[first, second], [second, first]]) {
+                const reader = open(), resumed = open()
+                try {
+                    for (const packet of order) {
+                        expect(withBlobs(objects, b => reader.log.receive_for_pdf(JSON.stringify(packet.save), b))).toBe(true)
+                    }
+                    const checkpoint = reader.log.checkpoint(randomKey(), reader.generation)
+                    const id = JSON.parse(checkpoint.info()).id, blobs = checkpoint.blobs()
+                    try { resumed.log.resume(id, blobs, reader.log.have()) }
+                    finally { blobs.free() }
+                    expect(resumed.log.state_hash()).toBe(reader.log.state_hash())
+                    for (const current of [reader, resumed]) {
+                        const tip = current.version()
+                        expect(current.log.pending()).toEqual([])
+                        expect(current.log.take_pdf(tip)).toBeUndefined()
+                        expect(withBlobs(objects, b => current.log.read(tip, ink, b))).toEqual(raw)
+                        expect(withBlobs(objects, b => current.log.read(tip, 'pdf', b))).toEqual(raw)
+                    }
+                } finally { reader.close(); resumed.close() }
+            }
+        } finally { authoring.close() }
+    }
+})
+
+test('a missing attachment discards an already verified PDF until the entire save arrives', async () => {
+    const open = offlineReaders()
+    const sender = open(), ordinary = open(), opening = open()
+    try {
+        const pdf = new Uint8Array(64 << 10).fill(1)
+        // Keys are checked in lexical order. Withhold the last attachment only.
+        const changes = await sender.edits(new Map([['pdf', pdf], ['z-asset', new Uint8Array(pdf.length).fill(2)]]))
+        const packet = sender.prepare(changes(), 'edit'), save = JSON.stringify(packet.save)
+        withBlobs(packet.objects!, b => sender.log.receive(save, b))
+        const [last] = sender.log.read_objects(sender.version(), 'z-asset')
+        const incomplete = new Map(packet.objects)
+        expect(incomplete.delete(last!)).toBe(true)
+        for (const reader of [ordinary, opening]) {
+            const before = reader.log.have()
+            expect(() => withBlobs(incomplete, b => reader.log.receive_for_pdf(save, b))).toThrow()
+            expect(reader.log.have()).toBe(before)
+        }
+        // At a matching version a stale prepared PDF would now be observable.
+        expect(withBlobs(packet.objects!, b => ordinary.log.receive(save, b))).toBe(true)
+        expect(ordinary.log.take_pdf(ordinary.version())).toBeUndefined()
+        expect(withBlobs(packet.objects!, b => opening.log.receive_for_pdf(save, b))).toBe(true)
+        expect(opening.log.take_pdf(opening.version())).toEqual(pdf)
+        expect(opening.log.take_pdf(opening.version())).toBeUndefined()
+    } finally { sender.close(); ordinary.close(); opening.close() }
+})
+
 test('the sync notice counts retained original files separately from competing saves', async () => {
     await using db = await testDatabase()
     const cloud = await startCloud({ db: db.url, port: 0, testLocal: true })
