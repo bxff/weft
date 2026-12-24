@@ -25,10 +25,10 @@ Consider a notebook with a single page. We'll abbreviate the document ID to `D` 
 
 ```text
 xochitl/
-├── D.metadata   name and folder
-├── D.content    page order
+├── D.metadata  name, folder
+├── D.content   page order
 └── D/
-    └── P.rm     ink on this page
+    └── P.rm    page ink
 ```
 
 Now draw a line in the browser and rename the notebook. Weft downloads the encrypted save from [the relay](/docs/relay), decrypts it on the tablet and replaces the page and the metadata. The list of pages hasn’t changed, so there’s no reason for the editor to reread `D.content`.

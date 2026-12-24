@@ -44,24 +44,28 @@ The trouble with starting a test with two people editing the same line is that y
 
 This restriction buys us a particularly useful property. We can work out which lines should survive using [a list and a few operations on coordinates](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories/scene.rs). It’s the same reason a plain string is so useful for testing a collaborative editor, as in [json-joy’s RGA fuzzing article](https://jsonjoy.com/blog/fuzz-testing-rga-crdt/).
 
-Here’s one of the generated pairs of editing sessions, from seed 340.
+Take the second stroke on the lower layer. Its creator, S, gave it clock 19. We’ll call it `S19`. On B’s copy, it’s the first stroke the generator can move.
+
+Here’s the output of [the Rust test](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories/scene.rs) for seed 340. The two branches start with the same four strokes.
 
 ```text
-Seed 340 · four lines on two layers
-├── Left
-│   ├── Draw 41 on Lower
-│   ├── Draw 133 on Lower
-│   ├── Draw 20 on Upper
-│   └── Hide Upper
-└── Right
-    ├── Move line 0 to Upper
-    ├── Move line 0 on Upper again
-    └── Erase line 0
+seed 340
+├─ A
+│  ├─ Draw(Lower, 41) → A22
+│  ├─ Draw(Lower, 133) → A23
+│  ├─ Draw(Upper, 20) → A24
+│  └─ Hide(Upper)
+└─ B
+   ├─ Move(0, Upper) S19→B22
+   ├─ Move(0, Upper) B22→B23
+   └─ Erase(0) B23
 ```
 
-The number in each `Draw` determines the pen color and coordinates. Zero selects the first line in the second person’s list. Moving it twice updates that slot, so the final erase still refers to the same line. That line has had three IDs by the time it’s erased. The other person’s page still contains the original. Merging it mustn’t bring the line back.
+Why move the same line twice? Each move shifts the stroke 12 units to the right. The first also transfers it to the upper layer. Both calls pick slot `0` in B’s list. That slot starts out pointing to `S19`, then points to `B22`, then `B23`. By the time B erases the stroke, the file has three deletions to account for.
 
-There’s a nice wrinkle in this example. The first person hid the upper layer. A screenshot could miss the error entirely.
+A still has the original. A also drew three new strokes. The numbers 41, 133 and 20 tell the generator which color and coordinates to use for each one. All three should survive the merge.
+
+Count the strokes on the merged page and you’ll find six. Look at the page and you’ll see only three. A hid the upper layer. If either of B’s moves had survived there, a screenshot would look exactly the same.
 
 After each edit the test writes the file and compares the result with the list. It also renumbers authors on one copy. Author 2 in one file can be author 4 in another, so the comparison has to resolve both numbers to the underlying UUID.
 
@@ -135,15 +139,16 @@ To replay the seven edits from seed 340, run this in a [Weft checkout](https://g
 
 ```sh
 cd device
-WEFT_HISTORY_SEED=340 cargo test --locked --no-default-features -p weft-revisions \
-  --lib ordinary_edit_histories -- --nocapture
+WEFT_HISTORY_SEED=340 WEFT_HISTORY_TRACE=1 \
+  cargo test --locked --no-default-features -p weft-revisions \
+    --lib ordinary_edit_histories -- --nocapture
 ```
 
 On failure the test removes one edit at a time, retaining a shorter history only if it’s valid and fails the same way. Pass the resulting JSON as `WEFT_HISTORY_REPLAY` in place of the seed.
 
 We also tried deliberately giving the separate tablet reader test one person’s page in place of the merged result. Its reducer cut the failing case from three edits to one.
 
-A pull request samples a few histories. For a two-hour run on a development machine, start in the repository root.
+A pull request samples a few histories. To run for two hours, [install the test dependencies](https://github.com/bxff/weft/blob/main/docs/history-batches.md) and start in the repository root.
 
 ```sh
 python3 scripts/history-batches.py \

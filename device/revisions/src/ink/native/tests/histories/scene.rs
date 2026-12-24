@@ -43,6 +43,44 @@ fn stroke_data(style: u8) -> Vec<u8> {
     w.data
 }
 
+// Read each selection before the model replaces or retires it. A slot in
+// the writer's list and the clock of a placement are different numbers.
+pub(super) fn trace(mut out: String, history: &History) -> String {
+    use std::fmt::Write;
+    let name = |(author, clock): Key| format!("{}{clock}", ["S", "A", "B"][author as usize - 2]);
+    for (index, ops) in history.iter().enumerate() {
+        let (heading, indent) = if index == 0 {
+            ("├─ A", "│  ")
+        } else {
+            ("└─ B", "   ")
+        };
+        write!(out, "\n{heading}").unwrap();
+        let mut scene = Scene::shared();
+        let mut owned = vec![index, index + 2];
+        for (i, (id, op)) in steps(index, ops).enumerate() {
+            let branch = if i + 1 == ops.len() {
+                "└─"
+            } else {
+                "├─"
+            };
+            write!(out, "\n{indent}{branch} {op:?}").unwrap();
+            if let Move(slot, _) | Erase(slot) = op {
+                write!(out, " {}", name(scene.marks[owned[usize::from(slot)]].id)).unwrap();
+            }
+            scene.edit(id, op, &mut owned);
+            if matches!(op, Draw(..) | Move(..)) {
+                let arrow = if matches!(op, Draw(..)) {
+                    " → "
+                } else {
+                    "→"
+                };
+                write!(out, "{arrow}{}", name(scene.marks.last().unwrap().id)).unwrap();
+            }
+        }
+    }
+    out
+}
+
 impl Scene {
     pub(super) fn shared() -> Self {
         let mut scene = Self::default();
