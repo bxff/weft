@@ -97,6 +97,10 @@ enum Case {
 
 impl Interrupted {
     async fn start(case: Case) -> io::Result<Self> {
+        Self::with_erases(case, 2, 4).await
+    }
+
+    async fn with_erases(case: Case, first: u8, second: u8) -> io::Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
@@ -110,14 +114,14 @@ impl Interrupted {
         let key = format!("{PAGE}/ink");
         let sibling_key = format!("{OTHER}/ink");
         let indexed = recordings()[0];
-        let split = loaded(indexed, &[2, 4]);
-        let compact = loaded(indexed, &[6]);
+        let split = loaded(indexed, &[first, second]);
+        let compact = loaded(indexed, &[first + second]);
         let content = format!(r#"{{"fileType":"notebook","pages":["{PAGE}","{OTHER}","{HELD}"]}}"#);
         let mut log = open(&root)?;
         let initial = if case == Case::MissingBasis {
             split.clone()
         } else {
-            loaded(indexed, &[2])
+            loaded(indexed, &[first])
         };
         log.capture(
             LIVE,
@@ -249,7 +253,7 @@ impl Interrupted {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifies_the_entire_indexed_prefix_after_an_interrupted_install() -> io::Result<()> {
     let f = Interrupted::start(Case::Single).await?;
-    let stamp = FileStamp::from_metadata(&f.path.symlink_metadata()?);
+    let stamp = file_stamp(&f.path)?;
     let indexed = recordings()[0];
     let old_hash = Sha256::digest(indexed);
     let old_len = indexed.len() as u64;
@@ -300,19 +304,70 @@ async fn verifies_the_entire_indexed_prefix_after_an_interrupted_install() -> io
             .is_err());
         f.pending()?;
         assert_eq!(fs::read(&f.tree)?, unrelated);
-        assert!(FileStamp::from_metadata(&f.path.symlink_metadata()?) == stamp);
+        assert!(file_stamp(&f.path)? == stamp);
         if let Some(wire) = probe.as_mut() {
             wire.silent().await;
         }
     }
-    fs::write(&f.tree, &old)?;
+    fs::write(&f.tree, old)?;
+    finish(&f, &mut probe, stamp).await
+}
+
+// The normal batch already exits a real worker for each seed. Sample
+// the more expensive two-exit recovery as well, keeping the original
+// seed sufficient to replay both paths with a count of one.
+pub(in super::super) async fn exercise(
+    seed: u64,
+    probe: &mut Option<ReloadProbe>,
+) -> io::Result<()> {
+    let first = 1 + (seed % 19) as u8;
+    let second = 1 + (seed % 23) as u8;
+    let f = Interrupted::with_erases(Case::Single, first, second).await?;
+    let stamp = file_stamp(&f.path)?;
+    let mut hash = Sha256::digest(recordings()[0]);
+    let mut size = recordings()[0].len();
+    if seed & 1 == 0 {
+        hash[((seed >> 1) % 32) as usize] ^= 1 << ((seed >> 6) % 8);
+    } else {
+        size += usize::from(second);
+    }
+    let wrong = f.index(&hash, size, &f.original);
+    fs::write(&f.tree, &wrong)?;
+    f.blocked(probe).await?;
+    f.pending()?;
+    assert_eq!(fs::read(&f.tree)?, wrong);
+    assert!(file_stamp(&f.path)? == stamp);
+    fs::write(&f.tree, f.old())?;
+    if seed & 2 != 0 {
+        let original = file_stamp(&f.tree)?;
+        interrupt(&f.root, "before-index", &[]).await?;
+        f.pending()?;
+        assert_eq!(fs::read(&f.tree)?, f.old());
+        assert!(file_stamp(&f.tree)? == original);
+        assert!(file_stamp(&f.path)? == stamp);
+    }
+    finish(&f, probe, stamp).await
+}
+
+fn file_stamp(path: &std::path::Path) -> io::Result<FileStamp> {
+    FileStamp::from_metadata(&path.symlink_metadata()?)
+        .ok_or_else(|| io::Error::other("file stamp unavailable"))
+}
+
+async fn finish(
+    f: &Interrupted,
+    probe: &mut Option<ReloadProbe>,
+    stamp: FileStamp,
+) -> io::Result<()> {
+    let indexed = recordings()[0];
     interrupt(&f.root, "after-index", &[]).await?;
+    assert!(file_stamp(&f.path)? == stamp);
     f.pending()?;
     // Only this page's hash changes. The old native attributes, sibling
     // entry and already-installed .rm all stay byte-for-byte unchanged.
     let updated = f.index(&Sha256::digest(&f.installed), indexed.len(), &f.sibling);
     assert_eq!(fs::read(&f.tree)?, updated);
-    let written = FileStamp::from_metadata(&f.tree.symlink_metadata()?);
+    let written = file_stamp(&f.tree)?;
     for first in [true, false] {
         advance(&f.root, probe.as_ref().map(ReloadProbe::bus)).await?;
         if let Some(wire) = probe.as_mut() {
@@ -325,8 +380,8 @@ async fn verifies_the_entire_indexed_prefix_after_an_interrupted_install() -> io
         assert!(fs::read(&f.path)? == f.installed);
         assert!(fs::read(&f.other)? == f.sibling);
         assert_eq!(fs::read(&f.tree)?, updated);
-        assert!(FileStamp::from_metadata(&f.path.symlink_metadata()?) == stamp);
-        assert!(FileStamp::from_metadata(&f.tree.symlink_metadata()?) == written);
+        assert!(file_stamp(&f.path)? == stamp);
+        assert!(file_stamp(&f.tree)? == written);
         let log = open(&f.root)?;
         assert!(log.ids().eq(&f.saves));
         assert!(log.delivery(WRITER, true)?.is_none());

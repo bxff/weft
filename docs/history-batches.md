@@ -41,7 +41,9 @@ Seed 0 reproduces a page whose index still names an older, verified ancestor. Ru
 
 The [process test](../device/rmsyncd/src/encrypted/worker/tests/installation/crash.rs) starts a child, exits during installation and reopens the same files in a new worker. It covers 350 combinations. The child exits after writing ink, after metadata, before or after updating the index, or after sending the reload. Each stop has seven starting pages, one to five later strokes and two ways of timestamping a pen. The ordinary Rust suite also stops after staging and after committing the delivery.
 
-A 360-seed run covers every case in each set once or more. Their pairing repeats every 12,600 seeds. The two tests run separately. The generated page is what goes to the external reader.
+The first 360 seeds cover both sets of restart schedules. Their pairing repeats every 12,600 seeds. The external reader receives the generated page. The installer runs separately against the recorded page.
+
+Every sixteenth seed, including zero, also exercises [a stale editor index](../device/rmsyncd/src/encrypted/worker/tests/installation/crash/index.rs). Two erase ranges at the end of the recorded drawing can be written as one. Vary both lengths. Stop after installing the page, then supply the wrong digest or size. The worker must leave the index, pen file and pending receipt alone. Restore the old index, interrupt the worker again and watch the private bus. The next start must reload the page exactly once. A further restart must stay silent. The runner counts the original schedules, so these extra process exits do not change the seed numbers.
 
 ## Optional local comparison
 

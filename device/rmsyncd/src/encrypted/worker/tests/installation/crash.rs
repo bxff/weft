@@ -416,3 +416,4 @@ async fn replay(
 }
 
 mod index;
+pub(super) use index::exercise as indexed_restart;
