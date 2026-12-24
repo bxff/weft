@@ -85,6 +85,14 @@ To check the result, devices compare encrypted fingerprints for the same saves, 
 
 A save can reach the relay while the tablet still shows an older page. The companion checks which page the tablet’s `.tree` index describes before replacing any ink. If the index names a known earlier page, Weft can check for later pen strokes and keep them. If the index is unrelated, it leaves the page alone. After updating the files and index, it asks the tablet to reload the page over D-Bus. [Follow one edit through the tests](https://github.com/bxff/weft/blob/main/docs/sync-verification.md).
 
+### Why a new stroke can sync when old text can’t change
+
+Take `A🌱B`. Some early writers counted three positions. The tablet uses four UTF-16 units. An edit aimed at position three can land on the B or inside the seedling. Renumbering the text would change what that edit refers to.
+
+Weft checks the [native records](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/retained.rs) before combining two copies. If the original text stayed identical, a new, independent pen stroke can still go through. An erase must identify a stroke the writer saw. If the two copies changed that text differently, Weft keeps the signed saves available in History.
+
+The [replay tests](https://github.com/bxff/weft/blob/main/docs/sync-verification.md) check the page bytes, the tablet’s index and the signal that tells the editor to reload.
+
 ## How the relay packs saves
 
 Imagine browser save 5 had reached the relay late, too. Until it arrived, the relay had two runs, 1–4 and 6. With the gap filled, it can fit all six into one **pack**. Each save stays sealed.
