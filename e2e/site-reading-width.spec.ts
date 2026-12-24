@@ -21,6 +21,17 @@ test('the tab title follows navigation from Docs to the rest of the site', async
     await expect(page).toHaveTitle('weft')
 })
 
+test('the share template uses the light paper theme even when the browser prefers dark', async ({ browser, baseURL }) => {
+    const page = await browser.newPage({ baseURL, colorScheme: 'dark' })
+    try {
+        await page.goto('/share')
+        await expect(page.getByRole('heading', { name: 'Shared notebook' })).toBeVisible()
+        await expect(page.locator('html')).toHaveCSS('color-scheme', 'light')
+        await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+        await expect(page.locator('body')).toHaveCSS('color', 'rgb(52, 64, 84)')
+    } finally { await page.close() }
+})
+
 for (const width of [320, 390, 900, 1100, 1440]) {
     test(`homepage copy and artwork share their left and right edges at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 900 })

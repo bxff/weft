@@ -2,7 +2,7 @@
     import '../app.css'
     import { page } from '$app/state'
     let { children } = $props()
-    const lightSite = $derived(/^\/(?:settings\/keys|login|install|join|docs|blog|privacy|terms)(?:\/|$)/.test(page.url.pathname))
+    const lightSite = $derived(/^\/(?:share|settings\/keys|login|install|join|docs|blog|privacy|terms)(?:\/|$)/.test(page.url.pathname))
     const title = $derived(page.data.title ?? (page.url.pathname.startsWith('/settings') ? 'Settings' : ''))
 </script>
 

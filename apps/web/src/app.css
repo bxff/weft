@@ -69,46 +69,39 @@
 /*
  ---break---
  */
-@custom-variant dark (&:is(.dark *));
-
-/*
- * weft — terminal design system (tangram-faithful).
- * Pure-black sheet, a 16-step gray ramp named by hex digit, eight ANSI
- * accent colors, JetBrains Mono throughout. Ships dark.
- */
+/* Shared paper and ink palette for the website, workspace and account screens. */
 :root {
-    /* ===== weft — terminal design system =====
-       Pure-black sheet, a 16-step gray ramp named by hex digit, eight ANSI
-       accent colors, JetBrains Mono throughout. Ships dark. */
     --black: #000;
     --white: #fff;
-    --gray-0: #000;
-    --gray-1: #111;
-    --gray-2: #222;
-    --gray-3: #333;
-    --gray-4: #444;
-    --gray-5: #555;
-    --gray-6: #666;
-    --gray-7: #777;
-    --gray-8: #888;
-    --gray-9: #999;
-    --gray-a: #aaa;
-    --gray-b: #bbb;
-    --gray-c: #ccc;
-    --gray-d: #ddd;
-    --gray-e: #eee;
-    --gray-f: #fff;
-    /* ANSI accents — used for syntax + status; blue is THE link accent */
-    --red: #ff443a;
-    --green: #30d158;
-    --yellow: #ffd60a;
-    --blue: #0a84ff;
-    --magenta: #bf5af2;
-    --cyan: #64d3ff;
     --wf-light-surface: #fff;
     --wf-nav-font-size: 1rem;
+    --gray-0: var(--wf-light-surface);
+    --gray-1: #fff;
+    --gray-2: #edf0f4;
+    --gray-3: #dce2ea;
+    --gray-4: #c5ced9;
+    --gray-5: #8895a6;
+    --gray-6: #657285;
+    --gray-7: #586579;
+    --gray-8: #526073;
+    --gray-9: #475569;
+    --gray-a: #3e4c60;
+    --gray-b: #344054;
+    --gray-c: #2b374a;
+    --gray-d: #222d3e;
+    --gray-e: #192333;
+    --gray-f: #141d2c;
+    --red: #b42318;
+    --green: #21825f;
+    --yellow: #92650c;
+    --blue: #275dcc;
+    --magenta: #bf5af2;
+    --cyan: #64d3ff;
+    --wf-chrome-hover: #eaf0f8;
+    --wf-chrome-selected: #e7effe;
+    --wf-chrome-shadow: 0 8px 28px #1b30451c, 0 1px 3px #1b304516;
 
-    color-scheme: dark;
+    color-scheme: light;
     tab-size: 2;
     font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
 
@@ -246,9 +239,7 @@
 }
 
 /* =========================================================================
-   WEFT TERMINAL SURFACE — the tangram-faithful primitives.
-   Black sheet, JetBrains Mono, narrow column, code blocks on gray-1 with
-   ANSI-colored syntax tokens. Used by landing + docs + app chrome.
+   Shared typography, links, and code treatments for the site and workspace.
    ========================================================================= */
 @layer components {
     .wf-wordmark img {
@@ -785,66 +776,8 @@
     font-size: 0.75rem;
 }
 
-/* These site routes share a light palette with the Library.
-   A stored SDK preference drives the notebook palette through its theme class. */
-.wf-notebook,
-:root:has(.wf-home, .wf-library, .wf-light-site) {
-    color-scheme: light;
-    --gray-0: #f7f8fa;
-    --gray-1: #fff;
-    --gray-2: #edf0f4;
-    --gray-3: #dce2ea;
-    --gray-4: #c5ced9;
-    --gray-5: #8895a6;
-    --gray-6: #657285;
-    --gray-7: #586579;
-    --gray-8: #526073;
-    --gray-9: #475569;
-    --gray-a: #3e4c60;
-    --gray-b: #344054;
-    --gray-c: #2b374a;
-    --gray-d: #222d3e;
-    --gray-e: #192333;
-    --gray-f: #141d2c;
-    --blue: #275dcc;
-    --green: #21825f;
-    --yellow: #92650c;
-    --red: #b42318;
-    --wf-chrome-hover: #eaf0f8;
-    --wf-chrome-selected: #e7effe;
-    --wf-chrome-shadow: 0 8px 28px #1b30451c, 0 1px 3px #1b304516;
-}
-
-.wf-notebook:has(.tl-container.tl-theme__dark) {
-    color-scheme: dark;
-    --gray-0: #191c22;
-    --gray-1: #21252e;
-    --gray-2: #292f39;
-    --gray-3: #363e4c;
-    --gray-4: #4b5668;
-    --gray-5: #7f8da1;
-    --gray-6: #a0acbf;
-    --gray-7: #aab6c9;
-    --gray-8: #b4bfd1;
-    --gray-9: #bec8d8;
-    --gray-a: #c9d2df;
-    --gray-b: #d2dae6;
-    --gray-c: #dbe3ec;
-    --gray-d: #e1e8f0;
-    --gray-e: #edf1f8;
-    --gray-f: #f7f9fc;
-    --blue: #91b5ff;
-    --green: #79d9af;
-    --yellow: #efbe71;
-    --red: #ffb4ad;
-    --wf-chrome-hover: #303847;
-    --wf-chrome-selected: #2c4062;
-    --wf-chrome-shadow: 0 8px 28px #0006, 0 1px 3px #0004;
-}
-
-.wf-notebook { font-family: system-ui, sans-serif; }
-
-:root:has(.wf-home, .wf-library, .wf-light-site) { --gray-0: var(--wf-light-surface); }
+/* Library and notebook surfaces share the paper palette defined above. */
+.wf-notebook { --gray-0: #f7f8fa; font-family: system-ui, sans-serif; }
 
 .wf-home, .wf-library, .wf-light-site {
     background: var(--gray-0);
@@ -1147,10 +1080,7 @@
     --wf-bottom-tools: calc(88px + env(safe-area-inset-bottom));
     --wf-panel-room: calc(100dvh - var(--wf-chrome-top) - 52px - var(--wf-bottom-tools));
 }
-.wf-notebook:has(.tl-container.tl-theme__dark) {
-    --wf-editor-background: hsl(240, 5%, 6.5%);
-}
-.wf-notebook .tl-container.tl-theme__light {
+.wf-notebook .tl-container {
     --tl-color-background: var(--wf-editor-background);
 }
 :is(.wf-notebook-header, .wf-dock) {
@@ -1473,7 +1403,7 @@
 
 /* Colors with no faithful reMarkable mapping are hidden from the picker
    (their theme values alias to the color the device actually renders —
-   see weftTheme in TldrawApp.tsx). */
+   see weftTheme in renderer-options.ts). */
 [data-testid='style.color.orange'],
 [data-testid='style.color.light-violet'] {
     display: none;

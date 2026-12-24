@@ -692,3 +692,27 @@ test('different paper requires explicit review of incoming annotations against t
     await expect(textShape(page, 'Check placement')).toHaveCount(1)
     await expect(paper).toHaveAttribute('src', replacement!)
 })
+
+test('shared notebooks stay on the light theme even with a stored dark preference', async ({ page, browser }) => {
+    await createLibrary(page)
+    await createItem(page, notebook)
+    await openNotebook(page, notebook)
+    await click(page, 'Share')
+    await click(page, 'Create view link')
+    const view = await page.getByLabel('View link', { exact: true }).inputValue()
+    await click(page, 'Close branches')
+    const guest = await browser.newPage({ colorScheme: 'dark' })
+    try {
+        await guest.addInitScript(() => {
+            localStorage.setItem('TLDRAW_USER_DATA_v3', JSON.stringify({
+                version: 14,
+                user: { id: 'legacy-dark', colorScheme: 'dark' },
+            }))
+        })
+        await openPublic(guest, view, 'View only')
+        await expect(guest.locator('html')).toHaveCSS('color-scheme', 'light')
+        await expect(guest.locator('.tl-container')).not.toHaveClass(/tl-theme__dark/)
+        await expect(guest.locator('body')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+        expect(await guest.evaluate(() => JSON.parse(localStorage.getItem('TLDRAW_USER_DATA_v3') || '{}').user?.colorScheme)).toBe('light')
+    } finally { await guest.close() }
+})

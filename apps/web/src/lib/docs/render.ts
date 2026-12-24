@@ -1,5 +1,5 @@
 /** Docs renderer (build-time). Markdown -> HTML with Shiki syntax highlighting
- *  in the weft terminal palette, plus a heading TOC. */
+ *  in the light weft paper palette, plus a heading TOC. */
 import { Marked } from 'marked'
 import matter from 'gray-matter'
 import { createHighlighter, type Highlighter } from 'shiki'
