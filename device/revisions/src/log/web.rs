@@ -507,8 +507,62 @@ impl ClientLog {
     pub fn checkpoint_objects(&self, id: &str, bytes: &[u8]) -> R<Vec<String>> {
         self.0.checkpoint_objects(id, bytes)
     }
-    pub fn resume(&mut self, id: &str, objects: &Blobs) -> R<()> {
-        self.0.resume(id, &objects.0)
+    pub fn resume(&mut self, id: &str, objects: &Blobs, available: Option<String>) -> R<()> {
+        if !self.0.timeline.is_empty() {
+            return Err(HISTORY);
+        }
+        // Validate a remote snapshot before adopting its state. A stale
+        // inventory can list an index built from a newer selection.
+        let mut candidate = Self::new(&self.0.vault);
+        candidate.0.resume(id, &objects.0)?;
+        if let Some(ranges) = available {
+            if !candidate.checkpoint_covered(&ranges)? {
+                return Err(HISTORY);
+            }
+        }
+        *self = candidate;
+        Ok(())
+    }
+    // Only the verified prefix is confirmed by the checkpoint. Later
+    // entries in the live inventory can include local, unsent changes.
+    pub fn checkpoint_covered(&self, available: &str) -> R<bool> {
+        let Some(prefix) = &self.0.prefix else {
+            return Ok(true);
+        };
+        let ranges: Vec<Have> = parse(available)?;
+        Ok(missing(&prefix.have, &ranges)?.is_empty())
+    }
+    // A browser can cache PDF chunks directly from a checkpoint without
+    // the corresponding save bodies. Locate just the signed publications
+    // to recheck before evicting those chunks, not the entire history.
+    pub fn checkpoint_sources(&self, ids: Vec<String>) -> R<String> {
+        let mut wanted = BTreeSet::from_iter(ids);
+        let mut sources = BTreeSet::new();
+        let mut include = |rank: &Rank, refs: &[String]| {
+            if refs.iter().any(|id| wanted.contains(id)) {
+                if let Some(receipt) = self.0.timeline.get(rank) {
+                    sources.insert((rank.writer.clone(), rank.seq, receipt.id.clone()));
+                    for id in refs {
+                        wanted.remove(id);
+                    }
+                }
+            }
+        };
+        for row in self.0.paths.values().flat_map(|path| path.values()) {
+            if let Some(rank) = row.publications.first() {
+                include(rank, row.data.refs());
+            }
+        }
+        if let Some(prefix) = &self.0.prefix {
+            for (name, value) in &prefix.values {
+                if let delta::Cached::File(delta::File::External(chunks)) = value {
+                    if let Some(rank) = prefix.last.get(name) {
+                        include(rank, &chunks.ids);
+                    }
+                }
+            }
+        }
+        json(&sources)
     }
     pub fn reduced(&self) -> bool {
         self.0.prefix.is_some()

@@ -15,6 +15,7 @@ type Agreement = { generation: number; tag: string; writer: string; sealed: stri
 type Inventory = { version: 3; generation: number; have: Have[]; tag: string; checkpoints: string[] }
 export type StreamKey = { library: string; relay: string; key: string }
 type Units = ReadonlyMap<string, Uint8Array>
+type Eviction = { copies: Save[]; attachments: string[] }
 type Tx = { batch: EditSet; native?: Record<string, number>; modified?: number }
 type Input = { from?: string; kind?: string; guard?: Guard }
 export type ReplayProgress = {
@@ -377,7 +378,8 @@ export class Stream {
         if (fresh) this.connection.replayProgress?.verified?.(this.scope, this.log.count())
     }
 
-    private async resume(ids: string[], remote: boolean, signal?: AbortSignal) {
+    private async resume(ids: string[], view?: Inventory, signal?: AbortSignal) {
+        const remote = !!view
         if (this.mismatch || this.connection.guest || this.connection.lineage || this.log.count()) return
         // A relay may still advertise the signed checkpoint that produced
         // the disagreement. This scope can use locally rebuilt ones instead.
@@ -391,7 +393,7 @@ export class Stream {
                 const parts = await this.objects(refs, undefined, remote, signal, 'checkpoint')
                 for (const [k, v] of parts) material.set(k, v)
                 if (!await this.unchanged(this.appliedRepair ?? null) || this.log.count()) return
-                this.replayStep(() => withBlobs(material, b => this.log.resume(id, b)))
+                this.replayStep(() => withBlobs(material, b => this.log.resume(id, b, view && string(view.have))))
                 this.checkpoints = this.log.count()
                 this.sealedSinceCheckpoint = 0
                 if (remote && epoch !== undefined)
@@ -454,11 +456,11 @@ export class Stream {
                 } finally { fresh.close() }
             }
             const snapshots = await this.cache.checkpoints()
-            await this.resume(snapshots, false)
+            await this.resume(snapshots)
             // A sleeping tab can outlive both fallback generations. Retry
             // a changed list once before replaying the cached suffix.
             if (snapshots.length && !this.log.count() && !sameBytes(before, await this.store.get(this.epochKey)))
-                await this.resume(await this.cache.checkpoints(), false)
+                await this.resume(await this.cache.checkpoints())
             const empty = !this.log.count()
             try {
                 await this.replay()
@@ -567,7 +569,7 @@ export class Stream {
                 } finally { fresh.close() }
             }
         }
-        if (!this.log.count()) await this.resume(view.checkpoints, true, signal)
+        if (!this.log.count()) await this.resume(view.checkpoints, view, signal)
         await this.fetchPages(view, signal)
         if (this.log.held()) throw Error('Waiting for missing saves')
         return view
@@ -696,9 +698,13 @@ export class Stream {
         const receipts = await this.cache.receipts()
         const pending = new Set((await this.cache.pending()).map(p => p.commitment))
         const needed = receipts.filter(r => !includes(view.have, r) && !pending.has(r.commitment))
-        if (needed.length) {
+        // A fresh browser can go straight to a checkpoint, without saving
+        // individual receipt rows. Its signed prefix still fences rollback.
+        const missingPrefix = () => this.log.reduced() && !this.log.checkpoint_covered(string(view.have))
+        if (needed.length || missingPrefix()) {
             view = await this.inventory(signal)
-            if (needed.some(r => !includes(view.have, r))) throw Error('The relay is missing previously confirmed saves')
+            if (missingPrefix() || needed.some(r => !includes(view.have, r)))
+                throw Error('The relay is missing previously confirmed saves')
             await this.fetchPages(view, signal)
             if (this.log.needs_originals()) await this.expand(signal)
         }
@@ -956,17 +962,27 @@ export class Stream {
 
     // Verify an idle, complete local copy without downloading a newer
     // version while the browser is already trying to make room.
-    async evict(signal?: AbortSignal, idle = () => true): Promise<Save[] | undefined> {
+    async evict(signal?: AbortSignal, idle = () => true): Promise<Eviction | undefined> {
         await this.local()
         if (this.disagreement) return
         const copies = await this.cache.saved()
-        if (!copies.length || !idle() || (await this.cache.pending()).length) return
+        if (!idle() || (await this.cache.pending()).length) return
+        type Proof = Pick<Save, 'writer' | 'seq'> & Partial<Pick<Save, 'seal' | 'generation'>>
+        const check = new Map<string, Proof>(copies.map(save => [save.commitment, save]))
+        // A PDF opened from a signed checkpoint can have local chunks
+        // but no local save bodies. Require their exact IDs in authenticated
+        // relay headers before letting quota cleanup remove them.
+        const detached = new Set(this.log.reduced() ? await this.cache.objectIds() : [])
+        for (const save of copies) for (const id of save.objects) detached.delete(id)
+        if (detached.size) {
+            const sources: [string, number, string][] = JSON.parse(this.log.checkpoint_sources([...detached]))
+            for (const [writer, seq, id] of sources) if (!check.has(id)) check.set(id, { writer, seq })
+        }
+        if (!check.size) return
         const view = await this.inventory(signal)
-        if (copies.some(s => !includes(view.have, s) ||
+        if (!this.log.checkpoint_covered(string(view.have)) || copies.some(s => !includes(view.have, s) ||
             !this.log.receipt(s.writer, BigInt(s.seq), s.commitment, s.signature))) return
-        // A read of each covered routing header checks that the relay can
-        // still supply the signed logical change at this generation.
-        const check = new Map(copies.map(save => [save.commitment, save]))
+        const verified = new Set<string>()
         while (check.size) {
             const part = [...check.values()].slice(0, 500).sort((a, b) => a.writer === b.writer ?
                 a.seq - b.seq : a.writer < b.writer ? -1 : 1)
@@ -986,24 +1002,30 @@ export class Stream {
                 const expected = check.get(header.commitment)
                 // A reseal can preserve the signed logical change but use
                 // different object IDs. Only evict what refill can retrieve.
-                if (!expected || header.generation !== expected.generation || header.seal !== expected.seal ||
+                if (!expected || header.writer !== expected.writer || header.seq !== expected.seq ||
+                    expected.seal && (header.generation !== expected.generation || header.seal !== expected.seal) ||
+                    !includes(view.have, header) || header.generation > view.generation ||
                     !this.log.receipt(header.writer, BigInt(header.seq), header.commitment, header.signature)) return
                 this.log.header(string(header))
+                for (const id of header.objects) verified.add(id)
                 check.delete(header.commitment)
             }
         }
         signal?.throwIfAborted()
-        if (await this.cache.prune(copies, idle)) return copies
+        if (await this.cache.prune(copies, idle, verified))
+            return { copies, attachments: [...detached].filter(id => verified.has(id)) }
     }
 
     // If even the last eviction could not fit the attempted write, refill
     // exactly what was removed. Never evict another notebook to do so.
-    async refill(copies: Save[], signal?: AbortSignal) {
+    async refill({ copies, attachments }: Eviction, signal?: AbortSignal) {
         for (const save of copies) {
             const objects = await this.objects(save.objects, undefined, true, signal, false)
             signal?.throwIfAborted()
             this.signal.throwIfAborted()
             await this.cache.receive([save], objects, { evict: false })
         }
+        // Keep the peak refill buffer bounded to one chunk.
+        for (const id of attachments) await this.objects([id], undefined, true, signal)
     }
 }

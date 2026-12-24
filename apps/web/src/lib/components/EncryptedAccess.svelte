@@ -474,9 +474,11 @@
 
     function syncStatus(held: string[]) {
         if (!held.length) return 'synced'
-        const retained = session?.book.retainedPage(held)
-        if (retained) {
-            const n = pages.indexOf(retained)
+        const retained = session?.book.retainedPages(held) ?? []
+        if (retained.length > 1)
+            return retained.length + ' pages are saved in their original tablet format. Weft can’t merge edits on those pages yet.'
+        if (retained.length) {
+            const n = pages.indexOf(retained[0]!)
             return (n < 0 ? 'One page' : 'Page ' + (n + 1)) + ' is saved in its original tablet format. Weft can’t merge edits on that page yet.'
         }
         return held.length === 1 ? 'Weft couldn’t merge one version. Check History.'
@@ -764,7 +766,8 @@
         attempt?.signal.throwIfAborted()
         progress?.()
         const paper = source && source.fileIndex !== null
-            ? await sheet.render(source.pdfId!, source.fileIndex, () => reader.read(revision, 'pdf'), attempt?.signal ?? access.signal)
+            ? await sheet.render([reader.editingScope, reader.editorRepair, source.pdfId].join('/'), source.fileIndex,
+                () => reader.read(revision, 'pdf'), attempt?.signal ?? access.signal)
             : undefined
         if (!access.current() || session?.book !== book || attempt?.signal.aborted) return sheet.close()
         if (attempt && !paper) sheet.close()

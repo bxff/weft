@@ -222,9 +222,9 @@ test('tablet refresh labels prior counts and drops them on loss of access', asyn
     const [awake, , partial, checking, empty] = (await tablet('status')).trim().split('\n')
     const device = crypto.randomUUID()
     const other = { device: crypto.randomUUID(), ageMs: null, sealed: null }
-    let sealed = awake, status = 200
+    let sealed = awake, status = 200, ageMs = 1000
     await page.route('**/api/encrypted/v3/*/status', route => route.fulfill({
-        status, json: status === 200 ? [other, { device, ageMs: 1000, sealed }] : {},
+        status, json: status === 200 ? [other, { device, ageMs, sealed }] : {},
     }))
     await page.goto('/library')
     await button(page, '2 tablets').tap()
@@ -256,8 +256,29 @@ test('tablet refresh labels prior counts and drops them on loss of access', asyn
     const breakdown = panel.locator('.breakdown').last()
     await expect(breakdown).toContainText(/Last known counts.*Synced with Weft\s*2/)
     await expect(breakdown).not.toContainText('Last synced')
+    // The same uncounted heartbeat can age offline without a new scan.
+    ageMs = 151_000
+    await refresh(checking)
+    await expect(summary).toContainText('Offline')
+    await expect(breakdown).toContainText(/Last known counts.*Synced with Weft\s*2/)
+    ageMs = 1000
     await refresh(awake)
     await expect(breakdown).toContainText(/Synced with Weft\s*12/)
+    await expect(breakdown).not.toContainText('Last known')
+    // A connection can fail after the status headers arrive.
+    await page.evaluate(() => {
+        const fetch = window.fetch
+        window.fetch = async (input, init) => {
+            if (!String(input).endsWith('/status')) return fetch(input, init)
+            window.fetch = fetch
+            return new Response(new ReadableStream({
+                start(controller) { controller.error(new TypeError('Failed to fetch')) },
+            }))
+        }
+        window.dispatchEvent(new Event('focus'))
+    })
+    await expect(breakdown).toContainText(/Last known counts.*Synced with Weft\s*12/)
+    await refresh(awake)
     await expect(breakdown).not.toContainText('Last known')
     await refresh(undefined, 503)
     await expect(breakdown).toContainText('Last known counts')

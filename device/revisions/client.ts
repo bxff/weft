@@ -305,6 +305,7 @@ export type TabletSyncStatus = {
     device: string
     ageMs?: number
     syncConfirmed?: true
+    counting?: true
     readerUpdate?: true
     display?: 'awake' | 'asleep'
     pairedPending?: number
@@ -474,18 +475,19 @@ export class Library {
         const { key, token } = session
         const lifetime = AbortSignal.any([this.#children.signal, ...[session.signal, signal].filter(s => !!s)])
         const authorization = 'Bearer ' + await credential(token, lifetime)
+        const unavailable = (error: unknown): never => {
+            if (error instanceof TypeError || lifetime.reason?.name === 'TimeoutError')
+                throw new RelayUnavailable('Tablet status unavailable', { cause: error })
+            throw error
+        }
         const response = await fetch(key.relay + '/api/encrypted/v3/' + key.library + '/status', {
             headers: { authorization }, signal: lifetime, credentials: 'omit', cache: 'no-store', redirect: 'error',
-        }).catch(error => {
-            if (error instanceof TypeError || lifetime.reason?.name === 'TimeoutError')
-                throw new RelayUnavailable('Tablet status unavailable')
-            throw error
-        })
+        }).catch(unavailable)
         if (response.status === 408 || response.status === 429 || response.status >= 500)
             throw new RelayUnavailable('Tablet status unavailable')
         if (!response.ok) throw Error('Tablet status unavailable')
-        const reports = await response.json()
-        lifetime.throwIfAborted()
+        const reports = await response.json().catch(unavailable)
+        if (lifetime.aborted) unavailable(lifetime.reason)
         if (this.#session !== session || !Array.isArray(reports)) return []
         const vault = Vault.from_hex(key.library, key.key)
         const result: TabletSyncStatus[] = []
@@ -528,6 +530,7 @@ export class Library {
                     : mode === 2 ? 'oversized' : mode === 3 ? 'paired' : mode === 4 || mode === 6 ? 'stalled'
                     : pending ? 'syncing' : scanned ? 'synced' : 'empty'
                 result.push({ device, ageMs, phase,
+                    ...(mode === 0 && scanned === 0 && { counting: true as const }),
                     // A disconnected tablet can still have a completed last scan.
                     ...(mode === 1 && scanned > 0 && !pending && { syncConfirmed: true as const }),
                     ...(screen && phase !== 'disconnected' && { display: screen === 1 ? 'awake' : 'asleep' }),
@@ -2294,7 +2297,11 @@ export class Notebook {
         const book=new Notebook(key,stream,preview)
         stream.preparingPdf=typeof access!=='string' && 'pdf' in access
         try {
-            if(store instanceof IdbStorage && globalThis.navigator?.locks) {
+            // A local grid cover has no network budget, outbox or writes.
+            // A concurrent eviction can cost it a preview. Holding an editor
+            // lock here would instead evict a more recently read book.
+            const localCover = preview && mode === 'local' && access.budget
+            if(!localCover && store instanceof IdbStorage && globalThis.navigator?.locks) {
                 book.release=await store.hold(book.prefix,book.signal)
                 book.signal.addEventListener('abort',book.release,{once:true})
             }
@@ -2697,13 +2704,21 @@ export class Notebook {
     }
     // Never change the History selection or the install guard for a
     // compatibility warning. Distinguish it from two competing edits.
-    retainedPage(held: readonly string[]): string | undefined {
+    retainedPages(held: readonly string[]): string[] {
         const log = this.active.log
-        if (held.length !== 1 || log.separate().length) return
+        if (!held.length || log.separate().length) return []
         const pending = log.pending()
-        const key = pending[0]
-        if (pending.length === 1 && key && log.changed(held[0]!).includes(key)
-            && log.retained_original(held[0]!, key)) return key.slice(0, -4)
+        // One save can contain several originals and several saves can
+        // describe one page. Check each current file against its signed input.
+        const unmatched = new Set(pending)
+        for (let i = held.length - 1; i >= 0; i--) {
+            const id = held[i]!
+            for (const key of log.changed(id)) {
+                if (unmatched.has(key) && log.retained_original(id, key)) unmatched.delete(key)
+            }
+            if (!unmatched.size) return pending.map(key => key.slice(0, -4))
+        }
+        return []
     }
 
     async syncEditor(live=this.library,signal?:AbortSignal){

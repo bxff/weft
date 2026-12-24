@@ -548,6 +548,19 @@ for (const kind of ['notebook', 'PDF']) test('Duplicate keeps an editable ' + ki
     const dialog = page.getByRole('dialog', { name: 'Duplicate ' + kind })
     await expect(dialog.getByRole('textbox')).toHaveValue('Original copy')
     await button(page, 'Duplicate').click()
+    // The copy and its source have identical PDF contents, but opening the
+    // source must read from its own verified journal. Count only byte lengths.
+    const transfers = kind === 'PDF' && await page.evaluateHandle(size => {
+        const state = { files: 0 }
+        Worker.prototype.postMessage = new Proxy(Worker.prototype.postMessage, {
+            apply(send, worker, args) {
+                if (Array.isArray(args[1]) && args[1].some(v => v instanceof ArrayBuffer && v.byteLength === size))
+                    state.files++
+                return Reflect.apply(send, worker, args)
+            },
+        })
+        return state
+    }, colorPagesPdf(['1 0 0', '0 0 1']).length)
     await openNotebook(page, 'Original copy')
     const address = page.url()
     expect(address).not.toBe(original)
@@ -558,9 +571,12 @@ for (const kind of ['notebook', 'PDF']) test('Duplicate keeps an editable ' + ki
     await publish(page, () => page.keyboard.press('Delete'))
     await expect(text).toHaveCount(0)
     await button(page, 'History').click()
+    const before = transfers ? await transfers.evaluate(state => state.files) : 0
+    if (transfers) expect(before).toBeGreaterThan(0)
     await button(page, 'Original history').click()
     await expect(page.getByText('Original · Read only')).toBeVisible()
     await expect(text).toHaveText('Editable')
+    if (transfers) expect(await transfers.evaluate(state => state.files)).toBe(before + 1)
     await page.getByLabel('Page version', { exact: true }).selectOption({ label: 'Version 1' })
     await expect(text).toHaveCount(0)
     await expect(button(page, 'Restore')).toHaveCount(0)

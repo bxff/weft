@@ -41,90 +41,106 @@ async function renderer() {
     return pdfjs
 }
 
-async function openPdf(read: () => Promise<Uint8Array | undefined>, signal: AbortSignal,
-    prepared?: Promise<PDFWorker | undefined>) {
-    const [data, pdfjs, worker] = await Promise.all([read(), renderer(), prepared])
-    if (!data || signal.aborted) throw Error()
-    return pdfjs.getDocument({ data, verbosity: 0, worker })
+// PDF.js may leave a loading promise pending after destroy(). Release the
+// preview slot on cancellation even during worker startup or page decoding.
+async function whileOpen<T>(work: Promise<T>, signal: AbortSignal) {
+    let cancel!: () => void
+    const stopped = new Promise<never>((_, reject) => { cancel = () => reject(signal.reason) })
+    signal.addEventListener('abort', cancel, { once: true })
+    try {
+        if (signal.aborted) cancel()
+        return await Promise.race([work, stopped])
+    } finally {
+        signal.removeEventListener('abort', cancel)
+    }
 }
 
-export async function inspectPdf(file: File | (() => Promise<Uint8Array | undefined>), signal: AbortSignal, review = false) {
-    const task = await openPdf(file instanceof File ? async () => new Uint8Array(await file.arrayBuffer()) : file, signal)
-    const close = () => task.destroy().catch(() => {})
+type Read = () => Promise<Uint8Array | undefined>
+
+// The worker can warm up before the journal is ready. Keep the file out
+// of PDF.js until the worker handshake and the verified read both finish.
+class PdfFile {
+    private readonly stop = new AbortController()
+    private worker?: PDFWorker
+    private task?: PDFDocumentLoadingTask
+    private readonly ready = renderer().then(async pdfjs => {
+        this.stop.signal.throwIfAborted()
+        this.worker = new pdfjs.PDFWorker({ verbosity: 0 })
+        await this.worker.promise
+        return pdfjs
+    })
+
+    constructor() {
+        // A cancelled warm-up may never get an open() call.
+        void this.ready.catch(() => {})
+    }
+
+    async open(read: Read, signal: AbortSignal) {
+        const lifetime = AbortSignal.any([signal, this.stop.signal])
+        lifetime.throwIfAborted()
+        const [data, pdfjs] = await Promise.all([read(), whileOpen(this.ready, lifetime)])
+        lifetime.throwIfAborted()
+        if (!data) throw Error('Missing PDF')
+        this.task = pdfjs.getDocument({ data, verbosity: 0, worker: this.worker })
+        return this.task.promise
+    }
+
+    async close() {
+        if (this.stop.signal.aborted) return
+        this.stop.abort()
+        // PDF.js owns the document. We own the explicitly supplied worker.
+        try { await this.task?.destroy() } catch { /* already stopped */ }
+        this.worker?.destroy()
+    }
+}
+
+export async function inspectPdf(file: File | Read, signal: AbortSignal, review = false) {
+    const source = new PdfFile()
+    const close = () => { void source.close() }
     signal.addEventListener('abort', close, { once: true })
+    let keep = false
     try {
-        const pdf = await task.promise
+        const read = file instanceof File ? async () => new Uint8Array(await file.arrayBuffer()) : file
+        const pdf = await whileOpen(source.open(read, signal), signal)
         const count = pdf.numPages
         if (!Number.isSafeInteger(count) || count < 1 || count > 650) return
         // Check every leaf without rendering or retaining page bitmaps.
         let landscape = false
         for (let i = 1; i <= count; ++i) {
             signal.throwIfAborted()
-            const { w, h } = pageSize(await pdf.getPage(i))
+            const { w, h } = pageSize(await whileOpen(pdf.getPage(i), signal))
             if (i === 1) landscape = w > h
         }
+        keep = review
         return { count, landscape, pdf }
     } catch {
         return
     } finally {
-        if (!review) {
+        if (!keep) {
             signal.removeEventListener('abort', close)
-            if (!signal.aborted) await close()
+            await source.close()
         }
-    }
-}
-
-// Destroying a PDF.js loading task can leave its promise pending. Release
-// the cover queue's single PDF slot even when a draw is cancelled mid-load.
-async function loadPage(task: PDFDocumentLoadingTask, index: number, signal: AbortSignal) {
-    let cancel!: () => void
-    const stopped = new Promise<never>((_, reject) => { cancel = () => reject(signal.reason) })
-    signal.addEventListener('abort', cancel, { once: true })
-    try {
-        const page = task.promise.then(pdf => pdf.getPage(index + 1))
-        if (signal.aborted) cancel()
-        return await Promise.race([page, stopped])
-    } finally {
-        signal.removeEventListener('abort', cancel)
     }
 }
 
 // One open PDF per unlocked book. Only encrypted bytes may survive a lock.
 export class NotebookPdf {
-    private reader?: { id: string; task: PDFDocumentLoadingTask } | undefined
+    private file?: PdfFile | undefined
+    private reader?: { id: string; pdf: ReturnType<PdfFile['open']> } | undefined
 
-    private prepared: Promise<PDFWorker | undefined> | undefined
-
-    // Start the worker while the journal loads. Only render() reads a file,
-    // after the editor has selected a verified revision and source page.
-    prepare() {
-        if (this.reader || this.prepared) return
-        const pending: Promise<PDFWorker | undefined> = renderer().then(pdfjs => {
-            if (this.prepared !== pending) return
-            const worker = new pdfjs.PDFWorker({ verbosity: 0 })
-            // getDocument awaits this promise later, unless opening is cancelled.
-            void worker.promise.catch(() => {})
-            return worker
-        }).catch(() => undefined)
-        this.prepared = pending
-    }
+    prepare() { this.file ??= new PdfFile() }
 
     close() {
-        // PDF.js leaves an explicitly supplied worker to its caller. Let
-        // the document finish releasing its resources before terminating it.
-        const prepared = this.prepared
-        const done = this.reader?.task.destroy().catch(() => {})
-        this.prepared = this.reader = undefined
-        if (prepared) void Promise.resolve(done).then(() => prepared).then(worker => worker?.destroy())
+        void this.file?.close()
+        this.file = this.reader = undefined
     }
 
-    async render(id: string, index: number, read: () => Promise<Uint8Array | undefined>, signal: AbortSignal, preview = false) {
+    async render(id: string, index: number, read: Read, signal: AbortSignal, preview = false) {
+        if (this.reader && this.reader.id !== id) this.close()
+        const file = this.file ??= new PdfFile()
         try {
-            if (this.reader?.id !== id) {
-                if (this.reader) this.close()
-                this.reader = { id, task: await openPdf(read, signal, this.prepared) }
-            }
-            const page = await loadPage(this.reader.task, index, signal)
+            this.reader ??= { id, pdf: file.open(read, signal) }
+            const page = await whileOpen(this.reader.pdf.then(pdf => pdf.getPage(index + 1)), signal)
             signal.throwIfAborted()
             const paper = await paintPage(page, signal, preview)
             if (preview) return paper
@@ -135,7 +151,7 @@ export class NotebookPdf {
             signal.throwIfAborted()
             return paper
         } catch {
-            this.close()
+            if (this.file === file) this.close()
             throw Error('Could not display this PDF page')
         }
     }

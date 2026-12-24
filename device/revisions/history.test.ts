@@ -644,3 +644,36 @@ test('a PDF decoded during opening cannot substitute a different revision or sur
         expect((await stream.read(second, 'pdf'))?.[0]).toBe(2)
     } finally { stream.close() }
 })
+
+test('the sync notice counts retained original files separately from competing saves', async () => {
+    await using db = await testDatabase()
+    const cloud = await startCloud({ db: db.url, port: 0, testLocal: true })
+    try {
+        const { key } = await cloud.store.mintApiKey('user', 'script')
+        const profile = newNotebookKey('http://127.0.0.1:' + cloud.port)
+        const open = () => Notebook.open(profile, async () => key, new MemoryStorage())
+        const a = await open(), b = await open()
+        const ink = p + '/ink', other = q + '/ink'
+        try {
+            await a.main.commit(new Map([['content', sheet()], [ink, encode('unsupported')]]))
+            const first = await a.exchangeEditor()
+            expect(a.retainedPages(first)).toEqual([p])
+            await a.main.commit(new Map([[ink, encode('updated')]]))
+            const second = await a.exchangeEditor()
+            expect(second.length).toBeGreaterThan(1)
+            expect(a.retainedPages(second)).toEqual([p])
+            await a.main.commit(new Map([[ink, encode('latest')], [other, encode('also unsupported')]]))
+            expect(a.retainedPages(await a.exchangeEditor()).sort()).toEqual([p, q].sort())
+            await b.exchangeEditor()
+            const from = b.main.version()
+            const changes = await b.main.edits(new Map([[ink, encode('offline peer')]]), from)
+            await b.main.append(() => ({ batch: changes() }), 'edit', from)
+            await a.main.commit(new Map([[ink, encode('another change')]]))
+            await b.exchangeEditor()
+            const held = await a.exchangeEditor()
+            expect(held.length).toBeGreaterThan(1)
+            expect(a.retainedPages(held)).toEqual([])
+            expect(a.main.log.pending()).toContain(ink)
+        } finally { a.close(); b.close() }
+    } finally { await cloud.stop(); cloud.store.close() }
+}, 30_000)

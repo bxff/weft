@@ -15,7 +15,7 @@
     function withPreviousCounts(next: TabletSyncStatus[]): Report[] {
         const prior = new Map(reports.map(r => [r.device, r]))
         return next.map(report => {
-            if (report.phase !== 'checking' || report.scanned !== undefined) return report
+            if (!report.counting) return report
             const last = prior.get(report.device)
             if (!last || !last.scanned && !last.pairedPending) return report
             const { scanned, confirmed, pending, pairedPending, transferring } = last
