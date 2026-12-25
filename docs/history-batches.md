@@ -57,6 +57,21 @@ The first 360 seeds cover both sets of restart schedules. Their pairing repeats 
 
 Every sixteenth seed, including zero, also exercises [a stale editor index](../device/rmsyncd/src/encrypted/worker/tests/installation/crash/index.rs). Two erase ranges at the end of the recorded drawing can be written as one. Vary both lengths. Stop after installing the page, then supply the wrong digest or size. The worker must leave the index, pen file and pending receipt alone. Restore the old index, interrupt the worker again and watch the private bus. The next start must reload the page exactly once. A further restart must stay silent. The runner counts the original schedules, so these extra process exits do not change the seed numbers.
 
+## Two moves of the same stroke
+
+The random generator gives the writers different strokes. [This separate test](../device/revisions/src/ink/native/tests/histories/overlap.rs) gives them the **same** stroke.
+
+```sh
+cargo test --locked --manifest-path device/Cargo.toml -p weft-revisions \
+  --no-default-features --lib overlapping_selections
+```
+
+Of the 24 pairs, eight pit a move against an erase. In the other 16, two people move the same line. Call the preferred placement W, its offline erasure P, and the competing placement L. When the editor sees W and L together, it drops L. If it receives P before the two moves meet, it can lose the link from W back to the original line. Two input orders on Paper Pro 3.29.1-1831 leave L visible.
+
+The test sends a **fourth** file back to Weft, first as saved and then with an unrelated new pen stroke. A writer signs it against the original page or the cleared page. Each report takes all 24 delivery orders. Other runs resume from a checkpoint after the second, third or fourth report. Check the page against the list model, compare the state and inventory, check all five signed receipts including the base, and retry the fourth report. The new ink must survive. L must stay erased once all three original reports are present.
+
+CI builds the returned page with a different author table. To use a local reader, set `WEFT_OVERLAP_EXPORT` to a new file for the first run. For each zero-based row with two moves, pass the complete pages to the reader in orders WPL and PWL. W is selected by `winner` (0 for `left`, 1 for `right`), P is `partial` and L is the other input. Save the two results as standard base64 including the v6 header. A JSON object maps the row number to `{"WPL":"…","PWL":"…"}`. Rerun with `WEFT_OVERLAP_RETURNS` set to that file and the export variable unset. Supply all 16 pairs. The test checks the resolved scene and signs the original returned bytes. Only the added pen variant appends a frame.
+
 ## Optional local comparison
 
 Use a trusted offline executable and a separate run directory. Resume with the same executable path.

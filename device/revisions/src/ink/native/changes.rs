@@ -176,11 +176,40 @@ impl NativeChange {
     }
 }
 
+// Postcard writes the enum tag as the old one-byte rules field. Only a
+// checkpoint which actually projects a competing placement needs extra
+// frames. Signed NativeChange records never use this envelope.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum CheckpointRules {
+    Reserved,
+    Original,
+    Moves(Vec<MoveEvidence>),
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+struct MoveEvidence {
+    // An observed erase removes the value. Keep only the link if it
+    // cannot be recovered from the winners already in the projection.
+    #[serde(with = "serde_bytes")]
+    hidden: Vec<u8>,
+    retired: Vec<Move>,
+    // Local slots in the checkpoint dictionary keep this small. A bare
+    // deletion doesn't tell us whether it retired an insertion or a move.
+    // Some([]) means we checked the erasures and saw no plain insertions.
+    plain: Option<Vec<Key>>,
+}
+
+static NO_MOVES: MoveEvidence = MoveEvidence {
+    hidden: Vec::new(),
+    retired: Vec::new(),
+    plain: None,
+};
+
 /// Deterministic native view plus facts that the native writer cannot encode.
 /// Keep it with the verified save coverage. A .rm alone is not a checkpoint.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NativeCheckpoint {
-    rules: u8,
+    rules: CheckpointRules,
     view: Records,
     // Independent conversions are exceptional. Keep each distinct migration
     // branch in this case only. Otherwise combining a partial checkpoint
@@ -228,7 +257,12 @@ impl NativeCheckpoint {
     pub fn normalized_hash(&self) -> [u8; 32] {
         Sha256::new()
             .chain_update(b"weft/native-checkpoint/1")
-            .chain_update(postcard::to_allocvec(self).expect("infallible native data"))
+            // Existing signed archive appends commit to this projection. The
+            // checkpoint signature separately covers the additional frames.
+            .chain_update(
+                postcard::to_allocvec(&(RULES, &self.view, &self.conversions))
+                    .expect("infallible native data"),
+            )
             .finalize()
             .into()
     }
@@ -249,7 +283,7 @@ impl NativeCheckpoint {
         // genuine scene choice should raise a notice in History.
         let mut chosen = None;
         for record in &self.conversions {
-            let Some(source) = Source::read(record, true, true) else {
+            let Some(source) = Source::read(record, true, Some(&NO_MOVES)) else {
                 return true;
             };
             let migration = source.migration;
@@ -265,14 +299,60 @@ impl NativeCheckpoint {
         false
     }
 
-    fn inputs(&self) -> Option<&[Records]> {
-        require(self.rules == RULES)?;
-        Some(if self.conversions.is_empty() {
+    fn inputs(&self) -> Option<impl Iterator<Item = Input<'_>>> {
+        let records = if self.conversions.is_empty() {
             std::slice::from_ref(&self.view)
         } else {
             &self.conversions
-        })
+        };
+        let frames = match &self.rules {
+            CheckpointRules::Reserved => return None,
+            CheckpointRules::Original => {
+                require(records.iter().all(|r| r.evidence.winners.is_empty()))?;
+                None
+            }
+            CheckpointRules::Moves(groups) => {
+                require(groups.len() == records.len())?;
+                Some(groups)
+            }
+        };
+        Some(
+            records
+                .iter()
+                .enumerate()
+                .map(move |(i, r)| (r, true, Some(frames.map_or(&NO_MOVES, |groups| &groups[i])))),
+        )
     }
+
+    // Before move witnesses, an erased placement could lose its original.
+    // Refetch those signed inputs. Other older summaries remain usable.
+    pub(crate) fn needs_move_replay(&self) -> bool {
+        match self.rules {
+            CheckpointRules::Original => self.inputs().is_none_or(|mut rows| {
+                rows.any(|(r, _, _)| without_erased_placements(&r.bytes).is_none())
+            }),
+            CheckpointRules::Moves(_) => native_apply(Some(self), &[]).as_ref() != Some(self),
+            CheckpointRules::Reserved => true,
+        }
+    }
+}
+
+// Check v1 summaries without materializing every pen on notebook open.
+// The last field of an erased item is the deleted length. A live value
+// can coincidentally end in those bytes, so check the links as well.
+fn without_erased_placements(bytes: &[u8]) -> Option<()> {
+    let mut data = bytes.strip_prefix(HEADER)?;
+    while !data.is_empty() {
+        let frame = read_block(&mut data)?;
+        let mut body = frame.payload;
+        if matches!(frame.header[3], 5 | 8 | 15) && body.ends_with(&[0x54, 1, 0, 0, 0]) {
+            let names = authors(bytes)?;
+            let slots = Slots::new(&names, &names)?;
+            slots.key(&mut body, 0x1f)?;
+            require(Links::read(&mut body, &slots)?.deleted != 1)?;
+        }
+    }
+    Some(())
 }
 
 fn resolved((slot, clock): Key, table: &Table) -> Id {
@@ -387,16 +467,22 @@ enum Include {
     None,
 }
 
+// The last component is absent for a signed edit and present for a
+// checkpoint, even when that checkpoint contains no hidden movements.
+type Input<'a> = (&'a Records, bool, Option<&'a MoveEvidence>);
+
 struct Source<'a> {
     records: &'a Records,
     names: Table,
     migration: Migration,
     initial: bool,
     checkpoint: bool,
+    moves: &'a MoveEvidence,
 }
 
 impl<'a> Source<'a> {
-    fn read(records: &'a Records, initial: bool, checkpoint: bool) -> Option<Self> {
+    fn read(records: &'a Records, initial: bool, frames: Option<&'a MoveEvidence>) -> Option<Self> {
+        let checkpoint = frames.is_some();
         let names = authors(&records.bytes)?;
         let mut data = records.bytes.strip_prefix(HEADER)?;
         let mut migration = None;
@@ -427,6 +513,7 @@ impl<'a> Source<'a> {
             migration: migration.unwrap_or_default(),
             initial,
             checkpoint,
+            moves: frames.unwrap_or(&NO_MOVES),
         })
     }
 }
@@ -467,6 +554,35 @@ fn combined_table(sources: &[Source]) -> Option<Dictionary> {
         by_uuid,
         pinned,
     })
+}
+
+impl Item<'_> {
+    // Only the metadata stamps of known legacy pens and photos may
+    // lack authors. Reserve those holes and preserve all bound references
+    // on the affected records. A real item ID or link must always resolve.
+    fn pin_stamp(&self, slot: Slot, table: &Table, pins: &mut Table) -> Option<()> {
+        require(!table.contains_key(&slot))?;
+        pins.insert(slot, SYSTEM);
+        let origin = match self.value {
+            Value::Line(_, _, id) => id,
+            Value::Image(p) => p.origin(),
+            _ => return None,
+        };
+        for (s, _) in [
+            self.links.id,
+            self.parent,
+            self.links.left,
+            self.links.right,
+        ]
+        .into_iter()
+        .chain(origin)
+        {
+            if s != 0 {
+                pins.insert(s, *table.get(&s)?);
+            }
+        }
+        Some(())
+    }
 }
 
 impl<'a> Page<'a> {
@@ -693,27 +809,9 @@ impl<'a> Page<'a> {
                 Opaque::Migration(_, _, rest) if !matches!(rest, [0x21, _] | [0x21, _, 0x31, 0..=1])))
     }
 
-    // Only the metadata stamps of known legacy pens and photos may
-    // lack authors. Reserve those holes and preserve all bound references
-    // on the affected records. A real item ID or link must always resolve.
     fn pin_stamps(&self, table: &Table, pins: &mut Table) -> Option<()> {
         for (&key, &slot) in &self.unbound {
-            require(!table.contains_key(&slot))?;
-            pins.insert(slot, SYSTEM);
-            let item = self.items.get(&key)?;
-            let origin = match item.value {
-                Value::Line(_, _, id) => id,
-                Value::Image(p) => p.origin(),
-                _ => return None,
-            };
-            for (s, _) in [key, item.parent, item.links.left, item.links.right]
-                .into_iter()
-                .chain(origin)
-            {
-                if s != 0 {
-                    pins.insert(s, *table.get(&s)?);
-                }
-            }
+            self.items.get(&key)?.pin_stamp(slot, table, pins)?;
         }
         Some(())
     }
@@ -1033,29 +1131,23 @@ fn apply<'a>(
     usage: RangeUse,
 ) -> Option<NativeCheckpoint> {
     let old = if let Some(cp) = base {
-        cp.inputs()?
+        Some(cp.inputs()?)
     } else {
-        &[]
+        None
     };
     require(changes.clone().all(|c| c.rules == RULES))?;
     combine(
-        old.iter().map(|r| (r, true, true)).chain(
+        old.into_iter().flatten().chain(
             changes
                 .filter(|c| !c.is_empty())
-                .map(|c| (&c.records, c.initial, false)),
+                .map(|c| (&c.records, c.initial, None)),
         ),
         usage,
     )
 }
 
 pub fn native_merge(a: &NativeCheckpoint, b: &NativeCheckpoint) -> Option<NativeCheckpoint> {
-    combine(
-        a.inputs()?
-            .iter()
-            .chain(b.inputs()?)
-            .map(|r| (r, true, true)),
-        RangeUse::Display,
-    )
+    combine(a.inputs()?.chain(b.inputs()?), RangeUse::Display)
 }
 
 /// Hash only facts recoverable from a native page. Use the checkpoint method
@@ -1065,7 +1157,7 @@ pub fn native_hash(page: &[u8]) -> Option<[u8; 32]> {
 }
 
 fn combine<'a>(
-    inputs: impl Iterator<Item = (&'a Records, bool, bool)>,
+    inputs: impl Iterator<Item = Input<'a>>,
     usage: RangeUse,
 ) -> Option<NativeCheckpoint> {
     let mut groups = BTreeMap::<Conversion, Vec<Source>>::new();
@@ -1076,7 +1168,17 @@ fn combine<'a>(
             continue;
         }
         require(seen.len() <= MAX_RECORDS)?;
-        budget = budget.checked_sub(records.bytes.len())?;
+        budget = budget
+            .checked_sub(records.bytes.len())?
+            .checked_sub(checkpoint.map_or(0, |m| m.hidden.len()))?;
+        if let Some(m) = checkpoint {
+            require(m.retired.len() <= MAX_RECORDS && m.hidden.len() <= MAX_BYTES)?;
+            budget = budget.checked_sub(m.retired.len() * size_of::<Move>())?;
+            if let Some(keys) = &m.plain {
+                require(keys.len() <= MAX_RECORDS)?;
+                budget = budget.checked_sub(keys.len() * size_of::<Key>())?;
+            }
+        }
         let source = Source::read(records, initial, checkpoint)?;
         groups
             .entry(source.migration.conversion())
@@ -1084,21 +1186,32 @@ fn combine<'a>(
             .push(source);
     }
     let mut conversions = Vec::new();
+    let mut frames = Vec::new();
     for sources in groups.into_values() {
         require(sources.iter().any(|s| s.initial))?;
-        conversions.push(materialize::join(&sources, usage)?);
+        let (page, hidden) = materialize::join(&sources, usage)?;
+        conversions.push(page);
+        frames.push(hidden);
     }
     let view = if conversions.len() == 1 {
         conversions.pop()?
     } else {
         let sources = conversions
             .iter()
-            .map(|r| Source::read(r, true, true))
+            .zip(&frames)
+            .map(|(r, hidden)| Source::read(r, true, Some(hidden)))
             .collect::<Option<Vec<_>>>()?;
-        materialize::join(&sources, usage)?
+        materialize::join(&sources, usage)?.0
     };
     Some(NativeCheckpoint {
-        rules: RULES,
+        rules: if frames.iter().any(|m| m.plain.is_some())
+            || !view.evidence.winners.is_empty()
+            || conversions.iter().any(|r| !r.evidence.winners.is_empty())
+        {
+            CheckpointRules::Moves(frames)
+        } else {
+            CheckpointRules::Original
+        },
         view,
         conversions,
     })
