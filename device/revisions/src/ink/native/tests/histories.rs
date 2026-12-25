@@ -17,6 +17,7 @@ use std::{
 };
 
 mod exchange;
+pub(super) use exchange::retired;
 mod overlap;
 mod scene;
 use scene::Scene;

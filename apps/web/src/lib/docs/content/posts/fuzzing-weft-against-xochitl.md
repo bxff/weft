@@ -94,6 +94,12 @@ All 2,048 saved drawings agreed. Then we let both people move the same line.
 
 Of 672 comparisons involving overlapping edits, 32 disagreed. All 32 came from the example at the beginning of this post. Across 16 pairs of moves with different layers and clocks, the same two orders left B visible each time. The cases involving a move against a deletion and an old copy arriving after a completed merge agreed.
 
+What happens the next time you write on one of those 32 pages? We added one pen stroke to each, then sent the page back through Weft. We tried returning it before and after the other saves, and stopped the app halfway through. With all the saves present, the new stroke survived and B stayed erased.
+
+Restarting exposed a different bug. Suppose two files give B the same ID but put it in different places. Replaying the saves caught that disagreement. Reopening a saved summary didn’t. Weft had kept the deletion it sent to the tablet and thrown away the very coordinates it needed for the comparison.
+
+[The checkpoint now keeps that placement](https://github.com/bxff/weft/blob/main/docs/sync-verification.md#what-a-checkpoint-remembers-about-a-move) until someone actually erases it. After that, it only needs to remember which mark moved.
+
 ## When every file is different
 
 A previous Weft bug left a text box intact in the browser while some of its letters were missing on the tablet. A tldraw text box is a single editable object. On the tablet the same label can occupy hundreds of strokes. Checking that the object survived says very little about what happened to those strokes.
