@@ -44,27 +44,28 @@ The trouble with starting a test with two people editing the same line is that y
 
 This restriction buys us a particularly useful property. We can work out which lines should survive using [a list and a few operations on coordinates](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories/scene.rs). It’s the same reason a plain string is so useful for testing a collaborative editor, as in [json-joy’s RGA fuzzing article](https://jsonjoy.com/blog/fuzz-testing-rga-crdt/).
 
-Here’s one of the generated pairs of editing sessions, from seed 340.
+Take the second stroke on the lower layer. Its creator, S, gave it clock 19. We’ll call it `S19`. On B’s copy, it’s the first stroke the generator can move.
 
-```json
-[
-  [
-    {"Draw": ["Lower", 41]},
-    {"Draw": ["Lower", 133]},
-    {"Draw": ["Upper", 20]},
-    {"Hide": "Upper"}
-  ],
-  [
-    {"Move": [0, "Upper"]},
-    {"Move": [0, "Upper"]},
-    {"Erase": 0}
-  ]
-]
+Here’s the output of [the Rust test](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories/scene.rs) for seed 340. The two branches start with the same four strokes.
+
+```text
+seed 340
+├─ A
+│  ├─ Draw(Lower, 41) → A22
+│  ├─ Draw(Lower, 133) → A23
+│  ├─ Draw(Upper, 20) → A24
+│  └─ Hide(Upper)
+└─ B
+   ├─ Move(0, Upper) S19→B22
+   ├─ Move(0, Upper) B22→B23
+   └─ Erase(0) B23
 ```
 
-The number in each `Draw` determines the pen color and coordinates. Zero selects the first line in the second person’s list. Moving it twice updates that slot, so the final erase still refers to the same line. That line has had three IDs by the time it’s erased. The other person’s page still contains the original. Merging it mustn’t bring the line back.
+Why move the same line twice? Each move shifts the stroke 12 units to the right. The first also transfers it to the upper layer. Both calls pick slot `0` in B’s list. That slot starts out pointing to `S19`, then points to `B22`, then `B23`. By the time B erases the stroke, the file has three deletions to account for.
 
-There’s a nice wrinkle in this example. The first person hid the upper layer. A screenshot could miss the error entirely.
+A still has the original. A also drew three new strokes. The numbers 41, 133 and 20 tell the generator which color and coordinates to use for each one. All three should survive the merge.
+
+Count the strokes on the merged page and you’ll find six. Look at the page and you’ll see only three. A hid the upper layer. If either of B’s moves had survived there, a screenshot would look exactly the same.
 
 After each edit the test writes the file and compares the result with the list. It also renumbers authors on one copy. Author 2 in one file can be author 4 in another, so the comparison has to resolve both numbers to the underlying UUID.
 
@@ -130,7 +131,15 @@ Our test stopped at the merged drawing. It would have passed every time.
 
 We added a [second test](https://github.com/bxff/weft/blob/main/docs/history-batches.md) that reopens a half-finished installation. With seed 0 the worker finds two more pen strokes and an old index. The old worker stops there. The fix checks the earlier drawing against both histories, keeps the new strokes and finishes the install. Substitute an unrelated drawing and the worker still has to stop.
 
-On the tablet we read the file back. All 237 strokes were there.
+We read the file back from the tablet. It had all 237 strokes, plus nine pen strokes written since the failed install.
+
+Back in the local test, we edited a label again in the second browser. The relay accepted the edit. We restarted the tablet companion and checked the file on disk. It still had the old text.
+
+This time the file index was right. In fact, the companion hadn’t even opened the notebook.
+
+When a tablet first downloads a notebook, it records a fingerprint of the set of saves it received. While the companion was running, it remembered which saves that fingerprint covered. Our test stopped as soon as the pen stroke made it back to both browsers. By then, the tablet had already replaced the list on disk with a more recent one. It still had the original fingerprint. On restart, the companion refused to open the notebook.
+
+Keeping that list fixed the bug. The [test now starts the companion four times](https://github.com/bxff/weft/blob/main/e2e/tablet-delivery.e2e.ts). On the last run, the page should stay exactly as it is. Of course, a companion that refuses to start would pass that test too. So we also check that it scanned the notebook and ran an exchange with the relay.
 
 ## Reproducing a run
 
@@ -138,12 +147,23 @@ To replay the seven edits from seed 340, run this in a [Weft checkout](https://g
 
 ```sh
 cd device
-WEFT_HISTORY_SEED=340 cargo test --locked --no-default-features -p weft-revisions \
-  --lib ordinary_edit_histories -- --nocapture
+WEFT_HISTORY_SEED=340 WEFT_HISTORY_TRACE=1 \
+  cargo test --locked --no-default-features -p weft-revisions \
+    --lib ordinary_edit_histories -- --nocapture
 ```
 
 On failure the test removes one edit at a time, retaining a shorter history only if it’s valid and fails the same way. Pass the resulting JSON as `WEFT_HISTORY_REPLAY` in place of the seed.
 
 We also tried deliberately giving the separate tablet reader test one person’s page in place of the merged result. Its reducer cut the failing case from three edits to one.
+
+A pull request samples a few histories. To run for two hours, [install the test dependencies](https://github.com/bxff/weft/blob/main/docs/history-batches.md) and start in the repository root.
+
+```sh
+python3 scripts/history-batches.py \
+  "$HOME/.cache/weft/histories" \
+  --release --seconds 7200
+```
+
+Running the command again resumes at the first unconfirmed batch. Omit `--seconds 7200` to keep going until interrupted. A seed selects both a pair of drawings and a separate installation fault. The two tests use different pages. [The runner](https://github.com/bxff/weft/blob/main/docs/history-batches.md) needs an explicit comparator to check a second reader.
 
 The repository includes the Rust and browser tests. The comparison with `xochitl` used a separate local harness and that specific firmware build. It checks the pages the editor saves. Whether the letters appeared in the right place on the physical display is a separate test.

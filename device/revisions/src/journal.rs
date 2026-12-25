@@ -99,6 +99,10 @@ struct State {
     migrated: bool,
     imported: bool,
     progress: u64,
+    // Stored at the end of the encrypted state, outside the original v3
+    // record. An inventory tag alone cannot recover the coverage it named.
+    #[serde(skip)]
+    origins: BTreeMap<String, Vec<Have>>,
 }
 
 impl State {
@@ -157,7 +161,7 @@ pub struct Journal {
 impl Journal {
     pub fn open(dir: &Path, vault: Vault) -> io::Result<Self> {
         let mut disk = Disk::open(dir)?;
-        let (prior, opened_prefix) = disk.load(&vault)?;
+        let (prior, opened_prefix, mut unresolved) = disk.load(&vault)?;
         let mut log = Log::new(vault);
         let home = disk.identity()?;
         let mut state = match prior {
@@ -179,6 +183,7 @@ impl Journal {
                 migrated: false,
                 imported: false,
                 progress: 0,
+                origins: BTreeMap::new(),
             },
         };
         let proposed = if state.fresh_import && !state.migrated && state.key < log.generation() {
@@ -193,9 +198,20 @@ impl Journal {
         let mut rows = IndexMap::new();
         let mut keys = BTreeSet::new();
         let mut removed = BTreeSet::new();
+        // Older companions kept just the tag. Their fresh install selected
+        // the full inventory at a point in append order, possibly empty.
+        // Single saves and import aliases already identify their own coverage.
+        let mut recover = |log: &mut Log| {
+            unresolved.retain(|id| log.signed_position(id).is_none());
+            if !unresolved.is_empty() && unresolved.remove(&log.tag()) {
+                log.pin();
+            }
+        };
+        recover(&mut log);
         disk.replay(&state.records, |slot, save| {
             log.receive_with(&save, |id| disk.fetch(id))
                 .map_err(io::Error::other)?;
+            recover(&mut log);
             keys.extend(log.changed(&save.commitment).map_err(io::Error::other)?);
             removed.extend(log.removed(&save.commitment).map_err(io::Error::other)?);
             let row = Row::new(slot, &save);
@@ -203,7 +219,18 @@ impl Journal {
             Ok(())
         })?;
         Self::remember_views(&mut log, &state)?;
+        let mut recovered_origin = false;
         for copy in state.copies.values() {
+            // A pending delivery or receipt may also retain the original
+            // selection. Keep it after both have advanced to the next edit.
+            if !state.origins.contains_key(&copy.origin)
+                && log.signed_position(&copy.origin).is_none()
+                && log.contains(&copy.origin)
+            {
+                let have = log.selection(&copy.origin).map_err(io::Error::other)?;
+                state.origins.insert(copy.origin.clone(), have);
+                recovered_origin = true;
+            }
             keys.extend(copy.view.files.keys().cloned())
         }
         let disagreement = disk
@@ -217,9 +244,14 @@ impl Journal {
             .max()
             .unwrap_or(0);
         // Moving or restoring an installation cannot recycle an issued ID.
-        if home != state.home || state.issued != next {
+        let renew = home != state.home || state.issued != next;
+        if renew {
             state.renew_writer()?;
             state.home = home;
+        }
+        // Persist recovered coverage even on an idle tablet. Otherwise
+        // every restart would have to search the same historical prefixes.
+        if renew || recovered_origin {
             // Setup can still roll back the profile. Renew the writer
             // under exactly the key that authenticated the prior state.
             let mut sealing = proposed.as_ref().unwrap_or(log.vault()).clone();
@@ -252,6 +284,12 @@ impl Journal {
     }
 
     fn remember_views(log: &mut Log, state: &State) -> io::Result<()> {
+        for (tag, have) in &state.origins {
+            if !state.copies.values().any(|c| c.origin == *tag) {
+                return Err(invalid());
+            }
+            log.remember(tag, have).map_err(io::Error::other)?;
+        }
         if let Some(receipt) = &state.receipt {
             log.remember(&receipt.tag, &receipt.have)
                 .map_err(io::Error::other)?;

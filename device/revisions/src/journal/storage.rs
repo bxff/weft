@@ -210,11 +210,14 @@ impl Disk {
         self.write(name, &sealed, true)
     }
 
-    pub(super) fn load(&mut self, vault: &Vault) -> io::Result<(Option<State>, usize)> {
+    pub(super) fn load(
+        &mut self,
+        vault: &Vault,
+    ) -> io::Result<(Option<State>, usize, BTreeSet<String>)> {
         let bytes = match bounded(&self.root.join(STATE), FILE_LIMIT) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound && self.data.metadata()?.len() == 0 => {
-                return Ok((None, vault.keys.len()))
+                return Ok((None, vault.keys.len(), BTreeSet::new()))
             }
             Err(e) => return Err(e),
         };
@@ -222,14 +225,31 @@ impl Disk {
         let plain = vault
             .decrypt(Kind::Data, &bytes, "journal/3")
             .map_err(io::Error::other)?;
-        let state = postcard::from_bytes(&plain).map_err(|_| invalid())?;
+        // Postcard structs have no length marker. Appending a field to each
+        // copy would shift the following fields of every older journal.
+        let (mut state, tail) =
+            postcard::take_from_bytes::<State>(&plain).map_err(|_| invalid())?;
+        let mut unresolved = BTreeSet::new();
+        if tail.is_empty() {
+            for copy in state.copies.values() {
+                if copy.view.basis.tag != copy.origin {
+                    unresolved.insert(copy.origin.clone());
+                }
+            }
+        } else {
+            let (origins, rest) = postcard::take_from_bytes(tail).map_err(|_| invalid())?;
+            if !rest.is_empty() {
+                return Err(invalid());
+            }
+            state.origins = origins;
+        }
         let prefix = vault.generation(&bytes).map_err(io::Error::other)? + 1;
         self.lock.0.sync_all()?;
-        Ok((Some(state), prefix))
+        Ok((Some(state), prefix, unresolved))
     }
 
     pub(super) fn commit(&mut self, vault: &Vault, state: &State) -> io::Result<()> {
-        let plain = postcard::to_allocvec(state).map_err(io::Error::other)?;
+        let plain = postcard::to_allocvec(&(state, &state.origins)).map_err(io::Error::other)?;
         let bytes = vault
             .encrypt(Kind::Data, &plain, "journal/3")
             .map_err(io::Error::other)?;
@@ -396,5 +416,86 @@ fn only_the_last_journal_handle_releases_the_directory() -> io::Result<()> {
     drop(inherited);
     assert!(Disk::open(dir.path()).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock));
     drop(next);
+    Ok(())
+}
+
+#[test]
+fn old_inventory_registration_recovers_only_its_verified_append_prefix() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let writer = "02".repeat(16);
+    let open = || Journal::open(dir.path(), vault.clone());
+    let mut j = open()?;
+    let stock = "03".repeat(16);
+    let empty = j.inventory().tag;
+    j.attach(&stock, Provenance::Stock, Some(&empty))?;
+    let mut first = Batch::default();
+    first
+        .put("api/file".to_owned(), None, Some(vec![1]))
+        .unwrap();
+    let registered = j.publish("edit", first)?;
+    let origin = j.inventory();
+    j.attach(&writer, Provenance::Editor, Some(&origin.tag))?;
+    let mut next = Batch::default();
+    next.put("api/file".to_owned(), Some(vec![1]), Some(vec![2]))
+        .unwrap();
+    let later = j.publish("edit", next)?;
+    j.confirm(&j.inventory())?;
+    for copy in [&writer, &stock] {
+        let delivery = j.delivery(copy, false)?.unwrap();
+        j.stage_delivery(&delivery)?;
+        j.finish_delivery(&delivery, || Ok(()))?;
+    }
+
+    // Write a state in the prior v3 layout. Neither the receipt nor the
+    // installed view now contains the original set of saves.
+    let write = |plain: &[u8]| -> io::Result<()> {
+        let sealed = vault
+            .encrypt(Kind::Data, plain, "journal/3")
+            .map_err(io::Error::other)?;
+        fs::write(dir.path().join(STATE), sealed)
+    };
+    let scope = j.log.scope();
+    let legacy = postcard::to_allocvec(&j.state).unwrap();
+    let tag = origin.tag;
+    let have = j.log.have();
+    j.state.copies.get_mut(&writer).unwrap().origin = Vault::id(b"absent");
+    let absent = postcard::to_allocvec(&j.state).unwrap();
+    drop(j);
+
+    write(&absent)?;
+    assert!(!open()?.live_range(&scope, &registered, &Vault::id(b"absent")));
+    let wrong = BTreeMap::from([(tag.clone(), have)]);
+    let mut mismatched = legacy.clone();
+    mismatched.extend(postcard::to_allocvec(&wrong).unwrap());
+    write(&mismatched)?;
+    assert!(open().is_err());
+    write(&[legacy.as_slice(), &[0, 0]].concat())?;
+    assert!(open().is_err());
+
+    write(&legacy)?;
+    let j = open()?;
+    #[cfg(feature = "relay")]
+    let mut j = j;
+    assert!(j.live_range(&scope, &registered, &tag));
+    assert!(!j.live_range(&scope, &later, &tag));
+    assert_eq!(j.state.origins[&tag], origin.have);
+    assert!(j.state.origins[&empty].is_empty());
+    assert!(!j.live_range(&scope, &registered, &empty));
+    #[cfg(feature = "relay")]
+    j.verdict(false, Some(j.recheck()?()?))?;
+    assert!(j.live_range(&scope, &registered, &tag));
+    drop(j);
+
+    // A new state retains a readable v3 prefix and the exact coverage.
+    let bytes = fs::read(dir.path().join(STATE))?;
+    let plain = vault.decrypt(Kind::Data, &bytes, "journal/3").unwrap();
+    let (old_view, tail) = postcard::take_from_bytes::<State>(&plain).unwrap();
+    assert_eq!(old_view.copies[&writer].origin, tag);
+    assert!(!tail.is_empty());
+    let j = open()?;
+    assert!(j.live_range(&scope, &registered, &tag));
+    assert!(!j.live_range(&scope, &later, &tag));
+    assert_eq!(j.read(&tag, "api/file")?, Some(vec![1]));
     Ok(())
 }

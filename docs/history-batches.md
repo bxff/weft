@@ -29,6 +29,18 @@ The runner locks the directory and atomically saves the pending range in `progre
 
 For a single seed in a new directory, use `--seed 340 --count 1`. On a Rust disagreement the generator also removes edits while preserving valid selections and the same failure. To replay its reduced example directly, use the printed `WEFT_HISTORY_REPLAY` value with `cargo test --offline --locked --manifest-path device/Cargo.toml -p weft-revisions --no-default-features --lib ordinary_edit_histories -- --nocapture`. The batch runner ignores inherited replay settings.
 
+## Print one history
+
+From the repository root, print the same tree as the fuzzing article.
+
+```sh
+WEFT_HISTORY_SEED=340 WEFT_HISTORY_TRACE=1 \
+  cargo test --locked --manifest-path device/Cargo.toml -p weft-revisions \
+    --no-default-features --lib ordinary_edit_histories -- --nocapture
+```
+
+The left argument to `Move` and the argument to `Erase` select an entry in that writer’s current list. `S19→B22` means writer B replaced a shared stroke with its own placement. A second move of the same selection retires B22. The trace prints the author and clock of the affected placements. It leaves the JSONL export unchanged.
+
 ## What gets checked
 
 The [generator](../device/revisions/src/ink/native/tests/histories.rs) follows [json-joy’s model testing approach](https://jsonjoy.com/blog/fuzz-testing-rga-crdt/). A simple scene model tracks live pens, moves, erases and layer visibility. Checking after every local edit catches a misplaced pen even when the next edit erases it.

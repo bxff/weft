@@ -150,9 +150,13 @@ test('a wrapped label reopens with the same two native lines as the editable bro
     expect(Math.abs(rows[1]! / rows[0]! - widths[1]! / widths[0]!)).toBeLessThan(0.06)
 })
 
-async function labelEditor(page: Page, origin: string, name: string, pages?: Map<string, Buffer>) {
+async function labelEditor(page: Page, origin: string, name: string, options: {
+    generated?: boolean
+    pages?: Map<string, Buffer> | undefined
+} = {}) {
+    const { pages, generated } = options
     await createLibrary(page)
-    const tablet = await tabletFixture(page, origin)
+    const tablet = await tabletFixture(page, origin, generated)
     await page.goto('/library')
     // A paired tablet can change the status text while this notebook is
     // opening. Wait for the manual exchange to finish in both directions.
@@ -206,7 +210,7 @@ async function labelEditor(page: Page, origin: string, name: string, pages?: Map
 }
 
 test('shorten a suffix, review a hole, re-attach once and then keep a later erase', async ({ page, baseURL }) => {
-    const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, 'Label')
+    const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, 'Label', { generated: true })
     await createItem(page, 'Label')
     await open()
     await addText(page, 'PLANS')
@@ -398,7 +402,7 @@ for (let seed = firstSeed; seed < firstSeed + cases; seed++) {
         if (draw(2)) offsets.reverse()
         const pages = process.env.WEFT_BINDING_EXPORT ? new Map<string, Buffer>() : undefined
         const name = 'Bindings ' + seed
-        const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, name, pages)
+        const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, name, { generated: true, pages })
         await createItem(page, name)
         await open()
         await addText(page, original)

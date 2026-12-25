@@ -24,10 +24,11 @@ interface   no.remarkable.sync.Synchronizer
 Consider a notebook with a single page. We'll abbreviate the document ID to `D` and the page ID to `P`. Here are the three files of interest.
 
 ```text
-D.metadata       name, parent folder, …
-D.content        the pages and their order
-D/
-    P.rm         ink on the page
+xochitl/
+├── D.metadata  name, folder
+├── D.content   page order
+└── D/
+    └── P.rm    page ink
 ```
 
 Now draw a line in the browser and rename the notebook. Weft downloads the encrypted save from [the relay](/docs/relay), decrypts it on the tablet and replaces the page and the metadata. The list of pages hasn’t changed, so there’s no reason for the editor to reread `D.content`.

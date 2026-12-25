@@ -1,4 +1,5 @@
 //! Run from device with `cargo test -p weft-revisions --lib ordinary_edit_histories -- --nocapture`.
+//! WEFT_HISTORY_TRACE=1 prints the two writers' operations and the placements they affect.
 //! WEFT_HISTORY_SEED=42 selects one decimal seed. WEFT_HISTORY_CASES=1000
 //! checks consecutive seeds. WEFT_HISTORY_REPLAY accepts the reduced JSON
 //! printed on failure. WEFT_HISTORY_EXPORT creates a fresh JSONL file for
@@ -122,14 +123,20 @@ struct Branch {
     edits: Vec<NativeChange>,
 }
 
+fn steps(index: usize, ops: &[Edit]) -> impl Iterator<Item = (Key, Edit)> + '_ {
+    ops.iter()
+        .enumerate()
+        .map(move |(offset, &op)| ((3 + index as u16, 22 + offset as u64), op))
+}
+
 fn branch(base: &NativeCheckpoint, index: usize, ops: &[Edit]) -> Result<Branch, &'static str> {
     let mut model = Scene::shared();
     let mut file = model.file(index == 1);
     let mut head = base.clone();
     let mut edits = Vec::new();
     let mut owned = vec![index, index + 2];
-    for (offset, &op) in ops.iter().enumerate() {
-        model.edit((3 + index as u16, 22 + offset as u64), op, &mut owned);
+    for (id, op) in steps(index, ops) {
+        model.edit(id, op, &mut owned);
         file = model.file(index == 1);
         let delta = native_changes(Some(head.page()), &file).ok_or("record edit")?;
         if delta.is_empty() {
@@ -235,6 +242,7 @@ fn ordinary_edit_histories() {
     assert!(count > 0 && (replay.is_none() || count == 1));
     let mut export = env::var_os("WEFT_HISTORY_EXPORT")
         .map(|path| BufWriter::new(File::create_new(path).expect("new JSONL path")));
+    let trace = env::var("WEFT_HISTORY_TRACE").as_deref() == Ok("1");
     let start = first.unwrap_or(0);
     let mut edits = 0;
     for i in 0..count {
@@ -242,6 +250,14 @@ fn ordinary_edit_histories() {
         let history = replay.clone().unwrap_or_else(|| generate(seed));
         assert!(legal(&history), "invalid edit list for seed {seed}");
         edits += history.iter().map(Vec::len).sum::<usize>();
+        if trace {
+            let heading = if replay.is_some() {
+                "replay".into()
+            } else {
+                format!("seed {seed}")
+            };
+            eprintln!("{}", scene::trace(heading, &history));
+        }
         let case = check(&history).unwrap_or_else(|reason| {
             let short = shrink(history.clone(), |h| {
                 check(h).err().as_ref() == Some(&reason)

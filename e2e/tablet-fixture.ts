@@ -5,6 +5,7 @@ import { OfflineSession } from '../packages/sync-engine/src/offline-session'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { itemRefKey } from '../packages/sync-engine/src/types'
 import { colorPagesPdf } from './pdf-fixture'
+import { saveThroughReader } from './page-resave'
 
 const [action, origin, file, ...offsets] = process.argv.slice(2)
 if (!origin || !file || !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw Error('Expected a disposable local relay')
@@ -104,7 +105,7 @@ async function eraseLabel() {
         }
         // Write only the native page. The binding must follow the tablet erase.
         const changes = new Changes()
-        changes.put(key, before, doc.serialize())
+        changes.put(key, before, saveThroughReader(doc.serialize(), action === 'pierce-label'))
         const revision = await book.stage(library, tip, changes)
         await book.publish(revision)
         // Compare the downloaded file with the materialized revision, which

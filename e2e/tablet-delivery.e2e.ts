@@ -6,10 +6,12 @@ import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { once } from 'node:events'
 import { place } from '../apps/web/src/lib/library-link'
-import { crdtId, Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
+import { flowSeeds } from '../scripts/flow-seeds'
+import { type CrdtId, crdtId, Pen, PenColor, RmDocument, uuidToBytesLE, writeBlocks } from '../packages/rm-format/src/index'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 import { notebookAppend } from './v3'
+import { saveThroughReader } from './page-resave'
 
 test.use({ serviceWorkers: 'block', trace: 'off', screenshot: 'off', video: 'off' })
 
@@ -25,6 +27,57 @@ function pens(page: Buffer) {
         if (!ref) throw Error('Line without an author')
         return [{ id: ref, color: item.color, tool: item.tool, width: item.thicknessScale, points: item.points }]
     })
+}
+
+// Independent prediction for this one-layer, unlinked-pen fixture. Do not
+// derive the expected reload count from what the companion happened to write.
+function expectedInstall(source: Buffer, edited: Buffer, resaved: boolean) {
+    const doc = RmDocument.parse(source, { strictFraming: true })
+    const [table, , info] = doc.blocks
+    if (table?.type !== 'authorIds' || info?.type !== 'pageInfo') throw Error('Unexpected pen fixture')
+    if (resaved) {
+        const saved = RmDocument.parse(edited, { strictFraming: true })
+        const [dictionary, , , scene] = saved.blocks
+        if (dictionary?.type !== 'authorIds') throw Error('Missing author table')
+        if (process.env.WEFT_TEST_PAGE_READER !== undefined) {
+            // 3.29.1-1831 upgrades this table and adds a default SceneInfo.
+            // Pin the entire record, including the opaque fields at the end.
+            if (scene?.type !== 'sceneInfo') throw Error('Reader omitted SceneInfo')
+            expect(digest(Buffer.from(writeBlocks([scene]))).toString('hex'))
+                .toBe('fd9f8a37d9ef4bd226f1d8c5ae9379e4ac52222f41c9e979ea4eb491446ddf1a')
+            doc.blocks.splice(3, 0, scene)
+            table.version = { min: 1, current: 1 }
+        }
+        // A reader may reorder dictionary rows. Each slot must still name the
+        // same author here. Weft remaps those slots at the next step.
+        expect(dictionary.authors).toEqual(table.authors)
+        info.loadsCount++
+        const original = table.authors
+        table.authors = dictionary.authors
+        expect(Buffer.from(doc.serialize())).toEqual(edited)
+        table.authors = original
+        info.loadsCount--
+    }
+    // Weft sorts by UUID in native byte order and retains the previously
+    // signed load count. Replay every changed reference against that order.
+    const authors = [...table.authors.values()].sort((a, b) => Buffer.compare(uuidToBytesLE(a), uuidToBytesLE(b)))
+    const previous = table.authors
+    const slot = (id: CrdtId) => {
+        if (!id.part1) return id
+        const n = authors.indexOf(previous.get(id.part1)!)
+        if (n < 0) throw Error('Unknown fixture author')
+        return crdtId(n + 1, id.part2)
+    }
+    table.authors = new Map(authors.map((uuid, i) => [i + 1, uuid]))
+    for (const block of doc.blocks) {
+        if (block.type === 'migrationInfo') block.migrationId = slot(block.migrationId)
+        if (block.type !== 'sceneLineItem') continue
+        block.itemId = slot(block.itemId)
+        block.leftId = slot(block.leftId)
+        block.rightId = slot(block.rightId)
+        if (block.line) block.line.timestamp = slot(block.line.timestamp)
+    }
+    return Buffer.from(doc.serialize())
 }
 
 async function exported(page: Page) {
@@ -43,15 +96,19 @@ async function stop(child?: ChildProcess) {
     }
 }
 
-// The profile and notebooks only exist on this test's private loopback relay.
+function fixture(seed: number) {
+    const order = seed % 2 ? 'last' : 'first'
+    const resaved = !!(seed & 2)
+    const authorUuid = order === 'first' ? '00000000-0000-4000-8000-000000000001' : 'ffffffff-ffff-4fff-bfff-ffffffffffff'
+    const mode = resaved ? 'resaved' : 'original'
+    const title = `browser label to tablet and native pen to two readers, pen author sorts ${order}, ${mode}, seed ${seed}`
+    return { seed, order, resaved, authorUuid, title }
+}
+
 // A private bus replaces the editor endpoint. The daemon, relay and web app
-// are the release builds. No firmware, real profile or system bus is used.
-// These authors sort before and after the browser's authors. The first
-// insertion can renumber earlier slots, even though the same pens are live.
-for (const [order, authorUuid] of [
-    ['first', '00000000-0000-4000-8000-000000000001'],
-    ['last', 'ffffffff-ffff-4fff-bfff-ffffffffffff'],
-] as const) test(`browser label to tablet and native pen to two readers, pen author sorts ${order}`, async ({ page, browser, baseURL }) => {
+// are the release builds. Only the generated .rm goes to an optional reader.
+for (const sample of flowSeeds(4).map(fixture)) test(sample.title, async ({ page, browser, baseURL }) => {
+    const { seed, order, resaved, authorUuid } = sample
     test.setTimeout(130_000)
     if (!baseURL || !/^http:\/\/127\.0\.0\.1:\d+$/.test(baseURL)) throw Error('Private relay required')
     const root = mkdtempSync(join(tmpdir(), 'weft-delivery-'))
@@ -136,9 +193,19 @@ for (const [order, authorUuid] of [
         // edit. Files may have landed, but the editor must not reload yet.
         const unrelated = index(Buffer.from('unrelated page'))
         writeFileSync(tree, unrelated)
-        const second = 'After'
+        const second = seed < 4 ? 'After' : 'After' + seed
         await page.keyboard.press('Escape')
         expect(await save(second)).toBe(stream)
+        const labelId = async (tab: Page, text: string) => {
+            const node = tab.locator('.tl-shape[data-shape-type=text]').filter({ hasText: text })
+            await expect(node).toHaveCount(1, { timeout })
+            const id = await node.getAttribute('data-shape-id')
+            if (!id) throw Error('Expected an editable tldraw shape')
+            return id
+        }
+        const originalId = await labelId(page, 'First')
+        const secondId = await labelId(page, second)
+        expect(secondId).not.toBe(originalId)
         const latest = pens(await exported(page))
         expect(latest.length).toBeGreaterThan(first.length)
         await expect.poll(() => pens(readFileSync(file)), { timeout }).toEqual(latest)
@@ -157,16 +224,20 @@ for (const [order, authorUuid] of [
         doc.appendLine({
             kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLUE, timestamp: crdtId(0, 0), moveId: null,
             thicknessScale: 2, startingLength: 0,
-            points: [0, 1, 2].map(i => ({ x: 240 + i, y: 310 + i, speed: 0, width: 20, direction: 0, pressure: 128 })),
+            points: Array.from({ length: 3 + (seed >>> 2) % 26 }, (_, i) => ({
+                x: 240 + i, y: 310 + i, speed: i, width: 20, direction: 0, pressure: 128 + i,
+            })),
         }, { authorUuid })
-        const edited = Buffer.from(doc.serialize())
-        const expected = pens(edited)
+        const source = Buffer.from(doc.serialize())
+        const expected = pens(source)
+        const edited = resaved ? saveThroughReader(source, true) : source
+        const target = expectedInstall(source, edited, resaved)
+        expect(pens(edited)).toEqual(expected)
         expect(expected.length).toBe(latest.length + 1)
         writeFileSync(join(root, 'new-pen'), edited)
         renameSync(join(root, 'new-pen'), file)
         writeFileSync(tree, index(edited))
         await expect.poll(async () => pens(await exported(page)), { timeout, intervals: [500, 1000] }).toEqual(expected)
-        let canonical: Buffer
         const context = await browser.newContext({ baseURL, serviceWorkers: 'block' })
         try {
             const fresh = await context.newPage()
@@ -174,25 +245,78 @@ for (const [order, authorUuid] of [
             await unlock(fresh, recovery)
             await openNotebook(fresh, name)
             const labels = fresh.locator('.tl-shape[data-shape-type=text]')
-            await expect.poll(async () => (await labels.allTextContents()).map(s => s.trim()).sort()).toEqual(['After', 'First'])
-            canonical = await exported(fresh)
+            await expect.poll(async () => (await labels.allTextContents()).map(s => s.trim()).sort()).toEqual([second, 'First'])
+            expect(await labelId(fresh, 'First')).toBe(originalId)
+            expect(await labelId(fresh, second)).toBe(secondId)
+            const canonical = await exported(fresh)
             expect(pens(canonical)).toEqual(expected)
+            expect(canonical).toEqual(target)
+            await expect.poll(() => digest(readFileSync(file)), { timeout }).toEqual(digest(target))
+            await expect.poll(() => readFileSync(tree), { timeout }).toEqual(index(target))
+            // The index is durable before the signal. Wait for both.
+            const normalized = resaved || order === 'first'
+            expect(!target.equals(edited)).toBe(normalized)
+            const reloads = normalized ? 2 : 1
+            await expect.poll(() => refreshes().length, { timeout }).toBe(reloads)
+            const matched = await drain(2)
+            expect(matched).toHaveLength(reloads)
+            for (const signal of matched) expect(signal).toContain('"' + spot.id + '"')
+
+            if (!resaved) return
+            // Editing an existing binding after a slot change must leave the
+            // other label and the tablet pen attached to the same strokes.
+            const label = labels.filter({ hasText: second })
+            await label.dblclick()
+            await fresh.keyboard.press('ControlOrMeta+a')
+            const replacement = 'Revised' + seed
+            await fresh.keyboard.insertText(replacement)
+            const committed = fresh.waitForResponse(r => r.ok() && r.request().method() === 'POST'
+                && new URL(r.url()).pathname === stream, { timeout })
+            await fresh.keyboard.press('Escape')
+            await committed
+            expect(await labelId(fresh, replacement)).toBe(secondId)
+            const changed = await exported(fresh)
+            const revised = pens(changed)
+            const pen = expected.find(mark => mark.id.authorUuid === authorUuid)!
+            expect(revised.filter(mark => mark.id.authorUuid === authorUuid)).toEqual([pen])
+            expect(revised.slice(0, first.length)).toEqual(first)
+            const labelPoints = (drawing: ReturnType<typeof pens>) => drawing.slice(first.length)
+                .filter(mark => mark.id.authorUuid !== authorUuid).map(mark => mark.points)
+            expect(labelPoints(revised).length).toBeGreaterThan(0)
+            expect(labelPoints(revised)).not.toEqual(labelPoints(expected))
+            await start()
+            await expect.poll(() => digest(readFileSync(file)), { timeout }).toEqual(digest(changed))
+            await expect.poll(() => readFileSync(tree), { timeout }).toEqual(index(changed))
+            await expect.poll(() => refreshes().length, { timeout }).toBe(reloads + 1)
+            const notifications = await drain(3)
+            expect(notifications).toHaveLength(reloads + 1)
+            expect(notifications.at(-1)).toContain('"' + spot.id + '"')
+            await page.bringToFront()
+            expect(await labelId(page, replacement)).toBe(secondId)
+            expect(await exported(page)).toEqual(changed)
+            await button(page, 'Close').click()
+            await openNotebook(page, name)
+            await expect(page.locator('.tl-shape[data-shape-type=text]')).toHaveCount(2)
+            expect(await labelId(page, 'First')).toBe(originalId)
+            expect(await labelId(page, replacement)).toBe(secondId)
+            await expect(page.getByTestId('detached-actions')).toHaveCount(0)
+            expect(await exported(page)).toEqual(changed)
+
+            // This last restart must actually open the registration, scan
+            // the file and run an exchange. A dead worker is silent too.
+            const again = await start()
+            await expect.poll(async () => {
+                const status = await (await fetch(again)).json()
+                return status.syncTimings.capture.count > 0 && status.syncTimings.exchange.count > 0
+                    && status.historyPending === 0 && status.indexMismatches === 0
+                    && !status.mergePending && !status.uploadPaused
+            }, { timeout }).toBe(true)
+            expect(await drain(4)).toHaveLength(reloads + 1)
+            expect(readFileSync(file)).toEqual(changed)
+            expect(readFileSync(tree)).toEqual(index(changed))
         } finally {
             await context.close()
         }
-        // The second edit was made locally. Only a different physical
-        // encoding needs another install and reload on this tablet.
-        await expect.poll(() => digest(readFileSync(file)), { timeout }).toEqual(digest(canonical))
-        await expect.poll(() => readFileSync(tree), { timeout }).toEqual(index(canonical))
-        const normalized = !canonical.equals(edited)
-        expect(normalized).toBe(order === 'first')
-        // The index is durable *before* the daemon emits its signal.
-        // Stopping at the index write would manufacture a crash here.
-        const reloads = normalized ? 2 : 1
-        await expect.poll(() => refreshes().length, { timeout }).toBe(reloads)
-        const matched = await drain(2)
-        expect(matched).toHaveLength(reloads)
-        for (const signal of matched) expect(signal).toContain('"' + spot.id + '"')
     } finally {
         await stop(companion)
         await stop(monitor)

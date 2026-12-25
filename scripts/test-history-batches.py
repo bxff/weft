@@ -2,6 +2,7 @@
 
 import json
 import os
+import runpy
 import signal
 import subprocess
 import sys
@@ -73,6 +74,22 @@ class HistoryBatches(unittest.TestCase):
 
     def progress(self):
         return json.loads((self.work / "progress.json").read_text())
+
+    def test_published_trace_comes_from_the_exporter(self):
+        runner = runpy.run_path(str(RUNNER))
+        binary = runner["build"]("weft-revisions", False)
+        trace = subprocess.run(
+            [binary, "--exact", runner["TEST"], "--nocapture"],
+            cwd=self.work.parent,
+            env={**{k: v for k, v in os.environ.items() if not k.startswith("WEFT_")},
+                 "WEFT_HISTORY_SEED": "340", "WEFT_HISTORY_TRACE": "1"},
+            text=True, capture_output=True, check=True, timeout=60,
+        ).stderr
+        tree, checked, _ = trace.partition("\nchecked 1 histories, 7 edits, first seed 340")
+        self.assertTrue(checked, trace)
+        self.assertTrue(tree.startswith("seed 340\n"), trace)
+        article = RUNNER.parents[1] / "apps/web/src/lib/docs/content/posts/fuzzing-weft-against-xochitl.md"
+        self.assertIn("```text\n" + tree + "\n```", article.read_text(encoding="utf-8"))
 
     def test_range_limits_wrap_and_resume(self):
         first = str(2**64 - 2)
