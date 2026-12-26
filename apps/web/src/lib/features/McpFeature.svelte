@@ -80,14 +80,18 @@
         </button>
     </div>
     <div class="copy">
-        <h2 id="mcp-heading">MCP support</h2>
+        <h2 id="mcp-heading">MCP and CLI support</h2>
         <p>
-            Weft has an optional MCP server for working with your reMarkable notebooks
-            from an AI assistant. It can read text and handwriting, preview drawings and
-            look through page history. You can also allow it to edit pages and organise
-            your library.
+            Weft’s optional MCP server lets an AI assistant read text and handwriting,
+            preview drawings and look through page history in your reMarkable notebooks.
+            With your permission, it can edit pages and organise your library. You can
+            do the same from the command line with <code>weft tool</code>.
         </p>
-        <a class="wf-link" href="/docs/mcp">Connect your agent &rarr;</a>
+        <p>
+            Developers can install <code>weft-tablet</code> separately to give an agent
+            control of a reMarkable. It can see the screen, tap, zoom and draw with the pen.
+        </p>
+        <a class="wf-link" href="/docs/mcp">Set up MCP or the CLI &rarr;</a>
     </div>
 </section>
 
@@ -159,7 +163,7 @@
     .playback {
         position: absolute;
         bottom: 0.35rem;
-        left: 15%;
+        right: 2%;
         width: 2rem;
         height: 2rem;
         display: grid;
@@ -182,7 +186,7 @@
             font-size: clamp(10px, 3.5cqw, 15px);
         }
         .send { width: clamp(26px, 8cqw, 34px); }
-        .playback { left: 17%; bottom: 24%; }
+        .playback { right: 15%; bottom: calc(36px + clamp(26px, 8cqw, 34px)); }
     }
     h2 {
         color: var(--gray-f);

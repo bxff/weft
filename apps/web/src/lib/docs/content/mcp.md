@@ -5,7 +5,9 @@ description: Connect an MCP client to Weft, preview a drawing, and choose what y
 
 Use the Model Context Protocol (MCP) to let an agent work in your reMarkable notebooks. Weft runs an MCP server on your computer. It opens encrypted notebooks locally, so you can close the browser while the agent works.
 
-Connecting an agent is optional. Start with one notebook and preview a drawing before you allow writes. You can give your client the [agent guide](/mcp/agent.md).
+Connecting an agent is optional. Start with one notebook and preview a drawing before you allow writes. You can give your client the [agent guide](/mcp/agent.md) or [use the CLI](#use-the-cli) from a terminal or script.
+
+Neither option gives the agent control of the tablet screen. For that, developers can install [`weft-tablet`](/docs/tools#tablet-tools) separately. It can capture the display and send taps, swipes, pinch gestures and pen input. Those actions affect the open app on the device.
 
 ## Available tools
 
@@ -21,7 +23,7 @@ Weft offers eight tools by default. Adding `--write` enables four more for the c
 | [`get_brushes`](/docs/mcp-reference#pen-controls) | Look up pens, colours and pressure settings. | Read |
 | [`preview_ops`](/docs/mcp-reference#preview-and-save) | Show how an edit would look without saving it. | Read |
 | [`page_history`](/docs/mcp-reference#read-a-page) | List earlier versions of a page, newest first. | Read |
-| [`apply_preview`](/docs/mcp-reference#preview-and-save) | Save the last drawing preview from this connection. | Write |
+| [`apply_preview`](/docs/mcp-reference#preview-and-save) | Save the last drawing preview from this MCP connection. | Write |
 | [`apply_ops`](/docs/mcp-reference#preview-and-save) | Save drawings, shapes and layer changes directly. | Write |
 | [`replace_text`](/docs/mcp-reference#preview-and-save) | Replace all typed text on a page. | Write |
 | [`restore_page`](/docs/mcp-reference#preview-and-save) | Restore a whole page from an earlier save. | Write |
@@ -57,6 +59,17 @@ printf '%s\n' '{"query":"Sketchbook"}' | weft tool list_documents
 Find Sketchbook in `items` and copy its `document` value. If two notebooks have the same name, check which folder each one belongs to.
 
 **Anyone with this file can read and edit your library**, even if you configure the server to show the agent just one notebook. Keep the file out of chat and source control. Your client may send decrypted text and images to its model provider.
+
+## Use the CLI
+
+Run `weft tool` to list the available tools and their inputs. Add a tool name and pass JSON on standard input. For example, use the ID you copied above to list the pages in Sketchbook.
+
+```sh
+export WEFT_DOCUMENT_ID="NOTEBOOK_UUID"
+printf '{"document":"%s"}\n' "$WEFT_DOCUMENT_ID" | weft tool list_pages
+```
+
+The CLI supports 13 of the 14 tools. Only `apply_preview` needs a running MCP connection to remember the preview. In a shell, [preview and save the same edit](/docs/mcp-reference#preview-and-save) by passing the same file to `preview_ops` and then to `weft tool --write apply_ops`.
 
 ## Connect your client
 

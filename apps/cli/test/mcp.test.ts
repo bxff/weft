@@ -49,6 +49,10 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         if (write && !scope) {
             const published = await Bun.file(new URL('../../web/static/mcp/tools.json', import.meta.url)).json()
             expect(tools).toEqual(published)
+            const shell = Bun.spawn([runtime, cli, 'tool', '--write'], { env: childEnv, stdout: 'pipe' })
+            const entries: { name: string }[] = await new Response(shell.stdout).json()
+            expect(await shell.exited).toBe(0)
+            expect(entries.map(t => t.name).sort()).toEqual(tools.map(t => t.name).filter(name => name !== 'apply_preview').sort())
         }
         const names = tools.map(t => t.name)
         const call = async (name: string, args: Record<string, unknown>, error = false) => {

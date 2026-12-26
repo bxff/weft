@@ -15,7 +15,7 @@ test('the MCP example respects reduced motion and links to every published tool'
     await expect(video).toHaveJSProperty('loop', true)
     const guide = feature.getByRole('link')
     await expect(guide).toHaveCount(1)
-    await expect(guide).toHaveAccessibleName(/Connect your agent/)
+    await expect(guide).toHaveAccessibleName(/Set up MCP or the CLI/)
     await guide.click()
     await expect(page).toHaveURL(/\/docs\/mcp$/)
     const tools: { name: string }[] = await (await request.get('/mcp/tools.json')).json()
