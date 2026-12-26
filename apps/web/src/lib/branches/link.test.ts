@@ -54,3 +54,18 @@ test('authorization sends no content key or cookies and verifies grant scope, ro
         server.stop(true)
     }
 })
+
+test('the opening page is an optional fragment on both kinds of host', () => {
+    const startPage = crypto.randomUUID()
+    for (const relay of [configured, app]) {
+        const link = new URL(shareUrl({ ...invitation, startPage }, relay, app, configured))
+        expect(link.hash.startsWith(relay === app ? '#v2.' : '#v2c.')).toBeTrue()
+        expect(parseInvitation(link.hash)).toEqual({ ...invitation, startPage })
+        expect(parseInvitation(link.hash.replace('#v2', '#v1'))).toBeUndefined()
+        for (const value of [startPage + 'x', '0'.repeat(36), '1', '']) {
+            expect(parseInvitation(link.hash.replace(startPage, value))).toBeUndefined()
+        }
+        link.hash = ''
+        expect(link.href).toBe(app + '/share')
+    }
+})

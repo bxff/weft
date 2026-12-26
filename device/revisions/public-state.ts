@@ -1,6 +1,6 @@
 import { document_pages, guest_assets, guest_ink, new_catalogue, valid_asset_filename, valid_image } from '../target/revisions/weft_revisions.js'
 import { isPageOverlay } from '../../packages/sync-engine/src/types'
-import type { Frozen } from './branches'
+import type { Frozen, ShareFocus } from './branches'
 import type { Stream } from './stream'
 
 const decoder = new TextDecoder('utf-8', { fatal: true })
@@ -66,20 +66,43 @@ async function templates(output: Snapshot, names: Set<string>, load?: ReadTempla
     return selected
 }
 
-async function catalogue(source: Frozen, output: Snapshot, inspect = false, audience?: Frozen, load?: ReadTemplates) {
+async function catalogue(source: Frozen, output: Snapshot, inspect = false, audience?: Frozen, load?: ReadTemplates,
+    focus?: ShareFocus) {
     const bytes = await read(source, 'content')
     if (!bytes) reject('catalogue')
-    const ids = document_pages(bytes)
+    const all = document_pages(bytes)
+    if (focus && (all.length !== focus.total || all[focus.number - 1] !== focus.id)) reject('catalogue')
+    const ids = focus?.only ? [focus.id] : all
     const content = decode(bytes)
-    const pdf = content.fileType === 'pdf'
+    const pdf = content.fileType === 'pdf' || !!focus?.only && content.fileType === 'epub'
     if (!pdf && (content.fileType && content.fileType !== 'notebook' || content.formatVersion !== 2 ||
         files(source).some(name => name === 'epub' || name === 'pdf'))) reject('source')
     const sheets = new Map<string, Sheet>((content.cPages?.pages ?? []).map((p: Sheet) => [p.id, p]))
-    const indexes = ids.map((id, i) => sheets.get(id)?.redir?.value ??
-        (content.formatVersion === 2 ? -1 : content.redirectionPageMap?.[i] ?? i))
-    const pdfPages = pdf ? await pdfBackground(output, source, indexes,
-        [content.originalPageCount, content.cPages?.original?.value]) : undefined
-    if (inspect) return ids
+    const indexes = ids.map((id, i) => {
+        const ordinal = focus?.only ? focus.number - 1 : i
+        return sheets.get(id)?.redir?.value ??
+            (content.formatVersion === 2 ? -1 : content.redirectionPageMap?.[ordinal] ?? ordinal)
+    })
+    let pdfPages: number | undefined
+    if (pdf && focus?.only) {
+        // An inserted notes sheet has no source PDF page at all.
+        const index = indexes[0]!
+        if (!Number.isSafeInteger(index) || index < -1) reject('source')
+        if (index >= 0) {
+            const file = await read(source, 'pdf')
+            if (!file) reject('source')
+            try {
+                const { printPdfPage } = await import('../../apps/web/src/lib/pdf-render')
+                output.set('pdf', await printPdfPage(file, index, source.stream.signal))
+            } catch { reject('source') }
+            indexes[0] = 0
+            pdfPages = 1
+        }
+    } else if (pdf) {
+        pdfPages = await pdfBackground(output, source, indexes,
+            [content.originalPageCount, content.cPages?.original?.value])
+    }
+    if (inspect) return { ids, sparse: pdf }
     // A PDF never draws a notebook template, even if an old catalogue
     // still names one. Only look up sheets the owner sees on live pages.
     const names = ids.map(id => {
@@ -103,8 +126,9 @@ async function catalogue(source: Frozen, output: Snapshot, inspect = false, audi
     for (const key of ['customZoomCenterX', 'customZoomCenterY', 'customZoomPageWidth', 'customZoomPageHeight', 'customZoomScale']) {
         if (pdf && Number.isFinite(content[key])) visible[key] = content[key]
     }
+    if (focus?.only && !pdfPages) visible.orientation = orientation
     output.set('content', encode(visible))
-    return ids
+    return { ids, sparse: pdf }
 }
 
 async function image(source: Frozen, page: string, name: string) {
@@ -159,11 +183,19 @@ async function page(source: Frozen, id: string, output?: Snapshot, sparse = fals
 
 /** Construct only a new visible notebook, never a filtered private history.
  * Read every resource from the same immutable source. */
-export async function publicState(source: Frozen, audience?: Frozen, load?: ReadTemplates, preview = false): Promise<Snapshot> {
+export async function publicState(source: Frozen, audience?: Frozen, load?: ReadTemplates, preview = false,
+    focus?: ShareFocus): Promise<Snapshot> {
+    if (focus?.only && !preview) reject('source')
     if (audience && (!audience.stream.connection.shared || audience.stream.connection.guest)) reject('source')
     const output: Snapshot = new Map()
-    for (const id of await catalogue(source, output, false, audience, load)) {
-        const assets = await page(source, id, output, output.has('pdf'), false, preview)
+    const { ids, sparse } = await catalogue(source, output, false, audience, load, focus)
+    for (const id of ids) {
+        const assets = await page(source, id, output, sparse, false, preview)
+        if (sparse && !output.has('pdf') && !output.has(id + '/ink')) {
+            // A PDF can omit its blank ink file. Its standalone notebook cannot.
+            const { RmDocument } = await import('../../packages/rm-format/src/index')
+            output.set(id + '/ink', RmDocument.empty(id).serialize())
+        }
         for (const name of assets) output.set(id + '/' + name, await image(source, id, name))
         // Retain only tombstones the audience has already seen. A guest's
         // undo may restore one of those IDs after an owner round trip. The
@@ -204,7 +236,7 @@ export async function validateSharedView(stream: Stream, version: string) {
         return !!before && before === hash(source, key)
     }
     const ids = previous && unchanged('content') && unchanged('pdf') ? [...previous.pages.keys()]
-        : await catalogue(source, new Map(), true)
+        : (await catalogue(source, new Map(), true)).ids
     const content = await read(source, 'content')
     if (!content) reject('catalogue')
     const pdf = decode(content).fileType === 'pdf'

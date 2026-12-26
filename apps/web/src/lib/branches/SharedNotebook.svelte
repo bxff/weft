@@ -16,13 +16,14 @@
     let props: {
         book: Notebook
         share: ShareKey
+        startPage?: string
         signal: AbortSignal
         failed: (reason: 'denied' | 'open', copies?: GuestRecovery) => void
     } = $props()
 
     // The parent keys this component by session. A sync finishing after
     // revocation must observe this session's aborted signal after unmount.
-    const { book, share, signal, failed } = untrack(() => ({ ...props }))
+    const { book, share, startPage, signal, failed } = untrack(() => ({ ...props }))
     const viewer = $derived(share.role === 'view')
     const pdf = new NotebookPdf()
     const tools: NonNullable<NotebookPage['tools']> = {}
@@ -233,7 +234,7 @@
         window.addEventListener('focus', wake, { signal: events.signal })
         document.addEventListener('visibilitychange', wake, { signal: events.signal })
         opening = setTimeout(() => failed('open'), 30_000)
-        void read().catch(() => { if (!signal.aborted) failed('open') })
+        void read(startPage).catch(() => { if (!signal.aborted) failed('open') })
         return () => {
             forgetCopies()
             clearTimeout(opening)

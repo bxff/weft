@@ -274,7 +274,7 @@
     let title = $state('')
     let index = $state(0)
     let displayed = $state('')
-    let preview = $state.raw<PageHistory & { selected: RemovedPage | undefined }>()
+    let preview = $state.raw<PageHistory & { selected: RemovedPage | undefined; sheets: string[]; position: number }>()
     function originalUnavailable(history?: PageHistory) {
         if (!history?.original) return false
         const source = entries.get(history.original.document)
@@ -778,6 +778,9 @@
             throw cause
         })
         const { source, revision } = journal
+        // Back uses the live order. Sharing a historical version must use
+        // that version's sheets, including pages since removed from Main.
+        const sheets = history && !selected && !history.original ? await reader.pages(revision).catch(() => []) : order
         attempt?.signal.throwIfAborted()
         progress?.()
         const paper = source && source.fileIndex !== null
@@ -795,7 +798,7 @@
             retained = { canvas, revision: displayed, page }
         }
         if (preview?.original && history?.original !== preview.original) preview.original.book.close()
-        preview = history && { ...history, selected }
+        preview = history && { ...history, selected, sheets, position: sheets.indexOf(page) }
         displayed = journal.revision
         index = next
         pages = order
@@ -1625,8 +1628,11 @@
         <header class="wf-notebook-header max-sm:gap-0!" aria-label="Encrypted notebook">
             <span bind:this={menuTarget} inert={excluded || archivedBranch} class="wf-header-menu"></span>
             {#if library && !inspecting && !excluded && !active?.availability &&
-                (branchDialog || !preview || !branch && !preview.original && !preview.pending && !preview.selected && !preview.separate.includes(displayed))}
-                <BranchPanel current={branch} {displayed} disabled={busy} local={access.localOnly || !connected}
+                (branchDialog || !preview || !branch && preview.position >= 0 && !preview.original && !preview.pending &&
+                    !preview.selected && !preview.separate.includes(displayed))}
+                <BranchPanel current={branch} {displayed} pages={preview?.sheets ?? pages} index={preview?.position ?? index}
+                    paper={!!canvas?.journal.source}
+                    disabled={busy} local={access.localOnly || !connected}
                     version={preview ? displayed : undefined} relay={access.scope.relay}
                     templates={() => library!.templates()} perform={performBranch}
                     changed={open => { branchDialog = open; if (!open) schedule(0) }} />

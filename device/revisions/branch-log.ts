@@ -180,7 +180,7 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
             const { target, proposal } = await proposed(plan, action, choices, true)
             await target.guarded(proposal, guard)
         },
-        async project(source, shared, previewVersion) {
+        async project(source, shared, previewVersion, focus) {
             const branch = source.stream
             if (!shared.connection.shared || shared.connection.guest || !allowed.has(branch) ||
                 (previewVersion === undefined ? branch === main : !previewVersion || shared.log.count() !== 0))
@@ -199,7 +199,7 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
                 return
             }
             const selected = previewVersion === undefined ? source : snapshot(branch, previewVersion)
-            const state = await publicState(selected, audience, paper?.read, previewVersion !== undefined)
+            const state = await publicState(selected, audience, paper?.read, previewVersion !== undefined, focus)
             const updates = new Map<string, Uint8Array | null>(state)
             for (const key of shared.keys(audience.version)) if (!state.has(key)) updates.set(key, null)
             const batch = (await shared.edits(updates, audience.version))()
