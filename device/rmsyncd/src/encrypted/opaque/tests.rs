@@ -180,6 +180,154 @@ fn an_unpublished_stock_join_accepts_only_the_exact_deferred_registration() -> i
     Ok(())
 }
 
+const EARLIER: &[u8] = include_bytes!("../../../../../fixtures/ferrari-poc-append-history.rm");
+
+#[test]
+fn page_backups_survive_reopen_without_blocking_an_active_scene() -> io::Result<()> {
+    let mut example = Example::new()?;
+    let store = &example.state.store;
+    let root = store.xochitl_dir.clone();
+    let main = store.page_path(DOC, FIRST);
+    fs::write(&main, INK)?;
+    fs::write(
+        store.page_path(DOC, LAST),
+        weft_revisions::ink::empty_page(LAST).unwrap(),
+    )?;
+    let copies = [
+        (format!("{DOC}/{FIRST}.rm.clean"), EARLIER),
+        (format!("{DOC}/{FIRST}.rm.bak-crosshatch"), INK),
+    ];
+    for (path, scene) in &copies {
+        fs::write(root.join(path), scene)?;
+    }
+    assert!(example.save()?);
+    assert!(!example.save()?);
+    let writer = example.writer.clone();
+    let history = example._temp.path().canonicalize()?.join("history");
+    drop(example.book);
+    let mut log = Journal::open(&history, Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    log.confirm(&log.inventory())?;
+    let head = log.head(&writer).unwrap();
+    assert!(log.matches_entry(&head, &format!("{FIRST}/ink"), INK));
+    assert_eq!(log.ids().len(), 1);
+    for (path, scene) in &copies {
+        let id = key(path);
+        let envelope = log.read(&head, &id)?.unwrap();
+        assert_eq!(validate(&id, DOC, &envelope)?, *scene);
+        assert_eq!(fs::read(root.join(path))?, *scene);
+        assert!(!log.pending_keys().contains(&id));
+    }
+    assert!(fs::read(main)? == INK);
+    Ok(())
+}
+
+#[test]
+fn both_writers_can_keep_their_own_signed_backup() -> io::Result<()> {
+    let mut example = Example::new()?;
+    let store = &example.state.store;
+    let primary = store.page_path(DOC, FIRST);
+    fs::write(&primary, INK)?;
+    fs::write(
+        store.page_path(DOC, LAST),
+        weft_revisions::ink::empty_page(LAST).unwrap(),
+    )?;
+    let relative = format!("{DOC}/{FIRST}.rm.clean");
+    let path = store.xochitl_dir.join(&relative);
+    let k = key(&relative);
+    assert!(example.save()?);
+    fs::write(&path, EARLIER)?;
+    assert!(example.save()?);
+    let stock = "04".repeat(16);
+    let history = example._temp.path().canonicalize()?.join("history");
+    let first;
+    let later;
+    {
+        let mut log = example.book.journal.lock().unwrap();
+        let received = log.inventory();
+        log.confirm(&received)?;
+        let pin = log.head(&example.book.library).unwrap();
+        log.attach(&stock, weft_revisions::Provenance::Stock, Some(&pin))?;
+        let editor = log.head(&example.writer).unwrap();
+        first = log.read(&editor, &k)?.unwrap();
+        later = [
+            first[..5].to_vec(),
+            Sha256::digest(INK).to_vec(),
+            relative.as_bytes().to_vec(),
+            INK.to_vec(),
+        ]
+        .concat();
+        log.capture(&stock, [Ok((k.clone(), later.clone()))], || Ok(()))?;
+        let received = log.inventory();
+        log.confirm(&received)?;
+        assert!(log.matches_entry("", &k, &later));
+        assert!(log.matches_entry(&editor, &k, &first));
+        assert!(log.matches_local_backup("", &k, &first));
+        assert!(log.matches_local_backup("", &k, &later));
+        assert!(!log.matches_local_backup("", &k, &first[..first.len() - 1]));
+        assert!(!log.matches_local_backup("", &format!("{FIRST}/ink"), &later));
+        assert!(log.log().pending().is_empty());
+        assert!(log.pending_keys().is_empty());
+    }
+    let writer = example.writer.clone();
+    drop(example.book);
+    let open = || Journal::open(&history, Vault::new(&[1; 16], &[2; 32]).unwrap());
+    let mut log = open()?;
+    let count = log.ids().len();
+    assert!(log.needs_install(&writer));
+    for _ in 0..2 {
+        for (replica, physical) in [(&writer, &first), (&stock, &later)] {
+            if let Some(d) = log.delivery(replica, false)? {
+                assert!(!d.keys.contains(&k));
+                log.stage_delivery(&d)?;
+                drop(log);
+                log = open()?;
+                let pending = log.delivery(replica, true)?.unwrap();
+                log.finish_delivery(&pending, || Ok(()))?;
+            }
+            drop(log);
+            log = open()?;
+            assert!(log.pending_keys().is_empty());
+            assert!(!log.needs_install(replica));
+            assert!(log.matches_entry(&log.head(replica).unwrap(), &k, physical));
+            log.capture(replica, [Ok((k.clone(), physical.clone()))], || Ok(()))?;
+            assert_eq!(log.ids().len(), count);
+        }
+    }
+    assert_eq!(fs::read(primary)?, INK);
+    assert_eq!(fs::read(path)?, EARLIER);
+    Ok(())
+}
+
+#[test]
+fn page_backups_never_hide_unfamiliar_or_orphaned_files() -> io::Result<()> {
+    let mut example = Example::new()?;
+    let store = &example.state.store;
+    let root = store.xochitl_dir.clone();
+    fs::write(store.page_path(DOC, FIRST), INK)?;
+    fs::write(
+        store.page_path(DOC, LAST),
+        b"reMarkable .lines file, version=9          \x01\x02",
+    )?;
+    let earlier = format!("{DOC}/{FIRST}.rm.clean");
+    let paths = [
+        (earlier.clone(), b"unknown".as_slice()),
+        (format!("{DOC}/{FIRST}.rm.clean.bak"), INK),
+        (format!("{DOC}/{LAST}.rm.clean"), EARLIER),
+        (format!("{DOC}/{FIRST}.rm.bak-crosshatch"), &EARLIER[..60]),
+    ];
+    for (path, scene) in &paths {
+        fs::write(root.join(path), scene)?;
+    }
+    assert!(example.save()?);
+    fs::write(root.join(&earlier), EARLIER)?;
+    assert!(example.save()?);
+    let log = example.book.journal.lock().unwrap();
+    for (path, _) in paths {
+        assert!(log.pending_keys().contains(&key(&path)));
+    }
+    Ok(())
+}
+
 #[test]
 fn unknown_inputs_do_not_hide_a_supported_page_or_forge_its_deletion() -> io::Result<()> {
     let mut example = Example::new()?;

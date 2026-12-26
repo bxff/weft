@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod agreement;
+mod backups;
 mod branch;
 mod checkpoint;
 mod delta;
@@ -336,6 +337,8 @@ pub struct Log {
     page_order: std::cell::OnceCell<std::sync::Arc<[String]>>,
     paper: std::cell::OnceCell<std::sync::Arc<paper::Scope>>,
     photos: std::cell::OnceCell<PhotoMarkers>,
+    backup_proofs: backups::Proofs,
+    backups: std::cell::OnceCell<BTreeMap<String, String>>,
 }
 
 impl Log {
@@ -361,6 +364,8 @@ impl Log {
             assets: BTreeMap::new(),
             retained: BTreeMap::new(),
             linked_retained: BTreeMap::new(),
+            backup_proofs: Default::default(),
+            backups: Default::default(),
             inherited_assets: BTreeSet::new(),
             page_order: Default::default(),
             paper: Default::default(),
@@ -868,6 +873,7 @@ impl Log {
         let mut changed = BTreeSet::new();
         let mut removed = BTreeSet::new();
         let mut retained = BTreeMap::new();
+        let mut backups = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for (r, id, edits) in body
             .inherited
@@ -902,7 +908,9 @@ impl Log {
                 {
                     return Err(INVALID);
                 }
-                if let Some(bytes) = change.verify(self, name, &mut load, pdf.as_deref_mut())? {
+                if let Some(bytes) =
+                    change.verify(self, name, &mut load, pdf.as_deref_mut(), &mut backups)?
+                {
                     retained.insert(change.chunks().ok_or(INVALID)?.digest, bytes.into());
                 }
                 if let Some(known) = self.paths.get(name).and_then(|m| m.get(r)) {
@@ -963,6 +971,7 @@ impl Log {
             }
         }
         self.retained.extend(retained);
+        self.backup_proofs.extend(backups);
         self.invalidate(&changed, &removed);
         let receipt = Receipt {
             intent: body.intent,
@@ -983,6 +992,7 @@ impl Log {
 
     fn invalidate(&mut self, keys: &BTreeSet<String>, removed: &BTreeSet<String>) {
         self.photos.take();
+        self.backups.take();
         let cache = self.cache.get_mut();
         if keys.contains("content")
             || keys.contains("pdf")
@@ -1397,6 +1407,7 @@ impl Log {
                 .iter()
                 .map(|k| (k.as_str(), true)),
         );
+        markers.extend(self.local_backups().keys().map(|key| (key.as_str(), true)));
         markers
     }
 

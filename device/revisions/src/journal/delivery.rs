@@ -158,9 +158,17 @@ impl Journal {
         let mut keys = self.changes(parent, source)?;
         keys.extend(copy.view.files.keys().cloned());
         let mut blocked = self.unresolved();
+        let mut held = BTreeSet::new();
         for (local, valid) in self.log.local_markers() {
-            if valid && !blocked.contains(local) {
-                keys.remove(local);
+            if valid
+                && !blocked.contains(local)
+                && keys.remove(local)
+                && self.log.local_backups().contains_key(local)
+            {
+                // The two writers can have different signed backups (or
+                // none). We don't copy one over the other. Keep the old
+                // observation so the next scan doesn't publish it again.
+                held.insert(local.to_owned());
             }
         }
         blocked.extend(copy.stale.iter().cloned());
@@ -179,7 +187,6 @@ impl Journal {
             .map(|k| page(k))
             .filter(|id| !id.is_empty())
             .collect::<BTreeSet<_>>();
-        let mut held = BTreeSet::new();
         for key in &keys {
             if blocked.contains(key) || groups.contains(page(key)) {
                 held.insert(key.clone());

@@ -162,6 +162,7 @@ impl Log {
         self.paper.take();
         self.point_groups = None;
         self.photos.take();
+        self.backups.take();
         self.cache.get_mut().clear();
         Ok(())
     }
