@@ -42,9 +42,9 @@ Use the following as a template for `preview_ops`. Replace the placeholders, the
 
 ## Text, history and library changes
 
-- Use `list_pages` before changing page order. Send document and the current revision with each call. `add_page` appends a blank page unless you supply after. `move_page` takes page and after. Use another page ID as after, or null for the first position. `rename_page` takes page and a trimmed name of 1–256 characters. Use the returned revision for the next operation.
+- Use `list_pages` before changing page order. Only notebooks support `add_page` and `move_page`. Send document and the current revision with each call. `add_page` appends a blank page unless you supply after. `move_page` takes page and after. Use another page ID as after, or null for the first position. `rename_page` takes page and a trimmed name of 1–256 UTF-16 code units. Use the returned revision for the next operation.
 - Before restoring, inspect the earlier page_history ID via source on `read_text`, `read_page` or `render_ink`. The response revision identifies the historical version. Never use it as the current write revision.
-- `rename_item` takes a trimmed name of 1–128 characters. `set_pinned` takes a boolean pinned. Both require an unrestricted writer and document and directoryRevision from the same list_documents call. Refresh the listing after each edit.
+- `rename_item` takes a trimmed name of 1–128 UTF-16 code units. `set_pinned` takes a boolean pinned. Both require an unrestricted writer and document and directoryRevision from the same list_documents call. Refresh the listing after each edit.
 
 - `replace_text` takes document, page, revision and the entire revised native text. Read and preserve unrelated paragraphs. Limit 32768 UTF-16 units. For a tldraw text object use update_shape.
 - `page_history` takes document and page with optional revision, offset and limit. It returns newest first. Confirm the intended version and whole-page effect before `restore_page` with document, page, current revision and the earlier ID as source.

@@ -1885,6 +1885,16 @@ export class Library {
             if (next.every((entry, i) => entry === entries[i])) return
             try {
                 await this.#save(tip, next, rows.length ? rows.filter(Boolean) : undefined)
+                if (reviewed !== undefined) {
+                    // The receipt pull can already include a later directory edit.
+                    const current = new Map(this.list(true).map(item => [item.document, item.metadata]))
+                    for (const id of selected.keys()) {
+                        const saved = current.get(id)
+                        if (!saved || request.name !== undefined && saved.visibleName !== request.name ||
+                            request.pinned !== undefined && !!saved.pinned !== request.pinned ||
+                            request.parent !== undefined && saved.parent !== request.parent) throw stale
+                    }
+                }
                 if (receipts.length && active()) await keyLock(session.store, false, async () => {
                     for (const receipt of receipts) {
                         const { document, book, indexed } = receipt.entry
@@ -3127,9 +3137,15 @@ export class Notebook {
         const proposal = await stream.propose(batch, kind, parent)
         await stream.stage(proposal)
         this.exactParent(parent)
-        const items: Upload[] = [{ stream: stream.scope, tag: parent, save: proposal.save }]
+        // A pause or a move to Trash can change only the directory. Check
+        // both inventories inside the transaction that accepts the edit.
+        const request = post({ saves: [proposal.save] })
+        const headers = new Headers(request.headers)
+        headers.set('if-match', parent)
+        const directory = this[guard]?.()
+        if (directory) headers.set('x-weft-directory', directory)
         try {
-            const receipt = await json<{ ok: true }>(await stream.request('/api/encrypted/v3/commit', post({ items })))
+            const receipt = await json<{ ok: true }>(await stream.request(stream.path + 'append', { ...request, headers }))
             if (receipt.ok !== true) throw Error('Missing commit receipt')
         } catch (error) {
             if ((error as {status?: number})?.status === 412)
@@ -3205,6 +3221,11 @@ export class Notebook {
             await this.pull()
             return this.savePage(parent, page, ops, undefined, undefined, true)
         })
+    }
+
+    // A valid version can disappear from the grouped timeline as history grows.
+    isPriorPageVersion(page: string, parent: string, source: string) {
+        return this.active.log.prior_page_version(page, parent, source)
     }
 
     // Save IDs for historical page selections are pinned when page_history
@@ -3308,7 +3329,7 @@ export class Notebook {
             if (mode === 'exact') {
                 await this.pull()
                 this.exactParent(parent)
-                if (!s.log.prior_page_version(page, parent, source))
+                if (!this.isPriorPageVersion(page, parent, source))
                     throw new PageTextError(409, 'Choose a prior version from page_history')
             }
             await s.originals()

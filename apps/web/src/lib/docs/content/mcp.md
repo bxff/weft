@@ -7,7 +7,7 @@ Use the Model Context Protocol (MCP) to let an agent work in your reMarkable not
 
 Connecting an agent is optional. Start with one notebook and preview a drawing before you allow writes. You can give your client the [agent guide](/mcp/agent.md) or [use the CLI](#use-the-cli) from a terminal or script.
 
-Neither option gives the agent control of the tablet screen. For that, developers can install [`weft-tablet`](/docs/tools#tablet-tools) separately. It can capture the display and send taps, swipes, pinch gestures and pen input. Those actions affect the open app on the device.
+For computer use on a reMarkable, developers can install [`weft-tablet`](/docs/tools#tablet-tools) separately. As on a desktop, the agent sees the screen and acts on the open app. It can tap, swipe, pinch to zoom and draw with the pen. MCP and `weft tool` alone don’t give an agent control of the screen.
 
 ## Available tools
 
@@ -25,7 +25,7 @@ This table covers the [source build](https://github.com/bxff/weft/blob/main/apps
 | [`get_brushes`](/docs/mcp-reference#pen-controls) | Look up pens, colours and pressure settings. | Read |
 | [`preview_ops`](/docs/mcp-reference#preview-and-save) | Show how an edit would look without saving it. | Read |
 | [`page_history`](/docs/mcp-reference#read-a-page) | List earlier versions of a page, newest first. | Read |
-| [`add_page`](/docs/mcp-reference#organise-pages) | Insert a blank page or append one at the end. | Write |
+| [`add_page`](/docs/mcp-reference#organise-pages) | Insert a blank notebook page or append one at the end. | Write |
 | [`move_page`](/docs/mcp-reference#organise-pages) | Move a page within its notebook. | Write |
 | [`rename_page`](/docs/mcp-reference#organise-pages) | Change a page’s name without touching its contents. | Write |
 | [`apply_preview`](/docs/mcp-reference#preview-and-save) | Save the last drawing preview from this MCP connection. | Write |

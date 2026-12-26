@@ -24,8 +24,8 @@ Add a tool name to either `weft tool` command to call it with JSON on stdin. Use
 
 - **`list_documents`** accepts optional `query` (case-insensitive name substring, up to 256 characters), `offset` and `limit`. Each result has `document`, `name`, `kind` and `pinned`. Check `availability` before opening. Unscoped results include `parent`. With write access to the whole library you also get `directoryRevision`.
 - **`list_pages`** takes `document` and optional `revision`, `offset` and `limit`. Returns page IDs and names in reading order, plus the current notebook revision.
-- **`create_notebook`** takes a trimmed `name` of 1–128 characters. Creates a blank notebook at the root and returns `document`. Check for an existing copy before retrying.
-- **`rename_item`** takes `document`, `directoryRevision` and a trimmed `name` of 1–128 characters.
+- **`create_notebook`** takes a trimmed `name` of 1–128 UTF-16 code units. Creates a blank notebook at the root and returns `document`. Check for an existing copy before retrying.
+- **`rename_item`** takes `document`, `directoryRevision` and a trimmed `name` of 1–128 UTF-16 code units.
 - **`set_pinned`** takes `document`, `directoryRevision` and `pinned` (true or false). Check the current `pinned` value in `list_documents`. Get a fresh listing after each change.
 - **`move_item`** takes `document`, `from`, `parent` and `directoryRevision`. Pass the item's current parent as `from` and the existing destination folder as `parent`. Use `""` for the root. You can move a notebook, PDF or folder. You can’t move a folder into itself or one of its subfolders. Get a fresh listing between moves.
 
@@ -42,11 +42,13 @@ For example, find the test notebook and its destination with `list_documents`. I
 
 ## Organise pages
 
+Only notebooks support `add_page` and `move_page`. PDF and EPUB pages keep their original order.
+
 Start with `list_pages`. Pass the notebook’s `document` and current `revision` to each write. Each result contains the affected `page` ID and the revision to use next. Positions use page IDs so you can work with a long notebook without sending its entire page list.
 
 - **`add_page`** appends a blank page. To insert it at the beginning, pass `"after": null`. To insert it after a particular page, set `after` to that page’s ID.
 - **`move_page`** takes `page` and `after`. Choose another page in this document as the anchor, or use null for the first position.
-- **`rename_page`** takes `page` and a trimmed `name` of 1–256 characters. The name appears in `list_pages`. Typed text on the page stays intact.
+- **`rename_page`** takes `page` and a trimmed `name` of 1–256 UTF-16 code units. The name appears in `list_pages`. Typed text on the page stays intact.
 
 If a reply is lost, check the order and names in `list_pages` before retrying. A successful insert creates a new page ID.
 
@@ -112,7 +114,7 @@ For repeated edits use one MCP connection. Each shell process starts a new write
 
 Each `ops` array accepts 1–32 operations, both before and after expansion. A failed operation cancels the batch. Pass one of the following values as `type`.
 
-- **`add_layer`** takes a trimmed `name` of 1–128 characters. Add one layer per batch. Refer to it as `"$new"` in subsequent operations.
+- **`add_layer`** takes a trimmed `name` of 1–128 UTF-16 code units. Add one layer per batch. Refer to it as `"$new"` in subsequent operations.
 - **`visibility`** takes `layer` and a boolean `visible`. Change visibility separately from editing that layer.
 - **`draw`** takes `layer`, `brush`, `color`, `thicknessScale` and `strokes`. Supply pressure and any pen-specific inputs below.
 - **`raw`** takes `layer` and `strokes`. Each stroke carries its own pen and exact native samples.

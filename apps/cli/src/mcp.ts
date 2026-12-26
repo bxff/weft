@@ -79,9 +79,10 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
     let preview: (Compiled & { previewId: string }) | undefined
     const visible = (lib: Library) => lib.list(true).filter(d => scope === undefined || d.document === scope)
     async function open(lib: Library, input: { document: string; page?: string; revision?: string | undefined },
-        use: (book: Notebook, tip: string, order: string[]) => Promise<Result>) {
+        use: (book: Notebook, tip: string, order: string[]) => Promise<Result>, kind?: 'notebook') {
         const doc = visible(lib).find(d => d.document === input.document)
         if (!doc || doc.kind === 'folder' || doc.availability) throw new InputError('Choose a synced notebook or PDF from list_documents.')
+        if (kind && doc.kind !== kind) throw new InputError('Only notebooks support adding or moving pages.')
         const { book, tip } = await lib.open(doc.document)
         try {
             if (input.revision && input.revision !== tip) throw new InputError('Revision changed. Read the page again before editing.')
@@ -110,9 +111,7 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
         use: (book: Notebook, version: string) => Promise<Result>) {
         return open(lib, input, async (book, tip) => {
             if (!input.source) return use(book, tip)
-            // Pin the historical selection in this session. Never treat a save
-            // from another page as a version the caller can restore here.
-            if (input.source === tip || !book.pageVersions(tip, input.page).some(v => v.id === input.source))
+            if (!book.isPriorPageVersion(input.page, tip, input.source))
                 throw new InputError('Choose an earlier version of this page from page_history.')
             return use(book, input.source)
         })
@@ -176,19 +175,19 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
         return index + 1
     }
 
-    add('add_page', 'Insert a blank page after a page ID. Omit after to append or pass null for the first position. Check list_pages before retrying.',
+    add('add_page', 'Insert a blank notebook page after a page ID. Omit after to append or pass null for the first position. Check list_pages before retrying.',
         { document: uuid, revision, after: S.optionalKey(afterPage) }, (lib, input) => open(lib, input, async (book, tip, order) => {
             const page = crypto.randomUUID()
             order.splice(position(order, input.after), 0, page)
             return { page, revision: await book.updatePageOrder(tip, order, page) }
-        }), true)
+        }, 'notebook'), true)
 
-    add('move_page', 'Move a page after another page ID in this document. Pass null for the first position.',
+    add('move_page', 'Move a page after another page ID in this notebook. Pass null for the first position.',
         { ...change, after: afterPage }, (lib, input) => open(lib, input, async (book, tip, order) => {
             const remaining = order.filter(id => id !== input.page)
             remaining.splice(position(remaining, input.after), 0, input.page)
             return { page: input.page, revision: await book.updatePageOrder(tip, remaining) }
-        }), true)
+        }, 'notebook'), true)
 
     add('rename_page', 'Set the page name shown by list_pages. This does not edit typed text on the page.',
         { ...change, name: S.String.check(S.isBetweenLength(1, 256), S.isTrimmed()) }, (lib, input) => open(lib, input, async (book, tip) =>
@@ -201,8 +200,16 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
             if (!item) throw new InputError('Unknown item. Check list_documents.')
             if (lib.directoryRevision !== input.directoryRevision) throw new InputError('Item changed. Check list_documents and try again.')
             if (item.availability) throw new InputError('Open this item on your tablet to sync it before editing.')
-            await lib.updateItem(item.document, item.listingRevision, patch, input.directoryRevision)
-            return { document: item.document, ...patch }
+            try { await lib.updateItem(item.document, item.listingRevision, patch, input.directoryRevision) }
+            catch (error) {
+                const status = (error as { status?: number }).status
+                if (status === 409 || status === 412) throw new InputError('Item changed. Check list_documents and try again.')
+                throw error
+            }
+            const saved = visible(lib).find(d => d.document === input.document)
+            if (!saved) throw new InputError('Item changed. Check list_documents and try again.')
+            return 'name' in patch ? { document: item.document, name: saved.metadata.visibleName } :
+                { document: item.document, pinned: !!saved.metadata.pinned }
         }
 
         add('rename_item', 'Rename an item using the directoryRevision from list_documents. Refresh the listing after editing.',

@@ -1045,6 +1045,73 @@ test('a PDF gains its first annotation without changing the source or following 
     }
 })
 
+test('a scripted library change checks the actual receipt after a peer rename, pin or pause', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const { key } = await relay.store.mintApiKey('owner', 'test')
+    const auth = async () => key
+    const owner = await Library.create(url, auth, new MemoryStorage())
+    try {
+        const doc = await owner.createItem('notebook', 'Draft')
+        const peer = await Library.recover(owner.keyFile, url, auth, new MemoryStorage())
+        const item = (lib: Library) => lib.list(true).find(row => row.document === doc)!
+        try {
+            for (const change of ['rename', 'pin', 'pause']) {
+                const send = fetch
+                let commits = 0
+                const intercept = async (input: RequestInfo | URL, init?: RequestInit) => {
+                    const response = await send(input, init)
+                    if (String(input).endsWith('/commit') && response.ok && ++commits === 1) {
+                        await peer.refresh()
+                        if (change === 'pause') await peer.setSync(doc, false)
+                        else await peer.updateItem(doc, item(peer).listingRevision, change === 'rename' ? { name: 'Second' } : { pinned: false })
+                    }
+                    return response
+                }
+                const held = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(intercept, { preconnect: send.preconnect }))
+                try {
+                    const patch = change === 'rename' ? { name: 'First' } : { pinned: true }
+                    await expect(owner.updateItem(doc, item(owner).listingRevision, patch, owner.directoryRevision))
+                        .rejects.toMatchObject({ status: 409 })
+                    expect(commits).toBe(2)
+                    expect(owner.directoryRevision).toBe(peer.directoryRevision)
+                    expect(item(owner)).toEqual(item(peer))
+                } finally { held.mockRestore() }
+            }
+        } finally { peer.close() }
+    } finally { owner.close(); await relay.stop() }
+})
+
+test('a scripted page change cannot commit after another device pauses a notebook', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const { key } = await relay.store.mintApiKey('owner', 'test')
+    const auth = async () => key
+    const library = await Library.create(url, auth, new MemoryStorage())
+    try {
+        const doc = await library.createItem('notebook', 'Draft')
+        const peer = await Library.recover(library.keyFile, url, auth, new MemoryStorage())
+        const { book, tip } = await library.open(doc)
+        try {
+            const page = (await book.pages(tip))[0]!
+            const extra = crypto.randomUUID()
+            await peer.setSync(doc, false)
+            await expect(book.updatePageOrder(tip, [page, extra], extra)).rejects.toMatchObject({ status: 409 })
+            await expect(book.updatePageName(tip, page, 'Altered', 'exact')).rejects.toMatchObject({ status: 409 })
+            expect(await book.pending()).toEqual([])
+            await peer.setSync(doc, true)
+            const verified = await peer.open(doc)
+            try {
+                expect(verified.tip).toBe(tip)
+                expect(await verified.book.pages(tip)).toEqual([page])
+                expect(await verified.book.pageNames(tip)).toEqual({})
+            } finally { verified.book.close() }
+        } finally { book.close(); peer.close() }
+    } finally { library.close(); await relay.stop() }
+})
+
 test('a scripted rename racing a page insert commits only one change and queues neither', async () => {
     await using db = await testDatabase()
     const relay = await startCloud({ db: db.url, port: 0, testLocal: true })

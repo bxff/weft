@@ -50,13 +50,15 @@ Add `"--write"` after `"mcp"` in the arguments to enable saves, text replacement
 
 ## Organise pages
 
+Only notebooks support `add_page` and `move_page`. PDF and EPUB pages keep their original order.
+
 Run `list_pages` to get the notebook revision and page IDs. Every page change needs `--write`, the `document` ID and the current `revision`. Use the revision returned by each change for the next call.
 
 | Tool | Additional inputs |
 | --- | --- |
 | `add_page` | Omit `after` to append a blank page. Pass a page ID to insert after it, or null to insert at the beginning. Returns the new `page` ID. |
 | `move_page` | Set `page` to the page to move. Set `after` to another page ID in the same document or null to move to the front. |
-| `rename_page` | Supply `page` and a trimmed `name` of 1–256 characters. This changes the name in the page list. |
+| `rename_page` | Supply `page` and a trimmed `name` of 1–256 UTF-16 code units. This changes the name in the page list. |
 
 After a lost reply, list the pages before trying again. A successful insert creates a new ID.
 
@@ -68,7 +70,7 @@ Use a fresh current revision for edits. Confirm the whole-page change before pas
 
 ## Rename or pin an item
 
-An unrestricted writer can use `rename_item` with a trimmed `name` of 1–128 characters, or `set_pinned` with `pinned` set to true or false. Both require `document` and `directoryRevision` from the same `list_documents` result. Refresh that listing after each change to check the current name and pin state.
+An unrestricted writer can use `rename_item` with a trimmed `name` of 1–128 UTF-16 code units, or `set_pinned` with `pinned` set to true or false. Both require `document` and `directoryRevision` from the same `list_documents` result. Refresh that listing after each change to check the current name and pin state.
 
 ## Move an item
 
