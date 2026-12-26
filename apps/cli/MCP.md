@@ -46,7 +46,17 @@ Try this request on a spare notebook.
 
 > Inspect page one. Find a clear space and preview a small robot holding a pencil on a new layer. Use a blue marker for shadows and thin black outlines. Show me the preview before saving.
 
-Add `"--write"` after `"mcp"` in the arguments to enable saves, text replacement and whole-page restore. An unrestricted writer can also create notebooks, rename and pin items and move them between folders. Keep confirmation enabled in your client. A writer can save directly without previewing.
+Add `"--write"` after `"mcp"` in the arguments to enable page edits, page organisation and restore. An unrestricted writer can also create notebooks and folders, rename, move or pin items, list Trash and restore items. Keep confirmation enabled in your client. A writer can save directly without previewing.
+
+## Create a folder or notebook
+
+Call `create_folder` with `{"name":"Fieldwork"}`. Use the returned `document` as the parent of a notebook or subfolder. Read `list_documents` again after every change.
+
+```json
+{"name":"Day 1","parent":"FOLDER_ID","directoryRevision":"DIRECTORY_REVISION"}
+```
+
+Pass that input to `create_notebook` or `create_folder` with the IDs from the listing. Omit both IDs to create at the root. If a reply gets lost, check the listing before trying again.
 
 ## Organise pages
 
@@ -86,6 +96,12 @@ Run `list_documents` with an unrestricted writer. Choose a notebook, PDF or fold
 The root folder uses `""`. Moving a folder carries its children. A folder can’t move inside itself or one of its children.
 
 If the directory changes or the connection drops, list the items again. The move may already have landed. Check both folders before sending a new request.
+
+## Undo a move to Trash
+
+Use `move_to_trash` with the same `document`, `from` and `directoryRevision` as a move. Omit the destination. Weft keeps the original on the tablet and the full notebook history. A folder hides its children.
+
+Run `list_trash`. Use the original `parent` to distinguish files with the same name. Pass a restorable item's `document` and the returned `directoryRevision` to `restore_item`. If you trashed an item before its parent, restore the folder first, then list Trash again. Restore items trashed on a tablet from that tablet. There is no permanent delete tool.
 
 ## Draw a stroke
 

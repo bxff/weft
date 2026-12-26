@@ -1340,6 +1340,7 @@ export class Library {
                     listingRevision: indexed ?? book?.revision ?? tip,
                     ...(trash.has(document) && { trashed: true }),
                     ...(entry.trashed_by?.length === 1 && (entry.trashed_by[0] === 'legacy' || entry.trashed_by[0] === browserTrash) &&
+                        metadata.parent !== 'trash' && metadata.deleted !== true &&
                         !trash.has(metadata.parent) && !excluded.has(metadata.parent) && { restoreRevision: tip }),
                     ...(excluded.has(document) && { excluded: entry.excluded ? 'item' as const : 'folder' as const }),
                     ...(book && this.#unavailable[book.library] === 'tablet' && this.#holders[book.library] &&
@@ -1349,25 +1350,40 @@ export class Library {
             })
     }
 
-    // Mark only the folder. Directory visibility already follows parents,
-    // preserving nested items, earlier deletions and each book's history.
     async trashFolder(document: string, revision: string) {
-        const { entries, tip } = this.#current
-        if (revision !== tip || !this.list(true).some(i => i.document === document && i.kind === 'folder'))
+        if (!this.#current.entries.some(i => i.document === document && !i.book))
             throw Object.assign(Error('Folder changed'), { status: 409 })
+        return this.trashItem(document, revision)
+    }
+
+    // Only mark the selected entry. Descendants inherit visibility without
+    // losing a previous Trash marker, their own content or their history.
+    async trashItem(document: string, revision: string) {
+        const { entries, tip } = this.#current
+        if (revision !== tip || !this.list(true).some(i => i.document === document && !i.availability))
+            throw Object.assign(Error('Item changed'), { status: 409 })
         await this.#save(tip, entries.map(entry => entry.document === document
             ? { ...entry, trashed_by: [browserTrash] } : entry))
+        // A second writer might already have restored it during the receipt pull.
+        if (!this.#current.entries.some(e => e.document === document && e.trashed_by?.includes(browserTrash)))
+            throw Object.assign(Error('Trash changed'), { status: 409 })
     }
 
     async restoreItem(document: string, revision: string) {
         const { entries, tip } = this.#current
-        if (revision !== tip || !this.list().some(i => i.document === document && i.restoreRevision === tip))
+        const item = this.list().find(i => i.document === document && i.restoreRevision === tip)
+        if (revision !== tip || !item)
             throw Object.assign(Error('Trash changed'), { status: 409 })
         await this.#save(tip, entries.map(entry => {
             if (entry.document !== document) return entry
             const { trashed_by, ...rest } = entry
             return rest
         }))
+        // An excluded item may be restored from Settings. Preserve its
+        // previous scope, and never report a stale destination to the caller.
+        const restored = this.list().find(i => i.document === document)
+        if (!restored || restored.trashed || restored.excluded !== item.excluded || restored.metadata.parent !== item.metadata.parent)
+            throw Object.assign(Error('Trash changed'), { status: 409 })
     }
 
     // The grid can hydrate hundreds of cached cards without replaying the
@@ -1576,9 +1592,9 @@ export class Library {
 
     // Keep the document ID across retries. The first page and its key
     // become reachable together, even when a reply is lost.
-    async createItem(kind: 'notebook' | 'folder', name: string, parent = '', document: string = crypto.randomUUID()) {
+    async createItem(kind: 'notebook' | 'folder', name: string, parent = '', document: string = crypto.randomUUID(), reviewed?: string) {
         if (kind !== 'notebook' && kind !== 'folder') throw Error('Invalid library entry')
-        return this.#create(kind, name, parent, document)
+        return this.#create(kind, name, parent, document, undefined, reviewed)
     }
 
     async importPdf(name: string, parent: string, document: string, file: Blob, pages: number, landscape = false, copy?: PdfCopy) {
@@ -1633,7 +1649,7 @@ export class Library {
         } finally { book.close() }
     }
 
-    async #create(kind: BookImport['kind'] | 'folder', name: string, parent: string, document: string, media?: Media) {
+    async #create(kind: BookImport['kind'] | 'folder', name: string, parent: string, document: string, media?: Media, reviewed?: string) {
         name = itemName(name)
         if (typeof document !== 'string' || !uuid.test(document)) throw Error('Invalid library entry')
         const { signal } = this.#current
@@ -1641,6 +1657,8 @@ export class Library {
         let prepared: NewBook | undefined
         for (let attempt = 0; ; attempt++) {
             await this.refresh()
+            if (reviewed !== undefined && reviewed !== this.directoryRevision)
+                throw Object.assign(Error('Library changed'), { status: 409 })
             const visible = this.list(true)
             if (parent && !visible.some(item => item.document === parent && item.kind === 'folder'))
                 throw Error('Missing folder')

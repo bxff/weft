@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { parseArgs } from 'node:util'
-import { Cause, Effect, Exit, Layer, Schema as S } from 'effect'
+import { Cause, Effect, Exit, Layer, Schema as S, type SchemaAST } from 'effect'
 import { McpProtocol, McpServer, Tool, Toolkit } from 'effect/ai'
 import * as NodeStdio from '@effect/platform-node/NodeStdio'
 import { applyOps } from '../../../packages/sync-engine/src/apply-ops'
@@ -12,8 +12,8 @@ import { apiAccess, init, ScriptSession, type Library, type Notebook } from '../
 import { readSecret } from '../../../device/revisions/examples/key-file'
 import { MAX_TEXT_UNITS, PageTextError, parseTextPage } from '../../../packages/sync-engine/src/page-text'
 
-const uuid = S.String.check(S.isPattern(/^[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$/))
-const revision = S.String.check(S.isPattern(/^[a-f0-9]{64}$/))
+const uuid = S.String.check(S.isPattern(/^[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$/u))
+const revision = S.String.check(S.isPattern(/^[a-f0-9]{64}$/u))
 const folderParent = S.Union([uuid, S.Literal('')])
 const page = { document: uuid, page: uuid }
 const change = { ...page, revision }
@@ -59,12 +59,14 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
     tools.push(defineTool('get_brushes', 'Native pen inputs, supported controls, colors and limits. Consult before drawing.',
         Tool.EmptyParams, false, async () => brushGuide))
     function add<F extends Record<string, S.Codec<unknown>>>(name: string, description: string, fields: F,
-        handle: (lib: Library, input: S.Struct<F>['Type']) => Promise<Result>, mutation = false) {
+        handle: (lib: Library, input: S.Struct<F>['Type']) => Promise<Result>, mutation = false,
+        check?: SchemaAST.Filter<S.Struct<F>['Type']>) {
         if (mutation && !write) return
-        tools.push(defineTool(name, description, S.Struct(fields), mutation, async (input, signal) => {
+        const schema = S.Struct(fields)
+        tools.push(defineTool(name, description, check ? schema.check(check) : schema, mutation, async (input, signal) => {
             if (!access) throw new InputError('Missing API key.')
             const document = input && typeof input === 'object' && 'document' in input && typeof input.document === 'string'
-                ? input.document : name === 'create_notebook' ? 'new' : ''
+                ? input.document : name === 'create_notebook' || name === 'create_folder' ? 'new' : ''
             return session.use(document, async store => {
                 const lib = await access(store, signal)
                 try { return await handle(lib, input) }
@@ -194,20 +196,48 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
             ({ page: input.page, revision: await book.updatePageName(tip, input.page, input.name, 'exact') })), true)
 
     if (!scope) {
+        const stale = () => new InputError('Item or folder changed. Check list_documents and try again.')
+        function current(lib: Library, input: { document: string; from: string; directoryRevision: string }) {
+            const item = lib.list(true).find(i => i.document === input.document)
+            if (!item) throw new InputError('Unknown item. Check list_documents.')
+            if (input.directoryRevision !== lib.directoryRevision || item.metadata.parent !== input.from) throw stale()
+            if (item.availability) throw new InputError('Open this item on your tablet to sync it before moving.')
+            return item
+        }
+        function destination(lib: Library, parent: string, moving?: string) {
+            if (!parent) return
+            const items = new Map(lib.list(true).map(item => [item.document, item]))
+            const ancestors = new Set<string>()
+            for (let id = parent; id;) {
+                const folder = items.get(id)
+                if (!folder || folder.kind !== 'folder') throw new InputError('Choose a folder from list_documents.')
+                if (id === moving || ancestors.has(id))
+                    throw new InputError('Cannot move a folder into itself or a child folder.')
+                ancestors.add(id)
+                id = folder.metadata.parent
+            }
+        }
+        async function changeDirectory<T>(op: Promise<T>, restoring = false) {
+            try { return await op }
+            catch (error) {
+                if (error instanceof Error && 'status' in error) {
+                    if (error.status === 409 || error.status === 412)
+                        throw restoring ? new InputError('Trash changed. Check list_trash and try again.') : stale()
+                    if (error.status === 423)
+                        throw new InputError('Open this item on your tablet to sync it before moving.')
+                }
+                throw error
+            }
+        }
         const selection = { document: uuid, directoryRevision: revision }
         async function update(lib: Library, input: { document: string; directoryRevision: string }, patch: { name: string } | { pinned: boolean }) {
             const item = visible(lib).find(d => d.document === input.document)
             if (!item) throw new InputError('Unknown item. Check list_documents.')
-            if (lib.directoryRevision !== input.directoryRevision) throw new InputError('Item changed. Check list_documents and try again.')
+            if (lib.directoryRevision !== input.directoryRevision) throw stale()
             if (item.availability) throw new InputError('Open this item on your tablet to sync it before editing.')
-            try { await lib.updateItem(item.document, item.listingRevision, patch, input.directoryRevision) }
-            catch (error) {
-                const status = (error as { status?: number }).status
-                if (status === 409 || status === 412) throw new InputError('Item changed. Check list_documents and try again.')
-                throw error
-            }
+            await changeDirectory(lib.updateItem(item.document, item.listingRevision, patch, input.directoryRevision))
             const saved = visible(lib).find(d => d.document === input.document)
-            if (!saved) throw new InputError('Item changed. Check list_documents and try again.')
+            if (!saved) throw stale()
             return 'name' in patch ? { document: item.document, name: saved.metadata.visibleName } :
                 { document: item.document, pinned: !!saved.metadata.pinned }
         }
@@ -216,36 +246,64 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
             { ...selection, name }, (lib, input) => update(lib, input, { name: input.name }), true)
         add('set_pinned', 'Pin or unpin an item using the directoryRevision from list_documents. Refresh the listing after editing.',
             { ...selection, pinned: S.Boolean }, (lib, input) => update(lib, input, { pinned: input.pinned }), true)
-        add('create_notebook', 'Create a blank synced notebook at the library root. Check list_documents before retrying.',
-            { name }, async (lib, input) =>
-                ({ document: await lib.createItem('notebook', input.name) }), true)
+
+        const create = { name, parent: S.optionalKey(folderParent), directoryRevision: S.optionalKey(revision) }
+        type Creation = S.Struct<typeof create>['Type']
+        const reviewedParent = S.makeFilter<Creation>(
+            input => !input.parent || !!input.directoryRevision || 'Use the directoryRevision returned by list_documents.',
+            { toJsonSchema: () => ({
+                if: { required: ['parent'], properties: { parent: { minLength: 1 } } },
+                then: { required: ['directoryRevision'] },
+            }) },
+        )
+        function make(kind: 'folder' | 'notebook') {
+            return async (lib: Library, input: Creation) => {
+                const { parent = '', directoryRevision } = input
+                if (directoryRevision !== undefined && lib.directoryRevision !== directoryRevision) throw stale()
+                destination(lib, parent)
+                const document = await changeDirectory(lib.createItem(kind, input.name, parent, undefined, directoryRevision))
+                if (!visible(lib).some(i => i.document === document && i.metadata.parent === parent)) throw stale()
+                return { document }
+            }
+        }
+        const where = ' Defaults to My files. Supply parent and directoryRevision from list_documents for a folder. Check the listing before retrying.'
+        add('create_notebook', 'Create a blank synced notebook.' + where, create, make('notebook'), true, reviewedParent)
+        add('create_folder', 'Create a folder.' + where, create, make('folder'), true, reviewedParent)
+
+        const source = { ...selection, from: folderParent }
         add('move_item', 'Move an item from its current folder to parent. Use the current parent as from and the directoryRevision returned by list_documents. Use an empty folder ID for the root. Check the listing after a lost reply.',
-            { document: uuid, from: folderParent, parent: folderParent, directoryRevision: revision }, async (lib, input) => {
-                const items = new Map(lib.list(true).map(item => [item.document, item]))
-                const item = items.get(input.document)
-                if (!item) throw new InputError('Unknown item. Check list_documents.')
-                const stale = new InputError('Item or folder changed. Check list_documents and try again.')
-                if (input.directoryRevision !== lib.directoryRevision || item.metadata.parent !== input.from) throw stale
-                if (item.availability) throw new InputError('Open this item on your tablet to sync it before moving.')
-                const ancestors = new Set<string>()
-                for (let id = input.parent; id;) {
-                    const folder = items.get(id)
-                    if (!folder || folder.kind !== 'folder') throw new InputError('Choose a folder from list_documents.')
-                    if (id === input.document || ancestors.has(id))
-                        throw new InputError('Cannot move a folder into itself or a child folder.')
-                    ancestors.add(id)
-                    id = folder.metadata.parent
-                }
-                try {
-                    if (input.from !== input.parent) await lib.moveItems([item], input.from, input.parent, input.directoryRevision)
-                } catch (error) {
-                    if (error instanceof Error && 'status' in error && (error.status === 409 || error.status === 412))
-                        throw stale
-                    if (error instanceof Error && 'status' in error && error.status === 423)
-                        throw new InputError('Open this item on your tablet to sync it before moving.')
-                    throw error
-                }
+            { ...source, parent: folderParent }, async (lib, input) => {
+                const item = current(lib, input)
+                destination(lib, input.parent, item.document)
+                if (input.from !== input.parent)
+                    await changeDirectory(lib.moveItems([item], input.from, input.parent, input.directoryRevision))
                 return { document: input.document, parent: input.parent }
+            }, true)
+        add('move_to_trash', 'Move one item to Weft Trash. Folders hide their contents. Keeps history and tablet originals. Use the current parent as from and the directoryRevision from list_documents. Check list_trash after a lost reply.',
+            source, async (lib, input) => {
+                const { document } = current(lib, input)
+                await changeDirectory(lib.trashItem(document, input.directoryRevision))
+                return { document, trashed: true }
+            }, true)
+
+        if (write) add('list_trash', 'List top-level items in Weft Trash. For restorable items, parent identifies the folder they return to.',
+            pagination, async (lib, input) => {
+                const hidden = lib.list().filter(i => i.trashed && !i.excluded)
+                const ids = new Set(hidden.map(i => i.document))
+                const items = hidden.filter(i => !ids.has(i.metadata.parent)).map(i => ({
+                    document: i.document, name: i.metadata.visibleName, kind: i.kind, restorable: !!i.restoreRevision,
+                    ...(i.restoreRevision && { parent: i.metadata.parent }),
+                }))
+                return { ...batch(items, input), directoryRevision: lib.directoryRevision }
+            })
+        add('restore_item', 'Restore a restorable item to its original location. Use the document and directoryRevision from list_trash. A tablet’s own Trash must be restored on that tablet.',
+            { document: uuid, directoryRevision: revision }, async (lib, input) => {
+                if (lib.directoryRevision !== input.directoryRevision)
+                    throw new InputError('Trash changed. Check list_trash and try again.')
+                const item = lib.list().find(i => i.document === input.document && i.trashed && !i.excluded)
+                if (!item?.restoreRevision) throw new InputError('Choose a restorable item from list_trash.')
+                await changeDirectory(lib.restoreItem(item.document, input.directoryRevision), true)
+                return { document: item.document, parent: item.metadata.parent }
             }, true)
     }
 

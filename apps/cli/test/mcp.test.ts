@@ -50,6 +50,12 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         if (write && !scope) {
             const published = await Bun.file(new URL('../../web/static/mcp/tools.json', import.meta.url)).json()
             expect(tools).toEqual(published)
+            for (const name of ['create_notebook', 'create_folder']) {
+                expect(tools.find(t => t.name === name)?.inputSchema).toMatchObject({
+                    allOf: [{ if: { required: ['parent'], properties: { parent: { minLength: 1 } } },
+                        then: { required: ['directoryRevision'] } }],
+                })
+            }
             const shell = Bun.spawn([runtime, cli, 'tool', '--write'], { env: childEnv, stdout: 'pipe' })
             const entries: { name: string }[] = await new Response(shell.stdout).json()
             expect(await shell.exited).toBe(0)
@@ -96,14 +102,14 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         expect(plan).not.toContain(profile.sync.token)
         loaded.close()
         writeFileSync(file, key + '\n', { mode: 0o600 })
+        const libraryTools = ['create_notebook', 'create_folder', 'move_item', 'rename_item', 'set_pinned',
+            'move_to_trash', 'list_trash', 'restore_item']
+        const pageTools = ['apply_ops', 'apply_preview', 'restore_page', 'replace_text', 'add_page', 'move_page', 'rename_page']
         const reader = await connect(false)
+        expect(reader.names).toHaveLength(8)
         expect(reader.names).toContain('preview_ops')
-        for (const name of ['apply_ops', 'apply_preview', 'restore_page', 'replace_text', 'create_notebook', 'move_item']) {
-            expect(reader.names).not.toContain(name)
-        }
         const writer = await connect(true)
-        const libraryTools = ['rename_item', 'set_pinned']
-        const pageTools = ['add_page', 'move_page', 'rename_page']
+        expect(writer.names).toHaveLength(23)
         for (const name of [...libraryTools, ...pageTools]) {
             expect(reader.names).not.toContain(name)
             expect(writer.names).toContain(name)
@@ -149,11 +155,63 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         await library.trashFolder(child, library.list().find(d => d.document === child)!.listingRevision)
         expect(await move(child, '', folder, await reviewedDirectory(), true)).toEqual(unknown)
         expect(await move(document, '', child, await reviewedDirectory(), true)).toEqual({ error: 'Choose a folder from list_documents.' })
+        // Exercise directory writes over stdio and reopen the same encrypted
+        // directory through an independent SDK client after restoring each item.
+        const makeFolder = (name: string, parent = '', directoryRevision?: string, fail = false) =>
+            writer.call('create_folder', { name, parent, directoryRevision }, fail)
+        const trash = (document: string, from: string, directoryRevision: string, fail = false) =>
+            writer.call('move_to_trash', { document, from, directoryRevision }, fail)
+        const restore = (document: string, directoryRevision: string, fail = false) =>
+            writer.call('restore_item', { document, directoryRevision }, fail)
+        const bin = () => writer.call('list_trash', {})
+        expect(await makeFolder('Draft', folder, undefined, true)).toHaveProperty('error')
+        expect(await makeFolder('Draft', folder, base, true)).toEqual(stale)
+        expect(await makeFolder('Draft', other, await reviewedDirectory(), true))
+            .toEqual({ error: 'Choose a folder from list_documents.' })
+        const { document: work } = await writer.call('create_folder', { name: 'Projects' })
+        const { document: draft } = await makeFolder('Draft', work, await reviewedDirectory())
+        const { document: minutes } = await writer.call('create_notebook', {
+            name: 'Minutes', parent: draft, directoryRevision: await reviewedDirectory(),
+        })
+        await library.refresh()
+        const item = (id: string) => library.list().find(i => i.document === id)!
+        expect(item(draft).metadata.parent).toBe(work)
+        expect(item(minutes).metadata.parent).toBe(draft)
+        const before = item(minutes).listingRevision
+        const twin = await writer.call('create_notebook', { name: 'Minutes' })
+        await trash(twin.document, '', await reviewedDirectory())
+        const beforeTrash = await reviewedDirectory()
+        expect(await trash(minutes, work, beforeTrash, true)).toEqual(stale)
+        expect(await trash(minutes, draft, base, true)).toEqual(stale)
+        expect(await trash(minutes, draft, beforeTrash)).toEqual({ document: minutes, trashed: true })
+        const afterBook = await bin()
+        expect(afterBook.items).toContainEqual({ name: 'Minutes', document: minutes, kind: 'notebook', restorable: true, parent: draft })
+        expect(afterBook.items).toContainEqual({ name: 'Minutes', document: twin.document, kind: 'notebook', restorable: true, parent: '' })
+        await trash(work, '', afterBook.directoryRevision)
+        const afterFolder = await bin()
+        expect(afterFolder.items).toContainEqual({ name: 'Projects', document: work, kind: 'folder', restorable: true, parent: '' })
+        expect(afterFolder.items).not.toContainEqual(expect.objectContaining({ document: minutes }))
+        expect((await writer.call('list_documents', { query: 'Minutes' })).total).toBe(0)
+        expect(await restore(work, afterBook.directoryRevision, true)).toHaveProperty('error')
+        expect(await restore(minutes, afterFolder.directoryRevision, true)).toHaveProperty('error')
+        expect(await restore(draft, afterFolder.directoryRevision, true)).toHaveProperty('error')
+        expect(await restore(work, afterFolder.directoryRevision)).toEqual({ document: work, parent: '' })
+        await library.refresh()
+        expect(item(draft).trashed).toBeUndefined()
+        expect(item(minutes).trashed).toBe(true)
+        expect(await restore(minutes, (await bin()).directoryRevision)).toEqual({ document: minutes, parent: draft })
+        await library.refresh()
+        expect(item(twin.document).trashed).toBe(true)
+        expect(item(minutes).listingRevision).toBe(before)
+        expect(item(minutes).trashed).toBeUndefined()
+        expect(item(minutes).metadata.parent).toBe(draft)
+        expect((await writer.call('list_trash', { limit: 1 })).items).toHaveLength(1)
+        expect(writer.names).not.toContain('delete_item')
+
         const { names, call } = await connect(true, document)
+        expect(names).toHaveLength(15)
         for (const name of libraryTools) expect(names).not.toContain(name)
         for (const name of pageTools) expect(names).toContain(name)
-        expect(names).not.toContain('create_notebook')
-        expect(names).not.toContain('move_item')
         expect(await call('list_documents', {})).not.toHaveProperty('directoryRevision')
         expect((await call('list_documents', {})).items.map((i: { document: string }) => i.document)).toEqual([document])
         await call('list_pages', { document: other }, true)
