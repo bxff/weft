@@ -1652,7 +1652,7 @@
                 (branchDialog || !preview || !branch && preview.position >= 0 && !preview.original && !preview.pending &&
                     !preview.selected && !preview.separate.includes(displayed))}
                 <BranchPanel current={branch} {displayed} pages={preview?.sheets ?? pages} index={preview?.position ?? index}
-                    paper={!!canvas?.journal.source}
+                    paper={canvas?.journal.source?.docType}
                     disabled={busy} local={access.localOnly || !connected}
                     version={preview ? displayed : undefined} relay={access.scope.relay}
                     templates={() => library!.templates()} perform={performBranch}

@@ -37,7 +37,7 @@ Choose **Share** on the page you want someone to see first. Anyone with the link
 - **View only** shares a fixed preview. Choose **This page only** or **All pages**, then **Create view link**. For an earlier version, open it in **History** first. Revoke a preview to replace it. Older live view links still show new edits until you revoke them.
 - **Can edit** shares all pages of a branch. On Main, **Create edit link** makes a branch called **Shared edits**. Guests can see later edits, draw and erase on existing pages, and use up to 64 MiB of your storage. Open the branch to sync their edits. Review changes before merging into Main.
 
-A single-page preview uses a picture of that PDF sheet. Sharing all pages includes the original PDF. Photos on shared pages can contain metadata. Guests see available notebook templates as images. Page names, unused templates, other notebooks and private history stay private. Revoking a link stops future access. People can keep copies they saved.
+A single-page preview uses a picture of that sheet. Sharing all pages includes the PDF. For books, guests get the pages you wrote on. The original EPUB stays private. Photos on shared pages can contain metadata. Guests see available notebook templates as images. Page names, unused templates, other notebooks and private history stay private. Revoking a link stops future access. People can keep copies they saved.
 
 ## When edits overlap
 

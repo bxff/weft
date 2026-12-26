@@ -232,6 +232,9 @@ test('legacy PDFs compare sparse annotations without loading the background reso
     const remapped = new SnapshotStream(key(), new Map(source).set('content',
         encode({ fileType: 'pdf', pages: [page, second], redirectionPageMap: [1, 0] })))
     expect((await changes(before.freeze(), remapped.freeze(), branch.freeze()))[0]!.differentPaper).toBeTrue()
+    const rotated = new SnapshotStream(key(), new Map(source).set('content',
+        encode({ fileType: 'pdf', pages: [page, second], orientation: 'landscape' })))
+    expect((await changes(before.freeze(), rotated.freeze(), branch.freeze()))[0]!.differentPaper).toBeTrue()
     const epub = new SnapshotStream(key(), new Map(source).set('epub', text('new source')))
     expect((await changes(before.freeze(), epub.freeze(), branch.freeze()))[0]!.differentPaper).toBeTrue()
 })

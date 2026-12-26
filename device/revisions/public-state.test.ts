@@ -248,3 +248,13 @@ test('a blank inserted sheet can be published without reading or attaching the o
     expect(reads.includes('pdf')).toBeFalse()
     expect(guest_assets(output.get(ink)!)).toHaveLength(0)
 })
+
+test('an EPUB archive behind a PDF catalogue blocks publication before fetching paper', async () => {
+    const reads: string[] = []
+    const data = source().set('content', encode({
+        ...content, fileType: 'pdf', originalPageCount: 1,
+        cPages: { pages: [{ id: page, idx: { value: 'ab' }, redir: { value: 0 } }] },
+    })).set('pdf', encode('paper')).set('epub', encode('orphaned archive'))
+    await expect(publicState(frozen(data, reads))).rejects.toMatchObject({ sharing: 'source' })
+    expect(reads).toEqual(['content'])
+})
