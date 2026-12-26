@@ -19,6 +19,7 @@ type Eviction = { copies: Save[]; attachments: string[] }
 type Tx = { batch: EditSet; native?: Record<string, number>; modified?: number }
 type Input = { from?: string; kind?: string; guard?: Guard }
 export type ReplayProgress = {
+    inputTurn?(): Promise<void>
     verified?(stream: string, count: number): void
     object?(id: string): void
     transferred?(): void
@@ -374,11 +375,11 @@ export class Stream {
         return run ? run(work) : work()
     }
 
-    private async accept(save: Save, given?: Units, network = false, signal?: AbortSignal, repair?: Uint8Array) {
+    private async accept(save: Save, given?: Units, network: boolean | Save[] = false, signal?: AbortSignal, repair?: Uint8Array) {
         const raw = string(save)
         const retry = network && this.unsaved.has(save.commitment)
         if (!this.log.eligible(raw) && !retry) return
-        const objects = await this.objects(save.objects, given, network, signal, false, !!repair)
+        const objects = await this.objects(save.objects, given, !!network, signal, false, !!repair)
         const fresh = this.replayStep(() => withBlobs(objects, blobs =>
             this.preparingPdf && objects.size ? this.log.receive_for_pdf(raw, blobs) : this.log.receive(raw, blobs)))
         if (fresh) {
@@ -389,6 +390,12 @@ export class Stream {
         }
         if (network && (fresh || retry)) {
             this.unsaved.set(save.commitment, { writer: save.writer, seq: save.seq })
+            if (Array.isArray(network)) {
+                // Only small, attachment-free saves are deferred. Keep each
+                // commitment in unsaved until the whole transaction commits.
+                network.push(save)
+                return
+            }
             await this.cache.receive([save], objects, { repair })
             this.unsaved.delete(save.commitment)
         }
@@ -428,7 +435,17 @@ export class Stream {
 
     private async replay() {
         const known = (r: Receipt) => this.log.receipt(r.writer, BigInt(r.seq), r.commitment, r.signature)
-        for (const save of await this.cache.saved(this.log.count() ? known : undefined)) await this.accept(save)
+        const saves = await this.cache.saved(this.log.count() ? known : undefined)
+        const progress = this.connection.replayProgress
+        let next = performance.now() + 6
+        for (const save of saves) {
+            if (progress?.inputTurn && performance.now() >= next) {
+                await progress.inputTurn()
+                this.signal.throwIfAborted()
+                next = performance.now() + 6
+            }
+            await this.accept(save)
+        }
     }
 
     private async unchanged(token: Uint8Array | null) {
@@ -541,12 +558,32 @@ export class Stream {
             const { saves } = await json<{ saves: Save[] }>(await this.request(this.path + 'read', post({ want }, signal)), this.connection.replayProgress?.transferred)
             if (!saves.length || saves.length > 500) throw Error('Incomplete save batch')
             const seen = new Set<string>()
+            const progress = this.connection.replayProgress
+            const batch: Save[] = []
+            let size = 0
+            const flush = async () => {
+                this.signal.throwIfAborted()
+                signal?.throwIfAborted()
+                if (!batch.length) return
+                await this.cache.receive(batch)
+                for (const row of batch) this.unsaved.delete(row.commitment)
+                batch.length = size = 0
+                this.signal.throwIfAborted()
+                signal?.throwIfAborted()
+                progress?.verified?.(this.scope, this.log.count())
+            }
             for (const s of saves) {
                 if (!includes(want, s) || seen.has(s.commitment) || s.generation > view.generation)
                     throw Error('Invalid save range')
                 seen.add(s.commitment)
-                await this.accept(s, undefined, true, signal, repair)
+                const bytes = s.header.length + s.body.length
+                const group = progress?.inputTurn && !repair && !s.objects.length &&
+                    !this.unsaved.has(s.commitment) && bytes <= 128 * 1024
+                if (batch.length && (!group || batch.length >= 16 || size + bytes > 128 * 1024)) await flush()
+                await this.accept(s, undefined, group ? batch : true, signal, repair)
+                if (group) size += bytes
             }
+            if (batch.length) await flush()
         }
         if (this.log.fingerprint(string(view.have)) !== view.tag) {
             try { await this.inspectMismatch(view, signal) }
