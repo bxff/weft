@@ -85,9 +85,12 @@ test("verified older deployments keep existing live links when adding fixed prev
     await initializePacks(tx);
     await initializeShares(tx);
     await tx`ALTER TABLE pack_streams DROP COLUMN shared_snapshot`;
+    await tx`ALTER TABLE encrypted_covers DROP COLUMN renderer, DROP COLUMN renderer_id`;
   });
   const token = "weft_share_" + "a".repeat(64), stream = "b".repeat(32);
+  const old = Buffer.alloc(425, 2), id = Bun.SHA256.hash(old,"hex");
   await db.sql`INSERT INTO accounts (user_id) VALUES ('owner')`;
+  await db.sql`INSERT INTO encrypted_covers VALUES ('owner', ${stream}, ${"1".repeat(64)}, ${id}, ${old})`;
   await db.sql`INSERT INTO pack_streams(user_id, stream, shared, share_generation, revision)
     VALUES ('owner', ${stream}, true, 1, 3)`;
   await db.sql`INSERT INTO share_grants(user_id, stream, token_hash, role)
@@ -102,6 +105,8 @@ test("verified older deployments keep existing live links when adding fixed prev
       await verifySchema(store.sql);
       const [row] = await store.sql`SELECT shared_snapshot, revision::int FROM pack_streams WHERE stream=${stream}`;
       expect(row).toEqual({ shared_snapshot: false, revision: 3 });
+      const [cover] = await store.sql`SELECT renderer,renderer_id,id,bytes FROM encrypted_covers WHERE library=${stream}`;
+      expect(cover).toEqual({ renderer: 0, renderer_id: null, id, bytes: old });
       await expect(Promise.resolve(store.sql`UPDATE pack_streams SET shared_snapshot=true WHERE stream=${stream}`))
         .rejects.toThrow("pack_streams_snapshot");
       const grant = await authorizeShare(new Request("http://localhost/api/shares/access", {

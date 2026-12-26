@@ -229,6 +229,49 @@ impl EditorState {
 }
 
 #[cfg(test)]
+impl Peer {
+    // Exercise the normal project guard with real directory handles. No
+    // account, executable or global worker lease is used by the test.
+    pub(crate) fn stopped_for_test(working: &Path, live: &Path) -> io::Result<Self> {
+        let pid = std::process::id();
+        let mut state = EditorState {
+            process: Some(Editor {
+                sender: ":1.1".try_into().unwrap(),
+                pid,
+                started: process_start(pid).unwrap(),
+            }),
+            ..EditorState::default()
+        };
+        state.record_auth(1, Some((true, vec![1], ((0,), String::new()))));
+        state.record_flag(2, 5);
+        Ok(Self {
+            library: Library::open(working, live)?,
+            account: String::new(),
+            binary: tempfile::tempfile()?,
+            lease: Lease::isolated()?,
+            session: Mutex::default(),
+            editor: Arc::new(watch::Sender::new(state)),
+            worker_controls: Arc::new(watch::Sender::new(None)),
+            requested: Notify::new(),
+        })
+    }
+
+    pub(crate) fn test_baseline(&self) -> io::Result<()> {
+        let mut guard = self.project()?;
+        guard.session.baseline = Some(guard.admission.clone());
+        Ok(())
+    }
+
+    pub(crate) fn test_receipt(&self) -> bool {
+        self.session.try_lock().unwrap().has_capture()
+    }
+
+    pub(crate) fn test_disconnect(&self) {
+        self.editor.send_replace(EditorState::default());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

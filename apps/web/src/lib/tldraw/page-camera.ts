@@ -53,8 +53,7 @@ export function pageWidthCamera(editor: Editor, paper: { x: number; y: number; w
 
 export interface PageCamera {
     initial: Camera | undefined
-    centered?: boolean | undefined
-    save(value: Camera | { centered: boolean }): Promise<void>
+    save(value: Camera): Promise<void>
     flush?: () => void
 }
 

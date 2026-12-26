@@ -176,11 +176,40 @@ impl NativeChange {
     }
 }
 
+// Postcard writes the enum tag as the old one-byte rules field. Only a
+// checkpoint which actually projects a competing placement needs extra
+// frames. Signed NativeChange records never use this envelope.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum CheckpointRules {
+    Reserved,
+    Original,
+    Moves(Vec<MoveEvidence>),
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+struct MoveEvidence {
+    // An observed erase removes the value. Keep only the link if it
+    // cannot be recovered from the winners already in the projection.
+    #[serde(with = "serde_bytes")]
+    hidden: Vec<u8>,
+    retired: Vec<Move>,
+    // Local slots in the checkpoint dictionary keep this small. A bare
+    // deletion doesn't tell us whether it retired an insertion or a move.
+    // Some([]) means we checked the erasures and saw no plain insertions.
+    plain: Option<Vec<Key>>,
+}
+
+static NO_MOVES: MoveEvidence = MoveEvidence {
+    hidden: Vec::new(),
+    retired: Vec::new(),
+    plain: None,
+};
+
 /// Deterministic native view plus facts that the native writer cannot encode.
 /// Keep it with the verified save coverage. A .rm alone is not a checkpoint.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NativeCheckpoint {
-    rules: u8,
+    rules: CheckpointRules,
     view: Records,
     // Independent conversions are exceptional. Keep each distinct migration
     // branch in this case only. Otherwise combining a partial checkpoint
@@ -228,7 +257,12 @@ impl NativeCheckpoint {
     pub fn normalized_hash(&self) -> [u8; 32] {
         Sha256::new()
             .chain_update(b"weft/native-checkpoint/1")
-            .chain_update(postcard::to_allocvec(self).expect("infallible native data"))
+            // Existing signed archive appends commit to this projection. The
+            // checkpoint signature separately covers the additional frames.
+            .chain_update(
+                postcard::to_allocvec(&(RULES, &self.view, &self.conversions))
+                    .expect("infallible native data"),
+            )
             .finalize()
             .into()
     }
@@ -249,7 +283,7 @@ impl NativeCheckpoint {
         // genuine scene choice should raise a notice in History.
         let mut chosen = None;
         for record in &self.conversions {
-            let Some(source) = Source::read(record, true, true) else {
+            let Some(source) = Source::read(record, true, Some(&NO_MOVES)) else {
                 return true;
             };
             let migration = source.migration;
@@ -265,14 +299,60 @@ impl NativeCheckpoint {
         false
     }
 
-    fn inputs(&self) -> Option<&[Records]> {
-        require(self.rules == RULES)?;
-        Some(if self.conversions.is_empty() {
+    fn inputs(&self) -> Option<impl Iterator<Item = Input<'_>>> {
+        let records = if self.conversions.is_empty() {
             std::slice::from_ref(&self.view)
         } else {
             &self.conversions
-        })
+        };
+        let frames = match &self.rules {
+            CheckpointRules::Reserved => return None,
+            CheckpointRules::Original => {
+                require(records.iter().all(|r| r.evidence.winners.is_empty()))?;
+                None
+            }
+            CheckpointRules::Moves(groups) => {
+                require(groups.len() == records.len())?;
+                Some(groups)
+            }
+        };
+        Some(
+            records
+                .iter()
+                .enumerate()
+                .map(move |(i, r)| (r, true, Some(frames.map_or(&NO_MOVES, |groups| &groups[i])))),
+        )
     }
+
+    // Before move witnesses, an erased placement could lose its original.
+    // Refetch those signed inputs. Other older summaries remain usable.
+    pub(crate) fn needs_move_replay(&self) -> bool {
+        match self.rules {
+            CheckpointRules::Original => self.inputs().is_none_or(|mut rows| {
+                rows.any(|(r, _, _)| without_erased_placements(&r.bytes).is_none())
+            }),
+            CheckpointRules::Moves(_) => native_apply(Some(self), &[]).as_ref() != Some(self),
+            CheckpointRules::Reserved => true,
+        }
+    }
+}
+
+// Check v1 summaries without materializing every pen on notebook open.
+// The last field of an erased item is the deleted length. A live value
+// can coincidentally end in those bytes, so check the links as well.
+fn without_erased_placements(bytes: &[u8]) -> Option<()> {
+    let mut data = bytes.strip_prefix(HEADER)?;
+    while !data.is_empty() {
+        let frame = read_block(&mut data)?;
+        let mut body = frame.payload;
+        if matches!(frame.header[3], 5 | 8 | 15) && body.ends_with(&[0x54, 1, 0, 0, 0]) {
+            let names = authors(bytes)?;
+            let slots = Slots::new(&names, &names)?;
+            slots.key(&mut body, 0x1f)?;
+            require(Links::read(&mut body, &slots)?.deleted != 1)?;
+        }
+    }
+    Some(())
 }
 
 fn resolved((slot, clock): Key, table: &Table) -> Id {
@@ -387,16 +467,22 @@ enum Include {
     None,
 }
 
+// The last component is absent for a signed edit and present for a
+// checkpoint, even when that checkpoint contains no hidden movements.
+type Input<'a> = (&'a Records, bool, Option<&'a MoveEvidence>);
+
 struct Source<'a> {
     records: &'a Records,
     names: Table,
     migration: Migration,
     initial: bool,
     checkpoint: bool,
+    moves: &'a MoveEvidence,
 }
 
 impl<'a> Source<'a> {
-    fn read(records: &'a Records, initial: bool, checkpoint: bool) -> Option<Self> {
+    fn read(records: &'a Records, initial: bool, frames: Option<&'a MoveEvidence>) -> Option<Self> {
+        let checkpoint = frames.is_some();
         let names = authors(&records.bytes)?;
         let mut data = records.bytes.strip_prefix(HEADER)?;
         let mut migration = None;
@@ -427,6 +513,7 @@ impl<'a> Source<'a> {
             migration: migration.unwrap_or_default(),
             initial,
             checkpoint,
+            moves: frames.unwrap_or(&NO_MOVES),
         })
     }
 }
@@ -467,6 +554,35 @@ fn combined_table(sources: &[Source]) -> Option<Dictionary> {
         by_uuid,
         pinned,
     })
+}
+
+impl Item<'_> {
+    // Only the metadata stamps of known legacy pens and photos may
+    // lack authors. Reserve those holes and preserve all bound references
+    // on the affected records. A real item ID or link must always resolve.
+    fn pin_stamp(&self, slot: Slot, table: &Table, pins: &mut Table) -> Option<()> {
+        require(!table.contains_key(&slot))?;
+        pins.insert(slot, SYSTEM);
+        let origin = match self.value {
+            Value::Line(_, _, id) => id,
+            Value::Image(p) => p.origin(),
+            _ => return None,
+        };
+        for (s, _) in [
+            self.links.id,
+            self.parent,
+            self.links.left,
+            self.links.right,
+        ]
+        .into_iter()
+        .chain(origin)
+        {
+            if s != 0 {
+                pins.insert(s, *table.get(&s)?);
+            }
+        }
+        Some(())
+    }
 }
 
 impl<'a> Page<'a> {
@@ -693,27 +809,9 @@ impl<'a> Page<'a> {
                 Opaque::Migration(_, _, rest) if !matches!(rest, [0x21, _] | [0x21, _, 0x31, 0..=1])))
     }
 
-    // Only the metadata stamps of known legacy pens and photos may
-    // lack authors. Reserve those holes and preserve all bound references
-    // on the affected records. A real item ID or link must always resolve.
     fn pin_stamps(&self, table: &Table, pins: &mut Table) -> Option<()> {
         for (&key, &slot) in &self.unbound {
-            require(!table.contains_key(&slot))?;
-            pins.insert(slot, SYSTEM);
-            let item = self.items.get(&key)?;
-            let origin = match item.value {
-                Value::Line(_, _, id) => id,
-                Value::Image(p) => p.origin(),
-                _ => return None,
-            };
-            for (s, _) in [key, item.parent, item.links.left, item.links.right]
-                .into_iter()
-                .chain(origin)
-            {
-                if s != 0 {
-                    pins.insert(s, *table.get(&s)?);
-                }
-            }
+            self.items.get(&key)?.pin_stamp(slot, table, pins)?;
         }
         Some(())
     }
@@ -850,8 +948,9 @@ pub(crate) fn pending_successor(old: &[u8], new: &[u8]) -> bool {
     continued(old, new).is_some()
 }
 
-// Only a checked pending chain may request this view. Check both physical
-// order and the canonical re-emission. The raw file stays authoritative.
+// Check physical order and canonical re-emission. Only a checked pending
+// chain may select this view in signed history. A new document may instead
+// use it to verify the source before assigning an independent group ID.
 pub(crate) fn recovered_pen(raw: &[u8]) -> Option<NativeCheckpoint> {
     let edit = observe(None, raw, |page| {
         page.occupied_layers().next().is_some()
@@ -860,6 +959,87 @@ pub(crate) fn recovered_pen(raw: &[u8]) -> Option<NativeCheckpoint> {
                 .is_some()
     })?;
     apply(None, std::iter::once(&edit), RangeUse::Recovered)
+}
+
+// A new page must stand on its own. Framing and parsing its tree alone
+// cannot tell us whether the first signed save can actually be replayed.
+// Return no replacement for an ordinary page, keeping the original bytes.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn prepare_ink_import(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    // Match the first-read paths in log/delta.rs. A complete text
+    // column may still be readable as an original. After a native
+    // capture, only an exact split-column observation can use that path.
+    let readable = match native_changes(None, raw) {
+        Some(edit) => {
+            native_apply(None, std::slice::from_ref(&edit)).is_some()
+                || edit.split_original().is_some() && retained_page(raw)
+        }
+        None => retained_page(raw),
+    };
+    if readable {
+        return Ok(None);
+    }
+    import_moved_group(raw)
+        .map(Some)
+        .ok_or_else(|| "This page needs an earlier edit or an updated reader".into())
+}
+
+// Only on fresh import, never for a signed predecessor or a merged page.
+// A moved pen's singleton erasure can also name an independent group.
+// Keep the pen's complete history. Give only the group a new identity.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn import_moved_group(raw: &[u8]) -> Option<Vec<u8>> {
+    let checked = recovered_pen(raw)?;
+    let names = authors(raw)?;
+    let slots = Slots::new(&names, &names)?;
+    let mut page = Page::read(raw, &slots)?;
+    let old = page.occupied_layers().next()?;
+    let mut last = checked
+        .max_clock()
+        .max(page.max_clock(&slots))
+        .max(page.text.as_ref().map_or(0, Text::last_utf16_clock));
+    let clock = crate::codec::reserve_clock(&mut last, 1)?;
+    let new = (old.0, clock);
+    // This group has only erased pen children. Reject extra parent
+    // references and any rewrite that would alter unrelated frames.
+    require(
+        page.trees.get(&old)?.node == END
+            && !page.trees.values().any(|t| t.parent == old)
+            && !page
+                .info
+                .as_ref()
+                .is_some_and(|n| n.target(0x1c) == Some(old))
+            && page.write(&names, &names, raw.len())? == raw,
+    )?;
+    let tree = page.trees.shift_remove(&old)?;
+    let layer = page.layers.shift_remove(&old)?;
+    require(page.trees.insert(new, tree).is_none() && page.layers.insert(new, layer).is_none())?;
+    for row in &mut page.order {
+        match row {
+            Record::Tree(id) | Record::Layer(id) if *id == old => *id = new,
+            _ => (),
+        }
+    }
+    // Auxiliary scene-tree records refer to the group by node ID.
+    for t in page.trees.values_mut() {
+        if t.node == old {
+            t.node = new;
+        }
+    }
+    for item in page.items.values_mut() {
+        if item.value == Value::Group(old) {
+            item.value = Value::Group(new);
+        }
+        if item.parent == old {
+            item.parent = new;
+        }
+    }
+    let out = page.write(&names, &names, raw.len())?;
+    let edit = native_changes(None, &out)?;
+    native_apply(None, std::slice::from_ref(&edit))?;
+    identity_apply(&[edit])?;
+    Some(out)
 }
 
 pub(crate) fn held_replacement(raw: &[u8]) -> bool {
@@ -1033,29 +1213,23 @@ fn apply<'a>(
     usage: RangeUse,
 ) -> Option<NativeCheckpoint> {
     let old = if let Some(cp) = base {
-        cp.inputs()?
+        Some(cp.inputs()?)
     } else {
-        &[]
+        None
     };
     require(changes.clone().all(|c| c.rules == RULES))?;
     combine(
-        old.iter().map(|r| (r, true, true)).chain(
+        old.into_iter().flatten().chain(
             changes
                 .filter(|c| !c.is_empty())
-                .map(|c| (&c.records, c.initial, false)),
+                .map(|c| (&c.records, c.initial, None)),
         ),
         usage,
     )
 }
 
 pub fn native_merge(a: &NativeCheckpoint, b: &NativeCheckpoint) -> Option<NativeCheckpoint> {
-    combine(
-        a.inputs()?
-            .iter()
-            .chain(b.inputs()?)
-            .map(|r| (r, true, true)),
-        RangeUse::Display,
-    )
+    combine(a.inputs()?.chain(b.inputs()?), RangeUse::Display)
 }
 
 /// Hash only facts recoverable from a native page. Use the checkpoint method
@@ -1065,7 +1239,7 @@ pub fn native_hash(page: &[u8]) -> Option<[u8; 32]> {
 }
 
 fn combine<'a>(
-    inputs: impl Iterator<Item = (&'a Records, bool, bool)>,
+    inputs: impl Iterator<Item = Input<'a>>,
     usage: RangeUse,
 ) -> Option<NativeCheckpoint> {
     let mut groups = BTreeMap::<Conversion, Vec<Source>>::new();
@@ -1076,7 +1250,17 @@ fn combine<'a>(
             continue;
         }
         require(seen.len() <= MAX_RECORDS)?;
-        budget = budget.checked_sub(records.bytes.len())?;
+        budget = budget
+            .checked_sub(records.bytes.len())?
+            .checked_sub(checkpoint.map_or(0, |m| m.hidden.len()))?;
+        if let Some(m) = checkpoint {
+            require(m.retired.len() <= MAX_RECORDS && m.hidden.len() <= MAX_BYTES)?;
+            budget = budget.checked_sub(m.retired.len() * size_of::<Move>())?;
+            if let Some(keys) = &m.plain {
+                require(keys.len() <= MAX_RECORDS)?;
+                budget = budget.checked_sub(keys.len() * size_of::<Key>())?;
+            }
+        }
         let source = Source::read(records, initial, checkpoint)?;
         groups
             .entry(source.migration.conversion())
@@ -1084,21 +1268,32 @@ fn combine<'a>(
             .push(source);
     }
     let mut conversions = Vec::new();
+    let mut frames = Vec::new();
     for sources in groups.into_values() {
         require(sources.iter().any(|s| s.initial))?;
-        conversions.push(materialize::join(&sources, usage)?);
+        let (page, hidden) = materialize::join(&sources, usage)?;
+        conversions.push(page);
+        frames.push(hidden);
     }
     let view = if conversions.len() == 1 {
         conversions.pop()?
     } else {
         let sources = conversions
             .iter()
-            .map(|r| Source::read(r, true, true))
+            .zip(&frames)
+            .map(|(r, hidden)| Source::read(r, true, Some(hidden)))
             .collect::<Option<Vec<_>>>()?;
-        materialize::join(&sources, usage)?
+        materialize::join(&sources, usage)?.0
     };
     Some(NativeCheckpoint {
-        rules: RULES,
+        rules: if frames.iter().any(|m| m.plain.is_some())
+            || !view.evidence.winners.is_empty()
+            || conversions.iter().any(|r| !r.evidence.winners.is_empty())
+        {
+            CheckpointRules::Moves(frames)
+        } else {
+            CheckpointRules::Original
+        },
         view,
         conversions,
     })
@@ -1192,3 +1387,118 @@ pub(in crate::ink) fn needs_native_pair(base: &[u8], incoming: &[u8], live: &[u8
 
 #[cfg(test)]
 mod reference;
+
+// The tablet can pack a run of erased pens into a single row. A merge
+// still has the individual boundaries from the installed copy. Verify
+// those ranges without expanding a possibly very long deletion.
+impl NativeCheckpoint {
+    pub(super) fn packed_erases_match(&self, stock: &Self) -> Option<()> {
+        require(self.conversions.is_empty() && stock.conversions.is_empty())?;
+        // An erased pen no longer carries its value on disk. Retain the
+        // original insertion evidence only for IDs in matching erasures.
+        let mut plain = BTreeSet::new();
+        let mut moves = BTreeSet::new();
+        let mut check_links = |prior: &[Move], observed: &[Move]| -> Option<()> {
+            let mut remaining: BTreeSet<_> = prior.iter().copied().collect();
+            for pair in observed {
+                require(remaining.remove(pair))?;
+            }
+            for (origin, target) in remaining {
+                moves.extend([origin, target]);
+            }
+            Some(())
+        };
+        if self.rules != stock.rules {
+            let (CheckpointRules::Moves(a), CheckpointRules::Moves(b)) =
+                (&self.rules, &stock.rules)
+            else {
+                return None;
+            };
+            let ([a], [b]) = (a.as_slice(), b.as_slice()) else {
+                return None;
+            };
+            require(a.hidden == b.hidden)?;
+            check_links(&a.retired, &b.retired)?;
+            plain.extend(a.plain.as_ref()?.iter().copied());
+            for key in b.plain.as_ref()? {
+                require(plain.remove(key))?;
+            }
+        }
+        let mut evidence = self.view.evidence.clone();
+        // Moving a pen and then erasing it leaves two empty rows on
+        // disk. Keep the witnessed move only if both rows are erased.
+        check_links(&evidence.winners, &stock.view.evidence.winners)?;
+        evidence.winners.clone_from(&stock.view.evidence.winners);
+        let mut implicit: BTreeSet<_> =
+            std::mem::take(&mut evidence.implicit).into_iter().collect();
+        for id in &stock.view.evidence.implicit {
+            require(implicit.remove(id))?;
+        }
+        evidence.implicit.clone_from(&stock.view.evidence.implicit);
+        require(evidence == stock.view.evidence)?;
+        let names = authors(self.page())?;
+        require(names == authors(stock.page())?)?;
+        let slots = Slots::new(&names, &names)?;
+        let earlier = Page::read(self.page(), &slots)?;
+        let later = Page::read(stock.page(), &slots)?;
+        require(
+            earlier.extensions.is_empty()
+                && later.extensions.is_empty()
+                && earlier.format == later.format,
+        )?;
+        let erased = |i: &Item| {
+            matches!(i.header[3], 5 | 8) && i.value == Value::Empty && i.links.deleted != 0
+        };
+        // Repacking pens can reorder existing group tombstones. A group
+        // tombstone must still match in full, including its exact range.
+        // PageInfo load statistics can change on opening. Its header,
+        // fields and any extension bytes must still agree (format above).
+        let stable = |p: &Page, row: &Record| match row {
+            Record::Raw(bytes) if bytes[7] == 10 => false,
+            Record::Item(key) if p.items.get(key).is_some_and(erased) => false,
+            _ => true,
+        };
+        let a = scene::rows(self.page())
+            .zip(&earlier.order)
+            .filter(|(_, r)| stable(&earlier, r))
+            .map(|(b, _)| b);
+        let b = scene::rows(stock.page())
+            .zip(&later.order)
+            .filter(|(_, r)| stable(&later, r))
+            .map(|(b, _)| b);
+        require(a.eq(b))?;
+        let mut parts: HashMap<_, _> = earlier
+            .items
+            .values()
+            .filter(|i| erased(i))
+            .map(|i| (i.links.id, i))
+            .collect();
+        for run in later.items.values().filter(|i| erased(i)) {
+            let mut key = run.links.id;
+            let mut left = run.links.left;
+            while key.1 < run.end() {
+                let part = parts.remove(&key)?;
+                require(
+                    (run.header[3] == 5 || part.links.deleted == run.links.deleted)
+                        && part.parent == run.parent
+                        && part.header == run.header
+                        && part.links.left == left
+                        && part.links.right == run.links.right
+                        && part.end() <= run.end(),
+                )?;
+                if run.header[3] == 5 {
+                    if part.links.deleted == 1 {
+                        plain.remove(&key);
+                        moves.remove(&resolved(key, &names));
+                    }
+                    if run.links.deleted > 1 {
+                        implicit.remove(&resolved(key, &names));
+                    }
+                }
+                key.1 = part.end();
+                left = (key.0, key.1 - 1);
+            }
+        }
+        require(parts.is_empty() && implicit.is_empty() && plain.is_empty() && moves.is_empty())
+    }
+}

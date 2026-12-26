@@ -48,7 +48,8 @@ class SnapshotStream {
         this.reads.push(name)
         return this.versions.get(version)!.get(name)
     }
-    async sync(signal?: AbortSignal) { signal?.throwIfAborted() }
+    exchanges = 0
+    async sync(signal?: AbortSignal) { signal?.throwIfAborted(); this.exchanges++ }
     async local() {}
     async commit(updates: Map<string, Uint8Array | null>, options?: { guard?: Guard }) {
         if (options?.guard && options.guard.expected.find(s => s.stream === this.scope)?.tag !== this.tag)
@@ -231,6 +232,9 @@ test('legacy PDFs compare sparse annotations without loading the background reso
     const remapped = new SnapshotStream(key(), new Map(source).set('content',
         encode({ fileType: 'pdf', pages: [page, second], redirectionPageMap: [1, 0] })))
     expect((await changes(before.freeze(), remapped.freeze(), branch.freeze()))[0]!.differentPaper).toBeTrue()
+    const rotated = new SnapshotStream(key(), new Map(source).set('content',
+        encode({ fileType: 'pdf', pages: [page, second], orientation: 'landscape' })))
+    expect((await changes(before.freeze(), rotated.freeze(), branch.freeze()))[0]!.differentPaper).toBeTrue()
     const epub = new SnapshotStream(key(), new Map(source).set('epub', text('new source')))
     expect((await changes(before.freeze(), epub.freeze(), branch.freeze()))[0]!.differentPaper).toBeTrue()
 })
@@ -453,4 +457,82 @@ test('a revoked link cannot block the private branch when verification is tempor
     adapter.receive = async shared => { expect(shared.scope).toBe(edit.stream) }
     await branches.retryEdits()
     expect((await branches.list())[0]?.retained).toBeUndefined()
+})
+
+test('creating a new audience uses the guarded publication receipts without resyncing empty streams', async () => {
+    for (const permission of ['view', 'edit'] as const) {
+        const { branches, main, catalogue, current, streams } = fixture()
+        const share = await branches.share(permission, main.version())
+        expect(main.exchanges).toBe(1)
+        expect(catalogue.exchanges).toBe(1)
+        expect(streams.get(share.stream)!.exchanges).toBe(0)
+        if (permission === 'edit') expect(current().exchanges).toBe(0)
+    }
+})
+
+test('a switch during share preparation does not publish the newly selected book', async () => {
+    const { branches, main, adapter, grants } = fixture()
+    const { id } = await branches.create('Private draft')
+    await branches.switch()
+    main.sync = async () => { await branches.switch(id, true) }
+    await expect(branches.share('view')).rejects.toMatchObject({ status: 412 })
+    expect(adapter.current.scope).toBe(id)
+    expect(grants.size).toBe(0)
+})
+
+test('auto-creating an edit branch cannot take the editor back from a newer selection', async () => {
+    const { branches, main, grants } = fixture()
+    const { id } = await branches.create('Other draft')
+    await branches.switch()
+    main.sync = async () => { await branches.switch(id, true) }
+    await expect(branches.share('edit')).rejects.toMatchObject({ status: 412 })
+    expect(branches.current).toBe(id)
+    expect(grants.size).toBe(0)
+    expect(await branches.list()).toHaveLength(1)
+})
+
+test('a switch or revoke during the directory read-back prevents disclosure', async () => {
+    for (const action of ['switch', 'revoke']) {
+        const { branches, catalogue, adapter } = fixture()
+        await branches.create('Private')
+        const commit = catalogue.commit.bind(catalogue)
+        catalogue.commit = async (...args) => {
+            const saved = await commit(...args)
+            catalogue.commit = commit
+            if (action === 'switch') await branches.switch(undefined, true)
+            else await new Branches(adapter).revoke('view')
+            return saved
+        }
+        await expect(branches.share('view')).rejects.toMatchObject({ status: 412 })
+        if (action === 'switch') expect(branches.current).toBeUndefined()
+        else await expect(branches.link('view')).rejects.toMatchObject({ status: 412 })
+    }
+})
+
+test('showing an existing link stays bound to the active stream while listing grants', async () => {
+    const { branches, adapter } = fixture()
+    await branches.create('A')
+    await branches.share('view')
+    const request = adapter.main.request.bind(adapter.main)
+    adapter.main.request = async (path, init) => {
+        const response = await request(path, init)
+        await branches.switch(undefined, true)
+        return response
+    }
+    await expect(branches.link('view')).rejects.toMatchObject({ status: 412 })
+})
+
+test('creating a link from an outdated branch picker cannot publish a renamed selection', async () => {
+    for (const access of ['edit', 'view'] as const) {
+        const { branches, adapter, grants } = fixture()
+        const { id } = await branches.create('Review')
+        const displayed = await branches.directory()
+        await new Branches(adapter).rename(id, 'Other plans')
+        await expect(branches.share(access, undefined, undefined, displayed.revision)).rejects.toMatchObject({ status: 412 })
+        expect(grants.size).toBe(0)
+        await branches.switch()
+        await expect(branches.share(access, undefined, undefined, displayed.revision)).rejects.toMatchObject({ status: 412 })
+        expect(branches.current).toBeUndefined()
+        expect(grants.size).toBe(0)
+    }
 })

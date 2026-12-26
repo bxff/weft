@@ -18,7 +18,12 @@ if [ "$1" = -G ]; then
     if [ "$2" = usb ]; then echo 'hostname 10.11.99.1'; else echo 'hostname 192.0.2.11'; fi
     exit
 fi
-for arg do remote=$arg; done
+while [ "$#" -gt 1 ] && [ "$1" != /home/root/.local/bin/weft-tablet ]; do shift; done
+if [ "$1" = /home/root/.local/bin/weft-tablet ]; then
+    echo "$2 $3" >> "$TABLET/leases"
+    exit
+fi
+remote=$1
 case "$remote" in
     true) exit ;;
     'set -eu'*) ;;
@@ -124,4 +129,24 @@ fn unknown_files_links_and_private_services_are_preserved() {
     command(root, &["uninstall"], false);
     assert_eq!(fs::read_to_string(&unit).unwrap(), "private");
     assert_eq!(fs::read_to_string(&helper).unwrap(), GOOD);
+}
+
+#[test]
+fn only_an_explicit_hold_acquires_a_bounded_lease() {
+    let tablet = fixture();
+    let root = tablet.path();
+    let leases = root.join("leases");
+    let id = "weft-tablet-123456789012345678901234";
+    command(root, &["wake", "--ssh-only"], true);
+    for duration in ["0s", "999ms", "25h"] {
+        command(root, &["keep-awake", duration], false);
+    }
+    command(root, &["allow-suspend", "unrelated"], false);
+    assert!(!leases.exists());
+    command(root, &["keep-awake", "90s"], true);
+    command(root, &["allow-suspend", id], true);
+    assert_eq!(
+        fs::read_to_string(leases).unwrap(),
+        format!("hold-awake 90000000000ns\nrelease-kernel-awake {id}\n")
+    );
 }

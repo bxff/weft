@@ -29,6 +29,7 @@ enum StockState {
     Clear,
     #[cfg(any(test, target_os = "linux"))]
     Waiting,
+    #[cfg(any(test, target_os = "linux"))]
     Unresolved,
 }
 
@@ -1763,7 +1764,7 @@ impl Directory {
             return Ok(Some(open));
         }
 
-        let installed = self.folder(entry, state, &|| true, true, None)?;
+        let installed = self.folder(entry, state, &|| true, true, None, None)?;
         if installed {
             self.opened.remove(doc);
         }

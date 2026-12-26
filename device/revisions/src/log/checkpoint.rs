@@ -62,6 +62,11 @@ impl Log {
         };
         let mut history = BTreeMap::new();
         let evidence = &self.photo_markers().evidence;
+        let page_backups = self
+            .backup_pages()
+            .into_values()
+            .map(|p| format!("{p}/ink"))
+            .collect::<BTreeSet<_>>();
         let paper = self.paper_scope(None)?;
         for (name, path) in &self.paths {
             let mut rank = path.last_key_value().map(|(r, _)| r);
@@ -81,6 +86,8 @@ impl Log {
             // unknown values. Preserve each assignment as evidence.
             let reduce = !name.starts_with("native/")
                 && !evidence.contains(name)
+                && (page_backups.is_empty() || self.base(name).is_some() && path.is_empty()
+                    || name != "document" && !page_backups.contains(name))
                 && paper.for_key(name).is_none()
                 && !matches!(name.as_str(), "content" | "metadata" | "pdf" | "epub")
                 // Imported points identify individual writes and reverts.
@@ -111,7 +118,18 @@ impl Log {
                 if self.base(name).is_some() {
                     return Err(HISTORY);
                 }
-                history.insert(name.clone(), path.clone());
+                let mut retained = path.clone();
+                // A summary can be opened without a fetcher for the older
+                // external object. Carry its verified original in the
+                // existing inline form. The signed Save is never changed.
+                for row in retained.values_mut() {
+                    if let Change::Opaque(_, file @ delta::File::External(_)) = &mut row.data {
+                        if let Some(raw) = file.retained(self) {
+                            *file = delta::File::Inline(raw.to_vec());
+                        }
+                    }
+                }
+                history.insert(name.clone(), retained);
             }
         }
         let snapshot = Snapshot {
@@ -182,6 +200,11 @@ impl Log {
         )?;
         let snapshot: Snapshot = wire::decode(&signed.data)?;
         if snapshot.rules != RULES
+            || snapshot
+                .prefix
+                .values
+                .values()
+                .any(|v| matches!(v, Cached::Page(page) if page.needs_move_replay()))
             || snapshot.history.values().any(|path| {
                 path.values()
                     .any(|v| matches!(v.data, Change::ArchiveAppend(..)))

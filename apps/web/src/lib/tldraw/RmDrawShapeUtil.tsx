@@ -45,8 +45,11 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
     }
 
     override isPaintedOnCanvas(shape: TLDrawShape) {
+        // Mounting thousands of hidden SVG wrappers blocks the first text edit.
+        // The SDK already tracks viewport changes, selection and active edits.
         return !!shape.meta.rmPointData &&
-            (paperProPaint(this.editor).get() === 'batch' || paperProOpeningReservation(this.editor).get())
+            (paperProPaint(this.editor).get() === 'batch' || paperProOpeningReservation(this.editor).get() ||
+                (this.editor.getCurrentPageShapeIds().size >= 1024 && this.editor.getCulledShapes().has(shape.id)))
     }
 
     override component(shape: TLDrawShape) {
@@ -65,7 +68,11 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
     private tabletInk(shape: TLDrawShape, render: boolean): TabletInk | undefined {
         if (!shape.meta.rmPointData) return
         const cached = this.paintCache.get(shape.props)
-        if (cached && cached.meta === shape.meta) {
+        // Reflow moves anchored ink without changing its local bounds or paint.
+        if (cached && (cached.meta === shape.meta || (
+            cached.meta.rmPointData === shape.meta.rmPointData && cached.meta.rmBrush === shape.meta.rmBrush &&
+            cached.meta.rmColor === shape.meta.rmColor && cached.meta.rmArgb === shape.meta.rmArgb
+        ))) {
             if (render && cached.ink && !cached.ink.element) {
                 cached.ink = this.prepareInk(shape, true, cached.ink.bounds)
             }

@@ -6,9 +6,12 @@
     import { shareUrl } from './link'
     import BranchReview from './BranchReview.svelte'
 
-    let { current, displayed, disabled, local, version, relay, perform, changed, templates }: {
+    let { current, displayed, pages, index, paper, disabled, local, version, relay, perform, changed, templates }: {
         current: BranchSummary | undefined
         displayed: string
+        pages: string[]
+        index: number
+        paper: 'pdf' | 'epub' | undefined
         disabled: boolean
         local: boolean
         version: string | undefined
@@ -33,10 +36,14 @@
     let directoryRevision = ''
     let loaded = $state(false)
     let mainPreviewAt = $state<number>()
+    let mainPreviewPage = $state<number>()
+    let pageOnly = $state(false)
+    const multiple = $derived(pages.length > 1)
     const archived = $derived(rows.filter(row => row.state !== 'active'))
     const active = $derived(rows.find(row => row.id === current?.id))
     const available = $derived(rows.filter(row => row.state === 'active'))
     const previewAt = $derived(current ? active?.previewAt : mainPreviewAt)
+    const previewPage = $derived(current ? active?.previewPage : mainPreviewPage)
     let selected = $state.raw<BranchSummary>()
     let screen = $state<Screen>('list')
     let working = $state(false)
@@ -56,6 +63,7 @@
 
     function show(next: Screen, row?: BranchSummary) {
         screen = next
+        pageOnly = false
         selected = row
         name = row?.name ?? ''
         error = ''
@@ -73,7 +81,7 @@
         stale = status === 412
         if (status === 426) return syncUpdate
         const sharing = (cause as { sharing?: string })?.sharing
-        if (sharing === 'source') return 'Sharing requires a notebook or a PDF with all original pages visible. Hidden layers, attachments, scripts and EPUB files aren’t supported.'
+        if (sharing === 'source') return 'Check that all original pages are visible. Weft can’t share a PDF with layers, attachments or scripts.'
         if (sharing === 'ink') return 'A page contains hidden layers or ink this link can’t share. Check layer visibility or choose another version.'
         if (sharing === 'recovered') return 'A restored page has shapes that can’t be included safely in a preview. Choose another version to share.'
         if ((cause instanceof Error ? cause.message : cause) === 'Branch predates a restored page')
@@ -112,6 +120,7 @@
                     rows = directory.rows
                     directoryRevision = directory.revision
                     mainPreviewAt = directory.mainPreviewAt
+                    mainPreviewPage = directory.mainPreviewPage
                     loaded = true
                 }
             })
@@ -163,9 +172,14 @@
     function disclose(access: Role, create: boolean) {
         revoking = link = undefined
         copied = false
+        const focus = { id: pages[index]!, number: index + 1, total: pages.length, only: access === 'view' && pageOnly }
         void execute(async branches => {
-            const invitation = create ? await branches.share(access, displayed) : await branches.link(access, directoryRevision)
-            link = { access, url: shareUrl(invitation, relay) }
+            const invitation = create ? await branches.share(access, displayed, focus, directoryRevision)
+                : await branches.link(access, directoryRevision)
+            // A single-sheet preview already opens on its only sheet. Its
+            // original position belongs to the owner, never to the link.
+            const startPage = invitation.focus?.only || invitation.focus?.total === 1 ? undefined : invitation.focus?.id
+            link = { access, url: shareUrl({ ...invitation, startPage }, relay) }
             await tick()
             linkField?.select()
         })
@@ -266,7 +280,7 @@
                 <GitBranch size={15} aria-hidden="true" /> Main
             {/if}
         </div>
-        <p>Anyone with the link can open every page. No account or password required.</p>
+        <p>No account or password required.</p>
         {#if active?.retained}
             <p class="mt-3" role="alert">A revoked link has edits that couldn’t be verified or synced.
                 They’re saved separately and won’t be merged. Retry with the original pages and backgrounds.</p>
@@ -280,16 +294,27 @@
                 <h4>{#if access === 'view'}<Eye size={16} /> View only{:else}<Pencil size={15} /> Can edit{/if}</h4>
                 {#if access === 'view'}
                     {#if previewAt !== undefined}
-                        <p>Preview created <time datetime={new Date(previewAt).toISOString()}>{new Date(previewAt).toLocaleString()}</time>.
-                            Later edits stay private. Revoke this link to share another version.</p>
+                        <p>{previewPage ? 'Page ' + previewPage + ' only' : 'All pages'} · Preview created
+                            <time datetime={new Date(previewAt).toISOString()}>{new Date(previewAt).toLocaleString()}</time>.
+                            Revoke this link to share a different preview.</p>
                     {:else if enabled}
                         <p>This older link includes future edits. Revoke it to share a fixed preview.</p>
                     {:else}
-                        <p>Share a preview of this version. Later edits stay private.</p>
+                        {#if multiple}
+                            <fieldset class="scope" disabled={working || local}>
+                                <legend class="sr-only">Pages in the preview</legend>
+                                <label><input type="radio" bind:group={pageOnly} value={false} /> All pages</label>
+                                <label><input type="radio" bind:group={pageOnly} value={true} /> This page only</label>
+                            </fieldset>
+                            <p>{pageOnly ? 'Page ' + (index + 1) + ' only.' : 'Opens on page ' + (index + 1) + '.'}
+                                Later edits stay private.</p>
+                        {:else}
+                            <p>Share a preview of this version. Later edits stay private.</p>
+                        {/if}
                     {/if}
                 {:else}
-                    <p>{active ? 'Editors can change this branch and see future edits.' : 'Weft creates a separate branch for edits.'}
-                        Review changes before merging them into Main.</p>
+                    <p>{active ? 'Editors can change every page in this branch.' : 'Weft creates a branch with all pages.'}
+                        You choose what to merge into Main.</p>
                 {/if}
                 {#if revoking === 'edit' && access === 'edit'}
                     <p class="mt-2" role="alert">Editors who are offline won’t be able to send their unsynced edits after you revoke this link.</p>
@@ -326,11 +351,14 @@
                 {/if}
             </section>
         {/each}
-        <p class="fine">People can save original PDFs and photos, including embedded information.
-            Page names, private history and other notebooks stay private.</p>
+        {#if paper}
+            <p class="fine">A one-page preview uses a picture of the page. Sharing all pages includes the PDF.
+                {#if paper === 'epub'}The original EPUB stays private.{/if}</p>
+        {/if}
         <details class="fine">
             <summary>More about public links</summary>
-            <p>Templates appear as images or blank paper if unavailable. Editors can draw and erase on existing pages,
+            <p>Guests can save shared photos and their metadata. They can’t see page names or your private history.</p>
+            <p class="mt-2">Templates appear as images or blank paper if unavailable. Editors can draw and erase on existing pages,
                 using up to 64 MiB of your storage. Open their branch to sync edits.</p>
             <p class="mt-2">Revoking a link stops future access. People can keep copies they already received.</p>
         </details>
@@ -428,6 +456,9 @@
     h3 { overflow-wrap: anywhere; }
     h4 { color: var(--gray-f); font-weight: 600; margin-bottom: 0.25rem; }
     .source { color: var(--gray-f); margin-bottom: 0.6rem; }
+    .scope { display: flex; flex-wrap: wrap; gap: 0 1.25rem; margin: 0.1rem 0 0.35rem; }
+    .scope label { display: inline-flex; align-items: center; gap: 0.4rem; min-height: 2rem; color: var(--gray-f); cursor: pointer; }
+    .scope input { width: 1rem; height: 1rem; margin: 0; cursor: pointer; accent-color: var(--blue); }
     .source label { white-space: nowrap; }
     .source select { flex: 1; min-width: 0; margin: 0; background: var(--wf-editor-background); }
     section, details { margin-top: 1rem; padding-block: 1rem 0.2rem; border-top: 1px solid var(--gray-3); }

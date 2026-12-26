@@ -1,5 +1,5 @@
 import { beforeAll, expect, test } from 'bun:test'
-import { MemoryStorage } from '../../packages/sync-engine/src/storage'
+import { MemoryStorage, sameBytes } from '../../packages/sync-engine/src/storage'
 import init, { Vault, Kind } from '../target/revisions/weft_revisions.js'
 import { LocalLog, type Allocation, type Clock, type Save, type Wrapper } from './browser'
 import { readOldJournal } from './browser-import'
@@ -127,6 +127,24 @@ test('an aborted save cannot consume a number or a native clock, leave an object
     expect(retry.native[page]).toBe(16)
 })
 
+test('a confirmed listing is cached only on the clean local epoch prepared for it', async () => {
+    const db = new MemoryStorage(), log = new LocalLog(db, stream, undefined, wrap)
+    const first = (await log.receive([packet(1)]))!
+    const listing = { epoch: first, active: () => true }
+    const second = packet(2)
+    expect(await log.receive([second], undefined, { listing: { ...listing, active: () => false } })).toBeUndefined()
+    expect(await log.saved()).toEqual([packet(1)])
+    const installed = await log.receive([second], undefined, { listing })
+    if (!installed) throw Error('Listing was not cached')
+    expect(await db.get('v3/' + stream + '/changed')).toEqual(installed)
+    expect(installed).not.toEqual(first)
+    const { save } = await log.append(commit)
+    const stale = { epoch: installed, active: () => true }
+    expect(await log.receive([packet(3)], undefined, { listing: stale })).toBeUndefined()
+    expect(await log.pending()).toEqual([save])
+    expect((await log.saved()).map(row => row.commitment)).not.toContain(id(3))
+})
+
 test('only user edits advance the browser date, and a corrupt marker cannot substitute a pending save', async () => {
     const db = new MemoryStorage(), log = new LocalLog(db, stream, undefined, wrap)
     const date = 'v3/' + stream + '/modified'
@@ -209,6 +227,24 @@ test('rotation can reseal an outstanding retired writer exactly once without adv
     expect(following.save.writer).toBe(replacement.save.writer)
     expect(following.save.seq).toBe(2)
     expect(following.native[page]).toBe(16)
+})
+
+test('a PDF from a checkpoint keeps all verified chunks together across racing downloads', async () => {
+    const db = new MemoryStorage(), log = new LocalLog(db, stream, undefined, wrap)
+    const chunks = [id(1), id(2), id(3)]
+    const first = Uint8Array.of(1), second = Uint8Array.of(2), third = Uint8Array.of(3)
+    await log.cache(id(1), first)
+    await expect(log.cacheObjects(new Map([[id(2), second]]), chunks)).rejects.toThrow('Missing local object')
+    expect(await log.object(id(2))).toBeNull()
+    await expect(log.cacheObjects(new Map([[id(2), second], [id(3), third], [id(1), third]]), chunks))
+        .rejects.toThrow('Conflicting local object')
+    expect(await log.object(id(2))).toBeNull()
+    expect(await log.object(id(3))).toBeNull()
+    await log.cacheObjects(new Map([[id(2), second], [id(3), third]]), chunks)
+    const epoch = await db.get('v3/' + stream + '/changed')
+    await log.cacheObjects(new Map([[id(2), second], [id(3), third]]), chunks)
+    expect(await db.get('v3/' + stream + '/changed')).toEqual(epoch)
+    expect(await Promise.all(chunks.map(key => log.object(key)))).toEqual([first, second, third])
 })
 
 test('temporary checkpoint downloads are immutable and evictable until a manifest claims them', async () => {
@@ -511,4 +547,21 @@ test('old corrupt or missing pointers never turn unsent work into a successful e
     await expect(read()).rejects.toThrow('Incomplete')
     await db.set(url + '/cursor', encode({ count: Number.MAX_SAFE_INTEGER, last: id(8) }))
     await expect(read()).rejects.toThrow('Incomplete')
+})
+
+test('byte comparison checks only the requested views, including the first and last bytes', () => {
+    const bytes = Uint8Array.of(8, 1, 2, 3, 1, 2, 3, 9)
+    const a = bytes.subarray(1, 4), b = bytes.subarray(4, 7)
+    expect(sameBytes(a, b)).toBe(true)
+    expect(sameBytes(a, a)).toBe(true)
+    expect(sameBytes(a, bytes.subarray(1, 3))).toBe(false)
+    expect(sameBytes(null, null)).toBe(true)
+    expect(sameBytes(null, a)).toBe(false)
+    expect(sameBytes(a, null)).toBe(false)
+    expect(sameBytes(a.subarray(0, 0), b.subarray(1, 1))).toBe(true)
+    for (const i of [0, 1, 2]) {
+        b[i] = 0
+        expect(sameBytes(a, b)).toBe(false)
+        b[i] = a[i]!
+    }
 })

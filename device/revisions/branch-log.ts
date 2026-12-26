@@ -75,7 +75,7 @@ async function receive(shared: Stream, branch: Stream) {
 }
 
 export function ownerBranches(main: Stream, catalogue: Stream, current: () => Stream,
-    activate: (stream: Stream) => Promise<void>,
+    activate: (stream: Stream, previous?: Stream) => Promise<void>,
     journal: (stream: Stream, version: string, page: string) => Promise<Journal>,
     open: BranchLog['open'], templates?: TemplateSource): BranchLog {
     if (main.connection.guest || main.connection.shared || catalogue.connection.guest ||
@@ -87,7 +87,7 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
 
     async function preview({ stream, version }: Frozen, page: string) {
         const view = await journal(stream, version, page)
-        return { journal: view, read: (key: string) => stream.read(version, key) }
+        return { journal: view, read: (key: string, signal?: AbortSignal) => stream.read(version, key, signal) }
     }
 
     async function proposed(plan: BranchPlan, action: Action, choices: Resolution[], submit: boolean) {
@@ -125,9 +125,9 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
             if (!shared) allowed.add(next)
             return next
         },
-        async switch(stream) {
+        async switch(stream, previous) {
             if (!allowed.has(stream)) throw Error('Private branch required')
-            await activate(stream)
+            await activate(stream, previous)
         },
         async version(stream, pin) {
             await stream.originals()
@@ -135,7 +135,9 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
         },
         async fork(target, from) {
             if (!allowed.has(target) || target === main || from.stream !== main) throw Error('Invalid branch')
-            await Promise.all([main.originals(), target.sync()])
+            // The guarded fork checks the empty target tag on the relay and
+            // confirms the exact save before the branch enters the directory.
+            await main.originals()
             const fresh = snapshot(target)
             if (target.log.count()) throw stale()
             const proposal = target.prepare(main.log.fork(from.version), 'branch')
@@ -178,7 +180,7 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
             const { target, proposal } = await proposed(plan, action, choices, true)
             await target.guarded(proposal, guard)
         },
-        async project(source, shared, previewVersion) {
+        async project(source, shared, previewVersion, focus) {
             const branch = source.stream
             if (!shared.connection.shared || shared.connection.guest || !allowed.has(branch) ||
                 (previewVersion === undefined ? branch === main : !previewVersion || shared.log.count() !== 0))
@@ -197,7 +199,7 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
                 return
             }
             const selected = previewVersion === undefined ? source : snapshot(branch, previewVersion)
-            const state = await publicState(selected, audience, paper?.read, previewVersion !== undefined)
+            const state = await publicState(selected, audience, paper?.read, previewVersion !== undefined, focus)
             const updates = new Map<string, Uint8Array | null>(state)
             for (const key of shared.keys(audience.version)) if (!state.has(key)) updates.set(key, null)
             const batch = (await shared.edits(updates, audience.version))()

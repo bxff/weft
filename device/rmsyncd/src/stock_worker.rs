@@ -195,6 +195,11 @@ fn stat(path: &CStr) -> io::Result<Inode> {
 pub(crate) struct Lease(File);
 
 impl Lease {
+    #[cfg(test)]
+    pub(crate) fn isolated() -> io::Result<Self> {
+        tempfile::tempfile().map(Self)
+    }
+
     pub(crate) fn acquire() -> io::Result<Self> {
         let file = OpenOptions::new()
             .write(true)

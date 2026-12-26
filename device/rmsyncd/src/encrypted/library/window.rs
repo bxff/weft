@@ -629,13 +629,17 @@ impl Directory {
             // Both the verified journal and the editor must retain the entire
             // asset set. Only the secondary stock copy can omit an unused file.
             for key in expected {
-                if !stock || !unreferenced_photo(&log, &tip, key, &files)? {
+                if !log.local_backup(&tip, key)
+                    && (!stock || !unreferenced_photo(&log, &tip, key, &files)?)
+                {
                     return Err(invalid());
                 }
             }
             for next in changed_files(root, &files, &Files::new()) {
                 let (path, bytes) = next?;
-                if !log.matches_entry(&tip, &path, &bytes) {
+                if !log.matches_entry(&tip, &path, &bytes)
+                    && !log.matches_local_backup(&tip, &path, &bytes)
+                {
                     return Err(invalid());
                 }
             }

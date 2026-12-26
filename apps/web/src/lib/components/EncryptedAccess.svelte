@@ -23,6 +23,7 @@
     import LibrarySearch from './LibrarySearch.svelte'
     import { SvelteMap } from 'svelte/reactivity'
     import type { Index } from '$lib/library-search'
+    import type { ImportItem } from '$lib/import-file'
     import LibraryGrid from './LibraryGrid.svelte'
     import LibraryCreate from './LibraryCreate.svelte'
     import PdfRevision from './PdfRevision.svelte'
@@ -162,7 +163,7 @@
         // A hidden sibling can deliver the last edit of a tab that closed.
         if (field === 'content' || field === 'lastModified' || field === 'lastOpened') schedule(650, true)
         if (document.hidden) return
-        if (field === 'directory') schedule(0)
+        if (field === 'directory') requestCheck(0)
         // Another tab may have delivered our last edit. A receipt can
         // prompt a check, but only exchange() can confirm this canvas.
         if (field === 'size' && canvas && !canvas.preview && !access.localOnly && (background || awaitingReceipt())) {
@@ -274,7 +275,7 @@
     let title = $state('')
     let index = $state(0)
     let displayed = $state('')
-    let preview = $state.raw<PageHistory & { selected: RemovedPage | undefined }>()
+    let preview = $state.raw<PageHistory & { selected: RemovedPage | undefined; sheets: string[]; position: number }>()
     function originalUnavailable(history?: PageHistory) {
         if (!history?.original) return false
         const source = entries.get(history.original.document)
@@ -288,10 +289,19 @@
     let canvas = $state.raw<NotebookPage>()
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let header = $state.raw<ReturnType<typeof NotebookHeader>>()
+    const watchedBook = $derived(!excluded && !active?.availability && canvas && !canvas.preview && session?.book)
     let status = $state('')
     let pendingShapes = $state(false)
+    // A local page is immediately editable. Only a successful exchange
+    // that reached this canvas can vouch for what the reader sees.
+    let verification = $state<'checking' | 'retry'>()
     const message = $derived(pendingShapes && (status === 'saved' || status === 'synced') ? 'Saving…'
-        : status === 'saved' ? 'Saved in this browser.' : status === 'synced' ? 'Synced with Weft.' : status)
+        : status === 'saved' ? 'Saved in this browser.'
+        : status && status !== 'synced' ? status
+        : watchedBook && !connected ? 'Editing offline.'
+        : watchedBook && verification === 'retry' ? 'Couldn’t check for updates. Weft will retry.'
+        : watchedBook && verification ? 'Checking for updates…'
+        : status === 'synced' ? 'Synced with Weft.' : status)
     let notice = $state<'saving' | { error: string }>()
     let pendingText = $state(false)
     let hiddenShapes = $state.raw<unknown[]>([])
@@ -307,15 +317,18 @@
     // Tabs without a shared listener can consume every HTTP/1 connection
     // with idle watches. Keep a connection for edits by polling instead.
     const listen = $derived(!!navigator.locks?.request && visiblePage && connected && !settings && !managing && !access.localOnly)
-    const watchedBook = $derived(!excluded && !active?.availability && canvas && !canvas.preview && session?.book)
     const watchedBranch = $derived(branch?.id)
 
     // One possible refresh per burst, not one per connection. Hints received
     // during a poll must still get a turn after its older reads finish.
-    function hint() {
-        if (pendingHint || !access.current() || document.hidden) return
+    function requestCheck(delay: number) {
+        if (!access.current() || document.hidden || access.localOnly) return
+        if (watchedBook) verification = 'checking'
         pendingHint = true
-        schedule(180)
+        schedule(delay)
+    }
+    function hint() {
+        if (!pendingHint) requestCheck(180)
     }
 
     $effect(() => {
@@ -345,6 +358,7 @@
             syncDialog?.close()
             editing = undefined
             imports = []
+            skippedImports = ''
             managing = false
             profile = undefined
             sent = undefined
@@ -370,8 +384,10 @@
         library?.close()
     })
 
-    async function poll(signal: AbortSignal) {
-        let update = false
+    async function poll(stop: AbortSignal) {
+        const deadline = AbortSignal.timeout(20_000)
+        const signal = AbortSignal.any([stop, deadline])
+        let update = false, checked = false
         // Firefox can recover connectivity after an offline reload without
         // dispatching an online event to the new document.
         connected = navigator.onLine
@@ -388,16 +404,22 @@
                 const parent = displayed
                 try {
                     await exchange(signal)
-                    if (current()) deferred = !!session?.book.editorUpdate()
+                    if (current()) {
+                        checked = true
+                        deferred = !!session?.book.editorUpdate()
+                    }
                 } catch (cause) {
                     if (!current() || access.localOnly || !canvas || displayed !== parent) return
                     deferred = true
+                    verification = 'retry'
+                    const idle = editor?.idleNotebook()
+                    if (!idle) waitingForIdle = canvas
                     const code = (cause as { status?: number })?.status
                     if (code === 426) update = true
                     else if (code === 409 || code === 423) {
                         if (status === 'synced') status = ''
                         if (await open?.refresh(signal) && current()) list()
-                    } else if (editor?.idleNotebook()) status = code === 507
+                    } else if (idle) status = code === 507
                         ? 'Waiting for storage space. Weft will retry.' : 'Sync paused. Weft will retry.'
                 }
             }
@@ -415,10 +437,28 @@
                 paused = true
                 needsUpdate = update || (cause as { status?: number })?.status === 426
             }
+        } finally {
+            // A timed-out pass consumed its hint. A quiet live feed may
+            // never send another one. Navigation aborts need no retry.
+            if (!stop.aborted && access.current() && !access.localOnly && open === library) {
+                if (deadline.aborted) paused = true
+                if (paused && !checked && watchedBook && !needsUpdate) {
+                    if (verification !== 'retry') schedule(1000)
+                    verification = 'retry'
+                }
+            }
         }
     }
 
     let receiptView: NotebookPage | undefined
+    // A receipt and its follow-up can both arrive while the pen is down.
+    // Recheck that canvas once on release, without polling through a gesture.
+    let waitingForIdle: NotebookPage | undefined
+    function resumeHandoff() {
+        if (!waitingForIdle || waitingForIdle !== canvas) return
+        waitingForIdle = undefined
+        hint()
+    }
     const awaitingReceipt = () => status === 'saved' || paused || deferred
     let outgoing = false
     function interval() {
@@ -445,7 +485,7 @@
             pendingHint = false
             outgoing = false
             const stop = new AbortController()
-            const task = poll(AbortSignal.any([stop.signal, AbortSignal.timeout(20_000)])).finally(() => {
+            const task = poll(stop.signal).finally(() => {
                 if (background?.stop !== stop) return
                 background = undefined
                 // A busy editor may have deferred the handoff. Allow one
@@ -468,13 +508,20 @@
         captions++
         searchRevision++
         viewed()
-        pendingHint = true
-        schedule(0)
+        requestCheck(0)
     }
 
     function syncStatus(held: string[]) {
-        return held.length ? (held.length === 1 ? 'One version is' : held.length + ' versions are') + ' still saved separately.'
-            : 'synced'
+        if (!held.length) return 'synced'
+        const retained = session?.book.retainedPages(held) ?? []
+        if (retained.length > 1)
+            return retained.length + ' pages are saved in their original tablet format. Weft can’t merge edits on those pages yet.'
+        if (retained.length) {
+            const n = pages.indexOf(retained[0]!)
+            return (n < 0 ? 'One page' : 'Page ' + (n + 1)) + ' is saved in its original tablet format. Weft can’t merge edits on that page yet.'
+        }
+        return held.length === 1 ? 'Weft couldn’t merge one version. Check History.'
+            : 'Weft couldn’t merge ' + held.length + ' versions. Check History.'
     }
 
     async function exchange(signal: AbortSignal) {
@@ -504,8 +551,15 @@
             }
         }
         const held = await book.exchangeEditor(undefined, signal)
-        if (!current() || !editor?.idleNotebook()) return
+        if (!current()) return
         const target = book.editorUpdate()
+        if (target) verification = 'checking'
+        else editor?.imagesOnline()
+        if (!editor?.idleNotebook()) {
+            if (verification || status === 'saved') waitingForIdle = view
+            return
+        }
+        waitingForIdle = undefined
         if (target) {
             const repair = book.editorRepair
             // Keep accepting input throughout the download. A pen stroke
@@ -516,7 +570,9 @@
             const next = order.indexOf(page)
             const data = next < 0 ? undefined : await book.page(target, page, true)
             const idle = editor?.idleNotebook()
-            if (!current() || header?.picking() || idle?.localRevision !== parent || repair !== book.editorRepair) return
+            if (!current()) return
+            if (!idle) waitingForIdle = view
+            if (header?.picking() || idle?.localRevision !== parent || repair !== book.editorRepair) return
             const foreground = busy
             // A background handoff also replaces the header. Keep keyboard
             // focus after a rename unless the user moved to another control.
@@ -562,10 +618,13 @@
                 address()
             }
         }
+        if (signal.aborted || !access.current() || book !== session?.book) return
+        const caughtUp = !book.editorUpdate()
+        if (!pendingHint && caughtUp) verification = undefined
         status = book.main.disagreement
             ? 'These saves produced different pages on two devices. Weft kept both sets of edits and will check again.'
             : held.length ? syncStatus(held) : sharingIssue ?? syncStatus(held)
-        if (!visited && !held.length && !book.editorUpdate()) viewed()
+        if (!visited && !held.length && caughtUp) viewed()
     }
 
     // Reading the encrypted page can succeed even if the editor fails to load.
@@ -689,7 +748,8 @@
         session?.book.close()
         inspecting = branchDialog = false
         branches = branch = undefined
-        receiptView = undefined
+        receiptView = waitingForIdle = undefined
+        verification = undefined
         session = canvas = preview = retained = undefined
         tools = {}
         recovered = []
@@ -755,12 +815,17 @@
             throw cause
         })
         const { source, revision } = journal
+        // Back uses the live order. Sharing a historical version must use
+        // that version's sheets, including pages since removed from Main.
+        const sheets = history && !selected && !history.original ? await reader.pages(revision).catch(() => []) : order
         attempt?.signal.throwIfAborted()
         progress?.()
         const paper = source && source.fileIndex !== null
-            ? await sheet.render(source.pdfId!, source.fileIndex, () => reader.read(revision, 'pdf'), attempt?.signal ?? access.signal)
+            ? await sheet.render([reader.editingScope, reader.editorRepair, source.pdfId].join('/'), source.fileIndex,
+                () => reader.read(revision, 'pdf'), attempt?.signal ?? access.signal)
             : undefined
         if (!access.current() || session?.book !== book || attempt?.signal.aborted) return sheet.close()
+        if (attempt && !paper) sheet.close()
         if (repair !== book.editorRepair) return readPage(requested, history, choice)
         // Only keep a fully saved editor if syncing for History did not
         // replace its journal. Restore and page switches open a fresh one.
@@ -770,7 +835,7 @@
             retained = { canvas, revision: displayed, page }
         }
         if (preview?.original && history?.original !== preview.original) preview.original.book.close()
-        preview = history && { ...history, selected }
+        preview = history && { ...history, selected, sheets, position: sheets.indexOf(page) }
         displayed = journal.revision
         index = next
         pages = order
@@ -778,6 +843,11 @@
         title = nav.title
         const owner = library
         const labels = history || inspecting ? undefined : book.localText(page)
+        const photos = $state({ missing: false })
+        // A live editor stays mounted under History. Its latest adopted
+        // photo can differ from both the preview and its initial journal.
+        const assetRevision = (): string => canvas === view ? displayed
+            : retained?.canvas === view ? retained.revision : journal.revision
         const view: NotebookPage = {
             preview: !!history || inspecting, paper,
             tools: history || inspecting ? undefined : tools,
@@ -790,7 +860,10 @@
             current: () => access.current() && !attempt?.signal.aborted && session?.book === book && !originalUnavailable(history),
             ready: () => {
                 if (canvas !== view || !view.current()) return
-                if (!view.preview) readyPage = view
+                if (!view.preview) {
+                    readyPage = view
+                    resumeHandoff()
+                }
                 attempt?.ready()
                 void labels?.prior().then(copies => {
                     if (canvas === view && access.current()) recovered = copies
@@ -800,13 +873,14 @@
                 if (!view.preview && typeof requested === 'number') void nav.remember(page).catch(() => {})
                 viewed()
             },
+            photos,
             assetFingerprint: name => {
                 if (originalUnavailable(history)) return
-                return reader.fileFingerprint(view === canvas ? displayed : journal.revision, page + '/' + name)
+                return reader.fileFingerprint(assetRevision(), page + '/' + name)
             },
             asset: async (name, signal) => {
                 if (originalUnavailable(history)) throw Error('Original unavailable')
-                return reader.read(view === canvas ? displayed : journal.revision, page + '/' + name, signal)
+                return reader.read(assetRevision(), page + '/' + name, signal)
             },
             status: message => {
                 if (canvas !== view) return
@@ -815,8 +889,17 @@
                     status = message
                 } else notice = message
             },
-            editingText: active => { if (canvas === view) typing = active },
-            pendingShapes: pending => { if (canvas === view) pendingShapes = pending },
+            pointerReleased: () => { if (canvas === view) resumeHandoff() },
+            editingText: active => {
+                if (canvas !== view) return
+                typing = active
+                if (!active) resumeHandoff()
+            },
+            pendingShapes: pending => {
+                if (canvas !== view) return
+                pendingShapes = pending
+                if (!pending) resumeHandoff()
+            },
             hiddenShapes: shapes => { if (canvas === view) hiddenShapes = shapes },
             pendingText: async (text, final) => {
                 if (final) {
@@ -848,6 +931,8 @@
         }
         notice = undefined
         pendingText = typing = pendingShapes = false
+        waitingForIdle = undefined
+        verification = view.preview ? undefined : 'checking'
         canvas = view
         if (!retained) {
             recovered = []
@@ -858,7 +943,13 @@
 
     // Retry the same document ID in the selected folder after a lost reply.
     // Only the unlocked view holds the selected File objects.
-    let imports = $state.raw<{ file: File; document: string; parent: string }[]>([])
+    let imports = $state.raw<ImportItem[]>([])
+    let skippedImports = $state('')
+    function finishImport() {
+        imports = []
+        error = skippedImports
+        skippedImports = ''
+    }
     function importFiles(files: FileList | null) {
         if (!files?.length || busy || imports.length || !access.current()) return
         imports = Array.from(files, file => ({ file, document: crypto.randomUUID(), parent: folder }))
@@ -888,12 +979,14 @@
         } else importFiles(files)
     }
 
-    async function importOne({ file, document, parent }: typeof imports[number]) {
+    async function importOne(item: ImportItem) {
+        const { file, document, parent } = item
         if (!navigator.onLine) throw Error()
-        const name = file.name.replace(/\.(rm|pdf)$/i, '').trim() || 'Imported'
+        if (!/\.(pdf|epub|rm|rmdoc|jpe?g|png)$/i.test(file.name)) return 'Choose a PDF, EPUB, .rmdoc, .rm, JPEG or PNG.'
+        const name = file.name.replace(/\.[^.]+$/, '').trim() || 'Imported'
         const pdf = /\.pdf$/i.test(file.name)
-        const limit = pdf ? 128 : 32
-        if (!pdf && !/\.rm$/i.test(file.name)) return 'Choose a PDF or a standalone .rm page.'
+        const single = /\.rm$/i.test(file.name)
+        const limit = single ? 32 : /\.(jpe?g|png)$/i.test(file.name) ? 20 : 128
         if (file.size > limit * 1024 * 1024) return 'This file exceeds the ' + limit + ' MiB limit.'
         try {
             if (pdf) {
@@ -901,8 +994,13 @@
                 if (!access.current()) return
                 if (!info) return 'Choose a readable PDF with up to 650 pages and no password.'
                 await library!.importPdf(name, parent, document, file, info.count, info.landscape)
-            } else await library!.importPage(name, parent, document, file)
+            } else if (single) await library!.importPage(name, parent, document, file)
+            else {
+                const { importFile } = await import('../import-file')
+                if (access.current()) return await importFile(library!, item, name, access.signal)
+            }
         } catch (cause) {
+            if (cause instanceof Error && cause.name === 'BookImportError') return cause.message
             if (cause instanceof Error && ['Invalid PDF', 'Expected a standalone v6 page without linked images'].includes(cause.message))
                 return cause.message
             throw cause
@@ -965,6 +1063,7 @@
                 editor?.resumeInput()
             }
             if (library && !canvas) schedule(0)
+            else if (initial && watchedBook) requestCheck(0)
             address(!options.replace)
         }
     }
@@ -978,8 +1077,9 @@
                     const issue = await importOne(next)
                     if (!access.current()) return
                     imports = imports.slice(1)
-                    if (issue) error += '“' + next.file.name + '” ' + issue + ' '
+                    if (issue) skippedImports += '“' + next.file.name + '” ' + issue + ' '
                 }
+                if (access.current()) finishImport()
             } finally {
                 if (access.current()) list()
             }
@@ -1072,16 +1172,18 @@
             : 'Couldn’t create the tablet profile.')
     }
 
-    function originalPdf(item: Item) {
+    function originalFile(item: Item) {
+        const kind = item.kind === 'epub' ? 'epub' : 'pdf'
         return run(async () => {
             const { book } = await library!.open(item.document, { pdf: mode() })
             try {
-                const source = await book.read(book.editorTip(), 'pdf')
+                const source = await book.read(book.editorTip(), kind)
                 if (!source) throw Error()
                 const name = item.metadata.visibleName
-                download(/\.pdf$/i.test(name) ? name : name + '.pdf', new Blob([source as BlobPart], { type: 'application/pdf' }))
+                const type = kind === 'epub' ? 'application/epub+zip' : 'application/pdf'
+                download(name.toLowerCase().endsWith('.' + kind) ? name : name + '.' + kind, new Blob([source as BlobPart], { type }))
             } finally { book.close() }
-        }, 'Couldn’t download the original PDF.')
+        }, 'Couldn’t download the original ' + kind.toUpperCase() + '.')
     }
 
     function directory(change: (library: Library) => Promise<unknown>, failure: Failure) {
@@ -1155,8 +1257,9 @@
         }
         const moved = await directory(async lib => {
             status = ''
+            // The atomic move already pulls the directory and reconciles
+            // a newer winning move before returning.
             await lib.moveItems(items, items[0]!.metadata.parent, parent)
-            await lib.refresh(access.signal)
         }, code => code === 413
             ? items.filter(item => item.kind !== 'folder').length > 127 ? 'Move up to 127 files at a time.'
                 : 'That selection is too large to move at once. Select fewer items.'
@@ -1255,9 +1358,11 @@
             let ready!: () => void
             const painted = new Promise<void>(resolve => { ready = resolve })
             opening = { name: item.metadata.visibleName, signal, ready, stop }
+            const paper = item.kind === 'pdf' || item.kind === 'epub'
+            if (paper && !branchId) pdf.prepare()
             const load = async (progress: () => void, replay: ReplayProgress) => {
                 const open = (source: ReturnType<typeof mode>) =>
-                    library!.open(item.document, item.kind === 'pdf' ? { pdf: source } : source, stop.signal, replay)
+                    library!.open(item.document, paper ? { pdf: source } : source, stop.signal, replay)
                 const local = async () => {
                     const saved = await open('local')
                     if (!page) return saved
@@ -1336,8 +1441,18 @@
     function sync() {
         return run(async () => {
             const signal = AbortSignal.timeout(12_000)
-            if (canvas) await exchange(signal)
-            else {
+            if (canvas) {
+                // Manual sync cancels the background pass. Check the
+                // directory again before uploading anything on its behalf.
+                const open = library
+                verification = 'checking'
+                if (open) {
+                    const changed = await open.refresh(signal)
+                    if (signal.aborted || !access.current() || library !== open) return
+                    if (changed) list()
+                }
+                if (watchedBook) await exchange(signal)
+            } else {
                 const held = await session!.book.syncEditor(undefined, signal)
                 if (access.current()) status = syncStatus(held)
             }
@@ -1407,7 +1522,7 @@
             preview?.original?.book.close()
             displayed = retained.revision
             preview = retained = undefined
-            schedule(0)
+            requestCheck(0)
         }, 'Couldn’t reopen this page.', { exit: true, resume: true })
     }
 
@@ -1458,11 +1573,13 @@
                     }}>
                         <FileText size={16} /> Revise PDF
                     </DropdownMenu.Item>
-                    <DropdownMenu.Item onSelect={() => void originalPdf(item)}>
-                        <Download size={16} /> Download original PDF
+                {/if}
+                {#if item.kind === 'pdf' || item.kind === 'epub'}
+                    <DropdownMenu.Item onSelect={() => void originalFile(item)}>
+                        <Download size={16} /> Download original {item.kind.toUpperCase()}
                     </DropdownMenu.Item>
                 {/if}
-                {#if item.kind === 'notebook' || item.kind === 'pdf'}
+                {#if item.kind === 'notebook' || item.kind === 'pdf' || item.kind === 'epub'}
                     <DropdownMenu.Item disabled={!connected || !!imports.length} onSelect={() => { error = ''; editing = { kind: 'duplicate', item } }}>
                         <Copy size={16} /> Duplicate
                     </DropdownMenu.Item>
@@ -1592,8 +1709,11 @@
         <header class="wf-notebook-header max-sm:gap-0!" aria-label="Encrypted notebook">
             <span bind:this={menuTarget} inert={excluded || archivedBranch} class="wf-header-menu"></span>
             {#if library && !inspecting && !excluded && !active?.availability &&
-                (branchDialog || !preview || !branch && !preview.original && !preview.pending && !preview.selected && !preview.separate.includes(displayed))}
-                <BranchPanel current={branch} {displayed} disabled={busy} local={access.localOnly || !connected}
+                (branchDialog || !preview || !branch && preview.position >= 0 && !preview.original && !preview.pending &&
+                    !preview.selected && !preview.separate.includes(displayed))}
+                <BranchPanel current={branch} {displayed} pages={preview?.sheets ?? pages} index={preview?.position ?? index}
+                    paper={canvas?.journal.source?.docType}
+                    disabled={busy} local={access.localOnly || !connected}
                     version={preview ? displayed : undefined} relay={access.scope.relay}
                     templates={() => library!.templates()} perform={performBranch}
                     changed={open => { branchDialog = open; if (!open) schedule(0) }} />
@@ -1694,8 +1814,9 @@
                         <span class="max-sm:sr-only">{syncLabel(active)}</span>
                     </button>
                 {:else if !access.localOnly && !excluded}
-                    <button class="wf-path-button compact" disabled={busy} onclick={() => sync()} aria-label="Sync">
-                        <Cloud size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">Sync</span>
+                    <button class="wf-path-button compact" disabled={busy} onclick={() => sync()} aria-label="Sync"
+                        title="Weft syncs automatically. Check for updates now.">
+                        <Cloud size={18} aria-hidden="true" />
                     </button>
                 {/if}
                 <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">
@@ -1713,7 +1834,8 @@
                         : typing ? 'Finish editing to save text.'
                         : excluded && trash.has(session.document) ? 'Moved to Trash. Unsynced edits stay in this browser.'
                         : excluded ? 'Sync is off. Edits stay in this browser.'
-                        : notice === 'saving' ? 'Saving…' : notice?.error || (access.localOnly && status !== 'saved' ? 'Editing offline.'
+                        : notice === 'saving' ? 'Saving…' : notice?.error || (canvas?.photos?.missing ? 'Couldn’t load an image.'
+                            : access.localOnly && status !== 'saved' ? 'Editing offline.'
                             : needsUpdate ? syncUpdate
                             : active?.availability && status === 'synced' ? '' : message)}
                     {#if active?.availability && !typing && !pendingText && !error && !notice}
@@ -1838,9 +1960,9 @@
                         {#key folder}
                             <LibraryCreate disabled={busy} submit={create} {trashTool} {searchTool}>
                                 {#snippet upload()}
-                                    <label class="wf-library-tool" data-tooltip="Import PDF or .rm">
+                                    <label class="wf-library-tool" data-tooltip="Import files">
                                         <Upload size={16} aria-hidden="true" />
-                                        <input class="sr-only" type="file" accept=".pdf,.rm" multiple aria-label="Import files"
+                                        <input class="sr-only" type="file" accept=".pdf,.epub,.rmdoc,.rm,.jpg,.jpeg,.png" multiple aria-label="Import files"
                                             disabled={busy || !!imports.length || grid?.selecting()}
                                             onchange={e => { importFiles(e.currentTarget.files); e.currentTarget.value = '' }} />
                                     </label>
@@ -1944,12 +2066,15 @@
             {#if library}
                 {#if imports[0]}
                     <div class="mb-3 flex flex-wrap items-center gap-3">
-                        <span role="status">{busy ? 'Importing' : 'Import paused for'} {imports[0].file.name}</span>
+                        <span class="min-w-0 max-w-full [overflow-wrap:anywhere]" role="status">{busy ? 'Importing' : 'Import paused for'} {imports[0].file.name}</span>
                         {#if !busy}
                             <button class="wf-link" onclick={() => resumeImport()}>Retry import</button>
-                            <button class="wf-link" onclick={() => { imports = []; error = '' }}>Cancel import</button>
+                            <button class="wf-link" onclick={finishImport}>Cancel import</button>
                         {/if}
                     </div>
+                    {#if skippedImports}
+                        <p class="mb-3 text-red [overflow-wrap:anywhere]" role="status">{skippedImports}</p>
+                    {/if}
                 {/if}
                 {#if limited && !access.localOnly && connected}
                     <p class="mb-3 text-gray-7" role="status">{limited}</p>
@@ -1969,7 +2094,7 @@
                         online={connected && !access.localOnly} close={toggleSearch} />
                 {:else if visible.length}
                     {#key folder}
-                        <LibraryGrid bind:this={grid} {library} revision={searchRevision} online={!access.localOnly && connected} {folders} {notebooks} docs={cards} {busy} {fileTarget}
+                        <LibraryGrid bind:this={grid} {library} opening={!!opening} revision={searchRevision} online={!access.localOnly && connected} {folders} {notebooks} docs={cards} {busy} {fileTarget}
                             readOnly={inTrash || access.localOnly || !connected || !!imports.length} {caption} {syncLabel} menu={inTrash ? restoreAction : actions} {visit}
                             {move} bind:error />
                     {/key}
@@ -2017,6 +2142,8 @@
         z-index: 10;
         width: fit-content;
         max-width: min(calc(100% - 2rem), 32rem);
+        max-height: 40vh;
+        overflow-y: auto;
         overflow-wrap: anywhere;
         padding: .625rem 1rem;
         background: var(--gray-0);

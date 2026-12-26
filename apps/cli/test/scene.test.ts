@@ -29,15 +29,31 @@ test('the default view includes real ink below the first screen and reports nati
     expect(render(page, crop).bounds).toEqual({ left: -590.5, top: 2150.25, right: -350.5, bottom: 2270.25 })
 })
 
-test('classic, centered and mapped PDF pages use distinct extents and bounded views', async () => {
+test('repeated native scene sizes fit the same sheet in either file order', async () => {
+    for (const first of [true, false]) {
+        const page = await fixture()
+        const info = page.doc.blocks.find(b => b.type === 'sceneInfo')!
+        // The older size layout has no trailing stamped field.
+        info.extraData = new Uint8Array()
+        const index = page.doc.blocks.indexOf(info)
+        page.doc.blocks.splice(index + Number(first), 0, { ...info, paperSize: [2160, 1620] })
+        const doc = parseTextPage(page.doc.serialize(), true)
+        expect(doc.blocks.filter(b => b.type === 'sceneInfo')).toHaveLength(2)
+        const { geometry } = scene({ ...page, doc })
+        expect(geometry.paperSize).toEqual([2160, 1620])
+        expect(geometry.bounds).toMatchObject({ left: -1080, right: 1080 })
+    }
+})
+
+test('moving all ink to the right keeps the same page frame on classic and Pro notebooks', async () => {
     const page = await fixture()
     for (const stroke of scene(page).strokes) for (const point of stroke.line.points) {
         point.x += 650
         point.y += 3000
     }
     const classic = scene(page).geometry
-    expect(classic.bounds.left).toBe(0)
-    expect(classic.bounds.right).toBe(1404)
+    expect(classic.bounds.left).toBe(-936)
+    expect(classic.bounds.right).toBe(936)
     expect(classic.bounds.bottom).toBeGreaterThan(5500)
     expect(Schema.is(viewport)(classic.defaultViewport)).toBe(true)
     const info = page.doc.blocks.find(b => b.type === 'sceneInfo')!
