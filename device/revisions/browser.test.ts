@@ -135,10 +135,11 @@ test('a confirmed listing is cached only on the clean local epoch prepared for i
     expect(await log.receive([second], undefined, { listing: { ...listing, active: () => false } })).toBeUndefined()
     expect(await log.saved()).toEqual([packet(1)])
     const installed = await log.receive([second], undefined, { listing })
-    expect(installed).toEqual(await db.get('v3/' + stream + '/changed'))
+    if (!installed) throw Error('Listing was not cached')
+    expect(await db.get('v3/' + stream + '/changed')).toEqual(installed)
     expect(installed).not.toEqual(first)
     const { save } = await log.append(commit)
-    const stale = { epoch: installed!, active: () => true }
+    const stale = { epoch: installed, active: () => true }
     expect(await log.receive([packet(3)], undefined, { listing: stale })).toBeUndefined()
     expect(await log.pending()).toEqual([save])
     expect((await log.saved()).map(row => row.commitment)).not.toContain(id(3))

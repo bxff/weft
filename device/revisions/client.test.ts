@@ -661,11 +661,12 @@ test('a move keeps only the pixels from the exact signed child and keeps that li
         expect(before?.image).toEqual(image)
         await library.moveItems([item()], '', folder)
         const moved = (await load()).cached
-        expect(moved?.image).toEqual(image)
-        expect(moved?.tag).not.toEqual(before?.tag)
+        if (!moved) throw Error('Cover was not carried through the move')
+        expect(moved.image).toEqual(image)
+        expect(moved.tag).not.toEqual(before?.tag)
         const local = await library.open(doc, 'local')
         try {
-            expect(local.book.main.tag).toBe(moved?.tag)
+            expect(local.book.main.tag).toBe(moved.tag)
             const meta = JSON.parse(new TextDecoder().decode(await local.book.read(local.tip, 'metadata')))
             expect(meta.parent).toBe(folder)
         } finally { local.book.close() }
