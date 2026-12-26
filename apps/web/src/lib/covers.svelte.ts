@@ -4,9 +4,10 @@ import type { Cover } from '../../../../device/revisions/covers'
 
 type Task = () => Promise<void>
 type Paint = { paper: boolean; defer(): void }
+type Remote = 'large' | 'offered' | 'online'
 type Probe = {
     doc: string; tag: string; upgrade: boolean; absent: boolean; signal: AbortSignal
-    changed(): void; offer(): boolean; queue(fallback: boolean): void; done(): void
+    changed(): void; offer(): boolean; queue(source: Remote): void; done(): void
 }
 type Attempt = { scope: string; cancel(): void; after?: () => void }
 
@@ -24,10 +25,10 @@ export function previews(library: () => Library, online: () => boolean, revision
     // Share four network slots across all idle work and serialize idle paints.
     const readAhead = new Set<Task>()
     let fetching = 0, canvas = Promise.resolve()
-    const idleRender: CoverRenderer = (page, read, signal) => {
+    const idleRender: CoverRenderer = (page, read, signal, fits) => {
         const result = canvas.then(async () => {
             signal.throwIfAborted()
-            return (await import('./cover-render')).renderCover(page, read, signal)
+            return (await import('./cover-render')).renderCover(page, read, signal, fits)
         })
         canvas = result.then(() => {}, () => {})
         return result
@@ -119,6 +120,7 @@ export function previews(library: () => Library, online: () => boolean, revision
                 card.signal.addEventListener('abort', leave)
             }
             const hints = { needed: new Set<string>(), available: new Set<string>() }
+            const useCover = new Set<string>()
             let sizes: Map<string, number> | undefined, changed: Set<string> | undefined
             function canRequest() {
                 if (!idle) return true
@@ -140,7 +142,7 @@ export function previews(library: () => Library, online: () => boolean, revision
                 const needed = cards.filter(card => !card.signal.aborted &&
                     (!card.tag || card.upgrade || changed?.has(card.doc) || card.absent && hints.available.has(card.doc)))
                 if (needed.length && canRequest())
-                    sizes = await open.syncedSizes(signal, new Set(needed.map(card => card.doc)))
+                    sizes = await open.syncedSizes(signal, new Set(needed.map(card => card.doc)), useCover)
             } catch { /* A future inventory check can retry. */ }
             finally {
                 checking = false
@@ -150,9 +152,9 @@ export function previews(library: () => Library, online: () => boolean, revision
                     if (!signal.aborted && open === library() && hints.needed.has(card.doc) && card.offer()) continue
                     const size = sizes?.get(card.doc)
                     if (size === undefined || signal.aborted || open !== library()) { card.done(); continue }
-                    const legacy = size > 4 << 20
-                    if (legacy && card.upgrade && !changed?.has(card.doc)) card.done()
-                    else card.queue(legacy)
+                    const source = size > 4 << 20 ? 'large' : useCover.has(card.doc) ? 'offered' : 'online'
+                    if (source !== 'online' && card.upgrade && !changed?.has(card.doc)) card.done()
+                    else card.queue(source)
                 }
                 schedule()
                 pump()
@@ -284,7 +286,7 @@ export function previews(library: () => Library, online: () => boolean, revision
             const request = new AbortController()
             const signal = request.signal
             let slot: Awaited<ReturnType<Library['cover']>>
-            let probe: Probe | undefined, fallback = false, upgrade = false, replacing = false
+            let probe: Probe | undefined, source: Remote, upgrade = false, replacing = false
             let retry: ReturnType<typeof setTimeout> | undefined
             const probes = foreground ? nearbyChecks : distantChecks
             function defer() {
@@ -318,9 +320,9 @@ export function previews(library: () => Library, online: () => boolean, revision
                 if (!foreground) keep()
                 attempt.after?.()
             }
-            async function draw(source: 'local' | 'online' | 'legacy') {
+            async function draw(source: 'local' | Remote) {
                 try {
-                    const cover = source === 'legacy' ? await slot?.fallback() :
+                    const cover = source === 'large' || source === 'offered' ? await slot?.fallback(source) :
                         await slot?.draw(source, foreground ? (await import('./cover-render')).renderCover : idleRender)
                     if (cover && !signal.aborted) {
                         upgrade = false
@@ -331,16 +333,16 @@ export function previews(library: () => Library, online: () => boolean, revision
                     }
                 } catch { /* Leave the placeholder for an unavailable book. */ }
             }
-            async function download() { await draw(fallback ? 'legacy' : 'online'); done() }
-            function queue(legacy: boolean) {
-                fallback = legacy
+            async function download() { await draw(source); done() }
+            function queue(next: Remote) {
+                source = next
                 if (!foreground && (allowance.bytes <= 0 || allowance.requests <= 0)) return done()
-                if (!foreground && !legacy && !slot?.paper) {
+                if (!foreground && source === 'online' && !slot?.paper) {
                     readAhead.add(download)
                     return
                 }
                 const pending = foreground ? remote : later
-                pending.set(download, { paper: !legacy && !!slot?.paper, defer })
+                pending.set(download, { paper: source === 'online' && !!slot?.paper, defer })
             }
             async function upload() {
                 if (!visible || !eligible() || signal.aborted || !slot) return done()

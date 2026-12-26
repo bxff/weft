@@ -365,7 +365,8 @@ type Availability = SyncWindow & { holders: Record<string, string>; status: [str
 // Share the last known holds by opaque scope across tabs and registrations.
 type Holds = { holders?: Record<string, string>; plans: Record<string, SyncWindow>; status: Record<string, TabletStatus> }
 export type CoverRenderer = (page: Awaited<ReturnType<Notebook['page']>>,
-    read: (name: string) => Promise<Uint8Array | undefined>, signal: AbortSignal) => Promise<Uint8Array | undefined>
+    read: (name: string) => Promise<Uint8Array | undefined>, signal: AbortSignal,
+    fits?: (names: string[]) => Promise<boolean>) => Promise<Uint8Array | undefined>
 
 const windowKey = (relay: string) => 'availability/' + origin(relay)
 const holds = (bytes: Uint8Array | null): Holds => bytes ? decode(bytes) : { plans: {}, status: {} }
@@ -1183,7 +1184,7 @@ export class Library {
         return { directory: profileDirectory(library, key, relay, directory.from, pins), sync }
     }
 
-    async syncedSizes(signal?: AbortSignal, selected?: ReadonlySet<string>) {
+    async syncedSizes(signal?: AbortSignal, selected?: ReadonlySet<string>, useCover?: Set<string>) {
         const { entries, root, trash, excluded } = this.#current
         const docs = new Map<string, string>()
         for (const { book, document } of entries) {
@@ -1192,12 +1193,21 @@ export class Library {
         }
         const scopes = [...docs.keys()].sort()
         const result = new Map<string, number>()
-        for (let i = 0; i < scopes.length; i += scopeBatch) {
-            const batch = scopes.slice(i, i + scopeBatch)
-            const bytes = await root[usage](batch, signal)
-            if (!Array.isArray(bytes) || bytes.length !== batch.length ||
-                bytes.some(n => n !== null && (!Number.isSafeInteger(n) || n <= 0))) throw Error('Invalid usage')
-            batch.forEach((scope, j) => { if (bytes[j] !== null) result.set(docs.get(scope)!, bytes[j]) })
+        const limit = useCover ? 256 : scopeBatch
+        for (let i = 0; i < scopes.length; i += limit) {
+            const batch = scopes.slice(i, i + limit)
+            const bytes = await root[usage](batch, signal, !!useCover)
+            if (!Array.isArray(bytes) || bytes.length !== batch.length) throw Error('Invalid usage')
+            batch.forEach((scope, j) => {
+                const cell = bytes[j]
+                if (cell === null) return
+                const preview = useCover && typeof cell === 'object'
+                const size = preview ? cell.cover : cell
+                if (!Number.isSafeInteger(size) || size <= 0) throw Error('Invalid usage')
+                const document = docs.get(scope)!
+                if (preview) useCover.add(document)
+                result.set(document, size)
+            })
         }
         return result
     }
@@ -1413,7 +1423,7 @@ export class Library {
             if ([403, 404, 429, 507].includes(response.status)) limit.requests = 0
             else if (response.status >= 500 || response.status === 408) return 'retry'
         }
-        const fallback = async () => {
+        const fallback = async (source: 'large' | 'offered' = 'large') => {
             if (!await canDownload()) return
             const stop = AbortSignal.any([lifetime, AbortSignal.timeout(15_000)])
             const stream = new Stream({ ...book, relay: key.relay }, {
@@ -1423,6 +1433,9 @@ export class Library {
             try {
                 const result = await legacyCover(stream)
                 stop.throwIfAborted()
+                // Another save can invalidate the offer between sizes and
+                // inventory. Don't label its new, potentially cheap sheet blank.
+                if (source === 'offered' && !result.image) return
                 if (slot.upgrade && result.tag === slot.cached?.tag) return slot.cached
                 return publish(result)
             } finally { stream.close() }
@@ -1431,7 +1444,8 @@ export class Library {
             const online = source === 'online'
             if (online ? !await canDownload() : !slot.local || !active()) return
             const stop = AbortSignal.any([lifetime, AbortSignal.timeout(online ? 15_000 : 60_000)])
-            const { book: reader, tip } = await this.#open(document, { preview: source, budget: new PreviewBudget(online, allowance), paper: book.kind !== 'notebook' },
+            const budget = new PreviewBudget(online, allowance)
+            const { book: reader, tip } = await this.#open(document, { preview: source, budget, paper: book.kind !== 'notebook' },
                 stop, online ? new MemoryStorage() : undefined)
             try {
                 const content = await reader.read(tip, 'content')
@@ -1446,6 +1460,23 @@ export class Library {
                 const prior = slot.previous ?? (online ? slot.cached : undefined)
                 if (prior?.input === input)
                     return publish({ tag: reader.main.tag, input, image: prior.image })
+                // A checkpoint can put the entire first page within reach
+                // even when the rest of the book contains hundreds of photos.
+                // Count only uncached objects visible on the selected sheet.
+                function* objects(names: string[]) {
+                    if (data.source?.fileIndex != null) yield* reader.main.log.read_objects(tip, 'pdf')
+                    for (const name of new Set(names)) {
+                        if (!valid_asset_filename(name)) throw Error('Invalid preview image')
+                        yield* reader.main.log.read_objects(tip, page + '/' + name)
+                    }
+                }
+                let refused = 0
+                const fits = async (names: string[]) => {
+                    const count = await reader.main.previewRequests(objects(names))
+                    if (count <= budget.remainingRequests) return true
+                    refused = count
+                    return false
+                }
                 const image = await paint(data, async name => {
                     stop.throwIfAborted()
                     if (name === 'pdf' && data.source?.fileIndex != null) return reader.read(tip, 'pdf')
@@ -1453,8 +1484,15 @@ export class Library {
                     const bytes = await reader.read(tip, page + '/' + name)
                     if (!bytes || !valid_image(name, bytes)) throw Error('Missing preview image')
                     return bytes
-                }, stop)
+                }, stop, online && photos.length ? fits : undefined)
                 stop.throwIfAborted()
+                // A newer checkpoint for this same revision could leave
+                // more requests free on the next attempt. Only remember
+                // an absence when even the cheapest checkpoint cannot help.
+                if (refused) {
+                    if (refused <= PreviewBudget.maxAttachments) return
+                    return publish({ tag: reader.main.tag, image: undefined })
+                }
                 return publish({ tag: reader.main.tag, image, input })
             } finally { reader.close() }
         }
@@ -2419,8 +2457,10 @@ export class Notebook {
         try {return (await s.inventory()).tag===ids[0]} finally {s.close()}
     }
 
-    async [usage](scopes:string[], signal?:AbortSignal) {
-        return json<any>(await this.main.request(this.main.path+'sizes',post(scopes,signal)))
+    async [usage](scopes:string[], signal?:AbortSignal, covers = false) {
+        const options = post(scopes, signal)
+        if (covers) options.headers = { ...options.headers, accept: 'application/vnd.weft.covers+json' }
+        return json<any>(await this.main.request(this.main.path+'sizes',options))
     }
 
     async [windowControl](head:string,scopes:string[],action?:WindowAction,signal?:AbortSignal) {
