@@ -29,7 +29,21 @@ async function changes(req: Request, ctx: PackContext) {
       AND (state!='returning' OR device IS DISTINCT FROM ${ctx.device ?? ""})`;
     const blocked = new Set(held.map(row => row.library));
     const tags = await inventoryTags(tx, ctx.user, streams);
-    return Response.json(streams.filter((stream,i) => !blocked.has(stream) && tags[i] !== have[i][1]));
+    const changed = streams.filter((stream,i) => !blocked.has(stream) && tags[i] !== have[i][1]);
+    if (!ctx.owner || req.headers.get("accept") !== "application/vnd.weft.covers+json") return Response.json(changed);
+    // A viewer who already knows a current revision can seed a missing
+    // large-paper preview. Never reveal rotated or shared streams.
+    const same = new Map(streams.flatMap((stream, i) =>
+      !blocked.has(stream) && tags[i] === have[i][1] ? [[stream, tags[i]] as const] : []));
+    const needed: string[] = [], available: string[] = [];
+    if (same.size) {
+      const candidates = await tx<{stream: string; tip: string | null}[]>`SELECT s.stream,c.tip FROM pack_streams s
+        LEFT JOIN encrypted_covers c ON c.user_id=s.user_id AND c.library=s.stream
+        WHERE s.user_id=${ctx.user} AND NOT s.shared AND s.revision>0 AND s.bytes>4194304
+          AND s.stream IN (SELECT jsonb_array_elements_text(${[...same.keys()]}::jsonb))`;
+      for (const row of candidates) (row.tip === same.get(row.stream) ? available : needed).push(row.stream);
+    }
+    return Response.json({ changed, needed, available });
   });
 }
 
@@ -62,7 +76,7 @@ async function reports(req: Request, ctx: PackContext, root: string) {
   }, root);
 }
 
-async function covers(req: Request, ctx: PackContext, library: string, usage: Usage) {
+async function covers(req: Request, ctx: PackContext, library: string, usage: Usage, browser = false) {
   const { user } = ctx;
   if (req.method === "GET") {
     return ctx.transaction(false, async tx => {
@@ -80,12 +94,15 @@ async function covers(req: Request, ctx: PackContext, library: string, usage: Us
     }, library);
   }
   if (req.method !== "PUT") throw missing();
-  if (!ctx.device) throw tabletOnly();
+  if (browser && !ctx.owner) throw Response.json({ error: "Owner required" }, { status: 403 });
+  if (!browser && !ctx.device) throw tabletOnly();
   const tip = req.headers.get("x-base-revision");
   if (!hash(tip) || !req.headers.has("x-weft-directory")) throw changed();
-  const data = await readBytes(req, (4 << 20) + 57);
+  const cap = browser ? 256 << 10 : 4 << 20;
+  const data = await readBytes(req, cap + 57);
   const overhead = data[0] === 1 ? 41 : data[0] === 2 ? 57 : 0;
-  if (!overhead || data.length < overhead || data.length > (4 << 20) + overhead) throw invalid();
+  if (!overhead || data.length < overhead) throw invalid();
+  if (data.length > cap + overhead) throw browser ? Response.json({ error: "too large" }, { status: 413 }) : invalid();
   const id = Bun.SHA256.hash(data, "hex");
   return ctx.transaction(true, async (tx, _, generation) => {
     await checkStream(tx, user, library);
@@ -93,6 +110,7 @@ async function covers(req: Request, ctx: PackContext, library: string, usage: Us
     if (req.headers.get("x-weft-generation") !== String(generation) || tip !== await inventoryTag(tx, user, library)) throw changed();
     const [old] = await tx`SELECT tip,id,octet_length(bytes)+512 AS size,sha256(bytes)=decode(id,'hex') AS intact
       FROM encrypted_covers WHERE user_id=${user} AND library=${library}`;
+    if (browser && old?.intact && old.tip === tip) return new Response(null, { status: 204 });
     if (old?.intact && req.headers.get("if-none-match") === "*") return new Response(null, { status: 412 });
     if (old?.intact && old.id === id && old.tip === tip) return new Response(null, { status: 204 });
     const { bytes, limit } = await usage.report(user, tx);
@@ -120,7 +138,7 @@ export async function encryptedRoute(req: Request, ctx: PackContext, usage: Usag
     return ctx.transaction(false, async tx => Response.json(await importPage(tx, ctx.user, url.searchParams.get("after"), url.searchParams.get("library"))));
   }
   if (url.pathname === "/api/encrypted/v3/changes" && req.method === "POST") return changes(req, ctx);
-  const match = /^\/api\/encrypted\/v3\/([a-f0-9]{32})\/(window|missing-covers|sizes|cover|status)$/.exec(url.pathname);
+  const match = /^\/api\/encrypted\/v3\/([a-f0-9]{32})\/(window|missing-covers|sizes|cover|browser-cover|status)$/.exec(url.pathname);
   if (!match) {
     const response = await handlePacks(req, ctx);
     if (!response) throw missing();
@@ -132,6 +150,10 @@ export async function encryptedRoute(req: Request, ctx: PackContext, usage: Usag
   }
   const root = match[1]!, op = match[2];
   if (op === "status") return reports(req, ctx, root);
+  if (op === "browser-cover") {
+    if (req.method !== "PUT") throw missing();
+    return covers(req, ctx, root, usage, true);
+  }
   if (op === "cover") return covers(req, ctx, root, usage);
   if (req.method !== "POST") throw missing();
   const input = await readJson(req, 1 << 20);

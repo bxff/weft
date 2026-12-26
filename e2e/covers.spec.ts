@@ -1,5 +1,5 @@
 import { writeFile } from 'node:fs/promises'
-import { expect, type Locator } from '@playwright/test'
+import { expect, type Locator, type Page } from '@playwright/test'
 import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { tabletFixture } from './v3'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
@@ -317,9 +317,91 @@ test('an unrelated update during PNG encoding cannot replace a local PDF preview
     expect(fallbacks).toEqual([])
 })
 
+// A pre-publication relay returns the normal inventory array and stores no browser previews.
+const oldChanges = (page: Page) => page.route('**/api/encrypted/v3/changes', route =>
+    route.continue({ headers: { ...route.request().headers(), accept: 'application/json' } }))
+
+test('a warm offscreen book offers its cover on reconnect and counts interrupted sends', async ({ page, context }, info) => {
+    await createLibrary(page)
+    await oldChanges(page)
+    const file = info.outputPath('Distant.pdf')
+    await writeFile(file, onePagePdf(306, 396, 0, 6 << 20))
+    await page.getByLabel('Import files').setInputFiles(file)
+    const cover = page.locator('.wf-library-cover img')
+    await expect(cover).toBeVisible({ timeout: 60_000 })
+    const position = await page.addStyleTag({ content: '.wf-library-cover { transform: translateY(300vh) }' })
+    await expect(cover).not.toBeInViewport()
+    const wake = () => page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+    await context.setOffline(true)
+    await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false)
+    await page.unroute('**/api/encrypted/v3/changes')
+    const attempts: string[] = []
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    await page.route('**/browser-cover', async route => {
+        attempts.push(route.request().url())
+        await blocked
+        await route.abort().catch(() => {})
+    })
+    try {
+        await context.setOffline(false)
+        await wake()
+        await expect.poll(() => attempts.length, { timeout: 10_000 }).toBe(1)
+        await wake()
+        await expect.poll(() => attempts.length).toBe(2)
+        await expect(cover).not.toBeInViewport()
+        // A new foreground probe on a third wake must respect the two dispatched PUTs.
+        await position.evaluate(element => element.remove())
+        await expect(cover).toBeInViewport()
+        await wake()
+        await page.waitForTimeout(1300)
+        expect(attempts).toHaveLength(2)
+    } finally { release() }
+})
+
+test('a second browser discovers a late owner cover without downloading the PDF', async ({ page, browser, baseURL }, info) => {
+    const code = await createLibrary(page)
+    await oldChanges(page)
+    const file = info.outputPath('Paper.pdf')
+    await writeFile(file, onePagePdf(306, 396, 0, 9 << 20))
+    await page.getByLabel('Import files').setInputFiles(file)
+    const selector = '.wf-library-cover img'
+    const source = page.locator(selector)
+    await expect.poll(async () => (await pixels(source))?.red ?? 0, { timeout: 60_000 }).toBeGreaterThan(20_000)
+    const cold = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+    try {
+        const paper: string[] = []
+        cold.on('worker', worker => { if (worker.url().includes('pdf.worker')) paper.push('worker') })
+        cold.on('request', request => {
+            const path = new URL(request.url()).pathname
+            if (path.includes('/objects/') || path.endsWith('/window') || path.endsWith('/browser-cover')) paper.push(path)
+        })
+        const missing = cold.waitForResponse(r => r.url().endsWith('/cover'))
+        await login(cold)
+        await unlock(cold, code)
+        const before = await missing
+        expect(before.status()).toBe(404)
+        await expect(cold.locator(selector)).toBeHidden()
+        let attempts = 0
+        await page.route('**/browser-cover', route => ++attempts === 1
+            ? route.fulfill({ status: 503 }) : route.continue())
+        const offered = page.waitForResponse(r => r.url().endsWith('/browser-cover') && r.status() === 204)
+        await page.unroute('**/api/encrypted/v3/changes')
+        await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+        await offered
+        expect(attempts).toBe(2)
+        const found = cold.waitForResponse(r => r.url() === before.url())
+        await cold.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+        expect((await found).status()).toBe(200)
+        await expect.poll(() => pixels(cold.locator(selector))).toEqual(await pixels(source))
+        expect(paper).toEqual([])
+    } finally { await cold.close() }
+})
+
 test('large PDFs draw from a local import or normal open, never from a background file download', async ({ page, browser, baseURL }, info) => {
     test.setTimeout(180_000)
     const code = await createLibrary(page)
+    await oldChanges(page)
     const file = info.outputPath('Large.pdf')
     await writeFile(file, onePagePdf(120, 120, 0, 9 << 20))
     await page.getByLabel('Import files').setInputFiles(file)

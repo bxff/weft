@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { startCloud } from "../src/server";
 import { verifyStorageUsage } from "../src/storage-usage";
 import { jwt,origin,owner,peer,relayFixture } from "./hosted-fixture";
-import { directory,feed,libraryId,seed } from "./relay-fixture";
+import { directory,feed,libraryId,seed,sizedSave } from "./relay-fixture";
 import { digest,identity,save,tag } from "./pack-fixture";
 
 const root="/api/encrypted/v3/"+directory;
@@ -191,6 +191,55 @@ test("tablet-only reports and covers bind the owner, directory, generation and i
   expect(await (await lists("missing-covers",auth)).json()).toEqual([libraryId]);
 });
 
+test("browser previews stay with the owning account and current signed paper", async () => {
+  await using f=await relayFixture();
+  const store=f.cloud.store;
+  const dir=await seed(store,owner,directory);
+  const book=await seed(store,owner,libraryId,sizedSave(libraryId,1,(4<<20)+1));
+  // Even identical stream names and inventory tags have separate cover slots.
+  await seed(store,peer,directory,dir);
+  await seed(store,peer,libraryId,book);
+  const tip=tag(libraryId,[book]), base=directory+"/"+tag(directory,[dir]);
+  const tablet={"x-device-token":await store.mintDeviceToken(owner,"tablet")};
+  const api={"x-api-key":(await store.mintApiKey(owner,"api")).key};
+  const cover=Buffer.alloc(800,2), physical=Buffer.alloc(900,1);
+  const put=(auth:Record<string,string>,body=cover,route="browser-cover")=>fetch(f.base+feed+"/"+route,{
+    method:"PUT",body,headers:{"x-weft-generation":"0","x-base-revision":tip,"x-weft-directory":base,...auth}});
+  const changes=async (auth:Record<string,string>,accept="application/vnd.weft.covers+json")=>
+    (await fetch(f.base+"/api/encrypted/v3/changes",{method:"POST",headers:{...auth,accept},
+      body:JSON.stringify([[libraryId,tip]])})).json();
+  const read=(user:string)=>fetch(f.base+feed+"/cover",{headers:headers(user)});
+  expect(await changes(headers(),"application/json")).toEqual([]);
+  expect(await changes(tablet)).toEqual([]);
+  expect(await changes(headers())).toEqual({changed:[],needed:[libraryId],available:[]});
+  for (const auth of [api,tablet,{...headers(),origin:"https://other.invalid"}])
+    expect((await put(auth)).status).toBe(403);
+  expect((await put(headers(),cover,"cover")).status).toBe(403);
+  expect((await put({...headers(),"x-weft-generation":"1"})).status).toBe(409);
+  expect((await put({...headers(),"x-weft-directory":directory+"/"+tip})).status).toBe(409);
+  const post=await fetch(f.base+feed+"/browser-cover",{method:"POST",headers:headers(),body:JSON.stringify([libraryId])});
+  expect(post.status).toBe(404);
+  for (const [version,overhead] of [[1,41],[2,57]] as const)
+    expect((await put(headers(),Buffer.alloc((256<<10)+overhead+1,version))).status).toBe(413);
+  await store.setUserQuota(owner,1);
+  expect((await put(headers())).status).toBe(507);
+  expect((await put(headers(peer))).status).toBe(204);
+  expect((await read(owner)).status).toBe(404);
+  expect(await changes(headers(peer))).toEqual({changed:[],needed:[],available:[libraryId]});
+  expect(await changes(headers())).toEqual({changed:[],needed:[libraryId],available:[]});
+  await store.setUserQuota(owner,0);
+  expect((await put(headers())).status).toBe(204);
+  expect((await put(tablet,physical,"cover")).status).toBe(204);
+  expect((await put(headers())).status).toBe(204);
+  expect(await (await read(owner)).bytes()).toEqual(new Uint8Array(physical));
+  expect(await (await read(peer)).bytes()).toEqual(new Uint8Array(cover));
+  await seed(store,owner);
+  expect((await put(headers())).status).toBe(409);
+  expect(await changes(headers())).toEqual({changed:[libraryId],needed:[],available:[]});
+  expect(await f.db.sql`SELECT 1 FROM sync_window`).toHaveLength(0);
+  await verifyStorageUsage(f.db.sql);
+});
+
 test("agreement reports from browsers, tablets and API clients stay inside one library and never change its history", async () => {
   await using f=await relayFixture();
   const store=f.cloud.store;
@@ -250,3 +299,23 @@ test("two listeners sustain overlapping grants, retries and isolated reads for f
     await verifyStorageUsage(f.db.sql);
   } finally { await other.stop(); }
 },120_000);
+test("preview hints and uploads never include a shared stream", async () => {
+  await using f=await relayFixture();
+  const dir=await seed(f.cloud.store,owner,directory);
+  const token="weft_share_"+randomBytes(32).toString("hex");
+  const grant={stream:libraryId,role:"edit",tokenHash:digest(token)};
+  const guest={authorization:"Bearer "+token};
+  expect((await fetch(f.base+"/api/shares",{method:"POST",headers:headers(),body:JSON.stringify(grant)})).status).toBe(200);
+  const book=save(identity(),libraryId,1,1,[],Buffer.alloc((4<<20)-64));
+  expect((await fetch(f.base+feed+"/append",{method:"POST",headers:headers(),body:JSON.stringify({saves:[book]})})).status).toBe(200);
+  const tip=tag(libraryId,[book]);
+  const query=await fetch(f.base+"/api/encrypted/v3/changes",{method:"POST",
+    headers:{...headers(),accept:"application/vnd.weft.covers+json"},body:JSON.stringify([[libraryId,tip]])});
+  expect(await query.json()).toEqual({changed:[],needed:[],available:[]});
+  expect((await fetch(f.base+feed+"/inventory",{headers:guest})).status).toBe(200);
+  for (const auth of [headers(),guest]) {
+    const result=await fetch(f.base+feed+"/browser-cover",{method:"PUT",body:Buffer.alloc(512,2),headers:{...auth,
+      "x-weft-generation":"0","x-base-revision":tip,"x-weft-directory":directory+"/"+tag(directory,[dir])}});
+    expect(result.status).toBe(404);
+  }
+});
