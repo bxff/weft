@@ -140,10 +140,15 @@ test.describe('storage', () => {
         await expect(reader.getByTestId('pdf-underlay')).toBeVisible()
         expect(await reads.jsonValue()).toEqual({ attempts: 1, replies: 0 })
         await button(reader, 'Close').click()
+        // The library may already have a sealed thumbnail from the importing
+        // browser. Otherwise it reads the local paper once to draw it.
+        await expect(reader.locator('.wf-library-cover img')).toBeVisible()
+        const cover = await reads.jsonValue()
+        expect([{ attempts: 1, replies: 0 }, { attempts: 2, replies: 1 }]).toContainEqual(cover)
         await reader.context().setOffline(true)
         await openNotebook(reader, 'Read')
         await expect(reader.getByTestId('pdf-underlay')).toBeVisible()
-        expect(await reads.jsonValue()).toEqual({ attempts: 2, replies: 1 })
+        expect(await reads.jsonValue()).toEqual({ attempts: cover.attempts + 1, replies: cover.replies + 1 })
         await reader.close()
     })
 
