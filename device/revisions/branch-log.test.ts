@@ -670,3 +670,31 @@ test('a guest opening a link checks the current grant, including SDK callers wit
         await expect(openSharedBranch(relay, link, signal)).rejects.toThrow('Access unavailable')
     })
 })
+
+test('a one-sheet guest receives a standalone save and no original sheet or history', () =>
+    fixture(async ({ main, branches, guest }) => {
+        await main.commit(await next(main, 10))
+        const { second, label } = await addSheet(main)
+        const focus = { id: second, number: 2, total: 2, only: true }
+        await main.commit(new Map([[label, text('Unpublished heading')]]))
+        const shown = main.version()
+        await removeSheet(main, second, page)
+        await expect(branches.share('edit', shown, focus)).rejects.toMatchObject({ status: 412 })
+        expect(branches.current).toBeUndefined()
+        await expect(branches.share('view', main.version(), focus)).rejects.toThrow()
+        expect((await branches.directory()).mainPreviewAt).toBeUndefined()
+        const invitation = await branches.share('view', shown, focus)
+        expect((await branches.directory()).mainPreviewPage).toBe(2)
+        expect((await branches.link('view')).focus).toEqual(focus)
+        const reader = guest(invitation)
+        await reader.sync()
+        await validateSharedView(reader, reader.version())
+        expect(reader.log.count()).toBe(1)
+        expect(reader.keys(reader.version()).sort()).toEqual(['content', second + '/ink'].sort())
+        const content = (await current(reader, 'content'))!
+        expect(document_pages(content)).toEqual([second])
+        expect(decode(content)).not.toContain(page)
+        expect(decode(content)).not.toContain('Unpublished heading')
+        await branches.revoke('view')
+        expect((await branches.directory()).mainPreviewPage).toBeUndefined()
+    }))

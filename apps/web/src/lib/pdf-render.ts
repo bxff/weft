@@ -10,7 +10,9 @@ function pageSize(page: PDFPageProxy) {
     return { w, h, scale }
 }
 
-export async function paintPage(page: PDFPageProxy, signal: AbortSignal, preview = false): Promise<PaperImage> {
+async function drawPage<T>(page: PDFPageProxy, signal: AbortSignal, preview: boolean,
+    capture: (canvas: HTMLCanvasElement, width: number, height: number) => T | Promise<T>): Promise<T> {
+    signal.throwIfAborted()
     const { w, h, scale } = pageSize(page)
     // Match the cover's supersampled canvas. Scaling a 320 px raster up
     // and then down again loses fine lettering on dense title pages.
@@ -25,14 +27,42 @@ export async function paintPage(page: PDFPageProxy, signal: AbortSignal, preview
     try {
         await paint.promise
         signal.throwIfAborted()
+        return await capture(canvas, w, h)
+    } finally {
+        canvas.width = 0
+        signal.removeEventListener('abort', cancel)
+    }
+}
+
+export async function paintPage(page: PDFPageProxy, signal: AbortSignal, preview = false): Promise<PaperImage> {
+    return drawPage(page, signal, preview, (canvas, w, h) => {
         const data = preview ? canvas.toDataURL() : canvas.toDataURL('image/jpeg', 0.85)
         if (data === 'data:,') throw Error('Could not draw PDF page')
         const blank = preview && new Uint32Array(canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data.buffer)
             .every(pixel => pixel === 0xffffffff)
         return { data, w, h, blank }
+    })
+}
+
+// Printing from a fresh canvas is the privacy boundary for a one-sheet
+// preview. A PDF page object can refer to the rest of the source document.
+export async function printPdfPage(bytes: Uint8Array, index: number, signal: AbortSignal) {
+    const file = new PdfFile()
+    const stop = () => { void file.close() }
+    signal.addEventListener('abort', stop, { once: true })
+    try {
+        const [{ printSheet, printedPdf }, pdf] = await Promise.all([
+            import('./printed-pdf'), whileOpen(file.open(async () => bytes.slice(), signal), signal),
+        ])
+        if (!Number.isSafeInteger(index) || index < 0 || index >= pdf.numPages || pdf.isPureXfa)
+            throw Error('Invalid PDF page')
+        const page = await whileOpen(pdf.getPage(index + 1), signal)
+        const sheet = await drawPage(page, signal, false, printSheet)
+        signal.throwIfAborted()
+        return printedPdf([sheet])
     } finally {
-        canvas.width = 0
-        signal.removeEventListener('abort', cancel)
+        signal.removeEventListener('abort', stop)
+        await file.close()
     }
 }
 

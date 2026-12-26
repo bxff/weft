@@ -518,3 +518,18 @@ test('showing an existing link stays bound to the active stream while listing gr
     }
     await expect(branches.link('view')).rejects.toMatchObject({ status: 412 })
 })
+
+test('creating a link from an outdated branch picker cannot publish a renamed selection', async () => {
+    for (const access of ['edit', 'view'] as const) {
+        const { branches, adapter, grants } = fixture()
+        const { id } = await branches.create('Review')
+        const displayed = await branches.directory()
+        await new Branches(adapter).rename(id, 'Other plans')
+        await expect(branches.share(access, undefined, undefined, displayed.revision)).rejects.toMatchObject({ status: 412 })
+        expect(grants.size).toBe(0)
+        await branches.switch()
+        await expect(branches.share(access, undefined, undefined, displayed.revision)).rejects.toMatchObject({ status: 412 })
+        expect(branches.current).toBeUndefined()
+        expect(grants.size).toBe(0)
+    }
+})

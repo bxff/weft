@@ -737,3 +737,144 @@ test('Show link notices a revoke in a different browser during the grant lookup'
         await other.close()
     }
 })
+
+test('one-page previews share just the current sheet while whole-book links start there', async ({ page, browser }) => {
+    await createLibrary(page)
+    await createItem(page, notebook)
+    await openNotebook(page, notebook)
+    await addText(page, 'Unshared plans')
+    await click(page, 'Page 1')
+    await click(page, 'Create new page')
+    await expect(button(page, 'Page 2')).toBeVisible()
+    await placeLabel(page, 'Send this')
+    await click(page, 'Share')
+    const modal = dialog(page)
+    await modal.getByRole('radio', { name: 'This page only' }).check()
+    await click(page, 'Create view link')
+    const only = await modal.getByLabel('View link', { exact: true }).inputValue()
+    await expect(modal).toContainText('Page 2 only')
+    await click(page, 'Close branches')
+    await click(page, 'Share')
+    await expect(modal).toContainText('Page 2 only')
+    await click(page, 'Show view link')
+    expect(await modal.getByLabel('View link', { exact: true }).inputValue() === only).toBe(true)
+    const preview = await browser.newPage({ viewport: { width: 360, height: 740 } })
+    try {
+        await openPublic(preview, only, 'View only')
+        await expect(textShape(preview, 'Send this')).toHaveCount(1)
+        await expect(textShape(preview, 'Unshared plans')).toHaveCount(0)
+        await expect(button(preview, 'Previous page')).toHaveCount(0)
+        await expect(button(preview, 'Next page')).toHaveCount(0)
+    } finally { await preview.close() }
+    await page.bringToFront()
+    await click(page, 'Revoke view link')
+    await click(page, 'Confirm revoke')
+    await modal.getByRole('radio', { name: 'All pages' }).check()
+    await click(page, 'Create view link')
+    const all = await modal.getByLabel('View link', { exact: true }).inputValue()
+    await click(page, 'Create edit link')
+    const edit = await modal.getByLabel('Edit link', { exact: true }).inputValue()
+    for (const [url, permission] of [[all, 'View only'], [edit, 'Can edit']] as const) {
+        const guest = await browser.newPage()
+        try {
+            await openPublic(guest, url, permission)
+            await expect(button(guest, 'Page 2')).toBeVisible()
+            await expect(textShape(guest, 'Send this')).toHaveCount(1)
+            await click(guest, 'Previous page')
+            await expect(textShape(guest, 'Unshared plans')).toHaveCount(1)
+        } finally { await guest.close() }
+    }
+})
+
+test('a single PDF sheet from a draft has only the selected paper and ink', async ({ page, browser }) => {
+    await createLibrary(page)
+    const pdf = Buffer.concat([colorPagesPdf(['1 0 0', '0 0 1']), Buffer.from('\n%Private appendix')])
+    await page.getByLabel('Import files').setInputFiles({ name: 'Private plans.pdf', mimeType: 'application/pdf', buffer: pdf })
+    await openNotebook(page, 'Private plans')
+    await createBranch(page)
+    await click(page, 'Next page')
+    await expect(button(page, 'Page 2')).toBeVisible()
+    await expect(page.getByTestId('pdf-underlay')).toBeVisible()
+    await placeLabel(page, 'Blue paper')
+    await page.setViewportSize({ width: 375, height: 745 })
+    await click(page, 'Share')
+    await dialog(page).getByRole('radio', { name: 'This page only' }).check()
+    await click(page, 'Create view link')
+    const link = await dialog(page).getByLabel('View link', { exact: true }).inputValue()
+    expect(await dialog(page).evaluate(dialog => dialog.scrollWidth <= dialog.clientWidth)).toBe(true)
+    const preview = await browser.newPage()
+    try {
+        // Check the decrypted PDF transferred to PDF.js. A one-item page
+        // selector could still conceal a second sheet in the received file.
+        await preview.addInitScript(() => {
+            const state = { sheets: [] as number[], original: false }
+            Object.defineProperty(window, 'receivedPaper', { value: state })
+            Worker.prototype.postMessage = new Proxy(Worker.prototype.postMessage, {
+                apply(send, worker, args) {
+                    for (const v of Array.isArray(args[1]) ? args[1] : []) {
+                        if (!(v instanceof ArrayBuffer) || v.byteLength < 5 ||
+                            new DataView(v).getUint32(0) !== 0x25504446) continue
+                        const pdf = new TextDecoder().decode(v)
+                        state.sheets.push(pdf.match(/\/Type\s*\/Page\b/g)?.length ?? 0)
+                        state.original ||= pdf.includes('Private appendix') || pdf.includes('1 0 0 rg')
+                    }
+                    return Reflect.apply(send, worker, args)
+                },
+            })
+        })
+        await openPublic(preview, link, 'View only')
+        await expect(button(preview, 'Next page')).toHaveCount(0)
+        await expect(textShape(preview, 'Blue paper')).toHaveCount(1)
+        const paper = preview.getByTestId('pdf-underlay')
+        await expect(paper).toBeVisible()
+        const [red, , blue] = await paper.evaluate(async (element: HTMLImageElement) => {
+            await element.decode()
+            const ctx = document.createElement('canvas').getContext('2d')!
+            ctx.drawImage(element, element.naturalWidth / 2, element.naturalHeight / 2, 1, 1, 0, 0, 1, 1)
+            return [...ctx.getImageData(0, 0, 1, 1).data]
+        })
+        expect(red).toBeLessThan(20)
+        expect(blue).toBeGreaterThan(230)
+        const received = await preview.evaluate(() =>
+            (window as Window & { receivedPaper?: { original: boolean; sheets: number[] } }).receivedPaper)
+        expect(received?.original).toBe(false)
+        expect(received?.sheets.length).toBeGreaterThan(0)
+        expect(received?.sheets.every(count => count === 1)).toBe(true)
+    } finally { await preview.close() }
+})
+
+test('preview sharing uses the past page order after deleting the first page on Main', async ({ page, browser }) => {
+    await createLibrary(page)
+    await createItem(page, notebook)
+    await openNotebook(page, notebook)
+    await placeLabel(page, 'Unshared plans')
+    await renamePage(page, 'Page 1', 'Private')
+    await click(page, 'Private')
+    await click(page, 'Create new page')
+    await renamePage(page, 'Page 2', 'Notes')
+    await placeLabel(page, 'Keep this page')
+    await click(page, 'Sync')
+    await expect(button(page, 'Sync')).toBeEnabled()
+    await click(page, 'Previous page')
+    await click(page, 'Private')
+    page.once('dialog', prompt => prompt.accept())
+    await click(page, 'Remove page…')
+    await expect(button(page, 'Notes')).toBeVisible()
+    await click(page, 'Sync')
+    await expect(button(page, 'Sync')).toBeEnabled()
+    await click(page, 'History')
+    await page.getByLabel('Page version', { exact: true }).selectOption({ label: 'Version 1' })
+    await expect(button(page, 'Restore')).toBeVisible()
+    await click(page, 'Share')
+    await dialog(page).getByRole('radio', { name: 'This page only' }).check()
+    await expect(dialog(page)).toContainText('Page 2 only')
+    await click(page, 'Create view link')
+    const url = await dialog(page).getByLabel('View link', { exact: true }).inputValue()
+    const guest = await browser.newPage()
+    try {
+        await openPublic(guest, url, 'View only')
+        await expect(textShape(guest, 'Unshared plans')).toHaveCount(0)
+        await expect(button(guest, 'Previous page')).toHaveCount(0)
+        await expect(button(guest, 'Next page')).toHaveCount(0)
+    } finally { await guest.close() }
+})
