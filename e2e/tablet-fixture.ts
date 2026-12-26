@@ -1,10 +1,13 @@
 // Only invoked by e2e/v3.ts against the test's isolated self-hosted relay.
+import { crc32 } from 'node:zlib'
 import { init, Library, MemoryStorage, Changes } from '../device/revisions/client'
-import { Vault, Kind, revise_pages } from '../device/target/revisions/weft_revisions.js'
+import { Vault, Kind, revise_pages, ClientLog } from '../device/target/revisions/weft_revisions.js'
+import { crdtId, createRootText, insertText, Pen, PenColor } from '../packages/rm-format/src'
 import { OfflineSession } from '../packages/sync-engine/src/offline-session'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { itemRefKey } from '../packages/sync-engine/src/types'
 import { colorPagesPdf } from './pdf-fixture'
+import { saveThroughReader } from './page-resave'
 
 const [action, origin, file, ...offsets] = process.argv.slice(2)
 if (!origin || !file || !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw Error('Expected a disposable local relay')
@@ -25,8 +28,8 @@ async function inventory(stream: string): Promise<{ generation: number; tag: str
     return response.json()
 }
 
-async function seedCover(name: string, photo = false) {
-    const id = await owner.createItem('notebook', name)
+async function seedCover(name: string, photo = false, parent = '') {
+    const id = await owner.createItem('notebook', name, parent)
     const { book, tip, library } = await owner.open(id)
     try {
         const [page] = await book.pages(tip)
@@ -54,7 +57,8 @@ async function postStatus() {
             headers: { ...headers, 'x-weft-generation': String((await inventory(root)).generation) } })
         if (response.status !== 204) throw Error('Could not send tablet status')
         // Additional reports come from a second synthetic device in the browser test.
-        for (const status of [Uint8Array.of(0x11, 0, 0, 0, 12, 0, 0, 0, 0), Uint8Array.of(3, 0, 0, 0, 0, 0, 0, 0, 1)]) {
+        for (const status of [Uint8Array.of(0x11, 0, 0, 0, 12, 0, 0, 0, 0), Uint8Array.of(3, 0, 0, 0, 0, 0, 0, 0, 1),
+            Uint8Array.of(0, 0, 0, 0, 3, 0, 0, 0, 1), new Uint8Array(9), Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 0, 0)]) {
             console.log(Buffer.from(vault.seal(Kind.TabletStatus, status)).toString('hex'))
         }
     } finally { vault.free() }
@@ -103,7 +107,7 @@ async function eraseLabel() {
         }
         // Write only the native page. The binding must follow the tablet erase.
         const changes = new Changes()
-        changes.put(key, before, doc.serialize())
+        changes.put(key, before, saveThroughReader(doc.serialize(), action === 'pierce-label'))
         const revision = await book.stage(library, tip, changes)
         await book.publish(revision)
         // Compare the downloaded file with the materialized revision, which
@@ -111,6 +115,98 @@ async function eraseLabel() {
         const digest = async (id: string) => Bun.SHA256.hash((await book.read(id, key))!, 'hex')
         const erased = Object.fromEntries(glyphs.map((offset, i) => [offset, items[i]!.map(itemRefKey)]))
         console.log(JSON.stringify({ before: await digest(tip), after: await digest(revision), erased }))
+    } finally { book.close() }
+}
+
+async function addLaterPhoto() {
+    const item = owner.list().find(i => i.kind === 'notebook')!
+    const { book, tip } = await owner.open(item.document)
+    try {
+        const [, second] = await book.pages(tip)
+        const { doc } = await book.page(tip, second!)
+        const [name] = doc.blocks.flatMap(block => block.type === 'sceneImageInfo'
+            ? block.images.map(photo => photo.filename.value) : [])
+        const image = await book.read(tip, second + '/' + name)
+        if (!image || image.length <= 32 << 10) throw Error('Expected an external photo')
+        const session = new OfflineSession(await book.editorPage(second!), () => {})
+        const assetUuid = crypto.randomUUID()
+        await session.insertJournalImage({ type: 'insert-image', assetUuid, filename: assetUuid + '.png',
+            vertices: [0, 0, 0, 0, 800, 0, 1, 0, 800, 600, 1, 1, 0, 600, 0, 1] }, image)
+        await session.disposeAndDrainLocalWrites()
+        await book.syncEditor()
+    } finally { book.close() }
+}
+
+// Recreate the on-disk tag from the last release in this disposable
+// profile. Only the epoch digest and the sealed fixture leave the process.
+async function priorPreview(epoch: string, oversized: boolean) {
+    if (!/^[a-f0-9]{64}$/.test(epoch)) throw Error('Expected a fixture epoch')
+    const item = owner.list().find(item => item.kind !== 'folder')!
+    const { library, keyFile, book } = await owner.open(item.document)
+    book.close()
+    const { revision } = JSON.parse(keyFile)
+    const listing = JSON.stringify([revision, item.listingRevision === revision ? null : item.listingRevision])
+    const id = (...args: unknown[]) => Vault.id(encoder.encode(JSON.stringify(args)))
+    const path = 'covers/page-1/' + id(origin, root, String(owner.generation), item.document, library)
+    const binding = path + '/' + id(listing, epoch) + '/preview-4' + (item.kind === 'pdf' ? '/paper-2' : '')
+    const vault = Vault.from_hex(root, directory.key)
+    const log = new ClientLog(vault)
+    try {
+        const { tag } = await inventory(library)
+        const bytes = encoder.encode(tag + (oversized ? '\x02' : ''))
+        console.log(JSON.stringify({ path, packet: Array.from(log.seal_local(binding, bytes)) }))
+    } finally { log.free(); vault.free() }
+}
+
+// Prior browser releases could store a tablet PNG without a renderer ID.
+async function priorRaster() {
+    const item = owner.list().find(item => item.kind === 'notebook')!
+    const { library, book, keyFile } = await owner.open(item.document)
+    book.close()
+    const vault = Vault.from_hex(library, JSON.parse(keyFile).key)
+    try {
+        const { tag, generation } = await inventory(library)
+        let image = await Bun.file('fixtures/test-photo.png').bytes()
+        if (action === 'old-browser-raster') {
+            const proof = Vault.id(encoder.encode(JSON.stringify(['sheet-3', tag])))
+            const marker = Buffer.from('wfSt' + proof)
+            const chunk = Buffer.alloc(marker.length + 8)
+            chunk.writeUInt32BE(64)
+            marker.copy(chunk, 4)
+            chunk.writeUInt32BE(crc32(marker), chunk.length - 4)
+            image = new Uint8Array(Buffer.concat([image.subarray(0, 33), chunk, image.subarray(33)]))
+        }
+        const response = await fetch(endpoint(library) + '/browser-cover', {
+            method: 'PUT', body: new Uint8Array(vault.seal(Kind.Cover, image)), redirect: 'error',
+            headers: { origin, authorization: 'Bearer ' + token, 'x-weft-generation': String(generation),
+                'x-base-revision': tag, 'x-weft-directory': root + '/' + (await inventory(root)).tag },
+        })
+        if (!response.ok) throw Error('Could not store the old cover, status ' + response.status)
+    } finally { vault.free() }
+}
+
+async function nativeReviewPage() {
+    const { book, tip } = await owner.open(owner.list().find(item => item.kind === 'notebook')!.document)
+    try {
+        const [page] = await book.pages(tip)
+        const { doc } = await book.page(tip, page!)
+        const authorUuid = crypto.randomUUID()
+        if (action === 'eraser-strokes') {
+            for (const tool of [Pen.ERASER, Pen.ERASER_AREA]) doc.appendLine({
+                kind: 'line', tool, color: PenColor.BLACK, timestamp: crdtId(0, 0),
+                moveId: null, thicknessScale: 2, startingLength: 0,
+                points: [{ x: 30, y: 50, speed: 0, width: 20, direction: 0, pressure: 128 }],
+            }, { authorUuid })
+        } else {
+            // A short visible word can have a long history of deleted characters.
+            if (!doc.rootTextBlock) createRootText(doc)
+            const word = insertText(doc, null, 'Sign', { authorUuid })
+            doc.rootTextBlock!.textItems.push({
+                itemId: crdtId(word.part1, word.part2 + 4), leftId: crdtId(word.part1, word.part2 + 3),
+                rightId: crdtId(0, 0), deletedLength: 131_072, value: null,
+            })
+        }
+        await book.main.commit(new Map([[page + '/ink', doc.serialize()]]))
     } finally { book.close() }
 }
 
@@ -140,7 +236,48 @@ try {
         case 'covers':
             for (const name of ['A', 'B', 'C', 'D']) console.log(await seedCover(name))
             break
+        case 'nested-covers': {
+            const folder = await owner.createItem('folder', 'Fieldwork')
+            const trash = await owner.createItem('folder', 'Old work')
+            console.log(await seedCover('Field notes', false, folder))
+            console.log(await seedCover('Off', false, folder))
+            console.log(await seedCover('Removed', false, trash))
+            const item = (name: string) => owner.list().find(i => i.metadata.visibleName === name)!
+            await owner.setSync(item('Off').document, false)
+            await owner.trashFolder(trash, item('Old work').listingRevision)
+            break
+        }
         case 'photo': console.log(await seedCover('Photo', true)); break
+        case 'redirect-cover':
+        case 'note-cover': {
+            const item = owner.list().find(item => item.kind === 'pdf')!
+            const { book, tip } = await owner.open(item.document)
+            try {
+                const content = JSON.parse(new TextDecoder().decode(await book.read(tip, 'content')))
+                const [, second, third] = content.cPages.pages
+                content.coverPageNumber = 1
+                if (action === 'redirect-cover') {
+                    const old = second.redir
+                    second.redir = third.redir
+                    third.redir = old
+                } else second.redir = { timestamp: '0:31', value: -1 }
+                await book.main.commit(new Map([['content', encoder.encode(JSON.stringify(content))]]))
+            } finally { book.close() }
+            break
+        }
+        case 'cover-scope': {
+            const { library, book } = await owner.open(owner.list().find(i => i.kind !== 'folder')!.document)
+            book.close()
+            console.log(library)
+            break
+        }
+        case 'prior-tag':
+        case 'oversized-tag': await priorPreview(offsets[0]!, action === 'oversized-tag'); break
+        case 'old-browser-raster':
+        case 'prior-raster': await priorRaster(); break
+        case 'later-photo': await addLaterPhoto(); break
+        case 'eraser-strokes':
+        case 'large-text-history': await nativeReviewPage(); break
         case 'blank-paper':
         case 'replace-paper': await replacePaper(); break
         case 'status': await postStatus(); break

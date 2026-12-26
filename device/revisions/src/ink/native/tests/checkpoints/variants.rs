@@ -875,7 +875,13 @@ fn an_explicit_erase_resolves_only_its_own_disputed_payload() {
         (line(1, false), line(2, false), line(1, true)),
     ] {
         assert!(native_merge(&checkpoint(&a), &checkpoint(&b)).is_none());
-        let expected = checkpoint(&deleted);
+        let tomb = checkpoint(&deleted);
+        // The projected page is exactly the supplied erase. A checkpoint
+        // that saw the pen also knows that this was an original mark.
+        let expected = native_merge(&checkpoint(&a), &tomb).unwrap();
+        assert_eq!(expected.page(), tomb.page());
+        assert_eq!(expected.normalized_hash(), tomb.normalized_hash());
+        assert_eq!(expected, native_merge(&tomb, &checkpoint(&b)).unwrap());
         let edits = [initial(&a), initial(&b), initial(&deleted)];
         for order in [
             [0, 1, 2],
@@ -892,7 +898,7 @@ fn an_explicit_erase_resolves_only_its_own_disputed_payload() {
         }
         assert_eq!(
             native_merge(
-                &native_merge(&checkpoint(&a), &expected).unwrap(),
+                &native_merge(&checkpoint(&a), &tomb).unwrap(),
                 &checkpoint(&b)
             )
             .unwrap(),

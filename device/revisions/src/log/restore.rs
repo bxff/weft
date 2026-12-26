@@ -3,7 +3,7 @@ use super::*;
 impl Log {
     // A sparse native delta cannot follow a held file. Match the exact
     // signed file the editor observed, never a later incoming tip.
-    fn held_source(&self, key: &str, observed: &[Have], before: &[u8]) -> Option<HeldInk> {
+    fn held_source(&self, key: &str, observed: &[Have], before: &[u8]) -> Option<(HeldInk, bool)> {
         let path = self.paths.get(key)?;
         let have = Some(observed);
         if !path.values().rev().any(|v| {
@@ -23,10 +23,13 @@ impl Log {
         let latest = selected.next()?;
         let digest: [u8; 32] = Sha256::digest(before).into();
         let held = match &latest.data {
+            // The observed bytes may be the union of several signed pens,
+            // so the last assignment alone need not have their digest.
+            Change::Opaque(..) if ink::retained_page(before) => HeldInk::Retained,
             Change::Native(edit)
                 if edit.original() == Some(before) && edit.split_original().is_some() =>
             {
-                HeldInk::SplitText
+                HeldInk::Retained
             }
             Change::Converted(_, edit)
                 if edit.original() == Some(before) && ink::held_replacement(before) =>
@@ -36,10 +39,12 @@ impl Log {
             Change::Pending(patch) if patch.after == digest => HeldInk::Replacement,
             Change::Opaque(_, file) if file.digest() == digest => {
                 let mut repeated = true;
+                let mut retained = false;
                 let prior = selected.find(|v| {
-                    if let Change::Opaque(Some(_), file) = &v.data {
+                    if let Change::Opaque(_, file) = &v.data {
+                        retained |= file.retained(self).is_some_and(ink::retained_page);
                         repeated &= file.digest() == digest;
-                        false
+                        v.imported.is_some() || matches!(v.data, Change::Opaque(None, _))
                     } else {
                         true
                     }
@@ -48,11 +53,13 @@ impl Log {
                     && matches!(prior.map(|v| &v.data), Some(Change::Pending(patch)) if patch.after == digest)
                 {
                     HeldInk::Replacement
-                } else if matches!(
-                    prior.map(|v| &v.data),
-                    Some(Change::Native(edit)) if edit.split_original().is_some()
-                ) {
-                    HeldInk::SplitText
+                } else if retained
+                    || matches!(
+                        prior.map(|v| &v.data),
+                        Some(Change::Native(edit)) if edit.split_original().is_some()
+                    )
+                {
+                    HeldInk::Retained
                 } else if ink::unattached_ink(before) {
                     HeldInk::Orphan
                 } else {
@@ -62,13 +69,32 @@ impl Log {
             _ => return None,
         };
         match self.view(key, have).ok()? {
-            delta::Cached::Opaque(f) if f.digest() == digest => Some(held),
+            delta::Cached::Opaque(f) if f.digest() == digest => Some((held, false)),
             // A witnessed occupied layer is displayable but still needs
             // exact replacement semantics for every subsequent edit.
             delta::Cached::Original(raw, _)
-                if matches!(latest.data, Change::Pending(_)) && raw == before =>
+                if (matches!(latest.data, Change::Pending(_))
+                    || matches!(held, HeldInk::Retained))
+                    && raw == before =>
             {
-                Some(held)
+                // Previously held stock returns keep their original bytes
+                // for old checkpoints. The next save can use a native delta.
+                if matches!(latest.data, Change::Opaque(Some(_), _))
+                    && !ink::retired_erasures(before)
+                    && path
+                        .values()
+                        .rev()
+                        .filter(|v| v.visible(active))
+                        .skip(1)
+                        .take_while(|v| matches!(v.data, Change::Opaque(..)))
+                        .any(|v| {
+                            matches!(&v.data, Change::Opaque(_, f)
+                            if f.retained(self).is_some_and(ink::retired_erasures))
+                        })
+                {
+                    return None;
+                }
+                Some((held, matches!(held, HeldInk::Retained)))
             }
             _ => None,
         }
@@ -83,13 +109,31 @@ impl Log {
             .then(|| missing(observed, &self.archived))
             .transpose()?;
         let observed = main.as_deref().unwrap_or(observed);
+        // Only the complete current view may reuse the cached bindings.
+        // An earlier pin from another tab still needs its own selection.
+        let current_view = batch.named_draft.is_none()
+            && main.is_none()
+            && self.waiting.is_empty()
+            && observed == self.index.have;
         let mut shapes = vec![];
         for (key, (prior, next)) in &batch.entries {
             let (Some(page), Some(before), Some(after)) = (key.strip_suffix("/ink"), prior, next)
             else {
                 continue;
             };
-            if let Some(held) = self.held_source(key, observed, before) {
+            let mut retired = None;
+            if let Some((held, original)) = self.held_source(key, observed, before) {
+                if original {
+                    retired = ink::retired_edit(before, after);
+                    if let Some(full) = retired.as_mut().and_then(|edit| edit.conversion.take()) {
+                        // The signed replacement contains the exact new tablet file;
+                        // only its separately proven predecessor had retired rows.
+                        batch.captured_ink.insert(
+                            key.clone(),
+                            Change::Converted(Sha256::digest(before).into(), full),
+                        );
+                    }
+                }
                 batch.held_ink.insert(key.clone(), held);
             }
             let overlay = format!("{page}/overlay");
@@ -105,22 +149,32 @@ impl Log {
                 None => None,
             };
             let Some(current) = self
-                .view(&overlay, Some(observed))?
+                .view(&overlay, (!current_view).then_some(observed))?
                 .bytes(self, |_| Err(MISSING))?
             else {
                 continue;
             };
-            let Some(old) = ink::native_changes(None, before) else {
-                continue;
-            };
-            let Some(edit) = ink::native_changes(Some(before), after) else {
-                continue;
-            };
-            if edit.is_empty() {
-                continue;
-            }
-            let Some(merged) = ink::native_apply(None, &[old, edit]) else {
-                continue;
+            let ordinary;
+            let (before, merged) = if let Some(checked) = &retired {
+                (checked.before.as_slice(), &checked.next)
+            } else {
+                let Some(old) = ink::native_changes(None, before) else {
+                    continue;
+                };
+                let Some(edit) = ink::native_changes(Some(before), after) else {
+                    continue;
+                };
+                if edit.is_empty() {
+                    continue;
+                }
+                let Some(merged) = ink::apply_borrowed(None, &[&old, &edit]) else {
+                    continue;
+                };
+                if !batch.held_ink.contains_key(key) {
+                    batch.captured_ink.insert(key.clone(), Change::Native(edit));
+                }
+                ordinary = merged;
+                (before.as_slice(), &ordinary)
             };
             if let Some(adjusted) =
                 crate::overlay::reconcile_edit(before, merged.page(), &current, edited)
@@ -131,6 +185,9 @@ impl Log {
             } else if edited.is_some() {
                 return Err(INVALID);
             }
+        }
+        for key in batch.captured_ink.keys() {
+            batch.entries.remove(key);
         }
         for (key, before, after) in shapes {
             batch.entries.remove(&key);
@@ -174,6 +231,38 @@ impl Log {
         Ok(at.have == target
             && archive(&at.tag) == archive(version)
             && edits.all(|(rank, _)| rank.in_set(&entry.seen)))
+    }
+
+    // History compares the same two in-memory pages as restore. A reader
+    // can drop retired erase rows without changing the visible page. This
+    // comparison is never a checkpoint, peer agreement or identity proof.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn matching_ink(&self, current: &str, version: &str, page: &str) -> R<bool> {
+        if !crate::catalogue::uuid(page) {
+            return Err(INVALID);
+        }
+        let key = format!("{page}/ink");
+        let a = self.view(&key, self.selected(current)?.as_deref())?;
+        let b = self.view(&key, self.selected(version)?.as_deref())?;
+        if !a.present() || !b.present() {
+            return Ok(a.present() == b.present());
+        }
+        if a.hash()? == b.hash()? {
+            return Ok(true);
+        }
+        use delta::Cached::{Original, Page};
+        let same = match (&a, &b) {
+            (Original(raw, _), Page(clean)) | (Page(clean), Original(raw, _)) => {
+                ink::import_retired_erases(raw).as_deref() == Some(clean.page())
+            }
+            (Original(a, _), Original(b, _)) => {
+                let left = ink::import_retired_erases(a);
+                let right = ink::import_retired_erases(b);
+                left.as_deref().unwrap_or(a) == right.as_deref().unwrap_or(b)
+            }
+            _ => false,
+        };
+        Ok(same)
     }
 
     /// Restore one page by adding erasures and fresh records. Never move
@@ -223,13 +312,35 @@ impl Log {
             ..Batch::default()
         };
         let key = format!("{page}/ink");
-        let current = self.read("", &key, &mut fetch)?;
-        let target = self.read(version, &key, &mut fetch)?;
+        // A held replacement may look valid on its own. Only a selected
+        // original may use the tablet's verified projection for authoring.
+        // Keep the exact signed predecessor for capture and later replay.
+        let mut selected = |pin: &str| -> R<_> {
+            let have = self.selected(pin)?;
+            match self.view(&key, have.as_deref())? {
+                delta::Cached::Original(raw, _) => {
+                    let clean = ink::import_retired_erases(&raw);
+                    Ok((Some(raw), clean, false))
+                }
+                view => Ok((
+                    view.bytes(self, &mut fetch)?,
+                    None,
+                    matches!(view, delta::Cached::Opaque(_)),
+                )),
+            }
+        };
+        let (current, live_page, held) = selected("")?;
+        let (target, prior_page, prior_held) = selected(version)?;
+        if (held && prior_page.is_some()) || (prior_held && live_page.is_some()) {
+            return Err(UNREADABLE);
+        }
+        let before = live_page.as_deref().or(current.as_deref());
+        let goal = prior_page.as_deref().or(target.as_deref());
         let blank = ink::empty_page(page).ok_or(INVALID)?;
-        let desired = target.as_deref().unwrap_or(&blank);
+        let desired = goal.unwrap_or(&blank);
         let mut mapping = BTreeMap::new();
-        if target != current {
-            let live = current.as_deref().unwrap_or(&blank);
+        if before != goal {
+            let live = before.unwrap_or(&blank);
             // Live property assignments use a private writer bound to the
             // exact edit. Recreated records must be stable across other edits.
             let desired_hash = ink::native_hash(desired).ok_or(UNREADABLE)?;
@@ -295,4 +406,75 @@ impl Log {
         }
         Ok(changes)
     }
+}
+
+#[test]
+fn current_and_historical_erases_use_the_overlay_the_writer_saw() -> R<()> {
+    let mut log = Log::new(Vault::new(&[3; 16], &[4; 32])?);
+    let page = "10000000-1111-4111-8111-111111111111";
+    let ink = format!("{page}/ink");
+    let overlay = format!("{page}/overlay");
+    let original = include_bytes!("../../../../fixtures/ferrari-bridge-real-page.rm").to_vec();
+    let pen = ink::live_lines(&original)
+        .unwrap()
+        .into_keys()
+        .min()
+        .unwrap();
+    let label = serde_json::json!({"shapes":[{
+        "shapeId":"title","kind":"text","props":{"text":"X"},
+        "x":1,"y":2,"rotation":0,"version":{"actor":"a","ts":1},
+        "state":"live","renderRevision":"c",
+        "rendered":[{"partKey":"glyph:0","sourceLength":1,"contentHash":"b",
+          "items":[{"authorUuid":ink::uuid_string(pen.0),"clock":pen.1}]}]
+    }]})
+    .to_string()
+    .into_bytes();
+    let mut first = Batch::default();
+    first.put(ink.clone(), None, Some(original.clone()))?;
+    first.put(overlay.clone(), None, Some(label.clone()))?;
+    let initial = log.prepare(WriteContext::new(&[8; 32], 1, (0, 0), 1, 0), "edit", first)?;
+    log.receive(&initial.save, &initial.objects)?;
+    let seen = log.index.have.clone();
+    let mut after = original.clone();
+    ink::retire_lines(&mut after, [pen].into()).unwrap();
+    let mut erase = Batch::default();
+    erase.put(ink.clone(), Some(original.clone()), Some(after.clone()))?;
+
+    // Erasing the title must remove its inherited binding too.
+    let name = format!("page-{page}/name");
+    erase.put(name.clone(), None, Some(b"Title".to_vec()))?;
+    let mut live = erase.clone();
+    log.cache.borrow_mut().clear();
+    log.follow_lines(&mut live, &seen)?;
+    assert!(log.cache.borrow().contains_key(&overlay));
+    assert!(live.entries.contains_key(&overlay));
+    let expected = ink::native_changes(Some(&original), &after).unwrap();
+    assert!(live.captured_ink.get(&ink) == Some(&Change::Native(expected)));
+    assert!(!live.entries.contains_key(&ink));
+    let published = log.prepare(
+        WriteContext::new(&[7; 32], 1, (0, 0), 2, 0),
+        "edit",
+        erase.clone(),
+    )?;
+    let mut peer = log.clone();
+    peer.receive(&published.save, &published.objects)?;
+    assert_eq!(
+        peer.read("", &name, |_| Err(MISSING))?,
+        Some(b"Title".to_vec())
+    );
+
+    // Another tab has since removed the binding. A delayed pen save must
+    // still follow the original label, even with the latest view cached.
+    let mut remove = Batch::default();
+    remove.put(overlay.clone(), Some(label), None)?;
+    let next = log.prepare(WriteContext::new(&[9; 32], 1, (0, 0), 2, 0), "edit", remove)?;
+    log.receive(&next.save, &next.objects)?;
+    log.view(&overlay, None)?;
+    let mut stale = erase.clone();
+    log.follow_lines(&mut stale, &seen)?;
+    assert_eq!(live.entries, stale.entries);
+    assert!(live.captured_ink == stale.captured_ink);
+    log.follow_lines(&mut erase, &log.index.have)?;
+    assert!(!erase.entries.contains_key(&overlay));
+    Ok(())
 }

@@ -125,3 +125,53 @@ test('batch reads preserve request order and stop when verification fails', asyn
     })
     expect(replay).toEqual({ seen: [2, 1], error: 'Missing revision' })
 })
+
+// Strict transactions can commit a deletion before the browser credits
+// the freed space. Simulate exactly one stale quota response or a full disk.
+for (const scenario of ['cover', 'book', 'full'] as const) test(`recheck quota after eviction (${scenario})`, async ({ page }) => {
+    const result = await page.evaluate(async scenario => {
+        const disk = new (window.storage.constructor as typeof IdbStorage)('weft-encrypted/quota', 'covers/')
+        if (scenario === 'cover') await disk.set('covers/old', Uint8Array.of(4))
+        await disk.set('older', Uint8Array.of(1))
+        await disk.set('recent', Uint8Array.of(2))
+        const removed: string[] = []
+        const refreshAt: number[] = []
+        Object.defineProperty(navigator.storage, 'estimate', { value: async () => {
+            refreshAt.push(writes)
+            // Padded usage figures do not tell us whether a write will fit.
+            return { quota: 1 << 30, usage: 0 }
+        } })
+        disk.makeRoom = async () => {
+            const victim = ['older', 'recent'][removed.length]
+            if (!victim) return false
+            await disk.removeIf(victim, [], names => names)
+            removed.push(victim)
+            return async () => { await disk.set(victim, Uint8Array.of(1)) }
+        }
+        const put = IDBObjectStore.prototype.put
+        let writes = 0
+        IDBObjectStore.prototype.put = function (value, key) {
+            const request = put.call(this, value, key)
+            if (key === 'incoming' && (++writes <= 2 || scenario === 'full')) {
+                const tx = this.transaction
+                request.addEventListener('success', () => {
+                    Object.defineProperty(tx, 'error', { value: new DOMException('Full', 'QuotaExceededError') })
+                    tx.abort()
+                })
+            }
+            return request
+        }
+        let error = ''
+        try { await disk.setStrict('incoming', Uint8Array.of(3)) }
+        catch (reason) { error = (reason as DOMException).name }
+        finally { IDBObjectStore.prototype.put = put }
+        return { error, removed, writes, refreshAt, keys: await disk.keys('') }
+    }, scenario)
+    if (scenario === 'cover') expect(result).toEqual({
+        error: '', removed: [], writes: 3, refreshAt: [1, 2], keys: ['incoming', 'older', 'recent'],
+    })
+    else if (scenario === 'full') expect(result).toEqual({
+        error: 'QuotaExceededError', removed: ['older', 'recent'], writes: 5, refreshAt: [1, 2, 3, 4], keys: ['older', 'recent'],
+    })
+    else expect(result).toEqual({ error: '', removed: ['older'], writes: 3, refreshAt: [1, 2], keys: ['incoming', 'recent'] })
+})

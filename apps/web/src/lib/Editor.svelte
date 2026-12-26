@@ -82,6 +82,10 @@
         return controller?.idleNotebook
     }
 
+    export function imagesOnline() {
+        controller?.imagesOnline()
+    }
+
     export function guestTextDraft() {
         return controller?.guestTextDraft
     }

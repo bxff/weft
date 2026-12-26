@@ -626,7 +626,7 @@ impl<'a> Page<'a> {
         Some(seen)
     }
 
-    fn verify(&self, new: &[Key], mut touched: HashSet<Key>) -> Option<()> {
+    pub(super) fn verify(&self, new: &[Key], mut touched: HashSet<Key>) -> Option<()> {
         if new.is_empty() && touched.is_empty() {
             return Some(());
         }

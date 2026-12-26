@@ -16,13 +16,14 @@
     let props: {
         book: Notebook
         share: ShareKey
+        startPage?: string
         signal: AbortSignal
         failed: (reason: 'denied' | 'open', copies?: GuestRecovery) => void
     } = $props()
 
     // The parent keys this component by session. A sync finishing after
     // revocation must observe this session's aborted signal after unmount.
-    const { book, share, signal, failed } = untrack(() => ({ ...props }))
+    const { book, share, startPage, signal, failed } = untrack(() => ({ ...props }))
     const viewer = $derived(share.role === 'view')
     const pdf = new NotebookPdf()
     const tools: NonNullable<NotebookPage['tools']> = {}
@@ -75,10 +76,11 @@
         const next = new AbortController()
         const active = AbortSignal.any([signal, next.signal])
         let version = journal.revision
-        const load = (key: string) => book.read(version, key)
+        const load = (key: string, request?: AbortSignal) => book.read(version, key, request)
         const view = await pageView(selected, journal, load, pdf, active, viewer,
             () => load('templates'))
         if (signal.aborted || blocked) return
+        view.assetFingerprint = name => book.fileFingerprint(version, selected + '/' + name)
         const draft = viewer ? undefined : book.localText(selected)
         // A link change or pagehide may clear copies before the local read
         // resolves. A later mount must check its own page and authorization.
@@ -233,7 +235,7 @@
         window.addEventListener('focus', wake, { signal: events.signal })
         document.addEventListener('visibilitychange', wake, { signal: events.signal })
         opening = setTimeout(() => failed('open'), 30_000)
-        void read().catch(() => { if (!signal.aborted) failed('open') })
+        void read(startPage).catch(() => { if (!signal.aborted) failed('open') })
         return () => {
             forgetCopies()
             clearTimeout(opening)

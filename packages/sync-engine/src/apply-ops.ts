@@ -742,12 +742,41 @@ function applyLocalOps(
                 break
             }
             case 'paste-ink': {
-                if (op.onNewLayer && (!newLayer || op.layer)) throw Error('Expected a layer created in this batch')
-                const parentId = op.onNewLayer ? newLayer : op.layer && layerRefToId(doc, resolve(op.layer))
-                if (op.layer && !parentId) throw Error('The selected layer is no longer available')
-                const line = doc.appendLine({ ...op.source, moveId: null }, { authorUuid: opts.authorUuid, ...(parentId && { parentId }) })
-                writeInkColor(line, op.argb)
-                bind(op, line)
+                // A paste run only appends. A following layer or ordering
+                // operation can change both the destination and its frontier.
+                // Keep the original owner distinct from any string a caller
+                // can supply, including the display key for a system layer.
+                const layers = new Map<LayerRef['authorUuid'], Map<number, CrdtId>>()
+                let fallback: CrdtId | undefined
+                let mark = op
+                doc.withLineAppender(opts.authorUuid, append => {
+                    while (true) {
+                        let parentId: CrdtId
+                        if (mark.onNewLayer) {
+                            if (!newLayer || mark.layer) throw Error('Expected a layer created in this batch')
+                            parentId = newLayer
+                        } else if (mark.layer) {
+                            const target = resolve(mark.layer)
+                            const byClock = layers.get(target.authorUuid) ?? new Map<number, CrdtId>()
+                            const layer = byClock.get(target.clock) ?? layerRefToId(doc, target)
+                            if (!layer) throw Error('The selected layer is no longer available')
+                            byClock.set(target.clock, layer)
+                            layers.set(target.authorUuid, byClock)
+                            parentId = layer
+                        } else {
+                            const layer = fallback ?? doc.defaultLayerId()
+                            if (!layer) throw Error('document has no layer group to append into')
+                            parentId = fallback = layer
+                        }
+                        const line = append({ ...mark.source, moveId: null }, parentId)
+                        writeInkColor(line, mark.argb)
+                        bind(mark, line)
+                        const next = ops[i + 1]
+                        if (next?.type !== 'paste-ink') break
+                        mark = next
+                        i++
+                    }
+                })
                 break
             }
             case 'set-ink-index':

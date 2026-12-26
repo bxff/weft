@@ -19,7 +19,7 @@
     const choices = new SvelteMap<string, Choice>()
     const checked = new SvelteSet<string>()
     let showIncoming = $state(false)
-    const failures = new SvelteMap<string, boolean>()
+    const failures = new SvelteSet<string>()
     let index = $state(0)
     let before = $state<State>('loading')
     let after = $state<State>('loading')
@@ -60,8 +60,10 @@
     function report(side: 'before' | 'after', state: State) {
         if (side === 'before') before = state
         else after = state
-        const key = index + '/' + side
-        if (state === 'failed') failures.set(key, true)
+        // Switching between Main and the branch must not dismiss an error
+        // on the other background. Only a successful retry can clear it.
+        const key = index + '/' + (side === 'before' ? beforeSide : side)
+        if (state === 'failed') failures.add(key)
         if (state === 'ready') failures.delete(key)
     }
 </script>

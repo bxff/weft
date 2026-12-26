@@ -159,9 +159,9 @@ export function rootTextFormatState(seq: CrdtSequence<string | number>, order: C
     for (const id of order) {
         const item = seq.getItem(id)!
         const code = item.value
-        if (typeof code !== 'number' || item.deletedLength ||
-            (!isEndMarker(item.leftId) && !seq.has(item.leftId)) ||
-            (!isEndMarker(item.rightId) && !seq.has(item.rightId))) continue
+        if (typeof code !== 'number' || item.deletedLength) continue
+        const { leftId, rightId } = item.formatOrigins ?? item
+        if ((!isEndMarker(leftId) && !seq.has(leftId)) || (!isEndMarker(rightId) && !seq.has(rightId))) continue
         if (code === 1 || code === 3) {
             pending.add(item)
         } else if ((code === 2 || code === 4) && id.part2 > 0) {

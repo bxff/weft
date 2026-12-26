@@ -3,7 +3,7 @@ import {
     Pen, PenColor, ParagraphStyle, RmDocument, crdtId, crdtIdKey, imageMoveOrigin,
     linearizeRootText, rootTextCharPositions, type Line,
 } from '@weft/rm-format'
-import { applyOps, type LocalOp } from '../src/apply-ops'
+import { applyOps, layerIdToRef, type LocalOp } from '../src/apply-ops'
 import { pageText } from '../src/page-text'
 
 const author = 'ca5e00a0-0000-4000-a000-000000000001'
@@ -77,4 +77,56 @@ test('reservation cannot lower the page maximum or wrap around the clock limit',
         expect(() => apply(value)).toThrow(/clock/i)
         expect(doc.serialize()).toEqual(before)
     }
+})
+
+test('a paste scans each layer once and mints the same marks as separate appends', () => {
+    const doc = RmDocument.empty(tablet)
+    const lower = layerIdToRef(doc, doc.defaultLayerId()!)
+    const upper = layerIdToRef(doc, doc.createLayer('Upper', { authorUuid: tablet }))
+    const old = doc.appendLine(source, { authorUuid: tablet })
+    const control = RmDocument.parse(doc.serialize())
+    const ops = Array.from({ length: 90 }, (_, i) => ({
+        type: 'paste-ink' as const,
+        ...(i % 3 === 1 ? { layer: upper } : i % 3 === 2 ? { layer: lower } : {}),
+        ...(i % 2 ? { argb: 0xff123456 } : {}),
+        source: { ...source, moveId: old.itemId, points: [{ ...source.points[0]!, x: i }] },
+    }))
+    const unchanged = structuredClone(ops)
+    const opts = { authorUuid: author, clockFloor: 900 }
+    const expected = ops.map(op => applyOps(control, { shapes: [] }, [op], opts).nativeIds!.get(op))
+    let scans = 0, clocks = 0
+    const frontier = doc.appendFrontier.bind(doc), clock = doc.maxClock.bind(doc)
+    doc.appendFrontier = parent => { scans++; return frontier(parent) }
+    doc.maxClock = () => { clocks++; return clock() }
+    const result = applyOps(doc, { shapes: [] }, ops, opts)
+    expect(ops.map(op => result.nativeIds!.get(op))).toEqual(expected)
+    expect(ops).toEqual(unchanged)
+    expect(doc.serialize()).toEqual(control.serialize())
+    expect(doc.blocks.filter(b => b.type === 'sceneLineItem' && b.line?.moveId)).toHaveLength(0)
+    expect(scans).toBe(2)
+    expect(clocks).toBeLessThanOrEqual(2)
+})
+
+test('a layer creation ends the old paste run and a missing target still rejects the next paste', () => {
+    const doc = RmDocument.empty(tablet)
+    const home = doc.defaultLayerId()!
+    const ops: LocalOp[] = [
+        { type: 'paste-ink', source }, { type: 'paste-ink', source },
+        { type: 'create-layer', label: 'New' },
+        { type: 'paste-ink', source, onNewLayer: true }, { type: 'paste-ink', source },
+        { type: 'paste-ink', source, onNewLayer: true },
+    ]
+    const options = { authorUuid: author, clockFloor: 900 }
+    const { nativeIds } = applyOps(doc, { shapes: [] }, ops, options)
+    const added = doc.layers()[1]!.nodeId
+    expect([...nativeIds!.values()].map(id => id.clock)).toEqual([901, 902, 907, 908, 909])
+    expect(doc.blocks.flatMap(b => b.type === 'sceneLineItem' ? [b.parentId] : []))
+        .toEqual([home, home, added, home, added])
+    const missing = { authorUuid: author, clock: 800 }
+    expect(() => applyOps(doc, { shapes: [] }, [
+        { type: 'paste-ink', source }, { type: 'paste-ink', source, layer: missing },
+    ], options)).toThrow('The selected layer is no longer available')
+    expect(() => applyOps(doc, { shapes: [] }, [
+        { type: 'paste-ink', source }, { type: 'paste-ink', source, onNewLayer: true },
+    ], options)).toThrow('Expected a layer created in this batch')
 })

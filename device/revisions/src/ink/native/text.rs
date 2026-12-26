@@ -8,6 +8,7 @@ pub(super) use order::TextOrder;
 
 /// Only check new output. The bytes of an original observation stay intact
 /// even when the reader would later partition a long run at an insertion.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn tablet_text_compatible(page: &[u8]) -> bool {
     let Some(mut data) = page.strip_prefix(HEADER) else {
         return false;
@@ -574,10 +575,16 @@ impl<'a> Text<'a> {
     }
     pub(super) fn read(
         header: Header,
-        mut b: &'a [u8],
+        b: &'a [u8],
         s: &Slots,
         remaining: &mut usize,
     ) -> Option<Self> {
+        let text = Self::decode(header, b, s, remaining)?;
+        disjoint(&text.spans().collect())?;
+        Some(text)
+    }
+
+    fn decode(header: Header, mut b: &'a [u8], s: &Slots, remaining: &mut usize) -> Option<Self> {
         let id = s.key(&mut b, 0x1f)?;
         let mut body = sub(&mut b, 0x2c)?;
         let mut list = sub(&mut body, 0x1c)?;
@@ -603,21 +610,105 @@ impl<'a> Text<'a> {
         }
         require(styles_raw.is_empty() && paragraph.is_empty() && body.is_empty())?;
         let shell = Shell::read(header, id, b, s)?;
-        let text = Self {
+        Some(Self {
             shell,
             runs,
             styles,
-        };
-        disjoint(&text.spans().collect())?;
+        })
+    }
+
+    // The old editor used scalar clocks for a whole column. The SDK
+    // selects this view only when a run starts inside another string's
+    // UTF-16 range. Keep that view read-only. In particular, never split
+    // these bytes, reinterpret a style target, or emit surrogate halves.
+    pub(super) fn retained(
+        header: Header,
+        b: &'a [u8],
+        s: &Slots,
+        remaining: &mut usize,
+        table: &Table,
+    ) -> Option<Self> {
+        let mut text = Self::decode(header, b, s, remaining)?;
+        require(header == [0, 1, 1, 7] && text.shell.id == END && !text.has_extra())?;
+        let rows = &text.runs.0;
+        if rows.is_empty() {
+            require(text.styles.is_empty())?;
+            return Some(text);
+        }
+        let slot = rows.first()?.0 .0;
+        require(
+            slot != 0
+                && rows.values().all(|r| {
+                    r.links.id.0 == slot
+                        && r.links.id.1 > 0
+                        && r.links.deleted == 0
+                        && (!r.value.is_empty() || matches!(r.format, Some(1..=4)))
+                })
+                && !text.runs.stored(table),
+        )?;
+        let scalar = crate::codec::roots::scalar_view(rows.values().map(|r| {
+            let (s, c) = r.links.id;
+            let n = if r.value.chars().any(|ch| ch.len_utf16() > 1) {
+                r.len
+            } else {
+                0
+            };
+            (s, c, n)
+        }));
+        if scalar {
+            for run in text.runs.0.values_mut() {
+                run.len = run.value.chars().count().max(1) as u64;
+            }
+        } else {
+            require(text.split_literal(table))?;
+        }
+        let spans = text.spans().collect();
+        disjoint(&spans)?;
+        let rows = text.runs.0.values();
+        require(rows.clone().all(|r| {
+            [r.links.left, r.links.right]
+                .into_iter()
+                .all(|k| k == END || k.1 < r.links.id.1 && covering(&spans, k).is_some())
+        }))?;
+        let items = rows
+            .map(|r| changes::sequence_item(r.links, r.len, table))
+            .collect::<Vec<_>>();
+        let order = crate::order::edit_slices(&items, true).ok()?;
+        require(order.len() <= MAX_RECORDS)?;
+        let mut styled = text
+            .styles
+            .keys()
+            .copied()
+            .filter(|k| *k != END)
+            .collect::<BTreeSet<_>>();
+        for run in text.runs.0.values() {
+            let mut clock = run.links.id.1;
+            for ch in run.value.chars() {
+                if ch == '\n' {
+                    styled.remove(&(slot, clock));
+                }
+                clock += if scalar { 1 } else { ch.len_utf16() as u64 };
+            }
+        }
+        require(styled.is_empty())?;
         Some(text)
+    }
+
+    pub(super) fn last_utf16_clock(&self) -> u64 {
+        self.runs
+            .0
+            .values()
+            .map(|run| run.links.id.1 + run.value.encode_utf16().count().max(1) as u64 - 1)
+            .max()
+            .unwrap_or_default()
     }
 
     // 3.29 orders chronological strings by UTF-16 clock. A literal can
     // separate a single pair of units that cannot become two UTF-8 rows.
-    // Recognize the cut only for showing the complete original as pending.
+    // Only a complete original can preserve such a cut byte for byte.
     pub(super) fn split_literal(&self, table: &Table) -> bool {
         let rows = &self.runs.0;
-        if self.runs.stored(table) || rows.keys().any(|&(s, c)| s == 0 || c == 0) {
+        if rows.keys().any(|&(s, c)| s == 0 || c == 0) || self.runs.stored(table) {
             return false;
         }
         let items: Vec<_> = rows

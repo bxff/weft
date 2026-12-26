@@ -162,8 +162,8 @@ pub(super) struct Projection {
 impl Projection {
     /// A claimed stroke must be attached to the original native layer.
     /// Older records without a layer still have to agree on one parent.
-    pub(super) fn check(&self, page: &[u8]) -> R<()> {
-        let live = ink::live_lines(page).ok_or(UNREADABLE)?;
+    pub(super) fn check(&self, page: &[u8], original: bool) -> R<()> {
+        let live = ink::binding_lines(page, original).ok_or(UNREADABLE)?;
         let mut layers = self.layers.clone();
         for (id, &owner) in &self.claims {
             let parent = live.get(id).ok_or(UNREADABLE)?.1;

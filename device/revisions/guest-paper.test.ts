@@ -75,13 +75,16 @@ async function draw(editor: Stream, x: number) {
     return editor.propose((await editor.edits(new Map([[ink, doc.serialize()]])))(), 'edit')
 }
 
-for (const change of ['document', 'sheet', 'zoom']) for (const published of [false, true]) {
-    test('retain an offline annotation across a ' + change + ' change ' + (published ? 'after' : 'before') + ' publication', async () => {
+for (const change of ['document', 'sheet', 'zoom', 'orientation', 'edition', 'EPUB to PDF']) for (const published of [false, true]) {
+    const book = change === 'edition' || change === 'EPUB to PDF'
+    test('keep offline annotations on their paper (' + change + ', ' + (published ? 'after' : 'before') + ' publication)', async () => {
         const { streams, make, main, owner } = setup()
         const publications: Sealed[] = []
         owner.project = async ({ stream }, shared) => {
             const files = new Map<string, Uint8Array>()
             for (const key of ['content', 'pdf', ink]) files.set(key, await read(stream, key))
+            // The reader receives the printed paper, never the EPUB archive.
+            if (book) files.set('content', encode({ ...decode(files.get('content')!), fileType: 'pdf' }))
             const batch = (await shared.edits(files))()
             stream.log.projection(batch)
             const proposal = await shared.propose(batch, 'project')
@@ -94,7 +97,9 @@ for (const change of ['document', 'sheet', 'zoom']) for (const published of [fal
                 name: 'Plans', parent: '', createdTime: 0, orientation: 'portrait', pdfPages: 2,
                 pages: [{ id: page, fileIndex: 0 }, { id: second, fileIndex: 1 }],
             })))
+            if (book) content.fileType = 'epub'
             const original = new Map([['content', encode(content)], ['pdf', bytes('A')]])
+            if (book) original.set('epub', bytes('first edition'))
             await main.commit(new Map([...original, [ink, RmDocument.empty(crypto.randomUUID()).serialize()]]))
             await branches.create('Annotations')
             const draft = owner.current
@@ -112,9 +117,14 @@ for (const change of ['document', 'sheet', 'zoom']) for (const published of [fal
                 for (const p of content.cPages.pages) p.redir = { value: 1 - p.redir.value, timestamp: '1:9' }
             }
             if (change === 'zoom') content.customZoomScale = 2
-            await main.commit(new Map([change === 'document' ? ['pdf', bytes('B')] : ['content', encode(content)]]))
+            if (change === 'orientation') content.orientation = 'landscape'
+            if (change === 'EPUB to PDF')
+                await main.commit(new Map([['epub', null], ['content', encode({ ...content, fileType: 'pdf' })]]))
+            else await main.commit(new Map([change === 'document' ? ['pdf', bytes('B')]
+                : change === 'edition' ? ['epub', bytes('replacement with the same PDF')] : ['content', encode(content)]]))
             await branches.apply(await branches.review('update'), new Map(), new Set([page, second]))
             const exchange = () => branches.exchange(new AbortController().signal)
+            if (book) expect(draft.log.current_projection(shared.log)).toBeFalse()
             if (published) await exchange()
             await deliver(shared, offline)
             const withheld = { sharing: 'edit', paper: true }

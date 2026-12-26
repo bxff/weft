@@ -283,7 +283,11 @@ export function storedTextSequence(items: readonly TextItem[], authors?: Readonl
     for (const item of items) {
         const count = runLength(item)
         if (!count) continue
-        sequence.merge({ ...item, leftId: tail, rightId: END_MARKER, value: item.value ?? '' })
+        // Physical order tells us where a marker appears, not whether the
+        // two clocks it references are present in this text.
+        const view: CrdtSequenceItem<string | number> = { ...item, leftId: tail, rightId: END_MARKER, value: item.value ?? '' }
+        if (typeof item.value === 'number') view.formatOrigins = { leftId: item.leftId, rightId: item.rightId }
+        sequence.merge(view)
         tail = crdtId(item.itemId.part1, item.itemId.part2 + count - 1)
     }
     return sequence
@@ -837,6 +841,32 @@ class Projection {
         const values = this.values.subarray(0, this.count)
         return transfer(this.data.subarray(0, this.offset), values, api => api.encode()).data.slice()
     }
+}
+
+/** Compare a text draft across page rewrites. Use the actual encoder so
+ * origins, tombstones, width registers and unrecognized fields still count.
+ * Only file-local author numbers and paragraph map iteration order can vary. */
+export function rootTextIdentity(root: RootTextBlock | null, authors: ReadonlyMap<number, string>) {
+    if (!root) return { bytes: EMPTY, authors: '' }
+    const name = (slot: number) => slot === 0 ? '' : authors.get(slot)?.toLowerCase() ?? '?' + slot
+    const slots = new Map([['', 0]])
+    const projection = new Projection()
+    projection.id = ({ part1, part2 }) => {
+        const writer = name(part1)
+        if (!slots.has(writer)) slots.set(writer, slots.size)
+        projection.n(slots.get(writer)!)
+        projection.n(part2)
+    }
+    // Sort by the resolved paragraph anchor before assigning local numbers
+    // in first-use order. Text items themselves stay in native order.
+    const entries = [...root.text.styles].map(entry => {
+        const [slot, clock] = entry[0].split(':')
+        return { key: name(Number(slot)) + ':' + clock, entry }
+    })
+    entries.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
+    const styles = new Map(entries.map(row => row.entry))
+    projection.block({ ...root, text: { ...root.text, styles } })
+    return { bytes: projection.finish(), authors: [...slots.keys()].join(',') }
 }
 
 export function writeBlocks(blocks: Iterable<RmBlock>): Uint8Array {

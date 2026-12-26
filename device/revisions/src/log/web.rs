@@ -40,6 +40,82 @@ impl Blobs {
     }
 }
 
+// Share compiled code only. The disposable worker has its own Wasm memory.
+#[wasm_bindgen]
+pub fn compiled_module() -> JsValue {
+    wasm_bindgen::module()
+}
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(typescript_type = "Map<string, Uint8Array>")]
+    pub type PaperObjects;
+    #[wasm_bindgen(method, structural, catch)]
+    fn get(this: &PaperObjects, id: &str) -> Result<Option<Vec<u8>>, JsValue>;
+}
+
+// Fetch one ciphertext at a time. Chunks::read verifies every object ID,
+// authenticated chunk, length and final digest before returning any bytes.
+#[wasm_bindgen]
+pub fn read_pdf(vault: &Vault, plan: &str, objects: &PaperObjects) -> R<Vec<u8>> {
+    let paper: wire::Chunks = parse(plan)?;
+    paper.read(vault, delta::ASSET, |id| {
+        objects.get(id).map_err(|_| MISSING)?.ok_or(MISSING)
+    })
+}
+
+// A partial read never touches the live timeline, outbox or cached files.
+#[wasm_bindgen]
+pub struct OpeningPaper {
+    vault: Vault,
+    save: Save,
+    chunks: wire::Chunks,
+    cursor: wire::Cursor,
+    bytes: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl OpeningPaper {
+    pub fn step(&mut self, log: &mut ClientLog, objects: &PaperObjects) -> R<Option<bool>> {
+        let piece = self
+            .chunks
+            .next(&mut self.cursor, &self.vault, delta::ASSET, |id| {
+                objects.get(id).map_err(|_| MISSING)?.ok_or(MISSING)
+            })?;
+        match piece {
+            wire::Step::Loaded => return Ok(None),
+            wire::Step::Plaintext(raw) => {
+                self.bytes.extend_from_slice(&raw);
+                return Ok(None);
+            }
+            wire::Step::Complete => (),
+        }
+        if self.bytes.len() != self.chunks.len as usize || !self.bytes.starts_with(b"%PDF-") {
+            return Err(INVALID);
+        }
+        // A concurrent edit may have arrived while reading the paper. Apply
+        // the same signed save to the current log, never replace its suffix.
+        if self.vault.scope != log.0.vault.scope
+            || !self
+                .vault
+                .keys
+                .iter()
+                .map(|k| k.id)
+                .eq(log.0.vault.keys.iter().map(|k| k.id))
+        {
+            return Err(INVALID);
+        }
+        let mut verified = Some((self.chunks.clone(), std::mem::take(&mut self.bytes)));
+        let fresh = log
+            .0
+            .receive_opening(&self.save, |_| Err(MISSING), Some(&mut verified))?;
+        if fresh {
+            log.1 = verified;
+        }
+        Ok(Some(fresh))
+    }
+}
+
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct EditSet(Batch);
@@ -103,7 +179,7 @@ impl EncryptedCheckpoint {
 }
 
 #[wasm_bindgen]
-pub struct ClientLog(Log);
+pub struct ClientLog(Log, Option<(wire::Chunks, Vec<u8>)>);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,13 +211,13 @@ struct ReadHeader {
 impl ClientLog {
     #[wasm_bindgen(constructor)]
     pub fn new(vault: &Vault) -> Self {
-        Self(Log::new(vault.clone()))
+        Self(Log::new(vault.clone()), None)
     }
     pub fn scope(&self) -> String {
         self.0.scope()
     }
     pub fn copy(&self) -> Self {
-        Self(self.0.clone())
+        Self(self.0.clone(), None)
     }
     pub fn rotate(&self, next: &Vault, catalogue_parent: Option<String>) -> R<Self> {
         let prev = &self.0.vault;
@@ -155,7 +231,7 @@ impl ClientLog {
         }
         let mut updated = self.0.clone();
         updated.vault = next.clone();
-        Ok(Self(updated))
+        Ok(Self(updated, None))
     }
     pub fn count(&self) -> usize {
         self.0.timeline.len()
@@ -378,6 +454,22 @@ impl ClientLog {
     pub fn separate_page(&self, id: &str, page: &str) -> R<bool> {
         self.0.separate_page(id, page)
     }
+    pub fn retained_original(&self, id: &str, key: &str) -> bool {
+        self.0.retained_original(id, key)
+    }
+    pub fn backup_objects(&self) -> R<String> {
+        json(
+            &self
+                .0
+                .backup_chunks()
+                .iter()
+                .map(|c| &c.ids)
+                .collect::<Vec<_>>(),
+        )
+    }
+    pub fn check_backup(&mut self, objects: &Blobs) -> R<()> {
+        self.0.check_backup(&objects.0)
+    }
     pub fn pending(&self) -> Vec<String> {
         self.0.pending()
     }
@@ -391,6 +483,23 @@ impl ClientLog {
         let r = self.0.ids.get(id).ok_or(MISSING)?;
         let e = &self.0.timeline[r];
         json(&(r.writer.as_str(), r.seq, e.kind.as_str(), e.time, r.clock))
+    }
+    // Only the owner stream may use its own key for this detached read.
+    // Resolve the selection here, in the same verified log as read().
+    pub fn pdf_plan(&self, version: &str) -> R<Option<String>> {
+        use delta::{Cached, File};
+        if !self.reduced() || self.0.linked.is_some() {
+            return Ok(None);
+        }
+        let have = self.0.selected(version)?;
+        match self.0.view("pdf", have.as_deref())? {
+            Cached::File(File::External(c)) | Cached::Opaque(File::External(c))
+                if !c.ids.iter().any(|id| self.0.inherited_assets.contains(id)) =>
+            {
+                json(&c).map(Some)
+            }
+            _ => Ok(None),
+        }
     }
     pub fn read_objects(&self, v: &str, key: &str) -> R<Vec<String>> {
         self.0.read_objects(v, key)
@@ -424,6 +533,63 @@ impl ClientLog {
     }
     pub fn receive(&mut self, save: &str, objects: &Blobs) -> R<bool> {
         self.0.receive(&parse(save)?, &objects.0)
+    }
+    pub fn initial_paper(&self, encoded: &str) -> Option<OpeningPaper> {
+        if self.reduced() || self.0.linked.is_some() {
+            return None;
+        }
+        let save: Save = parse(encoded).ok()?;
+        let (header, body, refs) = save.open(&self.0.vault, &Objects::new()).ok()?;
+        let chunks = body.edits.get("pdf")?.chunks()?;
+        if !matches!(header.kind.as_str(), "import" | "edit")
+            || !body.observed.is_empty()
+            || !body.inherited.is_empty()
+            || !refs.is_empty()
+            || chunks.ids.len() < 2
+            || chunks.len > 128 << 20
+            || chunks.ids.len() > MAX_OBJECT_BYTES / (4 << 20)
+            || body
+                .edits
+                .iter()
+                .any(|(key, c)| key != "pdf" && c.chunks().is_some())
+        {
+            return None;
+        }
+        let mut ids = chunks.ids.clone();
+        ids.sort_unstable();
+        if ids != save.objects {
+            return None;
+        }
+        Some(OpeningPaper {
+            vault: self.0.vault.clone(),
+            save,
+            chunks: chunks.clone(),
+            cursor: wire::Cursor::default(),
+            bytes: Vec::with_capacity(chunks.len as usize),
+        })
+    }
+    pub fn receive_for_pdf(&mut self, save: &str, objects: &Blobs) -> R<bool> {
+        let save: Save = parse(save)?;
+        check_size(&objects.0, save.objects.iter())?;
+        let mut pdf = None;
+        let fresh = self
+            .0
+            .receive_opening(&save, |id| objects.read(id), Some(&mut pdf))?;
+        if fresh && pdf.is_some() {
+            self.1 = pdf;
+        }
+        Ok(fresh)
+    }
+    pub fn take_pdf(&mut self, v: &str) -> R<Option<Vec<u8>>> {
+        let Some((chunks, bytes)) = self.1.take() else {
+            return Ok(None);
+        };
+        // Replay order need not match the version the editor selected.
+        let have = self.0.selected(v)?;
+        Ok(match self.0.view("pdf", have.as_deref())? {
+            delta::Cached::File(delta::File::External(current)) if current == chunks => Some(bytes),
+            _ => None,
+        })
     }
     pub fn header(&self, encoded: &str) -> R<String> {
         let h: ReadHeader = parse(encoded)?;
@@ -481,8 +647,62 @@ impl ClientLog {
     pub fn checkpoint_objects(&self, id: &str, bytes: &[u8]) -> R<Vec<String>> {
         self.0.checkpoint_objects(id, bytes)
     }
-    pub fn resume(&mut self, id: &str, objects: &Blobs) -> R<()> {
-        self.0.resume(id, &objects.0)
+    pub fn resume(&mut self, id: &str, objects: &Blobs, available: Option<String>) -> R<()> {
+        if !self.0.timeline.is_empty() {
+            return Err(HISTORY);
+        }
+        // Validate a remote snapshot before adopting its state. A stale
+        // inventory can list an index built from a newer selection.
+        let mut candidate = Self::new(&self.0.vault);
+        candidate.0.resume(id, &objects.0)?;
+        if let Some(ranges) = available {
+            if !candidate.checkpoint_covered(&ranges)? {
+                return Err(HISTORY);
+            }
+        }
+        *self = candidate;
+        Ok(())
+    }
+    // Only the verified prefix is confirmed by the checkpoint. Later
+    // entries in the live inventory can include local, unsent changes.
+    pub fn checkpoint_covered(&self, available: &str) -> R<bool> {
+        let Some(prefix) = &self.0.prefix else {
+            return Ok(true);
+        };
+        let ranges: Vec<Have> = parse(available)?;
+        Ok(missing(&prefix.have, &ranges)?.is_empty())
+    }
+    // A browser can cache PDF chunks directly from a checkpoint without
+    // the corresponding save bodies. Locate just the signed publications
+    // to recheck before evicting those chunks, not the entire history.
+    pub fn checkpoint_sources(&self, ids: Vec<String>) -> R<String> {
+        let mut wanted = BTreeSet::from_iter(ids);
+        let mut sources = BTreeSet::new();
+        let mut include = |rank: &Rank, refs: &[String]| {
+            if refs.iter().any(|id| wanted.contains(id)) {
+                if let Some(receipt) = self.0.timeline.get(rank) {
+                    sources.insert((rank.writer.clone(), rank.seq, receipt.id.clone()));
+                    for id in refs {
+                        wanted.remove(id);
+                    }
+                }
+            }
+        };
+        for row in self.0.paths.values().flat_map(|path| path.values()) {
+            if let Some(rank) = row.publications.first() {
+                include(rank, row.data.refs());
+            }
+        }
+        if let Some(prefix) = &self.0.prefix {
+            for (name, value) in &prefix.values {
+                if let delta::Cached::File(delta::File::External(chunks)) = value {
+                    if let Some(rank) = prefix.last.get(name) {
+                        include(rank, &chunks.ids);
+                    }
+                }
+            }
+        }
+        json(&sources)
     }
     pub fn reduced(&self) -> bool {
         self.0.prefix.is_some()
@@ -548,11 +768,14 @@ impl ClientLog {
             .find(|(r, _)| self.0.projected_by(&shared.0, r))
             .map(|(_, e)| e.id.clone())
     }
-    pub fn projection(&self, batch: &mut EditSet) {
+    pub fn projection(&self, batch: &mut EditSet) -> R<()> {
         self.0.mark_projection(&mut batch.0)
     }
     pub fn current_projection(&self, shared: &ClientLog) -> bool {
         self.0.current_projection(&shared.0, &shared.0.index.have)
+    }
+    pub fn matching_ink(&self, current: &str, v: &str, page: &str) -> R<bool> {
+        self.0.matching_ink(current, v, page)
     }
     pub fn already_restored(&self, current: &str, v: &str, page: &str) -> R<bool> {
         self.0.already_restored(current, v, page)

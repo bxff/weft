@@ -54,6 +54,18 @@ export async function initialize(sql: SQL, provision: (tx: SQL) => Promise<void>
         // Every existing row has the constant false default, so skip a scan.
         await tx`ALTER TABLE pack_streams ADD CONSTRAINT pack_streams_snapshot
           CHECK (NOT shared_snapshot OR (shared AND revision <= 1)) NOT VALID`;
+      }
+      const [covers] = await tx`SELECT 1 FROM pg_attribute WHERE attrelid='public.encrypted_covers'::regclass
+        AND attname='renderer' AND NOT attisdropped`;
+      if (!covers) {
+        // Unversioned previews remain usable by existing clients. A newer
+        // renderer may replace them without changing the notebook itself.
+        // A rolled-back relay only writes id, tip and bytes on conflict.
+        // Pin the version to the ciphertext it was actually declared on.
+        await tx`ALTER TABLE encrypted_covers ADD COLUMN renderer smallint NOT NULL DEFAULT 0,
+          ADD COLUMN renderer_id text`;
+      }
+      if (!snapshot || !covers) {
         await tx`UPDATE config SET value=${await inventory(tx)} WHERE key='inventory'`;
       }
       return;
@@ -104,7 +116,8 @@ export async function initialize(sql: SQL, provision: (tx: SQL) => Promise<void>
       );
       CREATE TABLE encrypted_covers(
         user_id text REFERENCES accounts ON DELETE CASCADE, library text NOT NULL, tip text NOT NULL,
-        id text NOT NULL, bytes bytea NOT NULL, PRIMARY KEY(user_id,library)
+        id text NOT NULL, bytes bytea NOT NULL, renderer smallint NOT NULL DEFAULT 0, renderer_id text,
+        PRIMARY KEY(user_id,library)
       );
       CREATE TABLE sync_window(
         user_id text REFERENCES accounts ON DELETE CASCADE, library text NOT NULL, root text NOT NULL,

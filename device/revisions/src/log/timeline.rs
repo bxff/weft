@@ -565,6 +565,8 @@ mod tests {
         let mut old = resumed.clone();
         assert!(!resumed.history_needs_originals(PAGE, &pin)?);
         assert!(visible(&mut resumed, &pin)? == expected);
+        assert!(resumed.prior_page_version(PAGE, &pin, &intermediate)?);
+        assert!(!resumed.prior_page_version(OTHER, &pin, &intermediate)?);
         assert_eq!(resumed.tag(), pin);
         assert_eq!(resumed.state_hash()?, state);
 
@@ -583,10 +585,11 @@ mod tests {
         assert!(old.history_needs_originals(PAGE, &pin)?);
         assert!(!old.history_needs_originals(OTHER, &pin)?);
         assert!(!old.history_needs_originals(PAGE, &ids[1000])?);
-        assert_eq!(
-            old.page_history(PAGE, &pin, "")?.saves[1].version,
-            log.until(&ids[1049])?
-        );
+        let selected = old.page_history(PAGE, &pin, "")?.saves[1].version.clone();
+        assert_eq!(selected, log.until(&ids[1049])?);
+        // Expanding the checkpoint changes the groups but not the selection.
+        assert!(!shown.contains(&selected));
+        assert!(log.prior_page_version(PAGE, &pin, &selected)?);
         let (reduced, files) = old.checkpoint(&[11; 32], 0)?;
         let mut reopened = Log::new(old.vault().clone());
         reopened.resume(&reduced.id, &files)?;

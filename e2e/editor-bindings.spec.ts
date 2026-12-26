@@ -23,6 +23,129 @@ async function nativePage(page: Page) {
     return RmDocument.parse(await downloadPage(page))
 }
 
+async function inkState(page: Page) {
+    // The SDK debug panel exposes the real shapes even when one canvas paints all strokes.
+    await page.keyboard.press('ControlOrMeta+k')
+    await page.getByText('Toggle debug mode', { exact: true }).click()
+    await page.waitForFunction(() => 'editor' in window)
+    return page.evaluate(() => {
+        type Editor = Parameters<typeof import('../apps/web/src/lib/tldraw/ink-ownership').paperProPaint>[0]
+        const editor = (window as unknown as { editor: Editor }).editor
+        const ids = editor.getCurrentPageShapesSorted().filter(s => s.meta.rmBrush).map(s => s.id)
+        return { ids, tool: editor.getCurrentToolId(), undo: editor.getCanUndo(), selected: editor.getSelectedShapeIds() }
+    })
+}
+
+test('shortcuts cannot edit a small page while its first font is loading', async ({ page }) => {
+    await page.addInitScript(() => {
+        const load = FontFace.prototype.load
+        FontFace.prototype.load = function () {
+            if (!this.family.includes('tldraw_draw')) return load.call(this)
+            FontFace.prototype.load = load
+            document.documentElement.dataset.fontHeld = 'true'
+            return new Promise<FontFace>((resolve, reject) => {
+                window.addEventListener('release-font', () => load.call(this).then(resolve, reject), { once: true })
+            })
+        }
+    })
+    await createLibrary(page)
+    const buffer = await readFile('fixtures/ferrari-bridge-real-page.rm')
+    await page.getByLabel('Import files').setInputFiles({ name: 'Short.rm', mimeType: 'application/octet-stream', buffer })
+    const inserted = page.waitForEvent('console', line => line.text().startsWith('weft:render ink-createShapes '))
+    await button(page, 'Short').click()
+    await inserted
+    await expect(page.locator('html')).toHaveAttribute('data-font-held', 'true')
+    await expect(page.locator('[inert] .tl-canvas')).toHaveCount(1)
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.keyboard.press('Delete')
+    await page.keyboard.press('r')
+    await page.evaluate(() => window.dispatchEvent(new Event('release-font')))
+    await expect(page.locator('.wf-editor-opening').first()).toBeHidden()
+    const state = await inkState(page)
+    expect(state.ids).toHaveLength(7)
+    expect(state).toMatchObject({ selected: [], undo: false, tool: 'select' })
+    expect(await downloadPage(page)).toEqual(buffer)
+})
+
+test('opening a dense page ignores canvas shortcuts and stops on sign-out', async ({ page, context }) => {
+    await createLibrary(page)
+    const buffer = await readFile('fixtures/mako-p1.rm')
+    const source = RmDocument.parse(buffer)
+    const refs = new RefResolver(source)
+    const expected = [...source.tree().walk()].flatMap(([id, mark]) => {
+        if (mark.kind !== 'line') return []
+        const ref = refs.toRef(id)!
+        return ['shape:native-' + ref.authorUuid + '-' + ref.clock]
+    })
+    await page.getByLabel('Import files').setInputFiles({ name: 'Dense.rm', mimeType: 'application/octet-stream', buffer })
+    const start = async () => {
+        // Wait for a real store insertion, independent of the renderer and machine speed.
+        const inserted = page.waitForEvent('console', line => line.text().startsWith('weft:render ink-createShapes '))
+        await button(page, 'Dense').evaluate((link: HTMLElement) => link.click())
+        await inserted
+        expect(await page.evaluate(() => !!document.querySelector('.tl-canvas')?.closest('[inert]'))).toBe(true)
+    }
+    await start()
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.keyboard.press('Delete')
+    await expect(page.locator('.wf-editor-opening').first()).toBeHidden()
+    const result = await inkState(page)
+    expect(result).toEqual({ ids: expected, tool: 'select', undo: false, selected: [] })
+    await button(page, 'Close').click()
+    const settings = await context.newPage()
+    await settings.goto('/settings')
+    await expect(button(settings, 'Sign out')).toBeVisible()
+    await page.bringToFront()
+    await start()
+    await button(settings, 'Sign out').evaluate((link: HTMLElement) => link.click())
+    await page.waitForURL('**/login')
+    await expect(canvas(page)).toHaveCount(0)
+})
+
+test('editing a long text column keeps offscreen pen strokes out of the DOM', async ({ page }) => {
+    await createLibrary(page)
+    const buffer = await readFile('fixtures/mako-p1.rm')
+    await page.getByLabel('Import files').setInputFiles({ name: 'Column.rm', mimeType: 'application/octet-stream', buffer })
+    await openNotebook(page, 'Column')
+    const before = await inkState(page)
+    expect(before.ids.length).toBeGreaterThan(2000)
+    await page.getByTestId('tools.device-text').click()
+    const text = page.locator('[data-shape-type=device-text] .ProseMirror')
+    await expect(text).toBeFocused()
+    await page.keyboard.type('Notes')
+    await expect(text).toContainText('Notes')
+
+    const scan = (scroll = false) => page.evaluate(scroll => {
+        type Editor = Parameters<typeof import('../apps/web/src/lib/tldraw/ink-ownership').paperProPaint>[0]
+        const editor = (window as unknown as { editor: Editor }).editor
+        const { x, y, z } = editor.getCamera()
+        if (scroll) editor.setCamera({ x, y: y - 500 / z, z })
+        const culled = editor.getCulledShapes()
+        const visible = editor.getCurrentPageShapes().filter(s => s.meta.rmBrush && !culled.has(s.id)).map(s => s.id)
+        const mounted = new Set(Array.from(document.querySelectorAll('.tl-shape[data-shape-type=draw]'),
+            node => node.getAttribute('data-shape-id')))
+        return {
+            count: visible.length, hidden: mounted.size - visible.length, missing: visible.filter(id => !mounted.has(id)).length,
+            first: visible[0],
+        }
+    }, scroll)
+    const check = async () => {
+        await expect.poll(scan).toMatchObject({ hidden: 0, missing: 0 })
+        const snapshot = await scan()
+        expect(snapshot.count).toBeGreaterThan(0)
+        expect(snapshot.count).toBeLessThan(before.ids.length)
+        return snapshot.first
+    }
+    const first = await check()
+    await scan(true)
+    expect(await check()).not.toBe(first)
+    await page.keyboard.press('Escape')
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Column')
+    await expect(page.locator('[data-shape-type=device-text]')).toContainText('Notes')
+    expect((await inkState(page)).ids).toEqual(before.ids)
+})
+
 test('fractional insertion, send back, bring forward, undo and group duplication retain the native stack', async ({ page }) => {
     await createLibrary(page)
     const authorUuid = crypto.randomUUID()
@@ -150,9 +273,13 @@ test('a wrapped label reopens with the same two native lines as the editable bro
     expect(Math.abs(rows[1]! / rows[0]! - widths[1]! / widths[0]!)).toBeLessThan(0.06)
 })
 
-async function labelEditor(page: Page, origin: string, name: string, pages?: Map<string, Buffer>) {
+async function labelEditor(page: Page, origin: string, name: string, options: {
+    generated?: boolean
+    pages?: Map<string, Buffer> | undefined
+} = {}) {
+    const { pages, generated } = options
     await createLibrary(page)
-    const tablet = await tabletFixture(page, origin)
+    const tablet = await tabletFixture(page, origin, generated)
     await page.goto('/library')
     // A paired tablet can change the status text while this notebook is
     // opening. Wait for the manual exchange to finish in both directions.
@@ -206,7 +333,7 @@ async function labelEditor(page: Page, origin: string, name: string, pages?: Map
 }
 
 test('shorten a suffix, review a hole, re-attach once and then keep a later erase', async ({ page, baseURL }) => {
-    const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, 'Label')
+    const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, 'Label', { generated: true })
     await createItem(page, 'Label')
     await open()
     await addText(page, 'PLANS')
@@ -398,7 +525,7 @@ for (let seed = firstSeed; seed < firstSeed + cases; seed++) {
         if (draw(2)) offsets.reverse()
         const pages = process.env.WEFT_BINDING_EXPORT ? new Map<string, Buffer>() : undefined
         const name = 'Bindings ' + seed
-        const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, name, pages)
+        const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, name, { generated: true, pages })
         await createItem(page, name)
         await open()
         await addText(page, original)

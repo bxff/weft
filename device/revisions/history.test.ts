@@ -570,3 +570,259 @@ test('History groups one writer through 90 seconds and pins the next page across
         expect(book.pageVersions(updated.parent, p).map(row => row.id)).toEqual(updated.earlier!().versions)
     } finally { book.close() }
 })
+
+test('PDF replay hands the selected verified file to the first read once and checkpoints its references', async () => {
+    await using db = await testDatabase()
+    const previous = process.env.WEFT_PASSWORD
+    const clerk = process.env.CLERK_SECRET_KEY
+    const password = crypto.randomUUID()
+    process.env.WEFT_PASSWORD = password
+    delete process.env.CLERK_SECRET_KEY
+    const app = await startCloud({ db: db.url, port: 0, testLocal: true }).finally(() => {
+        if (previous === undefined) delete process.env.WEFT_PASSWORD
+        else process.env.WEFT_PASSWORD = previous
+        if (clerk !== undefined) process.env.CLERK_SECRET_KEY = clerk
+    })
+    const url = 'http://127.0.0.1:' + app.port
+    const profile = newNotebookKey(url)
+    const login = await fetch(url + '/api/login', { method: 'POST', body: JSON.stringify({ password }) })
+    const { token: key } = await login.json()
+    const disk = new MemoryStorage()
+    const open = () => Notebook.open(profile, async () => key, disk, undefined, { pdf: 'local' })
+    const owner = await Notebook.open(profile, async () => key, new MemoryStorage())
+    const source = new Uint8Array((4 << 20) + 2).fill(65)
+    source.set(encode('%PDF-1.7'))
+    try {
+        await owner.main.commit(new Map([['pdf', source]]))
+        const imported = await Notebook.open(profile, async () => key, disk, undefined, { pdf: 'online' })
+        try {
+            const stream = imported.main
+            const tip = stream.version()
+            const read = stream.cache.object.bind(stream.cache)
+            let visits = 0
+            stream.cache.object = id => { visits++; return read(id) }
+            expect(await stream.read(tip, 'pdf')).toEqual(source)
+            expect(visits).toBe(0)
+            expect(await stream.read(tip, 'pdf')).toEqual(source)
+            expect(visits).toBe(2)
+            await stream.checkpoint()
+            const checkpoints = await stream.cache.checkpoints()
+            expect(checkpoints).toHaveLength(1)
+            const manifest = (await stream.cache.checkpointObject(checkpoints[0]!))!
+            const refs = stream.log.checkpoint_objects(checkpoints[0]!, manifest)
+            expect(refs.some(id => stream.log.read_objects(tip, 'pdf').includes(id))).toBe(false)
+        } finally { imported.close() }
+        const resumed = await open()
+        try {
+            expect(resumed.main.log.reduced()).toBe(true)
+            expect(await resumed.main.read(resumed.main.version(), 'pdf')).toEqual(source)
+        } finally { resumed.close() }
+    } finally { owner.close(); await app.stop(); app.store.close() }
+}, 60_000)
+
+test('only editor maintenance opens historical backup objects, even from a local checkpoint', async () => {
+    const profile = newNotebookKey('http://127.0.0.1:1')
+    const doc = crypto.randomUUID()
+    const text = new TextEncoder()
+    const path = text.encode(doc+'/'+p+'.rm.clean')
+    const data = new Uint8Array(await Bun.file(new URL('../../fixtures/ferrari-poc-append-history.rm', import.meta.url)).arrayBuffer())
+    const raw = new Uint8Array(37+path.length+data.length)
+    raw[0] = 1
+    new DataView(raw.buffer).setUint32(1,path.length,true)
+    raw.set(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),5)
+    raw.set(path,37)
+    raw.set(data,37+path.length)
+    const key='native/'+Buffer.from(await crypto.subtle.digest('SHA-256',path)).toString('hex')
+    const open = (editor: boolean) => new Stream(profile, {
+        editor,store: new MemoryStorage(), token: async () => { throw Error('offline') }, generation: 1,
+    })
+    const owner=open(true)
+    try {
+        const make=await owner.edits(new Map([
+            ['document',text.encode(doc)],['content',sheet()],[p+'/ink',blank(p)],[key,raw],
+        ]))
+        const packet=owner.prepare(make(),'edit')
+        withBlobs(packet.objects!,b=>owner.log.receive(JSON.stringify(packet.save),b))
+        expect(owner.log.pending()).toEqual([])
+        const cp=owner.log.checkpoint(randomKey(),1)
+        const id=JSON.parse(cp.info()).id, parts=collect(cp.blobs()), manifest=parts.get(id)!
+        parts.delete(id)
+        for (const editor of [false,true]) {
+            const stream=open(editor)
+            try {
+                await stream.cache.checkpoint(id,manifest,parts)
+                const get=stream.objects.bind(stream)
+                let asks=0
+                const paused=Promise.withResolvers<void>()
+                stream.objects=async (...args)=>{
+                    if (args[0].some(k=>packet.objects!.has(k))) {
+                        asks++
+                        expect(args[2]).toBe(false)
+                        expect(args[5]).toBe(true)
+                        await paused.promise
+                        return new Map(packet.objects!)
+                    }
+                    return get(...args)
+                }
+                await stream.local()
+                expect(stream.log.reduced()).toBe(true)
+                expect(stream.log.pending()).toEqual([key])
+                expect(asks).toBe(0)
+                stream.maintain()
+                await Bun.sleep(1350)
+                expect(asks).toBe(editor?1:0)
+                // An optional proof must not serialize foreground reads.
+                expect(await stream.read('',p+'/ink')).toBeDefined()
+                paused.resolve()
+                for(let i=0;editor && i<80 && stream.log.pending().length;i++) await Bun.sleep(10)
+                expect(stream.log.pending()).toEqual(editor?[]:[key])
+                expect(stream.log.state_hash()).toBe(owner.log.state_hash())
+            } finally {stream.close()}
+        }
+    } finally {owner.close()}
+},15_000)
+
+test('a PDF decoded during opening cannot substitute a different revision or survive a rejected save', async () => {
+    const profile = newNotebookKey('http://127.0.0.1:1')
+    const stream = new Stream(profile, { store: new MemoryStorage(), token: async () => { throw Error('offline') }, generation: 1 })
+    try {
+        const add = async (byte: number) => {
+            const contents = new Uint8Array(64 << 10).fill(byte)
+            const edit = await stream.edits(new Map([['pdf', contents]]))
+            const packet = stream.prepare(edit(), 'edit')
+            const receive = (objects: ReadonlyMap<string, Uint8Array>) =>
+                withBlobs(objects, b => stream.log.receive_for_pdf(JSON.stringify(packet.save), b))
+            expect(() => receive(new Map())).toThrow()
+            expect(stream.log.take_pdf(stream.version())).toBeUndefined()
+            expect(receive(packet.objects!)).toBe(true)
+            for (const [id, bytes] of packet.objects!) await stream.cache.cache(id, bytes)
+            return stream.version()
+        }
+        const first = await add(1)
+        expect(stream.log.take_pdf(first)?.[0]).toBe(1)
+        const second = await add(2)
+        expect(stream.log.take_pdf(first)).toBeUndefined()
+        expect((await stream.read(first, 'pdf'))?.[0]).toBe(1)
+        expect((await stream.read(second, 'pdf'))?.[0]).toBe(2)
+    } finally { stream.close() }
+})
+
+function offlineReaders() {
+    const profile = newNotebookKey('http://127.0.0.1:1')
+    return () => new Stream(profile, {
+        store: new MemoryStorage(), generation: 1,
+        token: async () => { throw Error('offline') },
+    })
+}
+
+// A content address can be shared by keys with different interpretations.
+// The PDF fast path must never swallow a native column needed by a later save.
+test('opening a PDF and an old page that reuse one object works in either order', async () => {
+    const open = offlineReaders()
+    const ink = p + '/ink'
+    const text = 'A🌱B' + 'z'.repeat(36_000)
+    const doc = parseTextPage(annotated(p, 'A'))
+    const row = doc.rootTextBlock!.textItems[0]!
+    row.value = text
+    // An early writer counted the supplementary character as one native clock.
+    const { part1: author, part2: start } = row.itemId
+    const next = start + [...text].length
+    doc.rootTextBlock!.textItems.push({
+        ...row, itemId: crdtId(author, next), leftId: crdtId(author, next - 1), value: 'X',
+    })
+    const raw = doc.serialize()
+    for (const [a, b] of [['pdf', ink], [ink, 'pdf']] as const) {
+        const authoring = open()
+        try {
+            const write = async (key: string) => {
+                const change = await authoring.edits(new Map([[key, raw]]))
+                return authoring.prepare(change(), 'edit')
+            }
+            const first = await write(a)
+            const objects = new Map(first.objects)
+            withBlobs(objects, b => authoring.log.receive(JSON.stringify(first.save), b))
+            const second = await write(b)
+            for (const [id, bytes] of second.objects!) objects.set(id, bytes)
+            expect(first.save.objects.some(id => second.save.objects.includes(id))).toBe(true)
+            for (const order of [[first, second], [second, first]]) {
+                const reader = open(), resumed = open()
+                try {
+                    for (const packet of order) {
+                        expect(withBlobs(objects, b => reader.log.receive_for_pdf(JSON.stringify(packet.save), b))).toBe(true)
+                    }
+                    const checkpoint = reader.log.checkpoint(randomKey(), reader.generation)
+                    const id = JSON.parse(checkpoint.info()).id, blobs = checkpoint.blobs()
+                    try { resumed.log.resume(id, blobs, reader.log.have()) }
+                    finally { blobs.free() }
+                    expect(resumed.log.state_hash()).toBe(reader.log.state_hash())
+                    for (const current of [reader, resumed]) {
+                        const tip = current.version()
+                        expect(current.log.pending()).toEqual([])
+                        expect(current.log.take_pdf(tip)).toBeUndefined()
+                        expect(withBlobs(objects, b => current.log.read(tip, ink, b))).toEqual(raw)
+                        expect(withBlobs(objects, b => current.log.read(tip, 'pdf', b))).toEqual(raw)
+                    }
+                } finally { reader.close(); resumed.close() }
+            }
+        } finally { authoring.close() }
+    }
+})
+
+test('a missing attachment discards an already verified PDF until the entire save arrives', async () => {
+    const open = offlineReaders()
+    const sender = open(), ordinary = open(), opening = open()
+    try {
+        const pdf = new Uint8Array(64 << 10).fill(1)
+        // Keys are checked in lexical order. Withhold the last attachment only.
+        const changes = await sender.edits(new Map([['pdf', pdf], ['z-asset', new Uint8Array(pdf.length).fill(2)]]))
+        const packet = sender.prepare(changes(), 'edit'), save = JSON.stringify(packet.save)
+        withBlobs(packet.objects!, b => sender.log.receive(save, b))
+        const [last] = sender.log.read_objects(sender.version(), 'z-asset')
+        const incomplete = new Map(packet.objects)
+        expect(incomplete.delete(last!)).toBe(true)
+        for (const reader of [ordinary, opening]) {
+            const before = reader.log.have()
+            expect(() => withBlobs(incomplete, b => reader.log.receive_for_pdf(save, b))).toThrow()
+            expect(reader.log.have()).toBe(before)
+        }
+        // At a matching version a stale prepared PDF would now be observable.
+        expect(withBlobs(packet.objects!, b => ordinary.log.receive(save, b))).toBe(true)
+        expect(ordinary.log.take_pdf(ordinary.version())).toBeUndefined()
+        expect(withBlobs(packet.objects!, b => opening.log.receive_for_pdf(save, b))).toBe(true)
+        expect(opening.log.take_pdf(opening.version())).toEqual(pdf)
+        expect(opening.log.take_pdf(opening.version())).toBeUndefined()
+    } finally { sender.close(); ordinary.close(); opening.close() }
+})
+
+test('the sync notice counts retained original files separately from competing saves', async () => {
+    await using db = await testDatabase()
+    const cloud = await startCloud({ db: db.url, port: 0, testLocal: true })
+    try {
+        const { key } = await cloud.store.mintApiKey('user', 'script')
+        const profile = newNotebookKey('http://127.0.0.1:' + cloud.port)
+        const open = () => Notebook.open(profile, async () => key, new MemoryStorage())
+        const a = await open(), b = await open()
+        const ink = p + '/ink', other = q + '/ink'
+        try {
+            await a.main.commit(new Map([['content', sheet()], [ink, encode('unsupported')]]))
+            const first = await a.exchangeEditor()
+            expect(a.retainedPages(first)).toEqual([p])
+            await a.main.commit(new Map([[ink, encode('updated')]]))
+            const second = await a.exchangeEditor()
+            expect(second.length).toBeGreaterThan(1)
+            expect(a.retainedPages(second)).toEqual([p])
+            await a.main.commit(new Map([[ink, encode('latest')], [other, encode('also unsupported')]]))
+            expect(a.retainedPages(await a.exchangeEditor()).sort()).toEqual([p, q].sort())
+            await b.exchangeEditor()
+            const from = b.main.version()
+            const changes = await b.main.edits(new Map([[ink, encode('offline peer')]]), from)
+            await b.main.append(() => ({ batch: changes() }), 'edit', from)
+            await a.main.commit(new Map([[ink, encode('another change')]]))
+            await b.exchangeEditor()
+            const held = await a.exchangeEditor()
+            expect(held.length).toBeGreaterThan(1)
+            expect(a.retainedPages(held)).toEqual([])
+            expect(a.main.log.pending()).toContain(ink)
+        } finally { a.close(); b.close() }
+    } finally { await cloud.stop(); cloud.store.close() }
+}, 30_000)

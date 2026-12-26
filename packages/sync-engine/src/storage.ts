@@ -42,7 +42,10 @@ type SaveCommit = {
 type SaveResult = 'committed' | 'conflict' | 'inactive'
 
 export function sameBytes(a: Uint8Array | null, b: Uint8Array | null): boolean {
-    return a === b || (!!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]))
+    if (a === b) return true
+    if (!a || !b || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+    return true
 }
 
 function validateSave({ checkpoint, writes }: SaveCommit): void {
@@ -151,6 +154,13 @@ function keyRange(prefix: string) {
         : undefined
 }
 
+// A committed IDB deletion may still count against the next write. Ask
+// the browser to refresh its accounting before creating another large blob.
+// The numbers themselves can be padded. The write decides whether it fits.
+async function refreshStorageUsage() {
+    try { await globalThis.navigator?.storage?.estimate() } catch { /* optional browser API */ }
+}
+
 export class IdbStorage implements KeyValueStorage {
     private opening: Promise<IDBDatabase> | undefined
 
@@ -223,7 +233,7 @@ export class IdbStorage implements KeyValueStorage {
     private async transaction<T>(
         mode: IDBTransactionMode,
         run: (store: IDBObjectStore, abortWith: (error: unknown) => void) => () => T,
-        strict = false, retry = false, onFailure?: Restore[],
+        strict = false, retry: boolean | 'after-eviction' = false, onFailure?: Restore[],
     ): Promise<T> {
         const db = await this.db
         return new Promise<T>((resolve, reject) => {
@@ -236,6 +246,11 @@ export class IdbStorage implements KeyValueStorage {
             transaction.onabort = () => {
                 const error = transaction.error ?? new DOMException('Storage transaction aborted', 'AbortError')
                 if (error.name !== 'QuotaExceededError' || !retry) return reject(error)
+                // One bounded retry if quota still lagged the deletion.
+                if (retry === 'after-eviction') {
+                    resolve(refreshStorageUsage().then(() => this.transaction(mode, run, strict, true, onFailure)))
+                    return
+                }
                 // Drop replaceable cache entries before evicting any verified pages,
                 // even when the editor is offline.
                 const discard = this.disposable ? this.removeIf(this.disposable, [], keys => keys) : Promise.resolve(false)
@@ -244,7 +259,8 @@ export class IdbStorage implements KeyValueStorage {
                     if (!room) throw error
                     if (typeof room === 'function') onFailure?.push(room)
                     try {
-                        return await this.transaction(mode, run, strict, retry, onFailure)
+                        await refreshStorageUsage()
+                        return await this.transaction(mode, run, strict, 'after-eviction', onFailure)
                     } catch (failure) {
                         if (!onFailure && typeof room === 'function') await room().catch(() => {})
                         throw failure

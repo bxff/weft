@@ -19,6 +19,10 @@ fn open(root: &Path) -> io::Result<Journal> {
 
 // Rebuild the journal, store, signal and worker on every launch.
 async fn advance(root: &Path, dbus: Option<Bus>) -> io::Result<()> {
+    advance_with(root, dbus, &mut Worker::default()).await
+}
+
+async fn advance_with(root: &Path, dbus: Option<Bus>, worker: &mut Worker) -> io::Result<()> {
     let log = open(root)?;
     let signal = relay::Signal::new(&log);
     let mut book = Notebook {
@@ -44,7 +48,7 @@ async fn advance(root: &Path, dbus: Option<Bus>) -> io::Result<()> {
         wake: &signal.wake,
         deliver: true,
     };
-    Worker::default().advance(&mut book, local, &signal).await?;
+    worker.advance(&mut book, local, &signal).await?;
     assert!(signal.recording.load(Acquire));
     Ok(())
 }
@@ -414,3 +418,6 @@ async fn replay(
     assert_eq!(fs::read(&content)?, unchanged);
     Ok(())
 }
+
+mod index;
+pub(super) use index::exercise as indexed_restart;
