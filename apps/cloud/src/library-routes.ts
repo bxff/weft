@@ -55,7 +55,8 @@ async function changes(req: Request, ctx: PackContext) {
       const candidates = await tx<{stream: string; tip: string | null}[]>`SELECT s.stream,c.tip FROM pack_streams s
         LEFT JOIN encrypted_covers c ON c.user_id=s.user_id AND c.library=s.stream
           AND (${version === 0} OR c.renderer>=${version} AND c.renderer_id=c.id)
-        WHERE s.user_id=${ctx.user} AND NOT s.shared AND s.revision>0 AND (s.bytes>4194304 OR ${manyObjects(tx)})
+        WHERE s.user_id=${ctx.user} AND NOT s.shared AND s.revision>0
+          AND (${version === 4} OR s.bytes>4194304 OR ${manyObjects(tx)})
           AND s.stream IN (SELECT jsonb_array_elements_text(${[...same.keys()]}::jsonb))`;
       for (const row of candidates) (row.tip === same.get(row.stream) ? available : needed).push(row.stream);
     }
@@ -205,6 +206,10 @@ export async function encryptedRoute(req: Request, ctx: PackContext, usage: Usag
       const online = !row.state || row.state === "online";
       if (preview) return online && !row.id ? [row.scope] : [];
       if (!online || row.n === null) return [null];
+      // Owners with a matching sheet renderer can use a current preview
+      // for any book. Older readers only expect this for many attachments.
+      if (sources && version === 4 && !row.many && row.n <= 4194304 && row.current && row.compatible)
+        return [{ cover: row.n, renderable: true }];
       if (sources && row.many) {
         // A previous renderer can have a valid PDF or tablet image. Only
         // the reader can tell. Prefer a cheap page over an outdated raster.

@@ -385,3 +385,33 @@ test("a same-revision preview upgrade follows the stored ciphertext through a re
   expect((await put(next,current)).status).toBe(204);
   expect(await read()).toEqual(new Uint8Array(current));
 });
+
+test("versioned owners can supply and reuse ordinary previews without exposing them across accounts", async () => {
+  await using f=await relayFixture();
+  const store=f.cloud.store;
+  const dir=await seed(store,owner,directory), book=await seed(store,owner);
+  await seed(store,peer,directory,dir);
+  await seed(store,peer,libraryId,book);
+  const plain="application/vnd.weft.covers+json", current=plain+"; version=4";
+  const tip=tag(libraryId,[book]), accept=current;
+  const changes=async (user=owner,accept=current)=>(await fetch(f.base+"/api/encrypted/v3/changes",{
+    method:"POST",headers:{...headers(user),accept},body:JSON.stringify([[libraryId,tip]])})).json();
+  const sizes=async (user=owner,accept=current)=>(await fetch(f.base+root+"/sizes",{
+    method:"POST",headers:{...headers(user),accept},body:JSON.stringify([libraryId])})).json();
+  const [size]=await sizes();
+  expect(typeof size).toBe("number");
+  expect(await changes(owner,plain)).toEqual({changed:[],needed:[],available:[]});
+  expect(await changes()).toEqual({changed:[],needed:[libraryId],available:[]});
+  expect((await fetch(f.base+feed+"/browser-cover",{method:"PUT",body:Buffer.alloc(812,2),headers:{
+    ...headers(),accept,"x-base-revision":tip,"x-weft-generation":"0","x-weft-directory":directory+"/"+tag(directory,[dir])
+  }})).status).toBe(204);
+  expect(await sizes()).toEqual([{cover:size,renderable:true}]);
+  expect(await sizes(owner,plain)).toEqual([size]);
+  expect(await sizes(peer)).toEqual([size]);
+  expect(await changes(peer)).toEqual({changed:[],needed:[libraryId],available:[]});
+  expect(await changes()).toEqual({changed:[],needed:[],available:[libraryId]});
+  await seed(store,owner);
+  expect(await changes()).toEqual({changed:[libraryId],needed:[],available:[]});
+  expect(typeof (await sizes())[0]).toBe("number");
+  expect(await f.db.sql`SELECT 1 FROM sync_window`).toHaveLength(0);
+});

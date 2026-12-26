@@ -106,7 +106,11 @@ The [relay](https://github.com/bxff/weft/blob/main/apps/cloud/src/library-routes
 
 The owner’s browser sends `Accept: application/vnd.weft.covers+json; version=4` with `POST /api/encrypted/v3/changes`, the directory’s `POST /sizes` and `PUT /browser-cover`. Without that header a browser upload gets version 0.
 
-For books over 4 MiB or with at least 15 live objects, `/changes` tells the browser which matching previews are available and which it can supply. For a small book with many photos, `/sizes` can point the browser to a checkpoint. The browser checks whether it can draw the selected page within 16 requests before fetching the photos.
+For example, a tablet uploads a four-page notebook. The first browser has never opened it. While the library is visible, the browser asks `/sizes` which books already have usable previews. For a small notebook with none, it reads the signed saves into memory and draws the selected page. It keeps a fingerprint of that sheet, including its background, ink, overlay and photos, in the encrypted local cache.
+
+The browser sends the notebook’s inventory tag to `/changes`. A match in `needed` means the owner can supply a preview. A match in `available` means the relay already has one. If the tag has changed, the browser checks the new page before sending anything. Moving a notebook or writing on a different page can change its tag without changing those pixels.
+
+The next browser verifies the encrypted preview against the current tag. If the packet is damaged, it can still draw a small sheet. The grid stops short of downloading a book over 4 MiB to draw one cover. For a small book with at least 15 live objects, `/sizes` can point to a checkpoint. The browser checks that the selected page fits within 16 requests before fetching its photos.
 
 A browser can upload up to 256 KiB of image data per cover. Each account gets at most 64 MiB for covers, counting the encrypted bytes plus 512 bytes per row. The account’s storage limit still applies. If the cache fills up, the relay can refuse a larger preview with 507. Existing edits stay intact.
 

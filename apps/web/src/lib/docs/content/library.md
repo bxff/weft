@@ -11,9 +11,9 @@ To find large files, choose **Sort documents → Synced size** while online. The
 
 Weft uses the cover page you picked on the tablet. For an automatic cover, it uses the last page the tablet reported, or the first page if that page is missing. Turning pages in the browser only changes your local bookmark. A blank page can show a file icon.
 
-The browser loads nearby covers first, then works ahead while the library is visible. It caches them encrypted. Looking at a cover doesn’t renew the file’s sync window.
+Weft draws the covers nearest you first. Leave the library visible and it works through the other folders in the background. A browser that draws a page can send an encrypted thumbnail to the relay. Your next browser can show that preview without downloading the notebook. A preview doesn’t count as opening the file or renew its sync window.
 
-On a new browser, a large book can show a file icon until one of your devices supplies a preview. Open the book once while online to let Weft draw it. With Data Saver on, the browser skips background downloads for distant covers.
+If a large PDF has no preview yet, Weft avoids downloading the whole file just to make one. Opening it once while online lets this browser draw the cover when you return to the library. Data Saver pauses background downloads for distant covers.
 
 ## Import a file
 

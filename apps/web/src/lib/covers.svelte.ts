@@ -4,14 +4,19 @@ import type { Cover } from '../../../../device/revisions/covers'
 
 type Task = () => Promise<void>
 type Paint = { paper: boolean; defer(): void }
-type Remote = 'large' | 'offered' | 'online' | 'checkpoint'
+type Remote = 'large' | 'offered' | 'preferred' | 'online' | 'checkpoint'
 type Probe = {
     doc: string; tag: string; upgrade: boolean; absent: boolean; signal: AbortSignal
     changed(): void; offer(): boolean; queue(source: Remote): void; done(): void
 }
 type Attempt = { scope: string; cancel(): void; after?: () => void }
 
-export function previews(library: () => Library, online: () => boolean, revision: () => number, opening: () => boolean) {
+// A folder switch destroys the old grid before its replacement finishes.
+// A confirmed stale tag must stay hidden in the next grid, even offline.
+const rejected = new WeakMap<Library, Map<string, string>>()
+
+export function previews(library: () => Library, online: () => boolean, revision: () => number,
+    opening: () => boolean, remaining: () => { document: string; listingRevision: string }[]) {
     // A missing member in a reactive Set subscribes to every insertion.
     // Scrolling one card into view should only wake that card.
     const nearby = new Map<Element, (near: boolean) => void>()
@@ -34,28 +39,28 @@ export function previews(library: () => Library, online: () => boolean, revision
         return result
     }
     // Sending an existing cover doesn't allocate another visible card.
-    const uploads = new Map<Task, Paint>()
+    const uploads = new Set<Task>()
+    let sending = false
     const offers = new Map<string, number>()
-    const transfers = { bytes: 4 << 20, requests: 32 }
+    const transfers = { bytes: 64 << 20, requests: 1024 }
     const allowance = { bytes: 64 << 20, requests: 1024 }
     const stop = new AbortController()
     let bytes = 0, running = 0, warming = 0, paperBusy = false
     let background: Paint | undefined
     let quiet = false, resume: ReturnType<typeof setTimeout>
-    const room = () => bytes < 16 << 20 && recent.size < 512
     function pause() {
         quiet = false
         clearTimeout(resume)
         resume = setTimeout(() => { quiet = true; pump() }, 500)
     }
     function spare(): boolean {
-        return fetching + Number(!!background) + Number(distantChecks.busy()) < 4
+        return fetching + Number(sending) + Number(!!background) + Number(distantChecks.busy()) < 4
     }
     function pump() {
         if (stop.signal.aborted || document.hidden) return
         // Cheap encrypted cache hits need neither a PDF worker nor a
         // notebook read. Keep looking past cold books for warm images.
-        while (warming < 4 && room()) {
+        while (warming < 4) {
             const read = warm.values().next().value
             if (!read) break
             warm.delete(read)
@@ -63,9 +68,9 @@ export function previews(library: () => Library, online: () => boolean, revision
             void read().finally(() => { warming--; pump() })
         }
         distantChecks.schedule()
-        for (const queue of [local, remote, uploads, later]) {
-            const idle = queue === later || queue === uploads
-            if (idle && (!quiet || background || !spare() || nearbyChecks.busy() || queue === later && !room())) break
+        for (const queue of [local, remote, later]) {
+            const idle = queue === later
+            if (idle && (!quiet || background || !spare() || nearbyChecks.busy())) break
             for (const [draw, task] of queue) {
                 const { paper } = task
                 if (running >= 2 || paper && background?.paper) {
@@ -86,7 +91,16 @@ export function previews(library: () => Library, online: () => boolean, revision
                 if (idle) break
             }
         }
-        if (!quiet || !room() || nearbyChecks.busy() || running >= 2) return
+        if (!quiet || nearbyChecks.busy() || running >= 2) return
+        // A slow PUT must not take the only background paint slot.
+        if (!sending && spare()) {
+            const upload = uploads.values().next().value
+            if (upload) {
+                uploads.delete(upload)
+                sending = true
+                void upload().finally(() => { sending = false; pump() })
+            }
+        }
         for (const request of readAhead) {
             if (!spare()) break
             readAhead.delete(request)
@@ -103,12 +117,12 @@ export function previews(library: () => Library, online: () => boolean, revision
         let checking = false
         function schedule() {
             if (!pending.size || batch || checking || stop.signal.aborted || document.hidden) return
-            if (idle && (!quiet || !room() || !spare())) return
+            if (idle && (!quiet || !spare())) return
             batch = setTimeout(check, 60)
         }
         async function check() {
             batch = undefined
-            if (idle && (!quiet || !room()) || document.hidden || !pending.size) return
+            if (idle && (!quiet || !spare()) || document.hidden || !pending.size) return
             const open = library()
             const cards = [...pending].slice(0, 256)
             const request = new AbortController()
@@ -120,7 +134,7 @@ export function previews(library: () => Library, online: () => boolean, revision
                 card.signal.addEventListener('abort', leave)
             }
             const hints = { needed: new Set<string>(), available: new Set<string>() }
-            const useCover = new Map<string, 'offered' | 'checkpoint'>()
+            const useCover = new Map<string, 'offered' | 'checkpoint' | 'preferred'>()
             let sizes: Map<string, number> | undefined, changed: Set<string> | undefined
             function canRequest() {
                 if (!idle) return true
@@ -215,22 +229,25 @@ export function previews(library: () => Library, online: () => boolean, revision
         observer.disconnect()
     })
 
-    return (node: HTMLImageElement) => {
+    function track(doc: string, node?: HTMLImageElement) {
         let tag = '', input: string | undefined, owner = library(), size = 0, checked = ''
-        let superseded: string | undefined, localSource = false
+        let superseded: string | undefined
         let active: Attempt | undefined
         let near = $state(false)
-        const card = node.parentElement!
-        nearby.set(card, value => { near = value })
-        observer.observe(card)
+        const card = node?.parentElement
+        if (card) {
+            nearby.set(card, value => { near = value })
+            observer.observe(card)
+        }
         function forget() {
             if (recent.delete(release)) bytes -= size
         }
         function keep() {
-            if (size && !recent.has(release)) {
+            if (node && !node.hidden && size && !recent.has(release)) {
                 recent.set(release, size)
                 bytes += size
             }
+            // Limit retained URLs, not the number of documents prepared.
             for (const drop of recent.keys()) {
                 if (recent.size <= 512 && bytes <= 16 << 20) break
                 drop()
@@ -238,29 +255,37 @@ export function previews(library: () => Library, online: () => boolean, revision
         }
         function release() {
             forget()
-            if (size) URL.revokeObjectURL(node.src)
-            node.removeAttribute('src')
-            node.hidden = true
+            if (node) {
+                if (size) URL.revokeObjectURL(node.src)
+                node.removeAttribute('src')
+                node.hidden = true
+            }
             tag = checked = ''
             input = undefined
             size = 0
         }
         function show(cover?: Cover) {
-            if (cover?.input && cover.input === input) {
+            const displayed = !node || !node.hidden || !size
+            if (displayed && cover?.input && cover.input === input) {
                 tag = cover.tag
                 return
             }
-            if (cover?.tag === tag && cover.input === input && (cover.image?.length ?? 0) === size) return
+            if (displayed && cover?.tag === tag && cover.input === input && (cover.image?.length ?? 0) === size) return
             release()
             if (!cover) return
             tag = cover.tag
             input = cover.input
             if (!cover.image) return // a verified blank sheet
-            node.src = URL.createObjectURL(new Blob([new Uint8Array(cover.image)], { type: 'image/png' }))
-            node.hidden = false
             size = cover.image.length
+            // A distant upload can wait behind a slow connection. Charge the
+            // URL now, and leave excess cards encrypted until they come near.
+            if (node && (near || recent.size < 512 && bytes + size <= 16 << 20)) {
+                node.src = URL.createObjectURL(new Blob([new Uint8Array(cover.image)], { type: 'image/png' }))
+                node.hidden = false
+                if (!near) keep()
+            }
         }
-        node.onerror = release
+        if (node) node.onerror = release
 
         function start(open: Library, foreground: boolean, connected: boolean, scope: string, generation: string) {
             if (open === owner && active?.scope === scope) {
@@ -270,18 +295,15 @@ export function previews(library: () => Library, online: () => boolean, revision
                 return
             }
             active?.cancel()
-            if (open !== owner) { release(); superseded = undefined; localSource = false; owner = open }
+            if (open !== owner) { release(); superseded = undefined; owner = open }
             if (!scope) return
-            const doc = node.dataset.document!
+            superseded = rejected.get(open)?.get(doc)
             function eligible() {
-                return !!(localSource && size && input && tag && connected && online() && !constrained() &&
+                return !!(size && input && tag && connected && online() && !constrained() &&
                     transfers.requests > 0 && transfers.bytes >= size && (offers.get(doc + '/' + tag) ?? 0) < 2)
             }
             if (foreground) forget()
-            else {
-                keep()
-                if (tag && size && !eligible()) return
-            }
+            else keep()
             if (checked === generation) return
             const request = new AbortController()
             const signal = request.signal
@@ -322,9 +344,11 @@ export function previews(library: () => Library, online: () => boolean, revision
             }
             async function draw(source: 'local' | Remote) {
                 try {
-                    const cover = source === 'large' || source === 'offered' ? await slot?.fallback(source) :
-                        await slot?.draw(source, foreground ? (await import('./cover-render')).renderCover : idleRender)
-                    if (cover && !signal.aborted) {
+                    const cover = source === 'large' || source === 'offered' || source === 'preferred'
+                        ? await slot?.fallback(source === 'large' ? 'large' : 'offered')
+                        : await slot?.draw(source, foreground ? (await import('./cover-render')).renderCover : idleRender)
+                    if (cover && !signal.aborted && cover.tag !== rejected.get(open)?.get(doc)) {
+                        rejected.get(open)?.delete(doc)
                         upgrade = false
                         replacing = false
                         superseded = undefined
@@ -333,12 +357,19 @@ export function previews(library: () => Library, online: () => boolean, revision
                     }
                 } catch { /* Leave the placeholder for an unavailable book. */ }
             }
-            async function download() { await draw(source); done() }
+            async function download() {
+                const fresh = await draw(source)
+                // Only a cheap sheet can replace a damaged or withdrawn offer.
+                // Requeue it through the normal paint and download limits.
+                if (!fresh && !signal.aborted && !attempt.after && source === 'preferred') queue('online')
+                else if (fresh && !attempt.after && (source === 'online' || source === 'checkpoint') && eligible()) inspect()
+                else done()
+            }
             function queue(next: Remote) {
                 source = next
                 if (!foreground && (allowance.bytes <= 0 || allowance.requests <= 0)) return done()
                 const page = source === 'online' || source === 'checkpoint'
-                if (!foreground && page && !slot?.paper) {
+                if (!foreground && (!page || !slot?.paper)) {
                     readAhead.add(download)
                     return
                 }
@@ -369,17 +400,18 @@ export function previews(library: () => Library, online: () => boolean, revision
             }
             function offer() {
                 if (signal.aborted || !eligible()) return false
-                uploads.set(upload, { paper: false, defer })
+                uploads.add(upload)
                 return true
             }
             function inspect() {
                 // Both notebooks and PDFs can receive a late cover from
                 // another browser, even when the card stays offscreen.
-                const opportunity = !size && !input || eligible()
-                if (signal.aborted || !connected || !foreground && (!!tag && !upgrade && !opportunity ||
-                    allowance.bytes <= 0 || allowance.requests <= 0)) return done()
+                if (signal.aborted || !connected || !foreground && (allowance.bytes <= 0 || allowance.requests <= 0))
+                    return done()
                 probe = { doc, tag, upgrade, signal, queue, done, offer, absent: !!tag && !size && !input, changed() {
                     superseded = tag
+                    if (!rejected.has(open)) rejected.set(open, new Map())
+                    rejected.get(open)!.set(doc, tag)
                     replacing = true
                 } }
                 probes.pending.add(probe)
@@ -395,7 +427,6 @@ export function previews(library: () => Library, online: () => boolean, revision
             async function hydrate() {
                 slot = await open.cover(doc, signal, foreground ? undefined : allowance).catch(() => undefined)
                 if (signal.aborted) return
-                localSource = !!slot?.local
                 replacing = !!slot?.local && !!size && tag === slot.previousTag
                 if (!replacing) show(slot?.cached?.tag === superseded ? undefined : slot?.cached)
                 if (!slot) return done()
@@ -417,14 +448,36 @@ export function previews(library: () => Library, online: () => boolean, revision
             const scope = enabled ? [refresh, foreground, connected].join('/') : ''
             // A visible card stays online in data saver. Recheck the offer
             // when the restriction ends, without interrupting its current read.
-            const generation = foreground ? scope + '/' + checkedRevision + '/' + limited : scope
+            const generation = scope + '/' + checkedRevision + '/' + limited
             untrack(() => start(open, foreground, connected, scope, generation))
         })
         return { destroy() {
             active?.cancel()
-            observer.unobserve(card)
-            nearby.delete(card)
+            if (card) {
+                observer.unobserve(card)
+                nearby.delete(card)
+            }
+            if (node) node.onerror = null
             release()
         } }
     }
+
+    // Books outside the open folder use the same idle queue and encrypted
+    // cache. They don't get DOM nodes, object URLs, or a second work budget.
+    const other = new Map<string, { listing: string; dispose(): void }>()
+    $effect(() => {
+        const wanted = new Map<string, string>()
+        if (visible && !limited && online())
+            for (const item of remaining()) wanted.set(item.document, item.listingRevision)
+        for (const [id, task] of other) {
+            if (wanted.get(id) === task.listing) { wanted.delete(id); continue }
+            task.dispose()
+            other.delete(id)
+        }
+        for (const [id, listing] of wanted)
+            other.set(id, { listing, dispose: $effect.root(() => track(id).destroy) })
+    })
+    onDestroy(() => { for (const task of other.values()) task.dispose() })
+
+    return (node: HTMLImageElement) => track(node.dataset.document!, node)
 }
