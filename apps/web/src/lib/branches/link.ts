@@ -1,14 +1,7 @@
+import { origin } from '../../../../../device/revisions/relay-access'
 import type { ShareKey } from '../../../../../device/revisions/branches'
 
 export type Invitation = Pick<ShareKey, 'stream' | 'token' | 'key'>
-
-function origin(input: string) {
-    const url = new URL(input)
-    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
-    if (input !== url.origin && input !== url.origin + '/' ||
-        url.protocol !== 'https:' && !(local && url.protocol === 'http:')) throw Error('Invalid sharing origin')
-    return url.origin
-}
 
 // Never take a relay address from a link or a guest's saved account settings.
 // A self-host override generates a link to that installation's own shell.

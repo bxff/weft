@@ -12,6 +12,7 @@ import init, { EditSet, Vault, Kind, create_api_key, parse_api_key, parse_recove
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 import { Stream, PreviewBudget, type PreviewAllowance, type ReplayProgress, origin, json, post, randomKey, RelayUnavailable, TabletRequired, withBlobs } from './stream'
 import type { Allocation, Save, Sealed } from './browser'
+import { verifyInvitation } from './relay-access'
 import type { ShareKey, BranchKey, BranchLog } from './branches'
 import type { TemplateSource } from './branch-log'
 import type { OpenOptions } from './convert'
@@ -3481,22 +3482,6 @@ export class Notebook {
         }
     }
 
-}
-
-export async function verifyInvitation(url: string, invitation: BranchKey & {token:string}, signal: AbortSignal): Promise<ShareKey> {
-    const { token, stream, key } = invitation
-    if (!/^weft_share_[0-9a-f]{64}$/.test(token) || !/^[0-9a-f]{32}$/.test(stream) ||
-        !/^[0-9a-f]{64}$/.test(key) || token === 'weft_share_' + key) throw Error('Invalid share link')
-    const response = await fetch(origin(url) + '/api/shares/access', {
-        signal, method: 'GET', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
-        cache: 'no-store', headers: { authorization: 'Bearer ' + token },
-    })
-    if (!response.ok) throw Object.assign(Error('Access unavailable'), { status: response.status })
-    const grant: unknown = await response.json()
-    if (!grant || typeof grant !== 'object' || !('stream' in grant) || grant.stream !== stream ||
-        !('role' in grant) || grant.role !== 'edit' && grant.role !== 'view' ||
-        !('generation' in grant) || grant.generation !== 1) throw Object.assign(Error('Invalid grant'), { status: 403 })
-    return { token, stream, key, generation: 1, role: grant.role }
 }
 
 export async function openSharedBranch(relay:string,share:ShareKey,signal:AbortSignal){
