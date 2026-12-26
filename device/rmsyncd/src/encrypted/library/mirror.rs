@@ -314,14 +314,20 @@ impl Directory {
                         continue;
                     }
                     Ok(Projection::Applied(installed)) => {
-                        if !installed {
+                        if installed || files.is_some() {
+                            // Only admit the exact stamps captured by the writer or
+                            // verified at install. Never bless an unverified rescan.
+                            let mut captured = book.stock.clone();
                             if let Some(files) = files {
-                                // The notebook has already verified these stamps.
-                                // They include primary files, but not sidecars.
-                                let mut captured = book.stock.clone();
                                 for (key, item) in &files.siblings {
-                                    captured.insert(format!("remote/{key}"), item.clone());
+                                    if !installed || !restore::absent(&item.0)? {
+                                        captured.insert(format!("remote/{key}"), item.clone());
+                                    }
                                 }
+                            }
+                            if installed {
+                                expected.insert(doc.clone(), captured);
+                            } else {
                                 expected.entry(doc.clone()).or_insert(captured);
                             }
                         }
@@ -334,24 +340,27 @@ impl Directory {
                 if !baseline && files.is_none_or(|f| !f.metadata) {
                     continue;
                 }
-                self.folder(
-                    entry,
-                    state,
-                    current,
-                    baseline,
-                    files.and_then(|f| f.siblings.get("metadata")),
-                )
+                // The folder journal captures metadata alone. Archive other
+                // native files before releasing them to the stopped worker.
+                if let Some(files) = files {
+                    let extra = state.store.extra_paths(doc)?;
+                    if !extra.is_empty() {
+                        let saved =
+                            self.keep_partial(doc, &state.store, &files.siblings, current)?;
+                        expected.entry(doc.clone()).or_insert(saved);
+                    }
+                }
+                let proof = expected.entry(doc.clone()).or_default();
+                let sibling = files.and_then(|f| f.siblings.get("metadata"));
+                if let Some(item) = sibling {
+                    proof.insert("remote/metadata".into(), item.clone());
+                }
+                self.folder(entry, state, current, baseline, sibling, Some(proof))
             };
             match action {
                 Ok(installed) => {
                     if installed {
                         seen.insert(doc.clone());
-                    }
-                    if installed || entry.book.is_none() && files.is_some() {
-                        let after = tokio::task::block_in_place(|| {
-                            download_inputs(&state.store, doc, files)
-                        })?;
-                        expected.insert(doc.clone(), after);
                     }
                     local.remove(doc);
                     changed |= installed;
@@ -437,11 +446,11 @@ impl Directory {
                 };
                 let book = self.opened[doc].as_ref().ok_or_else(invalid)?;
                 let writer = relay::Relay::book_writer(&self.relay.writer, &book.key.library, true);
-                if book.align_stock(&state.store, doc, &writer, saved, current)? {
+                if let Some(verified) =
+                    book.align_stock(&state.store, doc, &writer, saved, current)?
+                {
                     changed = true;
-                    if let Some(inputs) = expected.get_mut(doc) {
-                        *inputs = download_inputs(&state.store, doc, local.get(doc))?;
-                    }
+                    expected.insert(doc.clone(), verified);
                 }
             }
             // The directory scan checks sidecars and membership. Also
@@ -478,11 +487,11 @@ impl OpenBook {
         writer: &str,
         saved: &Files,
         current: &dyn Fn() -> bool,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<Files>> {
         let root = &store.xochitl_dir;
         let log = self.journal.lock().unwrap();
         let Some(pin) = log.head(&self.key.library) else {
-            return Ok(false);
+            return Ok(None);
         };
         let joined = log.head(writer);
         if !log.is_confirmed(&pin)
@@ -490,7 +499,7 @@ impl OpenBook {
             || !restore::absent(&root.join(doc).join(format!(".weft-enroll-{writer}")))?
             || log.read(&pin, "document")?.as_deref() != Some(doc.as_bytes())
         {
-            return Ok(false);
+            return Ok(None);
         }
         let mut missing = native_keys(&log, &pin, log.keys(&pin))?;
         missing.remove("document");
@@ -501,11 +510,11 @@ impl OpenBook {
             .flatten();
         for key in saved.keys() {
             if !missing.remove(key.as_str()) && key != "pagedata" {
-                return Ok(false);
+                return Ok(None);
             }
         }
         if relay::held(&log) {
-            return Ok(false);
+            return Ok(None);
         }
         let mut photo = None;
         let mut unresolved = false;
@@ -514,7 +523,7 @@ impl OpenBook {
                 .split_once('/')
                 .filter(|(page, name)| uuid(page) && valid_asset_filename(name))
             else {
-                return Ok(false);
+                return Ok(None);
             };
             if unreferenced_photo(&log, &pin, key, saved)? {
                 continue;
@@ -532,13 +541,13 @@ impl OpenBook {
             }
         }
         if unresolved && photo.is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         let (path, stamp) = &saved["content"];
         let source = read_stamped(path, stamp)?;
         let mut target = log.read(&pin, "content")?.ok_or_else(invalid)?;
         let Some((file, stamp)) = saved.get("metadata") else {
-            return Ok(false);
+            return Ok(None);
         };
         let listing = read_stamped(file, stamp)?;
         let original = log.read(&pin, "metadata")?.ok_or_else(invalid)?;
@@ -551,7 +560,7 @@ impl OpenBook {
         if joined.is_some()
             && (photo.is_none() || install_content || needs_listing || sidecar.is_some())
         {
-            return Ok(false);
+            return Ok(None);
         }
         let mut repair_listing = None;
         if sidecar.is_some()
@@ -577,14 +586,14 @@ impl OpenBook {
                 generated_stock_copy(&target, &source, &original, &listing)
             };
             if !compatible {
-                return Ok(false);
+                return Ok(None);
             }
             if needs_listing {
                 repair_listing = Some((file, original));
             }
         }
         if !install_content && repair_listing.is_none() && photo.is_none() && sidecar.is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         // Exact bytes for all ink, photos and source chunks. Never treat a
         // missing annotation or a new source as an encoding difference.
@@ -597,7 +606,7 @@ impl OpenBook {
                 && !(key == "pagedata"
                     && (sidecar.is_some() || log.initialized_file(&pin, &key, &bytes)?))
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
         let check = || {
@@ -606,28 +615,31 @@ impl OpenBook {
             }
             Ok(())
         };
+        // A repair changes one file. Preserve the proofs for all the others.
+        let mut verified = saved.clone();
         if let Some((file, original)) = repair_listing.filter(|_| photo.is_none()) {
             // Recheck the entire inventory on the next pass. If interrupted,
             // the generated catalogue is still recognizable on its own.
             crate::store::atomic_write_checked(file, &original, check)?;
+            super::folders::record_file(&mut verified, "metadata", file, &original)?;
         } else if let Some((key, page, name)) = photo {
             if !weft_revisions::catalogue::document_pages(&target)
                 .is_ok_and(|pages| pages.iter().any(|id| id == page))
             {
-                return Ok(false);
+                return Ok(None);
             }
             let photo = log.read(&pin, key)?.ok_or_else(invalid)?;
             if let Some(tip) = joined {
                 let ink = format!("{page}/ink");
                 let Some(scene) = log.read(&pin, &ink)? else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if !log.verify_entry(&tip, key, &photo)? || !log.verify_entry(&tip, &ink, &scene)? {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             if !weft_revisions::catalogue::valid_image(name, &photo) {
-                return Ok(false);
+                return Ok(None);
             }
             check()?;
             let dir = root.join(doc).join(page);
@@ -635,14 +647,18 @@ impl OpenBook {
                 fs::create_dir(&dir)?;
                 sync_directory(&root.join(doc))?;
             }
-            crate::store::install_new_file(&dir.join(name), &photo, 0o666, check)?;
+            let path = dir.join(name);
+            crate::store::install_new_file(&path, &photo, 0o666, check)?;
+            super::folders::record_file(&mut verified, key, &path, &photo)?;
         } else if install_content {
             crate::store::atomic_write_checked(path, &target, check)?;
+            super::folders::record_file(&mut verified, "content", path, &target)?;
         } else if let Some((file, stamp)) = sidecar {
             // Both catalogues now express the exact archived blank template.
             super::folders::remove_sibling(file, stamp, check)?;
+            verified.remove("pagedata");
         }
-        Ok(true)
+        Ok(Some(verified))
     }
 
     async fn project(
@@ -1298,7 +1314,7 @@ async fn stock_projection_recovers_between_files() -> io::Result<()> {
             &file,
             include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm"),
         )?;
-        assert!(!pass()?);
+        assert!(pass()?.is_none());
         assert_eq!(fs::read(&meta)?, listing);
         fs::write(&file, ink)?;
         let signal = relay::Signal::new(&log.lock().unwrap());
@@ -1988,7 +2004,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
     let second = "20000000-1111-2222-3333-444444444444";
     let page = "10000000-1111-2222-3333-444444444444";
     let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
-    for (stage, notified) in (0..15).flat_map(|stage| [(stage, false), (stage, true)]) {
+    for (stage, notified) in (0..19).flat_map(|stage| [(stage, false), (stage, true)]) {
         let modern = serde_json::to_vec(&serde_json::json!({
             "fileType":"pdf","formatVersion":2,"pageCount":2,
             "cPages":{"uuids":[],"original":{"timestamp":"0:1","value":2},"pages":[
@@ -2078,7 +2094,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 || Ok(()),
             )?;
             assert!(log.unpublished(&editor));
-        } else if !matches!(stage, 6 | 7 | 9) {
+        } else if !matches!(stage, 6 | 7 | 9 | 15..=18) {
             fs::write(root.join(format!("{doc}.pdf")), pdf)?;
         }
         if matches!(stage, 1 | 2) {
@@ -2216,7 +2232,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             }
             continue;
         }
-        if stage == 9 {
+        if matches!(stage, 9 | 15..=18) {
             // The notebook moved into a new folder. Its feed can arrive
             // before the directory, even while stock is still at the root.
             let parent = "30000000-1111-2222-3333-444444444444";
@@ -2228,7 +2244,9 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 let mut log = log.lock().unwrap();
                 log.capture(
                     &key.library,
-                    [Ok(("metadata".into(), moved.as_bytes().to_vec()))],
+                    [Ok(("metadata".into(), moved.as_bytes().to_vec()))]
+                        .into_iter()
+                        .chain((stage == 17).then(|| Ok((format!("{page}/ink"), ink.to_vec())))),
                     || Ok(()),
                 )?;
                 let receipt = log.inventory();
@@ -2287,7 +2305,79 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             )?;
             assert!(scan(&mut dir, true).await.is_err());
             assert_eq!(fs::read(&path)?, metadata.as_bytes());
-            fs::remove_file(destination)?;
+            fs::remove_file(&destination)?;
+            if stage == 18 {
+                fs::write(&destination, &latest[0].metadata)?;
+                let extra = format!("{parent}.extra");
+                fs::write(root.join(&extra), b"private folder data")?;
+                if notified {
+                    fs::write(root.join(format!("{parent}.dirty")), [])?;
+                }
+                assert!(project(&mut dir, &latest, true).await?);
+                let (branch, saved) = dir
+                    .local_history("stock-partial", &dir.relay.writer, parent, true)?
+                    .unwrap();
+                let key = opaque::key(&extra);
+                let data = saved.read(&saved.head(&branch).unwrap(), &key)?.unwrap();
+                assert_eq!(
+                    opaque::validate(&key, parent, &data)?,
+                    b"private folder data"
+                );
+                continue;
+            }
+            if stage >= 15 {
+                // A private writer changes another input during the last
+                // admission check after the metadata was already published.
+                let edited = std::sync::atomic::AtomicBool::new(false);
+                let child = root.join(format!("{doc}.content"));
+                let first_ink = folder.join(format!("{page}.rm"));
+                let (trigger, target, bytes) = if stage == 17 {
+                    (&path, &first_ink, b"".as_slice())
+                } else if stage == 15 {
+                    (
+                        &path,
+                        &child,
+                        br#"{"fileType":"pdf","pages":["20000000-1111-2222-3333-444444444444"]}"#
+                            .as_slice(),
+                    )
+                } else {
+                    (
+                        &destination,
+                        &destination,
+                        br#"{"type":"CollectionType","parent":"","visibleName":"New local title"}"#
+                            .as_slice(),
+                    )
+                };
+                let check = || {
+                    if trigger.exists()
+                        && (stage == 16 || fs::read(trigger).unwrap() == moved.as_bytes())
+                        && !edited.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        if stage == 17 {
+                            fs::remove_file(target).unwrap();
+                        } else {
+                            fs::write(target, bytes).unwrap();
+                        }
+                    }
+                    true
+                };
+                dir.moves.begin(&latest)?;
+                let result = dir
+                    .mirror(&latest, &reg, &stock, &check, true, (&sync, &mut vec![]))
+                    .await;
+                assert!(edited.into_inner());
+                if stage == 17 {
+                    assert!(!target.exists());
+                } else {
+                    assert_eq!(fs::read(target)?, bytes);
+                }
+                assert!(stamp() == expected);
+                assert!(
+                    result.is_err(),
+                    "released late edit at stage {stage}, notified={notified}"
+                );
+                continue;
+            }
             assert!(project(&mut dir, &latest, true).await?);
             assert_eq!(paired(&dir), 0);
             assert_eq!(fs::read(&path)?, moved.as_bytes());

@@ -266,6 +266,7 @@ impl Directory {
         current: &(dyn Fn() -> bool + Sync),
         deliver: bool,
         sibling: Option<&(PathBuf, FileStamp)>,
+        mut proof: Option<&mut Files>,
     ) -> io::Result<bool> {
         let doc = &entry.document;
         let store = &state.store;
@@ -323,9 +324,15 @@ impl Directory {
                 validate,
             )?;
             self.remember(doc, side, mark)?;
+            if let Some(files) = proof {
+                record_file(files, "metadata", &path, entry.metadata.as_bytes())?;
+            }
             return Ok(true);
         }
         let bytes = discover::read(&path)?;
+        if let Some(files) = proof.as_deref_mut() {
+            record_file(files, "metadata", &path, &bytes)?;
+        }
         let meta: serde_json::Value = serde_json::from_slice(&bytes)?;
         let local = Listing::read(&meta).ok_or_else(invalid)?;
         use crate::store::Ancestor;
@@ -477,6 +484,9 @@ impl Directory {
                 if let Some((p, stamp)) = sibling {
                     self.remember(doc, side, mark)?;
                     remove_sibling(p, stamp, verify)?;
+                    if let Some(files) = proof {
+                        files.remove("remote/metadata");
+                    }
                     return Ok(true);
                 }
                 self.local.folders.entry(doc.clone()).or_default()[side] = Some(mark);
@@ -524,7 +534,11 @@ impl Directory {
             }
             verify()?;
             store.exchange(&swap, path.file_name().ok_or_else(invalid)?)?;
-            return self.finish_folder(store, doc, side);
+            let installed = self.finish_folder(store, doc, side)?;
+            if let Some(files) = proof {
+                record_file(files, "metadata", &path, value.as_bytes())?;
+            }
+            return Ok(installed);
         }
         if known.is_some_and(|m| matches!(m.pending, Some((Until::Confirmed(_), _)))) {
             return Ok(installed);
@@ -635,6 +649,20 @@ impl Directory {
             changed,
         )
     }
+}
+
+// Tie the stamp used at handoff to the bytes actually read or installed.
+pub(super) fn record_file(
+    files: &mut Files,
+    key: &str,
+    path: &Path,
+    bytes: &[u8],
+) -> io::Result<()> {
+    add(files, key.into(), path.to_owned())?;
+    if read_stamped(path, &files[key].1)? != bytes {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 pub(super) fn remove_sibling(
