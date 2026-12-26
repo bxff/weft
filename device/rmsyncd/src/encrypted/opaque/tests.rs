@@ -148,19 +148,35 @@ fn an_unpublished_stock_join_accepts_only_the_exact_deferred_registration() -> i
         .to_owned();
     let stock = "04".repeat(16);
     let root = example.state.store.xochitl_dir.clone();
-    let fresh = example.book.restore_pins(&root, &anchor, &stock, true)?;
+    let fresh = example
+        .book
+        .restore_pins(&root, &anchor, &stock, Some(true))?
+        .unwrap();
     assert_ne!(anchor, fresh.selected);
     assert!(fresh.first.is_none());
     assert!(example
         .book
-        .restore_pins(&root, &anchor, &stock, false)
+        .restore_pins(&root, &anchor, &stock, None)
         .is_err());
+    let receipt = example.book.journal.lock().unwrap().inventory();
     fs::write(example.state.store.page_path(DOC, FIRST), INK)?;
     assert!(example.save()?);
-    assert!(example
-        .book
-        .restore_pins(&root, &anchor, &stock, true)
-        .is_err());
+    let pins = |policy| example.book.restore_pins(&root, &anchor, &stock, policy);
+    assert!(pins(None).is_err());
+    assert!(pins(Some(false)).is_err());
+    assert!(pins(Some(true))?.is_none());
+    example.book.journal.lock().unwrap().confirm(&receipt)?;
+    assert!(pins(None).is_err());
+    assert!(pins(Some(false))?.is_none());
+    let staged = root.join(example.book.staged_metadata(&stock));
+    fs::write(&staged, b"partial")?;
+    assert!(pins(Some(false)).is_err());
+    fs::remove_file(staged)?;
+    fs::write(
+        root.join(DOC).join(format!(".weft-enroll-{stock}")),
+        b"partial",
+    )?;
+    assert!(pins(Some(false)).is_err());
     Ok(())
 }
 
