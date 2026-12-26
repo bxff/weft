@@ -56,6 +56,7 @@
         "@weft/rm-format": "workspace:*",
         "@weft/rm-ink": "workspace:*",
         "@weft/sync-engine": "workspace:*",
+        "@zip.js/zip.js": "2.29.0",
         "bits-ui": "^2.18.1",
         "clsx": "^2.1.1",
         "gray-matter": "^4.0.3",
@@ -877,6 +878,8 @@
     "@weft/sync-engine": ["@weft/sync-engine@workspace:packages/sync-engine"],
 
     "@weft/web": ["@weft/web@workspace:apps/web"],
+
+    "@zip.js/zip.js": ["@zip.js/zip.js@2.29.0", "", {}, "sha512-RAgCRMFlqMW7punSG6UsDxlBQePfIlFR6dKLyVUS/TsLT0cO15Zjhl2HRL4g6Ca/580/QCGB4S5mvEsrVX+KHg=="],
 
     "@zxcvbn-ts/core": ["@zxcvbn-ts/core@3.0.4", "", { "dependencies": { "fastest-levenshtein": "1.0.16" } }, "sha512-aQeiT0F09FuJaAqNrxynlAwZ2mW/1MdXakKWNmGM1Qp/VaY6CnB/GfnMS2T8gB2231Esp1/maCWd8vTG4OuShw=="],
 

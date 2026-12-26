@@ -16,12 +16,12 @@ export async function checkCopySelection(stream: Stream, tip: string) {
 }
 
 type Sheet = { id: string; template?: { value?: string }; redir?: { value?: number } }
-type Catalogue = Record<string, unknown> & {
+export type Catalogue = Record<string, unknown> & {
     fileType?: string
     formatVersion?: number
     originalPageCount?: number
     redirectionPageMap?: number[]
-    cPages?: { pages: Sheet[]; original?: { value?: number } }
+    cPages?: { pages: Sheet[]; original?: { value?: number }; lastOpened?: { value?: string } }
     pageTags?: { pageId: string }[]
 }
 const paperFields = ['orientation', 'customZoomOrientation', 'customZoomCenterX', 'customZoomCenterY',
@@ -37,27 +37,45 @@ async function catalogue(stream: Stream, tip: string) {
     const pdf = stream.fingerprint(tip, 'pdf')
     if (kind !== 'notebook' && kind !== 'pdf' || kind === 'notebook' && content.formatVersion !== 2 ||
         !!pdf !== (kind === 'pdf') || stream.fingerprint(tip, 'epub')) throw mismatch()
+    const { pages, pdfPages, names } = sheetLayout(content, ids, await stream.read(tip, 'pagedata'), !!pdf)
+    return { pages, content, kind, pdf, pdfPages, names }
+}
+
+// Archive imports and library copies both assign new page IDs. The order
+// and PDF mapping still come from the original, including inserted sheets.
+export function sheetLayout(content: Catalogue, ids: string[], sidecar: Uint8Array | undefined, pdf: boolean, sourceCount?: number) {
     const sheets = new Map((content.cPages?.pages ?? []).map(page => [page.id, page]))
     // Older tablets can also supply a positional list of paper names.
     // Only carry it forward when it describes the current live sheets.
-    const sidecar = await stream.read(tip, 'pagedata')
     const names = sidecar && decoder.decode(sidecar).replace(/\r?\n$/, '').split(/\r?\n/)
-    if (names && names.length !== ids.length && names.some(n => n && n !== 'Blank')) throw mismatch()
+    // A tablet may leave retired pages in .pagedata. Prefer the named
+    // registers whenever every surviving sheet has a known background.
+    const positional = names?.length === ids.length ? names : undefined
+    const ambiguous = names && !positional && names.some(n => n && n !== 'Blank')
     const pages = ids.map((id, i) => {
         const sheet = sheets.get(id)
         const index = content.formatVersion === 2 ? sheet?.redir?.value ?? -1 : content.redirectionPageMap?.[i] ?? i
-        const template = sheet?.template?.value || names?.[i] || 'Blank'
+        if (ambiguous && !sheet?.template?.value && !(pdf && index >= 0)) throw mismatch()
+        const template = sheet?.template?.value || positional?.[i] || 'Blank'
         if (typeof template !== 'string' || /[\r\n]/.test(template)) throw mismatch()
         return { id, template, ...pdf && index >= 0 && { fileIndex: index } }
     })
-    const counts = [content.originalPageCount, content.cPages?.original?.value]
+    const counts = [sourceCount, content.originalPageCount, content.cPages?.original?.value]
         .filter((n): n is number => n !== undefined && n > 0)
     // A redirected sheet may be the only surviving annotation on a much
     // longer PDF. Don't infer the file length from the highest visible index.
     const pdfPages = pdf ? counts[0] ?? (pages.every((p, i) => p.fileIndex === i) ? pages.length : 0) : undefined
     if (pdfPages !== undefined && (!Number.isSafeInteger(pdfPages) || pdfPages < 1 || counts.some(n => n !== pdfPages) ||
         pages.some(p => p.fileIndex !== undefined && p.fileIndex >= pdfPages))) throw mismatch()
-    return { pages, content, kind, pdf, pdfPages, names }
+    return { pages, pdfPages, names }
+}
+
+export function copySettings(content: Catalogue, copy: Record<string, unknown>, ids: Map<string, string>) {
+    for (const field of [...paperFields, 'textScale', 'textAlignment', 'lineHeight', 'margins', 'coverPageNumber', 'tags']) {
+        if (Object.hasOwn(content, field)) copy[field] = content[field]
+    }
+    if (Array.isArray(content.pageTags)) copy.pageTags = content.pageTags.flatMap(tag =>
+        ids.has(tag?.pageId) ? [{ ...tag, pageId: ids.get(tag.pageId) }] : [])
 }
 
 function overlay(data: Uint8Array | undefined): OverlayDocument {
@@ -87,11 +105,7 @@ export async function copyPages(stream: Stream, tip: string, changes: EditSet, n
         name, parent, createdTime: Date.now(), pdfPages,
         pages: pages.map(page => ({ ...page, id: ids.get(page.id) })),
     }))))
-    for (const field of [...paperFields, 'textScale', 'textAlignment', 'lineHeight', 'margins', 'coverPageNumber', 'tags']) {
-        if (Object.hasOwn(content, field)) copy[field] = content[field]
-    }
-    if (Array.isArray(content.pageTags)) copy.pageTags = content.pageTags.flatMap(tag =>
-        ids.has(tag?.pageId) ? [{ ...tag, pageId: ids.get(tag.pageId) }] : [])
+    copySettings(content, copy, ids)
     changes.put('metadata', undefined, encode(metadata))
     changes.put('content', undefined, encode(copy))
     if (names) changes.put('pagedata', undefined, encoder.encode(pages.map(p => p.template + '\n').join('')))

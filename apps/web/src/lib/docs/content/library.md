@@ -11,9 +11,11 @@ To find large files, choose **Sort documents → Synced size** while online. The
 
 ## Import a file
 
-Open the destination folder and choose **Import PDF or .rm** while online. You can select several files or drop them on an empty part of the Library.
+Open the destination folder and choose **Import files** while online. You can select several files or drop them on an empty part of the Library.
 
 - A PDF can be up to 128 MiB and 650 pages. Remove any password before importing it.
+- A reMarkable export (`.rmdoc`, up to 128 MiB) becomes a new notebook with its pages, ink and photos. For annotated books, include the original file and the PDF the tablet used for the page backgrounds.
+- A JPEG or PNG up to 20 MiB becomes a movable photo on a new page.
 - Each standalone reMarkable v6 `.rm` file becomes a one-page notebook. It can be up to 32 MiB and must have no linked images.
 
 If an import pauses, keep the tab open, reconnect and choose **Retry import**. Weft reuses the same file ID in case the upload finished before the connection dropped.

@@ -5,6 +5,8 @@ import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, mkdirSync, w
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { once } from 'node:events'
+import { zip } from '../fixtures/archive'
+import { applyOps } from '../packages/sync-engine/src/apply-ops'
 import { place } from '../apps/web/src/lib/library-link'
 import { flowSeeds } from '../scripts/flow-seeds'
 import { type CrdtId, crdtId, Pen, PenColor, RmDocument, uuidToBytesLE, writeBlocks } from '../packages/rm-format/src/index'
@@ -105,11 +107,18 @@ function fixture(seed: number) {
     return { seed, order, resaved, authorUuid, title }
 }
 
-// A private bus replaces the editor endpoint. The daemon, relay and web app
-// are the release builds. Only the generated .rm goes to an optional reader.
-for (const sample of flowSeeds(4).map(fixture)) test(sample.title, async ({ page, browser, baseURL }) => {
-    const { seed, order, resaved, authorUuid } = sample
-    test.setTimeout(130_000)
+type Delivery = {
+    root: string
+    native: string
+    tree: string
+    start: () => Promise<string>
+    drain: (boot: number) => Promise<string[]>
+    refreshes: () => string[]
+    heard: (path: string) => boolean
+    exited: () => boolean
+}
+
+async function withTablet(page: Page, baseURL: string | undefined, relative: string, run: (device: Delivery) => Promise<void>) {
     if (!baseURL || !/^http:\/\/127\.0\.0\.1:\d+$/.test(baseURL)) throw Error('Private relay required')
     const root = mkdtempSync(join(tmpdir(), 'weft-delivery-'))
     const native = join(root, 'xochitl')
@@ -120,28 +129,6 @@ for (const sample of flowSeeds(4).map(fixture)) test(sample.title, async ({ page
     mkdirSync(native)
     let bus: ChildProcess | undefined, monitor: ChildProcess | undefined, companion: ChildProcess | undefined
     try {
-        const recovery = await createLibrary(page)
-        const name = 'Delivery'
-        await createItem(page, name)
-        await openNotebook(page, name)
-        await expect.poll(() => !!place(new URL(page.url()).hash)?.page).toBe(true)
-        const spot = place(new URL(page.url()).hash)
-        if (!spot?.scope || !spot.page || spot.kind !== 'app') throw Error('Missing page address')
-        const relative = spot.id + '/' + spot.page + '.rm'
-        const file = join(native, relative)
-        const index = (ink: Buffer) => Buffer.concat([Buffer.from(relative + '\0\0 '), digest(ink)])
-        const save = async (text: string) => {
-            const saved = page.waitForResponse(r => r.ok() && notebookAppend(r.request(), spot.scope!), { timeout })
-            await addText(page, text)
-            const stream = new URL((await saved).url()).pathname
-            await button(page, 'Sync').click()
-            await expect(button(page, 'Sync')).toBeEnabled({ timeout })
-            return stream
-        }
-        const stream = await save('First')
-        const first = pens(await exported(page))
-        expect(first.length).toBeGreaterThan(0)
-        await button(page, 'Close').click()
         await page.getByRole('link', { name: 'Settings' }).click()
         await button(page, 'Add tablet').click()
         const profile = page.waitForEvent('download')
@@ -180,14 +167,52 @@ for (const sample of flowSeeds(4).map(fixture)) test(sample.title, async ({ page
             await expect.poll(healthEndpoint, { timeout }).toBeTruthy()
             return healthEndpoint() + '/api/health'
         }
+        await run({ root, native, tree, start, drain, refreshes,
+            heard: path => notices.includes(path), exited: () => companion?.exitCode != null })
+    } finally {
+        await stop(companion)
+        await stop(monitor)
+        await stop(bus)
+        rmSync(root, { force: true, recursive: true })
+    }
+}
+
+// A private bus replaces the editor endpoint. The daemon, relay and web app
+// are the release builds. Only the generated .rm goes to an optional reader.
+for (const sample of flowSeeds(4).map(fixture)) test(sample.title, async ({ page, browser, baseURL }) => {
+    const { seed, order, resaved, authorUuid } = sample
+    test.setTimeout(130_000)
+    const recovery = await createLibrary(page)
+    const name = 'Delivery'
+    await createItem(page, name)
+    await openNotebook(page, name)
+    await expect.poll(() => !!place(new URL(page.url()).hash)?.page).toBe(true)
+    const spot = place(new URL(page.url()).hash)
+    if (!spot?.scope || !spot.page || spot.kind !== 'app') throw Error('Missing page address')
+    const relative = spot.id + '/' + spot.page + '.rm'
+    const index = (ink: Buffer) => Buffer.concat([Buffer.from(relative + '\0\0 '), digest(ink)])
+    const save = async (text: string) => {
+        const saved = page.waitForResponse(r => r.ok() && notebookAppend(r.request(), spot.scope!), { timeout })
+        await addText(page, text)
+        const stream = new URL((await saved).url()).pathname
+        await button(page, 'Sync').click()
+        await expect(button(page, 'Sync')).toBeEnabled({ timeout })
+        return stream
+    }
+    const stream = await save('First')
+    const first = pens(await exported(page))
+    expect(first.length).toBeGreaterThan(0)
+    await button(page, 'Close').click()
+    await withTablet(page, baseURL, relative, async ({ root, native, tree, start, drain, refreshes, heard, exited }) => {
+        const file = join(native, relative)
         const health = await start()
         await expect.poll(() => {
-            if (companion?.exitCode != null) throw Error('The companion stopped at initial download')
+            if (exited()) throw Error('The companion stopped at initial download')
             return existsSync(file) ? pens(readFileSync(file)) : []
         }, { timeout }).toEqual(first)
         await page.goto('/library')
         await openNotebook(page, name)
-        await expect.poll(() => notices.includes(spot.id + '.content'), { timeout }).toBe(true)
+        await expect.poll(() => heard(spot.id + '.content'), { timeout }).toBe(true)
         const firstFile = readFileSync(file)
         // Give the tablet an entry for a different drawing, then make a real
         // edit. Files may have landed, but the editor must not reload yet.
@@ -215,7 +240,7 @@ for (const sample of flowSeeds(4).map(fixture)) test(sample.title, async ({ page
         expect(await drain(1)).toHaveLength(0)
         writeFileSync(tree, index(firstFile))
         await start()
-        await expect.poll(() => notices.includes(relative), { timeout }).toBe(true)
+        await expect.poll(() => heard(relative), { timeout }).toBe(true)
         const installed = readFileSync(file)
         expect(readFileSync(tree)).toEqual(index(installed))
         expect(pens(installed)).toEqual(latest)
@@ -317,10 +342,52 @@ for (const sample of flowSeeds(4).map(fixture)) test(sample.title, async ({ page
         } finally {
             await context.close()
         }
-    } finally {
-        await stop(companion)
-        await stop(monitor)
-        await stop(bus)
-        rmSync(root, { force: true, recursive: true })
-    }
+    })
+})
+
+test('a .rmdoc photo and its native placement reach the tablet together and survive a restart', async ({ page, baseURL }) => {
+    await createLibrary(page)
+    const id = crypto.randomUUID(), sheet = crypto.randomUUID(), assetUuid = crypto.randomUUID()
+    const authorUuid = crypto.randomUUID(), filename = assetUuid + '.png'
+    const original = RmDocument.empty(authorUuid)
+    applyOps(original, { shapes: [] }, [{
+        type: 'insert-image', assetUuid, filename,
+        vertices: [-100, 50, 0, 0, 100, 50, 1, 0, 100, 250, 1, 1, -100, 250, 0, 1],
+    }], { authorUuid })
+    const ink = saveThroughReader(original.serialize())
+    const png = readFileSync('fixtures/test-photo.png')
+    const book = zip([
+        [id + '.metadata', JSON.stringify({ type: 'DocumentType' })],
+        [id + '.content', JSON.stringify({ formatVersion: 1, pages: [sheet] })],
+        [id + '/' + sheet + '.rm', ink],
+        [id + '/' + sheet + '/' + filename, png],
+    ])
+    await page.getByLabel('Import files').setInputFiles({ name: 'Picture.rmdoc', buffer: book, mimeType: 'application/zip' })
+    await openNotebook(page, 'Picture')
+    await expect(page.locator('[data-shape-type=image]')).toHaveCount(1)
+    const spot = place(new URL(page.url()).hash)
+    if (!spot?.page || spot.kind !== 'app') throw Error('Missing page address')
+    expect(spot.id).not.toBe(id)
+    expect(spot.page).not.toBe(sheet)
+    const relative = spot.id + '/' + spot.page
+    await button(page, 'Close').click()
+    await withTablet(page, baseURL, relative + '.rm', async ({ native, start, drain, heard }) => {
+        await start()
+        await expect.poll(() => heard(spot.id + '.content'), { timeout }).toBe(true)
+        const check = () => {
+            expect(readFileSync(join(native, relative + '.rm'))).toEqual(ink)
+            expect(readFileSync(join(native, relative, filename))).toEqual(png)
+            expect(existsSync(join(native, id))).toBe(false)
+        }
+        check()
+        const count = (await drain(1)).length
+        const health = await start()
+        await expect.poll(async () => {
+            const state = await (await fetch(health)).json()
+            return state.syncTimings.capture.count > 0 && state.syncTimings.exchange.count > 0 &&
+                !state.historyPending && !state.mergePending && !state.uploadPaused
+        }, { timeout }).toBe(true)
+        expect(await drain(2)).toHaveLength(count)
+        check()
+    })
 })

@@ -2,7 +2,8 @@
 // owns the credential and supplies authorization separately for each request.
 import { unsafeRestoreText } from './offline'
 import { BrowserStorage, LocalLog, notifyBrowser, type BrowserField } from './browser'
-import { RmDocument, readBlocks, buildTree, type Group } from '../../packages/rm-format/src/index'
+import { BookImportError, importBook, inspectInk, type BookImport, type BookSource } from './import-book'
+import { RmDocument } from '../../packages/rm-format/src/index'
 import { checkText, editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
@@ -171,7 +172,7 @@ function firstPage(document: string, name: string, parent: string, page: string,
 }
 
 type PdfCopy = { source: string; revision: string; destinations: (number | null)[] }
-type Media = { file: Blob; pdfPages?: number; landscape?: boolean; copy?: PdfCopy }
+type Media = { file: Blob; pdfPages?: number; landscape?: boolean; copy?: PdfCopy; book?: BookImport & { request: string } }
 const annotations = Symbol()
 const duplicate = Symbol()
 export type ShapeMatch = { source: string; target: string; shapes: number; pages: number }
@@ -179,7 +180,7 @@ type NewBook = Prepared & { entry: Entry; initial: Upload[] }
 const transfer = Symbol()
 const cacheImport = Symbol()
 
-function newBook(key: NotebookKey, document: string, metadata: string, kind: 'pdf' | 'notebook', prepared: Prepared): NewBook {
+function newBook(key: NotebookKey, document: string, metadata: string, kind: BookImport['kind'], prepared: Prepared): NewBook {
     const { save } = prepared.sealed
     const entry: Entry = { document, metadata, book: {
         library: key.library, key: key.key, revision: save.commitment, kind,
@@ -188,9 +189,9 @@ function newBook(key: NotebookKey, document: string, metadata: string, kind: 'pd
 }
 
 async function prepareSource(input: Source, signal: AbortSignal) {
-    const pdf = input.files.get('pdf')
-    if (typeof window !== 'undefined' && typeof Worker !== 'undefined' && pdf &&
-        (pdf instanceof Uint8Array ? pdf.length : pdf.size) >= 1 << 20) {
+    let size = 0
+    for (const part of input.files.values()) size += part instanceof Uint8Array ? part.length : part.size
+    if (typeof window !== 'undefined' && typeof Worker !== 'undefined' && size >= 1 << 20) {
         const limit = AbortSignal.any([signal, AbortSignal.timeout(90_000)])
         const { promise, resolve } = Promise.withResolvers<Prepared | undefined>()
         const failed = () => resolve(undefined)
@@ -215,6 +216,10 @@ async function prepareSource(input: Source, signal: AbortSignal) {
 }
 
 async function prepareBook(library: Library, key: NotebookKey, document: string, name: string, parent: string, signal: AbortSignal, media?: Media): Promise<NewBook> {
+    if (media?.book) {
+        const { metadata, kind, files, request } = media.book
+        return newBook(key, document, metadata, kind, await prepareSource({ key, generation: library.generation, files, request }, signal))
+    }
     const page = crypto.randomUUID()
     const { files, metadata, pages } = firstPage(document, name, parent, page, media)
     if (!media) {
@@ -1415,25 +1420,33 @@ export class Library {
         if (!file.size || file.size > 2 * pieceSize) throw invalid
         try {
             const bytes = new Uint8Array(await file.arrayBuffer())
-            const blocks = [...readBlocks(bytes, { strictFraming: true })]
-            if (!blocks.some(b => b.type === 'treeNode' || b.type === 'rootText') ||
-                blocks.some(b => b.type === 'raw' || b.type === 'sceneImageInfo' && b.images.length ||
-                    b.type === 'sceneImageItem' && !b.deletedLength || b.type === 'sceneGlyphItem' && b.glyph)) throw invalid
-            const visited = new Set<Group>()
-            const visit = (group: Group, depth: number) => {
-                if (depth > 128 || visited.has(group)) throw invalid
-                visited.add(group)
-                for (const [, child] of group.children.entries()) if (child.kind === 'group') visit(child, depth + 1)
-            }
-            visit(buildTree(blocks).root, 0)
-            parseTextPage(bytes)
-        } catch { throw invalid }
+            inspectInk(bytes, 'loose')
+        } catch (error) {
+            if (error instanceof BookImportError) throw error
+            throw invalid
+        }
         return this.#create('notebook', name, parent, document, { file })
+    }
+
+    async importBook(name: string, parent: string, document: string, file: Blob, source: BookSource) {
+        name = itemName(name)
+        if (!uuid.test(document)) throw Error('Invalid library entry')
+        const account = this.#current.signal
+        const signal = account ? AbortSignal.any([account, this.#children.signal]) : this.#children.signal
+        const book = await importBook(file, name, parent, document, source, signal)
+        signal.throwIfAborted()
+        // Page and image IDs are generated locally. A retry must match the
+        // original input even if a reload has discarded those generated IDs.
+        const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
+        signal.throwIfAborted()
+        const request = Vault.id(encode(['import', document, name, parent, book.kind, base64(new Uint8Array(hash))]))
+        return this.#create(book.kind, name, parent, document, { file, book: { ...book, request } })
     }
 
     async #sameImport(document: string, media: Media) {
         const { book } = await this.open(document)
         try {
+            if (media.book) return !!book.main.log.requested(media.book.request)
             let first: string | undefined
             for (const row of book.trace()) if (row.action === 'edit' || row.action === 'import') { first = row.revision; break }
             if (!first || !sameBytes(await book.read(first, 'api/pdf') ?? null, media.copy ? encode(media.copy) : null)) return false
@@ -1446,7 +1459,7 @@ export class Library {
         } finally { book.close() }
     }
 
-    async #create(kind: 'notebook' | 'folder' | 'pdf', name: string, parent: string, document: string, media?: Media) {
+    async #create(kind: BookImport['kind'] | 'folder', name: string, parent: string, document: string, media?: Media) {
         name = itemName(name)
         if (typeof document !== 'string' || !uuid.test(document)) throw Error('Invalid library entry')
         const { signal } = this.#current
@@ -1473,7 +1486,7 @@ export class Library {
                     createdTime: now, lastModified: now, new: false, pinned: false, source: '' }) }
             } else {
                 if (!prepared) {
-                    const identity = JSON.stringify([document, name, parent, media?.pdfPages, media?.landscape, media?.copy])
+                    const identity = JSON.stringify([document, name, parent, media?.pdfPages, media?.landscape, media?.copy, media?.book?.request])
                     const retry = media && this.#imports.get(media.file)
                     prepared = retry?.identity === identity ? retry.prepared
                         : await prepareBook(this, newNotebookKey(relay), document, name, parent, lifetime, media)

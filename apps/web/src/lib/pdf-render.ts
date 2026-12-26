@@ -138,14 +138,14 @@ export async function inspectPdf(file: File | Read, signal: AbortSignal, review 
         const count = pdf.numPages
         if (!Number.isSafeInteger(count) || count < 1 || count > 650) return
         // Check every leaf without rendering or retaining page bitmaps.
-        let landscape = false
+        const dimensions: { w: number; h: number }[] = []
         for (let i = 1; i <= count; ++i) {
             signal.throwIfAborted()
             const { w, h } = pageSize(await whileOpen(pdf.getPage(i), signal))
-            if (i === 1) landscape = w > h
+            dimensions.push({ w, h })
         }
         keep = review
-        return { count, landscape, pdf }
+        return { count, landscape: dimensions[0]!.w > dimensions[0]!.h, pdf, dimensions }
     } catch {
         return
     } finally {
