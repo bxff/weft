@@ -628,7 +628,7 @@ impl ClientLog {
             .find(|(r, _)| self.0.projected_by(&shared.0, r))
             .map(|(_, e)| e.id.clone())
     }
-    pub fn projection(&self, batch: &mut EditSet) {
+    pub fn projection(&self, batch: &mut EditSet) -> R<()> {
         self.0.mark_projection(&mut batch.0)
     }
     pub fn current_projection(&self, shared: &ClientLog) -> bool {

@@ -74,7 +74,12 @@ async function catalogue(source: Frozen, output: Snapshot, inspect = false, audi
     if (focus && (all.length !== focus.total || all[focus.number - 1] !== focus.id)) reject('catalogue')
     const ids = focus?.only ? [focus.id] : all
     const content = decode(bytes)
-    const pdf = content.fileType === 'pdf' || !!focus?.only && content.fileType === 'epub'
+    // An EPUB is a private source. Only its verified paper can be
+    // published, with a PDF catalogue and no reference to the archive.
+    const book = content.fileType === 'epub'
+    const pdf = content.fileType === 'pdf' || book
+    if (book && inspect) reject('source')
+    if (pdf && !focus?.only && book !== !!hash(source, 'epub')) reject('source')
     if (!pdf && (content.fileType && content.fileType !== 'notebook' || content.formatVersion !== 2 ||
         files(source).some(name => name === 'epub' || name === 'pdf'))) reject('source')
     const sheets = new Map<string, Sheet>((content.cPages?.pages ?? []).map((p: Sheet) => [p.id, p]))

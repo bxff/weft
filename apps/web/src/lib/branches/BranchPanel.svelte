@@ -11,7 +11,7 @@
         displayed: string
         pages: string[]
         index: number
-        paper: boolean
+        paper: 'pdf' | 'epub' | undefined
         disabled: boolean
         local: boolean
         version: string | undefined
@@ -81,7 +81,7 @@
         stale = status === 412
         if (status === 426) return syncUpdate
         const sharing = (cause as { sharing?: string })?.sharing
-        if (sharing === 'source') return 'Sharing requires a notebook or a PDF with all original pages visible. Hidden layers, attachments, scripts and EPUB files aren’t supported.'
+        if (sharing === 'source') return 'Check that all original pages are visible. Weft can’t share a PDF with layers, attachments or scripts.'
         if (sharing === 'ink') return 'A page contains hidden layers or ink this link can’t share. Check layer visibility or choose another version.'
         if (sharing === 'recovered') return 'A restored page has shapes that can’t be included safely in a preview. Choose another version to share.'
         if ((cause instanceof Error ? cause.message : cause) === 'Branch predates a restored page')
@@ -352,7 +352,8 @@
             </section>
         {/each}
         {#if paper}
-            <p class="fine">A one-page preview uses a picture of the page. Sharing all pages includes the original PDF.</p>
+            <p class="fine">A one-page preview uses a picture of the page. Sharing all pages includes the PDF.
+                {#if paper === 'epub'}The original EPUB stays private.{/if}</p>
         {/if}
         <details class="fine">
             <summary>More about public links</summary>

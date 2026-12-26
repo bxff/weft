@@ -1,6 +1,7 @@
 import { expect, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { colorPagesPdf } from './pdf-fixture'
+import { ebook } from '../fixtures/epub'
 import { tabletFixture } from './v3'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
@@ -383,10 +384,12 @@ test('two independent editors reconnect from the same public page without replac
     }
 })
 
-test('a guest PDF annotation invalidates an open review and survives a fresh merge on the correct background', async ({ page, browser }) => {
-    const pdf = colorPagesPdf(['1 0 0', '0 0 1'])
+for (const type of ['PDF', 'EPUB']) test('a guest ' + type + ' annotation invalidates an open review and merges on the correct background', async ({ page, browser }) => {
+    const file = type === 'PDF'
+        ? { name: 'Private plans.pdf', mimeType: 'application/pdf', buffer: colorPagesPdf(['1 0 0', '0 0 1']) }
+        : { name: 'Private plans.epub', mimeType: 'application/epub+zip', buffer: ebook() }
     await createLibrary(page)
-    await page.getByLabel('Import files').setInputFiles({ name: 'Private plans.pdf', mimeType: 'application/pdf', buffer: pdf })
+    await page.getByLabel('Import files').setInputFiles(file)
     await openNotebook(page, 'Private plans')
     await expect(page.getByTestId('pdf-underlay')).toBeVisible()
     await createBranch(page)
@@ -434,8 +437,8 @@ test('a guest PDF annotation invalidates an open review and survives a fresh mer
         await click(page, 'Close')
         await click(page, 'Actions for Private plans')
         const saved = page.waitForEvent('download')
-        await page.getByRole('menuitem', { name: 'Download original PDF' }).click()
-        expect(await readFile(await (await saved).path())).toEqual(pdf)
+        await page.getByRole('menuitem', { name: 'Download original ' + type }).click()
+        expect(await readFile(await (await saved).path())).toEqual(file.buffer)
         expect(leaks).toEqual([])
     } finally { await guest.close() }
 })
