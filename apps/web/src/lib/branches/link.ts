@@ -31,16 +31,3 @@ export function parseInvitation(fragment: string): Invitation | undefined {
 export function publicRelay(fragment: string) {
     return origin(fragment.startsWith('#v1c.') ? import.meta.env.PUBLIC_CLOUD_URL || '' : location.origin)
 }
-
-export async function verifyInvitation(url: string, invitation: Invitation, signal: AbortSignal): Promise<ShareKey> {
-    const response = await fetch(origin(url) + '/api/shares/access', {
-        signal, method: 'GET', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
-        cache: 'no-store', headers: { authorization: 'Bearer ' + invitation.token },
-    })
-    if (!response.ok) throw Object.assign(Error('Access unavailable'), { status: response.status })
-    const grant: unknown = await response.json()
-    if (!grant || typeof grant !== 'object' || !('stream' in grant) || grant.stream !== invitation.stream ||
-        !('role' in grant) || grant.role !== 'edit' && grant.role !== 'view' ||
-        !('generation' in grant) || grant.generation !== 1) throw Object.assign(Error('Invalid grant'), { status: 403 })
-    return { ...invitation, generation: 1, role: grant.role }
-}

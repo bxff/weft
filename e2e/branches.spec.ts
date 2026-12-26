@@ -106,8 +106,10 @@ async function openPublic(page: Page, url: string, access: 'Can edit' | 'View on
     const [token, key] = url.split('.').slice(-2)
     expect(!!token && !!key && token !== key).toBe(true)
     const leak: string[] = []
+    let accessChecks = 0
     page.on('request', req => {
         if (!req.url().includes('/api/')) return
+        if (req.url().endsWith('/api/shares/access')) accessChecks++
         const headers = req.headers()
         if (req.url().includes(token!) || req.url().includes(key!) ||
             JSON.stringify(headers).includes(key!) || req.postDataBuffer()?.includes(key!) || headers.cookie)
@@ -126,6 +128,7 @@ async function openPublic(page: Page, url: string, access: 'Can edit' | 'View on
     const stored = await page.evaluate(() => JSON.stringify([location.href, history.state, localStorage, sessionStorage]))
     expect(stored.includes(key!) || stored.includes(token!)).toBe(false)
     expect(leak).toEqual([])
+    expect(accessChecks).toBe(1)
     return leak
 }
 
@@ -691,4 +694,46 @@ test('different paper requires explicit review of incoming annotations against t
     await expect(branches(page)).toContainText('Main')
     await expect(textShape(page, 'Check placement')).toHaveCount(1)
     await expect(paper).toHaveAttribute('src', replacement!)
+})
+
+test('Show link notices a revoke in a different browser during the grant lookup', async ({ page, browser, baseURL }) => {
+    const code = await createLibrary(page)
+    await createItem(page, notebook)
+    await openNotebook(page, notebook)
+    await click(page, 'Share')
+    await click(page, 'Create view link')
+    await expect(dialog(page).getByLabel('View link', { exact: true })).toBeVisible()
+    await click(page, 'Close branches')
+    await click(page, 'Share')
+    const other = await browser.newPage({ baseURL: baseURL! })
+    let release!: () => void
+    let fetched!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    const started = new Promise<void>(resolve => { fetched = resolve })
+    try {
+        await login(other)
+        await unlock(other, code)
+        await openNotebook(other, notebook)
+        await click(other, 'Share')
+        await expect(button(other, 'Revoke view link')).toBeEnabled()
+        await page.route('**/api/shares', async route => {
+            if (route.request().method() !== 'POST' || !route.request().postDataJSON()?.list) return route.continue()
+            const before = await route.fetch()
+            fetched()
+            await held
+            await route.fulfill({ response: before })
+        })
+        await click(page, 'Show view link')
+        await started
+        await click(other, 'Revoke view link')
+        await click(other, 'Confirm revoke')
+        await expect(button(other, 'Create view link')).toBeEnabled()
+        release()
+        await expect(dialog(page)).toContainText('The notebook, branch or link changed')
+        await expect(dialog(page).getByLabel('View link', { exact: true })).toHaveCount(0)
+        await expect(button(page, 'Create view link')).toBeEnabled()
+    } finally {
+        release()
+        await other.close()
+    }
 })

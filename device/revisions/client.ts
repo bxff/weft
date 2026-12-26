@@ -2456,19 +2456,23 @@ export class Notebook {
     }
 
     static async shared(relay:string,share:ShareKey,signal:AbortSignal) {
-        const {token,role,stream:library,generation,key}=share
-        if(!/^weft_share_[0-9a-f]{64}$/.test(token) || generation!==1 || !['view','edit'].includes(role) ||
-            !/^[0-9a-f]{32}$/.test(library) || !/^[0-9a-f]{64}$/.test(key)) throw Error('Invalid share link')
+        if(share.generation!==1 || (share.role!=='view' && share.role!=='edit')) throw Error('Invalid share link')
+        return (await Notebook.openInvitation(relay,share,signal,share.role)).book
+    }
+
+    static async openInvitation(relay:string, invitation:BranchKey & {token:string}, signal:AbortSignal, expected?:ShareKey['role']) {
+        const [share] = await Promise.all([verifyInvitation(relay,invitation,signal), init()])
+        signal.throwIfAborted()
+        const {token,role,stream:library,key}=share
+        if(expected && role!==expected) throw Error('This link has changed')
         const info={relay:origin(relay),library,key}
         const store=role==='edit' && globalThis.indexedDB ? new BrowserStorage('weft-guest/'+library) : new MemoryStorage()
         const stream=new Stream(info,{store,token:async()=>token,signal,guest:role})
         try {
-            const rights=await json<{role:string;stream:string;generation:number}>(await stream.request('/api/shares/access'))
-            if(rights.stream!==library || rights.role!==role || rights.generation!==1) throw Error('This link has changed')
             await stream.pull()
             if(!stream.log.count()) throw Error('Waiting for the first shared page')
             await (await import('./public-state')).validateSharedView(stream,stream.version())
-            return new Notebook(info,stream,role==='view')
+            return { book: new Notebook(info,stream,role==='view'), share }
         } catch (error) { stream.close(); throw error }
     }
 
@@ -2543,10 +2547,11 @@ export class Notebook {
         const key=catalogueKey(this.main,this.key.key)
         const catalogue=this.catalogue??=new Stream({library,key,relay:this.key.relay},{...this.main.connection,signal:this.signal,generation:this.generation})
         return this.branches??=ownerBranches(this.main,catalogue,()=>this.active,
-            async stream=>{
+            async (stream, previous)=>{
                 this.writable()
                 await this.writes
                 this.writable()
+                if(previous && previous!==this.active) throw Object.assign(Error('Refresh the selection'),{status:412})
                 this.displayed=undefined
                 this.active=stream
             },
@@ -2554,9 +2559,10 @@ export class Notebook {
             (key,shared,local)=>this.openBranch(key,shared,local), this[sharedTemplates])
     }
 
-    private async openBranch({stream:library,key}:BranchKey,shared:boolean,local=false):Promise<Stream>{
+    private async openBranch({stream:library,key}:BranchKey,shared:boolean,local:boolean|'fresh'=false):Promise<Stream>{
         this.writable()
         const current=this.children.get(library)
+        if(local==='fresh' && (current || this.opening.has(library))) throw Error('Branch already open')
         if(current){
             if(!current.matches(key) || !!current.connection.shared!==shared) throw Error('Branch key changed')
             return current
@@ -2570,7 +2576,11 @@ export class Notebook {
         const open=async()=>{
             try {
                 await stream.local()
-                if(local) {
+                if(local==='fresh') {
+                    // Only random, newly allocated destinations. The first write
+                    // is conditional on the relay also having the empty tag.
+                    if(stream.log.count() || stream.disagreement) throw Error('Branch already exists')
+                } else if(local) {
                     if(!stream.log.count()) throw Error('Open this branch online first')
                 } else {
                     try { await stream.pull() }
@@ -3473,8 +3483,23 @@ export class Notebook {
 
 }
 
+export async function verifyInvitation(url: string, invitation: BranchKey & {token:string}, signal: AbortSignal): Promise<ShareKey> {
+    const { token, stream, key } = invitation
+    if (!/^weft_share_[0-9a-f]{64}$/.test(token) || !/^[0-9a-f]{32}$/.test(stream) ||
+        !/^[0-9a-f]{64}$/.test(key) || token === 'weft_share_' + key) throw Error('Invalid share link')
+    const response = await fetch(origin(url) + '/api/shares/access', {
+        signal, method: 'GET', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+        cache: 'no-store', headers: { authorization: 'Bearer ' + token },
+    })
+    if (!response.ok) throw Object.assign(Error('Access unavailable'), { status: response.status })
+    const grant: unknown = await response.json()
+    if (!grant || typeof grant !== 'object' || !('stream' in grant) || grant.stream !== stream ||
+        !('role' in grant) || grant.role !== 'edit' && grant.role !== 'view' ||
+        !('generation' in grant) || grant.generation !== 1) throw Object.assign(Error('Invalid grant'), { status: 403 })
+    return { token, stream, key, generation: 1, role: grant.role }
+}
+
 export async function openSharedBranch(relay:string,share:ShareKey,signal:AbortSignal){
-    await init()
     return Notebook.shared(relay,share,signal)
 }
 
