@@ -648,3 +648,34 @@ test('a superseded PDF cannot come back while a new cover is unavailable', async
     await wake()
     await expect.poll(async () => (await pixels(image))?.green ?? 0, { timeout: 12_000 }).toBeGreaterThan(20_000)
 })
+
+test('one slow distant notebook does not block all later covers', async ({ page, baseURL }) => {
+    await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    const scopes = (await tablet('covers')).split('\n')
+    await page.setViewportSize({ width: 360, height: 520 })
+    await page.addInitScript(() => {
+        window.addEventListener('DOMContentLoaded', () => {
+            const style = document.createElement('style')
+            style.textContent = '.wf-library-grid {grid-template-columns:1fr!important;row-gap:2500px!important}'
+            document.head.append(style)
+        })
+    })
+    let reads = 0, release!: () => void
+    const wait = new Promise<void>(resolve => { release = resolve })
+    // One nearby card, then the first of three idle reads never responds.
+    await page.route('**/read', async route => {
+        if (scopes.some(scope => route.request().url().includes('/' + scope + '/')) && ++reads === 2)
+            await wait
+        await route.continue()
+    })
+    const drawn = page.locator('.wf-library-cover img[src^="blob:"]')
+    try {
+        await page.goto('/library')
+        await expect.poll(() => reads).toBeGreaterThanOrEqual(2)
+        await expect(drawn).toHaveCount(3, { timeout: 5000 })
+        expect(await page.evaluate(() => scrollY)).toBe(0)
+    } finally { release() }
+    await expect(drawn).toHaveCount(4)
+    expect(reads).toBe(4)
+})

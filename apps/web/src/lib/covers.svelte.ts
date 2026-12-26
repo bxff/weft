@@ -1,5 +1,5 @@
 import { onDestroy, untrack } from 'svelte'
-import type { Library } from '../../../../device/revisions/client'
+import type { CoverRenderer, Library } from '../../../../device/revisions/client'
 import type { Cover } from '../../../../device/revisions/covers'
 
 type Task = () => Promise<void>
@@ -20,6 +20,18 @@ export function previews(library: () => Library, online: () => boolean, revision
     const recent = new Map<() => void, number>()
     const warm = new Set<Task>(), local = new Map<Task, Paint>(), remote = new Map<Task, Paint>()
     const later = new Map<Task, Paint>()
+    // One slow network response must not hold up all the other distant cards.
+    // Share four network slots across all idle work and serialize idle paints.
+    const readAhead = new Set<Task>()
+    let fetching = 0, canvas = Promise.resolve()
+    const idleRender: CoverRenderer = (page, read, signal) => {
+        const result = canvas.then(async () => {
+            signal.throwIfAborted()
+            return (await import('./cover-render')).renderCover(page, read, signal)
+        })
+        canvas = result.then(() => {}, () => {})
+        return result
+    }
     // Sending an existing cover doesn't allocate another visible card.
     const uploads = new Map<Task, Paint>()
     const offers = new Map<string, number>()
@@ -35,6 +47,9 @@ export function previews(library: () => Library, online: () => boolean, revision
         clearTimeout(resume)
         resume = setTimeout(() => { quiet = true; pump() }, 500)
     }
+    function spare(): boolean {
+        return fetching + Number(!!background) + Number(distantChecks.busy()) < 4
+    }
     function pump() {
         if (stop.signal.aborted || document.hidden) return
         // Cheap encrypted cache hits need neither a PDF worker nor a
@@ -49,7 +64,7 @@ export function previews(library: () => Library, online: () => boolean, revision
         distantChecks.schedule()
         for (const queue of [local, remote, uploads, later]) {
             const idle = queue === later || queue === uploads
-            if (idle && (!quiet || background || nearbyChecks.busy() || queue === later && !room())) break
+            if (idle && (!quiet || background || !spare() || nearbyChecks.busy() || queue === later && !room())) break
             for (const [draw, task] of queue) {
                 const { paper } = task
                 if (running >= 2 || paper && background?.paper) {
@@ -67,8 +82,15 @@ export function previews(library: () => Library, online: () => boolean, revision
                     if (idle) background = undefined
                     pump()
                 })
-                if (idle) return
+                if (idle) break
             }
+        }
+        if (!quiet || !room() || nearbyChecks.busy() || running >= 2) return
+        for (const request of readAhead) {
+            if (!spare()) break
+            readAhead.delete(request)
+            fetching++
+            void request().finally(() => { fetching--; pump() })
         }
     }
 
@@ -80,7 +102,7 @@ export function previews(library: () => Library, online: () => boolean, revision
         let checking = false
         function schedule() {
             if (!pending.size || batch || checking || stop.signal.aborted || document.hidden) return
-            if (idle && (!quiet || !room())) return
+            if (idle && (!quiet || !room() || !spare())) return
             batch = setTimeout(check, 60)
         }
         async function check() {
@@ -279,6 +301,7 @@ export function previews(library: () => Library, online: () => boolean, revision
                 warm.delete(hydrate)
                 local.delete(render)
                 remote.delete(download)
+                readAhead.delete(download)
                 later.delete(render)
                 later.delete(download)
                 clearTimeout(retry)
@@ -298,7 +321,7 @@ export function previews(library: () => Library, online: () => boolean, revision
             async function draw(source: 'local' | 'online' | 'legacy') {
                 try {
                     const cover = source === 'legacy' ? await slot?.fallback() :
-                        await slot?.draw(source, (await import('./cover-render')).renderCover)
+                        await slot?.draw(source, foreground ? (await import('./cover-render')).renderCover : idleRender)
                     if (cover && !signal.aborted) {
                         upgrade = false
                         replacing = false
@@ -312,6 +335,10 @@ export function previews(library: () => Library, online: () => boolean, revision
             function queue(legacy: boolean) {
                 fallback = legacy
                 if (!foreground && (allowance.bytes <= 0 || allowance.requests <= 0)) return done()
+                if (!foreground && !legacy && !slot?.paper) {
+                    readAhead.add(download)
+                    return
+                }
                 const pending = foreground ? remote : later
                 pending.set(download, { paper: !legacy && !!slot?.paper, defer })
             }

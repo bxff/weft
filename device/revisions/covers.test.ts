@@ -2,7 +2,7 @@ import { beforeAll, expect, test } from 'bun:test'
 import init, { ClientLog, Vault } from '../target/revisions/weft_revisions.js'
 import { MemoryStorage } from '../../packages/sync-engine/src/storage'
 import { coverSlot, selectedPage } from './covers'
-import { PreviewBudget } from './stream'
+import { PreviewBudget, Stream, randomKey } from './stream'
 
 beforeAll(async () => {
     await init({ module_or_path: await Bun.file(new URL('../target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
@@ -184,4 +184,30 @@ test('a changed epoch requires a fresh sheet proof and cannot leak pixels into a
         await disk.set(path!, raw.slice(0, -1))
         expect((await slot()).previous).toBeUndefined()
     } finally { root.free(); vault.free() }
+})
+
+test('distant notebook previews use one attachment request at a time and foreground readers keep their parallelism', async () => {
+    const objects = Array.from({ length: 4 }, (_, i) => new Uint8Array([i]))
+    const ids = objects.map(bytes => Vault.id(bytes))
+    for (const idle of [true, false]) {
+        const stream = new Stream({
+            relay: 'http://127.0.0.1', library: crypto.randomUUID().replaceAll('-', ''), key: randomKey(),
+        }, {
+            store: new MemoryStorage(), generation: 1, token: async () => { throw Error('No network') },
+            budget: new PreviewBudget(true, idle ? { bytes: 2048, requests: 8 } : undefined),
+        })
+        let running = 0, peak = 0
+        stream.request = async path => {
+            const index = ids.indexOf(path.split('/').at(-1)!)
+            peak = Math.max(peak, ++running)
+            await new Promise(resolve => setTimeout(resolve, 5))
+            running--
+            return new Response(objects[index]!)
+        }
+        try {
+            const downloaded = await stream.objects(ids)
+            expect(downloaded.size).toBe(4)
+            expect(peak).toBe(idle ? 1 : 4)
+        } finally { stream.close() }
+    }
 })
