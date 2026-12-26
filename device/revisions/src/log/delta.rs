@@ -676,13 +676,82 @@ fn fold_selected(
                         }
                     }
                 }
+                if let Change::Converted(old, full) = &v.data {
+                    if conversion == Some((old, full.original().ok_or(UNREADABLE)?)) {
+                        continue;
+                    }
+                }
+                if let (
+                    Change::Opaque(Some(prior), file),
+                    Some(std::borrow::Cow::Owned(current)),
+                    Some((_, before)),
+                ) = (&v.data, &mut initial, conversion)
+                {
+                    if edits.is_empty()
+                        && Sha256::digest(before)[..] == *prior
+                        && saw_predecessor().is_some()
+                    {
+                        let next = file.retained(log).ok_or(UNREADABLE)?;
+                        retained_budget =
+                            retained_budget.checked_sub(next.len()).ok_or(UNREADABLE)?;
+                        if let Some(proved) = ink::continued_return(Some(current), before, next) {
+                            *current = proved;
+                            conversion = Some((prior, next));
+                        } else {
+                            // A complete but unproved old file remains available
+                            // at its signed pin. It cannot supply active bindings.
+                            conversion = None;
+                            initial = None;
+                            opaque = Some(file.clone());
+                            intact = false;
+                            remember(rank, None);
+                        }
+                        continue;
+                    }
+                }
+                // A complete tablet return and a simultaneous browser pen
+                // share an older signed file. Prove the incoming return on
+                // that file before joining either side's native marks.
+                if archive.is_none()
+                    && pending.is_none()
+                    && retained::parallel_return(
+                        log,
+                        &v.data,
+                        opaque.as_ref().filter(|_| intact),
+                        matches!(initial, Some(std::borrow::Cow::Owned(_))),
+                    )
+                {
+                    let (base, candidate) = retained::verified_return(
+                        log,
+                        name,
+                        last_drop,
+                        active().rev().skip_while(|(at, _)| *at > rank),
+                        &mut retained_budget,
+                    )?;
+                    let current = if let Some(raw) = opaque.as_ref().and_then(|f| f.retained(log)) {
+                        retained_budget =
+                            retained_budget.checked_sub(raw.len()).ok_or(UNREADABLE)?;
+                        match witnesses.take() {
+                            Some(known) => known,
+                            None => ink::retired_edit(base, raw).ok_or(UNREADABLE)?.next,
+                        }
+                    } else {
+                        ink::apply_borrowed(initial.as_deref(), &edits).ok_or(UNREADABLE)?
+                    };
+                    let merged = ink::native_merge(&current, &candidate).ok_or(UNREADABLE)?;
+                    if merged.selected_conversion() {
+                        return Err(UNREADABLE);
+                    }
+                    initial = Some(std::borrow::Cow::Owned(merged));
+                    opaque = None;
+                    conversion = None;
+                    edits.clear();
+                    continue;
+                }
                 match &v.data {
                     Change::Native(edit) if opaque.is_none() => edits.push(edit),
                     Change::Converted(old, edit) => {
                         let original = edit.original().ok_or(UNREADABLE)?;
-                        if conversion == Some((old, original)) {
-                            continue;
-                        }
                         let prior = opaque
                             .as_ref()
                             .filter(|f| f.digest() == *old)
@@ -772,6 +841,7 @@ fn fold_selected(
                         // followed by observations of that exact selection.
                         if archive.is_none() {
                             let previous = witnesses.take();
+                            let mut restored = None;
                             let mut follows = || {
                                 let old = opaque.as_ref()?.retained(log)?;
                                 saw_predecessor()?;
@@ -783,7 +853,7 @@ fn fold_selected(
                                 }
                                 let checked = ink::follow_retired(previous.as_ref(), old, next)?;
                                 if checked.conversion.is_some() {
-                                    return None;
+                                    restored = Some((prior.as_ref()?, next));
                                 }
                                 witnesses = Some(checked.next);
                                 Some(())
@@ -794,6 +864,15 @@ fn fold_selected(
                                         || retained::observed(log, name, last_drop, rank, v)
                                             .is_ok())
                                 || intact && follows().is_some();
+                            if let Some(source) = restored {
+                                // Older writers saved the tablet return as a complete
+                                // file. Only its exact proven predecessor can admit it.
+                                initial = witnesses.take().map(std::borrow::Cow::Owned);
+                                conversion = Some(source);
+                                pending = None;
+                                opaque = None;
+                                continue;
+                            }
                         }
                         pending = None;
                         conversion = None;
@@ -863,7 +942,14 @@ fn fold_selected(
             }
             if state.is_none() && edits.is_empty() {
                 if let Some((_, raw)) = conversion {
-                    return Ok(Cached::Original(raw.to_vec(), page.normalized_hash()));
+                    // A signed complete file kept its raw identity in
+                    // earlier summaries. Reopening it must verify the same hash.
+                    let hash = if matches!(last.data, Change::Opaque(..)) {
+                        Sha256::digest(raw).into()
+                    } else {
+                        page.normalized_hash()
+                    };
+                    return Ok(Cached::Original(raw.to_vec(), hash));
                 }
             }
             if state.is_none() && initial.is_none() && edits.len() == 1 {
@@ -874,6 +960,20 @@ fn fold_selected(
             Cached::Page(state.unwrap_or(page))
         }
     })
+}
+
+#[cfg(test)]
+impl Batch {
+    // Reproduce the complete-file observation written before stock
+    // conversions were explicitly represented in the signed log.
+    pub(crate) fn old_ink_return(key: &str, old: &[u8], new: &[u8]) -> Self {
+        let mut batch = Self::default();
+        batch.captured_ink.insert(
+            key.to_owned(),
+            Change::Opaque(Some(Sha256::digest(old).into()), File::Inline(new.to_vec())),
+        );
+        batch
+    }
 }
 
 #[test]

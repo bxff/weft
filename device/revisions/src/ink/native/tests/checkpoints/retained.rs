@@ -1066,3 +1066,180 @@ fn retired_stock_erase_keeps_plain_pen_evidence_and_group_rows() {
         );
     }
 }
+
+fn prior_return(log: &Log, writer: u8, before: &[u8], after: &[u8]) -> Package {
+    log.prepare(
+        WriteContext::new(&[writer; 32], 1, (0, 0), u64::from(writer), 0),
+        "edit",
+        Batch::old_ink_return(INK, before, after),
+    )
+    .unwrap()
+}
+
+#[test]
+fn retired_peers_keep_pens_through_simultaneous_stock_returns() {
+    let source = erases(48);
+    let mut seen = new_log();
+    let seed = save(&seen, 1, None, &source);
+    assert!(receive(&mut seen, &seed));
+    let tablet = import_retired_erases(&pen(&source, 7, 1)).unwrap();
+    let peer = pen(&source, 8, 2);
+    for (clean, prior) in [(false, false), (true, false), (false, true), (true, true)] {
+        let next = pen(&peer, 9, 1);
+        let (peer, next) = if clean {
+            (
+                import_retired_erases(&peer).unwrap(),
+                import_retired_erases(&next).unwrap(),
+            )
+        } else {
+            (peer.clone(), next)
+        };
+        let mut result = None;
+        for (a, b, c) in [(2, 3, 4), (3, 2, 4), (4, 2, 3)] {
+            let stock = if prior {
+                prior_return(&seen, a, &source, &tablet)
+            } else {
+                save(&seen, a, Some(&source), &tablet)
+            };
+            let browser = if prior && clean {
+                prior_return(&seen, b, &source, &peer)
+            } else {
+                save(&seen, b, Some(&source), &peer)
+            };
+            let mut fork = new_log();
+            for input in [&seed, &browser] {
+                assert!(receive(&mut fork, input));
+            }
+            let second = save(&fork, c, Some(&peer), &next);
+            for order in [
+                [&seed, &stock, &browser, &second],
+                [&second, &browser, &stock, &seed],
+                [&browser, &stock, &second, &seed],
+            ] {
+                let mut log = new_log();
+                for input in order {
+                    assert!(receive(&mut log, input));
+                }
+                assert!(
+                    log.pending().is_empty(),
+                    "held stock writer {a}, second clean {clean}"
+                );
+                for view in [&log, &reopen(&log)] {
+                    let ink = file(view, "");
+                    assert_eq!(file(view, &seed.save.commitment), source);
+                    assert_eq!(file(view, &stock.save.commitment), tablet);
+                    assert_eq!(file(view, &browser.save.commitment), peer);
+                    if clean {
+                        assert_eq!(
+                            native_hash(&file(view, &second.save.commitment)).unwrap(),
+                            native_hash(&next).unwrap()
+                        );
+                    } else {
+                        assert_eq!(file(view, &second.save.commitment), next);
+                    }
+                    let lines = live_lines(&ink).unwrap();
+                    assert_eq!(lines.len(), 4);
+                    for author in [7, 8, 9] {
+                        assert!(lines.contains_key(&(uuid([author; 16]), 90)));
+                    }
+                    assert_eq!(result.get_or_insert_with(|| ink.clone()), &ink);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_concurrent_tablet_return_cannot_drop_a_live_pen_or_skip_its_history() {
+    let source = pen(&erases(48), 4, 1);
+    let good = import_retired_erases(&source).unwrap();
+    let lost = import_retired_erases(&erases(48)).unwrap();
+    let mut seen = new_log();
+    let seed = save(&seen, 1, None, &source);
+    assert!(receive(&mut seen, &seed));
+    let sibling = save(&seen, 2, Some(&source), &pen(&source, 7, 1));
+    for bad in [
+        prior_return(&seen, 3, &source, &lost),
+        prior_return(&new_log(), 3, &source, &good),
+    ] {
+        for order in [[&seed, &sibling, &bad], [&bad, &sibling, &seed]] {
+            let mut peer = new_log();
+            for record in order {
+                assert!(receive(&mut peer, record));
+            }
+            assert_eq!(peer.pending(), [INK]);
+            assert_eq!(file(&peer, &seed.save.commitment), source);
+            assert_eq!(file(&peer, &sibling.save.commitment), pen(&source, 7, 1));
+            assert!(peer.checkpoint(&[7; 32], 0).is_err());
+        }
+    }
+}
+
+#[test]
+fn held_stock_followups_preserve_exact_pins_and_later_erasure_evidence() {
+    let source = erases(48);
+    let old = pen(&source, 7, 1);
+    let stock = import_retired_erases(&old).unwrap();
+    let next = import_retired_erases(&pen(&old, 9, 1)).unwrap();
+    for (a, b, c) in [(2, 3, 4), (2, 4, 3), (3, 4, 2)] {
+        let mut log = new_log();
+        let seed = save(&log, 1, None, &source);
+        assert!(receive(&mut log, &seed));
+        let stale = save(&log, c, Some(&source), &pen(&source, 6, 2));
+        let first = prior_return(&log, a, &source, &stock);
+        assert!(receive(&mut log, &first));
+        let second = prior_return(&log, b, &stock, &next);
+        assert!(receive(&mut log, &second));
+        assert!(log.pending().is_empty());
+        let mut isolated = reopen(&log);
+        // Older writers committed to the exact file in held checkpoints.
+        for (pin, raw) in [
+            (&first.save.commitment, &stock),
+            (&second.save.commitment, &next),
+        ] {
+            assert_eq!(isolated.file_hash(pin, INK).unwrap(), Some(Vault::id(raw)));
+        }
+        assert_eq!(file(&isolated, ""), next);
+        let missing = prior_return(&isolated, 5, &next, &stock);
+        assert!(receive(&mut isolated, &missing));
+        assert_eq!(isolated.pending(), [INK]);
+        assert_eq!(file(&isolated, &missing.save.commitment), stock);
+        assert!(receive(&mut log, &stale));
+        assert!(log.pending().is_empty(), "offline writer {c}");
+        let log = reopen(&log);
+        assert_eq!(file(&log, &second.save.commitment), next);
+        assert_eq!(file(&log, &first.save.commitment), stock);
+        assert_eq!(live_lines(&file(&log, "")).unwrap().len(), 4);
+    }
+}
+
+#[test]
+fn an_older_tablet_return_commutes_with_a_pen_on_a_joined_browser_page() {
+    let source = erases(48);
+    let mut expected = None;
+    for (a, b, c) in [(2, 3, 4), (2, 4, 3), (3, 4, 2)] {
+        let mut log = new_log();
+        let seed = save(&log, 1, None, &source);
+        assert!(receive(&mut log, &seed));
+        let stock = import_retired_erases(&pen(&source, 9, 3)).unwrap();
+        let tablet = save(&log, c, Some(&source), &stock);
+        let left = save(&log, a, Some(&source), &pen(&source, 6, 1));
+        let right = save(&log, b, Some(&source), &pen(&source, 7, 2));
+        for row in [&right, &left] {
+            assert!(receive(&mut log, row));
+        }
+        let joined = file(&log, "");
+        let next = pen(&joined, 8, 1);
+        let both = save(&log, 5, Some(&joined), &next);
+        for row in [&both, &tablet] {
+            assert!(receive(&mut log, row));
+        }
+        assert!(log.pending().is_empty());
+        let log = reopen(&log);
+        assert_eq!(file(&log, &both.save.commitment), next);
+        assert_eq!(file(&log, &tablet.save.commitment), stock);
+        let result = file(&log, "");
+        assert_eq!(live_lines(&result).unwrap().len(), 5);
+        assert_eq!(expected.get_or_insert_with(|| result.clone()), &result);
+    }
+}

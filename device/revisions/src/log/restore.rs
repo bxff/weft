@@ -77,6 +77,23 @@ impl Log {
                     || matches!(held, HeldInk::Retained))
                     && raw == before =>
             {
+                // Previously held stock returns keep their original bytes
+                // for old checkpoints. The next save can use a native delta.
+                if matches!(latest.data, Change::Opaque(Some(_), _))
+                    && !ink::retired_erasures(before)
+                    && path
+                        .values()
+                        .rev()
+                        .filter(|v| v.visible(active))
+                        .skip(1)
+                        .take_while(|v| matches!(v.data, Change::Opaque(..)))
+                        .any(|v| {
+                            matches!(&v.data, Change::Opaque(_, f)
+                            if f.retained(self).is_some_and(ink::retired_erasures))
+                        })
+                {
+                    return None;
+                }
                 Some((held, matches!(held, HeldInk::Retained)))
             }
             _ => None,

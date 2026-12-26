@@ -189,6 +189,32 @@ pub(crate) fn follow_retired(
     } else {
         after
     };
+    let (merged, full) = prove_file(prior, &old, next, names, clean.is_none())?;
+    Some(RetiredEdit {
+        before: old,
+        next: merged,
+        conversion: clean.is_none().then_some(full),
+    })
+}
+
+// Old writers used complete signed files even after the stock reader
+// had dropped the retired records. Do not discard any deletion evidence
+// that survived in the preceding proved checkpoint.
+pub(crate) fn continued_return(
+    prior: Option<&changes::NativeCheckpoint>,
+    before: &[u8],
+    after: &[u8],
+) -> Option<changes::NativeCheckpoint> {
+    Some(prove_file(prior, before, after, authors(after)?, true)?.0)
+}
+
+fn prove_file(
+    prior: Option<&changes::NativeCheckpoint>,
+    old: &[u8],
+    next: &[u8],
+    names: Table,
+    ordinary: bool,
+) -> Option<(changes::NativeCheckpoint, changes::NativeChange)> {
     {
         let page = Page::read(next, &Slots::new(&names, &names)?)?;
         // A known photo is allowed only in the ordinary result. Its asset
@@ -197,33 +223,29 @@ pub(crate) fn follow_retired(
         // Native merging tolerates some generic tombstones. A complete
         // replacement must retain each earlier group erasure as a group,
         // even if another record kind would win during the merge.
-        let old_names = authors(&old)?;
-        let previous = Page::read(&old, &Slots::new(&old_names, &names)?)?;
+        let old_names = authors(old)?;
+        let previous = Page::read(old, &Slots::new(&old_names, &names)?)?;
         for item in previous.items.values() {
             if item.header[3] == 8 && item.value == Value::Empty {
                 require(page.items.get(&item.links.id) == Some(item))?;
             }
         }
     }
-    let delta = changes::native_changes(Some(&old), next)?;
+    let delta = changes::native_changes(Some(old), next)?;
     require(delta.original().is_none())?;
     let merged = if let Some(prior) = prior {
         changes::apply_borrowed(Some(prior), &[&delta])?
     } else {
-        let initial = changes::native_changes(None, &old)?;
+        let initial = changes::native_changes(None, old)?;
         changes::apply_borrowed(None, &[&initial, &delta])?
     };
     let full = changes::native_changes(None, next)?;
     let observed = changes::apply_borrowed(None, &[&full])?;
     if merged.normalized_hash() != observed.normalized_hash() {
-        require(clean.is_none() || merged.page() == observed.page())?;
+        require(ordinary || merged.page() == observed.page())?;
         merged.packed_erases_match(&observed)?;
     }
-    Some(RetiredEdit {
-        before: old,
-        next: merged,
-        conversion: clean.is_none().then_some(full),
-    })
+    Some((merged, full))
 }
 
 pub(crate) fn retained_join(base: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
