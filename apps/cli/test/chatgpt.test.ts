@@ -17,7 +17,11 @@ import { scene } from '../src/scene'
 
 test('the extracted ChatGPT plugin reads one notebook over stdio and refuses broader access', async () => {
     const cli = join(import.meta.dir, '..')
-    execFileSync(process.execPath, ['--no-env-file', 'run', 'build:chatgpt'], { cwd: cli })
+    // tldraw skips its user-preference BroadcastChannel in test mode. A
+    // production bundle must also exit after a rejected config or stdin EOF.
+    execFileSync(process.execPath, ['--no-env-file', 'run', 'build:chatgpt'], {
+        cwd: cli, env: { ...process.env, NODE_ENV: 'production' },
+    })
     // No workspace dependencies, inherited credentials or real home directory.
     const home = mkdtempSync(join(tmpdir(), 'weft desktop '))
     const root = join(home, 'plugin')
@@ -76,6 +80,7 @@ test('the extracted ChatGPT plugin reads one notebook over stdio and refuses bro
             const result = spawnSync(command, [...launch.args, ...args], {
                 env, cwd: launch.cwd, encoding: 'utf8', timeout: 5000, input: '',
             })
+            expect(result.error).toBeUndefined()
             expect(result.status).toBe(1)
             expect(result.stdout).toBe('')
             expect(result.stderr).toMatch(/^Weft could not start\..*\n$/)
@@ -104,6 +109,13 @@ test('the extracted ChatGPT plugin reads one notebook over stdio and refuses bro
         chmodSync(keyFile, 0o644)
         reject()
         chmodSync(keyFile, 0o600)
+        const eof = spawnSync(command, launch.args, {
+            env, cwd: launch.cwd, encoding: 'utf8', timeout: 5000, input: '',
+        })
+        expect(eof.error).toBeUndefined()
+        expect(eof.status).toBe(0)
+        expect(eof.stdout).toBe('')
+        expect(eof.stderr).toBe('')
         await client.connect(new StdioClientTransport({ ...launch, env }))
         expect(client.getServerVersion()?.name).toBe('weft')
         const { tools } = await client.listTools()
