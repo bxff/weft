@@ -42,8 +42,8 @@ export interface BranchLog {
     main: Stream
     current: Stream
     catalogue: Stream
-    open(key: BranchKey, shared: boolean, local?: boolean): Promise<Stream>
-    switch(stream: Stream): Promise<void>
+    open(key: BranchKey, shared: boolean, local?: boolean | 'fresh'): Promise<Stream>
+    switch(stream: Stream, previous?: Stream): Promise<void>
     version(stream: Stream, pin: string): Promise<string>
     fork(target: Stream, from: Frozen): Promise<void>
     inspect(plan: BranchPlan, action: 'merge' | 'update'): Promise<PageChange[]>
@@ -184,6 +184,12 @@ function guard(sources: Frozen[], revoke: string[], requestId: string): Guard {
         return { stream: stream.scope, tag }
     })
     return { expected, revoke, requestId }
+}
+
+function displayedLink(selection: Selection, id: string | undefined, access: Role) {
+    if (!id) return access === 'view' ? selection.preview : undefined
+    const row = find(selection, id)
+    return row.state === 'active' ? row.links.find(link => link.role === access) : undefined
 }
 
 function find(selection: Selection, id?: string) {
@@ -363,24 +369,26 @@ export class Branches {
     }
 
     async create(value: string | undefined, version?: string) {
-        const selection = await this.selection()
+        const previous = this.log.current
+        const [selection] = await Promise.all([this.selection(), this.log.main.sync()])
+        if (previous !== this.log.current) throw stale()
         if (value === undefined) {
             const taken = new Set(selection.records.map(row => row.name.toLowerCase()))
             value = 'Shared edits'
             for (let suffix = 2; taken.has(value.toLowerCase()); suffix++) value = 'Shared edits ' + suffix
         }
         const name = unique(selection.records, nameOf(value))
-        await this.log.main.sync()
         const from = frozen(this.log.main, version)
         const key = newKey()
-        const stream = await this.log.open(key, false)
+        const stream = await this.log.open(key, false, 'fresh')
         await this.log.fork(stream, from)
-        await stream.sync()
         const row = record({
             ...key, format: 1, state: 'active', name, base: from.pin, activity: [], links: [],
         }, 'created')
+        if (previous !== this.log.current) throw stale()
         await this.write(selection, row, [frozen(stream)])
-        await this.log.switch(stream)
+        if (previous !== this.log.current) throw stale()
+        await this.log.switch(stream, previous)
         return summary(row)
     }
 
@@ -453,15 +461,20 @@ export class Branches {
     async share(access: Role, version?: string) {
         // Give a new editor their own private working branch. If publication
         // fails, the owner can fix the branch and retry without creating a second one.
-        if (access === 'edit' && !this.current) await this.create(undefined, version)
-        const selection = await this.selection()
-        const entry = this.current ? find(selection, this.current) : undefined
+        const created = access === 'edit' && !this.current ? await this.create(undefined, version) : undefined
+        const stream = this.log.current
+        const id = this.current
+        if (created && created.id !== id) throw stale()
+        // Creating a branch reads back both guarded saves. Reuse those receipts.
+        // For an existing draft check the owner directory before syncing it.
+        const [selection] = await Promise.all([this.selection(!!created), !id && stream.sync()])
+        const entry = id ? find(selection, id) : undefined
         if (!role(access) || (entry ? entry.state !== 'active' || entry.links.some(link => link.role === access)
             : access !== 'view' || selection.preview)) throw stale()
         // Never pull unseen guest edits into a fixed preview. The relay
         // checks the latest stream inventory while we read the selected version.
-        const stream = this.log.current
-        await stream.sync()
+        if (id && !created) await stream.sync()
+        if (stream !== this.log.current) throw stale()
         const source = frozen(stream)
         const link: StoredLink = {
             ...newKey(), role: access, generation: 1, token: 'weft_share_' + random(),
@@ -474,9 +487,9 @@ export class Branches {
                 stream: link.stream, role: access, tokenHash, pending, ...(access === 'view' && { snapshot: true }),
             }))
             if (grant.stream !== link.stream || grant.role !== access || grant.generation !== 1) throw invalid()
-            const target = await this.log.open(keyOf(link), true)
+            const target = await this.log.open(keyOf(link), true, 'fresh')
             await this.log.project(source, target, access === 'view' ? version ?? source.version : undefined)
-            await target.sync()
+            if (stream !== this.log.current) throw stale()
             const sources = [source, frozen(target)]
             if (entry) {
                 const row = record({ ...entry, links: [...entry.links, link] }, `shared-${access}`, pending)
@@ -491,19 +504,25 @@ export class Branches {
             await retry(() => request(this.log.main, 'DELETE', { stream: link.stream, pending })).catch(() => {})
             throw cause
         }
+        // The read-back can include a second tab's later revoke or replacement.
+        // A successful commit alone does not mean this is still the shown link.
+        const visible = displayedLink(await this.selection(true), id, access)
+        if (stream !== this.log.current || visible?.stream !== link.stream || visible.token !== link.token ||
+            visible.key !== link.key) throw stale()
         return link
     }
 
     // A second owner tab can replace a link in the same role while the
     // dialog is open. Bind disclosure and revocation to the displayed list.
     async link(access: Role, revision?: string) {
-        const selection = await this.selection()
-        if (revision !== undefined && revision !== selection.catalogue.version) throw stale()
-        const key = this.current ? find(selection, this.current).links.find(link => link.role === access)
-            : access === 'view' ? selection.preview : undefined
-        if (!key) throw stale()
+        const stream = this.log.current
         const { grants } = await request(this.log.main, 'POST', { list: true })
-        if (!Array.isArray(grants) || !grants.some(grant => grant.stream === key.stream &&
+        // Read the owner directory last. Another browser may have revoked
+        // the invitation while the grant list was in flight.
+        const selection = await this.selection()
+        if (stream !== this.log.current || revision !== undefined && revision !== selection.catalogue.version) throw stale()
+        const key = displayedLink(selection, this.current, access)
+        if (!key || !Array.isArray(grants) || !grants.some(grant => grant.stream === key.stream &&
             grant.role === key.role && grant.generation === key.generation)) throw stale()
         return key
     }

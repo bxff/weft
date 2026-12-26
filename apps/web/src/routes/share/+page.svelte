@@ -2,7 +2,8 @@
     import { syncUpdate } from '../../../../../device/revisions/offline'
     import { onMount } from 'svelte'
     import { goto } from '$app/navigation'
-    import { parseInvitation, publicRelay, verifyInvitation, type Invitation } from '$lib/branches/link'
+    import { loadNotebookEditor } from '$lib/loadNotebookEditor'
+    import { parseInvitation, publicRelay, type Invitation } from '$lib/branches/link'
     import type { Notebook } from '../../../../../device/revisions/client'
     import type { ShareKey } from '../../../../../device/revisions/branches'
     import type SharedNotebook from '$lib/branches/SharedNotebook.svelte'
@@ -53,13 +54,14 @@
             if (active === current && !session) failed('open')
         }, 30_000)
         try {
-            const share = await verifyInvitation(relay, invitation, current.signal)
-            const [client, { default: Editor }] = await Promise.all([
-                import('../../../../../device/revisions/client'), import('$lib/branches/SharedNotebook.svelte'),
-            ])
+            // The address bar has already been scrubbed. Fetch only app code
+            // in parallel with verification. No notebook is opened on denial.
+            void loadNotebookEditor().catch(() => {})
+            const shell = import('$lib/branches/SharedNotebook.svelte')
+            const access = import('../../../../../device/revisions/client')
+            const [client, { default: Editor }] = await Promise.all([access, shell])
             current.signal.throwIfAborted()
-            await client.init()
-            const book = await client.openSharedBranch(relay, share, current.signal)
+            const { book, share } = await client.Notebook.openInvitation(relay, invitation, current.signal)
             if (active !== current) return book.close()
             session = { book, share, signal: current.signal, Editor }
         } catch (cause) {

@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
-import { parseInvitation, shareUrl, verifyInvitation } from './link'
+import { parseInvitation, shareUrl } from './link'
+import { verifyInvitation } from '../../../../../device/revisions/relay-access'
 
 const invitation = { token: 'weft_share_' + 'a'.repeat(64), stream: 'c'.repeat(32), key: 'b'.repeat(64) }
 const app = 'https://app.example.invalid'

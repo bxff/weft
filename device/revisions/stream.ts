@@ -4,6 +4,7 @@ import {
     Vault, Blobs, ClientLog, EditSet, missing_ranges,
     type Outgoing,
 } from '../target/revisions/weft_revisions.js'
+import { origin } from './relay-access'
 import { LocalLog, notifyBrowser, type Allocation, type Receipt, type Sealed, type Save } from './browser'
 import { MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 import { pause, temporarilyUnavailable } from './offline'
@@ -96,13 +97,7 @@ export class TabletRequired extends Error {
     constructor() { super('This file is on your tablet. Request sync to open it here.') }
 }
 
-export function origin(url: string) {
-    const target = new URL(url)
-    const local = ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname)
-    if (target.protocol !== 'https:' && !(local && target.protocol === 'http:')) throw Error('Use an HTTPS relay')
-    if (target.origin !== url && target.origin + '/' !== url) throw Error('Expected a relay origin')
-    return target.origin
-}
+export { origin }
 
 export function randomKey() {
     return Array.from(Vault.generate_key(), b => b.toString(16).padStart(2, '0')).join('')

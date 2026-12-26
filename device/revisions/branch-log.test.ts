@@ -8,6 +8,7 @@ import type { OverlayDocument } from '../../packages/sync-engine/src/types'
 import { testLabel } from './branch-test-label'
 import init, { document_pages, guest_assets, new_catalogue, revise_pages, set_template } from '../target/revisions/weft_revisions.js'
 import { Branches, needsPage, type BranchLog, type ShareKey } from './branches'
+import { Notebook, openSharedBranch } from './client'
 import { ownerBranches } from './branch-log'
 import { Stream, randomKey } from './stream'
 import { validateSharedView } from './public-state'
@@ -87,11 +88,11 @@ async function fixture(run: (f: {
                     revision: v, authorUuid, source: undefined, template: undefined,
                     commit: async () => { throw Error('Preview is read only') },
                 } as Preview),
-                async ({ stream, key }, shared) => {
+                async ({ stream, key }, shared, mode) => {
                     if (opened.has(stream)) return opened.get(stream)!
                     const s = make({ library: stream, key, relay }, { ...owner, shared, ...!shared && { lineage: main } })
                     await s.local()
-                    await s.sync()
+                    if (mode !== 'fresh') await s.sync()
                     if (!shared && s.log.count()) s.log.link(main.log)
                     opened.set(stream, s)
                     return s
@@ -651,3 +652,21 @@ test('an invalid public mutation cannot change private metadata or prevent revoc
         expect(live(await sheet(active()))).toHaveLength(2)
         expect(decode(await current(active(), name))).toBe('Private page name')
     }), 40_000)
+
+test('a guest opening a link checks the current grant, including SDK callers with a supplied role', async () => {
+    await fixture(async ({ main, branches }) => {
+        const signal = AbortSignal.timeout(15_000)
+        const link = await branches.share('view')
+        const relay = main.relay
+        const { book, share } = await Notebook.openInvitation(relay, link, signal)
+        try {
+            expect(share.role).toBe('view')
+            expect((await book.navigation(book.editorTip())).pages).toEqual([page])
+        } finally { book.close() }
+        await expect(openSharedBranch(relay, { ...link, role: 'edit' }, signal)).rejects.toThrow('This link has changed')
+        const reader = await openSharedBranch(relay, link, signal)
+        reader.close()
+        await branches.revoke('view')
+        await expect(openSharedBranch(relay, link, signal)).rejects.toThrow('Access unavailable')
+    })
+})

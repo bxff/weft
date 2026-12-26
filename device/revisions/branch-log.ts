@@ -75,7 +75,7 @@ async function receive(shared: Stream, branch: Stream) {
 }
 
 export function ownerBranches(main: Stream, catalogue: Stream, current: () => Stream,
-    activate: (stream: Stream) => Promise<void>,
+    activate: (stream: Stream, previous?: Stream) => Promise<void>,
     journal: (stream: Stream, version: string, page: string) => Promise<Journal>,
     open: BranchLog['open'], templates?: TemplateSource): BranchLog {
     if (main.connection.guest || main.connection.shared || catalogue.connection.guest ||
@@ -125,9 +125,9 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
             if (!shared) allowed.add(next)
             return next
         },
-        async switch(stream) {
+        async switch(stream, previous) {
             if (!allowed.has(stream)) throw Error('Private branch required')
-            await activate(stream)
+            await activate(stream, previous)
         },
         async version(stream, pin) {
             await stream.originals()
@@ -135,7 +135,9 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
         },
         async fork(target, from) {
             if (!allowed.has(target) || target === main || from.stream !== main) throw Error('Invalid branch')
-            await Promise.all([main.originals(), target.sync()])
+            // The guarded fork checks the empty target tag on the relay and
+            // confirms the exact save before the branch enters the directory.
+            await main.originals()
             const fresh = snapshot(target)
             if (target.log.count()) throw stale()
             const proposal = target.prepare(main.log.fork(from.version), 'branch')
