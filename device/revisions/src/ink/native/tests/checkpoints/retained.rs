@@ -680,3 +680,90 @@ fn exact_editor_and_stock_retries_after_a_retained_join() -> std::io::Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn original_retired_chain_only_proves_attached_live_overlay_pens() {
+    use serde_json::json;
+    const OVERLAY: &str = "11111111-1111-4111-8111-111111111111/overlay";
+
+    let raw = erases(48);
+    let next = pen(&raw, 4, 1);
+    // This page is still unavailable to general identity proofs.
+    assert!(live_lines(&next).is_none());
+    assert!(binding_lines(&next, false).is_none());
+    let mut broken = Writer {
+        data: next.clone(),
+        ..Default::default()
+    };
+    stroke(&mut broken, (2, FIRST + 48), (2, FIRST + 47), 0, true);
+    assert!(binding_lines(&broken.data, true).is_none());
+    let mut base = new_log();
+    let seed = save(&base, 1, None, &raw);
+    assert!(receive(&mut base, &seed));
+    let mut unknown = next.clone();
+    unknown.extend([0, 0, 0, 0, 0, 0, 1, 97]);
+    assert!(binding_lines(&unknown, true).is_none());
+    let make = |candidate: &[u8], author, clock, layer| {
+        let shape = json!({"shapes":[{"shapeId":"shape:label","kind":"text","props":{"text":"I"},
+            "x":0,"y":1,"rotation":0,"coordinateSpace":"page","state":"live",
+            "layer":{"authorUuid":null,"clock":layer},
+            "rendered":[{"partKey":"glyph:0","contentHash":"h0","items":[
+                {"authorUuid":uuid_string([author;16]),"clock":clock}
+            ]}],"version":{"actor":"web","ts":2},"renderRevision":"r2","browserIndex":"a1"}]});
+        let mut changes = Batch::default();
+        changes
+            .put(INK.into(), Some(raw.clone()), Some(candidate.to_vec()))
+            .unwrap();
+        changes
+            .put(OVERLAY.into(), None, Some(shape.to_string().into_bytes()))
+            .unwrap();
+        base.prepare(
+            WriteContext::new(&[2; 32], 1, (0, 0), 2, 0),
+            "edit",
+            changes,
+        )
+        .unwrap()
+    };
+    let edit = make(&next, 4, 90, 11);
+    for order in [[&seed, &edit], [&edit, &seed]] {
+        let mut log = new_log();
+        for package in order {
+            assert!(receive(&mut log, package));
+        }
+        for view in [&log, &reopen(&log)] {
+            assert!(view.pending().is_empty());
+            assert_eq!(file(view, &seed.save.commitment), raw);
+            assert_eq!(file(view, ""), next);
+            let bytes = view.read("", OVERLAY, |_| Err("missing")).unwrap().unwrap();
+            let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(data["shapes"][0]["rendered"][0]["items"][0]["clock"], 90);
+        }
+    }
+    // Each chain is provable on its own, but cutting off one erase is
+    // not a valid successor. A live pen cannot repair that discontinuity.
+    let shorter = erases(47);
+    assert!(binding_lines(&shorter, true).is_some());
+    let replaced = make(&shorter, 1, 51, 11);
+    for order in [[&seed, &replaced], [&replaced, &seed]] {
+        let mut log = new_log();
+        for package in order {
+            assert!(receive(&mut log, package));
+        }
+        assert_eq!(log.pending(), [INK, OVERLAY]);
+        assert!(log.read("", OVERLAY, |_| Err("missing")).is_err());
+        assert_eq!(file(&log, &seed.save.commitment), raw);
+        assert_eq!(file(&log, &replaced.save.commitment), shorter);
+    }
+    for invalid in [
+        make(&next, 4, 90, 29), // wrong parent
+        make(&next, 4, 91, 11), // no such pen
+        make(&next, 2, 50, 11), // erased native pen
+    ] {
+        let mut log = new_log();
+        assert!(receive(&mut log, &seed));
+        assert!(receive(&mut log, &invalid));
+        assert_eq!(log.pending(), [OVERLAY]);
+        assert_eq!(file(&log, ""), next);
+        assert!(log.read("", OVERLAY, |_| Err("missing")).is_err());
+    }
+}
