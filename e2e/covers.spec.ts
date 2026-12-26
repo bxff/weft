@@ -1,6 +1,8 @@
 import { writeFile } from 'node:fs/promises'
 import { expect, type Locator, type Page } from '@playwright/test'
 import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
+import { applyOps } from '../packages/sync-engine/src/apply-ops'
+import { zip } from '../fixtures/archive'
 import { tabletFixture } from './v3'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 import { colorPagesPdf, onePagePdf, pdfObjects } from './pdf-fixture'
@@ -397,6 +399,109 @@ test('a second browser discovers a late owner cover without downloading the PDF'
         expect(paper).toEqual([])
     } finally { await cold.close() }
 })
+
+// Put the same 22 external photos on two pages. Only the split changes.
+async function photoBook(page: Page, first: number) {
+    const doc = crypto.randomUUID()
+    const pages = [crypto.randomUUID(), crypto.randomUUID()]
+    const files: [string, string | Buffer][] = [
+        [doc + '.metadata', JSON.stringify({ type: 'DocumentType', visibleName: 'Photos', parent: '' })],
+        [doc + '.content', JSON.stringify({ formatVersion: 1, pages, coverPageNumber: 0, fileType: 'notebook' })],
+        [doc + '.pagedata', 'Blank\nBlank\n'],
+    ]
+    const photos = await page.evaluate(() => {
+        // Seeded noise keeps the PNGs distinct and over the 32 KiB inline threshold.
+        const canvas = document.createElement('canvas')
+        canvas.width = canvas.height = 124
+        const ctx = canvas.getContext('2d')!, img = ctx.createImageData(124, 124)
+        let seed = 1
+        return Array.from({ length: 22 }, () => {
+            for (let i = 0; i < img.data.length; i++) {
+                seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+                img.data[i] = i % 4 === 3 ? 255 : seed >>> 24
+            }
+            ctx.putImageData(img, 0, 0)
+            return canvas.toDataURL().split(',')[1]!
+        })
+    })
+    for (const [index, sheet] of pages.entries()) {
+        const authorUuid = crypto.randomUUID(), rm = RmDocument.empty(authorUuid)
+        const images = index ? photos.slice(first) : photos.slice(0, first)
+        for (const [i, png] of images.entries()) {
+            const assetUuid = crypto.randomUUID(), filename = assetUuid + '.png'
+            const x = (i % 4 - 2) * 195, y = 190 + Math.floor(i / 4) * 235
+            applyOps(rm, { shapes: [] }, [{
+                type: 'insert-image', assetUuid, filename,
+                vertices: [x, y, 0, 0, x + 165, y, 1, 0, x + 165, y + 165, 1, 1, x, y + 165, 0, 1],
+            }], { authorUuid })
+            const bytes = Buffer.from(png, 'base64')
+            expect(bytes.length).toBeGreaterThan(32 << 10)
+            files.push([doc + '/' + sheet + '/' + filename, bytes])
+        }
+        files.push([doc + '/' + sheet + '.rm', Buffer.from(rm.serialize())])
+    }
+    return zip(files)
+}
+
+for (const first of [1, 21]) {
+    test(`a checkpoint with ${first} of 22 photos on its cover only fetches objects that fit`, async ({ page, browser, baseURL }) => {
+        const code = await createLibrary(page)
+        // Start without an owner-supplied cover. Opening the book publishes a checkpoint.
+        await oldChanges(page)
+        const checkpoint = page.waitForResponse(r => r.url().endsWith('/checkpoints') && r.ok())
+        await page.getByLabel('Import files').setInputFiles({
+            name: 'Photos.rmdoc', mimeType: 'application/octet-stream', buffer: await photoBook(page, first),
+        })
+        const selector = '.wf-library-cover img'
+        const source = page.locator(selector)
+        await expect.poll(async () => (await pixels(source))?.marks ?? 0).toBeGreaterThan(100)
+        const expected = await pixels(source)
+        await openNotebook(page, 'Photos')
+        await checkpoint
+        await button(page, 'Close').click()
+        await expect(source).toBeVisible()
+
+        const cold = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+        try {
+            let objects = 0, covers = 0
+            cold.on('request', r => {
+                if (r.url().includes('/objects/')) objects++
+                if (r.url().endsWith('/cover')) covers++
+            })
+            await login(cold)
+            await unlock(cold, code)
+            const image = cold.locator(selector)
+            if (first === 21) {
+                // Wait for the encrypted absence to commit before waking both browsers.
+                await expect.poll(() => cold.evaluate(async () => {
+                    const name = (await indexedDB.databases()).find(d => d.name?.startsWith('weft-encrypted/'))?.name
+                    if (!name) return false
+                    return new Promise<boolean>((resolve, reject) => {
+                        const open = indexedDB.open(name)
+                        open.onerror = () => reject(open.error)
+                        open.onsuccess = () => {
+                            const db = open.result, tx = db.transaction('pages')
+                            const found = tx.objectStore('pages').count('covers/')
+                            tx.oncomplete = () => resolve(found.result > 0)
+                            tx.onabort = () => reject(tx.error)
+                            db.close()
+                        }
+                    })
+                })).toBe(true)
+                await expect(image).toBeHidden()
+                const offered = page.waitForResponse(r => r.url().endsWith('/browser-cover') && r.status() === 204)
+                await page.unroute('**/api/encrypted/v3/changes')
+                await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+                await offered
+                await cold.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+            }
+            await expect.poll(() => pixels(image)).toEqual(expected)
+            expect(covers).toBe(first === 1 ? 0 : 1)
+            // One checkpoint object and, only on the cheap page, one image.
+            expect(objects).toBeLessThanOrEqual(first === 1 ? 2 : 1)
+        } finally { await cold.close() }
+    })
+}
 
 test('large PDFs draw from a local import or normal open, never from a background file download', async ({ page, browser, baseURL }, info) => {
     test.setTimeout(180_000)

@@ -94,15 +94,13 @@ function legacyInk(ctx: Context, line: Line) {
 
 // tldraw saves its projected shapes as native strokes. Paint the resolved
 // native tree once, in document order, including text-anchored placements.
-export const renderCover: CoverRenderer = async ({ doc, source }, read, signal) => {
+export const renderCover: CoverRenderer = async ({ doc, source }, read, signal, fits) => {
     const pdf = new NotebookPdf()
     const close = () => pdf.close()
     const canvas = document.createElement('canvas')
     signal.addEventListener('abort', close, { once: true })
     try {
         signal.throwIfAborted()
-        const paper = source?.fileIndex != null
-            ? await pdf.render(source.pdfId!, source.fileIndex, () => read('pdf'), signal, true) : undefined
         const text = await whileOpen(textLayout(doc), signal)
         signal.throwIfAborted()
         const anchors = computeAnchorOffsets(doc)
@@ -141,6 +139,10 @@ export const renderCover: CoverRenderer = async ({ doc, source }, read, signal) 
         }
         if (doc.blocks.length >= 512) await pause()
         visit(tree.root)
+        if (fits && !await fits(items.flatMap(({ item }) =>
+            item.kind === 'image' && item.filename && imageFrame(item) ? [item.filename] : []))) return
+        const paper = source?.fileIndex != null
+            ? await pdf.render(source.pdfId!, source.fileIndex, () => read('pdf'), signal, true) : undefined
         if (!text && !items.length && (!paper || paper.blank)) return
         const centered = !!paper || pro || minX < -50
         const w = paper ? paper.w * PDF_INK_PER_PT : notebookWidth(pro, centered)

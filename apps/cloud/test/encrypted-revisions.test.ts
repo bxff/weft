@@ -319,3 +319,37 @@ test("preview hints and uploads never include a shared stream", async () => {
     expect(result.status).toBe(404);
   }
 });
+
+test("only owner preview probes count live attachments, per account and stream", async () => {
+  await using f=await relayFixture();
+  const store=f.cloud.store;
+  const dir=await seed(store,owner,directory);
+  const first=await seed(store,owner);
+  await seed(store,peer,directory,dir);
+  await seed(store,peer,libraryId,first);
+  const ids:string[]=[];
+  for (let i=0;i<15;i++) {
+    const data=randomBytes(257),id=digest(data);
+    const response=await fetch(f.base+feed+"/objects/"+id,{method:"PUT",headers:headers(),body:data});
+    expect(response.status).toBe(200);
+    ids.push(id);
+  }
+  const media="application/vnd.weft.covers+json";
+  const sizes=async (user=owner,accept=media)=> (await fetch(f.base+root+"/sizes",{
+    method:"POST",headers:{...headers(user),accept},body:JSON.stringify([libraryId])})).json();
+  const second=await seed(store,owner,libraryId,save(identity(),libraryId,1,0,ids.slice(0,14).sort()));
+  // The staged fifteenth object does not count.
+  expect(await sizes()).toEqual([expect.any(Number)]);
+  const third=await seed(store,owner,libraryId,save(identity(),libraryId,1,0,ids.slice(14)));
+  expect(await sizes()).toEqual([null]);
+  const ordinary=await sizes(owner,"application/json");
+  expect(ordinary).toEqual([expect.any(Number)]);
+  const other=await sizes(peer);
+  expect(other).toEqual([expect.any(Number)]);
+  expect((await fetch(f.base+feed+"/browser-cover",{method:"PUT",body:Buffer.alloc(800,2),headers:{
+    ...headers(),"x-weft-directory":directory+"/"+tag(directory,[dir]),"x-weft-generation":"0",
+    "x-base-revision":tag(libraryId,[first,second,third])}})).status).toBe(204);
+  expect(await sizes()).toEqual([{cover:ordinary[0]}]);
+  expect(await sizes(owner,"application/json")).toEqual(ordinary);
+  expect(await sizes(peer)).toEqual(other);
+});

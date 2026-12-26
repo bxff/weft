@@ -35,8 +35,11 @@ export class PreviewBudget {
     private readonly stop = new AbortController()
     private bytes = 6 << 20
     private requests: number
+    // Inventory and a read or checkpoint cost at least two requests.
+    static readonly maxAttachments = 14
+
     constructor(online: boolean, private readonly shared?: PreviewAllowance) {
-        this.requests = online ? 16 : 0
+        this.requests = online ? PreviewBudget.maxAttachments + 2 : 0
     }
 
     // In-memory reads resolve in the same browser task as the previous
@@ -50,6 +53,10 @@ export class PreviewBudget {
         }
         signal.throwIfAborted()
     }
+
+    // Only the per-book ceiling is permanent. Other cards may have
+    // exhausted this session's allowance, which a reload will replenish.
+    get remainingRequests() { return this.requests }
 
     // Offscreen previews overlap across books. Each book holds one of
     // the grid's network slots, including while it loads a set of photos.
@@ -368,8 +375,30 @@ export class Stream {
         return view
     }
 
+    // Older relays and interrupted checkpoints can fall back to a signed
+    // save listing every attachment. Check the whole set before the first GET.
+    async previewRequests(ids: Iterable<string>, checkpoint = false) {
+        const { budget, lineage } = this.connection
+        if (!budget || this.source || lineage) return 0
+        let requests = 0
+        const seen = new Set<string>()
+        for (const id of ids) {
+            if (seen.has(id)) continue
+            seen.add(id)
+            await budget.pause(this.signal)
+            if (!hex.test(id)) throw Error('Invalid object reference')
+            const present = checkpoint ? await this.cache.checkpointObject(id) : await this.cache.object(id)
+            if (!present && ++requests > PreviewBudget.maxAttachments) break
+        }
+        return requests
+    }
+
     async objects(ids: string[], given?: Units, allowNetwork = true, signal?: AbortSignal, cache: boolean | 'checkpoint' | Map<string, Uint8Array> = true, repair = false) {
         const map = new Map<string, Uint8Array>()
+        const budget = this.connection.budget
+        if (budget && allowNetwork && !given && ids.length > budget.remainingRequests &&
+            await this.previewRequests(ids, cache === 'checkpoint') > budget.remainingRequests)
+            throw Error('Preview requires opening the notebook')
         await parallel([...new Set(ids)], async id => {
             if (!hex.test(id)) throw Error('Invalid object reference')
             let value = given?.get(id) ?? await (cache === 'checkpoint' ? this.cache.checkpointObject(id) : this.cache.object(id))
