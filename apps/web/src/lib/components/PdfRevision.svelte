@@ -1,10 +1,10 @@
 <script lang="ts">
-    import { onMount } from 'svelte'
+    import { getAbortSignal, onMount } from 'svelte'
     import type { Library } from '../../../../../device/revisions/client'
     import Editor from '../Editor.svelte'
     import type { NotebookPage } from '../tldraw/controller'
     import type { Access } from '../keys'
-    import { inspectPdf, paintPage } from '../pdf-render'
+    import { inspectPdf, paintPage, whileOpen } from '../pdf-render'
 
     let { library, access, original, file, close }: {
         library: Library; access: Access; file?: File | undefined; original: { id: string; name: string; parent: string }; close: () => void
@@ -25,6 +25,14 @@
     const missing = $derived(choices.filter(n => n === undefined).length)
     const selected = $derived(choices.filter(n => n != null))
     const duplicate = $derived(new Set(selected).size !== selected.length)
+    const originalPreview = $derived.by(() => {
+        const id = review?.marked[index]?.id
+        if (review && id) return annotated(review, id, AbortSignal.any([getAbortSignal(), review.signal]))
+    })
+    const revisedPreview = $derived.by(() => {
+        if (review && destination != null)
+            return preview(review.next, destination, AbortSignal.any([getAbortSignal(), review.signal]))
+    })
 
     onMount(() => {
         const mounted = dialog
@@ -34,14 +42,15 @@
     })
 
     async function preview(doc: Pdf, i: number, signal: AbortSignal, compare = false) {
-        const page = await doc.pdf.getPage(i + 1)
+        signal.throwIfAborted()
+        const page = await whileOpen(doc.pdf.getPage(i + 1), signal)
         try {
             signal.throwIfAborted()
             const paper = await paintPage(page, signal, true)
             // PDF.js assigns a different font name to each document. Compare
             // the extracted text itself, including details lost at preview size.
             if (!compare || paper.blank) return { ...paper, key: undefined }
-            const text = (await page.getTextContent()).items.map(t => 'str' in t ? t.str : '')
+            const text = (await whileOpen(page.getTextContent(), signal)).items.map(t => 'str' in t ? t.str : '')
             return { ...paper, key: JSON.stringify([page.view, page.userUnit, page.rotate, text]) + paper.data }
         } finally { page.cleanup() }
     }
@@ -61,16 +70,20 @@
     async function compare(file: File, signal: AbortSignal) {
         if (!/\.pdf$/i.test(file.name) || file.size > 128 * 1024 * 1024) throw Error()
         const { book, library: scope } = await library.open(original.id, 'online', signal)
+        if (signal.aborted) { book.close(); signal.throwIfAborted() }
         signal.addEventListener('abort', () => book.close(), { once: true })
         // Closing now hands the upload to the Library. A review started
         // immediately afterwards must include those last local annotations.
         // An overlapping background receipt can empty the queue while this
         // instance still sees an older head. Refresh before pinning either way.
         await book.syncEditor(undefined, signal)
+        signal.throwIfAborted()
         const tip = book.head(scope)
         if (!tip) throw Error('Missing original PDF')
         const pages = await book.pdfPages(tip)
+        signal.throwIfAborted()
         const old = await inspectPdf(() => book.read(tip, 'pdf'), signal, true)
+        signal.throwIfAborted()
         const next = await inspectPdf(file, signal, true)
         if (!old || !next) throw Error()
         const marked = pages.map((p, position) => ({ ...p, position })).filter(p => p.marked)
@@ -79,6 +92,7 @@
             try { matches = [await unique(old, signal), await unique(next, signal)] }
             catch { signal.throwIfAborted() }
         }
+        signal.throwIfAborted()
         choices = marked.map(({ fileIndex: n }) => {
             if (!matches.length || n === null || pages.filter(p => p.fileIndex === n).length !== 1) return
             const key = matches[0]![n]
@@ -92,12 +106,16 @@
     }
 
     // The history viewer reads the same pinned native page and assets we copy.
-    async function annotated({ old, book, tip, signal }: NonNullable<typeof review>, id: string): Promise<NotebookPage> {
-        const journal = await book.editorPage(id, tip)
+    async function annotated({ old, book, tip }: NonNullable<typeof review>, id: string, signal: AbortSignal): Promise<NotebookPage> {
+        signal.throwIfAborted()
+        const journal = await whileOpen(book.editorPage(id, tip), signal)
+        signal.throwIfAborted()
         const n = journal.source?.fileIndex
         const paper = n != null ? await preview(old, n, signal) : undefined
+        signal.throwIfAborted()
         return { preview: 'fit', journal, paper, current: () => !signal.aborted,
-            asset: name => book.read(tip, id + '/' + name), status() {} }
+            asset: (name, request) => book.read(tip, id + '/' + name, request ? AbortSignal.any([request, signal]) : signal),
+            status() {} }
     }
 
     async function choose(file?: File) {
@@ -141,7 +159,6 @@
     {#if review}
         <label>New PDF name<input class="wf-dialog-input" bind:value={name} disabled={saving} maxlength="256" /></label>
         {#if review.marked.length}
-            {@const current = review.marked[index]!}
             <p class="my-3">Check where each page’s notes will go. They’ll stay in the same position.</p>
             <div class="wf-notebook grid grid-cols-2 gap-3 [--preview:min(20rem,56vw)]">
                 <label>Original page
@@ -159,13 +176,15 @@
                     </select>
                 </label>
                 <div class="h-(--preview) bg-gray-2 [contain:paint]" aria-label="Original with notes">
-                    {#await annotated(review, current.id)}Loading…
-                    {:then notebook}<Editor docId={original.id} pageId={current.id} {notebook} />
-                    {:catch}Preview unavailable{/await}
+                    {#if originalPreview}
+                        {#await originalPreview}Loading…
+                        {:then notebook}<Editor docId={original.id} pageId={review.marked[index]!.id} {notebook} />
+                        {:catch}Preview unavailable{/await}
+                    {/if}
                 </div>
                 <div class="wf-editor-surface grid h-(--preview) justify-items-center items-start overflow-hidden p-4">
-                    {#if destination != null}
-                        {#await preview(review.next, destination, review.signal)}Loading…
+                    {#if revisedPreview}
+                        {#await revisedPreview}Loading…
                         {:then image}<img class="wf-editor-paper max-h-[calc(var(--preview)-2rem)] max-w-full" src={image.data} alt="New background" />
                         {:catch}Preview unavailable{/await}
                     {/if}

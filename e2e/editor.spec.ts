@@ -66,11 +66,35 @@ test('revise a PDF and carry annotated pages onto unique and manually chosen bac
     const destination = review.getByRole('combobox', { name: 'New page', exact: true })
     await expect(destination).toHaveValue('1')
     await expect(page.locator('[data-shape-type=text]')).toContainText('Move this')
-    await page.getByRole('combobox', { name: 'Original page', exact: true }).selectOption({ index: 1 })
+    const original = page.getByRole('combobox', { name: 'Original page', exact: true })
+    // Rapid selection changes must leave the annotations and background
+    // belonging to the final choices, even when PDF.js finishes later.
+    for (const index of [1, 0, 1]) await original.selectOption({ index })
+    await expect(page.locator('[data-shape-type=text]')).toContainText('Review this')
     await expect(button(page, 'Save new PDF')).toBeDisabled()
     await destination.selectOption({ label: '2' })
     await expect(page.getByRole('alert')).toContainText('different destination')
-    await destination.selectOption({ label: '1' })
+    const originalCanvas = await review.locator('.tl-canvas').elementHandle()
+    const image = review.getByRole('img', { name: 'New background' })
+    await destination.selectOption({ label: '3' })
+    await expect(image).toBeVisible()
+    await destination.selectOption({ label: 'Skip' })
+    await expect(image).toHaveCount(0)
+    for (const label of ['2', '1']) await destination.selectOption({ label })
+    await expect(image).toBeVisible()
+    await expect.poll(() => image.evaluate(node => {
+        const picture = node as HTMLImageElement
+        if (!picture.complete || !picture.naturalWidth) return []
+        const ctx = document.createElement('canvas').getContext('2d')!
+        // The fixture has white margins. Sample a real interior pixel.
+        // Downscaling the whole sheet blends the margins in headless-shell.
+        const x = Math.floor(picture.naturalWidth / 2), y = Math.floor(picture.naturalHeight / 2)
+        ctx.drawImage(picture, x, y, 1, 1, 0, 0, 1, 1)
+        return [...ctx.getImageData(0, 0, 1, 1).data]
+    })).toEqual([0, 255, 0, 255])
+    expect(await originalCanvas.evaluate(node => node.isConnected)).toBe(true)
+    await originalCanvas.dispose()
+    await expect(page.locator('[data-shape-type=text]')).toContainText('Review this')
     await button(page, 'Save new PDF').click()
     await openNotebook(page, 'Revised')
     await expect(page.locator('[data-shape-type=text]')).toContainText('Review this')

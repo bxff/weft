@@ -217,6 +217,8 @@ export interface NotebookPage {
     asset(name: string, signal?: AbortSignal): Promise<Uint8Array | undefined>
     assetFingerprint?(name: string): string | undefined
     photos?: { missing: boolean }
+    /** A merge preview must show the complete page before it can be approved. */
+    requireFullPreview?: boolean
     status(message: 'saving' | 'saved' | { error: string }): void
     ready?(): void
     committed?(revision: string): void
@@ -352,9 +354,18 @@ export class StudioController {
             editor.registerExternalContentHandler('tldraw', null)
             editor.registerExternalContentHandler('files', null)
             editor.registerExternalContentHandler('text', null)
+            if (notebook.requireFullPreview) {
+                if (this.session.document.rootTextBlock && !this.session.visibleText) throw Error('Incomplete text preview')
+                this.previewPhotos = []
+            }
             this.renderInitial()
             void this.settleDeviceFonts()
             editor.updateInstanceState({ isReadonly: true })
+            if (this.previewPhotos) {
+                const photos = this.previewPhotos
+                this.previewPhotos = undefined
+                await Promise.all(photos.map(load => load()))
+            }
             return !this.disposed && notebook.current()
         }
         editor.registerExternalContentHandler('tldraw', async input => {
@@ -1008,7 +1019,11 @@ export class StudioController {
                 ? !isEqual(live.props, d.props)
                 : hashOf(live, this.editor) !== revision
         })
-        if (toCreate.length) this.editor.createShapes(toCreate as never[])
+        if (toCreate.length) {
+            this.editor.createShapes(toCreate as never[])
+            // The SDK can reject a batch at its shape cap without throwing.
+            if (this.previewPhotos && toCreate.some(d => !this.editor.getShape(d.id))) throw Error('Incomplete shape preview')
+        }
         // The accepted page already contains the author's final text pose and
         // label dimensions. updateShapes would run the SDK's local edit hooks
         // again, moving auto-sized text a second time, changing geo growth or
@@ -1367,7 +1382,10 @@ export class StudioController {
         const reserved = new Set(this.session.currentOverlay.shapes.map(s => s.shapeId))
         for (const [itemId, item] of initial ?? doc.tree().walk()) {
             if (!paintItem(item)) continue
+            // Empty paths and eraser gestures intentionally have no canvas shape.
+            if (this.previewPhotos && item.kind === 'line' && (!item.points.length || !penToBrush(item.tool))) continue
             const ref = resolver.toRef(itemId)
+            if (!ref && this.previewPhotos) throw Error('Missing native author')
             if (!ref) continue
             const key = itemRefKey(ref)
             if (excluded.has(key)) continue
@@ -1462,6 +1480,7 @@ export class StudioController {
             reserved.add(id)
             const record = item.kind === 'glyphRange' ? pdfHighlightRecord(id, item, rmArgb ?? undefined, off, page)
                 : item.kind === 'image' ? this.imageRecord(id, item, off) : lineToDrawShape(id, item)
+            if (!record && this.previewPhotos) throw Error('Incomplete mark preview')
             if (!record) continue
             if (record.type === 'draw') {
                 record.x += off.dx * RM_SCALE
@@ -1525,7 +1544,8 @@ export class StudioController {
                     this.inkShapeOff.set(key, offset)
                     if (line) this.inkLineSources.set(key, line)
                     if (image) this.inkImageSources.set(key, image)
-                } else if (shape.type === 'image' && shape.props?.assetId) {
+                } else if (this.previewPhotos) throw Error('Incomplete ink preview')
+                else if (shape.type === 'image' && shape.props?.assetId) {
                     unusedAssets.push(shape.props.assetId)
                 }
             }
@@ -1588,9 +1608,9 @@ export class StudioController {
         const { w, h, ...position } = geometry
         const assetId = this.createNativeImageAsset(filename, w, h)
         // Admission is synchronous. Do not fetch assets for rejected shapes.
-        queueMicrotask(() => {
-            if (!this.disposed) this.loadNativeImage(assetId, filename)
-        })
+        const load = () => { if (!this.disposed) return this.loadNativeImage(assetId, filename) }
+        if (this.previewPhotos) this.previewPhotos.push(load)
+        else queueMicrotask(load)
         return {
             id,
             type: 'image',
@@ -1629,6 +1649,7 @@ export class StudioController {
         return assetId
     }
 
+    private previewPhotos: (() => Promise<void> | undefined)[] | undefined
     private readonly nativeImages = new ImageLoads<TLAssetId>()
     private readonly failedImages = atom('Missing native photos', new Set<TLAssetId>())
     private stopPhotos?: () => void
@@ -1649,7 +1670,7 @@ export class StudioController {
         if (!this.disposed) this.nativeImages.online((id, file) => this.loadNativeImage(id, file, true))
     }
 
-    private loadNativeImage(id: TLAssetId, filename: string, refresh = false): void {
+    private loadNativeImage(id: TLAssetId, filename: string, refresh = false) {
         const notebook = this.opts.notebook
         if (!notebook.current()) return
         const asset = this.editor.getAsset(id)
@@ -1663,10 +1684,19 @@ export class StudioController {
             this.imageFailed(id, true)
             return
         }
-        void this.nativeImages.load(id, filename, refresh, {
+        return this.nativeImages.load(id, filename, refresh, {
             displayed: asset.props.src === EMPTY_PHOTO_SRC ? undefined : asset.props.src ?? undefined,
             fingerprint: () => notebook.assetFingerprint?.(filename),
-            read: signal => imageDataUrl(() => notebook.asset(filename, signal), filename, signal),
+            read: async signal => {
+                const url = await imageDataUrl(() => notebook.asset(filename, signal), filename, signal)
+                if (notebook.requireFullPreview) {
+                    signal.throwIfAborted()
+                    const photo = new Image()
+                    photo.src = url
+                    await photo.decode()
+                }
+                return url
+            },
             display: url => {
                 if (this.disposed || !notebook.current()) return
                 const live = this.editor.getAsset(id)
@@ -2293,6 +2323,7 @@ export class StudioController {
             }
         })
         const shape = this.editor.getShape(id)
+        if (this.previewPhotos && shape?.type !== 'device-text') throw Error('Missing device text preview')
         this.projectedDeviceText = {
             state: this.textHistory.observe(doc),
             richText: shape?.type === 'device-text' ? shape.props.richText : richText,

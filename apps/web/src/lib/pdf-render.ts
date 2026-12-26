@@ -94,6 +94,7 @@ type Read = () => Promise<Uint8Array | undefined>
 // of PDF.js until the worker handshake and the verified read both finish.
 class PdfFile {
     private readonly stop = new AbortController()
+    readonly signal = this.stop.signal
     private worker?: PDFWorker
     private task?: PDFDocumentLoadingTask
     private readonly ready = renderer().then(async pdfjs => {
@@ -157,11 +158,15 @@ export async function inspectPdf(file: File | Read, signal: AbortSignal, review 
 }
 
 // One open PDF per unlocked book. Only encrypted bytes may survive a lock.
-export class NotebookPdf {
-    private file?: PdfFile | undefined
-    private reader?: { id: string; pdf: ReturnType<PdfFile['open']> } | undefined
+type Source = Pick<PdfFile, 'open' | 'close' | 'signal'>
 
-    prepare() { this.file ??= new PdfFile() }
+export class NotebookPdf {
+    private file?: Source | undefined
+    private reader?: { id: string; pdf: ReturnType<Source['open']>; users: number } | undefined
+
+    constructor(private readonly create: () => Source = () => new PdfFile(), private readonly paint = paintPage) {}
+
+    prepare() { this.file ??= this.create() }
 
     close() {
         void this.file?.close()
@@ -169,25 +174,35 @@ export class NotebookPdf {
     }
 
     async render(id: string, index: number, read: Read, signal: AbortSignal, preview = false) {
+        signal.throwIfAborted()
         if (this.reader && this.reader.id !== id) this.close()
-        const file = this.file ??= new PdfFile()
+        const file = this.file ??= this.create()
+        // A page change cancels one request. The document can outlive it.
+        const reader = this.reader ??= { id, pdf: file.open(read, file.signal), users: 0 }
+        const active = AbortSignal.any([signal, file.signal])
+        reader.users++
         try {
-            this.reader ??= { id, pdf: file.open(read, signal) }
-            const page = await whileOpen(this.reader.pdf.then(pdf => pdf.getPage(index + 1)), signal)
-            signal.throwIfAborted()
-            const paper = await paintPage(page, signal, preview)
+            const pdf = await whileOpen(reader.pdf, active)
+            active.throwIfAborted()
+            const page = await whileOpen(pdf.getPage(index + 1), active)
+            active.throwIfAborted()
+            const paper = await whileOpen(this.paint(page, active, preview), active)
+            active.throwIfAborted()
             if (preview) return paper
             // Verify the browser can display the sheet before enabling ink.
             const image = new Image()
             image.src = paper.data
-            await image.decode()
-            signal.throwIfAborted()
+            await whileOpen(image.decode(), active)
+            active.throwIfAborted()
             return paper
         } catch (error) {
-            if (this.file === file) this.close()
+            if (this.reader === reader && reader.users === 1) this.close()
+            signal.throwIfAborted()
             if (error instanceof Error && (error.name === 'QuotaExceededError' ||
                 error.message === 'Reconnect to open this document')) throw error
             throw Error('Could not display this PDF page')
+        } finally {
+            reader.users--
         }
     }
 }

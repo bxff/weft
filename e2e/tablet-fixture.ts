@@ -2,6 +2,7 @@
 import { crc32 } from 'node:zlib'
 import { init, Library, MemoryStorage, Changes } from '../device/revisions/client'
 import { Vault, Kind, revise_pages, ClientLog } from '../device/target/revisions/weft_revisions.js'
+import { crdtId, createRootText, insertText, Pen, PenColor } from '../packages/rm-format/src'
 import { OfflineSession } from '../packages/sync-engine/src/offline-session'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { itemRefKey } from '../packages/sync-engine/src/types'
@@ -184,6 +185,31 @@ async function priorRaster() {
     } finally { vault.free() }
 }
 
+async function nativeReviewPage() {
+    const { book, tip } = await owner.open(owner.list().find(item => item.kind === 'notebook')!.document)
+    try {
+        const [page] = await book.pages(tip)
+        const { doc } = await book.page(tip, page!)
+        const authorUuid = crypto.randomUUID()
+        if (action === 'eraser-strokes') {
+            for (const tool of [Pen.ERASER, Pen.ERASER_AREA]) doc.appendLine({
+                kind: 'line', tool, color: PenColor.BLACK, timestamp: crdtId(0, 0),
+                moveId: null, thicknessScale: 2, startingLength: 0,
+                points: [{ x: 30, y: 50, speed: 0, width: 20, direction: 0, pressure: 128 }],
+            }, { authorUuid })
+        } else {
+            // A short visible word can have a long history of deleted characters.
+            if (!doc.rootTextBlock) createRootText(doc)
+            const word = insertText(doc, null, 'Sign', { authorUuid })
+            doc.rootTextBlock!.textItems.push({
+                itemId: crdtId(word.part1, word.part2 + 4), leftId: crdtId(word.part1, word.part2 + 3),
+                rightId: crdtId(0, 0), deletedLength: 131_072, value: null,
+            })
+        }
+        await book.main.commit(new Map([[page + '/ink', doc.serialize()]]))
+    } finally { book.close() }
+}
+
 async function replacePaper() {
     const item = owner.list().find(item => item.kind === 'pdf')
     if (!item) throw Error('Expected a PDF in this fixture')
@@ -250,6 +276,8 @@ try {
         case 'old-browser-raster':
         case 'prior-raster': await priorRaster(); break
         case 'later-photo': await addLaterPhoto(); break
+        case 'eraser-strokes':
+        case 'large-text-history': await nativeReviewPage(); break
         case 'blank-paper':
         case 'replace-paper': await replacePaper(); break
         case 'status': await postStatus(); break

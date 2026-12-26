@@ -692,8 +692,30 @@ test('different paper requires explicit review of incoming annotations against t
     await expect(previews.first()).toHaveAttribute('src', replacement!)
     await click(page, 'Show ' + draft + ' before merge')
     await expect(previews.first()).toHaveAttribute('src', red!)
+    // Fail just Main's next decode. A successful branch is a different
+    // source and cannot vouch for annotations on the replacement paper.
+    await page.evaluate(src => {
+        const decode = HTMLImageElement.prototype.decode
+        HTMLImageElement.prototype.decode = function () {
+            if (this.src !== src) return decode.call(this)
+            HTMLImageElement.prototype.decode = decode
+            return Promise.reject(Error('Failed to decode the replacement'))
+        }
+    }, replacement!)
+    await click(page, 'Show Main before merge')
+    await expect(modal.getByText('Couldn’t display this page in full.', { exact: false })).toBeVisible()
+    await click(page, 'Show ' + draft + ' before merge')
+    await expect(previews).toHaveCount(2)
+    await expect(previews.first()).toHaveAttribute('src', red!)
     await modal.getByRole('checkbox', { name: /checked these annotations/ }).check()
+    await expect(modal).toContainText('Check the failed preview before continuing.')
+    await expect(button(page, 'Merge into Main')).toBeDisabled()
+    await click(page, 'Show Main before merge')
+    await expect(previews).toHaveCount(2)
+    await expect(previews.first()).toHaveAttribute('src', replacement!)
     await click(page, 'Merge into Main')
+    await expect(modal).toBeHidden()
+    await expect(paper).toHaveCount(1)
     await expect(branches(page)).toContainText('Main')
     await expect(textShape(page, 'Check placement')).toHaveCount(1)
     await expect(paper).toHaveAttribute('src', replacement!)
@@ -937,4 +959,63 @@ test('shared notebooks stay on the light theme even with a stored dark preferenc
             await expect(guest.locator('.tl-container').first()).toHaveClass(/tl-theme__light/)
         } finally { await second.close(); await editor.close() }
     } finally { await context.close() }
+})
+
+test('branch approval waits for native photos in both previews', async ({ page }) => {
+    await createLibrary(page)
+    const png = await readFile('fixtures/test-photo.png')
+    await page.getByLabel('Import files').setInputFiles({ name: 'Picture.png', mimeType: 'image/png', buffer: png })
+    await openNotebook(page, 'Picture')
+    await createBranch(page)
+    await placeLabel(page, 'Before printing')
+    await click(page, 'Sync')
+    await expect(button(page, 'Sync')).toBeEnabled()
+    await click(page, 'Branches')
+    const hold = await page.evaluateHandle(size => {
+        const read = FileReader.prototype.readAsDataURL
+        const pending: (() => void)[] = []
+        FileReader.prototype.readAsDataURL = function (blob) {
+            if (blob.size === size && blob.type === 'image/png') pending.push(() => read.call(this, blob))
+            else read.call(this, blob)
+        }
+        return { count: () => pending.length, next: () => pending.shift()!() }
+    }, png.byteLength)
+    await click(page, 'Review changes')
+    const merge = button(page, 'Merge into Main')
+    await expect.poll(() => hold.evaluate(loads => loads.count())).toBe(2)
+    await hold.evaluate(loads => loads.next())
+    const shown = () => dialog(page).locator('[data-shape-type=image] img').evaluateAll(imgs =>
+        imgs.filter(img => img instanceof HTMLImageElement && img.complete && img.naturalWidth > 1).length)
+    await expect.poll(shown).toBe(1)
+    await expect(merge).toBeDisabled()
+    await hold.evaluate(loads => loads.next())
+    await expect.poll(shown).toBe(2)
+    await expect(merge).toBeEnabled()
+})
+
+async function reviewNativeChange(page: Page, origin: string, action: 'large-text-history' | 'eraser-strokes') {
+    await create(page)
+    await placeLabel(page, 'Signature')
+    await click(page, 'Sync')
+    await click(page, 'Close')
+    const tablet = await tabletFixture(page, origin)
+    await tablet(action)
+    await page.goto('/library')
+    await openNotebook(page, notebook)
+    if (action === 'large-text-history') await expect(page.getByText(/too many text edits/)).toBeVisible()
+    await click(page, 'Branches')
+    await click(page, draft)
+    await click(page, 'Branches')
+    await click(page, 'Review changes')
+}
+
+test('native eraser paths are intentionally absent from a complete preview', async ({ page, baseURL }) => {
+    await reviewNativeChange(page, baseURL!, 'eraser-strokes')
+    await expect(button(page, 'Merge into Main')).toBeEnabled()
+})
+
+test('a merge preview cannot omit device text with a long deletion history', async ({ page, baseURL }) => {
+    await reviewNativeChange(page, baseURL!, 'large-text-history')
+    await expect(dialog(page)).toContainText('Couldn’t display this page in full.')
+    await expect(button(page, 'Merge into Main')).toBeDisabled()
 })

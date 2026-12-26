@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte'
+    import { hasUnresolvedLayer } from '@weft/sync-engine'
     import { document_pages } from '../../../../../device/target/revisions/weft_revisions.js'
     import { needsPaper, type Branches, type Review, type PageChange, type Resolution } from '../../../../../device/revisions/branches'
     import type { NotebookPage } from '../tldraw/controller'
@@ -21,6 +22,7 @@
     let missing = $state(false)
     let failure = $state(false)
     let caption = $state('')
+    let failPreview: (() => void) | undefined
 
     onMount(() => {
         const pdf = new NotebookPdf()
@@ -28,11 +30,21 @@
         const { signal } = stop
         let dispose: (() => void) | undefined
         status('loading')
+        function release() {
+            stop.abort()
+            pdf.close()
+            const close = dispose
+            dispose = undefined
+            close?.()
+        }
         function fail() {
             if (signal.aborted) return
             failure = true
+            clearTimeout(timer)
+            release()
             status('failed')
         }
+        failPreview = fail
         const timer = setTimeout(fail, 30_000)
         function ready() {
             clearTimeout(timer)
@@ -50,7 +62,9 @@
             }
             // Page names and order can change without moving any ink. Read
             // each caption from the same frozen selection as its canvas.
-            const [content, name] = await Promise.all([input.read('content'), input.read('page-' + page.id + '/name')])
+            const read = (key: string, request?: AbortSignal) =>
+                input.read(key, request ? AbortSignal.any([signal, request]) : signal)
+            const [content, name] = await Promise.all([read('content'), read('page-' + page.id + '/name')])
             if (signal.aborted) return
             const number = content ? document_pages(content).indexOf(page.id) + 1 : 0
             if (!number) return fail()
@@ -59,17 +73,18 @@
             const paper = source?.fileIndex != null ? 'PDF page ' + (source.fileIndex + 1)
                 : template && template !== 'Blank' ? template : ''
             caption = ['Page ' + number, label, paper].filter(Boolean).join(' · ')
-            const view = await pageView(page.id, input.journal, input.read, pdf, signal, 'fit', templates)
+            if (hasUnresolvedLayer(input.journal.doc)) return fail()
+            const view = await pageView(page.id, input.journal, read, pdf, signal, 'fit', templates)
+            view.requireFullPreview = true
             view.ready = ready
             view.hiddenShapes = shapes => { if (shapes.length) fail() }
             view.status = event => { if (typeof event === 'object') fail() }
-            canvas = view
+            if (!signal.aborted) canvas = view
         })().catch(fail)
         return () => {
             clearTimeout(timer)
-            stop.abort()
-            pdf.close()
-            dispose?.()
+            failPreview = undefined
+            release()
         }
     })
 </script>
@@ -81,7 +96,7 @@
         <p>{side === 'after' ? 'Page removed' : 'Page absent'}</p>
     {:else if canvas}
         <Editor inline docId={review.branch.id} pageId={page.id} notebook={canvas}
-            failed={() => { failure = true; status('failed') }} />
+            failed={() => failPreview?.()} />
     {:else}
         <p role="status">Opening preview…</p>
     {/if}
