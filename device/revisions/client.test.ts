@@ -930,7 +930,91 @@ test('folder Trash checks the directory revision and preserves independent child
         expect(item(child).trashed).toBe(true)
         expect(item(child).restoreRevision).toBeDefined()
         expect(item(doc).trashed).toBeUndefined()
+        const prior = library.directoryRevision
+        const peer = await Library.recover(await library.verifiedKeyFile(), url, async () => key, new MemoryStorage())
+        try {
+            const head = item(doc).listingRevision
+            await peer.trashItem(doc, prior)
+            await expect(library.createItem('folder', 'Too late', parent, undefined, prior)).rejects.toMatchObject({ status: 409 })
+            await expect(library.trashItem(doc, prior)).rejects.toMatchObject({ status: 409 })
+            expect(library.list().find(i => i.metadata.visibleName === 'Too late')).toBeUndefined()
+            expect(item(doc).restoreRevision).toBe(library.directoryRevision)
+            await library.restoreItem(doc, library.directoryRevision)
+            await peer.refresh()
+            expect(peer.list(true).find(i => i.document === doc)?.listingRevision).toBe(head)
+        } finally { peer.close() }
     } finally { library.close(); await relay.stop() }
+})
+
+test('Trash checks the confirmed directory if a second writer changes the item before the reply', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const key = (await relay.store.mintApiKey('u', 'test')).key
+    const auth = async () => key
+    const owner = await Library.create(url, auth, new MemoryStorage())
+    const folder = await owner.createItem('folder', 'Reports')
+    const peer = await Library.recover(owner.keyFile, url, auth, new MemoryStorage())
+    try {
+        for (const counter of ['restore', 'trash', 'move', 'pause']) {
+            const doc = await owner.createItem('notebook', 'Review ' + counter)
+            const trashing = counter === 'restore'
+            if (!trashing) await owner.trashItem(doc, owner.directoryRevision)
+            const send = fetch
+            let commits = 0
+            const race = async (input: RequestInfo | URL, init?: RequestInit) => {
+                const reply = await send(input, init)
+                if (String(input).endsWith('/commit') && reply.ok && ++commits === 1) {
+                    await peer.refresh()
+                    if (trashing) await peer.restoreItem(doc, peer.directoryRevision)
+                    else if (counter === 'pause') await peer.setSync(doc, false)
+                    else if (counter === 'move') {
+                        const item = peer.list(true).find(i => i.document === doc)!
+                        await peer.moveItems([item], '', folder, peer.directoryRevision)
+                    } else await peer.trashItem(doc, peer.directoryRevision)
+                }
+                return reply
+            }
+            const hold = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(race, { preconnect: send.preconnect }))
+            try {
+                const op = trashing ? owner.trashItem(doc, owner.directoryRevision) : owner.restoreItem(doc, owner.directoryRevision)
+                await expect(op).rejects.toMatchObject({ status: 409 })
+                expect(commits).toBe(2)
+                expect(owner.directoryRevision).toBe(peer.directoryRevision)
+                const confirmed = owner.list(true).find(i => i.document === doc)
+                expect(confirmed?.metadata.parent).toBe(trashing ? '' : counter === 'move' ? folder : undefined)
+            } finally { hold.mockRestore() }
+        }
+    } finally { peer.close(); owner.close(); await relay.stop() }
+})
+
+test('a native Trash cause still belongs to the tablet when an old Weft marker coexists', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const key = (await relay.store.mintApiKey('u', 'test')).key
+    const auth = async () => key
+    const owner = await Library.create(url, auth, new MemoryStorage())
+    const root = await Notebook.open(JSON.parse(owner.keyFile), auth, new MemoryStorage(), undefined, 'online')
+    try {
+        const items = [{ deleted: true }, { parent: 'trash' }, {}, {}].map((cause, i) => ({
+            document: '00000000-1111-4222-a333-44444444444' + i,
+            metadata: JSON.stringify({ type: 'CollectionType', visibleName: 'Folder ' + i, parent: '', pinned: false, ...cause }),
+            trashed_by: i === 0 ? ['legacy'] : i === 1 ? ['776566742d7765622d74726173682d31']
+                : i === 2 ? ['01'.repeat(16)] : ['legacy', '02'.repeat(16)],
+        }))
+        const before = await root.read(owner.directoryRevision, 'directory')
+        await root.commitDirectory(owner.directoryRevision, before, encode(JSON.stringify(items)))
+        await owner.refresh()
+        const revision = owner.directoryRevision
+        expect(owner.list()).toHaveLength(items.length)
+        for (const entry of owner.list()) {
+            expect(entry.trashed).toBe(true)
+            expect(entry.restoreRevision).toBeUndefined()
+            await expect(owner.restoreItem(entry.document, revision)).rejects.toMatchObject({ status: 409 })
+        }
+        expect(owner.directoryRevision).toBe(revision)
+    } finally { root.close(); owner.close(); await relay.stop() }
 })
 
 test('History offers the original sheet only when the same PDF page preceded its annotation', async () => {

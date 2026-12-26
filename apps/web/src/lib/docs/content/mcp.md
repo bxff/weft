@@ -11,7 +11,7 @@ Neither option gives the agent control of the tablet screen. For that, developer
 
 ## Available tools
 
-Weft offers eight tools by default. Adding `--write` enables four more for the connected notebook. Two more let an agent create and move items when you give it write access to the library.
+Weft offers eight tools by default. Adding `--write` enables four more for the connected notebook. A writer with access to the whole library gets six more tools for folders, notebooks and Trash.
 
 | Tool | What the agent can do | Access |
 | --- | --- | --- |
@@ -27,8 +27,12 @@ Weft offers eight tools by default. Adding `--write` enables four more for the c
 | [`apply_ops`](/docs/mcp-reference#preview-and-save) | Save drawings, shapes and layer changes directly. | Write |
 | [`replace_text`](/docs/mcp-reference#preview-and-save) | Replace all typed text on a page. | Write |
 | [`restore_page`](/docs/mcp-reference#preview-and-save) | Restore a whole page from an earlier save. | Write |
-| [`create_notebook`](/docs/mcp-reference#library) | Create a blank notebook in My files. | Library write |
-| [`move_item`](/docs/mcp-reference#library) | Move a notebook, PDF or folder into another folder. | Library write |
+| [`create_notebook`](/docs/mcp-reference#library) | Create a blank notebook in My files or a folder. | Library write |
+| [`create_folder`](/docs/mcp-reference#library) | Create a folder, including a subfolder. | Library write |
+| [`move_item`](/docs/mcp-reference#library) | Move a file or folder within the library. | Library write |
+| [`move_to_trash`](/docs/mcp-reference#library) | Move a file or folder to Weft Trash. | Library write |
+| [`list_trash`](/docs/mcp-reference#library) | See which items can be restored. | Library write |
+| [`restore_item`](/docs/mcp-reference#library) | Put an item back in its original folder. | Library write |
 
 The [MCP reference](/docs/mcp-reference) lists each tool’s inputs. For the edits you can combine in a single preview or save, see [native ink and layers](/docs/mcp-reference#native-ink-and-layers), [editable shapes](/docs/mcp-reference#editable-shapes) and [canvas commands](/docs/mcp-reference#canvas-commands).
 
@@ -37,11 +41,11 @@ The [MCP reference](/docs/mcp-reference) lists each tool’s inputs. For the edi
 The examples use macOS or Linux and [Node.js](https://nodejs.org/) 22.2 or later. Install [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) and list the pens. This command works offline once you’ve installed Weft.
 
 ```sh
-npm install --global @bxff/weft@0.1.15
+npm install --global @bxff/weft@0.1.16
 weft tool get_brushes
 ```
 
-If you see a list starting with `fineliner`, the CLI is ready. You can also run `npx -y @bxff/weft@0.1.15 tool get_brushes` without a global install.
+If you see a list starting with `fineliner`, the CLI is ready. You can also run `npx -y @bxff/weft@0.1.16 tool get_brushes` without a global install.
 
 ## Choose a notebook
 
@@ -69,7 +73,7 @@ export WEFT_DOCUMENT_ID="NOTEBOOK_UUID"
 printf '{"document":"%s"}\n' "$WEFT_DOCUMENT_ID" | weft tool list_pages
 ```
 
-The CLI supports 13 of the 14 tools. Only `apply_preview` needs a running MCP connection to remember the preview. In a shell, [preview and save the same edit](/docs/mcp-reference#preview-and-save) by passing the same file to `preview_ops` and then to `weft tool --write apply_ops`.
+The CLI supports 17 of the 18 tools. Only `apply_preview` needs a running MCP connection to remember the preview. In a shell, [preview and save the same edit](/docs/mcp-reference#preview-and-save) by passing the same file to `preview_ops` and then to `weft tool --write apply_ops`.
 
 ## Connect your client
 
@@ -111,7 +115,7 @@ Open Sketchbook on your reMarkable. Try selecting a line and moving it. For an e
 
 ## Move notebooks into a folder
 
-Remove `WEFT_DOCUMENT_ID` and reconnect only if the agent should see the whole synced library. With `--write`, it can now create notebooks and move notebooks, PDFs and folders. Ask it to list the proposed moves first.
+Remove `WEFT_DOCUMENT_ID` and reconnect only if the agent should see the whole synced library. With `--write`, it can create folders and notebooks, move items, inspect Trash and restore items. Ask it to show the proposed changes first. Moving a folder to Trash hides its contents in Weft. The originals stay on the tablet.
 
 > Find the notebooks with “test” in their names. Show me their current folders and which ones you’d move into Testing. Wait for me to choose.
 

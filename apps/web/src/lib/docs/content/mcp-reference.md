@@ -3,7 +3,7 @@ title: MCP reference
 description: Inputs, output and access modes for every Weft MCP tool, native ink operation and tldraw command.
 ---
 
-See [all 14 tools and their access requirements](/docs/mcp#available-tools) or [connect an agent](/docs/mcp#connect-your-client). The examples use Weft CLI 0.1.15.
+See [all 18 tools and their access requirements](/docs/mcp#available-tools) or [connect an agent](/docs/mcp#connect-your-client). The examples use Weft CLI 0.1.16.
 
 For an MCP client, use the [agent guide](/mcp/agent.md), [tool schemas](/mcp/tools.json) and [brush settings](/mcp/brushes.json). The schemas show the tools available with write access to the whole library. Call `tools/list` to see which ones your connection offers.
 
@@ -18,14 +18,18 @@ For an MCP client, use the [agent guide](/mcp/agent.md), [tool schemas](/mcp/too
 
 Add a tool name to either `weft tool` command to call it with JSON on stdin. Use `-h` or `--help` for usage. Listing schemas and calling `weft tool get_brushes` need no connection.
 
-`WEFT_RELAY` is the relay origin. `WEFT_API_KEY_FILE` is a private file path. `WEFT_DOCUMENT_ID` restricts the server to one document UUID. Omit the variable for library access. Creating notebooks and moving items require `--write` with no document limit. The key itself retains access to the entire library.
+`WEFT_RELAY` is the relay origin. `WEFT_API_KEY_FILE` is a private file path. `WEFT_DOCUMENT_ID` restricts the server to one document UUID. Omit the variable for library access. Creating, moving and restoring items or listing Trash requires `--write` with no document limit. The key itself retains access to the entire library.
 
 ## Library
 
 - **`list_documents`** accepts optional `query` (case-insensitive name substring, up to 256 characters), `offset` and `limit`. Each result has `document`, `name` and `kind`. Check `availability` before opening. Unscoped results include `parent`. With write access to the whole library you also get `directoryRevision`.
 - **`list_pages`** takes `document` and optional `revision`, `offset` and `limit`. Returns page IDs and names in reading order, plus the current notebook revision.
-- **`create_notebook`** takes a trimmed `name` of 1–128 characters. Creates a blank notebook at the root and returns `document`. Check for an existing copy before retrying.
+- **`create_folder`** and **`create_notebook`** take a trimmed `name` of 1–128 characters and return `document`. Omit `parent` to create in My files. To create inside a folder, pass its ID as `parent` together with `directoryRevision` from the same listing. Check for an existing copy before retrying.
 - **`move_item`** takes `document`, `from`, `parent` and `directoryRevision`. Pass the item's current parent as `from` and the existing destination folder as `parent`. Use `""` for the root. You can move a notebook, PDF or folder. You can’t move a folder into itself or one of its subfolders. Get a fresh listing between moves.
+
+- **`move_to_trash`** takes `document`, its current parent as `from`, and `directoryRevision` from `list_documents`. A folder hides its contents. Weft keeps the history and leaves the originals on the tablet.
+- **`list_trash`** takes optional `offset` and `limit`. Returns the top-level items in Weft Trash, their `restorable` flags and the current `directoryRevision`. Restore a folder before looking for items you trashed separately inside it.
+- **`restore_item`** takes a restorable `document` and `directoryRevision` from `list_trash`. Returns the original `parent`. If the tablet moved an item to Trash, restore it there. No tool permanently deletes files.
 
 For example, find the test notebook and its destination with `list_documents`. If it currently lives at the root, send this to `move_item` after substituting the returned values.
 
@@ -122,7 +126,7 @@ Set `pressure`, `speed`, `tiltX` and `tiltY` on the drawing, a stroke or individ
 
 To vary a channel by distance, use `pressureProfile`, `speedProfile`, `tiltXProfile` or `tiltYProfile` on the stroke. Give increasing `[fraction,value]` pairs from 0 to 1. Choose a profile or per-vertex values for each channel. For example, `[[0,0.2],[0.5,1],[1,0.2]]` peaks halfway along a path.
 
-Native colours are `black`, `gray`, `white`, `blue`, `red`, `yellow`, `green`, `pink`, `cyan`, `magenta`, `brightGreen`, `brightYellow`, `grayOverlap` and `custom`. Custom colours require unsigned 32-bit `argb` on the draw operation or each raw stroke. A black highlighter appears yellow.
+Native colours are `black`, `gray`, `white`, `blue`, `red`, `yellow`, `green`, `pink`, `cyan`, `magenta`, `brightGreen`, `brightYellow`, `grayOverlap` and `custom`. Custom colours require unsigned 32-bit `argb` on the draw operation or each raw stroke. For `draw`, choose a highlighter colour other than black. Existing black highlighter marks appear yellow.
 
 For `raw`, copy `brush`, `color`, `thicknessScale` and `startingLength` from the source stroke. Use zero starting length for a new stroke. Every point requires `x`, `y`, `width`, `speed`, `direction` and `pressure`. Width and speed are unsigned 16-bit integers. Width is in quarter units. Direction and pressure are bytes. Weft preserves repeated positions and assigns new IDs.
 
