@@ -761,6 +761,9 @@ impl ClientLog {
     pub fn current_projection(&self, shared: &ClientLog) -> bool {
         self.0.current_projection(&shared.0, &shared.0.index.have)
     }
+    pub fn matching_ink(&self, current: &str, v: &str, page: &str) -> R<bool> {
+        self.0.matching_ink(current, v, page)
+    }
     pub fn already_restored(&self, current: &str, v: &str, page: &str) -> R<bool> {
         self.0.already_restored(current, v, page)
     }

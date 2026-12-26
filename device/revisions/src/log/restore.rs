@@ -233,6 +233,38 @@ impl Log {
             && edits.all(|(rank, _)| rank.in_set(&entry.seen)))
     }
 
+    // History compares the same two in-memory pages as restore. A reader
+    // can drop retired erase rows without changing the visible page. This
+    // comparison is never a checkpoint, peer agreement or identity proof.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn matching_ink(&self, current: &str, version: &str, page: &str) -> R<bool> {
+        if !crate::catalogue::uuid(page) {
+            return Err(INVALID);
+        }
+        let key = format!("{page}/ink");
+        let a = self.view(&key, self.selected(current)?.as_deref())?;
+        let b = self.view(&key, self.selected(version)?.as_deref())?;
+        if !a.present() || !b.present() {
+            return Ok(a.present() == b.present());
+        }
+        if a.hash()? == b.hash()? {
+            return Ok(true);
+        }
+        use delta::Cached::{Original, Page};
+        let same = match (&a, &b) {
+            (Original(raw, _), Page(clean)) | (Page(clean), Original(raw, _)) => {
+                ink::import_retired_erases(raw).as_deref() == Some(clean.page())
+            }
+            (Original(a, _), Original(b, _)) => {
+                let left = ink::import_retired_erases(a);
+                let right = ink::import_retired_erases(b);
+                left.as_deref().unwrap_or(a) == right.as_deref().unwrap_or(b)
+            }
+            _ => false,
+        };
+        Ok(same)
+    }
+
     /// Restore one page by adding erasures and fresh records. Never move
     /// the notebook cursor backwards or clear unsent edits on unrelated pages.
     pub fn restore(
@@ -280,13 +312,35 @@ impl Log {
             ..Batch::default()
         };
         let key = format!("{page}/ink");
-        let current = self.read("", &key, &mut fetch)?;
-        let target = self.read(version, &key, &mut fetch)?;
+        // A held replacement may look valid on its own. Only a selected
+        // original may use the tablet's verified projection for authoring.
+        // Keep the exact signed predecessor for capture and later replay.
+        let mut selected = |pin: &str| -> R<_> {
+            let have = self.selected(pin)?;
+            match self.view(&key, have.as_deref())? {
+                delta::Cached::Original(raw, _) => {
+                    let clean = ink::import_retired_erases(&raw);
+                    Ok((Some(raw), clean, false))
+                }
+                view => Ok((
+                    view.bytes(self, &mut fetch)?,
+                    None,
+                    matches!(view, delta::Cached::Opaque(_)),
+                )),
+            }
+        };
+        let (current, live_page, held) = selected("")?;
+        let (target, prior_page, prior_held) = selected(version)?;
+        if (held && prior_page.is_some()) || (prior_held && live_page.is_some()) {
+            return Err(UNREADABLE);
+        }
+        let before = live_page.as_deref().or(current.as_deref());
+        let goal = prior_page.as_deref().or(target.as_deref());
         let blank = ink::empty_page(page).ok_or(INVALID)?;
-        let desired = target.as_deref().unwrap_or(&blank);
+        let desired = goal.unwrap_or(&blank);
         let mut mapping = BTreeMap::new();
-        if target != current {
-            let live = current.as_deref().unwrap_or(&blank);
+        if before != goal {
+            let live = before.unwrap_or(&blank);
             // Live property assignments use a private writer bound to the
             // exact edit. Recreated records must be stable across other edits.
             let desired_hash = ink::native_hash(desired).ok_or(UNREADABLE)?;
