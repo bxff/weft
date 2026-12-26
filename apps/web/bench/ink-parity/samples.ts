@@ -1,11 +1,11 @@
 import cases from './cases.json'
 
 export const renderers = [
-    ['paper-pro', 'Paper Pro'], ['weft', 'weft'], ['july', 'weft · July'],
+    ['paper-pro', 'Paper Pro'], ['weft', 'weft'],
     ['librm_lines', 'librm_lines'], ['rmc', 'rmc'],
 ] as const
 export const labels: Record<string, string> = {
-    writing: 'Pencil', pencil: 'Pencil pressure', brush: 'Paintbrush',
+    writing: 'Pencil', pencil: 'Mechanical pencil pressure', brush: 'Paintbrush',
     overlap: 'Highlighter overlap', marker: 'Marker and highlighter', shader: 'Shader pressure',
     ballpoint: 'Pencil curve', mechanical: 'Ballpoint', calligraphy: 'Calligraphy', fineliner: 'Fineliner',
     taps: 'Pen taps', stack: 'Stroke order', alpha: 'White ink', palette: 'Colour palette',

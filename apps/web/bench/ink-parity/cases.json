@@ -15,8 +15,7 @@
       632
     ],
     "differences": {
-      "july": 78686,
-      "librm_lines": 65129,
+      "librm_lines": 21802,
       "rmc": 81698
     }
   },
@@ -36,8 +35,7 @@
       922
     ],
     "differences": {
-      "july": 10004,
-      "librm_lines": 9862,
+      "librm_lines": 7352,
       "rmc": 6769
     },
     "homeCrop": [
@@ -63,8 +61,7 @@
       1028
     ],
     "differences": {
-      "july": 7299,
-      "librm_lines": 11296,
+      "librm_lines": 9559,
       "rmc": 14762
     },
     "homeCrop": [
@@ -90,8 +87,7 @@
       920
     ],
     "differences": {
-      "july": 19046,
-      "librm_lines": 20979,
+      "librm_lines": 18865,
       "rmc": 21486
     }
   },
@@ -111,8 +107,7 @@
       943
     ],
     "differences": {
-      "july": 14758,
-      "librm_lines": 16734,
+      "librm_lines": 14330,
       "rmc": 14096
     }
   },
@@ -132,8 +127,7 @@
       1017
     ],
     "differences": {
-      "july": 12101,
-      "librm_lines": 10210,
+      "librm_lines": 8194,
       "rmc": 13378
     }
   },
@@ -153,8 +147,7 @@
       933
     ],
     "differences": {
-      "july": 7511,
-      "librm_lines": 6817,
+      "librm_lines": 5130,
       "rmc": 6876
     }
   },
@@ -174,8 +167,7 @@
       933
     ],
     "differences": {
-      "july": 10162,
-      "librm_lines": 11427,
+      "librm_lines": 9559,
       "rmc": 10829
     }
   },
@@ -195,8 +187,7 @@
       933
     ],
     "differences": {
-      "july": 8883,
-      "librm_lines": 10797,
+      "librm_lines": 8867,
       "rmc": 13142
     }
   },
@@ -216,8 +207,7 @@
       1019
     ],
     "differences": {
-      "july": 2610,
-      "librm_lines": 3954,
+      "librm_lines": 2389,
       "rmc": 5010
     }
   },
@@ -237,8 +227,7 @@
       925
     ],
     "differences": {
-      "july": 1636,
-      "librm_lines": 938,
+      "librm_lines": 575,
       "rmc": 1391
     }
   },
@@ -258,8 +247,7 @@
       923
     ],
     "differences": {
-      "july": 10101,
-      "librm_lines": 12288,
+      "librm_lines": 9889,
       "rmc": 12818
     }
   },
@@ -279,8 +267,7 @@
       1014
     ],
     "differences": {
-      "july": 7111,
-      "librm_lines": 8802,
+      "librm_lines": 7353,
       "rmc": 9774
     }
   },
@@ -300,8 +287,7 @@
       996
     ],
     "differences": {
-      "july": 20603,
-      "librm_lines": 24718,
+      "librm_lines": 19471,
       "rmc": 26563
     },
     "homeCrop": [

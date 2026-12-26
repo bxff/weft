@@ -4,8 +4,11 @@
     import type { PageData } from './$types'
 
     let { data }: { data: PageData } = $props()
+    let choice = $state('')
 </script>
 
 <Article {data}>
-    <InkComparison />
+    {#snippet children(index)}
+        <InkComparison {index} bind:choice />
+    {/snippet}
 </Article>

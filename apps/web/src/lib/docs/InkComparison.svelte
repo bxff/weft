@@ -3,7 +3,8 @@
     import { tick } from 'svelte'
     import { renderers, groups, labels, pageFor, cropFor } from '../../../bench/ink-parity/samples'
 
-    let choice = $state('')
+    let { index, choice = $bindable('') }: { index: number; choice?: string } = $props()
+    const group = $derived(groups[index])
     let compare = $state('weft')
     let all = $state(false)
     let trigger: HTMLButtonElement
@@ -101,10 +102,10 @@
     }
 </script>
 
-<svelte:window onkeydown={e => { if (choice && e.key === 'Escape') close() }} />
+<svelte:window onkeydown={e => { if (group.rows.includes(choice) && e.key === 'Escape') close() }} />
 
 <div class="matrix">
-    <table aria-label="Ink comparison by sample and renderer">
+    <table aria-label={group.title}>
         <caption>Compared <time datetime="2026-12-27">27 Dec 2026</time> at 1× zoom</caption>
         <thead>
             <tr>
@@ -114,42 +115,39 @@
                 {/each}
             </tr>
         </thead>
-        {#each groups as group}
-            <tbody>
-                <tr><th class="group" scope="rowgroup" colspan="6">{group.title}</th></tr>
-                {#each group.rows as id}
-                    {@const page = pageFor(id)}
-                    {@const [left, top, right, bottom] = cropFor(id)}
-                    <tr class:active={choice === id}>
-                        <th scope="row">
-                            {labels[id] ?? id}
-                            {#if id === 'taps'}<small>First two taps held still.</small>{/if}
-                        </th>
-                        {#each renderers as [key, name]}
-                            <td>
-                                <button class="thumb" class:selected={choice === id && (all || key === compare || key === 'paper-pro')}
-                                    type="button" aria-expanded={choice === id} aria-label="Enlarge {group.title}, {labels[id] ?? id}, {name}"
-                                    onclick={event => openSample(id, key, event.currentTarget)}>
-                                    <svg viewBox="0 0 {right - left} {bottom - top}" aria-hidden="true">
-                                        <svg width={right - left} height={bottom - top} overflow="hidden">
-                                            <image x={-left} y={-top} href="/ink/pages/{page.sample}-{key}.png"
-                                                width={page.bounds[2] - page.bounds[0]} height={page.bounds[3] - page.bounds[1]} />
-                                        </svg>
+        <tbody>
+            {#each group.rows as id}
+                {@const page = pageFor(id)}
+                {@const [left, top, right, bottom] = cropFor(id)}
+                <tr class:active={choice === id}>
+                    <th scope="row">
+                        {labels[id] ?? id}
+                        {#if id === 'taps'}<small>First two taps held still.</small>{/if}
+                    </th>
+                    {#each renderers as [key, name]}
+                        <td>
+                            <button class="thumb" class:selected={choice === id && (all || key === compare || key === 'paper-pro')}
+                                type="button" aria-expanded={choice === id} aria-label="Enlarge {group.title}, {labels[id] ?? id}, {name}"
+                                onclick={event => openSample(id, key, event.currentTarget)}>
+                                <svg viewBox="0 0 {right - left} {bottom - top}" aria-hidden="true">
+                                    <svg width={right - left} height={bottom - top} overflow="hidden">
+                                        <image x={-left} y={-top} href="/ink/pages/{page.sample}-{key}.png"
+                                            width={page.bounds[2] - page.bounds[0]} height={page.bounds[3] - page.bounds[1]} />
                                     </svg>
-                                </button>
-                            </td>
-                        {/each}
+                                </svg>
+                            </button>
+                        </td>
+                    {/each}
+                </tr>
+                {#if choice === id}
+                    <tr class="expanded">
+                        <td colspan={renderers.length + 1}>
+                            {@render detail()}
+                        </td>
                     </tr>
-                    {#if choice === id}
-                        <tr class="expanded">
-                            <td colspan="6">
-                                {@render detail()}
-                            </td>
-                        </tr>
-                    {/if}
-                {/each}
-            </tbody>
-        {/each}
+                {/if}
+            {/each}
+        </tbody>
     </table>
 </div>
 
@@ -199,7 +197,6 @@
     .matrix th { padding: 0.65rem 0.2rem; }
     .matrix th:first-child { width: 19%; text-align: left; }
     .matrix small { display: block; margin-top: 0.2rem; font-size: 0.72rem; color: var(--gray-b); }
-    .matrix th.group { padding: 0.5rem; color: var(--gray-b); background: var(--gray-1); }
     .matrix .thumb {
         display: block; width: 100%; background: white; cursor: zoom-in;
         padding: 0.3rem; aspect-ratio: 1.67; color: var(--blue);
@@ -212,11 +209,10 @@
         .matrix tbody, .matrix thead { display: block; }
         .matrix caption { order: 1; }
         .matrix small { display: inline; margin-left: 0.25rem; }
-        .matrix tr { display: grid; grid-template-columns: 1fr 0.8fr 1.1fr 1.25fr 0.85fr; }
-        .matrix tbody tr { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+        .matrix tr { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
         .matrix thead th:first-child { display: none; }
         .matrix th:first-child { grid-column: 1 / -1; width: auto; }
-        .matrix tbody th:not(.group) { border: 0; padding: 0.5rem 0 0; }
+        .matrix tbody th { border: 0; padding: 0.5rem 0 0; }
         .matrix thead th { padding-inline: 0; font-size: clamp(9px, 3cqw, 13px); align-content: center; }
         .matrix .thumb { padding: 0.15rem; aspect-ratio: 1.35; }
 

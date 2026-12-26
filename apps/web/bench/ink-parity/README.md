@@ -17,13 +17,15 @@ Each entry in [cases.json](cases.json) names a page in [inputs](inputs) and a se
 
 [check.ts](check.ts) reads the visible lines of each flat page in order, renders them with the current weft code and compares each pixel against the tablet. A change in any RGB channel counts once. The ink count includes every non-white reference pixel. The check also scores saved outputs against the tablet, compares their mismatch counts to the manifest and verifies that the homepage extracts match their sources. A change to the current render, an unexpected mismatch count or an incorrect homepage extract fails the run.
 
-[samples.ts](samples.ts) supplies the rows and coordinates to both the viewer and the test. [details.json](details.json) records the expected differences for each of the 22 documentation rows and three homepage crops against the tablet. The check renders weft from the input, then scores the July, librm_lines and rmc images at the same coordinates. The home page omits July, but its results are included for those crops too. Detail counts overlap the full pages and never add to the total.
+[samples.ts](samples.ts) supplies the rows and coordinates to both the viewer and the test. [details.json](details.json) records the expected differences for each of the 22 documentation rows and three homepage crops against the tablet. The check renders weft from the input, then scores the librm_lines and rmc images at the same coordinates. Detail counts overlap the full pages and never add to the total.
 
 ## Sources
 
 [Writing Tools Test](https://github.com/ricklupton/rmc/blob/d140843eca0eed59a1211b26560a01cd530bcd65/tests/rm/writing_tools.rm) comes from Rick Lupton’s rmc project. The test page contains the 116 visible strokes after a tablet save. See the [MIT licence](inputs/writing-tools.LICENSE). The other inputs contain controlled test strokes. All 14 files use a fresh author identifier.
 
-The July images come from the archived 14 July weft editor running tldraw 5.1.0 in Chrome. You can rescore the saved outputs. Rebuilding that editor requires the private archive. Some input filenames follow historical SDK aliases. The docs label pen IDs 13, 14 and 15 using the [Paper Pro mapping](../../../../packages/rm-format/src/scene-items.ts).
+Some input filenames follow historical SDK aliases. The docs label pen IDs 13, 14 and 15 using the [Paper Pro mapping](../../../../packages/rm-format/src/scene-items.ts).
+
+The palette intentionally pairs the same colour IDs with multiple tools. It exercises the readers’ behaviour for saved values, including highlighter IDs 10–13 that fall through to red in librm_lines. It is not a list of choices in the tablet UI.
 
 ## Rebuild the other renders
 
@@ -38,7 +40,7 @@ python -m pip install Pillow==13.0.0 CairoSVG==2.9.1 \
 python compare-tools.py
 ```
 
-For [librm_lines](https://github.com/RedTTGMoss/librm_lines/tree/ccdd08bfdaf46b40d481c5ca71357b1a078b874f), build the linked revision as a shared library in Release mode following the upstream CMake instructions. Pass the path to the resulting library, for example on macOS.
+For [librm_lines](https://github.com/RedTTGMoss/librm_lines/tree/ccdd08bfdaf46b40d481c5ca71357b1a078b874f), build the linked revision as a shared library in Release mode following the upstream CMake instructions. The native frame call uses the [interactive viewer’s default](https://github.com/RedTTGMoss/librm_lines/blob/ccdd08bfdaf46b40d481c5ca71357b1a078b874f/tests/interactive_test.py#L386) of no antialiasing. We tested both settings on all 14 pages. This setting was closer to the Paper Pro on every page. Pass the path to the resulting library, for example on macOS.
 
 ```sh
 python compare-tools.py --library /path/to/librm_lines.dylib

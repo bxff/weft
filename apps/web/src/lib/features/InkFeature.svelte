@@ -46,7 +46,7 @@
             The other 932 checks test how the page is positioned as you pan and zoom.
         </p>
         <p>
-            The palette shows the same four colours drawn with the shader and highlighter.
+            The first stroke uses a mechanical pencil. The palette tests four colour values saved in a .rm file with both the shader and highlighter.
             You can also <a class="wf-link" href="https://www.youtube.com/watch?v=Td7UtBN4N20">watch the pencil test</a>
             to see the grain in a handwritten line.
         </p>

@@ -55,7 +55,8 @@ def native_render(source, lib):
         frame = bind("getFrame", [handle, c.POINTER(c.c_uint32), c.c_size_t] +
                      [c.c_int] * 6 + [c.c_bool], None)
         pixels = (c.c_uint32 * (SIZE[0] * SIZE[1]))()
-        frame(renderer, pixels, c.sizeof(pixels), x, y, *SIZE, *SIZE, True)
+        # Match get_frame(..., antialias=False) in the upstream interactive viewer.
+        frame(renderer, pixels, c.sizeof(pixels), x, y, *SIZE, *SIZE, False)
         layer = Image.frombytes("RGBA", SIZE, bytes(pixels))
         return Image.alpha_composite(Image.new("RGBA", SIZE, "white"), layer).convert("RGB")
     finally:
