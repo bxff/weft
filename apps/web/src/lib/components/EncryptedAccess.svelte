@@ -217,6 +217,7 @@
     // Hide just this card while the directory write is pending. Keep the
     // verified maps intact so a rejected move reveals the latest listing.
     let trashing = $state.raw<Item>()
+    let filing = $state('')
     const visible = $derived([...(inTrash ? trash : entries).values()].filter(item =>
         here(item) === folder && item.document !== trashing?.document))
     const folders = $derived(visible.filter(item => item.kind === 'folder').sort(byName))
@@ -1251,24 +1252,24 @@
     }
 
     async function move(items: Item[], parent: string) {
+        if (busy || !access.current()) return
         if (!connected) {
             error = 'Reconnect to move these items.'
             return
         }
-        const moved = await directory(async lib => {
-            status = ''
-            // The atomic move already pulls the directory and reconciles
-            // a newer winning move before returning.
-            await lib.moveItems(items, items[0]!.metadata.parent, parent)
-        }, code => code === 413
+        const destination = () => parent ? entries.get(parent)?.metadata.visibleName ?? 'the destination' : 'Library'
+        const countLabel = (n: number) => n + (n === 1 ? ' item' : ' items')
+        status = ''
+        filing = `Moving ${countLabel(items.length)} to ${destination()}…`
+        const moved = await directory(lib => lib.moveItems(items, items[0]!.metadata.parent, parent), code => code === 413
             ? items.filter(item => item.kind !== 'folder').length > 127 ? 'Move up to 127 files at a time.'
                 : 'That selection is too large to move at once. Select fewer items.'
             : code === 409 ? 'The selection changed. Close this dialog and select the items again.'
-            : 'Couldn’t confirm the move. Check the folder before trying again.')
+            : 'Couldn’t confirm the move. Check the folder before trying again.').finally(() => { filing = '' })
         if (moved) {
             const count = items.filter(item => entries.get(item.document)?.metadata.parent === parent).length
-            const name = parent ? entries.get(parent)?.metadata.visibleName ?? 'the destination' : 'Library'
-            if (count === items.length) status = `Moved ${count} ${count === 1 ? 'item' : 'items'} to ${name}.`
+            const name = destination()
+            if (count === items.length) status = `Moved ${countLabel(count)} to ${name}.`
             else error = `Only ${count} of ${items.length} items are in ${name}. Check the Library before retrying.`
         }
         return moved
@@ -1698,6 +1699,8 @@
 
 {#if trashing}
     <p class="open-status text-sm" role="status">Moving “{trashing.metadata.visibleName}” to Trash…</p>
+{:else if filing && !editing && !grid?.inDialog()}
+    <p class="open-status text-sm" role="status">{filing}</p>
 {:else if opening}
     <p class="open-status z-[1000]! text-sm" role="status">Opening {opening.name}…
         <button class="wf-link ml-2" onclick={() => opening?.stop.abort(cancelledOpen)}>Cancel</button>
@@ -2095,6 +2098,7 @@
                 {:else if visible.length}
                     {#key folder}
                         <LibraryGrid bind:this={grid} {library} opening={!!opening} revision={searchRevision} online={!access.localOnly && connected} {folders} {notebooks} docs={cards} {busy} {fileTarget}
+                            filing={!!filing || editing?.kind === 'move'}
                             readOnly={inTrash || access.localOnly || !connected || !!imports.length} {caption} {syncLabel} menu={inTrash ? restoreAction : actions} {visit}
                             {move} bind:error />
                     {/key}

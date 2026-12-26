@@ -18,12 +18,13 @@
 
     export function moveTargets(library: Card[], ids: readonly string[]) {
         const byId = new Map(library.map(doc => [doc.id, doc]))
+        const blocked = new Set(ids)
         return (parent: string) => {
-            const blocked = new Set(ids)
+            const visited = new Set<string>()
             let at = parent
             while (at) {
-                if (blocked.has(at)) return false
-                blocked.add(at)
+                if (blocked.has(at) || visited.has(at)) return false
+                visited.add(at)
                 const folder = byId.get(at)
                 if (folder?.type !== 'folder') return false
                 at = folder.parent

@@ -17,7 +17,7 @@ type Attempt = { scope: string; cancel(): void; after?: () => void }
 const rejected = new WeakMap<Library, Map<string, string>>()
 
 export function previews(library: () => Library, online: () => boolean, revision: () => number,
-    opening: () => boolean, remaining: () => { document: string; listingRevision: string }[]) {
+    opening: () => boolean, remaining: () => { document: string; listingRevision: string }[], moving: () => boolean) {
     // A missing member in a reactive Set subscribes to every insertion.
     // Scrolling one card into view should only wake that card.
     const nearby = new Map<Element, (near: boolean) => void>()
@@ -58,8 +58,9 @@ export function previews(library: () => Library, online: () => boolean, revision
     function spare(): boolean {
         return fetching + Number(sending) + Number(!!background) + inspecting < 4
     }
+    let suspended = false
     function pump() {
-        if (stop.signal.aborted || document.hidden) return
+        if (suspended || stop.signal.aborted || document.hidden) return
         // Cheap encrypted cache hits need neither a PDF worker nor a
         // notebook read. Keep looking past cold books for warm images.
         while (warming < 4) {
@@ -116,18 +117,19 @@ export function previews(library: () => Library, online: () => boolean, revision
 
     // A request for several cards belongs to all of them. One disappearing
     // card must not cancel its neighbours, but the last one releases the fetch.
+    const lookups = new Set<AbortController>()
     function checks(idle: boolean) {
         const pending = new Set<Probe>()
         let batch: ReturnType<typeof setTimeout> | undefined
         let checking = false
         function schedule() {
-            if (!pending.size || batch || checking || stop.signal.aborted || document.hidden) return
+            if (suspended || !pending.size || batch || checking || stop.signal.aborted || document.hidden) return
             if (idle && (!quiet || !spare())) return
             batch = setTimeout(check, 60)
         }
         async function check() {
             batch = undefined
-            if (idle && (!quiet || !spare()) || document.hidden || !pending.size) return
+            if (suspended || idle && (!quiet || !spare()) || document.hidden || !pending.size) return
             const open = library()
             const cards = [...pending].slice(0, 256)
             const request = new AbortController()
@@ -149,6 +151,7 @@ export function previews(library: () => Library, online: () => boolean, revision
                 return true
             }
             checking = true
+            lookups.add(request)
             if (idle) inspecting++
             let failed = false
             try {
@@ -177,12 +180,14 @@ export function previews(library: () => Library, online: () => boolean, revision
                     sizes = await open.syncedSizes(signal, new Set(needed.map(card => card.doc)), useCover)
             } catch { failed = true }
             finally {
+                lookups.delete(request)
                 checking = false
                 if (idle) inspecting--
                 for (const card of cards) {
                     card.signal.removeEventListener('abort', leave)
                     if (card.signal.aborted || dispatched.has(card)) continue
                     if (open !== library()) { card.done(); continue }
+                    if (request.signal.aborted) { pending.add(card); continue }
                     if (failed || signal.aborted) { card.retry(); continue }
                     const size = sizes?.get(card.doc)
                     if (size === undefined) { card.done(); continue }
@@ -213,6 +218,13 @@ export function previews(library: () => Library, online: () => boolean, revision
         }
     }
     const nearbyChecks = inventories(false), distantChecks = inventories(true)
+    // Keep in-flight paints and their URLs. Cancel lightweight lookups
+    // during a move and requeue the still-visible cards without a new render.
+    $effect(() => {
+        suspended = moving()
+        if (suspended) for (const request of lookups) request.abort()
+        else untrack(() => { nearbyChecks.schedule(); pump() })
+    })
     const network = (navigator as Navigator & {
         connection?: EventTarget & { saveData?: boolean; effectiveType?: string }
     }).connection

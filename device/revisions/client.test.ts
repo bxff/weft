@@ -616,6 +616,105 @@ test('an offline edit, concurrent replacement, aborted tab and closed library fe
     } finally { library.close(); await relay.stop() }
 })
 
+test('a warm move uses one directory preflight, one conditional commit and one confirmed inventory', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const token = (await relay.store.mintApiKey('u', 'test')).key, auth = async () => token
+    const library = await Library.create(url, auth, new MemoryStorage())
+    try {
+        const target = await library.createItem('folder', 'Archive')
+        const folder = await library.createItem('folder', 'Parcel')
+        const one = await library.createItem('notebook', 'One')
+        const two = await library.createItem('notebook', 'Two')
+        for (const ids of [[one], [folder], [two], [one, two, folder]]) {
+            const batch = ids.length > 1
+            const selected = library.list().filter(item => ids.includes(item.document))
+            const paths: string[] = []
+            const watch = interceptFetch(path => {
+                if (/\/(inventory|commit|read|append)$/.test(path)) paths.push(path)
+                return undefined
+            })
+            try { await library.moveItems(selected, batch ? target : '', batch ? '' : target) }
+            finally { watch.mockRestore() }
+            expect(paths.map(path => path.split('/').pop())).toEqual(['inventory', 'commit', 'inventory'])
+            expect(paths[2]).toBe(paths[0])
+            const peer = await Library.recover(library.keyFile, url, auth, new MemoryStorage())
+            try {
+                expect(library.directoryRevision).toBe(peer.directoryRevision)
+                for (const id of ids) {
+                    expect(peer.list().find(item => item.document === id)!.metadata.parent).toBe(batch ? '' : target)
+                }
+            } finally { peer.close() }
+        }
+    } finally { library.close(); await relay.stop() }
+})
+
+test('a missing receipt cannot install a proposed move, even with a successful HTTP response', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const token = (await relay.store.mintApiKey('u', 'test')).key, auth = async () => token
+    const library = await Library.create(url, auth, new MemoryStorage())
+    try {
+        const target = await library.createItem('folder', 'Archive')
+        const doc = await library.createItem('notebook', 'Draft')
+        const item = library.list().find(row => row.document === doc)!
+        const before = library.directoryRevision
+        const intercept = interceptFetch(path => path.endsWith('/commit') ? Response.json({ ok: true }) : undefined)
+        try {
+            await expect(library.moveItems([item], '', target)).rejects.toThrow('Unconfirmed library update')
+        } finally { intercept.mockRestore() }
+        await library.refresh()
+        expect(library.directoryRevision).toBe(before)
+        expect(library.list().find(row => row.document === doc)).toEqual(item)
+        const { book, tip } = await library.open(doc, 'local')
+        try {
+            expect((await book.pending()).length).toBe(0)
+            expect(JSON.parse(new TextDecoder().decode(await book.read(tip, 'metadata'))).parent).toBe('')
+        } finally { book.close() }
+        await library.moveItems([item], '', target)
+        expect(library.list().find(row => row.document === doc)?.metadata.parent).toBe(target)
+    } finally { library.close(); await relay.stop() }
+})
+
+test('a move with unsent ink opens the child once and syncs it before the atomic listing change', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const token = (await relay.store.mintApiKey('u', 'test')).key, auth = async () => token
+    const library = await Library.create(url, auth, new MemoryStorage())
+    try {
+        const target = await library.createItem('folder', 'Archive')
+        const doc = await library.createItem('notebook', 'Draft')
+        const item = library.list().find(row => row.document === doc)!
+        const { book, tip } = await library.open(doc)
+        const [page] = await book.pages(tip)
+        try {
+            await book.saveText(tip, page!, 'Local edit')
+            expect(await book.pending()).toHaveLength(1)
+        } finally { book.close() }
+        const writes: string[] = []
+        const opens = spyOn(library, 'open')
+        const watch = interceptFetch(path => {
+            if (/\/(commit|append)$/.test(path)) writes.push(path.split('/').pop()!)
+            return undefined
+        })
+        try {
+            await library.moveItems([item], '', target)
+            expect(opens.mock.calls.map(([id]) => id)).toEqual([doc])
+        } finally { watch.mockRestore(); opens.mockRestore() }
+        expect(writes).toEqual(['append', 'commit'])
+        const peer = await Library.recover(library.keyFile, url, auth, new MemoryStorage())
+        try {
+            expect(peer.list().find(row => row.document === doc)?.metadata.parent).toBe(target)
+            const opened = await peer.open(doc)
+            try { expect(await opened.book.text(opened.tip, page!)).toBe('Local edit') }
+            finally { opened.book.close() }
+        } finally { peer.close() }
+    } finally { library.close(); await relay.stop() }
+})
+
 test('moving a stale card cannot upload offline ink after a second browser pauses the book', async () => {
     await using db = await testDatabase()
     const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
@@ -766,7 +865,21 @@ test('a move keeps only the pixels from the exact signed child and keeps that li
                 expect(await book.syncEditor()).toEqual([])
             } finally { book.close() }
         } finally { other.close() }
-        await library.moveItems([item()], folder, '')
+        let proposals = 0
+        const watch = interceptFetch(path => {
+            if (path.endsWith('/commit')) proposals++
+            return undefined
+        })
+        try { await library.moveItems([item()], folder, '') }
+        finally { watch.mockRestore() }
+        // The first conditional proposal carried the old child tag. Only
+        // the second, based on the peer's new text, may change the listing.
+        expect(proposals).toBe(2)
+        const reopened = await library.open(doc, 'local')
+        try {
+            const { book, tip } = reopened
+            expect(await book.text(tip, (await book.pages(tip))[0]!)).toBe('New text')
+        } finally { reopened.book.close() }
         expect((await load()).cached).toBeUndefined()
         const visible = await (await load()).draw('local', async ({ doc }) => {
             expect(doc.rootTextBlock?.text).toBeDefined()

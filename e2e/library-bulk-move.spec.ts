@@ -293,6 +293,49 @@ async function pair(page: Page) {
     return code
 }
 
+test('a drop reports progress and a failed commit preserves cards and in-flight covers', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Archive', 'folder')
+    await createItem(page, 'Field notebook')
+    const cover = await page.evaluateHandle(() => {
+        const encode = HTMLCanvasElement.prototype.toBlob
+        let calls = 0, release: () => void
+        HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+            if (this.width === 384 && this.height === 512 && ++calls === 1) {
+                release = () => encode.call(this, callback, ...args)
+                return
+            }
+            return encode.call(this, callback, ...args)
+        }
+        return { count: () => calls, finish: () => release() }
+    })
+    await page.getByLabel('Import files').setInputFiles({ name: 'Unrelated.pdf', mimeType: 'application/pdf', buffer: onePagePdf() })
+    await expect.poll(() => cover.evaluate(state => state.count())).toBe(1)
+    const card = button(page, 'Field notebook')
+    const original = await card.locator('img').elementHandle()
+    const writes = trackWrites(page)
+    const held = Promise.withResolvers<Route>()
+    await page.route(commit, route => held.resolve(route), { times: 1 })
+    await card.dragTo(button(page, 'Archive'))
+    const request = await held.promise
+    try {
+        await expect(page.getByRole('status').filter({ hasText: /Moving .* to Archive/ })).toBeVisible()
+        await expect(page.getByText('Moved 1 item to Archive.')).toHaveCount(0)
+        expect(await original.evaluate(node => node.isConnected)).toBe(true)
+    } finally { await request.fulfill({ status: 404 }) }
+    await expect(page.getByRole('alert')).toContainText('confirm the move')
+    await expect(page.getByText(/Moving .* to Archive/)).toHaveCount(0)
+    await expect(card).toBeVisible()
+    expect(await original.evaluate(node => node.isConnected)).toBe(true)
+    await cover.evaluate(state => state.finish())
+    const image = button(page, 'Unrelated').locator('img')
+    await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(384)
+    expect(await cover.evaluate(state => state.count())).toBe(1)
+    await cover.dispose()
+    await original.dispose()
+    expect(writes).toEqual(['/api/encrypted/v3/commit'])
+})
+
 test('failed encrypted batch cannot fall back to separate writes', async ({ page, browser }) => {
     const code = await pair(page)
     const writes = trackWrites(page)

@@ -263,6 +263,7 @@ export class Stream {
     // only its position so a retry can fetch it again, without pinning a PDF.
     private readonly unsaved = new Map<string, Pick<Save,'writer'|'seq'>>()
     private verifiedEpoch: Uint8Array | null | undefined
+    private listingBase?: { tag: string; epoch: Uint8Array }
     private loading?: Promise<void>
     private generation_: number | undefined
     readonly relay: string
@@ -710,7 +711,20 @@ export class Stream {
         } finally { verify.free() }
     }
 
-    private async fetchPages(view: Inventory, signal?: AbortSignal, repair?: Uint8Array) {
+    // The commit reply alone cannot prove what the relay retained. Reuse a
+    // submitted directory save only when applying it to a scratch log exactly
+    // reproduces the subsequent inventory. Otherwise fetch the normal suffix.
+    private matchesCommit(view: Inventory, save: Save) {
+        if (save.objects.length || save.generation !== view.generation || this.disagreement ||
+            this.unsaved.size || !includes(view.have, save) || this.log.held()) return false
+        const trial = this.log.copy()
+        try {
+            return withBlobs(new Map(), b => trial.receive(string(save), b)) && !trial.held() &&
+                trial.tag() === view.tag && trial.fingerprint(string(view.have)) === view.tag
+        } finally { trial.free() }
+    }
+
+    private async fetchPages(view: Inventory, signal?: AbortSignal, repair?: Uint8Array, submitted?: Save) {
         for (;;) {
             let durable = this.have
             for (const { writer, seq } of this.unsaved.values()) {
@@ -718,7 +732,10 @@ export class Stream {
             }
             const want = page(missing(view.have, durable))
             if (!want.length) break
-            const { saves } = await json<{ saves: Save[] }>(await this.request(this.path + 'read', post({ want }, signal)), this.connection.replayProgress?.transferred)
+            const saves = submitted && includes(want, submitted) && this.matchesCommit(view, submitted)
+                ? [submitted]
+                : (await json<{ saves: Save[] }>(await this.request(this.path + 'read', post({ want }, signal)), this.connection.replayProgress?.transferred)).saves
+            submitted = undefined
             if (!saves.length || saves.length > 500) throw Error('Incomplete save batch')
             const seen = new Set<string>()
             const progress = this.connection.replayProgress
@@ -760,7 +777,7 @@ export class Stream {
         this.last = view
     }
 
-    private async refresh(signal?: AbortSignal) {
+    private async refresh(signal?: AbortSignal, submitted?: Save) {
         const view = await this.inventory(signal)
         if (this.needsRefill) {
             const [held, repaired] = await this.store.getPair(this.cache.holdKey, this.cache.repairKey)
@@ -790,7 +807,7 @@ export class Stream {
         // The advertised checkpoint may have rotated out. A grid card
         // must never replay the whole book as a substitute.
         if (!this.log.count() && this.connection.budget?.checkpointOnly) throw Error('Preview checkpoint unavailable')
-        await this.fetchPages(view, signal)
+        await this.fetchPages(view, signal, undefined, submitted)
         if (this.log.held()) throw Error('Waiting for missing saves')
         return view
     }
@@ -801,10 +818,10 @@ export class Stream {
         return task
     }
 
-    async pull(signal?: AbortSignal) {
+    async pull(signal?: AbortSignal, submitted?: Save) {
         return this.guard(async () => {
             await this.local()
-            return this.confirmLocal(await this.refresh(signal), signal)
+            return this.confirmLocal(await this.refresh(signal, submitted), signal)
         })
     }
 
@@ -967,12 +984,27 @@ export class Stream {
         finally { input.free() }
     }
 
+    // A local child may propose a conditional move, never attest a remote
+    // head. Check retained receipts (including ones whose bodies were
+    // evicted) and leave any unsent edits to the normal online path.
+    async prepareLocalListing() {
+        const epoch = this.epoch
+        if (!this.connection.localOnly || this.last || !epoch || this.disagreement || this.unsaved.size ||
+            this.log.held() || this.log.needs_originals() || (await this.cache.pending()).length) return false
+        for (const r of await this.cache.receipts()) {
+            if (!this.log.receipt(r.writer, BigInt(r.seq), r.commitment, r.signature)) return false
+        }
+        if (!sameBytes(epoch, await this.store.get(this.epochKey))) return false
+        this.listingBase = { epoch, tag: this.log.tag() }
+        return true
+    }
+
     // Only used on the temporary child opened for a directory edit. Verify
     // the listing in memory, then close the book. The directory transaction
     // must succeed before the caller can install this save in IndexedDB.
     async checkListing(proposal: Sealed, before: string) {
-        const epoch = this.verifiedEpoch
-        if (!epoch || this.disagreement || this.unsaved.size || this.last?.tag !== before ||
+        const epoch = this.last ? this.verifiedEpoch : this.listingBase?.epoch
+        if (!epoch || this.disagreement || this.unsaved.size || (this.last ?? this.listingBase)?.tag !== before ||
             this.log.tag() !== before || this.log.held()) return
         await this.accept(proposal.save, proposal.objects)
         if (this.log.held() || !this.log.receipt(proposal.save.writer, BigInt(proposal.save.seq),

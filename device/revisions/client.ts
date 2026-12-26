@@ -1017,7 +1017,11 @@ export class Library {
     }
 
     async refresh(signal?: AbortSignal) {
-        const changed = await this.#pullDirectory(signal)
+        return this.#refreshListing(signal)
+    }
+
+    async #refreshListing(signal?: AbortSignal, pulled?: Notebook) {
+        const changed = await this.#pullDirectory(signal, pulled)
         const availability = await this.#checkWindow(undefined, signal)
         signal?.throwIfAborted()
         // A failed window read must not consume the directory change, even
@@ -1027,9 +1031,9 @@ export class Library {
         return availability || changed || dirty
     }
 
-    async #pullDirectory(signal?: AbortSignal) {
+    async #pullDirectory(signal?: AbortSignal, pulled?: Notebook) {
         const { root, tip, key } = this.#current
-        await root.pull(true, signal)
+        if (pulled !== root) await root.pull(true, signal)
         if (root.directoryHead(tip) === tip) return false
         const snapshot = await Library.#read(root, key.library, tip, this.#current.proof)
         signal?.throwIfAborted()
@@ -1801,6 +1805,20 @@ export class Library {
         return this.#update(selected, { parent }, source, reviewed)
     }
 
+    async #listingBook(document: string, warm: boolean) {
+        // The relay checks the exact child tag in the same transaction as
+        // the directory. A recent remote edit rejects the whole proposal;
+        // the retry opens the latest book, including any external ink.
+        if (warm) {
+            const local = await this.open(document, 'local').catch(() => undefined)
+            if (local) {
+                if (await local.book.main.prepareLocalListing().catch(() => false)) return local
+                local.book.close()
+            }
+        }
+        return this.open(document)
+    }
+
     async #update(selected: Map<string, string>, request: ListingPatch, source?: string, reviewed?: string) {
         const base = this.#current.tip
         const target = request.parent && this.list(true).find(item => item.document === request.parent && item.kind === 'folder')
@@ -1838,6 +1856,12 @@ export class Library {
             // One of the relay's 128 rows is the directory. Never split a move.
             if (books > 127) throw Object.assign(Error('Move up to 127 notebooks at once'), { status: 413 })
             const session = this.#current
+            // Read only outbox keys, once for the batch. Known pending books
+            // need an online open anyway. Check again inside each book since
+            // another tab can queue ink after this hint.
+            const queued = books && !attempt && source !== undefined && reviewed === undefined
+                ? await LocalLog.pendingStreams(session.store).then(ids => new Set(ids)).catch(() => undefined)
+                : undefined
             const rows: Upload[] = [], receipts: ListingReceipt[] = []
             const next = entries.slice()
             const active = () => this.#session === session && !this.#children.signal.aborted && !session.signal?.aborted
@@ -1846,7 +1870,7 @@ export class Library {
                 // Take the old slot before opening a cold child changes its
                 // local epoch. Only the exact signed pre-move tag may reuse it.
                 const prior = entry.book ? await bookCover(session, entry, active).catch(() => undefined) : undefined
-                const child = entry.book && await this.open(entry.document)
+                const child = entry.book && await this.#listingBook(entry.document, !!queued && !queued.has(entry.book.library))
                 try {
                     // The atomic listing write compares the notebook and
                     // directory against the relay. Publish any pending ink
@@ -2249,7 +2273,10 @@ export class Library {
             return root.commitDirectory(tip, bytes, listing.bytes, initial, undefined, signal)
         })
         if (root.directoryHead(id) !== id || this.#current.tip !== tip) {
-            await this.refresh(signal)
+            // commitDirectory already pulled and verified the actual head.
+            // Field canonicalization can change its bytes without a race.
+            // Decode that exact result, unless our local snapshot changed too.
+            await this.#refreshListing(signal, this.#current.tip === tip ? root : undefined)
             return
         }
         Object.assign(this.#current, { tip: id, ...listing })
@@ -2862,7 +2889,7 @@ export class Notebook {
             const result=await json<{ok:true}>(await this.main.request('/api/encrypted/v3/commit',post({items},signal)))
             if(result.ok!==true) throw Error('Missing commit receipt')
         }
-        await this.main.pull(signal)
+        await this.main.pull(signal, parent === 'new' ? undefined : save)
         if(!this.main.confirmed(save.commitment)) throw Error('Unconfirmed library update')
         const tip=this.main.version()
         if(!sameBytes((await this.main.read(tip,'directory'))??null,after))
