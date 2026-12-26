@@ -3,7 +3,7 @@ use super::*;
 impl Log {
     // A sparse native delta cannot follow a held file. Match the exact
     // signed file the editor observed, never a later incoming tip.
-    fn held_source(&self, key: &str, observed: &[Have], before: &[u8]) -> Option<HeldInk> {
+    fn held_source(&self, key: &str, observed: &[Have], before: &[u8]) -> Option<(HeldInk, bool)> {
         let path = self.paths.get(key)?;
         let have = Some(observed);
         if !path.values().rev().any(|v| {
@@ -69,7 +69,7 @@ impl Log {
             _ => return None,
         };
         match self.view(key, have).ok()? {
-            delta::Cached::Opaque(f) if f.digest() == digest => Some(held),
+            delta::Cached::Opaque(f) if f.digest() == digest => Some((held, false)),
             // A witnessed occupied layer is displayable but still needs
             // exact replacement semantics for every subsequent edit.
             delta::Cached::Original(raw, _)
@@ -77,7 +77,7 @@ impl Log {
                     || matches!(held, HeldInk::Retained))
                     && raw == before =>
             {
-                Some(held)
+                Some((held, matches!(held, HeldInk::Retained)))
             }
             _ => None,
         }
@@ -104,7 +104,19 @@ impl Log {
             else {
                 continue;
             };
-            if let Some(held) = self.held_source(key, observed, before) {
+            let mut retired = None;
+            if let Some((held, original)) = self.held_source(key, observed, before) {
+                if original {
+                    retired = ink::retired_edit(before, after);
+                    if let Some(full) = retired.as_mut().and_then(|edit| edit.conversion.take()) {
+                        // The signed replacement contains the exact new tablet file;
+                        // only its separately proven predecessor had retired rows.
+                        batch.captured_ink.insert(
+                            key.clone(),
+                            Change::Converted(Sha256::digest(before).into(), full),
+                        );
+                    }
+                }
                 batch.held_ink.insert(key.clone(), held);
             }
             let overlay = format!("{page}/overlay");
@@ -125,17 +137,27 @@ impl Log {
             else {
                 continue;
             };
-            let Some(old) = ink::native_changes(None, before) else {
-                continue;
-            };
-            let Some(edit) = ink::native_changes(Some(before), after) else {
-                continue;
-            };
-            if edit.is_empty() {
-                continue;
-            }
-            let Some(merged) = ink::apply_borrowed(None, &[&old, &edit]) else {
-                continue;
+            let ordinary;
+            let (before, merged) = if let Some(checked) = &retired {
+                (checked.before.as_slice(), &checked.next)
+            } else {
+                let Some(old) = ink::native_changes(None, before) else {
+                    continue;
+                };
+                let Some(edit) = ink::native_changes(Some(before), after) else {
+                    continue;
+                };
+                if edit.is_empty() {
+                    continue;
+                }
+                let Some(merged) = ink::apply_borrowed(None, &[&old, &edit]) else {
+                    continue;
+                };
+                if !batch.held_ink.contains_key(key) {
+                    batch.captured_ink.insert(key.clone(), Change::Native(edit));
+                }
+                ordinary = merged;
+                (before.as_slice(), &ordinary)
             };
             if let Some(adjusted) =
                 crate::overlay::reconcile_edit(before, merged.page(), &current, edited)
@@ -145,11 +167,6 @@ impl Log {
                 }
             } else if edited.is_some() {
                 return Err(INVALID);
-            }
-            // This is exactly the ordinary /ink change that capture would
-            // compute again. Held bytes require a different representation.
-            if !batch.held_ink.contains_key(key) {
-                batch.captured_ink.insert(key.clone(), Change::Native(edit));
             }
         }
         for key in batch.captured_ink.keys() {

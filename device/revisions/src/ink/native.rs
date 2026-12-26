@@ -12,7 +12,9 @@ pub(super) mod images;
 #[cfg(test)]
 mod observation;
 mod retained;
-pub(crate) use retained::{retained_join, retained_page, retained_replay};
+pub(crate) use retained::{
+    follow_retired, retained_join, retained_page, retained_replay, retired_edit, retired_erasures,
+};
 mod scene;
 #[cfg(unix)]
 pub(crate) use scene::{appended_to, extended_parent};

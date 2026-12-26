@@ -9,7 +9,7 @@ import { validPlacement } from '../../packages/sync-engine/src/image-publication
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
 import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
-import init, { EditSet, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, valid_asset_filename, valid_image } from '../target/revisions/weft_revisions.js'
+import init, { EditSet, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, valid_asset_filename, valid_image, import_retired_erases } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 import { Stream, PreviewBudget, type PreviewAllowance, type ReplayProgress, origin, json, post, randomKey, RelayUnavailable, TabletRequired, withBlobs } from './stream'
 import type { Allocation, Save, Sealed } from './browser'
@@ -275,6 +275,14 @@ export function createTabletEnrollment(trustedRelay: string, document: string, t
 
 function samePaper(a?: PageSource, b?: PageSource) {
     return a?.docType === b?.docType && a?.fileIndex === b?.fileIndex && a?.pdfId === b?.pdfId && a?.epubId === b?.epubId
+}
+
+// The tablet drops a specific chain of out-of-range erasures on save.
+// A retained pen page cannot carry text or photos. Start those edits
+// from the same verified projection, keeping the signed parent intact.
+function extendedPage(doc: RmDocument, bytes: Uint8Array) {
+    if (!doc.blocks.some(b => b.type === 'raw' && b.blockType === 5)) return bytes
+    return import_retired_erases(bytes) ?? bytes
 }
 
 function parseOverlay(data?: Uint8Array): OverlayDocument {
@@ -3011,8 +3019,9 @@ export class Notebook {
         if(pageText(current.doc)===text)return {revision:live,text}
         const before=current.doc.serialize()
         if(current.before && !sameBytes(current.before,before)) throw new PageTextError(422,'Unsupported native page')
+        const draft=extendedPage(current.doc, before)
         const id=await this.edit(()=>this.record(live,a=>{
-            const doc=parseTextPage(before)
+            const doc=parseTextPage(draft)
             doc.reserveThrough(a.native[page]??0)
             editPageText(base.doc,doc,text,a.authorUuid)
             const after=doc.serialize()
@@ -3199,11 +3208,14 @@ export class Notebook {
         const [{key,before,doc:base},prior]=await Promise.all([
             this.nativePage(parent,page,inkOnly),this.read(parent,page+'/overlay')])
         const shapes=page+'/overlay'
-        const originalPage=base.serialize()
-        if(before && !sameBytes(before,originalPage)) throw Error('Unsupported native page')
+        const raw=base.serialize()
+        if(before && !sameBytes(before,raw)) throw Error('Unsupported native page')
+        const originalPage=inkOnly && !photo ? raw : extendedPage(base, raw)
         // The first attempt owns this freshly parsed page. IndexedDB can retry
         // the allocation after another tab writes, so never reuse a mutated draft.
-        let draft: { doc: RmDocument; overlay: OverlayDocument } | undefined = { doc: base, overlay: parseOverlay(prior) }
+        let draft: { doc: RmDocument; overlay: OverlayDocument } | undefined = {
+            doc: raw === originalPage ? base : parseTextPage(originalPage, inkOnly), overlay: parseOverlay(prior)
+        }
         let checked: {
             bytes: Uint8Array
             doc: RmDocument
@@ -3267,7 +3279,7 @@ export class Notebook {
             if(error!==noop) throw error
         }
         if (revision === parent) {
-            return { revision, doc: parseTextPage(originalPage, inkOnly), overlay: parseOverlay(prior) }
+            return { revision, doc: parseTextPage(raw, inkOnly), overlay: parseOverlay(prior) }
         }
         // Replay can renumber native slots and update overlay references.
         // Reuse the round-trip checks only for byte-identical results.
