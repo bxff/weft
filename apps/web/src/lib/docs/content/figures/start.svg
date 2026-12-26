@@ -1,36 +1,44 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="213" viewBox="0 0 480 213"
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="222" viewBox="0 0 480 222"
      role="img" aria-labelledby="start-title" aria-describedby="start-desc"
      font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
      fill="currentColor" stroke-width="1.2">
   <title id="start-title">How a notebook reaches your devices</title>
-  <desc id="start-desc">Your browser and tablet each exchange encrypted saves with the Weft relay. Only with paired sync does the tablet also sync a separate copy with reMarkable Cloud.</desc>
+  <desc id="start-desc">Solid blue arrows show end-to-end encrypted sync between the browser and Paper Pro through the weft relay. If paired sync is enabled, the dashed line shows a separate copy that reMarkable Cloud can read.</desc>
   <defs>
     <path id="start-ink" d="M0 22C8 20 20 -2 17 4S4 34 23 17S22 24 32 20Q41 10 40 19L53 16" fill="none" stroke="currentColor" stroke-width="1.65"/>
-    <path id="start-exchange" d="M0 0H56m-6 -5 6 5-6 5M56 18H0m6 -5-6 5 6 5" fill="none" stroke="var(--blue, #275dcc)"/>
+    <g id="start-exchange" color="var(--blue, #275dcc)">
+      <text x="20.5" y="-12" font-size="15" font-weight="600">E2EE</text>
+      <path d="M0 0H41m-6 -5 6 5-6 5M41 18H0m6 -5-6 5 6 5" fill="none" stroke="currentColor" stroke-width="1.6"/>
+    </g>
   </defs>
   <text x="64" y="22">Browser</text>
-  <text x="240" y="22">Weft relay</text>
-  <text x="414" y="22">Tablet</text>
+  <text x="240" y="22">weft relay</text>
+  <text x="411" y="22">Paper Pro</text>
   <g stroke="currentColor" fill="none">
     <rect x="5" y="48" width="118" height="74"/>
     <path d="M5 63H123M14 56h4m4 0h4m4 0h4"/>
-    <rect x="379" y="38" width="70" height="94"/>
-    <path d="M386 38V132"/>
+    <rect x="369" y="36" width="84" height="112"/>
+    <path d="M377 36V148"/>
   </g>
   <use href="#start-ink" x="37" y="79"/>
-  <use href="#start-ink" x="391" y="71"/>
-  <use href="#start-exchange" x="135" y="76"/>
-  <use href="#start-exchange" x="311" y="76"/>
-  <g stroke="var(--blue, #275dcc)" fill="none">
-    <rect x="203" y="48" width="74" height="74"/>
-    <path d="M231 81V73a9 9 0 0 1 18 0v8M226 81H254V103H226ZM240 89v7"/>
+  <use href="#start-ink" x="388" y="80"/>
+  <use href="#start-exchange" x="134" y="86"/>
+  <use href="#start-exchange" x="310" y="86"/>
+  <g id="start-ciphertext" aria-hidden="true" fill="var(--blue, #275dcc)" font-size="13">
+    <!-- Base64 excerpt from an encrypted save of the Optics demo notebook. -->
+    <text x="241" y="48">AXfmguvVxM4RqN</text>
+    <text x="241" y="67">HEsxpfrlAiMesa</text>
+    <text x="241" y="86">fZGQ0pdg+bS2Bk</text>
+    <text x="241" y="105">Fcfu/vJkA0qktc</text>
+    <text x="241" y="124">SybWIvn1qRUfVU</text>
+    <text x="241" y="143">WSaPhaatF/zptk</text>
   </g>
 
-  <rect x="5" y="163" width="211" height="44" stroke="var(--gray-6, #657285)" fill="none"/>
-  <text x="110.5" y="191">reMarkable Cloud</text>
+  <rect x="20" y="184" width="150" height="28" stroke="var(--gray-6, #657285)" fill="none"/>
+  <text x="95" y="203" font-size="13.5">reMarkable Cloud</text>
   <g stroke="var(--gray-8, #526073)" fill="none">
-    <path d="M223 185H414V139" stroke-dasharray="4 4"/>
-    <path d="M229 180l-6 5 6 5M409 145l5-6 5 6"/>
+    <path d="M178 198H411V156" stroke-dasharray="4 4"/>
+    <path d="M184 193l-6 5 6 5M406 162l5-6 5 6"/>
   </g>
-  <text x="307" y="166" fill="var(--gray-8, #526073)">If paired</text>
+  <text x="294" y="184" font-size="14" fill="var(--gray-8, #526073)">Paired sync (if enabled)</text>
 </svg>
