@@ -1386,7 +1386,7 @@ export class Library {
         // another profile. A downloaded tablet thumbnail has no such proof.
         const offer = async (tag: string, limit: PreviewAllowance, sent: () => void) => {
             const current = candidate
-            if (book.kind === 'notebook' || !slot.local || !current?.input || !current.image ||
+            if (!slot.local || !current?.input || !current.image ||
                 current.tag !== tag || !active() || limit.requests <= 0 || !await canDownload()) return
             const vault = Vault.from_hex(book.library, book.key)
             let data: Uint8Array | undefined
