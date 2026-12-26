@@ -51,6 +51,10 @@ export class PreviewBudget {
         signal.throwIfAborted()
     }
 
+    // Offscreen previews overlap across books. Each book holds one of
+    // the grid's network slots, including while it loads a set of photos.
+    get objectParallelism() { return this.shared ? 1 : 4 }
+
     private exceeded(): never {
         const error = Error('Preview requires opening the notebook')
         this.stop.abort(error)
@@ -189,9 +193,9 @@ function includes(have: Have[], save: Pick<Save, 'writer' | 'seq'>) {
     return have.some(h => h.writer === save.writer && h.ranges.some(([a, b]) => a <= save.seq && b >= save.seq))
 }
 
-async function parallel<T>(values: readonly T[], act: (value: T) => Promise<void>) {
+async function parallel<T>(values: readonly T[], act: (value: T) => Promise<void>, concurrency = 4) {
     let i = 0
-    await Promise.all(Array.from({ length: Math.min(values.length, 4) }, async () => {
+    await Promise.all(Array.from({ length: Math.min(values.length, concurrency) }, async () => {
         while (i < values.length) await act(values[i++]!)
     }))
 }
@@ -388,7 +392,7 @@ export class Stream {
                 else if (cache === true) await source.cache.cache(id, value).catch(() => {})
             }
             map.set(id, value)
-        })
+        }, this.connection.budget?.objectParallelism)
         return map
     }
 
