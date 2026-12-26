@@ -12,7 +12,10 @@ pub(super) mod images;
 #[cfg(test)]
 mod observation;
 mod retained;
-pub(crate) use retained::{retained_join, retained_page, retained_replay};
+pub(crate) use retained::{
+    continued_return, follow_retired, import_retired_erases, retained_join, retained_page,
+    retained_replay, retired_edit, retired_erasures,
+};
 mod scene;
 #[cfg(unix)]
 pub(crate) use scene::{appended_to, extended_parent};
@@ -1130,8 +1133,27 @@ type Projection<'a> = (Pen<'a>, Portable, Option<[u8; 32]>);
 /// Compare native ownership by pen data and parent identity, independent of
 /// author slots. Hidden layers still own their ink, erased links do not.
 pub(crate) fn live_lines(ink: &[u8]) -> Option<HashMap<Portable, Projection<'_>>> {
+    binding_lines(ink, false)
+}
+
+// Only a selected, intact retained observation can prove overlay ownership
+// across retired pen erases. Never use this fallback for movement, archive
+// recovery, or a general identity proof. Raw erasures cannot supply a pen.
+pub(crate) fn binding_lines(
+    ink: &[u8],
+    original: bool,
+) -> Option<HashMap<Portable, Projection<'_>>> {
     let mut table = authors(ink)?;
-    let mut page = Page::view(ink, &Slots::new(&table, &table)?, &table)?;
+    let mut page = Page::view(ink, &Slots::new(&table, &table)?, &table).or_else(|| {
+        require(original)?;
+        let page = retained::read(ink)?;
+        require(
+            page.order
+                .iter()
+                .any(|r| matches!(r, Record::Raw(row) if row[7] == 5)),
+        )?;
+        Some(page)
+    })?;
     scene::projection_ranges(&mut page)?;
     table.insert(0, [0; 16]);
     let portable = |(slot, clock): Key| (uuid(table[&slot]), clock);

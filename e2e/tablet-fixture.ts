@@ -5,6 +5,7 @@ import { OfflineSession } from '../packages/sync-engine/src/offline-session'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { itemRefKey } from '../packages/sync-engine/src/types'
 import { colorPagesPdf } from './pdf-fixture'
+import { saveThroughReader } from './page-resave'
 
 const [action, origin, file, ...offsets] = process.argv.slice(2)
 if (!origin || !file || !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw Error('Expected a disposable local relay')
@@ -25,8 +26,8 @@ async function inventory(stream: string): Promise<{ generation: number; tag: str
     return response.json()
 }
 
-async function seedCover(name: string, photo = false) {
-    const id = await owner.createItem('notebook', name)
+async function seedCover(name: string, photo = false, parent = '') {
+    const id = await owner.createItem('notebook', name, parent)
     const { book, tip, library } = await owner.open(id)
     try {
         const [page] = await book.pages(tip)
@@ -104,7 +105,7 @@ async function eraseLabel() {
         }
         // Write only the native page. The binding must follow the tablet erase.
         const changes = new Changes()
-        changes.put(key, before, doc.serialize())
+        changes.put(key, before, saveThroughReader(doc.serialize(), action === 'pierce-label'))
         const revision = await book.stage(library, tip, changes)
         await book.publish(revision)
         // Compare the downloaded file with the materialized revision, which
@@ -141,7 +142,35 @@ try {
         case 'covers':
             for (const name of ['A', 'B', 'C', 'D']) console.log(await seedCover(name))
             break
+        case 'nested-covers': {
+            const folder = await owner.createItem('folder', 'Fieldwork')
+            const trash = await owner.createItem('folder', 'Old work')
+            console.log(await seedCover('Field notes', false, folder))
+            console.log(await seedCover('Off', false, folder))
+            console.log(await seedCover('Removed', false, trash))
+            const item = (name: string) => owner.list().find(i => i.metadata.visibleName === name)!
+            await owner.setSync(item('Off').document, false)
+            await owner.trashFolder(trash, item('Old work').listingRevision)
+            break
+        }
         case 'photo': console.log(await seedCover('Photo', true)); break
+        case 'redirect-cover':
+        case 'note-cover': {
+            const item = owner.list().find(item => item.kind === 'pdf')!
+            const { book, tip } = await owner.open(item.document)
+            try {
+                const content = JSON.parse(new TextDecoder().decode(await book.read(tip, 'content')))
+                const [, second, third] = content.cPages.pages
+                content.coverPageNumber = 1
+                if (action === 'redirect-cover') {
+                    const old = second.redir
+                    second.redir = third.redir
+                    third.redir = old
+                } else second.redir = { timestamp: '0:31', value: -1 }
+                await book.main.commit(new Map([['content', encoder.encode(JSON.stringify(content))]]))
+            } finally { book.close() }
+            break
+        }
         case 'blank-paper':
         case 'replace-paper': await replacePaper(); break
         case 'status': await postStatus(); break

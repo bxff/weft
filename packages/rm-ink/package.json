@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./pure": "./src/pure.ts",
+    "./sheet": "./src/sheet.ts",
     "./paper-pro": "./src/paper-pro/index.ts",
     "./paper-pro/compiled": "./src/paper-pro/compiled-ink.ts",
     "./native/ink.wasm": "./native/ink.wasm"

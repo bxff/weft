@@ -37,7 +37,7 @@ jobs:
   publish:
     needs: package
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -77,40 +77,34 @@ jobs:
               esac
             done
           }
+          # Metadata and bytes propagate independently. If the version takes
+          # four minutes to appear, the archive still gets a full check.
+          wait_for_npm() {
+            local deadline=$((SECONDS + 300)) status
+            while (( SECONDS < deadline )); do
+              if status=$(fetch_npm "$1" "$2"); then
+                case "$status" in
+                  200) return 0 ;;
+                  404|429|5??) ;;
+                  *) echo "npm returned HTTP $status for $1." >&2; return 1 ;;
+                esac
+              fi
+              sleep 5
+            done
+            echo "Timed out waiting for $1." >&2
+            return 1
+          }
           status=$(fetch_npm "$registry" version.json)
           case "$status" in
             200) ;;
-            404) publish ;;
+            404) publish; wait_for_npm "$registry" version.json ;;
             *) echo "Registry lookup returned HTTP $status." >&2; exit 1 ;;
           esac
-          # npm may advertise the version before its tarball is downloadable.
-          deadline=$((SECONDS + 300))
-          while (( SECONDS < deadline )); do
-            if status=$(fetch_npm "$registry" version.json); then
-              case "$status" in
-                200)
-                  if ! jq -e --arg integrity "$integrity" --arg tarball "$tarball" \
-                    '.dist.integrity == $integrity and .dist.tarball == $tarball' version.json >/dev/null; then
-                    echo "The registry metadata does not match the tested release." >&2
-                    exit 1
-                  fi
-                  if status=$(fetch_npm "$tarball" published.tgz); then
-                    case "$status" in
-                      200)
-                        cmp weft-cli.tgz published.tgz
-                        echo "Verified @bxff/weft@$version on npm."
-                        exit
-                        ;;
-                      404|429|5??) ;;
-                      *) echo "Tarball download returned HTTP $status." >&2; exit 1 ;;
-                    esac
-                  fi
-                  ;;
-                404|429|5??) ;;
-                *) echo "Registry lookup returned HTTP $status." >&2; exit 1 ;;
-              esac
-            fi
-            sleep 5
-          done
-          echo "The npm tarball for $version did not become downloadable before the verification deadline." >&2
-          exit 1
+          if ! jq -e --arg integrity "$integrity" --arg tarball "$tarball" \
+            '.dist.integrity == $integrity and .dist.tarball == $tarball' version.json >/dev/null; then
+            echo "The registry metadata does not match the tested release." >&2
+            exit 1
+          fi
+          wait_for_npm "$tarball" published.tgz
+          cmp weft-cli.tgz published.tgz
+          echo "Verified @bxff/weft@$version on npm."

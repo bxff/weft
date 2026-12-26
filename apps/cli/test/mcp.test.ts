@@ -142,7 +142,11 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         await call('apply_ops', draw, true)
         await reader.call('preview_ops', { ...draw, viewport }, true)
         expect((await call('render_ink', { ...target, viewport })).png).toBe(preview.png)
-        const { strokes } = await call('read_page', target)
+        const { strokes, geometry } = await call('read_page', target)
+        expect(geometry.bounds).toMatchObject({ left: -936, right: 936 })
+        const full = await call('render_ink', target)
+        expect(full.viewport).toEqual(geometry.defaultViewport)
+        expect(full.bounds).toEqual(geometry.bounds)
         expect(strokes.total).toBe(1)
         const ids = [strokes.items[0].id]
         expect(saved.created).toEqual(ids)

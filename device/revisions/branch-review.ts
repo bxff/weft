@@ -40,7 +40,7 @@ async function snapshot(source: Frozen, automatic = false): Promise<Snapshot> {
         if (slash > 0) files.get(key.slice(0, slash))?.push(key)
     }
     const paper = [identity(source, 'pdf'), identity(source, 'epub'), content.fileType || 'notebook']
-    if (paper[0] || paper[1]) paper.push(content.customZoomCenterX, content.customZoomCenterY,
+    if (paper[0] || paper[1]) paper.push(content.orientation === 'landscape', content.customZoomCenterX, content.customZoomCenterY,
         content.customZoomPageWidth, content.customZoomPageHeight, content.customZoomScale)
     // Keep page clears only the deletion register. The removed row's
     // PDF mapping can still be the one the reviewer will get.

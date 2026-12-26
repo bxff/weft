@@ -1,10 +1,11 @@
 // One encrypted stream. Only writer coverage and the locations of sealed
 // bytes are public. Wall time, file names and branch links stay inside saves.
 import {
-    Vault, Blobs, ClientLog, EditSet, missing_ranges,
+    Vault, Blobs, ClientLog, EditSet, compiled_module, missing_ranges,
     type Outgoing,
 } from '../target/revisions/weft_revisions.js'
-import { LocalLog, notifyBrowser, type Allocation, type Receipt, type Sealed, type Save } from './browser'
+import { origin } from './relay-access'
+import { LocalLog, inputTurn, notifyBrowser, type Allocation, type Receipt, type Sealed, type Save } from './browser'
 import { MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 import { pause, temporarilyUnavailable } from './offline'
 import { disputedSlot, receiptError } from './stream-proof'
@@ -19,6 +20,7 @@ type Eviction = { copies: Save[]; attachments: string[] }
 type Tx = { batch: EditSet; native?: Record<string, number>; modified?: number }
 type Input = { from?: string; kind?: string; guard?: Guard }
 export type ReplayProgress = {
+    inputTurn?(): Promise<void>
     verified?(stream: string, count: number): void
     object?(id: string): void
     transferred?(): void
@@ -27,11 +29,38 @@ export type ReplayProgress = {
 // Optional grid reads share one budget across the inventory, original
 // saves, parallel attachments and checkpoint fallback. Never let a stale
 // size hint start an unbounded download. Local previews cannot fetch at all.
+export type PreviewAllowance = { requests: number; bytes: number }
+
 export class PreviewBudget {
     private readonly stop = new AbortController()
     private bytes = 6 << 20
     private requests: number
-    constructor(online: boolean) { this.requests = online ? 16 : 0 }
+    // Inventory and a read or checkpoint cost at least two requests.
+    static readonly maxAttachments = 14
+
+    constructor(online: boolean, private readonly shared?: PreviewAllowance) {
+        this.requests = online ? PreviewBudget.maxAttachments + 2 : 0
+    }
+
+    // In-memory reads resolve in the same browser task as the previous
+    // one. Keep a single time budget across verification and decoding.
+    private nextTurn = performance.now() + 6
+
+    async pause(signal: AbortSignal) {
+        if (performance.now() >= this.nextTurn && typeof MessageChannel !== 'undefined') {
+            await inputTurn()
+            this.nextTurn = performance.now() + 6
+        }
+        signal.throwIfAborted()
+    }
+
+    // Only the per-book ceiling is permanent. Other cards may have
+    // exhausted this session's allowance, which a reload will replenish.
+    get remainingRequests() { return this.requests }
+
+    // Offscreen previews overlap across books. Each book holds one of
+    // the grid's network slots, including while it loads a set of photos.
+    get objectParallelism() { return this.shared ? 1 : 4 }
 
     private exceeded(): never {
         const error = Error('Preview requires opening the notebook')
@@ -40,16 +69,18 @@ export class PreviewBudget {
     }
 
     request(signal: AbortSignal) {
-        if (--this.requests < 0) this.exceeded()
+        if (--this.requests < 0 || this.shared && (this.shared.bytes <= 0 || --this.shared.requests < 0)) this.exceeded()
         return AbortSignal.any([signal, this.stop.signal])
     }
 
     limit(response: Response) {
         if (!response.body) return response
-        if (Number(response.headers.get('content-length')) > this.bytes) this.exceeded()
+        if (Number(response.headers.get('content-length')) > Math.min(this.bytes, this.shared?.bytes ?? Infinity))
+            this.exceeded()
         const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
             transform: (chunk, controller) => {
-                if ((this.bytes -= chunk.byteLength) < 0) this.exceeded()
+                if ((this.bytes -= chunk.byteLength) < 0 || this.shared && (this.shared.bytes -= chunk.byteLength) < 0)
+                    this.exceeded()
                 controller.enqueue(chunk)
             },
         }))
@@ -58,6 +89,8 @@ export class PreviewBudget {
 }
 
 export type Connection = {
+    paper?: boolean
+    localOnly?: boolean
     budget?: PreviewBudget | undefined
     replayProgress?: ReplayProgress | undefined
     store: KeyValueStorage
@@ -70,6 +103,18 @@ export type Connection = {
 }
 const root = '/api/encrypted/v3/'
 const hex = /^[0-9a-f]{64}$/
+
+// Check the response before caching it, including when the caller only needs
+// a subset of its data. Keep large attachment hashes off the input thread.
+async function attachmentId(response: ArrayBuffer) {
+    if (typeof window !== 'undefined' && response.byteLength >= 256 << 10 && globalThis.crypto?.subtle) {
+        try {
+            const digest = await crypto.subtle.digest('SHA-256', response)
+            return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
+        } catch { /* Local WebCrypto may be unavailable. Use the same SHA-256 in Wasm. */ }
+    }
+    return Vault.id(new Uint8Array(response))
+}
 const string = JSON.stringify
 const utf8 = new TextEncoder()
 // Wire values use canonical, padded base64. Avoid decoding large bodies
@@ -87,13 +132,7 @@ export class TabletRequired extends Error {
     constructor() { super('This file is on your tablet. Request sync to open it here.') }
 }
 
-export function origin(url: string) {
-    const target = new URL(url)
-    const local = ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname)
-    if (target.protocol !== 'https:' && !(local && target.protocol === 'http:')) throw Error('Use an HTTPS relay')
-    if (target.origin !== url && target.origin + '/' !== url) throw Error('Expected a relay origin')
-    return target.origin
-}
+export { origin }
 
 export function randomKey() {
     return Array.from(Vault.generate_key(), b => b.toString(16).padStart(2, '0')).join('')
@@ -108,6 +147,33 @@ export function unpack(outgoing: Outgoing): Sealed {
     const save: Save = JSON.parse(outgoing.save())
     const clock = JSON.parse(outgoing.clock())
     return { save, clock, objects: collect(outgoing.blobs()) }
+}
+
+// Retain the caller's ciphertext for quota-atomic caching and the normal
+// verified fallback if a worker is blocked, crashes or cannot start.
+async function readPdf(key: StreamKey, plan: string, objects: Units, signal: AbortSignal) {
+    let worker: Worker | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let failed: (() => void) | undefined
+    try {
+        return await new Promise<Uint8Array | undefined>(resolve => {
+            signal.throwIfAborted()
+            worker = new Worker(new URL('./read-paper.worker.ts', import.meta.url), { type: 'module' })
+            failed = () => resolve(undefined)
+            signal.addEventListener('abort', failed)
+            // Leave time for the verified fallback within the 20 s opening deadline.
+            timer = setTimeout(failed, 10_000)
+            worker.onerror = failed
+            worker.addEventListener('messageerror', failed)
+            worker.onmessage = ({ data }) => resolve(data instanceof Uint8Array ? data : undefined)
+            worker.postMessage({ module: compiled_module(), library: key.library, key: key.key, plan, objects })
+        })
+    } catch { return undefined }
+    finally {
+        if (failed) signal.removeEventListener('abort', failed)
+        clearTimeout(timer)
+        worker?.terminate()
+    }
 }
 
 export function withBlobs<T>(objects: Units, use: (blobs: Blobs) => T) {
@@ -134,9 +200,9 @@ function includes(have: Have[], save: Pick<Save, 'writer' | 'seq'>) {
     return have.some(h => h.writer === save.writer && h.ranges.some(([a, b]) => a <= save.seq && b >= save.seq))
 }
 
-async function parallel<T>(values: readonly T[], act: (value: T) => Promise<void>) {
+async function parallel<T>(values: readonly T[], act: (value: T) => Promise<void>, concurrency = 4) {
     let i = 0
-    await Promise.all(Array.from({ length: Math.min(values.length, 4) }, async () => {
+    await Promise.all(Array.from({ length: Math.min(values.length, concurrency) }, async () => {
         while (i < values.length) await act(values[i++]!)
     }))
 }
@@ -309,8 +375,30 @@ export class Stream {
         return view
     }
 
-    async objects(ids: string[], given?: Units, allowNetwork = true, signal?: AbortSignal, cache: boolean | 'checkpoint' = true, repair = false) {
+    // Older relays and interrupted checkpoints can fall back to a signed
+    // save listing every attachment. Check the whole set before the first GET.
+    async previewRequests(ids: Iterable<string>, checkpoint = false) {
+        const { budget, lineage } = this.connection
+        if (!budget || this.source || lineage) return 0
+        let requests = 0
+        const seen = new Set<string>()
+        for (const id of ids) {
+            if (seen.has(id)) continue
+            seen.add(id)
+            await budget.pause(this.signal)
+            if (!hex.test(id)) throw Error('Invalid object reference')
+            const present = checkpoint ? await this.cache.checkpointObject(id) : await this.cache.object(id)
+            if (!present && ++requests > PreviewBudget.maxAttachments) break
+        }
+        return requests
+    }
+
+    async objects(ids: string[], given?: Units, allowNetwork = true, signal?: AbortSignal, cache: boolean | 'checkpoint' | Map<string, Uint8Array> = true, repair = false) {
         const map = new Map<string, Uint8Array>()
+        const budget = this.connection.budget
+        if (budget && allowNetwork && !given && ids.length > budget.remainingRequests &&
+            await this.previewRequests(ids, cache === 'checkpoint') > budget.remainingRequests)
+            throw Error('Preview requires opening the notebook')
         await parallel([...new Set(ids)], async id => {
             if (!hex.test(id)) throw Error('Invalid object reference')
             let value = given?.get(id) ?? await (cache === 'checkpoint' ? this.cache.checkpointObject(id) : this.cache.object(id))
@@ -318,22 +406,30 @@ export class Stream {
             if (!value && this.connection.lineage) value = await this.connection.lineage.cache.object(id)
             if (repair && value && Vault.id(value) !== id) value = null
             if (!value) {
-                if (!allowNetwork) throw Error('Incomplete local attachment')
+                if (!allowNetwork) throw Error(this.connection.localOnly && !this.last ? 'Reconnect to open this document' : 'Incomplete local attachment')
                 const source = this.connection.lineage?.log.has_object(id) ? this.connection.lineage : this
                 const response = await source.request(source.path + 'objects/' + id, { signal: signal ?? null })
-                value = new Uint8Array(await network(() => download(response, this.connection.replayProgress?.transferred).arrayBuffer(), signal))
-                if (Vault.id(value) !== id) throw Error('Incorrect attachment')
+                const body = await network(() => download(response, this.connection.replayProgress?.transferred).arrayBuffer(), signal)
+                if (await attachmentId(body) !== id) throw Error('Incorrect attachment')
+                this.signal.throwIfAborted()
+                signal?.throwIfAborted()
+                value = new Uint8Array(body)
                 if (value.byteLength) this.connection.replayProgress?.object?.(id)
                 // A save and all its objects are cached atomically by receive.
                 // Partial downloads must not displace a working offline book.
-                if (cache === true) await source.cache.cache(id, value).catch(() => {})
+                if (cache instanceof Map) cache.set(id, value)
+                else if (cache === true) await source.cache.cache(id, value).catch(() => {})
             }
             map.set(id, value)
-        })
+        }, this.connection.budget?.objectParallelism)
         return map
     }
 
     async read(version: string, key: string): Promise<Uint8Array | undefined> {
+        if (this.connection.budget) await this.connection.budget.pause(this.signal)
+        // A local index is enough to inspect metadata. Missing paper or
+        // attachments need an explicit online pull, even for API readers.
+        const online = !this.connection.localOnly || !!this.last
         try {
             if (key === 'pdf') {
                 const verified = this.log.take_pdf(version)
@@ -341,12 +437,30 @@ export class Stream {
             }
             const refs = this.log.read_objects(version, key)
             if (!refs.length) return withBlobs(new Map(), b => this.log.read(version, key, b))
-            const objects = await this.objects(refs)
-            return withBlobs(objects, b => this.log.read(version, key, b))
+            const paper = key === 'pdf' && this.connection.paper && !this.source && !this.connection.lineage &&
+                !this.connection.shared && !this.connection.guest && this.log.reduced()
+            const plan = paper && refs.length > 1 && typeof window !== 'undefined' && typeof Worker !== 'undefined'
+                ? this.log.pdf_plan(version) : undefined
+            const downloaded = paper ? new Map<string, Uint8Array>() : undefined
+            const objects = await this.objects(refs, undefined, online, undefined, downloaded ?? true)
+            this.signal.throwIfAborted()
+            let bytes: Uint8Array | undefined
+            if (plan) {
+                const pdf = await readPdf(this.key, plan, objects, this.signal)
+                this.signal.throwIfAborted()
+                // An unpinned read may have crossed a paper replacement.
+                // Retry once at a fixed selection with its own object list.
+                if (plan !== this.log.pdf_plan(version)) {
+                    if (!version) return this.read(this.log.pin(), key)
+                } else if (pdf && pdf.byteLength === JSON.parse(plan).len) bytes = pdf
+            }
+            bytes ??= withBlobs(objects, b => this.log.read(version, key, b))
+            if (bytes && downloaded?.size) await this.cache.cacheObjects(downloaded, refs)
+            return bytes
         } catch (cause) {
             if (!this.log.reduced() || !String(cause).includes('Read the original saves')) throw cause
             const pin = this.log.freeze(version)
-            await this.originals()
+            await this.originals(undefined, online)
             return this.read(this.log.remember(pin), key)
         }
     }
@@ -357,12 +471,38 @@ export class Stream {
         return run ? run(work) : work()
     }
 
-    private async accept(save: Save, given?: Units, network = false, signal?: AbortSignal, repair?: Uint8Array) {
+    // The signed initial import need not be first in local writer order.
+    private async initialPaper(raw: string, objects: Map<string, Uint8Array>, signal?: AbortSignal) {
+        const original = this.log
+        const reader = original.initial_paper(raw)
+        if (!reader) return
+        try {
+            while (true) {
+                this.signal.throwIfAborted()
+                signal?.throwIfAborted()
+                if (this.log !== original) return
+                const fresh = this.replayStep(() => reader.step(original, objects))
+                if (fresh !== undefined) return fresh
+                await inputTurn()
+            }
+        } catch {
+            this.signal.throwIfAborted()
+            signal?.throwIfAborted()
+            // Leave invalid inputs and unusual layouts to the ordinary verifier.
+        } finally { reader.free() }
+    }
+
+    private async accept(save: Save, given?: Units, network: boolean | Save[] = false, signal?: AbortSignal, repair?: Uint8Array) {
         const raw = string(save)
         const retry = network && this.unsaved.has(save.commitment)
         if (!this.log.eligible(raw) && !retry) return
-        const objects = await this.objects(save.objects, given, network, signal, false, !!repair)
-        const fresh = this.replayStep(() => withBlobs(objects, blobs =>
+        if (this.connection.budget) await this.connection.budget.pause(this.signal)
+        const objects = await this.objects(save.objects, given, !!network, signal, false, !!repair)
+        const fast = this.preparingPdf && this.connection.paper && !this.source && !this.connection.lineage &&
+            !this.connection.shared && !this.connection.guest && !this.log.reduced() && objects.size > 1 &&
+            typeof window !== 'undefined' && typeof MessageChannel !== 'undefined'
+            ? await this.initialPaper(raw, objects, signal) : undefined
+        const fresh = fast ?? this.replayStep(() => withBlobs(objects, blobs =>
             this.preparingPdf && objects.size ? this.log.receive_for_pdf(raw, blobs) : this.log.receive(raw, blobs)))
         if (fresh) {
             this.sealedSinceCheckpoint += byteLength(save.header) + byteLength(save.body)
@@ -372,6 +512,12 @@ export class Stream {
         }
         if (network && (fresh || retry)) {
             this.unsaved.set(save.commitment, { writer: save.writer, seq: save.seq })
+            if (Array.isArray(network)) {
+                // Only small, attachment-free saves are deferred. Keep each
+                // commitment in unsaved until the whole transaction commits.
+                network.push(save)
+                return
+            }
             await this.cache.receive([save], objects, { repair })
             this.unsaved.delete(save.commitment)
         }
@@ -411,7 +557,17 @@ export class Stream {
 
     private async replay() {
         const known = (r: Receipt) => this.log.receipt(r.writer, BigInt(r.seq), r.commitment, r.signature)
-        for (const save of await this.cache.saved(this.log.count() ? known : undefined)) await this.accept(save)
+        const saves = await this.cache.saved(this.log.count() ? known : undefined)
+        const progress = this.connection.replayProgress
+        let next = performance.now() + 6
+        for (const save of saves) {
+            if (progress?.inputTurn && performance.now() >= next) {
+                await progress.inputTurn()
+                this.signal.throwIfAborted()
+                next = performance.now() + 6
+            }
+            await this.accept(save)
+        }
     }
 
     private async unchanged(token: Uint8Array | null) {
@@ -524,12 +680,32 @@ export class Stream {
             const { saves } = await json<{ saves: Save[] }>(await this.request(this.path + 'read', post({ want }, signal)), this.connection.replayProgress?.transferred)
             if (!saves.length || saves.length > 500) throw Error('Incomplete save batch')
             const seen = new Set<string>()
+            const progress = this.connection.replayProgress
+            const batch: Save[] = []
+            let size = 0
+            const flush = async () => {
+                this.signal.throwIfAborted()
+                signal?.throwIfAborted()
+                if (!batch.length) return
+                await this.cache.receive(batch)
+                for (const row of batch) this.unsaved.delete(row.commitment)
+                batch.length = size = 0
+                this.signal.throwIfAborted()
+                signal?.throwIfAborted()
+                progress?.verified?.(this.scope, this.log.count())
+            }
             for (const s of saves) {
                 if (!includes(want, s) || seen.has(s.commitment) || s.generation > view.generation)
                     throw Error('Invalid save range')
                 seen.add(s.commitment)
-                await this.accept(s, undefined, true, signal, repair)
+                const bytes = s.header.length + s.body.length
+                const group = progress?.inputTurn && !repair && !s.objects.length &&
+                    !this.unsaved.has(s.commitment) && bytes <= 128 * 1024
+                if (batch.length && (!group || batch.length >= 16 || size + bytes > 128 * 1024)) await flush()
+                await this.accept(s, undefined, group ? batch : true, signal, repair)
+                if (group) size += bytes
             }
+            if (batch.length) await flush()
         }
         if (this.log.fingerprint(string(view.have)) !== view.tag) {
             try { await this.inspectMismatch(view, signal) }
@@ -746,6 +922,19 @@ export class Stream {
         finally { input.free() }
     }
 
+    // Only used on the temporary child opened for a directory edit. Verify
+    // the listing in memory, then close the book. The directory transaction
+    // must succeed before the caller can install this save in IndexedDB.
+    async checkListing(proposal: Sealed, before: string) {
+        const epoch = this.verifiedEpoch
+        if (!epoch || this.disagreement || this.unsaved.size || this.last?.tag !== before ||
+            this.log.tag() !== before || this.log.held()) return
+        await this.accept(proposal.save, proposal.objects)
+        if (this.log.held() || !this.log.receipt(proposal.save.writer, BigInt(proposal.save.seq),
+            proposal.save.commitment, proposal.save.signature)) return
+        return { epoch, tag: this.log.tag(), proposal }
+    }
+
     // Previews and one-off initialization have no durable writer to advance.
     prepare(batch: EditSet, kind: string, from = this.version(), generation = this.generation) {
         if (this.connection.guest === 'view') throw Error('Read-only link')
@@ -928,6 +1117,22 @@ export class Stream {
         return 'checked'
     }
 
+    // The directory transaction has already published the original save.
+    // Never race a newer checkpoint, an edit, a repair or a key change.
+    async publishInitialIndex(index: import('./import-source').InitialIndex, signal: AbortSignal) {
+        const view = await this.inventory(signal)
+        if (view.tag !== index.tag || view.checkpoints.length || !await this.unchanged(null)) return
+        await this.stage({ objects: new Map([[index.info.id, index.manifest]]) }, signal)
+        if (await this.unchanged(null)) await this.confirmIndex(index.info, signal, index.tag)
+    }
+
+    private async confirmIndex(info: unknown, signal?: AbortSignal, initial?: string) {
+        const request = post(info, signal)
+        if (initial) request.headers = { ...request.headers, 'if-match': initial }
+        const accepted = await json<{ ok: boolean }>(await this.request(this.path + 'checkpoints', request))
+        if (!accepted.ok) throw Error('Checkpoint not confirmed')
+    }
+
     async checkpoint(signal?: AbortSignal) {
         if (this.connection.guest || this.connection.shared || this.connection.lineage || !this.log.can_checkpoint() ||
             this.disagreement || this.unsaved.size || this.last?.tag !== this.log.tag() ||
@@ -946,8 +1151,7 @@ export class Stream {
         const count = this.log.count()
         await this.stage({ objects }, signal)
         if (!await this.unchanged(token) || !current() || this.log.count() !== count) return
-        const accepted = await json<{ ok: boolean }>(await this.request(this.path + 'checkpoints', post(info, signal)))
-        if (!accepted.ok) throw Error('Checkpoint not confirmed')
+        await this.confirmIndex(info, signal)
         if (this.checkpoints >= count || !await this.unchanged(token) || this.signal.aborted || signal?.aborted) return
         this.checkpoints = count
         // Edits made during the upload belong to the next interval.

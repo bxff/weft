@@ -3,6 +3,7 @@ import { encode } from 'fast-png'
 import type { Notebook } from '../../../device/revisions/client'
 import { crdtIdKey, PenColor, type SceneItem } from '../../../packages/rm-format/src/index'
 import { rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk } from '../../../packages/rm-ink/src/paper-pro'
+import { notebookPaper, notebookWidth } from '../../../packages/rm-ink/src/sheet'
 import { RM_SCALE } from '../../../packages/rm-ink/src/pen'
 import { layerKey, RefResolver } from '../../../packages/sync-engine/src/refs'
 import { itemRefKey } from '../../../packages/sync-engine/src/types'
@@ -32,18 +33,15 @@ function union(bounds: Bounds | null, other: Bounds | null): Bounds | null {
     return other ? include(include(bounds, other.left, other.top), other.right, other.bottom) : bounds
 }
 
-// Match the editor's initial page fit without a stored browser camera. Only
-// explicit Paper Pro dimensions disambiguate right-only ink on older pages.
+// Match the editor's initial page fit without a stored browser camera.
+// All decoded notebook pages use a centered horizontal origin.
 function geometry({ doc, source }: Page, inkBounds: Bounds | null, images: Bounds | null, paintBounds: Bounds | null) {
-    const paperSize = doc.blocks.find(b => b.type === 'sceneInfo')?.paperSize ?? null
-    const pro = paperSize?.includes(1620) && paperSize.includes(2160)
+    const { pro, paperSize } = notebookPaper(doc.blocks)
     const background = source && source.fileIndex !== null ? source : null
-    const minX = Math.min(inkBounds?.left ?? Infinity, images?.left ?? Infinity, doc.rootTextBlock?.text.posX ?? Infinity)
     const maxY = Math.max(inkBounds?.bottom ?? 0, images?.bottom ?? 0)
-    const centered = !!background || !!pro || minX === Infinity || minX < -50
-    const width = background ? background.zoom?.pageWidth ?? 1404 : pro ? 2160 : centered ? 1872 : 1404
+    const width = background ? background.zoom?.pageWidth ?? 1404 : notebookWidth(pro)
     const height = background ? Math.max(background.zoom?.pageHeight ?? 1872, maxY + 60) : Math.max(2954, maxY + 400)
-    const left = centered ? -width / 2 : 0
+    const left = -width / 2
     const bounds = { left, top: 0, right: left + width, bottom: height }
     // Include off-sheet ink where possible. Very long pages need extra crops.
     const fit = union({ ...bounds }, paintBounds)!
@@ -51,7 +49,7 @@ function geometry({ doc, source }: Page, inkBounds: Bounds | null, images: Bound
     const size = (n: number) => Math.max(32, Math.min(1600, Math.ceil(n * scale)))
     const defaultViewport = { x: Math.max(-100000, fit.left), y: Math.max(-100000, fit.top),
         width: size(fit.right - fit.left), height: size(fit.bottom - fit.top), scale }
-    return { centered, bounds, paperSize, inkBounds, paintBounds, defaultViewport,
+    return { centered: true, bounds, paperSize, inkBounds, paintBounds, defaultViewport,
         source: background && { type: background.docType, fileIndex: background.fileIndex, zoom: background.zoom } }
 }
 

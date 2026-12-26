@@ -1,24 +1,27 @@
 // Browser workers and scripts share the same encrypted journal. The caller
 // owns the credential and supplies authorization separately for each request.
 import { unsafeRestoreText } from './offline'
-import { BrowserStorage, LocalLog, notifyBrowser, type BrowserField } from './browser'
-import { RmDocument, readBlocks, buildTree, type Group } from '../../packages/rm-format/src/index'
+import { BrowserStorage, inputTurn, LocalLog, notifyBrowser, type BrowserField } from './browser'
+import { BookImportError, importBook, inspectInk, type BookImport, type BookSource } from './import-book'
+import { RmDocument } from '../../packages/rm-format/src/index'
 import { checkText, editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
 import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
-import init, { EditSet, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, valid_asset_filename, valid_image } from '../target/revisions/weft_revisions.js'
+import init, { EditSet, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, valid_asset_filename, valid_image, import_retired_erases } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
-import { Stream, PreviewBudget, type ReplayProgress, origin, json, post, randomKey, RelayUnavailable, TabletRequired, withBlobs } from './stream'
+import { Stream, PreviewBudget, type PreviewAllowance, type ReplayProgress, origin, json, post, randomKey, RelayUnavailable, TabletRequired, withBlobs } from './stream'
 import type { Allocation, Save, Sealed } from './browser'
+import { verifyInvitation } from './relay-access'
 import type { ShareKey, BranchKey, BranchLog } from './branches'
 import type { TemplateSource } from './branch-log'
 import type { OpenOptions } from './convert'
+import { sealSource, type Source, type Prepared } from './import-source'
 import { previousEdits, PreviousEdits } from './browser-import'
 import { recent, type Cursor, type RecentSaves } from './recent'
 import { RotationRequest } from './rotation-request'
-import { covers, coverSlot, legacyCover, selectedPage, type Cover } from './covers'
+import { paperPacket, coverMedia, coverInput, covers, coverSlot, legacyCover, selectedPage, type Cover } from './covers'
 
 import { checkCopySelection, copyPages, matchPages, originalPage, sealOrigin, staleCopy } from './duplicate'
 
@@ -140,7 +143,14 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
 /** The first revision of a native one-page notebook. */
 export function blankNotebook(document: string, name: string, parent = '', page: string = crypto.randomUUID()) {
-    return firstPage(document, name, parent, page).changes
+    const { files } = firstPage(document, name, parent, page)
+    return initialEdits(files)
+}
+
+function initialEdits(files: Map<string, Uint8Array>) {
+    const changes = new EditSet()
+    for (const [name, bytes] of files) changes.put(name, undefined, bytes)
+    return changes
 }
 
 function firstPage(document: string, name: string, parent: string, page: string, media?: Media) {
@@ -154,58 +164,83 @@ function firstPage(document: string, name: string, parent: string, page: string,
         name: name.trim(), parent, createdTime: Date.now(), pdfPages: media?.pdfPages, orientation: media?.landscape ? 'landscape' : 'portrait',
         pages,
     })))
-    const changes = new EditSet()
-    if (!media) changes.put('document', undefined, new TextEncoder().encode(document))
-    changes.put('metadata', undefined, encode(metadata))
-    changes.put('content', undefined, encode(content))
-    if (!media) changes.put(page + '/ink', undefined, RmDocument.empty(crypto.randomUUID()).serialize())
-    return { changes, pages, metadata: JSON.stringify(metadata) }
+    const files = new Map<string, Uint8Array>([
+        ['document', new TextEncoder().encode(document)], ['metadata', encode(metadata)], ['content', encode(content)],
+    ])
+    if (!media) files.set(page + '/ink', RmDocument.empty(crypto.randomUUID()).serialize())
+    return { files, pages, metadata: JSON.stringify(metadata) }
 }
 
 type PdfCopy = { source: string; revision: string; destinations: (number | null)[] }
-type Media = { file: Blob; pdfPages?: number; landscape?: boolean; copy?: PdfCopy }
+type Media = { file: Blob; pdfPages?: number; landscape?: boolean; copy?: PdfCopy; book?: BookImport & { request: string } }
 const annotations = Symbol()
 const duplicate = Symbol()
 export type ShapeMatch = { source: string; target: string; shapes: number; pages: number }
-type NewBook = { entry: Entry; initial: Upload[]; sealed: Sealed }
+type NewBook = Prepared & { entry: Entry; initial: Upload[] }
 const transfer = Symbol()
 const cacheImport = Symbol()
 
-function sealBook(stream: Stream, key: NotebookKey, document: string, metadata: string, kind: 'pdf' | 'notebook',
-    changes: EditSet, action: 'edit' | 'import'): NewBook {
-    const sealed = stream.prepare(changes, action)
+function newBook(key: NotebookKey, document: string, metadata: string, kind: BookImport['kind'], prepared: Prepared): NewBook {
+    const { save } = prepared.sealed
     const entry: Entry = { document, metadata, book: {
-        library: key.library, key: key.key, revision: sealed.save.commitment, kind,
+        library: key.library, key: key.key, revision: save.commitment, kind,
     }}
-    return { entry, sealed, initial: [{ stream: key.library, tag: null, save: sealed.save }] }
+    return { entry, ...prepared, initial: [{ stream: key.library, tag: null, save }] }
+}
+
+async function prepareSource(input: Source, signal: AbortSignal) {
+    let size = 0
+    for (const part of input.files.values()) size += part instanceof Uint8Array ? part.length : part.size
+    if (typeof window !== 'undefined' && typeof Worker !== 'undefined' && size >= 1 << 20) {
+        const limit = AbortSignal.any([signal, AbortSignal.timeout(90_000)])
+        const { promise, resolve } = Promise.withResolvers<Prepared | undefined>()
+        const failed = () => resolve(undefined)
+        let worker: Worker | undefined
+        try {
+            signal.throwIfAborted()
+            worker = new Worker(new URL('./import-source.worker.ts', import.meta.url), { type: 'module' })
+            limit.addEventListener('abort', failed)
+            worker.onerror = worker.onmessageerror = failed
+            worker.onmessage = ({ data }) => resolve(data)
+            worker.postMessage(input)
+            const result = await promise
+            if (result) return result
+        } catch { /* A blocked worker can fall back before any upload. */ }
+        finally {
+            limit.removeEventListener('abort', failed)
+            worker?.terminate()
+        }
+    }
+    signal.throwIfAborted()
+    return sealSource(input, signal)
 }
 
 async function prepareBook(library: Library, key: NotebookKey, document: string, name: string, parent: string, signal: AbortSignal, media?: Media): Promise<NewBook> {
+    if (media?.book) {
+        const { metadata, kind, files, request } = media.book
+        return newBook(key, document, metadata, kind, await prepareSource({ key, generation: library.generation, files, request }, signal))
+    }
     const page = crypto.randomUUID()
-    const count = media?.pdfPages
-    const { changes, metadata, pages } = firstPage(document, name, parent, page, media)
-    const stream = new Stream(key, {store:new MemoryStorage(), token:async () => '', generation:library.generation, signal})
-    try {
-        if (media) {
-            const { file, copy } = media
-            changes.put('document', undefined, new TextEncoder().encode(document))
-            signal.throwIfAborted()
-            const value = new Uint8Array(await file.arrayBuffer())
-            signal.throwIfAborted()
-            changes.put(count ? 'pdf' : page + '/ink', undefined, value)
-            if (copy) {
-                const { book } = await library.open(copy.source, 'online', signal)
-                try {
-                    for await (const [name, bytes] of book[annotations](copy, pages)) {
-                        signal.throwIfAborted()
-                        changes.put(name, undefined, bytes)
-                    }
-                    changes.put('api/pdf', undefined, encode(copy))
-                } finally { book.close() }
+    const { files, metadata, pages } = firstPage(document, name, parent, page, media)
+    if (!media) {
+        const stream = new Stream(key, { store: new MemoryStorage(), token: async () => '', generation: library.generation, signal })
+        try { return newBook(key, document, metadata, 'notebook', { sealed: stream.prepare(initialEdits(files), 'edit') }) }
+        finally { stream.close() }
+    }
+    const { file, copy } = media
+    if (copy) {
+        const { book } = await library.open(copy.source, 'online', signal)
+        try {
+            for await (const [name, bytes] of book[annotations](copy, pages)) {
+                signal.throwIfAborted()
+                files.set(name, bytes)
             }
-        }
-        return sealBook(stream, key, document, metadata, count ? 'pdf' : 'notebook', changes, media ? 'import' : 'edit')
-    } finally { stream.close() }
+            files.set('api/pdf', encode(copy))
+        } finally { book.close() }
+    }
+    const source: Source = { key, generation: library.generation, files }
+    source.files.set(media.pdfPages ? 'pdf' : page + '/ink', file)
+    return newBook(key, document, metadata, media.pdfPages ? 'pdf' : 'notebook', await prepareSource(source, signal))
 }
 
 function base64(bytes: Uint8Array) {
@@ -240,6 +275,14 @@ export function createTabletEnrollment(trustedRelay: string, document: string, t
 
 function samePaper(a?: PageSource, b?: PageSource) {
     return a?.docType === b?.docType && a?.fileIndex === b?.fileIndex && a?.pdfId === b?.pdfId && a?.epubId === b?.epubId
+}
+
+// The tablet drops a specific chain of out-of-range erasures on save.
+// A retained pen page cannot carry text or photos. Start those edits
+// from the same verified projection, keeping the signed parent intact.
+function extendedPage(doc: RmDocument, bytes: Uint8Array) {
+    if (!doc.blocks.some(b => b.type === 'raw' && b.blockType === 5)) return bytes
+    return import_retired_erases(bytes) ?? bytes
 }
 
 function parseOverlay(data?: Uint8Array): OverlayDocument {
@@ -282,6 +325,7 @@ type Folder = { document: string; metadata: string }
 // readers understand the marker. Only a tablet may clear its own marker.
 const browserTrash = '776566742d7765622d74726173682d31' // weft-web-trash-1
 
+type CoverHints = { needed: Set<string>; available: Set<string> }
 type Entry = Folder & { trashed_by?: string[]; excluded?: true; indexed?: string; book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
 const guard = Symbol()
 const sharedTemplates = Symbol()
@@ -320,8 +364,9 @@ type Availability = SyncWindow & { holders: Record<string, string>; status: [str
 // A notebook can belong to two libraries, or be opened with its own key.
 // Share the last known holds by opaque scope across tabs and registrations.
 type Holds = { holders?: Record<string, string>; plans: Record<string, SyncWindow>; status: Record<string, TabletStatus> }
-export type CoverRenderer = (page: Awaited<ReturnType<Notebook['page']>>,
-    read: (name: string) => Promise<Uint8Array | undefined>, signal: AbortSignal) => Promise<Uint8Array | undefined>
+export type CoverRenderer = (page: Awaited<ReturnType<Notebook['page']>> & { landscape?: boolean },
+    read: (name: string) => Promise<Uint8Array | undefined>, signal: AbortSignal,
+    fits?: (names: string[]) => Promise<boolean>) => Promise<Uint8Array | undefined>
 
 const windowKey = (relay: string) => 'availability/' + origin(relay)
 const holds = (bytes: Uint8Array | null): Holds => bytes ? decode(bytes) : { plans: {}, status: {} }
@@ -354,7 +399,7 @@ function availability(value: unknown): Availability {
 }
 
 type Access = 'online' | 'local' | 'prefer-online'
-type OpenMode = Access | { preview: Access; budget?: PreviewBudget } | { pdf: Access }
+type OpenMode = Access | { preview: Access; budget?: PreviewBudget; paper?: boolean } | { pdf: Access }
 
 // One encrypted directory points to independent notebook histories. Its
 // revision changes when the library changes, regardless of how often we draw.
@@ -363,6 +408,34 @@ type OpenLibrary = ReturnType<typeof listing> & {
     proof?: Proof | undefined
     root: Notebook; key: NotebookKey; token: Token; store: KeyValueStorage; signal: AbortSignal | undefined
     tip: string; bytes: Uint8Array
+}
+
+type CheckedListing = NonNullable<Awaited<ReturnType<Stream['checkListing']>>>
+type ListingReceipt = { entry: Entry; checked: CheckedListing; cover?: Cover; upgrade: boolean }
+
+function bookCover(session: OpenLibrary, entry: Entry, active: () => boolean, upgrade = false) {
+    const { key, store, root } = session
+    const book = entry.book!
+    return coverSlot(store, root.main.log, [key.relay, key.library, String(root.generation), entry.document],
+        book.library, JSON.stringify([book.revision, entry.indexed]), active, !upgrade && book.kind !== 'notebook')
+}
+
+// The old reader may have held a whole PDF. Reopen just its local journal
+// for the verified metadata receipt. A racing tab, removal or quota error
+// can drop this optimization without undoing a successful remote move.
+async function keepListing(session: OpenLibrary, receipt: ListingReceipt, active: () => boolean) {
+    const { entry, checked, cover, upgrade } = receipt
+    const { proposal, epoch, tag } = checked
+    const stream = new Stream({ ...entry.book!, relay: session.key.relay }, {
+        store: session.store, token: s => credential(session.token, s), signal: session.signal,
+    })
+    try {
+        const installed = await stream.cache.receive([proposal.save], proposal.objects,
+            { evict: false, listing: { epoch, active } })
+        if (!installed || !cover || !active()) return
+        const slot = await bookCover(session, entry, active, upgrade)
+        if (sameBytes(installed, slot.epoch) && !slot.cached) await slot.save({ ...cover, tag })
+    } finally { stream.close() }
 }
 
 // A tab saving a draft and another activating a new key cannot both
@@ -450,6 +523,9 @@ export class Library {
     #availability: SyncWindow | undefined
     #holders: Record<string, string> = {}
     #unavailable: Holds['status'] = {}
+    // Forget an obsolete preview when the browser session ends. A new
+    // image ID or a new checkpoint can be used immediately at the same tag.
+    #obsoleteCovers = new Set<string>()
     #check = 0
     #directoryChanged = false
     #heldWrites = new Set<string>()
@@ -1111,7 +1187,7 @@ export class Library {
         return { directory: profileDirectory(library, key, relay, directory.from, pins), sync }
     }
 
-    async syncedSizes(signal?: AbortSignal, selected?: ReadonlySet<string>) {
+    async syncedSizes(signal?: AbortSignal, selected?: ReadonlySet<string>, useCover?: Map<string, 'offered' | 'checkpoint' | 'preferred'>) {
         const { entries, root, trash, excluded } = this.#current
         const docs = new Map<string, string>()
         for (const { book, document } of entries) {
@@ -1120,12 +1196,24 @@ export class Library {
         }
         const scopes = [...docs.keys()].sort()
         const result = new Map<string, number>()
-        for (let i = 0; i < scopes.length; i += scopeBatch) {
-            const batch = scopes.slice(i, i + scopeBatch)
-            const bytes = await root[usage](batch, signal)
-            if (!Array.isArray(bytes) || bytes.length !== batch.length ||
-                bytes.some(n => n !== null && (!Number.isSafeInteger(n) || n <= 0))) throw Error('Invalid usage')
-            batch.forEach((scope, j) => { if (bytes[j] !== null) result.set(docs.get(scope)!, bytes[j]) })
+        const limit = useCover ? 256 : scopeBatch
+        for (let i = 0; i < scopes.length; i += limit) {
+            const batch = scopes.slice(i, i + limit)
+            const bytes = await root[usage](batch, signal, !!useCover)
+            if (!Array.isArray(bytes) || bytes.length !== batch.length) throw Error('Invalid usage')
+            batch.forEach((scope, j) => {
+                const cell = bytes[j]
+                if (cell === null) return
+                const preview = useCover && typeof cell === 'object'
+                const size = preview ? cell.cover : cell
+                if (!Number.isSafeInteger(size) || size <= 0) throw Error('Invalid usage')
+                const document = docs.get(scope)!
+                if (preview) {
+                    if (this.#obsoleteCovers.has(cell.prior)) return
+                    useCover.set(document, cell.checkpoint === true ? 'checkpoint' : cell.renderable === true ? 'preferred' : 'offered')
+                }
+                result.set(document, size)
+            })
         }
         return result
     }
@@ -1153,7 +1241,24 @@ export class Library {
 
     // Covers and search both recheck opaque tags in batches, without
     // disclosing search terms or reading live pages.
-    async searchChanges(prior: Map<string, string[]>, signal: AbortSignal) {
+    // A changed remote tag cannot supersede a cover painted from a
+    // browser draft. Look up queued streams once for the whole grid.
+    async changedCovers(prior: Map<string, string[]>, signal: AbortSignal, hints?: CoverHints) {
+        const { store, entries } = this.#current
+        const changed = await this.searchChanges(prior, signal, hints)
+        if (changed.size || hints?.needed.size || hints?.available.size) {
+            const pending = new Set(await LocalLog.pendingStreams(store))
+            for (const { document, book } of entries)
+                if (book && pending.has(book.library)) {
+                    changed.delete(document)
+                    hints?.needed.delete(document)
+                    hints?.available.delete(document)
+                }
+        }
+        return changed
+    }
+
+    async searchChanges(prior: Map<string, string[]>, signal: AbortSignal, hints?: CoverHints) {
         const { key, entries, token, signal: account, excluded, trash } = this.#current
         const docs = new Map<string, string>()
         const changes = new Set<string>()
@@ -1172,10 +1277,24 @@ export class Library {
             const authorization = 'Bearer ' + await credential(token, stop)
             const response = await fetch(key.relay + '/api/encrypted/v3/changes', {
                 method: 'POST', signal: stop, credentials: 'omit', redirect: 'error', cache: 'no-store',
-                headers: { authorization, 'content-type': 'application/json' }, body: JSON.stringify(batch),
+                headers: { authorization, 'content-type': 'application/json',
+                    accept: hints ? coverMedia : 'application/json' },
+                body: JSON.stringify(batch),
             })
             if (!response.ok) throw Error('Could not refresh the search index')
-            const scopes: unknown = await response.json()
+            let scopes: unknown = await response.json()
+            if (hints && scopes && typeof scopes === 'object' && !Array.isArray(scopes)) {
+                const extra = scopes as Record<string, unknown>
+                for (const kind of ['needed', 'available'] as const) {
+                    const rows = extra[kind]
+                    if (!Array.isArray(rows) || rows.length > batch.length) throw Error('Invalid cover hints')
+                    for (const stream of rows) {
+                        if (!expected.delete(stream)) throw Error('Invalid cover hint')
+                        hints[kind].add(docs.get(stream)!)
+                    }
+                }
+                scopes = extra.changed
+            }
             stop.throwIfAborted()
             if (!Array.isArray(scopes) || scopes.length > batch.length) throw Error('Invalid inventory response')
             for (const scope of scopes) {
@@ -1248,7 +1367,7 @@ export class Library {
 
     // The grid can hydrate hundreds of cached cards without replaying the
     // notebooks. Only a cache miss or a changed stream needs a page read.
-    async cover(document: string, signal: AbortSignal) {
+    async cover(document: string, signal: AbortSignal, allowance?: PreviewAllowance) {
         const session = this.#current
         const { entries, store, key, root } = session
         const entry = entries.find(item => item.document === document)
@@ -1263,60 +1382,142 @@ export class Library {
                 current.book.revision === book.revision && current.indexed === entry.indexed
         }
         if (!active()) return
-        const slot = await coverSlot(store, root.main.log, [key.relay, key.library, String(root.generation), document],
-            book.library, JSON.stringify([book.revision, entry.indexed]), active)
+        const slot = await bookCover(session, entry, active)
         if (!active()) return
 
+        let candidate = slot.cached
         const publish = async (result: Cover): Promise<Cover | undefined> => {
             if (!active()) return
             const saved = await slot.save(result)
             if (!active()) return
+            if (saved) candidate = result
             return saved ? result : (await this.cover(document, signal))?.cached
         }
         // A scratch download cannot contain this browser's queued edits.
+        const mayTransfer = () => active() && !session.trash.has(document)
         const canDownload = async () => {
             if (slot.local && (await LocalLog.pendingStreams(store)).includes(book.library)) return false
-            return active()
+            return mayTransfer()
         }
-        const fallback = async () => {
+        // A scratch reader verifies the same sheet as a locally opened book.
+        // A downloaded thumbnail has no input proof and cannot be reoffered.
+        const offer = async (tag: string, limit: PreviewAllowance, sent: () => void) => {
+            const current = candidate
+            if (!current?.input || !current.image || current.tag !== tag || !mayTransfer() || limit.requests <= 0 ||
+                (await LocalLog.pendingStreams(store)).includes(book.library) || !mayTransfer()) return
+            const vault = Vault.from_hex(book.library, book.key)
+            let data: Uint8Array | undefined
+            try { data = paperPacket(vault, current) } finally { vault.free() }
+            if (!data) return
+            const stop = AbortSignal.any([lifetime, AbortSignal.timeout(6000)])
+            const authorization = 'Bearer ' + await credential(session.token, stop)
+            stop.throwIfAborted()
+            if (!mayTransfer() || limit.requests <= 0 || limit.bytes < data.length) return
+            limit.requests--
+            limit.bytes -= data.length
+            sent()
+            const response = await fetch(key.relay + '/api/encrypted/v3/' + book.library + '/browser-cover', {
+                method: 'PUT', signal: stop, cache: 'no-store', credentials: 'omit', redirect: 'error',
+                referrerPolicy: 'no-referrer',
+                headers: {
+                    authorization, accept: coverMedia, 'x-weft-generation': String(root.generation), 'x-base-revision': tag,
+                    'x-weft-directory': key.library + '/' + root.main.tag, 'content-type': 'application/octet-stream',
+                },
+                body: new Uint8Array(data),
+            })
+            await response.body?.cancel()
+            if (response.ok) return 'stored'
+            if ([403, 404, 429, 507].includes(response.status)) limit.requests = 0
+            else if (response.status >= 500 || response.status === 408) return 'retry'
+        }
+        const fallback = async (source: 'large' | 'offered' = 'large') => {
             if (!await canDownload()) return
             const stop = AbortSignal.any([lifetime, AbortSignal.timeout(15_000)])
             const stream = new Stream({ ...book, relay: key.relay }, {
                 store: new MemoryStorage(), token: s => credential(session.token, s), signal: stop,
-                generation: root.generation, budget: new PreviewBudget(true),
+                generation: root.generation, budget: new PreviewBudget(true, allowance),
             })
             try {
-                const result = await legacyCover(stream)
+                const result = await legacyCover(stream, book.kind !== 'notebook')
                 stop.throwIfAborted()
+                // Another save can invalidate the offer between sizes and
+                // inventory. Don't label its new, potentially cheap sheet blank.
+                if (source === 'offered' && !result.image) {
+                    if (result.obsolete) {
+                        if (this.#obsoleteCovers.size >= 512) this.#obsoleteCovers.clear()
+                        this.#obsoleteCovers.add(result.obsolete)
+                    }
+                    return
+                }
+                if (slot.upgrade && result.tag === slot.cached?.tag) return slot.cached
                 return publish(result)
             } finally { stream.close() }
         }
-        const draw = async (source: 'local' | 'online', paint: CoverRenderer) => {
-            const online = source === 'online'
+        const draw = async (source: 'local' | 'online' | 'checkpoint', paint: CoverRenderer) => {
+            const online = source !== 'local'
             if (online ? !await canDownload() : !slot.local || !active()) return
             const stop = AbortSignal.any([lifetime, AbortSignal.timeout(online ? 15_000 : 60_000)])
-            const { book: reader, tip } = await this.#open(document, { preview: source, budget: new PreviewBudget(online) },
+            const budget = new PreviewBudget(online, allowance)
+            const { book: reader, tip } = await this.#open(document, { preview: online ? 'online' : 'local', budget, paper: book.kind !== 'notebook' },
                 stop, online ? new MemoryStorage() : undefined)
             try {
                 const content = await reader.read(tip, 'content')
                 if (!content) return
                 const metadata = await reader.read(tip, 'metadata')
-                const page = selectedPage(document_pages(content), decode(content), metadata ? decode(metadata) : {})
+                const settings = decode(content)
+                const page = selectedPage(document_pages(content), settings, metadata ? decode(metadata) : {})
+                const landscape = settings.orientation === 'landscape'
                 if (!page || !active()) return
                 const data = await reader.page(tip, page, 'preview')
-                const image = await paint(data, async name => {
+                const photos = data.doc.blocks.flatMap(block => block.type === 'sceneImageInfo'
+                    ? block.images.map(photo => photo.filename.value) : [])
+                const input = coverInput(reader.main, tip, page, data.source, data.template, photos, landscape)
+                const prior = slot.previous ?? (online ? slot.cached : undefined)
+                if (prior?.input === input)
+                    return publish({ tag: reader.main.tag, input, image: prior.image })
+                // A checkpoint can put the entire first page within reach
+                // even when the rest of the book contains hundreds of photos.
+                // Count only uncached objects visible on the selected sheet.
+                function* objects(names: string[]) {
+                    if (data.source?.fileIndex != null) yield* reader.main.log.read_objects(tip, 'pdf')
+                    for (const name of new Set(names)) {
+                        if (!valid_asset_filename(name)) throw Error('Invalid preview image')
+                        yield* reader.main.log.read_objects(tip, page + '/' + name)
+                    }
+                }
+                let refused = 0
+                const fits = async (names: string[]) => {
+                    const count = await reader.main.previewRequests(objects(names))
+                    if (count <= budget.remainingRequests) return true
+                    refused = count
+                    return false
+                }
+                const image = await paint({ ...data, landscape }, async name => {
                     stop.throwIfAborted()
                     if (name === 'pdf' && data.source?.fileIndex != null) return reader.read(tip, 'pdf')
                     if (!valid_asset_filename(name)) throw Error('Invalid preview image')
                     const bytes = await reader.read(tip, page + '/' + name)
                     if (!bytes || !valid_image(name, bytes)) throw Error('Missing preview image')
                     return bytes
-                }, stop)
+                }, stop, online && photos.length ? fits : undefined)
                 stop.throwIfAborted()
-                return publish({ tag: reader.main.tag, image })
+                // A newer checkpoint for this same revision could leave
+                // more requests free on the next attempt. Only remember
+                // an absence when even the cheapest checkpoint cannot help.
+                if (refused) {
+                    if (source === 'checkpoint' && budget.remainingRequests > 0) {
+                        const cover = await legacyCover(reader.main, book.kind !== 'notebook', reader.main.tag)
+                        stop.throwIfAborted()
+                        if (cover.image) return publish(cover)
+                    }
+                    if (refused <= PreviewBudget.maxAttachments) return
+                    return publish({ tag: reader.main.tag, image: undefined })
+                }
+                return publish({ tag: reader.main.tag, image, input })
             } finally { reader.close() }
         }
-        return { cached: slot.cached, local: slot.local, paper: book.kind !== 'notebook', draw, fallback }
+        return { offer, cached: slot.cached, previousTag: slot.previous?.tag, upgrade: slot.upgrade,
+            expire: slot.expire, local: slot.local, paper: book.kind !== 'notebook', draw, fallback }
     }
 
     async setSync(document: string, enabled: boolean) {
@@ -1357,25 +1558,34 @@ export class Library {
         if (!file.size || file.size > 2 * pieceSize) throw invalid
         try {
             const bytes = new Uint8Array(await file.arrayBuffer())
-            const blocks = [...readBlocks(bytes, { strictFraming: true })]
-            if (!blocks.some(b => b.type === 'treeNode' || b.type === 'rootText') ||
-                blocks.some(b => b.type === 'raw' || b.type === 'sceneImageInfo' && b.images.length ||
-                    b.type === 'sceneImageItem' && !b.deletedLength || b.type === 'sceneGlyphItem' && b.glyph)) throw invalid
-            const visited = new Set<Group>()
-            const visit = (group: Group, depth: number) => {
-                if (depth > 128 || visited.has(group)) throw invalid
-                visited.add(group)
-                for (const [, child] of group.children.entries()) if (child.kind === 'group') visit(child, depth + 1)
-            }
-            visit(buildTree(blocks).root, 0)
-            parseTextPage(bytes)
-        } catch { throw invalid }
+            const ink = inspectInk(bytes, 'loose')
+            if (ink !== bytes) file = new Blob([new Uint8Array(ink)], { type: file.type })
+        } catch (error) {
+            if (error instanceof BookImportError) throw error
+            throw invalid
+        }
         return this.#create('notebook', name, parent, document, { file })
+    }
+
+    async importBook(name: string, parent: string, document: string, file: Blob, source: BookSource) {
+        name = itemName(name)
+        if (!uuid.test(document)) throw Error('Invalid library entry')
+        const account = this.#current.signal
+        const signal = account ? AbortSignal.any([account, this.#children.signal]) : this.#children.signal
+        const book = await importBook(file, name, parent, document, source, signal)
+        signal.throwIfAborted()
+        // Page and image IDs are generated locally. A retry must match the
+        // original input even if a reload has discarded those generated IDs.
+        const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
+        signal.throwIfAborted()
+        const request = Vault.id(encode(['import', document, name, parent, book.kind, base64(new Uint8Array(hash))]))
+        return this.#create(book.kind, name, parent, document, { file, book: { ...book, request } })
     }
 
     async #sameImport(document: string, media: Media) {
         const { book } = await this.open(document)
         try {
+            if (media.book) return !!book.main.log.requested(media.book.request)
             let first: string | undefined
             for (const row of book.trace()) if (row.action === 'edit' || row.action === 'import') { first = row.revision; break }
             if (!first || !sameBytes(await book.read(first, 'api/pdf') ?? null, media.copy ? encode(media.copy) : null)) return false
@@ -1388,7 +1598,7 @@ export class Library {
         } finally { book.close() }
     }
 
-    async #create(kind: 'notebook' | 'folder' | 'pdf', name: string, parent: string, document: string, media?: Media) {
+    async #create(kind: BookImport['kind'] | 'folder', name: string, parent: string, document: string, media?: Media) {
         name = itemName(name)
         if (typeof document !== 'string' || !uuid.test(document)) throw Error('Invalid library entry')
         const { signal } = this.#current
@@ -1415,7 +1625,7 @@ export class Library {
                     createdTime: now, lastModified: now, new: false, pinned: false, source: '' }) }
             } else {
                 if (!prepared) {
-                    const identity = JSON.stringify([document, name, parent, media?.pdfPages, media?.landscape, media?.copy])
+                    const identity = JSON.stringify([document, name, parent, media?.pdfPages, media?.landscape, media?.copy, media?.book?.request])
                     const retry = media && this.#imports.get(media.file)
                     prepared = retry?.identity === identity ? retry.prepared
                         : await prepareBook(this, newNotebookKey(relay), document, name, parent, lifetime, media)
@@ -1473,7 +1683,8 @@ export class Library {
                 } finally { book.close() }
             }
             const item = this.list(true).find(entry => entry.document === source)
-            if (!item || item.listingRevision !== revision || item.kind !== 'notebook' && item.kind !== 'pdf')
+            if (!item || item.listingRevision !== revision ||
+                item.kind !== 'notebook' && item.kind !== 'pdf' && item.kind !== 'epub')
                 throw staleCopy()
             const { book, tip: version } = await this.open(source)
             try {
@@ -1494,7 +1705,7 @@ export class Library {
                             changes.put('origin/point', undefined, sealOrigin(root.main, key.library, source, original.pin(version), data.pairs, request))
                             changes.request(request)
                         } catch (error) { changes.free(); throw error }
-                        prepared = sealBook(copy, key, document, metadata, item.kind, changes, 'import')
+                        prepared = newBook(key, document, metadata, item.kind, { sealed: copy.prepare(changes, 'import') })
                         if ((this.#copyPins.get(document) ?? version) !== version) throw staleCopy()
                         this.#copyPins.set(document, version)
                         await Notebook[transfer](prepared, relay, token, lifetime)
@@ -1543,6 +1754,8 @@ export class Library {
         if (source !== undefined && request.parent && !target) throw Error('Missing folder')
         const stale = Object.assign(Error('Read the item again'), { status: 409 })
         for (let attempt = 0; ; attempt++) {
+            // Refresh exclusions before opening children or flushing pending
+            // edits. A stale directory guard at commit would be too late.
             await this.refresh()
             const { root, entries, tip } = this.#current
             const visible = new Map(this.list(true).map(item => [item.document, item]))
@@ -1568,11 +1781,15 @@ export class Library {
             }
             // One of the relay's 128 rows is the directory. Never split a move.
             if (books > 127) throw Object.assign(Error('Move up to 127 notebooks at once'), { status: 413 })
-            const rows: Upload[] = []
+            const session = this.#current
+            const rows: Upload[] = [], receipts: ListingReceipt[] = []
             const next = entries.slice()
-            for (const [i, entry] of entries.entries()) {
-                const revision = selected.get(entry.document)
-                if (revision === undefined) continue
+            const active = () => this.#session === session && !this.#children.signal.aborted && !session.signal?.aborted
+            const prepare = async (i: number) => {
+                const entry = entries[i]!, revision = selected.get(entry.document)!
+                // Take the old slot before opening a cold child changes its
+                // local epoch. Only the exact signed pre-move tag may reuse it.
+                const prior = entry.book ? await bookCover(session, entry, active).catch(() => undefined) : undefined
                 const child = entry.book && await this.open(entry.document)
                 try {
                     // The atomic listing write compares the notebook and
@@ -1580,7 +1797,7 @@ export class Library {
                     // first so the comparison never includes a local-only save.
                     if (child && (await child.book.pending()).length) await child.book.main.sync()
                     const at = child ? child.book.main.version() : tip
-                    const { metadata: raw, row } = await (child?.book ?? root)[editListing](entry, at, revision, request, folders, source)
+                    const { metadata: raw, row, checked } = await (child?.book ?? root)[editListing](entry, at, revision, request, folders, source)
                     const meta = JSON.parse(raw)
                     const parent = meta.parent
                     if (parent && visible.get(parent)?.kind !== 'folder') throw Error('Missing folder')
@@ -1590,21 +1807,58 @@ export class Library {
                     let metadata = raw
                     if (shown && !row && shown.visibleName === meta.visibleName && shown.parent === parent &&
                         (shown.pinned ?? false) === (meta.pinned ?? false)) {
-                        if (openedTime(shown.lastOpened) >= openedTime(meta.lastOpened)) continue
+                        if (openedTime(shown.lastOpened) >= openedTime(meta.lastOpened)) return
                         metadata = JSON.stringify({ ...shown, lastOpened: meta.lastOpened })
                     } else if (shown && openedTime(shown.lastOpened) > openedTime(meta.lastOpened)) {
                         metadata = JSON.stringify({ ...meta, lastOpened: shown.lastOpened })
                     }
-                    if (metadata === entry.metadata && !row) continue
+                    if (metadata === entry.metadata && !row) return
                     const changed = { ...entry, metadata }
-                    if (row) changed.indexed = row.save.commitment
-                    if (row) rows.push(row)
+                    if (row) {
+                        changed.indexed = row.save.commitment
+                        rows[i] = row
+                        if (checked) {
+                            const cover = prior?.cached?.tag === row.tag ? prior.cached : undefined
+                            receipts.push({ entry: changed, checked, ...cover && { cover }, upgrade: !!prior?.upgrade })
+                        }
+                    }
                     next[i] = changed
                 } finally { child?.book.close() }
             }
+            // Keep one PDF at most in memory. Small unrelated notebooks can
+            // verify concurrently, but still commit as one ordered request.
+            const notes: number[] = [], paper: number[] = []
+            for (const [i, entry] of entries.entries()) {
+                if (!selected.has(entry.document)) continue
+                if (!entry.book) await prepare(i)
+                else if (entry.book.kind === 'notebook') notes.push(i)
+                else paper.push(i)
+            }
+            let failed = false
+            const worker = async (files: boolean) => {
+                while (!failed) {
+                    const i = (files ? paper.shift() : undefined) ?? notes.shift()
+                    if (i === undefined) return
+                    try { await prepare(i) } catch (error) { failed = true; throw error }
+                }
+            }
+            const prepared = await Promise.allSettled([worker(true), worker(false), worker(false)])
+            for (const result of prepared) if (result.status === 'rejected') throw result.reason
             if (next.every((entry, i) => entry === entries[i])) return
             try {
-                await this.#save(tip, next, rows.length ? rows : undefined)
+                await this.#save(tip, next, rows.length ? rows.filter(Boolean) : undefined)
+                if (receipts.length && active()) await keyLock(session.store, false, async () => {
+                    for (const receipt of receipts) {
+                        const { document, book, indexed } = receipt.entry
+                        const current = () => {
+                            if (!active() || session.excluded.has(document) || session.trash.has(document)) return false
+                            const entry = session.entries.find(item => item.document === document)
+                            return !!entry?.book && entry.indexed === indexed && entry.book.library === book!.library &&
+                                entry.book.key === book!.key && entry.book.revision === book!.revision
+                        }
+                        if (current()) await keepListing(session, receipt, current).catch(() => {})
+                    }
+                }).catch(() => {})
                 return
             } catch (e) {
                 if (attempt >= 2 || (e as { status?: number })?.status !== 412) throw e
@@ -2200,8 +2454,21 @@ export class Notebook {
     }
 
     static async [cacheImport](prepared:NewBook, session:OpenLibrary, signal:AbortSignal) {
-        const s = new Stream({ ...prepared.entry.book!, relay:session.key.relay }, {token:s=>credential(session.token,s), store:session.store, signal})
-        try { await s.cache.receive([prepared.sealed.save],prepared.sealed.objects) } finally { s.close() }
+        const { sealed, index } = prepared
+        const s = new Stream({ ...prepared.entry.book!, relay: session.key.relay }, {
+            token: stop => credential(session.token, stop), store: session.store, signal, generation: sealed.save.generation,
+        })
+        try {
+            const epoch = await s.cache.receive([sealed.save], sealed.objects)
+            if (epoch && index && !signal.aborted)
+                await s.cache.checkpoint(index.info.id, index.manifest, undefined, null, epoch)
+        } finally {
+            // Keep this optional transfer off the import path, including on
+            // browsers that couldn't cache a large original locally.
+            if (index && !signal.aborted)
+                void s.publishInitialIndex(index, AbortSignal.timeout(15_000)).catch(() => {}).finally(() => s.close())
+            else s.close()
+        }
     }
 
     static async [confirmPins](key:NotebookKey, ids:string[], token:Token,signal:AbortSignal) {
@@ -2210,8 +2477,10 @@ export class Notebook {
         try {return (await s.inventory()).tag===ids[0]} finally {s.close()}
     }
 
-    async [usage](scopes:string[], signal?:AbortSignal) {
-        return json<any>(await this.main.request(this.main.path+'sizes',post(scopes,signal)))
+    async [usage](scopes:string[], signal?:AbortSignal, covers = false) {
+        const options = post(scopes, signal)
+        if (covers) options.headers = { ...options.headers, accept: coverMedia }
+        return json<any>(await this.main.request(this.main.path+'sizes',options))
     }
 
     async [windowControl](head:string,scopes:string[],action?:WindowAction,signal?:AbortSignal) {
@@ -2282,7 +2551,7 @@ export class Notebook {
     }
 
     static async [cached](key:NotebookKey,token:Token,store:KeyValueStorage,signal?:AbortSignal) {
-        const s=new Stream(key,{token:s=>credential(token,s),store,signal})
+        const s=new Stream(key,{token:s=>credential(token,s),store,signal,localOnly:true})
         try { await s.local(); return new Notebook(key,s,true) }
         catch (error) { s.close(); throw error }
     }
@@ -2292,10 +2561,13 @@ export class Notebook {
         const preview=typeof access!=='string' && 'preview' in access
         const mode=typeof access==='string' ? access : preview ? access.preview : access.pdf
         const connection={ store,token:(s:AbortSignal)=>credential(token,s),signal,generation:options.generation,
-            replayProgress:options.replayProgress,budget:preview ? access.budget : undefined }
+            replayProgress:options.replayProgress,budget:preview ? access.budget : undefined,
+            // Cover generation can reopen the same large paper just as the user
+            // starts editing. It must yield between pieces too.
+            paper:typeof access !== 'string' && ('pdf' in access || !!access.paper), localOnly:mode === 'local' }
         const stream=new Stream(key,connection)
         const book=new Notebook(key,stream,preview)
-        stream.preparingPdf=typeof access!=='string' && 'pdf' in access
+        stream.preparingPdf=connection.paper
         try {
             // A local grid cover has no network budget, outbox or writes.
             // A concurrent eviction can cost it a preview. Holding an editor
@@ -2308,6 +2580,13 @@ export class Notebook {
             await stream.local()
             if (mode === 'local' && !stream.log.count() && (await stream.cache.receipts()).length)
                 throw Error('Reconnect to open this document')
+            // An index can outlive an evicted PDF. Let the editor's local
+            // fast path retry online before it hands control to PDF.js.
+            if (!preview && mode === 'local' && connection.paper && stream.log.reduced()) {
+                const saved = new Set(await stream.cache.objectIds())
+                if (stream.log.read_objects(stream.version(), 'pdf').some(id => !saved.has(id)))
+                    throw Error('Reconnect to open this document')
+            }
             const window=windowKey(key.relay)
             const prior=await store.get(window)
             if(mode!=='local') {
@@ -2335,19 +2614,23 @@ export class Notebook {
     }
 
     static async shared(relay:string,share:ShareKey,signal:AbortSignal) {
-        const {token,role,stream:library,generation,key}=share
-        if(!/^weft_share_[0-9a-f]{64}$/.test(token) || generation!==1 || !['view','edit'].includes(role) ||
-            !/^[0-9a-f]{32}$/.test(library) || !/^[0-9a-f]{64}$/.test(key)) throw Error('Invalid share link')
+        if(share.generation!==1 || (share.role!=='view' && share.role!=='edit')) throw Error('Invalid share link')
+        return (await Notebook.openInvitation(relay,share,signal,share.role)).book
+    }
+
+    static async openInvitation(relay:string, invitation:BranchKey & {token:string}, signal:AbortSignal, expected?:ShareKey['role']) {
+        const [share] = await Promise.all([verifyInvitation(relay,invitation,signal), init()])
+        signal.throwIfAborted()
+        const {token,role,stream:library,key}=share
+        if(expected && role!==expected) throw Error('This link has changed')
         const info={relay:origin(relay),library,key}
         const store=role==='edit' && globalThis.indexedDB ? new BrowserStorage('weft-guest/'+library) : new MemoryStorage()
         const stream=new Stream(info,{store,token:async()=>token,signal,guest:role})
         try {
-            const rights=await json<{role:string;stream:string;generation:number}>(await stream.request('/api/shares/access'))
-            if(rights.stream!==library || rights.role!==role || rights.generation!==1) throw Error('This link has changed')
             await stream.pull()
             if(!stream.log.count()) throw Error('Waiting for the first shared page')
             await (await import('./public-state')).validateSharedView(stream,stream.version())
-            return new Notebook(info,stream,role==='view')
+            return { book: new Notebook(info,stream,role==='view'), share }
         } catch (error) { stream.close(); throw error }
     }
 
@@ -2422,10 +2705,11 @@ export class Notebook {
         const key=catalogueKey(this.main,this.key.key)
         const catalogue=this.catalogue??=new Stream({library,key,relay:this.key.relay},{...this.main.connection,signal:this.signal,generation:this.generation})
         return this.branches??=ownerBranches(this.main,catalogue,()=>this.active,
-            async stream=>{
+            async (stream, previous)=>{
                 this.writable()
                 await this.writes
                 this.writable()
+                if(previous && previous!==this.active) throw Object.assign(Error('Refresh the selection'),{status:412})
                 this.displayed=undefined
                 this.active=stream
             },
@@ -2433,9 +2717,10 @@ export class Notebook {
             (key,shared,local)=>this.openBranch(key,shared,local), this[sharedTemplates])
     }
 
-    private async openBranch({stream:library,key}:BranchKey,shared:boolean,local=false):Promise<Stream>{
+    private async openBranch({stream:library,key}:BranchKey,shared:boolean,local:boolean|'fresh'=false):Promise<Stream>{
         this.writable()
         const current=this.children.get(library)
+        if(local==='fresh' && (current || this.opening.has(library))) throw Error('Branch already open')
         if(current){
             if(!current.matches(key) || !!current.connection.shared!==shared) throw Error('Branch key changed')
             return current
@@ -2449,7 +2734,11 @@ export class Notebook {
         const open=async()=>{
             try {
                 await stream.local()
-                if(local) {
+                if(local==='fresh') {
+                    // Only random, newly allocated destinations. The first write
+                    // is conditional on the relay also having the empty tag.
+                    if(stream.log.count() || stream.disagreement) throw Error('Branch already exists')
+                } else if(local) {
                     if(!stream.log.count()) throw Error('Open this branch online first')
                 } else {
                     try { await stream.pull() }
@@ -2559,9 +2848,10 @@ export class Notebook {
         if (!entry.book || metadata === before) return { metadata }
         const changes = new EditSet(), encoder = new TextEncoder()
         changes.put(key, encoder.encode(before), encoder.encode(metadata))
-        const {save,objects}=await this.main.propose(changes,'listing',tip)
-        if(objects?.size) await this.main.stage({objects})
-        return {metadata,row:{stream:this.library,tag:tip,save}}
+        const proposal = await this.main.propose(changes, 'listing', tip)
+        if (proposal.objects?.size) await this.main.stage(proposal)
+        const checked = await this.main.checkListing(proposal, tip)
+        return { metadata, row: { stream: this.library, tag: tip, save: proposal.save }, checked }
     }
 
     trace(){
@@ -2755,7 +3045,7 @@ export class Notebook {
         return { source }
     }
 
-    private async nativePage(tip: string, page: string, allowInkOnly: boolean | 'preview' = false, stream = this.active) {
+    private async nativeBytes(tip: string, page: string, stream = this.active) {
         const info = await this.pageInfo(tip, page, stream)
         const key = page + '/ink'
         const before = await stream.read(tip, key)
@@ -2763,7 +3053,13 @@ export class Notebook {
         // file in a notebook or a previously saved page is never a blank.
         const ink = before ?? (info.source && RmDocument.empty(page).serialize())
         if (!ink) throw Error('Missing native page')
-        return { key, before, ...info, doc: parseTextPage(ink, allowInkOnly) }
+        return { key, before, ...info, ink }
+    }
+
+    private async nativePage(tip: string, page: string, allowInkOnly: boolean | 'preview' = false, stream = this.active) {
+        const { ink, ...info } = await this.nativeBytes(tip, page, stream)
+        if (stream.connection.budget) await stream.connection.budget.pause(stream.signal)
+        return { ...info, doc: parseTextPage(ink, allowInkOnly) }
     }
 
     async text(tip: string, page: string) {
@@ -2838,8 +3134,9 @@ export class Notebook {
         if(pageText(current.doc)===text)return {revision:live,text}
         const before=current.doc.serialize()
         if(current.before && !sameBytes(current.before,before)) throw new PageTextError(422,'Unsupported native page')
+        const draft=extendedPage(current.doc, before)
         const id=await this.edit(()=>this.record(live,a=>{
-            const doc=parseTextPage(before)
+            const doc=parseTextPage(draft)
             doc.reserveThrough(a.native[page]??0)
             editPageText(base.doc,doc,text,a.authorUuid)
             const after=doc.serialize()
@@ -2890,7 +3187,7 @@ export class Notebook {
     private pageMatches(a:string,b:string,page:string){
         const s=this.active
         return s.log.already_restored(a,b,page) ||
-            ['ink','overlay'].every(k=>s.fingerprint(a,page+'/'+k)===s.fingerprint(b,page+'/'+k))
+            s.fingerprint(a,page+'/overlay')===s.fingerprint(b,page+'/overlay') && s.log.matching_ink(a,b,page)
     }
 
     async editorHistory(page:string,held:readonly string[]=[],frozen?:string,mode:Access = 'online'){
@@ -3022,21 +3319,41 @@ export class Notebook {
     private async savePage(parent:string,page:string,edit:string|LocalOp[],photo?:Uint8Array,author?:string,exact=false){
         if (exact) this.exactParent(parent)
         else this.requireParent(parent)
+        const stream=this.active
         const inkOnly=typeof edit!=='string' && !edit.some(op=>op.type==='edit-root-text')
         const [{key,before,doc:base},prior]=await Promise.all([
             this.nativePage(parent,page,inkOnly),this.read(parent,page+'/overlay')])
         const shapes=page+'/overlay'
-        const originalPage=base.serialize()
-        if(before && !sameBytes(before,originalPage)) throw Error('Unsupported native page')
-        let result:ApplyResult & {doc:RmDocument;overlay:OverlayDocument}={doc:base,overlay:parseOverlay(prior)}
+        const raw=base.serialize()
+        if(before && !sameBytes(before,raw)) throw Error('Unsupported native page')
+        const originalPage=inkOnly && !photo ? raw : extendedPage(base, raw)
+        // The first attempt owns this freshly parsed page. IndexedDB can retry
+        // the allocation after another tab writes, so never reuse a mutated draft.
+        let draft: { doc: RmDocument; overlay: OverlayDocument } | undefined = {
+            doc: raw === originalPage ? base : parseTextPage(originalPage, inkOnly), overlay: parseOverlay(prior)
+        }
+        type PreparedPage = {
+            authorUuid: string
+            clockFloor: number
+            changed: boolean
+            asset: string | undefined
+            next: Uint8Array | undefined
+            clock: number
+            bytes: Uint8Array
+            doc: RmDocument
+            encoded: Uint8Array | undefined
+            overlay: OverlayDocument
+            bindings: ApplyResult
+        }
+        let checked: PreparedPage | undefined
         let revision=parent
         const noop=Error('No change')
         try {
-            const build = (a: Pick<Allocation,'authorUuid'|'native'>) => {
-                const authorUuid=a.authorUuid
-                const clockFloor=a.native[page]??0
-                const doc=parseTextPage(originalPage, inkOnly)
-                let next, overlay: OverlayDocument | undefined, asset: string | undefined
+            const prepare = (authorUuid: string, clockFloor: number): (() => PreparedPage) => {
+                const doc = draft?.doc ?? parseTextPage(originalPage, inkOnly)
+                let overlay = draft?.overlay ?? parseOverlay(prior)
+                draft = undefined
+                let next: Uint8Array | undefined, asset: string | undefined
                 let bindings: ApplyResult = {}
                 if (typeof edit === 'string') {
                     doc.reserveThrough(clockFloor)
@@ -3055,7 +3372,6 @@ export class Notebook {
                             if (run.text !== undefined) checkText(run.text)
                         }
                     }
-                    overlay = parseOverlay(prior)
                     const original = encode(overlay)
                     bindings = applyOps(doc, overlay, edit, {
                         authorUuid, clockFloor, ...(author && author !== authorUuid && { plannedAuthor: author }),
@@ -3065,17 +3381,44 @@ export class Notebook {
                     overlay = parseOverlay(next ?? prior)
                 }
                 const after = doc.serialize()
-                const saved = parseTextPage(after, inkOnly)
-                if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
-                if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
-                const changed=!sameBytes(originalPage,after)
-                if(!next&&!changed) throw noop
+                return () => {
+                    const saved = parseTextPage(after, inkOnly)
+                    if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
+                    if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
+                    const changed=!sameBytes(originalPage,after)
+                    if(!next&&!changed) throw noop
+                    return { authorUuid, clockFloor, changed, asset, next, clock: doc.maxClock(),
+                        bytes: after, doc: saved, overlay, encoded: next ?? prior, bindings }
+                }
+            }
+            let prepared: PreparedPage | undefined
+            if (author && inkOnly && edit.length && !photo && stream.store instanceof IdbStorage &&
+                originalPage.byteLength >= 512 * 1024 && typeof MessageChannel !== 'undefined') {
+                // Applying and re-reading a dense page can each cost a frame.
+                // Separate those steps before starting the write transaction.
+                try {
+                    const hint = await stream.cache.draftClock(page)
+                    if (hint) {
+                        const finish = prepare(hint.authorUuid, hint.clockFloor)
+                        await inputTurn()
+                        prepared = finish()
+                    }
+                } catch {
+                    // Even a no-op must be rechecked against the reserved clock.
+                }
+            }
+            if (stream !== this.active) throw Error('Page changed')
+            const build = (a: Pick<Allocation,'authorUuid'|'native'>) => {
+                const floor = a.native[page] ?? 0
+                // Another tab may have drawn while the draft was being built.
+                const result = prepared?.authorUuid === a.authorUuid && prepared.clockFloor === floor
+                    ? prepared : prepare(a.authorUuid, floor)()
                 const batch=new EditSet()
-                if(changed) batch.put(key,before,after)
-                if(next) batch.put(shapes,prior,next)
-                if(asset) batch.put(asset,undefined,photo)
-                result={doc:saved, overlay:overlay??parseOverlay(prior),...bindings}
-                return {batch,native:{[page]:doc.maxClock()},modified:Date.now()}
+                if(result.changed) batch.put(key,before,result.bytes)
+                if(result.next) batch.put(shapes,prior,result.next)
+                if(result.asset) batch.put(result.asset,undefined,photo)
+                checked = result
+                return {batch,native:{[page]:result.clock},modified:Date.now()}
             }
             revision = exact
                 ? await this.commitExact(parent, build)
@@ -3083,15 +3426,18 @@ export class Notebook {
         } catch(error) {
             if(error!==noop) throw error
         }
-        if(revision!==parent){
-            // Replay may renumber authors when a new one joins. Feed the
-            // next gesture the exact native slots and text origins it will edit.
-            const [{ doc }, overlay]=await Promise.all([
-                this.nativePage(revision,page,inkOnly),this.read(revision,shapes)])
-            result.doc=doc
-            result.overlay=parseOverlay(overlay)
+        if (revision === parent) {
+            return { revision, doc: parseTextPage(raw, inkOnly), overlay: parseOverlay(prior) }
         }
-        return {revision,...result}
+        // Replay can renumber native slots and update overlay references.
+        // Reuse the round-trip checks only for byte-identical results.
+        const [{ ink }, overlay] = await Promise.all([
+            this.nativeBytes(revision, page), this.read(revision, shapes)])
+        return {
+            revision, ...checked?.bindings,
+            doc: checked && sameBytes(ink, checked.bytes) ? checked.doc : parseTextPage(ink, inkOnly),
+            overlay: checked && sameBytes(overlay ?? null, checked.encoded ?? null) ? checked.overlay : parseOverlay(overlay),
+        }
     }
 
     async pageNames(tip: string, pages?: string[]) {
@@ -3283,7 +3629,7 @@ export class Notebook {
         let checkpoint = await this.store.getPair(slot, cameras).catch(() => [null, null] as const)
         const [prior, data] = checkpoint
         type Camera = { x: number; y: number; z: number }
-        type View = { page: string; centered?: boolean } & (Camera | { z?: never })
+        type View = { page: string } & (Camera | { z?: never })
         const readViews = (bytes: Uint8Array | null): View[] =>
             JSON.parse(bytes && this.openPosition(stream,'cameras', bytes) || '[]')
         const views = readViews(data)
@@ -3298,15 +3644,14 @@ export class Notebook {
                     const prior = view(page)
                     return prior?.z === undefined ? undefined : prior
                 },
-                centered: view(page)?.centered,
-                save: async (camera: Camera | { centered: boolean }) => {
+                save: async (camera: Camera) => {
                     if (this.preview) return
                     // A tab may have opened the page long before another tab
                     // moved its camera. Reapply just this view on a conflict.
                     for (;;) {
                         const [bookmark, packet] = checkpoint
                         const current = packet === data ? views : readViews(packet)
-                        const updated = { page, ...current.find(v => v.page === page), ...camera }
+                        const updated = { page, x: camera.x, y: camera.y, z: camera.z }
                         const recent = [updated, ...current.filter(v => v.page !== page)].slice(0, 32)
                         const next = this.sealPosition(stream,'cameras', JSON.stringify(recent))
                         if (!this.store.commitSave) return this.store.set(cameras, next)
@@ -3334,7 +3679,6 @@ export class Notebook {
 }
 
 export async function openSharedBranch(relay:string,share:ShareKey,signal:AbortSignal){
-    await init()
     return Notebook.shared(relay,share,signal)
 }
 

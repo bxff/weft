@@ -80,10 +80,9 @@ enum HeldInk {
 #[derive(Default, Clone)]
 pub struct Batch {
     entries: BTreeMap<String, FileChange>,
-    // The archive importer has to check some native edits before choosing
-    // between direct replay and a restoration. Retain the verified delta
-    // instead of both full pages. This is never populated by ordinary edits.
-    imported_ink: BTreeMap<String, Change>,
+    // Both archive import and overlay reconciliation inspect native edits
+    // before signing. Keep the verified delta instead of both full pages.
+    captured_ink: BTreeMap<String, Change>,
     // Newly recovered archive selections and edits to their exact held bytes
     // use digest-checked replacements. Prior signed imports never opt in.
     held_ink: BTreeMap<String, HeldInk>,
@@ -109,7 +108,7 @@ pub struct Batch {
 impl Batch {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
-            && self.imported_ink.is_empty()
+            && self.captured_ink.is_empty()
             && self.inherited.is_empty()
             && self.legacy.is_empty()
             && self.fork.is_none()
@@ -117,9 +116,9 @@ impl Batch {
 
     fn accepts(&self, key: &str) -> bool {
         key_ok(key)
-            && self.entries.len() + self.imported_ink.len() < MAX_KEYS
+            && self.entries.len() + self.captured_ink.len() < MAX_KEYS
             && !self.entries.contains_key(key)
-            && !self.imported_ink.contains_key(key)
+            && !self.captured_ink.contains_key(key)
     }
 
     pub(crate) fn import_ink(&mut self, key: String, edit: ink::NativeChange) -> R<()> {
@@ -127,7 +126,7 @@ impl Batch {
             return Err(INVALID);
         }
         if !edit.is_empty() {
-            self.imported_ink.insert(key, Change::Native(edit));
+            self.captured_ink.insert(key, Change::Native(edit));
         }
         Ok(())
     }
@@ -143,7 +142,7 @@ impl Batch {
             return Err(INVALID);
         }
         let full = ink::archive_append(before, bytes, prefix).ok_or(INVALID)?;
-        self.imported_ink.insert(
+        self.captured_ink.insert(
             key,
             Change::ArchiveAppend(
                 before.normalized_hash(),
@@ -185,7 +184,7 @@ impl Batch {
     ) -> R<()> {
         if !key_ok(&key)
             || key.ends_with("/ink")
-            || self.entries.len() + self.imported_ink.len() >= MAX_KEYS
+            || self.entries.len() + self.captured_ink.len() >= MAX_KEYS
         {
             return Err(INVALID);
         }
@@ -570,7 +569,7 @@ impl Log {
         }
         let reading = self.reading_page(&changes, observed);
         let mut objects = changes.staged;
-        let mut edits = changes.imported_ink;
+        let mut edits = changes.captured_ink;
         for (key, (before, after)) in changes.entries {
             if let Some(mut change) = Change::capture(
                 self,
@@ -799,7 +798,12 @@ impl Log {
                 .chain(body.inherited.iter().flat_map(|c| c.edits.values()))
             {
                 if let Some(c) = file.chunks() {
-                    c.verify(&self.vault, delta::ASSET, &mut load)?;
+                    // A canceled cache write may retry this exact save. The
+                    // cooperative reader already checked every ID, length and
+                    // the file digest against this incoming representation.
+                    if !c.checked_as_paper(pdf.as_deref()) {
+                        c.verify(&self.vault, delta::ASSET, &mut load)?;
+                    }
                 }
             }
             return Ok(false);

@@ -26,7 +26,11 @@
         error: string
     } = $props()
 
-    const cover = previews(() => library, () => online, () => revision, () => opening)
+    const cover = previews(() => library, () => online, () => revision, () => opening || busy || !!moving || !!dragged, () => {
+        if (readOnly) return []
+        const shown = new Set(notebooks.map(item => item.document))
+        return library.list(true).filter(item => item.kind !== 'folder' && !item.availability && !shown.has(item.document))
+    })
     let selected = $state.raw<string[]>([])
     let moving = $state.raw<Item[]>()
     let dragged = $state.raw<Item>()
@@ -227,7 +231,7 @@
                     {#if !item.availability}
                         {#key item.listingRevision}
                             <img use:cover data-document={id} hidden alt="" draggable="false"
-                                class="absolute inset-0 h-full w-full bg-gray-1 object-cover object-top" />
+                                class="absolute inset-0 h-full w-full bg-gray-1 object-contain object-top" />
                         {/key}
                     {/if}
                     {#if selecting() && !item.availability}{@render check(id)}{/if}
@@ -235,19 +239,29 @@
                 <span class="wf-library-card-title" title={item.metadata.visibleName}>{item.metadata.visibleName}</span>
                 {#if item.availability}<span class="sr-only">{syncLabel(item)}</span>{/if}
             {/snippet}
-            {#if selecting() || item.availability}
-                <button class="wf-library-card-link block w-full text-left cursor-pointer" disabled={busy || selecting() && !!item.availability}
+            {#if item.availability}
+                <button class="wf-library-card-link block w-full text-left cursor-pointer" disabled={busy || selecting()}
                     aria-describedby={item.metadata.pinned ? 'library-pinned' : undefined}
-                    aria-pressed={selecting() && !item.availability ? checked.has(id) : undefined}
-                    onclick={() => selecting() ? toggle(id) : visit(item)}>
+                    onclick={() => visit(item)}>
                     {@render card()}
                 </button>
             {:else}
-                <a class="wf-library-card-link block w-full text-left cursor-pointer" href={'/library#' + library.id + '/app/' + id}
+                <!-- Keep the image, observer and blob URL through selection changes. -->
+                <a class="wf-library-card-link block w-full text-left cursor-pointer"
+                    href={selecting() ? undefined : '/library#' + library.id + '/app/' + id}
+                    role={selecting() ? 'button' : undefined}
+                    tabindex={selecting() ? 0 : undefined}
+                    aria-pressed={selecting() ? checked.has(id) : undefined}
                     aria-describedby={item.metadata.pinned ? 'library-pinned' : undefined}
-                    inert={busy} draggable={!readOnly}
+                    inert={busy} draggable={!readOnly && !selecting()}
                     ondragstart={e => drag(e, item)} ondragend={() => { dragged = undefined; target = '' }}
+                    onkeydown={event => {
+                        if (!selecting() || event.key !== ' ' && event.key !== 'Enter') return
+                        event.preventDefault()
+                        if (!event.repeat) toggle(id)
+                    }}
                     onclick={event => {
+                        if (selecting()) { event.preventDefault(); toggle(id); return }
                         if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
                         event.preventDefault()
                         visit(item)

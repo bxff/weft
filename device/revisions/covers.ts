@@ -10,7 +10,15 @@ const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 const digest = (inputs: unknown[]) => Vault.id(encoder.encode(JSON.stringify(inputs)))
 
-export type Cover = { tag: string; image: Uint8Array | undefined }
+export type Cover = { tag: string; image: Uint8Array | undefined; input?: string }
+
+// An edit to another sheet changes the notebook tag without changing the
+// cover. Check the actual background, marks and photo bytes before reuse.
+export function coverInput(stream: Stream, tip: string, page: string, source: unknown, template: string | undefined,
+    photos: string[], landscape: boolean) {
+    const fields = ['ink', 'overlay', ...photos]
+    return digest([page, source, landscape, template, fields.map(key => [key, stream.fingerprint(tip, page + '/' + key)])])
+}
 
 function validCover(bytes: Uint8Array) {
     if (bytes.length > 4 << 20 || !valid_image('cover.png', bytes)) return false
@@ -19,10 +27,54 @@ function validCover(bytes: Uint8Array) {
     return width <= 4096 && height <= 4096 && width * height <= 4_000_000
 }
 
+// A private PNG chunk after IHDR binds the pixels to the revision
+// inside the per-book envelope. Older PNG readers can skip it.
+const afterHeader = 33
+export const coverMedia = 'application/vnd.weft.covers+json; version=4'
+const marker = (tag: string, version = 4) => 'wfSt' + digest(['sheet-' + version, tag])
+
+// The v3 PDF renderer already centered the PDF. Its 384 × 512 output
+// can be reused. An inserted notebook sheet in a PDF used 288 × 384.
+function paperRaster(image: Uint8Array) {
+    if (image.length < 24) return false
+    const view = new DataView(image.buffer, image.byteOffset, image.byteLength)
+    return view.getUint32(16) === 384 && view.getUint32(20) === 512
+}
+
+function rasterVersion(image: Uint8Array, tag: string) {
+    const offset = afterHeader + 4
+    if (decoder.decode(image.subarray(offset, offset + 4)) !== 'wfSt') return 'tablet'
+    const proof = decoder.decode(image.subarray(offset, offset + 68))
+    if (proof === marker(tag)) return 'current'
+    if (proof === marker(tag, 3)) return 'previous'
+    return 'invalid'
+}
+
+export function paperPacket(vault: Vault, value: Cover) {
+    const image = value.image
+    if (!value.input || !image || !validCover(image)) return
+    const body = encoder.encode(marker(value.tag))
+    const added = body.length + 8 // length, type + payload, CRC
+    if (image.length + added > 256 << 10) return
+    const marked = new Uint8Array(image.length + added)
+    const view = new DataView(marked.buffer)
+    marked.set(image.subarray(0, afterHeader))
+    view.setUint32(afterHeader, body.length - 4)
+    marked.set(body, afterHeader + 4)
+    let crc = 0xffffffff
+    for (const byte of body) {
+        crc ^= byte
+        for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0)
+    }
+    view.setUint32(afterHeader + added - 4, crc ^ 0xffffffff)
+    marked.set(image.subarray(afterHeader), afterHeader + added)
+    return vault.seal(Kind.Cover, marked)
+}
+
 // A cold, oversized file may still have an old encrypted thumbnail. Only
 // use a matching version. Cache a miss until a normal open or a new tag.
-export async function legacyCover(stream: Stream): Promise<Cover> {
-    const { tag } = await stream.inventory()
+export async function legacyCover(stream: Stream, paper = false, knownTag?: string): Promise<Cover & { obsolete?: string }> {
+    const tag = knownTag ?? (await stream.inventory()).tag
     const blank = { tag, image: undefined }
     const response = await stream.request(stream.path + 'cover').catch(error => {
         if (error.status !== 404) throw error
@@ -37,7 +89,11 @@ export async function legacyCover(stream: Stream): Promise<Cover> {
     if (packet.length > (4 << 20) + 57) return blank
     try {
         const image = stream.vault.open(Kind.Cover, id, packet)
-        return validCover(image) ? { tag, image } : blank
+        if (!validCover(image)) return blank
+        const version = rasterVersion(image, tag)
+        if (version === 'invalid') return blank
+        if (version === 'previous' && !(paper && paperRaster(image))) return { ...blank, obsolete: id }
+        return { tag, image }
     } catch { return blank }
 }
 
@@ -57,29 +113,73 @@ export function selectedPage(pages: string[], content: {
 // The directory key protects both the pixels and inventory tag. Only an
 // opaque slot and ciphertext size are visible in the browser's cache index.
 export async function coverSlot(store: KeyValueStorage, root: ClientLog, scope: string[], stream: string,
-    listing: string, active: () => boolean) {
+    listing: string, active: () => boolean, paper = false) {
     const path = prefix + digest([...scope, stream])
     const cursor = 'v3/' + stream + '/changed'
     const [prior, epoch] = await store.getPair(path, cursor)
     let packet = prior
-    const binding = path + '/' + digest([listing, epoch && Vault.id(epoch)])
+    const priorBinding = path + '/' + digest([listing, epoch && Vault.id(epoch)])
+    const currentBinding = priorBinding + '/preview-4'
+    const binding = paper ? currentBinding + '/paper-2' : currentBinding
+    // A new geometry changes the local binding even when the book itself has
+    // not changed. The stored epoch also lets us reuse an unchanged sheet.
+    const sheet = digest([listing, paper])
+    const rendered = path + '/sheet-4/' + sheet
+    const stamp = digest([epoch && Vault.id(epoch)])
+    const valid = (id: string) => /^[0-9a-f]{64}$/.test(id)
+    let previous: Cover | undefined
+    let upgrade = false
     let cached: Cover | undefined
     if (active() && packet && packet.length <= (4 << 20) + 256) {
         try {
-            const bytes = root.open_local(binding, packet)
+            let bytes: Uint8Array, input: string | undefined, stale = false
+            try {
+                try { bytes = root.open_local(rendered, packet) } catch (error) {
+                    if (!paper) throw error
+                    bytes = root.open_local(path + '/sheet-3/' + sheet, packet)
+                    if (!paperRaster(bytes.subarray(192))) throw error
+                }
+                stale = decoder.decode(bytes.subarray(0, 64)) !== stamp
+                input = decoder.decode(bytes.subarray(64, 128))
+                bytes = bytes.subarray(128)
+            } catch {
+                const open = (base: string) => {
+                    if (!paper) return root.open_local(base, packet!)
+                    try { return root.open_local(base + '/paper-2', packet!) } catch {
+                        const data = root.open_local(base, packet!)
+                        upgrade = true
+                        return data
+                    }
+                }
+                try { bytes = open(currentBinding) } catch (error) {
+                    // Before sheet proofs, browser drawings and tablet images
+                    // shared a slot. Only the PDF frame is safe to carry over.
+                    if (!paper) throw error
+                    bytes = open(priorBinding)
+                    if (!paperRaster(bytes.subarray(64))) throw error
+                }
+            }
             const tag = decoder.decode(bytes.subarray(0, 64))
             const image = bytes.length > 64 ? bytes.subarray(64) : undefined
-            if (/^[0-9a-f]{64}$/.test(tag) && (!image || validCover(image))) cached = { tag, image }
+            // Downloads were authenticated at their source tag. A later
+            // metadata-only move can legitimately rebind the same pixels.
+            if (valid(tag) && (input === undefined || valid(input)) && (!image || validCover(image))) {
+                const cover = input ? { tag, image, input } : { tag, image }
+                if (stale) previous = cover
+                else cached = cover
+            }
         } catch { /* Absent, stale or damaged optional data can always be redrawn. */ }
     }
 
-    async function save({ tag, image }: Cover) {
+    let persisted = cached?.tag
+    async function save({ tag, image, input }: Cover) {
         if (!active()) return false
-        if (!/^[0-9a-f]{64}$/.test(tag) || image && !validCover(image)) throw Error('Invalid preview')
-        const bytes = new Uint8Array(64 + (image?.length ?? 0))
-        bytes.set(encoder.encode(tag))
-        if (image) bytes.set(image, 64)
-        const next = root.seal_local(binding, bytes)
+        if (!valid(tag) || input !== undefined && !valid(input) || image && !validCover(image)) throw Error('Invalid preview')
+        const header = encoder.encode(input ? stamp + input + tag : tag)
+        const bytes = new Uint8Array(header.length + (image?.length ?? 0))
+        bytes.set(header)
+        if (image) bytes.set(image, header.length)
+        const next = root.seal_local(input ? rendered : binding, bytes)
         // Compare the local notebook epoch and previous cover together.
         // An edit or another tab's newer preview wins over a slow render.
         const saved = await store.update([covers, path, cursor], ([index, old, now]) => {
@@ -109,8 +209,17 @@ export async function coverSlot(store: KeyValueStorage, root: ClientLog, scope: 
             const [latest, now] = await store.getPair(path, cursor)
             return active() && sameBytes(latest, packet) && sameBytes(now, epoch)
         }
-        if (saved) packet = next
+        if (saved) {
+            packet = next
+            persisted = tag
+        }
         return saved
     }
-    return { cached, local: !!epoch, save }
+    // A new tag is confirmed but the size lookup or render failed.
+    // Keep the old tag for the next inventory check, with no old pixels.
+    // The same packet + epoch check protects a concurrent successful draw.
+    async function expire(tag: string) {
+        if (tag === persisted) await save({ tag, image: undefined })
+    }
+    return { cached, previous, epoch, expire, upgrade: upgrade && !!cached?.image, local: !!epoch, save }
 }

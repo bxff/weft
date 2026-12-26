@@ -8,6 +8,7 @@ pub(super) use order::TextOrder;
 
 /// Only check new output. The bytes of an original observation stay intact
 /// even when the reader would later partition a long run at an insertion.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn tablet_text_compatible(page: &[u8]) -> bool {
     let Some(mut data) = page.strip_prefix(HEADER) else {
         return false;

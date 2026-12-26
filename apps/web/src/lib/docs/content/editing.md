@@ -13,6 +13,8 @@ Choose the page number or name to jump to a page. Its menu lets you **Rename pag
 
 Bookmark the page in your browser. The link requires the same account. This browser remembers your zoom and position on recent pages.
 
+If you import an EPUB, your notes stay on the pages laid out at import. The original EPUB download contains the book without your handwriting.
+
 In a notebook, open **Page templates** to choose a background from your tablet.
 
 ## Did my edit sync?
@@ -30,12 +32,12 @@ Open the branch menu to compare pages.
 - **Update from Main** brings recent edits into the branch. Check the preview, choose **Use Main** or **Use branch** where the edits overlap, then choose **Update branch**.
 - **Review changes** shows what will reach your tablet. If you choose **Keep page** and the PDF has changed, check that the marks still line up. Confirm the changes, then choose **Merge into Main**. Weft archives the branch and closes its public links.
 
-Choose **Share** in the notebook toolbar. Anyone with a link can open all the shared pages without an account or password. Use **Share from** to switch to an existing branch.
+Choose **Share** on the page you want someone to see first. Anyone with the link can open it without an account or password. Choose **Share from** to use a different branch.
 
-- **Create view link** shares a preview of the version on screen. To share an earlier version of Main, select it in **History** first. Later edits stay private. Revoke the link to share a different version. Older live view links still include future edits until you revoke them.
-- **Create edit link** on Main creates a separate branch called **Shared edits**. On an existing branch, it shares that branch. People can see future branch edits, draw and erase on existing pages, and use up to 64 MiB of your storage. Open the branch to sync their edits. Review and merge the changes you want to send to Main.
+- **View only** shares a fixed preview. Choose **This page only** or **All pages**, then **Create view link**. For an earlier version, open it in **History** first. Revoke a preview to replace it. Older live view links still show new edits until you revoke them.
+- **Can edit** shares all pages of a branch. On Main, **Create edit link** makes a branch called **Shared edits**. Guests can see later edits, draw and erase on existing pages, and use up to 64 MiB of your storage. Open the branch to sync their edits. Review changes before merging into Main.
 
-Both links include original PDFs and photos with their embedded information. Guests see a picture of each available notebook background. Page names, unused templates, private history and other notebooks stay private. Revoking a link stops future access. People keep any copies they saved.
+A single-page preview uses a picture of that sheet. Sharing all pages includes the PDF. For books, guests get the pages you wrote on. The original EPUB stays private. Photos on shared pages can contain metadata. Guests see available notebook templates as images. Page names, unused templates, other notebooks and private history stay private. Revoking a link stops future access. People can keep copies they saved.
 
 ## When edits overlap
 

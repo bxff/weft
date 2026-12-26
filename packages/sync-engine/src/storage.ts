@@ -42,7 +42,10 @@ type SaveCommit = {
 type SaveResult = 'committed' | 'conflict' | 'inactive'
 
 export function sameBytes(a: Uint8Array | null, b: Uint8Array | null): boolean {
-    return a === b || (!!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]))
+    if (a === b) return true
+    if (!a || !b || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+    return true
 }
 
 function validateSave({ checkpoint, writes }: SaveCommit): void {

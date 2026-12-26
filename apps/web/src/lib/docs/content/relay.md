@@ -92,6 +92,28 @@ The [relay](https://github.com/bxff/weft/blob/main/apps/cloud/src/shares.ts) loo
 
 The relay sees identifiers, sizes, ranges and request times. [Free sync](/docs/library#free-sync) also tracks opens and tablet confirmations. For earlier accounts awaiting transfer and older readable backups, see [Privacy](/privacy#information-we-use).
 
+## Fetch a cover without opening a book
+
+A second browser can show the cover of an 80 MiB PDF without downloading the PDF. The first browser renders the page locally, encrypts the image and sends it to `PUT /api/encrypted/v3/{stream}/browser-cover`. The next browser reads `GET /api/encrypted/v3/{stream}/cover`. Neither request adds a save.
+
+The [relay](https://github.com/bxff/weft/blob/main/apps/cloud/src/library-routes.ts) keeps one row per `(user_id, library)` in `encrypted_covers`. Here `library` identifies the private notebook stream.
+
+| Column | What it tells the reader |
+| --- | --- |
+| `tip` | Which history tag the preview belongs to. An upload for an older tag gets a 409. |
+| `bytes`, `id` | The encrypted image packet and its SHA-256 digest. The relay checks the digest on read and uses it as the ETag. |
+| `renderer`, `renderer_id` | A compatibility version shared by tablet and browser previews. It applies only while `renderer_id` matches `id`, in case an older server replaced the image. |
+
+The owner’s browser sends `Accept: application/vnd.weft.covers+json; version=4` with `POST /api/encrypted/v3/changes`, the directory’s `POST /sizes` and `PUT /browser-cover`. Without that header a browser upload gets version 0.
+
+For example, a tablet uploads a four-page notebook. The first browser has never opened it. While the library is visible, the browser asks `/sizes` which books already have usable previews. For a small notebook with none, it reads the signed saves into memory and draws the selected page. It keeps a fingerprint of that sheet, including its background, ink, overlay and photos, in the encrypted local cache.
+
+The browser sends the notebook’s inventory tag to `/changes`. A match in `needed` means the owner can supply a preview. A match in `available` means the relay already has one. If the tag has changed, the browser checks the new page before sending anything. Moving a notebook or writing on a different page can change its tag without changing those pixels.
+
+The next browser verifies the encrypted preview against the current tag. If the packet is damaged, it can still draw a small sheet. The grid stops short of downloading a book over 4 MiB to draw one cover. For a small book with at least 15 live objects, `/sizes` can point to a checkpoint. The browser checks that the selected page fits within 16 requests before fetching its photos.
+
+A browser can upload up to 256 KiB of image data per cover. Each account gets at most 64 MiB for covers, counting the encrypted bytes plus 512 bytes per row. The account’s storage limit still applies. If the cache fills up, the relay can refuse a larger preview with 507. Existing edits stay intact.
+
 ## Resume from a checkpoint
 
 Once a private stream matches the relay tag and has no pending writes or missing dependencies, an idle browser can [publish a checkpoint](https://github.com/bxff/weft/blob/main/device/revisions/stream.ts) after 256 more saves or 1 MiB of sealed headers and bodies. It stages the encrypted parts and manifest, then posts `id`, `writer`, `generation`, `signature` and `objects` to `/checkpoints`.

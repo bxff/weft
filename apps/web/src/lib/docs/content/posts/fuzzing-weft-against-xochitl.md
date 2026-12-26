@@ -44,33 +44,34 @@ The trouble with starting a test with two people editing the same line is that y
 
 This restriction buys us a particularly useful property. We can work out which lines should survive using [a list and a few operations on coordinates](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories/scene.rs). It’s the same reason a plain string is so useful for testing a collaborative editor, as in [json-joy’s RGA fuzzing article](https://jsonjoy.com/blog/fuzz-testing-rga-crdt/).
 
-Here’s one of the generated pairs of editing sessions, from seed 340.
+Take the second stroke on the lower layer. Its creator, S, gave it clock 19. We’ll call it `S19`. On B’s copy, it’s the first stroke the generator can move.
 
-```json
-[
-  [
-    {"Draw": ["Lower", 41]},
-    {"Draw": ["Lower", 133]},
-    {"Draw": ["Upper", 20]},
-    {"Hide": "Upper"}
-  ],
-  [
-    {"Move": [0, "Upper"]},
-    {"Move": [0, "Upper"]},
-    {"Erase": 0}
-  ]
-]
+Here’s the output of [the Rust test](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories/scene.rs) for seed 340. The two branches start with the same four strokes.
+
+```text
+seed 340
+├─ A
+│  ├─ Draw(Lower, 41) → A22
+│  ├─ Draw(Lower, 133) → A23
+│  ├─ Draw(Upper, 20) → A24
+│  └─ Hide(Upper)
+└─ B
+   ├─ Move(0, Upper) S19→B22
+   ├─ Move(0, Upper) B22→B23
+   └─ Erase(0) B23
 ```
 
-The number in each `Draw` determines the pen color and coordinates. Zero selects the first line in the second person’s list. Moving it twice updates that slot, so the final erase still refers to the same line. That line has had three IDs by the time it’s erased. The other person’s page still contains the original. Merging it mustn’t bring the line back.
+Why move the same line twice? Each move shifts the stroke 12 units to the right. The first also transfers it to the upper layer. Both calls pick slot `0` in B’s list. That slot starts out pointing to `S19`, then points to `B22`, then `B23`. By the time B erases the stroke, the file has three deletions to account for.
 
-There’s a nice wrinkle in this example. The first person hid the upper layer. A screenshot could miss the error entirely.
+A still has the original. A also drew three new strokes. The numbers 41, 133 and 20 tell the generator which color and coordinates to use for each one. All three should survive the merge.
+
+Count the strokes on the merged page and you’ll find six. Look at the page and you’ll see only three. A hid the upper layer. If either of B’s moves had survived there, a screenshot would look exactly the same.
 
 After each edit the test writes the file and compares the result with the list. It also renumbers authors on one copy. Author 2 in one file can be author 4 in another, so the comparison has to resolve both numbers to the underlying UUID.
 
 Following [Loro’s fuzzer](https://github.com/loro-dev/loro/blob/main/crates/fuzz/src/crdt_fuzzer.rs), we varied when the copies sync as well as what people draw. The test merges complete pages, exchanges batches of edits in either order and [sends signed, encrypted saves through Weft](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories/exchange.rs). A third client starts from a checkpoint partway through. After redelivering saves, we compare the files, the state hashes and the versions the clients would advertise to one another.
 
-[4,096 runs](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories.rs) covered 47,700 edits. They all passed. Of course, the same misunderstanding of the file format could have found its way into both the model and Weft.
+The [first run](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories.rs) generated 4,096 histories with 47,700 edits. They all passed. That left us with a fairly uncomfortable question. What if we’d made the same mistake in both implementations?
 
 ## Running the tablet’s code
 
@@ -89,9 +90,29 @@ For the first 512 runs we kept each person’s file and Weft’s merged page. Ea
 
 We also used the tablet’s code to determine the stacking order within each layer. The order in which records appear on disk doesn’t tell you which line is on top. In 506 of the 512 runs both people inserted something into the same gap.
 
-All 2,048 saved drawings agreed. Then we let both people move the same line.
+All 2,048 saved drawings agreed. A separate test of pen and photo placement gave us another 864 matching saves.
 
-Of 672 comparisons involving overlapping edits, 32 disagreed. All 32 came from the example at the beginning of this post. Across 16 pairs of moves with different layers and clocks, the same two orders left B visible each time. The cases involving a move against a deletion and an old copy arriving after a completed merge agreed.
+Then we let both people move the same line.
+
+We ran [672 comparisons involving overlapping edits](https://github.com/bxff/weft/blob/main/docs/history-batches.md#two-moves-of-the-same-stroke). In 32 of them, `xochitl` saved a line that Weft had erased. These were all instances of the example at the beginning of this post. We varied the layers and clocks on 16 pairs of moves. Each time, the same two orders left B visible on the tablet. Weft produced the same drawing in all six orders.
+
+## A fourth file
+
+Suppose you’re looking at one of those 32 pages on your tablet. B is still there. You draw a circle somewhere else on the page, close the notebook and go home. The next time you open the notebook in Weft, what should you see?
+
+Weft has already seen both moves and the erasure. It can tell that B is an old copy of the line. Discarding the page would also discard the circle.
+
+We [fed the editor’s output back into Weft](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories/overlap.rs) for each of the 32 cases. The two orders in each pair had produced identical files, so we had 16 distinct pages. We tried each result as it came back and again with an extra stroke. We signed each version twice, once as an edit to the original page and once as an edit to the cleared page. That gave us four reports per case.
+
+For each report we tried all 24 orders in which four files can arrive. We ran another 18 cases with the tablet’s report arriving last, restarting from a checkpoint after file two, three or four for each of the six orders of the earlier files.
+
+Across [all 5,376 comparisons](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories/exchange.rs), Weft kept B erased and preserved every new stroke. Sending the same report again changed nothing. The fix is in how Weft handles the files the tablet returns. You can still get those two different drawings by opening the files in `xochitl`.
+
+A checkpoint lets you skip replaying old saves. How can you tell if something important is missing from one? We found a case where comparing the two drawings would never have caught it.
+
+Go back to the moment before anyone erases A. Both copies show A. B is hidden. Now send [another file with the same ID for B](https://github.com/bxff/weft/blob/main/device/revisions/src/ink/native/tests/histories/overlap.rs), but move it 18 units instead of 12. Replaying the history caught the disagreement. Loading the old checkpoint didn’t. It contained only the deletion Weft had sent to the tablet for B.
+
+[We now keep B’s coordinates in the checkpoint](https://github.com/bxff/weft/blob/main/docs/sync-verification.md#what-a-checkpoint-remembers-about-a-move) while it’s hidden by the competing move. Once someone explicitly erases B, the checkpoint can drop the coordinates and keep the link to the original stroke.
 
 ## When every file is different
 
@@ -116,9 +137,13 @@ The first clue was in a record called `PageInfo`.
 
 Opening a page increments a counter in the page itself. Even an editor that preserved every stroke exactly would fail this test.
 
-The editor also supplied a default `SceneInfo` record and combined adjacent erasures in 448 saves. We checked those differences separately, expanded the erased IDs and compared the strokes in order, including their neighbors on either side of a deletion. Across 2,822 stroke instances and 61,906 pen samples, the drawings agreed.
+The editor also supplied a default `SceneInfo` record and combined adjacent erasures in 448 saves. We expanded the erased IDs and compared strokes in order, including the neighbors on either side of each deletion. The drawings agreed. We repeated the experiment with 32 different labels and got the same result. Every file changed. All 512 drawings matched.
 
-We still want an exact byte comparison when checking a file Weft has just delivered to a tablet. Once another editor has saved it, comparing the drawing tells us a great deal more.
+So far we’d been taking files out of the browser and giving them to the tablet’s editor. We wanted to know if you could still edit the label once the file came back.
+
+For [another 32 sessions](https://github.com/bxff/weft/blob/main/docs/sync-verification.md#running-a-local-page-reader), we put the reader in the middle of the test. A tablet fixture erases part of a label, [passes the page through the reader](https://github.com/bxff/weft/blob/main/e2e/tablet-fixture.ts) and signs the returned bytes as an edit. The browser receives that edit through the relay.
+
+The interesting check comes after you repair the label. The letters should occupy their original positions, but every stroke of the replacement needs a fresh ID. Otherwise you can get two copies of a letter in exactly the same place. A screenshot won’t catch it. We compare the points, check that none of the old IDs survived, close the notebook and do it again.
 
 ## The page that passed the test
 
@@ -130,7 +155,29 @@ Our test stopped at the merged drawing. It would have passed every time.
 
 We added a [second test](https://github.com/bxff/weft/blob/main/docs/history-batches.md) that reopens a half-finished installation. With seed 0 the worker finds two more pen strokes and an old index. The old worker stops there. The fix checks the earlier drawing against both histories, keeps the new strokes and finishes the install. Substitute an unrelated drawing and the worker still has to stop.
 
-On the tablet we read the file back. All 237 strokes were there.
+We read the file back from the tablet. It had all 237 strokes, plus nine pen strokes written since the failed install.
+
+Back in the local test, we edited a label again in the second browser. The relay accepted the edit. We restarted the tablet companion and checked the file on disk. It still had the old text.
+
+This time the file index was right. In fact, the companion hadn’t even opened the notebook.
+
+When a tablet first downloads a notebook, it records a fingerprint of the set of saves it received. While the companion was running, it remembered which saves that fingerprint covered. Our test stopped as soon as the pen stroke made it back to both browsers. By then, the tablet had already replaced the list on disk with a more recent one. It still had the original fingerprint. On restart, the companion refused to open the notebook.
+
+Keeping that list fixed the bug. The [test now starts the companion four times](https://github.com/bxff/weft/blob/main/e2e/tablet-delivery.e2e.ts). On the last run, the page should stay exactly as it is. Of course, a companion that refuses to start would pass that test too. So we also check that it scanned the notebook and ran an exchange with the relay.
+
+## What the next edit can hide
+
+We tried [saving a page six times, then 40 times in quick succession](https://github.com/bxff/weft/blob/main/device/rmsyncd/tests/pen_workload.rs). In one run the last page matched byte for byte, but the sync service had reported a failure.
+
+The next write could wake the service up again. What if the failure happened on the very last stroke?
+
+We [reduced that case to two writes](/blog/how-weft-talks-to-xochitl#the-last-pen-stroke). Weft scans the notebook and sees that only the metadata has changed. Then the editor replaces a page Weft was about to skip. Then we withhold both the next notification and the periodic scan. The old worker set a two-minute retry timer. The new test gives it two seconds to wake up on its own.
+
+We found much the same problem [between two browsers](https://github.com/bxff/weft/blob/main/e2e/browser-watch.spec.ts). One browser adds a label. The other gets the notification, but its request for the library directory times out. The connection carrying the notifications is still healthy. The server has no reason to announce that label again.
+
+The second browser could spend another 30 seconds showing the old page as synced. We now retry the missed check after a second. The test leaves both browsers alone and waits for the label to appear.
+
+It matters when we display **Synced**, too. In one test we reopen a cached blank notebook after someone else has added the words “While away.” We hold the network response. The blank page is already editable and the browser says **Checking for updates…**. In another we hold the pointer down while the reply comes in. The browser has the file, but it can’t replace the drawing under the pen. We check that the label appears on release, before the browser reports success.
 
 ## Reproducing a run
 
@@ -138,12 +185,40 @@ To replay the seven edits from seed 340, run this in a [Weft checkout](https://g
 
 ```sh
 cd device
-WEFT_HISTORY_SEED=340 cargo test --locked --no-default-features -p weft-revisions \
-  --lib ordinary_edit_histories -- --nocapture
+WEFT_HISTORY_SEED=340 WEFT_HISTORY_TRACE=1 \
+  cargo test --locked --no-default-features -p weft-revisions \
+    --lib ordinary_edit_histories -- --nocapture
 ```
 
 On failure the test removes one edit at a time, retaining a shorter history only if it’s valid and fails the same way. Pass the resulting JSON as `WEFT_HISTORY_REPLAY` in place of the seed.
 
 We also tried deliberately giving the separate tablet reader test one person’s page in place of the merged result. Its reducer cut the failing case from three edits to one.
 
-The repository includes the Rust and browser tests. The comparison with `xochitl` used a separate local harness and that specific firmware build. It checks the pages the editor saves. Whether the letters appeared in the right place on the physical display is a separate test.
+A pull request samples a few histories. To run for two hours, [install the test dependencies](https://github.com/bxff/weft/blob/main/docs/history-batches.md) and start in the repository root.
+
+```sh
+python3 scripts/history-batches.py \
+  "$HOME/.cache/weft/histories" \
+  --release --seconds 7200
+```
+
+Running the command again resumes at the first unconfirmed batch. Omit `--seconds 7200` to keep going until interrupted. To replay just the example above, use a fresh directory and replace `--seconds 7200` with `--seed 340 --count 1`.
+
+The [runner](https://github.com/bxff/weft/blob/main/docs/history-batches.md) now uses each seed four times. Here’s what 340 selects.
+
+| Test | What happens |
+| --- | --- |
+| Drawing | A hides the top layer. B moves a line twice and erases it. |
+| Interrupted installation | Weft has committed the install. Another stroke lands before it cleans up the receipt. |
+| Worker exit | The process stops after replacing the ink, before the rename. Five more strokes arrive before restart. |
+| Private copy | A second version of the page list arrives just as the worker is about to resume. The test restarts Weft and reads the saved copy. |
+
+The installation and exit tests use handwriting from a recording. That lets us check exactly which strokes survived. A listener on a private D-Bus session checks which files the worker asked the editor to reload. It can catch a second reload even when the handwriting hasn’t changed.
+
+On December 26 we picked up where a run of 720 histories had left off and ran 48 more. Together, seeds 672000 through 672767 generated 8,854 edits in 768 histories. The archived reader saved 3,072 pages. The same seeds also drove 768 interrupted installs and 768 worker exits. Only the drawing test sent pages to the reader. Those runs predate the fourth test.
+
+That test came from a notebook that wouldn’t finish syncing. In [the second directory](/blog/how-weft-talks-to-xochitl#keeping-remarkable-cloud), the download had left a zero-byte file for an editor that was never going to start. The old tests always gave the installer a page. Here it was waiting before it ever got one.
+
+We left the empty file there and changed the page list of a neighboring notebook while Weft checked the folder. On seed 0, the scanner said it was done. The file on disk had one page. The copy in the journal had none. Counting files would have given us the right answer both times. Now the [handoff test](https://github.com/bxff/weft/blob/main/docs/history-batches.md#the-stopped-worker) reads the two copies and compares their contents.
+
+The command above runs without reMarkable’s software. The [independent comparison](https://github.com/bxff/weft/blob/main/docs/history-batches.md#optional-local-comparison) requires a local adapter and the firmware. The browser tests run separately. To check what a person actually sees when the editor reloads a page, we still have to look at the screen.

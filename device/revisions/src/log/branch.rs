@@ -175,7 +175,7 @@ impl Log {
 
     /// Mark an owner's public state projection. A reader possessing only
     /// the public link cannot manufacture this attribution.
-    pub fn mark_projection(&self, batch: &mut Batch) {
+    pub fn mark_projection(&self, batch: &mut Batch) -> R<()> {
         batch.observed_clock = batch.observed_clock.max(self.clock);
         // The owner publishes the visible shapes in this audience. Never
         // infer or include private tombstones to explain an omitted shape.
@@ -186,7 +186,8 @@ impl Log {
                 .filter(|key| key.ends_with("/overlay"))
                 .cloned(),
         );
-        batch.owner = Some((self.vault.keys[0].check, self.removal_digest()))
+        batch.owner = Some((self.vault.keys[0].check, self.projection_digest()?));
+        Ok(())
     }
 
     pub(super) fn projected_by(&self, source: &Self, at: &Rank) -> bool {

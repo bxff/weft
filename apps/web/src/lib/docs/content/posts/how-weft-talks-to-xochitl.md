@@ -21,13 +21,14 @@ object      /Synchronizer
 interface   no.remarkable.sync.Synchronizer
 ```
 
-Consider a notebook with a single page. We'll abbreviate the document ID to `D` and the page ID to `P`. Here are the three files of interest.
+Consider a notebook with a single page. We’ll abbreviate the document ID to `D` and the page ID to `P`. Here are the three files the editor needs for this example.
 
 ```text
-D.metadata       name, parent folder, …
-D.content        the pages and their order
-D/
-    P.rm         ink on the page
+xochitl/
+├── D.metadata  name, folder
+├── D.content   page order
+└── D/
+    └── P.rm    page ink
 ```
 
 Now draw a line in the browser and rename the notebook. Weft downloads the encrypted save from [the relay](/docs/relay), decrypts it on the tablet and replaces the page and the metadata. The list of pages hasn’t changed, so there’s no reason for the editor to reread `D.content`.
@@ -46,7 +47,7 @@ changed  ([
 deleted  ([],)
 ```
 
-The same UUID turns up three times. Once as a 36-byte string, hyphens and all, and twice as part of a relative path. You don’t send the contents of either file. The editor has access to the same directory and knows which files it needs to read.
+The document UUID turns up three times, once as a 36-byte string, hyphens and all, and twice as part of a relative path. You don’t send the contents of either file. The editor has access to the same directory and knows which files it needs to read.
 
 An unfortunate detail of implementing this interface is that a log of the filenames can look perfectly reasonable while the message is unusable. We’ve seen two descriptions of the list in the interface XML, `a(ay)` and `(aay)`. The difference is easiest to see with two files.
 
@@ -92,9 +93,25 @@ Weft already recorded downloads in progress for new pages. [Extending that bookk
 
 Suppose you dot an i after B reaches the tablet. We’ll call the resulting page C. Repeating the download unconditionally would wipe out the dot.
 
-[The current implementation](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/encrypted/delivery.rs) records what it’s about to install before it replaces anything. It checks for `D.lock` and `D.dirty` and waits for 600 ms of quiet after a write. For a page it writes a temporary file in the same directory, syncs it, checks the file it’s replacing, renames it and syncs the directory. Then it checks for activity again before sending the signal. There’s a reason we need both checks. The rename takes care of one file. The tablet can still turn off between replacing `P.rm` and `D.metadata`.
+[Today Weft writes down what it intends to install](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/encrypted/delivery.rs) before replacing anything. It checks for `D.lock` and `D.dirty` and waits for 600 ms of quiet after a native write. To replace a page, Weft writes a temporary file in the same directory, syncs it, checks the old page again, renames the temporary file and syncs the directory.
 
-On a retry, if Weft can establish that C continues from B, it can leave C alone, leave that path out of the reload and pick up the dot on the next read. If it can’t, it leaves the newer file in place. Weft can withdraw a delivery that contains only this page. If the delivery includes other files, it waits. Where the tablet has [a hash in its `.tree` file](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/store.rs), we also check it against the versions on either side of the replacement.
+A rename takes care of one file. The tablet can still turn off between replacing `P.rm` and `D.metadata`. Suppose it does. Here’s what Weft could find on restart, after you’ve dotted the i.
+
+| | On disk | In the interrupted download |
+| --- | --- | --- |
+| Page | C, including the dot | B |
+| Notebook name | Old name | New name |
+| Page hash in `.tree` | Hash of A | Kept locally |
+
+The tablet keeps a [file index called `.tree`](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/store.rs). If we judged by that index alone, we’d think the tablet still had A. If we judged by the page alone, we’d miss the rename.
+
+Weft checks whether it can account for the older hash, the page it was installing and the extra stroke. When it can, it leaves C in place, finishes the rename and updates the index. For that first reload only `D.metadata` belongs in the list of changed paths. The editor already knows about the dot. Weft still has to record it in the notebook’s history.
+
+What if the hash in the index doesn’t match any page Weft can account for? The new page and name may already be on disk. [Weft leaves the index entry alone](https://github.com/bxff/weft/blob/main/e2e/tablet-delivery.e2e.ts), keeps the delivery pending and sends no reload.
+
+The [restart test](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/encrypted/worker/tests/installation/crash.rs) actually stops a child process between these writes. After recovery we let the worker run again and check for an extra reload. Waiting a second and hearing nothing would be a poor test of that. What if the listener on the bus had disconnected?
+
+Instead the test sends a message called [`TestBarrier`](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus/tests.rs) on the same connection. It has to be the next signal the listener gets. An extra reload arrives ahead of it. A broken connection never delivers it. Either fails the test.
 
 ## Sync in the other direction
 
@@ -102,7 +119,6 @@ When you draw on the tablet, the editor can ask the sync service to run. Here’
 
 ```text
 D = 11111111-1111-4111-a111-111111111111
-P = 22222222-2222-4222-a222-222222222222
 
 execute (asasasb)
     ([D], [], [], false)
@@ -122,6 +138,33 @@ let _ = (conn, header);
 Ok(())
 ```
 
+## The last pen stroke
+
+One of our tests [saves a page six times](https://github.com/bxff/weft/blob/main/device/rmsyncd/tests/pen_workload.rs), waiting each time for Weft to record the new ink. Then it writes the page 40 more times, sleeping 35 ms between writes. In one run the final page was exactly right. The log also said the notebook was pending.
+
+We could reproduce it with two writes. Start with a blank page. Rename the notebook, then replace the page with a recording of some handwriting.
+
+```text
+xochitl                   Weft
+rename the notebook
+                          check file identities, sizes and times
+replace P.rm
+                          read the new name
+                          skip P.rm
+                          check the files again
+                          find that P.rm has changed
+```
+
+Why skip the page? At the time of the first check, only the name had changed. Reading an entire notebook every time someone renames it would be expensive. The second check caught the change to the file we’d skipped, so Weft threw away the scan. The next scan should pick up both changes.
+
+Trying to reconstruct a large, unreadable notebook several times a second can keep a tablet busy indefinitely. The [worker](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/encrypted/worker.rs) backs off for two minutes after certain read errors. We’d accidentally put “someone is still writing” in that category.
+
+A new write could wake the worker almost immediately. Even if you stopped writing, a [periodic scan](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/encrypted.rs) would usually get there first. With file notifications enabled, each notebook gets a turn once a minute. Without them, it gets one every five seconds. In the test the next write was just 35 ms away.
+
+We now treat a file that changed during a read like a busy file. If the tablet is still writing, Weft waits out the quiet period. Otherwise the first retry is due in 250 ms. That delay can grow to five seconds if the same condition persists.
+
+The [regression test](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/encrypted/worker/tests.rs) withholds the last notification altogether. It checks that Weft saved nothing from the interrupted scan, gives the worker two seconds to wake up, then looks for the new name and the exact bytes of the replacement page in the same save.
+
 ## Keeping reMarkable Cloud
 
 Running both services introduces two fairly immediate problems. They want the same name on the bus, and either can replace files the other is in the middle of updating.
@@ -139,6 +182,12 @@ syncStatusChanged (i)s          (1,), …
 
 The empty reply just means the call returned. `0` means busy and `1` means success. Values from `2` through `9` end the batch with an error. We start listening before making the call and ignore statuses up to the reply, otherwise we can end up counting the previous sync’s success twice. After 90 seconds without a final status Weft stops the worker and checks the files before bringing changes back.
 
+There’s a small catch to running two copies. After a download, `rm-sync` can leave an empty file called `D.dirty` next to the notebook. When `xochitl` gets the update or loads the entry, it looks for that file and removes it. On the side where you write, Weft waits.
+
+Who removes it in the second directory? Nobody. We once waited there too. Restarting Weft just found the same empty file.
+
+Now [the paired scan](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/encrypted/library/mirror.rs) waits for the private service to stop. It records the marker’s identity, checks the actual notebook and checks the marker again before letting the service run. An empty marker can sit next to a half-downloaded PDF. In that case Weft keeps the pieces it has and lets the service fetch the rest. A `.lock` still stops the write on either side.
+
 You can reproduce the two-file signal with [the wire test](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus/tests.rs). It starts a private bus and skips the check if `dbus-daemon` is missing.
 
 ```sh
@@ -149,4 +198,13 @@ cargo test --manifest-path device/Cargo.toml --locked \
   -- --exact --nocapture
 ```
 
-The test checks exactly which paths the listener received. That’s as far as a test on a Mac can take us. For the last step, leave the notebook open on a tablet, draw the line in a browser and watch it appear without turning the page.
+You can also reproduce the page change during a scan, without a tablet.
+
+```sh
+cargo test --manifest-path device/Cargo.toml --locked \
+  -p rmsyncd --bin rmsyncd \
+  encrypted::worker::tests::changing_ink_during_capture_retries_without_another_file_event \
+  -- --exact --nocapture
+```
+
+These tests tell us what reached the listener and what made it into the journal. They stop one step short of where we started. To check that the line actually appears, leave the notebook open on the tablet, draw in the browser and watch the screen without turning the page.

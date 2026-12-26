@@ -7,8 +7,8 @@ test.use({ serviceWorkers: 'block', trace: 'off', video: 'off', screenshot: 'off
 
 type Probe = {
     active: number, opened: number, aborted: number, pulls: number, changed: number, writes: number, notebookChanges: number, unsafe: boolean,
-    hold: false | 'inventory' | 'append', held: boolean, last: number, mock: 'none' | 'wire' | 'deny',
-    send?: (wire: string) => void, release?: () => void
+    hold: false | 'directory' | 'inventory' | 'append', expire?: () => void, held: boolean, last: number, mock: 'none' | 'wire' | 'deny',
+    send?: (wire: string) => void, release?: () => void, unavailable?: 'directory' | 'notebook'
 }
 declare global { interface Window { weftWatch: Probe } }
 
@@ -26,16 +26,24 @@ async function observe(page: Page, mock: Probe['mock'] = 'none') {
             const match = /^\/api\/encrypted\/v3\/([a-f0-9]{32})\/(events|inventory|append)$/.exec(url.pathname)
             if (!match) return fetch(input, init)
             if (match[2] !== 'events') {
+                const root = match[1] === location.hash.slice(1).split('/')[0]
                 if (match[2] === 'inventory') {
                     probe.last = Date.now()
                     probe.pulls++
+                    if (probe.unavailable === (root ? 'directory' : 'notebook')) return new Response(null, { status: 503 })
                 }
                 const response = await fetch(input, init)
-                if (response.ok && probe.hold === match[2] && match[1] !== location.hash.slice(1).split('/')[0]) {
+                if (response.ok && (root ? probe.hold === 'directory' && match[2] === 'inventory' : probe.hold === match[2])) {
                     probe.hold = false
                     probe.held = true
-                    await new Promise<void>(resolve => probe.release = resolve)
-                    probe.held = false
+                    try {
+                        await new Promise<void>(resolve => {
+                            init?.signal?.throwIfAborted()
+                            probe.release = resolve
+                            init?.signal?.addEventListener('abort', () => resolve(), { once: true })
+                        })
+                        init?.signal?.throwIfAborted()
+                    } finally { probe.held = false }
                 }
                 return response
             }
@@ -76,6 +84,11 @@ async function feeds(page: Page, total: number) {
 }
 async function quiet(page: Page) {
     await expect.poll(() => page.evaluate(() => Date.now() - window.weftWatch.last), { timeout: 10_000 }).toBeGreaterThan(1500)
+}
+
+// The previous response can still be held when the next hold is armed.
+async function held(page: Page) {
+    await expect.poll(() => page.evaluate(() => window.weftWatch.held && !window.weftWatch.hold)).toBe(true)
 }
 
 async function show(page: Page, visible: boolean) {
@@ -170,7 +183,7 @@ test('a receipt that arrives during a pointer gesture is rechecked when the gest
     const accepted = page.waitForResponse(r => r.ok() && notebookAppend(r.request(), directory))
     await writeLabel(page, 'On the move', 260)
     await accepted
-    await expect.poll(() => page.evaluate(() => window.weftWatch.held)).toBe(true)
+    await held(page)
     const box = (await canvas(page).boundingBox())!
     await page.mouse.move(box.x + 145, box.y + 360)
     await page.mouse.down()
@@ -207,9 +220,12 @@ test('simultaneous tabs share owner connections, hand off on hide, and stop offl
         await feeds(page, 0)
         await feeds(peer, 2)
         expect(await count(page, 'aborted')).toBeGreaterThanOrEqual(2)
+        await expect(peer.getByText('Synced with Weft.', { exact: true })).toBeVisible()
         await context.setOffline(true)
         await feeds(peer, 0)
+        await expect(peer.getByText('Editing offline.', { exact: true })).toBeVisible()
         await context.setOffline(false)
+        await expect(peer.getByText('Synced with Weft.', { exact: true })).toBeVisible()
         await feeds(peer, 2)
         await feeds(page, 0)
         await button(peer, 'Close').click()
@@ -223,6 +239,181 @@ test('simultaneous tabs share owner connections, hand off on hide, and stop offl
         await page.waitForURL('**/login')
         await feeds(page, 0)
     })
+
+test('a cached notebook checks for changes on reopen without claiming an old page is synced', async ({ page, browser }) => {
+    await observe(page)
+    const code = await createLibrary(page)
+    await createItem(page, 'Reopen')
+    await openNotebook(page, 'Reopen')
+    const synced = page.getByText('Synced with Weft.', { exact: true })
+    await expect(synced).toBeVisible()
+    await button(page, 'Close').click()
+    await feeds(page, 1)
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Reopen')
+        await label(peer, 'While away')
+        await quiet(page)
+        await page.evaluate(() => { window.weftWatch.hold = 'inventory' })
+        await openNotebook(page, 'Reopen')
+        await held(page)
+        const text = page.locator('.tl-shape[data-shape-type=text]')
+        await expect(text).toHaveCount(0)
+        await expect(page.getByText('Checking for updates…', { exact: true })).toBeVisible()
+        await expect(synced).toBeHidden()
+        await page.evaluate(() => window.weftWatch.release!())
+        await expect(text).toHaveText('While away', { timeout: 4200 })
+        await expect(synced).toBeVisible()
+    } finally { await peer.close() }
+})
+
+test('a visible tab retries a failed directory check after missing an edit while hidden', async ({ page, browser }) => {
+    await observe(page)
+    const code = await createLibrary(page)
+    await createItem(page, 'Background')
+    await openNotebook(page, 'Background')
+    const synced = page.getByText('Synced with Weft.', { exact: true })
+    await expect(synced).toBeVisible()
+    await show(page, false)
+    await feeds(page, 0)
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Background')
+        await label(peer, 'Written while hidden')
+        await page.evaluate(() => { window.weftWatch.unavailable = 'directory' })
+        await show(page, true)
+        await feeds(page, 2)
+        await expect(page.getByText('Couldn’t check for updates. Weft will retry.', { exact: true })).toBeVisible()
+        const text = page.locator('.tl-shape[data-shape-type=text]')
+        await expect(text).toHaveCount(0)
+        await expect(synced).toBeHidden()
+        await page.evaluate(() => { delete window.weftWatch.unavailable })
+        await expect(text).toHaveText('Written while hidden', { timeout: 8000 })
+        await expect(synced).toBeVisible()
+    } finally { await peer.close() }
+})
+
+test('a single change survives an expired directory check on a live connection', async ({ page, browser }) => {
+    await observe(page)
+    const code = await createLibrary(page)
+    await createItem(page, 'Deadline')
+    await openNotebook(page, 'Deadline')
+    const synced = page.getByText('Synced with Weft.', { exact: true })
+    await feeds(page, 2)
+    await expect(synced).toBeVisible()
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Deadline')
+        await quiet(page)
+        const before = await count(page, 'notebookChanges')
+        // Expire the next real refresh exactly when its directory response
+        // is held. Leave both event feeds running without a second hint.
+        await page.evaluate(() => {
+            const timeout = AbortSignal.timeout.bind(AbortSignal)
+            AbortSignal.timeout = ms => {
+                if (ms !== 20_000) return timeout(ms)
+                AbortSignal.timeout = timeout
+                const pass = new AbortController()
+                window.weftWatch.expire = () => pass.abort(new DOMException('Expired', 'TimeoutError'))
+                return pass.signal
+            }
+            window.weftWatch.hold = 'directory'
+        })
+        await label(peer, 'One notification')
+        await expect.poll(() => count(page, 'notebookChanges')).toBeGreaterThan(before)
+        await held(page)
+        await page.evaluate(() => {
+            window.weftWatch.hold = 'inventory'
+            window.weftWatch.expire!()
+        })
+        await held(page)
+        await expect(page.getByText('Couldn’t check for updates. Weft will retry.', { exact: true })).toBeVisible()
+        await expect(synced).toBeHidden()
+        await page.evaluate(() => window.weftWatch.release!())
+        await expect(page.locator('.tl-shape[data-shape-type=text]')).toHaveText('One notification', { timeout: 4200 })
+        await expect(synced).toBeVisible()
+        await feeds(page, 2)
+    } finally { await peer.close() }
+})
+
+test('manual sync rechecks Trash before sending a queued edit', async ({ page, browser, context }) => {
+    await observe(page)
+    const code = await createLibrary(page)
+    await createItem(page, 'Archived', 'folder')
+    await button(page, 'Archived').click()
+    await createItem(page, 'Draft')
+    await openNotebook(page, 'Draft')
+    const directory = directoryId(page)
+    await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    await context.setOffline(true)
+    await feeds(page, 0)
+    await writeLabel(page, 'Keep local', 260)
+    await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await button(peer, 'Actions for Archived').click()
+        peer.once('dialog', dialog => dialog.accept())
+        const trashed = peer.waitForResponse(r => r.ok() && r.url().endsWith('/api/encrypted/v3/commit'))
+        await peer.getByRole('menuitem', { name: 'Move to Trash', exact: true }).click()
+        await trashed
+        let sent = false
+        page.on('request', request => { if (notebookAppend(request, directory)) sent = true })
+        await page.evaluate(() => { window.weftWatch.hold = 'directory' })
+        await context.setOffline(false)
+        await held(page)
+        await button(page, 'Sync').click()
+        await expect(page.getByText('Moved to Trash. Unsynced edits stay in this browser.')).toBeVisible()
+        await expect(page.locator('.tl-shape[data-shape-type=text]')).toHaveText('Keep local')
+        expect(sent).toBe(false)
+    } finally { await peer.close() }
+})
+
+for (const fail of [false, true]) test('a peer update waits for pointer release' + (fail ? ' after a failed read' : ''), async ({ page, browser }) => {
+    await observe(page)
+    const code = await createLibrary(page)
+    await createItem(page, 'Gesture')
+    await openNotebook(page, 'Gesture')
+    await feeds(page, 2)
+    const synced = page.getByText('Synced with Weft.', { exact: true })
+    await expect(synced).toBeVisible()
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Gesture')
+        await quiet(page)
+        const before = await count(page, 'notebookChanges')
+        const box = (await canvas(page).boundingBox())!
+        await page.mouse.move(box.x + 150, box.y + 340)
+        await page.mouse.down()
+        const seen = await count(page, 'pulls')
+        if (fail) await page.evaluate(() => { window.weftWatch.unavailable = 'notebook' })
+        await label(peer, 'After release')
+        await expect.poll(() => count(page, 'notebookChanges')).toBeGreaterThan(before)
+        await expect.poll(() => count(page, 'pulls')).toBeGreaterThan(seen + 1)
+        await quiet(page)
+        const text = page.locator('.tl-shape[data-shape-type=text]')
+        await expect(text).toHaveCount(0)
+        await expect(synced).toBeHidden({ timeout: 1000 })
+        if (fail) {
+            await expect(page.getByText('Couldn’t check for updates. Weft will retry.', { exact: true })).toBeVisible()
+            await page.evaluate(() => { delete window.weftWatch.unavailable })
+        }
+        const beforeRelease = await count(page, 'pulls')
+        await page.mouse.up()
+        await expect.poll(() => count(page, 'pulls'), { timeout: 1800 }).toBeGreaterThan(beforeRelease)
+        await expect(text).toHaveText('After release', { timeout: 4200 })
+        await expect(synced).toBeVisible()
+    } finally { await peer.close() }
+})
 
 test('a second profile wakes the editor while an older verified read is stalled', async ({ page, browser }) => {
     await observe(page)
@@ -241,15 +432,27 @@ test('a second profile wakes the editor while an older verified read is stalled'
             window.weftWatch.hold = 'inventory'
             window.dispatchEvent(new Event('focus'))
         })
-        await expect.poll(() => page.evaluate(() => window.weftWatch.held)).toBe(true)
+        await held(page)
         await label(peer, 'Arrived remotely')
         await expect.poll(() => count(page, 'changed'), { timeout: 4000 }).toBeGreaterThan(before)
         const text = page.locator('.tl-shape[data-shape-type=text]')
         await expect(text).toHaveCount(0)
+        await expect(page.getByText('Synced with Weft.', { exact: true })).toBeHidden()
         const title = page.getByTitle('Rename notebook')
         await title.focus()
-        await page.evaluate(() => window.weftWatch.release?.())
+        await page.evaluate(() => {
+            window.weftWatch.hold = 'inventory'
+            window.weftWatch.release!()
+        })
+        // The old reply has now finished. It cannot vouch for the update
+        // announced while it was in flight.
+        await held(page)
+        await expect(text).toHaveCount(0)
+        await expect(page.getByText('Checking for updates…', { exact: true })).toBeVisible()
+        await expect(page.getByText('Synced with Weft.', { exact: true })).toBeHidden()
+        await page.evaluate(() => window.weftWatch.release!())
         await expect(text).toHaveText('Arrived remotely', { timeout: 4200 })
+        await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
         await expect(title).toBeFocused()
     } finally { await peer.close() }
 })
@@ -429,7 +632,7 @@ for (const seed of flowSeeds(2)) test(`tab handoff seed ${seed} keeps edits acro
         // before the original tab receives its acknowledgement.
         await page.evaluate(() => { window.weftWatch.hold = 'append' })
         await writeLabel(page, labels[0]!, y(0))
-        await expect.poll(() => page.evaluate(() => window.weftWatch.held)).toBe(true)
+        await held(page)
         const prefix = saves.size
         expect(prefix).toBeGreaterThan(0)
         const peer = await context.newPage()

@@ -19,6 +19,7 @@ function pending() {
 
 test('verified replay and completed editor work extend a cold open without retaining a timer', async () => {
     const { stop, progress, verified, finish, open, replay } = pending()
+    expect(replay.inputTurn).toBeFunction()
     vi.advanceTimersByTime(19_000)
     for (let n = 1; n <= 10_000; n++) verified(n)
     expect(vi.getTimerCount()).toBe(1)
@@ -32,6 +33,7 @@ test('verified replay and completed editor work extend a cold open without retai
     finish()
     await open
     expect(replay.verified).toBeUndefined()
+    expect(replay.inputTurn).toBeUndefined()
     expect(replay.object).toBeUndefined()
     progress()
     verified(10_001)

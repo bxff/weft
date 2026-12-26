@@ -324,7 +324,7 @@ impl<'a> Context<'a> {
     }
 }
 
-pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<Records> {
+pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<(Records, MoveEvidence)> {
     let winner = sources
         .iter()
         .map(|s| s.migration)
@@ -415,7 +415,7 @@ pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<Records> {
         if mode == Include::All {
             context.include(&page, source.migration == winner)?;
             result.integrate_structure(&page, &table, &mut conflicts)?;
-            items.collect(&page, &source.records.evidence, &table, &by_uuid)?;
+            items.collect(&page, source, &slots, &table, &by_uuid)?;
             if page.images.len() <= 1 {
                 registries.extend(page.images);
             } else {
@@ -460,7 +460,8 @@ pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<Records> {
         intact.then_some(&result.layers),
     )?;
     result.images = Registry::join(registries, &table)?;
-    result.items = items.finish(&table, &by_uuid, &mut evidence)?;
+    let hidden;
+    (result.items, hidden) = items.finish(&table, &by_uuid, &mut evidence)?;
     result.unbound.retain(|id, _| {
         result
             .items
@@ -469,5 +470,5 @@ pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<Records> {
     });
     result.verify_placements()?;
     let bytes = context.emit(result, &table, usage)?;
-    Some(Records { bytes, evidence })
+    Some((Records { bytes, evidence }, hidden))
 }
