@@ -86,7 +86,10 @@ test('revise a PDF and carry annotated pages onto unique and manually chosen bac
         const picture = node as HTMLImageElement
         if (!picture.complete || !picture.naturalWidth) return []
         const ctx = document.createElement('canvas').getContext('2d')!
-        ctx.drawImage(picture, 0, 0, 1, 1)
+        // The fixture has white margins. Sample a real interior pixel.
+        // Downscaling the whole sheet blends the margins in headless-shell.
+        const x = Math.floor(picture.naturalWidth / 2), y = Math.floor(picture.naturalHeight / 2)
+        ctx.drawImage(picture, x, y, 1, 1, 0, 0, 1, 1)
         return [...ctx.getImageData(0, 0, 1, 1).data]
     })).toEqual([0, 255, 0, 255])
     expect(await originalCanvas.evaluate(node => node.isConnected)).toBe(true)
