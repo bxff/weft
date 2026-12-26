@@ -134,7 +134,7 @@ Bootstrap using the tablet's existing trusted SSH connection. Build the Linux ex
 restrict,command="/home/vps-user/.local/bin/weft-tablet-relay reverse-listen"
 ```
 
-Apply the tablet-side service with `sh provision-paper-pro.sh USER@VPS_HOST WAKE_INTERVAL_SECONDS`. The VPS process creates its socket under `~/.config/weft-tablet-relay` in an owner-only directory. Its forced SSH key grants only the relay command. The stock Dropbear instance used by the tool listens on tablet loopback and accepts public-key authentication. Save a copy of the provisioner under `/home/root` for firmware recovery.
+Apply the tablet-side service with `sh provision-paper-pro.sh USER@VPS_HOST`. The VPS process creates its socket under `~/.config/weft-tablet-relay` in an owner-only directory. Its forced SSH key grants only the relay command. The stock Dropbear instance used by the tool listens on tablet loopback and accepts public-key authentication. Save a copy of the provisioner under `/home/root` for firmware recovery.
 
 The helper, tablet-to-VPS key, and saved installer live under `/home/root`. The service units are installed alongside the firmware's systemd units. A firmware update can replace those units. If the tunnel is absent after the update and first unlock, use the tablet's trusted local SSH connection to run the saved installer again. Recheck `doctor`, a screenshot, and touch calibration on the new firmware. The setup uses the stock firmware update process as shipped.
 
@@ -142,11 +142,11 @@ The helper, tablet-to-VPS key, and saved installer live under `/home/root`. The 
 
 `sleep` uses the native short power-button path and confirms Xochitl's display state. `wake --ssh-only` waits for authenticated SSH and leaves the display alone. Use it with `ssh`, `documents`, and `export-pdf` for background work. `wake` also returns the display to its normal state when Xochitl reports that it is asleep.
 
-On the Paper Pro, the stock sleep hooks bring Wi-Fi down during system suspend. An internet packet sent while the radio is off cannot wake it. The provisioner can use the tablet's RTC and refreshes the tunnel after resume. A 35-second recovery window combines a kernel wake lock with a systemd-logind sleep inhibitor so Xochitl can postpone its next suspend request while Wi-Fi and DNS return. The VPS publishes a fresh socket after verifying that the tablet's SSH service answers.
+Wi-Fi shuts down when the Paper Pro suspends. Wake the tablet normally and unlock it after a restart. The tunnel reconnects after a successful resume. It may take a few seconds for Wi-Fi to come back. Use `weft-tablet --wait 1m wake --ssh-only` to wait for that connection.
 
-Periodic RTC wake is off by default (`0`). Choose `120`, `300`, `600`, `900`, `1800` or `3600` seconds to enable it. The tablet can suspend between wake windows. A longer interval reduces how often the tablet powers up the network at the cost of a longer potential wait. For a 30-minute schedule, run `weft-tablet --wait 31m wake --ssh-only` to wait through the interval and allow time for Wi-Fi to return. A shutdown, hibernation, missing network, or a locked first boot can require someone at the tablet. `power-log` shows kernel success and failure counts and the latest suspend and resume events. A display state named `DeepSleep` can coexist with running Linux.
+Earlier installations could wake the tablet on a schedule and hold it awake for 35 seconds each time it resumed. Rerun the provisioner over a separate Wi-Fi SSH connection to remove those units. The new setup leaves the tablet’s sleep schedule alone. Check `weft-tablet power-log` for actual suspend and resume events. The screen can show the sleep image while the system is still running.
 
-`weft-tablet keep-awake 6h` holds a kernel wake lock and a system sleep inhibitor on the tablet. It works after you disconnect. Each hold expires on its own, or you can release it early with `weft-tablet allow-suspend ID`. Use a duration between one second and 24 hours. Update the helper on the tablet as well as the command on your computer.
+`weft-tablet keep-awake 10m` holds a kernel wake lock and a system sleep inhibitor on the tablet. It works after you disconnect. Each hold expires on its own, or you can release it early with `weft-tablet allow-suspend ID`. Use a duration between one second and 24 hours. Update the helper on the tablet as well as the command on your computer.
 
 ```sh
 set -eu
@@ -185,7 +185,7 @@ Run the module checks with `cargo test --locked` and `bun test notebook.test.ts`
 
 ## Remove the VPS services
 
-To remove the deployed services, use a trusted tablet SSH session that can stay connected while the tunnel stops. Stop `weft-tablet-private-wake.timer` first, then stop `weft-tablet-private-resume.service`. Stop `weft-tablet-private-recovery.service`, `weft-tablet-private-wake.service`, `weft-tablet-private-tunnel.service` and `weft-tablet-private-ssh.service`. Remove their unit files from `/usr/lib/systemd/system` and their symlinks from its `multi-user.target.wants` and `sleep.target.wants` directories, then run `systemctl daemon-reload`. Remove the matching forced-command entry from the VPS authorized keys to revoke access. The helper lives at `/home/root/.local/bin/weft-tablet`.
+To remove the deployed services, use a trusted tablet SSH session that can stay connected while the tunnel stops. On older installations, stop `weft-tablet-private-wake.timer`, `weft-tablet-private-wake.service` and `weft-tablet-private-recovery.service` if present. Stop `weft-tablet-private-resume.service`, `weft-tablet-private-tunnel.service` and `weft-tablet-private-ssh.service`. Remove their unit files from `/usr/lib/systemd/system` and their symlinks from its `multi-user.target.wants` and `sleep.target.wants` directories, then run `systemctl daemon-reload`. Remove the matching forced-command entry from the VPS authorized keys to revoke access. The helper lives at `/home/root/.local/bin/weft-tablet`.
 
 ## Technical references
 
