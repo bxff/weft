@@ -798,7 +798,12 @@ impl Log {
                 .chain(body.inherited.iter().flat_map(|c| c.edits.values()))
             {
                 if let Some(c) = file.chunks() {
-                    c.verify(&self.vault, delta::ASSET, &mut load)?;
+                    // A canceled cache write may retry this exact save. The
+                    // cooperative reader already checked every ID, length and
+                    // the file digest against this incoming representation.
+                    if !c.checked_as_paper(pdf.as_deref()) {
+                        c.verify(&self.vault, delta::ASSET, &mut load)?;
+                    }
                 }
             }
             return Ok(false);

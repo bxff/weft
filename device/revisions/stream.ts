@@ -5,7 +5,7 @@ import {
     type Outgoing,
 } from '../target/revisions/weft_revisions.js'
 import { origin } from './relay-access'
-import { LocalLog, notifyBrowser, type Allocation, type Receipt, type Sealed, type Save } from './browser'
+import { LocalLog, inputTurn, notifyBrowser, type Allocation, type Receipt, type Sealed, type Save } from './browser'
 import { MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 import { pause, temporarilyUnavailable } from './offline'
 import { disputedSlot, receiptError } from './stream-proof'
@@ -80,6 +80,18 @@ export type Connection = {
 }
 const root = '/api/encrypted/v3/'
 const hex = /^[0-9a-f]{64}$/
+
+// Check the response before caching it, including when the caller only needs
+// a subset of its data. Keep large attachment hashes off the input thread.
+async function attachmentId(response: ArrayBuffer) {
+    if (typeof window !== 'undefined' && response.byteLength >= 256 << 10 && globalThis.crypto?.subtle) {
+        try {
+            const digest = await crypto.subtle.digest('SHA-256', response)
+            return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
+        } catch { /* Local WebCrypto may be unavailable. Use the same SHA-256 in Wasm. */ }
+    }
+    return Vault.id(new Uint8Array(response))
+}
 const string = JSON.stringify
 const utf8 = new TextEncoder()
 // Wire values use canonical, padded base64. Avoid decoding large bodies
@@ -352,8 +364,11 @@ export class Stream {
                 if (!allowNetwork) throw Error(this.connection.localOnly && !this.last ? 'Reconnect to open this document' : 'Incomplete local attachment')
                 const source = this.connection.lineage?.log.has_object(id) ? this.connection.lineage : this
                 const response = await source.request(source.path + 'objects/' + id, { signal: signal ?? null })
-                value = new Uint8Array(await network(() => download(response, this.connection.replayProgress?.transferred).arrayBuffer(), signal))
-                if (Vault.id(value) !== id) throw Error('Incorrect attachment')
+                const body = await network(() => download(response, this.connection.replayProgress?.transferred).arrayBuffer(), signal)
+                if (await attachmentId(body) !== id) throw Error('Incorrect attachment')
+                this.signal.throwIfAborted()
+                signal?.throwIfAborted()
+                value = new Uint8Array(body)
                 if (value.byteLength) this.connection.replayProgress?.object?.(id)
                 // A save and all its objects are cached atomically by receive.
                 // Partial downloads must not displace a working offline book.
@@ -410,12 +425,37 @@ export class Stream {
         return run ? run(work) : work()
     }
 
+    // The signed initial import need not be first in local writer order.
+    private async initialPaper(raw: string, objects: Map<string, Uint8Array>, signal?: AbortSignal) {
+        const original = this.log
+        const reader = original.initial_paper(raw)
+        if (!reader) return
+        try {
+            while (true) {
+                this.signal.throwIfAborted()
+                signal?.throwIfAborted()
+                if (this.log !== original) return
+                const fresh = this.replayStep(() => reader.step(original, objects))
+                if (fresh !== undefined) return fresh
+                await inputTurn()
+            }
+        } catch {
+            this.signal.throwIfAborted()
+            signal?.throwIfAborted()
+            // Leave invalid inputs and unusual layouts to the ordinary verifier.
+        } finally { reader.free() }
+    }
+
     private async accept(save: Save, given?: Units, network: boolean | Save[] = false, signal?: AbortSignal, repair?: Uint8Array) {
         const raw = string(save)
         const retry = network && this.unsaved.has(save.commitment)
         if (!this.log.eligible(raw) && !retry) return
         const objects = await this.objects(save.objects, given, !!network, signal, false, !!repair)
-        const fresh = this.replayStep(() => withBlobs(objects, blobs =>
+        const fast = this.preparingPdf && this.connection.paper && !this.source && !this.connection.lineage &&
+            !this.connection.shared && !this.connection.guest && !this.log.reduced() && objects.size > 1 &&
+            typeof window !== 'undefined' && typeof MessageChannel !== 'undefined'
+            ? await this.initialPaper(raw, objects, signal) : undefined
+        const fresh = fast ?? this.replayStep(() => withBlobs(objects, blobs =>
             this.preparingPdf && objects.size ? this.log.receive_for_pdf(raw, blobs) : this.log.receive(raw, blobs)))
         if (fresh) {
             this.sealedSinceCheckpoint += byteLength(save.header) + byteLength(save.body)

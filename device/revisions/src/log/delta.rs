@@ -220,6 +220,11 @@ impl Change {
         }
         if let Some(c) = self.chunks() {
             if !log.assets.get(&c.digest).is_some_and(|p| p == c) {
+                // An editor may have already verified this exact PDF to its
+                // final digest, piece by piece, in the same vault.
+                if name == "pdf" && c.checked_as_paper(pdf.as_deref()) {
+                    return Ok(None);
+                }
                 // A later save can reuse the same asset as ink, so inspect
                 // the first authenticated chunk regardless of the first key.
                 // Only collect native candidates and a requested PDF.

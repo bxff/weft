@@ -64,6 +64,58 @@ pub fn read_pdf(vault: &Vault, plan: &str, objects: &PaperObjects) -> R<Vec<u8>>
     })
 }
 
+// A partial read never touches the live timeline, outbox or cached files.
+#[wasm_bindgen]
+pub struct OpeningPaper {
+    vault: Vault,
+    save: Save,
+    chunks: wire::Chunks,
+    cursor: wire::Cursor,
+    bytes: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl OpeningPaper {
+    pub fn step(&mut self, log: &mut ClientLog, objects: &PaperObjects) -> R<Option<bool>> {
+        let piece = self
+            .chunks
+            .next(&mut self.cursor, &self.vault, delta::ASSET, |id| {
+                objects.get(id).map_err(|_| MISSING)?.ok_or(MISSING)
+            })?;
+        match piece {
+            wire::Step::Loaded => return Ok(None),
+            wire::Step::Plaintext(raw) => {
+                self.bytes.extend_from_slice(&raw);
+                return Ok(None);
+            }
+            wire::Step::Complete => (),
+        }
+        if self.bytes.len() != self.chunks.len as usize || !self.bytes.starts_with(b"%PDF-") {
+            return Err(INVALID);
+        }
+        // A concurrent edit may have arrived while reading the paper. Apply
+        // the same signed save to the current log, never replace its suffix.
+        if self.vault.scope != log.0.vault.scope
+            || !self
+                .vault
+                .keys
+                .iter()
+                .map(|k| k.id)
+                .eq(log.0.vault.keys.iter().map(|k| k.id))
+        {
+            return Err(INVALID);
+        }
+        let mut verified = Some((self.chunks.clone(), std::mem::take(&mut self.bytes)));
+        let fresh = log
+            .0
+            .receive_opening(&self.save, |_| Err(MISSING), Some(&mut verified))?;
+        if fresh {
+            log.1 = verified;
+        }
+        Ok(Some(fresh))
+    }
+}
+
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct EditSet(Batch);
@@ -468,6 +520,40 @@ impl ClientLog {
     }
     pub fn receive(&mut self, save: &str, objects: &Blobs) -> R<bool> {
         self.0.receive(&parse(save)?, &objects.0)
+    }
+    pub fn initial_paper(&self, encoded: &str) -> Option<OpeningPaper> {
+        if self.reduced() || self.0.linked.is_some() {
+            return None;
+        }
+        let save: Save = parse(encoded).ok()?;
+        let (header, body, refs) = save.open(&self.0.vault, &Objects::new()).ok()?;
+        let chunks = body.edits.get("pdf")?.chunks()?;
+        if !matches!(header.kind.as_str(), "import" | "edit")
+            || !body.observed.is_empty()
+            || !body.inherited.is_empty()
+            || !refs.is_empty()
+            || chunks.ids.len() < 2
+            || chunks.len > 128 << 20
+            || chunks.ids.len() > MAX_OBJECT_BYTES / (4 << 20)
+            || body
+                .edits
+                .iter()
+                .any(|(key, c)| key != "pdf" && c.chunks().is_some())
+        {
+            return None;
+        }
+        let mut ids = chunks.ids.clone();
+        ids.sort_unstable();
+        if ids != save.objects {
+            return None;
+        }
+        Some(OpeningPaper {
+            vault: self.0.vault.clone(),
+            save,
+            chunks: chunks.clone(),
+            cursor: wire::Cursor::default(),
+            bytes: Vec::with_capacity(chunks.len as usize),
+        })
     }
     pub fn receive_for_pdf(&mut self, save: &str, objects: &Blobs) -> R<bool> {
         let save: Save = parse(save)?;
