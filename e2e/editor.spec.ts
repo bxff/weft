@@ -445,6 +445,26 @@ test('hidden layer survives erasing, Select All and Delete across reopen', async
     await expect(strokes).toHaveCount(1)
 })
 
+async function notebookClipboard(page: Page, denyFirstWrite = false) {
+    await page.evaluate(denied => {
+        let items: ClipboardItem[] = []
+        Object.defineProperty(navigator, 'clipboard', { value: {
+            write: async (next: ClipboardItem[]) => {
+                if (denied) {
+                    denied = false
+                    document.body.dataset.refused = 'cut'
+                    throw new DOMException('Clipboard unavailable', 'NotAllowedError')
+                }
+                items = next
+                document.body.dataset.copied = 'yes'
+            },
+            read: async () => items,
+        } })
+    }, denyFirstWrite)
+    return (type: string) => page.evaluate(name => document.dispatchEvent(
+        new ClipboardEvent(name, { bubbles: true, cancelable: true, clipboardData: new DataTransfer() })), type)
+}
+
 test('cut a native pen dot and paste it into another notebook', async ({ page }) => {
     await createLibrary(page)
     const authorUuid = crypto.randomUUID()
@@ -458,23 +478,7 @@ test('cut a native pen dot and paste it into another notebook', async ({ page })
         name: 'Dot.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
     })
     await openNotebook(page, 'Dot')
-    await page.evaluate(() => {
-        let items: ClipboardItem[] = []
-        let denied = true
-        Object.defineProperty(navigator, 'clipboard', { value: {
-            write: async (next: ClipboardItem[]) => {
-                if (denied) {
-                    denied = false
-                    document.body.dataset.refused = 'cut'
-                    throw new DOMException('Clipboard unavailable', 'NotAllowedError')
-                }
-                items = next
-            },
-            read: async () => items,
-        } })
-    })
-    const send = (type: string) => page.evaluate(name => document.dispatchEvent(
-        new ClipboardEvent(name, { bubbles: true, cancelable: true, clipboardData: new DataTransfer() })), type)
+    const send = await notebookClipboard(page, true)
     const ink = page.locator('.tl-shape[data-shape-type=draw]')
     await expect(ink).toHaveCount(1)
     await page.keyboard.press('ControlOrMeta+a')
@@ -503,6 +507,46 @@ test('cut a native pen dot and paste it into another notebook', async ({ page })
     await button(page, 'Close').click()
     await openNotebook(page, 'Copy')
     await expect(ink).toHaveCount(1)
+})
+
+test('copy native strokes between notebooks, undo, redo and reopen in paint order', async ({ page }) => {
+    await createLibrary(page)
+    const authorUuid = crypto.randomUUID(), doc = RmDocument.empty(authorUuid)
+    const colors = Array.from({ length: 12 }, (_, i) => [PenColor.RED, PenColor.BLUE, PenColor.BLACK][i % 3]!)
+    doc.appendLines(colors.map((color, i) => ({
+        kind: 'line', color, tool: Pen.FINELINER_2, thicknessScale: 1,
+        startingLength: 0, timestamp: { part1: 0, part2: 0 }, moveId: null,
+        points: Array.from({ length: 8 }, (_, k) => ({
+            x: -120 + k * 12, y: 150 + i * 12, speed: 1, direction: 2, width: 24, pressure: 128,
+        })),
+    })), { authorUuid })
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Swatches.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
+    })
+    await openNotebook(page, 'Swatches')
+    const send = await notebookClipboard(page)
+    const ink = page.locator('.tl-shape[data-shape-type=draw]')
+    await expect(ink).toHaveCount(colors.length)
+    await page.keyboard.press('ControlOrMeta+a')
+    await send('copy')
+    await expect(page.locator('body')).toHaveAttribute('data-copied', 'yes')
+    await button(page, 'Close').click()
+    await createItem(page, 'Destination')
+    await openNotebook(page, 'Destination')
+    await publish(page, () => send('paste'))
+    await expect(ink).toHaveCount(colors.length)
+    await publish(page, () => page.keyboard.press('ControlOrMeta+z'))
+    await expect(ink).toHaveCount(0)
+    await publish(page, () => page.keyboard.press('ControlOrMeta+Shift+z'))
+    await expect(ink).toHaveCount(colors.length)
+    await button(page, 'Close').click()
+    for (const notebook of ['Destination', 'Swatches']) {
+        await openNotebook(page, notebook)
+        await expect(ink).toHaveCount(colors.length)
+        const scene = RmDocument.parse(await downloadPage(page)).tree()
+        expect([...scene.walk()].flatMap(([, line]) => line.kind === 'line' ? [line.color] : [])).toEqual(colors)
+        await button(page, 'Close').click()
+    }
 })
 
 test('duplicate grouped ink in the original paint order', async ({ page }) => {
