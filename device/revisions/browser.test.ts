@@ -1,5 +1,5 @@
 import { beforeAll, expect, test } from 'bun:test'
-import { MemoryStorage } from '../../packages/sync-engine/src/storage'
+import { MemoryStorage, sameBytes } from '../../packages/sync-engine/src/storage'
 import init, { Vault, Kind } from '../target/revisions/weft_revisions.js'
 import { LocalLog, type Allocation, type Clock, type Save, type Wrapper } from './browser'
 import { readOldJournal } from './browser-import'
@@ -547,4 +547,21 @@ test('old corrupt or missing pointers never turn unsent work into a successful e
     await expect(read()).rejects.toThrow('Incomplete')
     await db.set(url + '/cursor', encode({ count: Number.MAX_SAFE_INTEGER, last: id(8) }))
     await expect(read()).rejects.toThrow('Incomplete')
+})
+
+test('byte comparison checks only the requested views, including the first and last bytes', () => {
+    const bytes = Uint8Array.of(8, 1, 2, 3, 1, 2, 3, 9)
+    const a = bytes.subarray(1, 4), b = bytes.subarray(4, 7)
+    expect(sameBytes(a, b)).toBe(true)
+    expect(sameBytes(a, a)).toBe(true)
+    expect(sameBytes(a, bytes.subarray(1, 3))).toBe(false)
+    expect(sameBytes(null, null)).toBe(true)
+    expect(sameBytes(null, a)).toBe(false)
+    expect(sameBytes(a, null)).toBe(false)
+    expect(sameBytes(a.subarray(0, 0), b.subarray(1, 1))).toBe(true)
+    for (const i of [0, 1, 2]) {
+        b[i] = 0
+        expect(sameBytes(a, b)).toBe(false)
+        b[i] = a[i]!
+    }
 })

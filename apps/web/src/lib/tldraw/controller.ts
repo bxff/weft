@@ -2831,6 +2831,7 @@ export class StudioController {
     /** Keep the exact replacement bound to its editor ID and Undo history.
      * One asset may have many placements. Never borrow a sibling's ID. */
     private rebindNative(replacements: ReadonlyMap<TLShapeId, NativeReplacement>): void {
+        const copied: TLShapeId[] = []
         let needsRefresh = false
         for (const [id, op] of replacements) {
             const replacement = this.session.nativeTarget(op)
@@ -2844,12 +2845,7 @@ export class StudioController {
                 const shape = this.editor.getShape(id)
                 if (shape) {
                     this.inkShapeOff.set(key, shapeAnchor(shape))
-                    // The new placement now has its own native identity.
-                    if (shape.meta.weftCopyOf) this.remote(() => {
-                        const meta = { ...shape.meta }
-                        delete meta.weftCopyOf
-                        this.editor.store.put([{ ...shape, meta }])
-                    })
+                    if (shape.meta.weftCopyOf) copied.push(id)
                 }
                 if (op.source.kind === 'line') this.inkLineSources.set(key, op.source)
                 else this.inkImageSources.set(key, op.source)
@@ -2870,6 +2866,19 @@ export class StudioController {
             }
             this.inkShapes.set(key, id)
         }
+        // The pasted marks now have native IDs. Clear their source links
+        // together so tldraw runs its selection and layout effects once.
+        if (copied.length) this.remote(() => {
+            const updates: TLShape[] = []
+            for (const id of copied) {
+                const shape = this.editor.getShape(id)
+                if (!shape?.meta.weftCopyOf) continue
+                const meta = { ...shape.meta }
+                delete meta.weftCopyOf
+                updates.push({ ...shape, meta })
+            }
+            if (updates.length) this.editor.store.put(updates)
+        })
         if (needsRefresh) this.reconcileToSessionState()
     }
 

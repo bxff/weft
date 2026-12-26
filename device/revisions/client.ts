@@ -2877,7 +2877,7 @@ export class Notebook {
         return { source }
     }
 
-    private async nativePage(tip: string, page: string, allowInkOnly: boolean | 'preview' = false, stream = this.active) {
+    private async nativeBytes(tip: string, page: string, stream = this.active) {
         const info = await this.pageInfo(tip, page, stream)
         const key = page + '/ink'
         const before = await stream.read(tip, key)
@@ -2885,7 +2885,12 @@ export class Notebook {
         // file in a notebook or a previously saved page is never a blank.
         const ink = before ?? (info.source && RmDocument.empty(page).serialize())
         if (!ink) throw Error('Missing native page')
-        return { key, before, ...info, doc: parseTextPage(ink, allowInkOnly) }
+        return { key, before, ...info, ink }
+    }
+
+    private async nativePage(tip: string, page: string, allowInkOnly: boolean | 'preview' = false, stream = this.active) {
+        const { ink, ...info } = await this.nativeBytes(tip, page, stream)
+        return { ...info, doc: parseTextPage(ink, allowInkOnly) }
     }
 
     async text(tip: string, page: string) {
@@ -3150,15 +3155,26 @@ export class Notebook {
         const shapes=page+'/overlay'
         const originalPage=base.serialize()
         if(before && !sameBytes(before,originalPage)) throw Error('Unsupported native page')
-        let result:ApplyResult & {doc:RmDocument;overlay:OverlayDocument}={doc:base,overlay:parseOverlay(prior)}
+        // The first attempt owns this freshly parsed page. IndexedDB can retry
+        // the allocation after another tab writes, so never reuse a mutated draft.
+        let draft: { doc: RmDocument; overlay: OverlayDocument } | undefined = { doc: base, overlay: parseOverlay(prior) }
+        let checked: {
+            bytes: Uint8Array
+            doc: RmDocument
+            encoded: Uint8Array | undefined
+            overlay: OverlayDocument
+            bindings: ApplyResult
+        } | undefined
         let revision=parent
         const noop=Error('No change')
         try {
             const build = (a: Pick<Allocation,'authorUuid'|'native'>) => {
                 const authorUuid=a.authorUuid
                 const clockFloor=a.native[page]??0
-                const doc=parseTextPage(originalPage, inkOnly)
-                let next, overlay: OverlayDocument | undefined, asset: string | undefined
+                const doc = draft?.doc ?? parseTextPage(originalPage, inkOnly)
+                let overlay = draft?.overlay ?? parseOverlay(prior)
+                draft = undefined
+                let next: Uint8Array | undefined, asset: string | undefined
                 let bindings: ApplyResult = {}
                 if (typeof edit === 'string') {
                     doc.reserveThrough(clockFloor)
@@ -3177,7 +3193,6 @@ export class Notebook {
                             if (run.text !== undefined) checkText(run.text)
                         }
                     }
-                    overlay = parseOverlay(prior)
                     const original = encode(overlay)
                     bindings = applyOps(doc, overlay, edit, {
                         authorUuid, clockFloor, ...(author && author !== authorUuid && { plannedAuthor: author }),
@@ -3196,7 +3211,7 @@ export class Notebook {
                 if(changed) batch.put(key,before,after)
                 if(next) batch.put(shapes,prior,next)
                 if(asset) batch.put(asset,undefined,photo)
-                result={doc:saved, overlay:overlay??parseOverlay(prior),...bindings}
+                checked = { bytes: after, doc: saved, overlay, encoded: next ?? prior, bindings }
                 return {batch,native:{[page]:doc.maxClock()},modified:Date.now()}
             }
             revision = exact
@@ -3205,15 +3220,18 @@ export class Notebook {
         } catch(error) {
             if(error!==noop) throw error
         }
-        if(revision!==parent){
-            // Replay may renumber authors when a new one joins. Feed the
-            // next gesture the exact native slots and text origins it will edit.
-            const [{ doc }, overlay]=await Promise.all([
-                this.nativePage(revision,page,inkOnly),this.read(revision,shapes)])
-            result.doc=doc
-            result.overlay=parseOverlay(overlay)
+        if (revision === parent) {
+            return { revision, doc: parseTextPage(originalPage, inkOnly), overlay: parseOverlay(prior) }
         }
-        return {revision,...result}
+        // Replay can renumber native slots and update overlay references.
+        // Reuse the round-trip checks only for byte-identical results.
+        const [{ ink }, overlay] = await Promise.all([
+            this.nativeBytes(revision, page), this.read(revision, shapes)])
+        return {
+            revision, ...checked?.bindings,
+            doc: checked && sameBytes(ink, checked.bytes) ? checked.doc : parseTextPage(ink, inkOnly),
+            overlay: checked && sameBytes(overlay ?? null, checked.encoded ?? null) ? checked.overlay : parseOverlay(overlay),
+        }
     }
 
     async pageNames(tip: string, pages?: string[]) {

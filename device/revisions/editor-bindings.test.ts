@@ -441,3 +441,32 @@ for (const reconnect of ['first', 'second', 'restart']) test('offline moves of o
     }
     fresh.close()
 })
+
+test('a restored writer retries the paste once from pristine bytes and a no-op preserves the page', async () => {
+    const key = newNotebookKey(relay), disk = new MemoryStorage(), page = crypto.randomUUID()
+    const book = await notebook(key, disk)
+    const root = await book.stage(key.library, 'new', blankNotebook(crypto.randomUUID(), 'Notebook', '', page))
+    const writerKey = 'v3/' + key.library + '/writer'
+    const initial = await disk.get(writerKey)
+    expect(initial).not.toBeNull()
+    const journal = await book.editorPage(page)
+    const paste = (x: number) => ({ type: 'paste-ink' as const, source: draw(RmDocument.empty(page), x).line! })
+    const first = await journal.commit(root, [paste(10)])
+    const before = first.doc.serialize()
+    await disk.set(writerKey, initial!)
+    const marks = [paste(20), paste(30)]
+    const second = await journal.commit(first.revision, marks)
+    expect(first.doc.serialize()).toEqual(before)
+    expect(second.nativeIds?.size).toBe(2)
+    const lines = second.doc.blocks.flatMap(b => b.type === 'sceneLineItem' && b.line ? [b.line] : [])
+    expect(lines.map(line => line.points[0]!.x)).toEqual([10, 20, 30])
+    const read = await book.page(second.revision, page)
+    expect(second.doc.serialize()).toEqual(read.doc.serialize())
+    const pending = await book.main.cache.pending()
+    expect(new Set(pending.map(row => row.writer)).size).toBe(2)
+    const same = await journal.commit(second.revision, [])
+    expect(same.revision).toBe(second.revision)
+    expect(same.doc.serialize()).toEqual(read.doc.serialize())
+    expect(same.overlay).toEqual(read.overlay)
+    expect(await book.main.cache.pending()).toEqual(pending)
+})
