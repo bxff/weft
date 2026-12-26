@@ -9,7 +9,7 @@ import { validPlacement } from '../../packages/sync-engine/src/image-publication
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
 import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
-import init, { EditSet, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, valid_asset_filename, valid_image, import_retired_erases } from '../target/revisions/weft_revisions.js'
+import init, { compiled_module, EditSet, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, valid_asset_filename, valid_image, import_retired_erases } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 import { Stream, PreviewBudget, type PreviewAllowance, type ReplayProgress, origin, json, post, randomKey, RelayUnavailable, TabletRequired, withBlobs } from './stream'
 import type { Allocation, Save, Sealed } from './browser'
@@ -202,7 +202,7 @@ async function prepareSource(input: Source, signal: AbortSignal) {
             limit.addEventListener('abort', failed)
             worker.onerror = worker.onmessageerror = failed
             worker.onmessage = ({ data }) => resolve(data)
-            worker.postMessage(input)
+            worker.postMessage({ module: compiled_module(), input })
             const result = await promise
             if (result) return result
         } catch { /* A blocked worker can fall back before any upload. */ }
