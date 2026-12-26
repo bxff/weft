@@ -30,7 +30,25 @@ function validCover(bytes: Uint8Array) {
 // A private PNG chunk after IHDR binds the pixels to the revision
 // inside the per-book envelope. Older PNG readers can skip it.
 const afterHeader = 33
-const marker = (tag: string) => 'wfSt' + digest(['sheet-3', tag])
+export const coverMedia = 'application/vnd.weft.covers+json; version=4'
+const marker = (tag: string, version = 4) => 'wfSt' + digest(['sheet-' + version, tag])
+
+// The v3 PDF renderer already centered the PDF. Its 384 × 512 output
+// can be reused. An inserted notebook sheet in a PDF used 288 × 384.
+function paperRaster(image: Uint8Array) {
+    if (image.length < 24) return false
+    const view = new DataView(image.buffer, image.byteOffset, image.byteLength)
+    return view.getUint32(16) === 384 && view.getUint32(20) === 512
+}
+
+function rasterVersion(image: Uint8Array, tag: string) {
+    const offset = afterHeader + 4
+    if (decoder.decode(image.subarray(offset, offset + 4)) !== 'wfSt') return 'tablet'
+    const proof = decoder.decode(image.subarray(offset, offset + 68))
+    if (proof === marker(tag)) return 'current'
+    if (proof === marker(tag, 3)) return 'previous'
+    return 'invalid'
+}
 
 export function paperPacket(vault: Vault, value: Cover) {
     const image = value.image
@@ -55,8 +73,8 @@ export function paperPacket(vault: Vault, value: Cover) {
 
 // A cold, oversized file may still have an old encrypted thumbnail. Only
 // use a matching version. Cache a miss until a normal open or a new tag.
-export async function legacyCover(stream: Stream): Promise<Cover> {
-    const { tag } = await stream.inventory()
+export async function legacyCover(stream: Stream, paper = false, knownTag?: string): Promise<Cover & { obsolete?: string }> {
+    const tag = knownTag ?? (await stream.inventory()).tag
     const blank = { tag, image: undefined }
     const response = await stream.request(stream.path + 'cover').catch(error => {
         if (error.status !== 404) throw error
@@ -71,10 +89,11 @@ export async function legacyCover(stream: Stream): Promise<Cover> {
     if (packet.length > (4 << 20) + 57) return blank
     try {
         const image = stream.vault.open(Kind.Cover, id, packet)
-        const offset = afterHeader + 4
-        if (decoder.decode(image.subarray(offset, offset + 4)) === 'wfSt' &&
-            decoder.decode(image.subarray(offset, offset + 68)) !== marker(tag)) return blank
-        return validCover(image) ? { tag, image } : blank
+        if (!validCover(image)) return blank
+        const version = rasterVersion(image, tag)
+        if (version === 'invalid') return blank
+        if (version === 'previous' && !(paper && paperRaster(image))) return { ...blank, obsolete: id }
+        return { tag, image }
     } catch { return blank }
 }
 
@@ -100,10 +119,12 @@ export async function coverSlot(store: KeyValueStorage, root: ClientLog, scope: 
     const [prior, epoch] = await store.getPair(path, cursor)
     let packet = prior
     const priorBinding = path + '/' + digest([listing, epoch && Vault.id(epoch)])
-    const binding = paper ? priorBinding + '/paper-2' : priorBinding
-    // A v3 packet authenticates the epoch inside the ciphertext. This lets
-    // the next epoch recheck the selected sheet without trusting old pixels.
-    const rendered = path + '/sheet-3/' + digest([listing, paper])
+    const currentBinding = priorBinding + '/preview-4'
+    const binding = paper ? currentBinding + '/paper-2' : currentBinding
+    // A new geometry changes the local binding even when the book itself has
+    // not changed. The stored epoch also lets us reuse an unchanged sheet.
+    const sheet = digest([listing, paper])
+    const rendered = path + '/sheet-4/' + sheet
     const stamp = digest([epoch && Vault.id(epoch)])
     const valid = (id: string) => /^[0-9a-f]{64}$/.test(id)
     let previous: Cover | undefined
@@ -113,20 +134,35 @@ export async function coverSlot(store: KeyValueStorage, root: ClientLog, scope: 
         try {
             let bytes: Uint8Array, input: string | undefined, stale = false
             try {
-                bytes = root.open_local(rendered, packet)
+                try { bytes = root.open_local(rendered, packet) } catch (error) {
+                    if (!paper) throw error
+                    bytes = root.open_local(path + '/sheet-3/' + sheet, packet)
+                    if (!paperRaster(bytes.subarray(192))) throw error
+                }
                 stale = decoder.decode(bytes.subarray(0, 64)) !== stamp
                 input = decoder.decode(bytes.subarray(64, 128))
                 bytes = bytes.subarray(128)
             } catch {
-                // Keep showing pre-v3 previews while upgrading the raster.
-                try { bytes = root.open_local(binding, packet) } catch (error) {
+                const open = (base: string) => {
+                    if (!paper) return root.open_local(base, packet!)
+                    try { return root.open_local(base + '/paper-2', packet!) } catch {
+                        const data = root.open_local(base, packet!)
+                        upgrade = true
+                        return data
+                    }
+                }
+                try { bytes = open(currentBinding) } catch (error) {
+                    // Before sheet proofs, browser drawings and tablet images
+                    // shared a slot. Only the PDF frame is safe to carry over.
                     if (!paper) throw error
-                    bytes = root.open_local(priorBinding, packet)
-                    upgrade = true
+                    bytes = open(priorBinding)
+                    if (!paperRaster(bytes.subarray(64))) throw error
                 }
             }
             const tag = decoder.decode(bytes.subarray(0, 64))
             const image = bytes.length > 64 ? bytes.subarray(64) : undefined
+            // Downloads were authenticated at their source tag. A later
+            // metadata-only move can legitimately rebind the same pixels.
             if (valid(tag) && (input === undefined || valid(input)) && (!image || validCover(image))) {
                 const cover = input ? { tag, image, input } : { tag, image }
                 if (stale) previous = cover

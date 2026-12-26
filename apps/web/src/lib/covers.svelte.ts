@@ -4,7 +4,7 @@ import type { Cover } from '../../../../device/revisions/covers'
 
 type Task = () => Promise<void>
 type Paint = { paper: boolean; defer(): void }
-type Remote = 'large' | 'offered' | 'online'
+type Remote = 'large' | 'offered' | 'online' | 'checkpoint'
 type Probe = {
     doc: string; tag: string; upgrade: boolean; absent: boolean; signal: AbortSignal
     changed(): void; offer(): boolean; queue(source: Remote): void; done(): void
@@ -120,7 +120,7 @@ export function previews(library: () => Library, online: () => boolean, revision
                 card.signal.addEventListener('abort', leave)
             }
             const hints = { needed: new Set<string>(), available: new Set<string>() }
-            const useCover = new Set<string>()
+            const useCover = new Map<string, 'offered' | 'checkpoint'>()
             let sizes: Map<string, number> | undefined, changed: Set<string> | undefined
             function canRequest() {
                 if (!idle) return true
@@ -152,8 +152,8 @@ export function previews(library: () => Library, online: () => boolean, revision
                     if (!signal.aborted && open === library() && hints.needed.has(card.doc) && card.offer()) continue
                     const size = sizes?.get(card.doc)
                     if (size === undefined || signal.aborted || open !== library()) { card.done(); continue }
-                    const source = size > 4 << 20 ? 'large' : useCover.has(card.doc) ? 'offered' : 'online'
-                    if (source !== 'online' && card.upgrade && !changed?.has(card.doc)) card.done()
+                    const source = size > 4 << 20 ? 'large' : useCover.get(card.doc) ?? 'online'
+                    if ((source === 'large' || source === 'offered') && card.upgrade && !changed?.has(card.doc)) card.done()
                     else card.queue(source)
                 }
                 schedule()
@@ -337,12 +337,13 @@ export function previews(library: () => Library, online: () => boolean, revision
             function queue(next: Remote) {
                 source = next
                 if (!foreground && (allowance.bytes <= 0 || allowance.requests <= 0)) return done()
-                if (!foreground && source === 'online' && !slot?.paper) {
+                const page = source === 'online' || source === 'checkpoint'
+                if (!foreground && page && !slot?.paper) {
                     readAhead.add(download)
                     return
                 }
                 const pending = foreground ? remote : later
-                pending.set(download, { paper: source === 'online' && !!slot?.paper, defer })
+                pending.set(download, { paper: page && !!slot?.paper, defer })
             }
             async function upload() {
                 if (!visible || !eligible() || signal.aborted || !slot) return done()

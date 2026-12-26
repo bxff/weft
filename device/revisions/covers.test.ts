@@ -1,7 +1,8 @@
 import { beforeAll, expect, test } from 'bun:test'
+import { crc32, deflateSync } from 'node:zlib'
 import init, { ClientLog, Vault } from '../target/revisions/weft_revisions.js'
 import { MemoryStorage } from '../../packages/sync-engine/src/storage'
-import { coverSlot, selectedPage } from './covers'
+import { coverSlot, selectedPage, coverInput, legacyCover, paperPacket } from './covers'
 import { PreviewBudget, Stream, randomKey } from './stream'
 
 beforeAll(async () => {
@@ -210,4 +211,55 @@ test('distant notebook previews use one attachment request at a time and foregro
             expect(peak).toBe(idle ? 1 : 4)
         } finally { stream.close() }
     }
+})
+
+function frame(width: number, height: number) {
+    const int = (n: number) => {
+        const out = Buffer.alloc(4)
+        out.writeUInt32BE(n)
+        return out
+    }
+    const chunk = (type: string, bytes: Buffer) => {
+        const body = Buffer.concat([Buffer.from(type), bytes])
+        return Buffer.concat([int(bytes.length), body, int(crc32(body))])
+    }
+    return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'),
+        chunk('IHDR', Buffer.concat([int(width), int(height), Buffer.from([8, 0, 0, 0, 0])])),
+        chunk('IDAT', deflateSync(Buffer.alloc(height * (width + 1)))), chunk('IEND', Buffer.alloc(0))])
+}
+
+test('a version change retires shifted notebook rasters, including sheets inserted in a PDF', async () => {
+    const disk = new MemoryStorage()
+    const vault = new Vault(new Uint8Array(16).fill(4), Vault.generate_key())
+    const root = new ClientLog(vault)
+    const tag = 'a0'.repeat(32), input = '11'.repeat(32)
+    const id = (...parts: unknown[]) => Vault.id(Buffer.from(JSON.stringify(parts)))
+    const path = 'covers/page-1/' + id('lib', 'book')
+    const slot = (paper: boolean) => coverSlot(disk, root, ['lib'], 'book', 'list', () => true, paper)
+    try {
+        for (const paper of [true, false]) for (const width of [288, 384]) {
+            const image = frame(width, width * 4 / 3)
+            for (const [binding, prefix] of [
+                [path + '/' + id('list', null) + (paper ? '/paper-2' : ''), tag],
+                [path + '/sheet-3/' + id('list', paper), id(null) + input + tag],
+            ] as const) {
+                await disk.set(path, root.seal_local(binding, Buffer.concat([Buffer.from(prefix), image])))
+                expect(!!(await slot(paper)).cached?.image).toBe(paper && width === 384)
+            }
+        }
+        const stream = { fingerprint: () => 'same' } as unknown as Stream
+        const proof = (landscape: boolean) => coverInput(stream, '', 'sheet', null, 'Blank', [], landscape)
+        expect(proof(false)).not.toBe(proof(true))
+        const packet = paperPacket(vault, { tag, image: frame(288, 384), input })!
+        const remote = { vault, path: '', request: async () => new Response(new Uint8Array(packet), {
+            headers: { etag: '"' + Vault.id(packet) + '"', 'x-base-revision': tag },
+        }) } as unknown as Stream
+        const result = await legacyCover(remote, false, tag)
+        expect(result.image).toBeDefined()
+        // A local, authorized metadata move retags the pixels. It does not
+        // change their original download marker or trigger another render.
+        const moved = { ...result, tag: 'ae'.repeat(32) }
+        expect(await (await slot(false)).save(moved)).toBe(true)
+        expect((await slot(false)).cached).toEqual(moved)
+    } finally { root.free(); vault.free() }
 })
