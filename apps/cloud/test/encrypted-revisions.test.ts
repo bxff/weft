@@ -350,6 +350,38 @@ test("only owner preview probes count live attachments, per account and stream",
     ...headers(),"x-weft-directory":directory+"/"+tag(directory,[dir]),"x-weft-generation":"0",
     "x-base-revision":tag(libraryId,[first,second,third])}})).status).toBe(204);
   expect(await sizes()).toEqual([{cover:ordinary[0]}]);
+  // No checkpoint exists. A newer reader can still verify that the old
+  // preview is a PDF, or skip this exact ID after identifying shifted ink.
+  const v4=media+"; version=4";
+  expect(await sizes(owner,v4)).toEqual([{cover:ordinary[0],prior:digest(Buffer.alloc(800,2))}]);
   expect(await sizes(owner,"application/json")).toEqual(ordinary);
   expect(await sizes(peer)).toEqual(other);
+});
+
+test("a same-revision preview upgrade follows the stored ciphertext through a relay rollback", async () => {
+  await using f=await relayFixture();
+  const dir=await seed(f.cloud.store,owner,directory);
+  const book=await seed(f.cloud.store,owner,libraryId,sizedSave(libraryId,1,(4<<20)+1));
+  const tip=tag(libraryId,[book]), old="application/vnd.weft.covers+json", next=old+"; version=4";
+  const put=(accept:string,body:Buffer)=>fetch(f.base+feed+"/browser-cover",{method:"PUT",body,headers:{
+    ...headers(),accept,"x-weft-directory":directory+"/"+tag(directory,[dir]),"x-weft-generation":"0",
+    "x-base-revision":tip}});
+  const hints=async (accept:string)=>(await fetch(f.base+"/api/encrypted/v3/changes",{
+    method:"POST",headers:{...headers(),accept},body:JSON.stringify([[libraryId,tip]])})).json();
+  const read=async ()=>(await fetch(f.base+feed+"/cover",{headers:headers()})).bytes();
+  const stale=Buffer.alloc(812,2), current=Buffer.alloc(954,2);
+  expect((await put(old,stale)).status).toBe(204);
+  expect(await hints(old)).toMatchObject({available:[libraryId]});
+  expect(await hints(next)).toMatchObject({needed:[libraryId]});
+  expect((await put(next,current)).status).toBe(204);
+  expect(await hints(next)).toMatchObject({available:[libraryId]});
+  expect((await put(old,stale)).status).toBe(204);
+  expect(await read()).toEqual(new Uint8Array(current));
+  // Older relays know only these columns. Do not mistake a leftover
+  // version number for evidence about a different ciphertext.
+  await f.db.sql`UPDATE encrypted_covers SET bytes=${stale},id=${digest(stale)}
+    WHERE user_id=${owner} AND library=${libraryId}`;
+  expect(await hints(next)).toMatchObject({needed:[libraryId]});
+  expect((await put(next,current)).status).toBe(204);
+  expect(await read()).toEqual(new Uint8Array(current));
 });

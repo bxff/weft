@@ -29,15 +29,15 @@ test('the default view includes real ink below the first screen and reports nati
     expect(render(page, crop).bounds).toEqual({ left: -590.5, top: 2150.25, right: -350.5, bottom: 2270.25 })
 })
 
-test('classic, centered and mapped PDF pages use distinct extents and bounded views', async () => {
+test('moving all ink to the right keeps the same page frame on classic and Pro notebooks', async () => {
     const page = await fixture()
     for (const stroke of scene(page).strokes) for (const point of stroke.line.points) {
         point.x += 650
         point.y += 3000
     }
     const classic = scene(page).geometry
-    expect(classic.bounds.left).toBe(0)
-    expect(classic.bounds.right).toBe(1404)
+    expect(classic.bounds.left).toBe(-936)
+    expect(classic.bounds.right).toBe(936)
     expect(classic.bounds.bottom).toBeGreaterThan(5500)
     expect(Schema.is(viewport)(classic.defaultViewport)).toBe(true)
     const info = page.doc.blocks.find(b => b.type === 'sceneInfo')!

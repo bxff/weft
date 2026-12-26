@@ -21,7 +21,7 @@ import { sealSource, type Source, type Prepared } from './import-source'
 import { previousEdits, PreviousEdits } from './browser-import'
 import { recent, type Cursor, type RecentSaves } from './recent'
 import { RotationRequest } from './rotation-request'
-import { paperPacket, coverInput, covers, coverSlot, legacyCover, selectedPage, type Cover } from './covers'
+import { paperPacket, coverMedia, coverInput, covers, coverSlot, legacyCover, selectedPage, type Cover } from './covers'
 
 import { checkCopySelection, copyPages, matchPages, originalPage, sealOrigin, staleCopy } from './duplicate'
 
@@ -364,7 +364,7 @@ type Availability = SyncWindow & { holders: Record<string, string>; status: [str
 // A notebook can belong to two libraries, or be opened with its own key.
 // Share the last known holds by opaque scope across tabs and registrations.
 type Holds = { holders?: Record<string, string>; plans: Record<string, SyncWindow>; status: Record<string, TabletStatus> }
-export type CoverRenderer = (page: Awaited<ReturnType<Notebook['page']>>,
+export type CoverRenderer = (page: Awaited<ReturnType<Notebook['page']>> & { landscape?: boolean },
     read: (name: string) => Promise<Uint8Array | undefined>, signal: AbortSignal,
     fits?: (names: string[]) => Promise<boolean>) => Promise<Uint8Array | undefined>
 
@@ -523,6 +523,9 @@ export class Library {
     #availability: SyncWindow | undefined
     #holders: Record<string, string> = {}
     #unavailable: Holds['status'] = {}
+    // Forget an obsolete preview when the browser session ends. A new
+    // image ID or a new checkpoint can be used immediately at the same tag.
+    #obsoleteCovers = new Set<string>()
     #check = 0
     #directoryChanged = false
     #heldWrites = new Set<string>()
@@ -1184,7 +1187,7 @@ export class Library {
         return { directory: profileDirectory(library, key, relay, directory.from, pins), sync }
     }
 
-    async syncedSizes(signal?: AbortSignal, selected?: ReadonlySet<string>, useCover?: Set<string>) {
+    async syncedSizes(signal?: AbortSignal, selected?: ReadonlySet<string>, useCover?: Map<string, 'offered' | 'checkpoint'>) {
         const { entries, root, trash, excluded } = this.#current
         const docs = new Map<string, string>()
         for (const { book, document } of entries) {
@@ -1205,7 +1208,10 @@ export class Library {
                 const size = preview ? cell.cover : cell
                 if (!Number.isSafeInteger(size) || size <= 0) throw Error('Invalid usage')
                 const document = docs.get(scope)!
-                if (preview) useCover.add(document)
+                if (preview) {
+                    if (this.#obsoleteCovers.has(cell.prior)) return
+                    useCover.set(document, cell.checkpoint === true ? 'checkpoint' : 'offered')
+                }
                 result.set(document, size)
             })
         }
@@ -1272,7 +1278,7 @@ export class Library {
             const response = await fetch(key.relay + '/api/encrypted/v3/changes', {
                 method: 'POST', signal: stop, credentials: 'omit', redirect: 'error', cache: 'no-store',
                 headers: { authorization, 'content-type': 'application/json',
-                    accept: hints ? 'application/vnd.weft.covers+json' : 'application/json' },
+                    accept: hints ? coverMedia : 'application/json' },
                 body: JSON.stringify(batch),
             })
             if (!response.ok) throw Error('Could not refresh the search index')
@@ -1413,7 +1419,7 @@ export class Library {
                 method: 'PUT', signal: stop, cache: 'no-store', credentials: 'omit', redirect: 'error',
                 referrerPolicy: 'no-referrer',
                 headers: {
-                    authorization, 'x-weft-generation': String(root.generation), 'x-base-revision': tag,
+                    authorization, accept: coverMedia, 'x-weft-generation': String(root.generation), 'x-base-revision': tag,
                     'x-weft-directory': key.library + '/' + root.main.tag, 'content-type': 'application/octet-stream',
                 },
                 body: new Uint8Array(data),
@@ -1431,32 +1437,40 @@ export class Library {
                 generation: root.generation, budget: new PreviewBudget(true, allowance),
             })
             try {
-                const result = await legacyCover(stream)
+                const result = await legacyCover(stream, book.kind !== 'notebook')
                 stop.throwIfAborted()
                 // Another save can invalidate the offer between sizes and
                 // inventory. Don't label its new, potentially cheap sheet blank.
-                if (source === 'offered' && !result.image) return
+                if (source === 'offered' && !result.image) {
+                    if (result.obsolete) {
+                        if (this.#obsoleteCovers.size >= 512) this.#obsoleteCovers.clear()
+                        this.#obsoleteCovers.add(result.obsolete)
+                    }
+                    return
+                }
                 if (slot.upgrade && result.tag === slot.cached?.tag) return slot.cached
                 return publish(result)
             } finally { stream.close() }
         }
-        const draw = async (source: 'local' | 'online', paint: CoverRenderer) => {
-            const online = source === 'online'
+        const draw = async (source: 'local' | 'online' | 'checkpoint', paint: CoverRenderer) => {
+            const online = source !== 'local'
             if (online ? !await canDownload() : !slot.local || !active()) return
             const stop = AbortSignal.any([lifetime, AbortSignal.timeout(online ? 15_000 : 60_000)])
             const budget = new PreviewBudget(online, allowance)
-            const { book: reader, tip } = await this.#open(document, { preview: source, budget, paper: book.kind !== 'notebook' },
+            const { book: reader, tip } = await this.#open(document, { preview: online ? 'online' : 'local', budget, paper: book.kind !== 'notebook' },
                 stop, online ? new MemoryStorage() : undefined)
             try {
                 const content = await reader.read(tip, 'content')
                 if (!content) return
                 const metadata = await reader.read(tip, 'metadata')
-                const page = selectedPage(document_pages(content), decode(content), metadata ? decode(metadata) : {})
+                const settings = decode(content)
+                const page = selectedPage(document_pages(content), settings, metadata ? decode(metadata) : {})
+                const landscape = settings.orientation === 'landscape'
                 if (!page || !active()) return
                 const data = await reader.page(tip, page, 'preview')
                 const photos = data.doc.blocks.flatMap(block => block.type === 'sceneImageInfo'
                     ? block.images.map(photo => photo.filename.value) : [])
-                const input = coverInput(reader.main, tip, page, data.source, data.template, photos)
+                const input = coverInput(reader.main, tip, page, data.source, data.template, photos, landscape)
                 const prior = slot.previous ?? (online ? slot.cached : undefined)
                 if (prior?.input === input)
                     return publish({ tag: reader.main.tag, input, image: prior.image })
@@ -1477,7 +1491,7 @@ export class Library {
                     refused = count
                     return false
                 }
-                const image = await paint(data, async name => {
+                const image = await paint({ ...data, landscape }, async name => {
                     stop.throwIfAborted()
                     if (name === 'pdf' && data.source?.fileIndex != null) return reader.read(tip, 'pdf')
                     if (!valid_asset_filename(name)) throw Error('Invalid preview image')
@@ -1490,6 +1504,11 @@ export class Library {
                 // more requests free on the next attempt. Only remember
                 // an absence when even the cheapest checkpoint cannot help.
                 if (refused) {
+                    if (source === 'checkpoint' && budget.remainingRequests > 0) {
+                        const cover = await legacyCover(reader.main, book.kind !== 'notebook', reader.main.tag)
+                        stop.throwIfAborted()
+                        if (cover.image) return publish(cover)
+                    }
                     if (refused <= PreviewBudget.maxAttachments) return
                     return publish({ tag: reader.main.tag, image: undefined })
                 }
@@ -2459,7 +2478,7 @@ export class Notebook {
 
     async [usage](scopes:string[], signal?:AbortSignal, covers = false) {
         const options = post(scopes, signal)
-        if (covers) options.headers = { ...options.headers, accept: 'application/vnd.weft.covers+json' }
+        if (covers) options.headers = { ...options.headers, accept: coverMedia }
         return json<any>(await this.main.request(this.main.path+'sizes',options))
     }
 
@@ -3609,7 +3628,7 @@ export class Notebook {
         let checkpoint = await this.store.getPair(slot, cameras).catch(() => [null, null] as const)
         const [prior, data] = checkpoint
         type Camera = { x: number; y: number; z: number }
-        type View = { page: string; centered?: boolean } & (Camera | { z?: never })
+        type View = { page: string } & (Camera | { z?: never })
         const readViews = (bytes: Uint8Array | null): View[] =>
             JSON.parse(bytes && this.openPosition(stream,'cameras', bytes) || '[]')
         const views = readViews(data)
@@ -3624,15 +3643,14 @@ export class Notebook {
                     const prior = view(page)
                     return prior?.z === undefined ? undefined : prior
                 },
-                centered: view(page)?.centered,
-                save: async (camera: Camera | { centered: boolean }) => {
+                save: async (camera: Camera) => {
                     if (this.preview) return
                     // A tab may have opened the page long before another tab
                     // moved its camera. Reapply just this view on a conflict.
                     for (;;) {
                         const [bookmark, packet] = checkpoint
                         const current = packet === data ? views : readViews(packet)
-                        const updated = { page, ...current.find(v => v.page === page), ...camera }
+                        const updated = { page, x: camera.x, y: camera.y, z: camera.z }
                         const recent = [updated, ...current.filter(v => v.page !== page)].slice(0, 32)
                         const next = this.sealPosition(stream,'cameras', JSON.stringify(recent))
                         if (!this.store.commitSave) return this.store.set(cameras, next)

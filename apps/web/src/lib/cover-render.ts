@@ -94,7 +94,7 @@ function legacyInk(ctx: Context, line: Line) {
 
 // tldraw saves its projected shapes as native strokes. Paint the resolved
 // native tree once, in document order, including text-anchored placements.
-export const renderCover: CoverRenderer = async ({ doc, source }, read, signal, fits) => {
+export const renderCover: CoverRenderer = async ({ doc, source, landscape = false }, read, signal, fits) => {
     const pdf = new NotebookPdf()
     const close = () => pdf.close()
     const canvas = document.createElement('canvas')
@@ -114,7 +114,6 @@ export const renderCover: CoverRenderer = async ({ doc, source }, read, signal, 
         }
 
         const tree = doc.tree()
-        let minX = tree.rootText?.posX ?? Infinity
         const seen = new Set<Group>()
         const items: { item: Exclude<SceneItem, Group>; dx: number; dy: number; argb: number | undefined }[] = []
         function visit(group: Group, depth = 0) {
@@ -124,10 +123,6 @@ export const renderCover: CoverRenderer = async ({ doc, source }, read, signal, 
             const { dx, dy } = anchors.get(crdtIdKey(group.nodeId)) ?? { dx: 0, dy: 0 }
             for (const [id, item] of group.children.entries()) {
                 if (item.kind === 'group') { visit(item, depth + 1); continue }
-                if (item.kind === 'line') for (const point of item.points) minX = Math.min(minX, point.x + dx)
-                if (item.kind === 'image') for (let i = 0; i < item.vertices.length; i += 4)
-                    minX = Math.min(minX, item.vertices[i]! + dx)
-                if (item.kind === 'glyphRange') for (const r of item.rectangles) minX = Math.min(minX, r.x + dx)
                 items.push({ item, dx, dy, argb: colors.get(crdtIdKey(id)) })
             }
         }
@@ -144,16 +139,16 @@ export const renderCover: CoverRenderer = async ({ doc, source }, read, signal, 
         const paper = source?.fileIndex != null
             ? await pdf.render(source.pdfId!, source.fileIndex, () => read('pdf'), signal, true) : undefined
         if (!text && !items.length && (!paper || paper.blank)) return
-        const centered = !!paper || pro || minX < -50
-        const w = paper ? paper.w * PDF_INK_PER_PT : notebookWidth(pro, centered)
+        const w = paper ? paper.w * PDF_INK_PER_PT : notebookWidth(pro, landscape)
         const h = paper ? paper.h * PDF_INK_PER_PT : 0
         // Supersample fine handwriting, then cache only the card-sized PNG.
-        const width = paper ? 384 : 288, height = paper ? 512 : 384
+        const width = paper || landscape ? 384 : 288
+        const height = paper ? 512 : landscape ? 288 : 384
         canvas.width = width * 2
         canvas.height = height * 2
         const ctx = canvas.getContext('2d', { willReadFrequently: true })!
         const scale = Math.min(canvas.width / w, canvas.height / h)
-        const x = centered ? canvas.width / 2 : 0
+        const x = canvas.width / 2
         ctx.fillStyle = '#fff'
         ctx.fillRect(0, 0, canvas.width, canvas.height)
         ctx.setTransform(scale, 0, 0, scale, x, 0)

@@ -336,10 +336,8 @@ function TabletWidthGuides({ geo }: { geo: PageGeometry }) {
         vp: editor.getViewportPageBounds(),
         zoom: editor.getZoomLevel(),
     }), [editor])
-    // visible-width guide only applies to centered Paper Pro pages (legacy
-    // uncentered pages span 0..1404).
-    if (!interacting || !geo.centered) return null
-    const half = PAPER_PRO_SCREEN_WIDTH * RM_SCALE / 2
+    if (!interacting) return null
+    const half = (geo.templateSize?.[0] ?? PAPER_PRO_SCREEN_WIDTH) * RM_SCALE / 2
     // The native guide is two screen pixels wide, with four on and eight off.
     const width = 2 / zoom
     const top = Math.max(geo.y, vp.y)

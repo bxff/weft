@@ -25,6 +25,13 @@ function manyObjects(tx: SQL) {
       AND o.active_refs>0 OFFSET 14 LIMIT 1)`;
 }
 
+function previewVersion(req: Request) {
+  switch (req.headers.get("accept")) {
+    case "application/vnd.weft.covers+json": return 0;
+    case "application/vnd.weft.covers+json; version=4": return 4;
+  }
+}
+
 async function changes(req: Request, ctx: PackContext) {
   const have = await readJson(req, 128 << 10);
   if (!Array.isArray(have) || have.length > 512 || !have.length || have.some(row =>
@@ -38,7 +45,8 @@ async function changes(req: Request, ctx: PackContext) {
     const blocked = new Set(held.map(row => row.library));
     const tags = await inventoryTags(tx, ctx.user, streams);
     const changed = streams.filter((stream,i) => !blocked.has(stream) && tags[i] !== have[i][1]);
-    if (!ctx.owner || req.headers.get("accept") !== "application/vnd.weft.covers+json") return Response.json(changed);
+    const version = previewVersion(req);
+    if (!ctx.owner || version === undefined) return Response.json(changed);
     // Only an owner with the current revision can offer a missing preview.
     const same = new Map(streams.flatMap((stream, i) =>
       !blocked.has(stream) && tags[i] === have[i][1] ? [[stream, tags[i]] as const] : []));
@@ -46,6 +54,7 @@ async function changes(req: Request, ctx: PackContext) {
     if (same.size) {
       const candidates = await tx<{stream: string; tip: string | null}[]>`SELECT s.stream,c.tip FROM pack_streams s
         LEFT JOIN encrypted_covers c ON c.user_id=s.user_id AND c.library=s.stream
+          AND (${version === 0} OR c.renderer>=${version} AND c.renderer_id=c.id)
         WHERE s.user_id=${ctx.user} AND NOT s.shared AND s.revision>0 AND (s.bytes>4194304 OR ${manyObjects(tx)})
           AND s.stream IN (SELECT jsonb_array_elements_text(${[...same.keys()]}::jsonb))`;
       for (const row of candidates) (row.tip === same.get(row.stream) ? available : needed).push(row.stream);
@@ -115,11 +124,13 @@ async function covers(req: Request, ctx: PackContext, library: string, usage: Us
     await checkStream(tx, user, library);
     await ensurePrivate(tx, user, library);
     if (req.headers.get("x-weft-generation") !== String(generation) || tip !== await inventoryTag(tx, user, library)) throw changed();
-    const [old] = await tx`SELECT tip,id,octet_length(bytes)+512 AS size,sha256(bytes)=decode(id,'hex') AS intact
+    const renderer = browser ? previewVersion(req) ?? 0 : 4;
+    const [old] = await tx`SELECT tip,id,CASE WHEN renderer_id=id THEN renderer ELSE 0 END AS renderer,
+      octet_length(bytes)+512 AS size,sha256(bytes)=decode(id,'hex') AS intact
       FROM encrypted_covers WHERE user_id=${user} AND library=${library}`;
-    if (browser && old?.intact && old.tip === tip) return new Response(null, { status: 204 });
+    if (browser && old?.intact && old.tip === tip && old.renderer >= renderer) return new Response(null, { status: 204 });
     if (old?.intact && req.headers.get("if-none-match") === "*") return new Response(null, { status: 412 });
-    if (old?.intact && old.id === id && old.tip === tip) return new Response(null, { status: 204 });
+    if (old?.intact && old.id === id && old.tip === tip && old.renderer === renderer) return new Response(null, { status: 204 });
     const { bytes, limit } = await usage.report(user, tx);
     // The transaction already holds this account's exclusive lock. Cache
     // pressure in one tenant must not preclude previews for other owners.
@@ -130,8 +141,10 @@ async function covers(req: Request, ctx: PackContext, library: string, usage: Us
         !usage.hasSpace(data.length * 2 + (32 << 20)))) {
       throw Response.json({ error: "Cover cache full" }, { status: 507 });
     }
-    await tx`INSERT INTO encrypted_covers VALUES (${user},${library},${tip},${id},${Buffer.from(data)})
-      ON CONFLICT(user_id,library) DO UPDATE SET tip=excluded.tip,id=excluded.id,bytes=excluded.bytes`;
+    await tx`INSERT INTO encrypted_covers(user_id,library,tip,id,bytes,renderer,renderer_id)
+      VALUES (${user},${library},${tip},${id},${Buffer.from(data)},${renderer},${id})
+      ON CONFLICT(user_id,library) DO UPDATE SET tip=excluded.tip,id=excluded.id,bytes=excluded.bytes,
+        renderer=excluded.renderer,renderer_id=excluded.id`;
     if (growth > 0) await usage.admission(tx, user, growth, false, true);
     return new Response(null, { status: 204 });
   }, library);
@@ -172,12 +185,13 @@ export async function encryptedRoute(req: Request, ctx: PackContext, usage: Usag
   if (preview && !ctx.device) throw tabletOnly();
   if (!Array.isArray(input) || input.length > (preview ? 48 : 8192) ||
       input.some((scope, i) => !isStream(scope) || i && input[i-1] >= scope)) throw invalid();
-  const sources = !preview && ctx.owner && input.length <= 256 &&
-    req.headers.get("accept") === "application/vnd.weft.covers+json";
+  const version = previewVersion(req);
+  const sources = !preview && ctx.owner && input.length <= 256 && version !== undefined;
   return ctx.transaction(false, async tx => {
     const rows = await tx`SELECT q.scope,s.bytes::float8 AS n,c.id,w.state,
       ${sources} AND s.bytes<=4194304 AND ${manyObjects(tx)} AS many,
       c.tip=encode(s.tag,'hex') AS current,
+      (${!version} OR c.renderer>=${version ?? 0} AND c.renderer_id=c.id) AS compatible,
       ${sources} AND EXISTS (SELECT 1 FROM pack_checkpoints p
           WHERE p.user_id=s.user_id AND p.stream=s.stream) AS checkpoint FROM
       jsonb_array_elements_text(${input}::jsonb) WITH ORDINALITY q(scope,ord)
@@ -186,13 +200,18 @@ export async function encryptedRoute(req: Request, ctx: PackContext, usage: Usag
       LEFT JOIN sync_window w ON w.user_id=${ctx.user} AND w.library=q.scope ORDER BY q.ord`;
     return Response.json(rows.flatMap((row: {
       scope:string; n:number|null; id:string|null; state:string|null;
-      many:boolean; current:boolean|null; checkpoint:boolean;
+      many:boolean; current:boolean|null; compatible:boolean|null; checkpoint:boolean;
     }): unknown[] => {
       const online = !row.state || row.state === "online";
       if (preview) return online && !row.id ? [row.scope] : [];
       if (!online || row.n === null) return [null];
       if (sources && row.many) {
-        if (row.current) return [{ cover: row.n }];
+        // A previous renderer can have a valid PDF or tablet image. Only
+        // the reader can tell. Prefer a cheap page over an outdated raster.
+        if (row.current) {
+          if (row.compatible) return [{ cover: row.n }];
+          return [row.checkpoint ? {cover:row.n, checkpoint:true} : {cover:row.n, prior:row.id}];
+        }
         // A checkpoint can reconstruct the first sheet without downloading
         // images from later pages. Without one, wait for the owner's preview.
         if (!row.checkpoint) return [null];
