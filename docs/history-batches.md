@@ -1,6 +1,6 @@
 # Test page edits and interrupted tablet installs
 
-Each seed generates a page history, reopens an interrupted installation, stops a real worker during a separate installation and changes files during a private sync handoff. The four cases use the same seed and different inputs. The tests use temporary notebooks, a loopback relay and a private D-Bus session. They never connect to your tablet. See [where a save can get stuck](sync-verification.md) for the browser, relay and tablet round trip.
+Each seed generates a page history, reopens an interrupted installation, stops a real worker during a separate installation, changes files during a private sync handoff and restarts a paired library. The five cases use the same seed and different inputs. The tests use temporary notebooks, a loopback relay and a private D-Bus session. They never connect to your tablet. See [where a save can get stuck](sync-verification.md) for the browser, relay and tablet round trip.
 
 Run from the repository root on Linux or macOS with Python 3.10+, Cargo and `dbus-daemon` on your path. Run `cargo fetch --locked --manifest-path device/Cargo.toml` once. The batch runner builds both test executables offline. Add `--release` for longer runs.
 
@@ -23,9 +23,9 @@ python3 scripts/history-batches.py "$run"
 - Use a dedicated directory for each run. A new directory starts at a random unsigned 64-bit seed unless you specify `--seed`. After the largest seed the next batch starts at zero.
 - `--batch-size` accepts 1 through 512 histories and defaults to 32. Smaller batches save progress more often. Each batch uses a temporary directory that the runner removes on success, failure, deadline or interrupt.
 - `--count` limits histories in this invocation. `--seconds` limits elapsed time after the build. With both, the first limit wins. The timer can stop a batch partway through, so only previously confirmed batches count.
-- Each successful batch prints a JSON line with its range, edit count, cumulative history, install, process exit and handoff counts, export digest and whether a comparator ran. The digest identifies the exact exported JSONL bytes.
+- Each successful batch prints a JSON line with its range, edit count, cumulative history, install, process exit, handoff and paired restart counts, export digest and whether a comparator ran. The digest identifies the exact exported JSONL bytes.
 
-The runner locks the directory and atomically saves the pending range in `progress.json` before starting work. It advances `next` only after verifying the exported seeds in order, the edit count, the install, worker exit and handoff results for the same range and any requested comparison. A missing `installs`, `exits` or `handoffs` counter starts at zero. Resuming an old run gives no credit for tests it didn't run. A failed check exits nonzero. An interrupted batch stays pending. Use the printed retry command to run just that batch again. Changing the batch size affects subsequent batches, and `--count` must cover the pending range.
+The runner locks the directory and atomically saves the pending range in `progress.json` before starting work. It advances `next` only after verifying the exported seeds in order, the edit count, the install, worker exit, handoff and paired restart results for the same range and any requested comparison. A missing `installs`, `exits`, `handoffs` or `pairedRestarts` counter starts at zero. Resuming an old run gives no credit for tests it didn't run. A failed check exits nonzero. An interrupted batch stays pending. Use the printed retry command to run just that batch again. Changing the batch size affects subsequent batches, and `--count` must cover the pending range.
 
 For a single seed in a new directory, use `--seed 340 --count 1`. On a Rust disagreement the generator also removes edits while preserving valid selections and the same failure. To replay its reduced example directly, use the printed `WEFT_HISTORY_REPLAY` value with `cargo test --offline --locked --manifest-path device/Cargo.toml -p weft-revisions --no-default-features --lib ordinary_edit_histories -- --nocapture`. The batch runner ignores inherited replay settings.
 
@@ -67,6 +67,24 @@ Seeds 0–95 vary the neighboring marker, four files (`.content`, `.pagedata`, `
 WEFT_HISTORY_SEED=0 WEFT_HISTORY_CASES=96 \
   cargo test --locked --manifest-path device/Cargo.toml -p rmsyncd \
     --bin rmsyncd stopped_handoff_seeded_changes -- --nocapture
+```
+
+## A restart with two writers
+
+[One schedule](../device/rmsyncd/src/encrypted/library/mirror/rounds.rs) uses a tablet recording to replay a save with both the editor copy and the private sync copy present. A second notebook has downloaded one of its two pages. A folder arrives in the same scan.
+
+1. The editor keeps a local backup next to the page. Check that it never becomes a required installation on the other side.
+2. Add more pen records on the editor side and replace the page in the incomplete download. Withhold the first notebook’s receipt. The private copy must still contain its first page version.
+3. Reopen the journal, confirm the save and scan again. The installed bytes must equal the confirmed snapshot. Compare the stroke payloads directly with the recording, then check the normalized native hash. The two files can assign different numbers to the same author.
+4. Run two more scans without editing. Check the file stamps, the saved IDs in both journals, the private index and the backup. Only the second notebook should still be waiting for a page. A clear first notebook must have a writer receipt.
+
+Linux also exercises the stopped worker guard, invalidates its session and checks that a successful scan clears the pending flag. Other hosts call the same directory projection without that Linux guard. Neither run starts reMarkable’s cloud client. A separate browser test checks delivery over the network.
+
+Seeds 0 through 1,279 cover both marker states, two backup names, two directory orders, an attached or deferred writer, ten starting positions in the recording, one to four new strokes and a direct write or rename. Later seeds repeat those combinations with different names.
+
+```sh
+WEFT_HISTORY_SEED=340 cargo test --locked --manifest-path device/Cargo.toml \
+  -p rmsyncd --bin rmsyncd paired_rounds_seeded -- --nocapture
 ```
 
 ## Two moves of the same stroke

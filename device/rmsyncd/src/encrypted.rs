@@ -6,6 +6,28 @@ mod opaque;
 mod relay;
 mod restore;
 mod worker;
+
+// Real tablet saves cut immediately after complete pen records.
+#[cfg(test)]
+fn recordings() -> Vec<&'static [u8]> {
+    use weft_revisions::codec;
+    const RECORDING: &[u8] = include_bytes!("../../../fixtures/ferrari-poc-append-history.rm");
+    let mut rest = RECORDING.strip_prefix(codec::HEADER).unwrap();
+    let mut cuts = vec![];
+    while !rest.is_empty() && cuts.len() < 14 {
+        let block = codec::read_frame(&mut rest).unwrap();
+        let end = RECORDING.len() - rest.len();
+        if end >= 2450 && block.header[3] == 5 {
+            cuts.push(&RECORDING[..end]);
+        }
+    }
+    assert_eq!(
+        cuts[..4].iter().map(|v| v.len()).collect::<Vec<_>>(),
+        [2450, 3437, 3878, 4193]
+    );
+    cuts
+}
+
 use crate::native_capture::{
     migration::linked_image, open_separate_capture_directory, regular_file, require_private, uuid,
     MAX_ASSET_BYTES, MAX_PAGE_BYTES,

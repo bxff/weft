@@ -204,7 +204,7 @@ python3 scripts/history-batches.py \
 
 Running the command again resumes at the first unconfirmed batch. Omit `--seconds 7200` to keep going until interrupted. To replay just the example above, use a fresh directory and replace `--seconds 7200` with `--seed 340 --count 1`.
 
-The [runner](https://github.com/bxff/weft/blob/main/docs/history-batches.md) now uses each seed four times. Here’s what 340 selects.
+The [runner](https://github.com/bxff/weft/blob/main/docs/history-batches.md) now uses each seed five times. Here’s what 340 selects.
 
 | Test | What happens |
 | --- | --- |
@@ -212,14 +212,27 @@ The [runner](https://github.com/bxff/weft/blob/main/docs/history-batches.md) now
 | Interrupted installation | Weft has committed the install. Another stroke lands before it cleans up the receipt. |
 | Worker exit | The process stops after replacing the ink, before the rename. Five more strokes arrive before restart. |
 | Private copy | A second version of the page list arrives just as the worker is about to resume. The test restarts Weft and reads the saved copy. |
+| Paired restart | The editor adds three strokes. The private copy waits for confirmation while a second notebook downloads. |
 
 The installation and exit tests use handwriting from a recording. That lets us check exactly which strokes survived. A listener on a private D-Bus session checks which files the worker asked the editor to reload. It can catch a second reload even when the handwriting hasn’t changed.
 
-On December 26 we picked up where a run of 720 histories had left off and ran 48 more. Together, seeds 672000 through 672767 generated 8,854 edits in 768 histories. The archived reader saved 3,072 pages. The same seeds also drove 768 interrupted installs and 768 worker exits. Only the drawing test sent pages to the reader. Those runs predate the fourth test.
+On December 26 we picked up where a run of 720 histories had left off and ran 48 more. Together, seeds 672000 through 672767 generated 8,854 edits in 768 histories. The archived reader saved 3,072 pages. The same seeds also drove 768 interrupted installs and 768 worker exits. Only the drawing test sent pages to the reader. Those runs predate the last two tests.
 
 That test came from a notebook that wouldn’t finish syncing. In [the second directory](/blog/how-weft-talks-to-xochitl#keeping-remarkable-cloud), the download had left a zero-byte file for an editor that was never going to start. The old tests always gave the installer a page. Here it was waiting before it ever got one.
 
 We left the empty file there and changed the page list of a neighboring notebook while Weft checked the folder. On seed 0, the scanner said it was done. The file on disk had one page. The copy in the journal had none. Counting files would have given us the right answer both times. Now the [handoff test](https://github.com/bxff/weft/blob/main/docs/history-batches.md#the-stopped-worker) reads the two copies and compares their contents.
+
+### Two files for one page
+
+On another tablet scan the page had arrived, but the notebook was still in the queue.
+
+We’d been looking at `.rm` files. An older build had also saved a backup next to a page and included it in the encrypted history. The other copy of the notebook had the handwriting. It didn’t have the backup. The installer was waiting for both.
+
+Ignoring every file with a `.clean` suffix would be a fairly good way to lose somebody’s work. Instead, Weft checks that the bytes really are an earlier backup of this page. Each copy can then keep its own backup.
+
+That fixed the first scan. On restart, Weft could forget which backup it had seen on disk and publish the old one again. The drawing looked exactly the same. We only caught the extra save by counting the entries in the journal.
+
+The [restart test](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/encrypted/library/mirror/rounds.rs) does two more scans after the handwriting appears. It checks that neither scan changed a file or added a save. There’s a second notebook in the same directory, still waiting for one of its pages. Expecting the whole queue to be empty would give the wrong answer.
 
 ### The thumbnail that only one browser could see
 

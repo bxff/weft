@@ -9,7 +9,6 @@ mod crash;
 
 const LIVE: &str = "01010101010101010101010101010101";
 const WRITER: &str = "02020202020202020202020202020202";
-const RECORDING: &[u8] = include_bytes!("../../../../../../fixtures/ferrari-poc-append-history.rm");
 
 fn vault() -> Vault {
     Vault::new(&[1; 16], &[2; 32]).unwrap()
@@ -159,23 +158,6 @@ fn a_block_of_seeds_covers_every_interruption_and_input_combination() {
     }
 }
 
-fn recordings() -> Vec<&'static [u8]> {
-    let mut rest = RECORDING.strip_prefix(codec::HEADER).unwrap();
-    let mut cuts = vec![];
-    while !rest.is_empty() && cuts.len() < 14 {
-        let block = codec::read_frame(&mut rest).unwrap();
-        let end = RECORDING.len() - rest.len();
-        if end >= 2450 && block.header[3] == 5 {
-            cuts.push(&RECORDING[..end]);
-        }
-    }
-    assert_eq!(
-        cuts[..4].iter().map(|v| v.len()).collect::<Vec<_>>(),
-        [2450, 3437, 3878, 4193]
-    );
-    cuts
-}
-
 async fn exercise(case: &Schedule, probe: &mut Option<ReloadProbe>) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use Stop::*;
@@ -200,7 +182,7 @@ async fn exercise(case: &Schedule, probe: &mut Option<ReloadProbe>) -> io::Resul
         count += 1;
         Ok(id)
     };
-    let cuts = recordings();
+    let cuts = crate::encrypted::recordings();
     let base = cuts[case.depth];
     let canonical = ink::native_apply(None, &[ink::native_changes(None, base).unwrap()]).unwrap();
     // Keep the converted parent byte-exact except in the dedicated
