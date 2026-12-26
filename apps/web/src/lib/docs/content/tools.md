@@ -25,12 +25,12 @@ The copy keeps the page’s native records. Store any linked images and the orig
 
 ### Back up over USB
 
-Use [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) for native USB backups. Run `bunx @bxff/weft@0.1.14` for commands or `bunx @bxff/weft@0.1.14 restore --help` for restore options.
+Use [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) for native USB backups. Run `bunx @bxff/weft@0.1.16` for commands or `bunx @bxff/weft@0.1.16 restore --help` for restore options.
 
 Turn on the USB web interface on your tablet. Choose a new backup folder.
 
 ```sh
-bunx @bxff/weft@0.1.14 backup --output "$HOME/reMarkable backup"
+bunx @bxff/weft@0.1.16 backup --output "$HOME/reMarkable backup"
 ```
 
 Before a factory reset, follow the [USB setup guide](/install#backup) to compare the backup with your tablet. **Stop if the check fails.** USB can back up a file too large to put back. The entire upload, including the compressed `.rmdoc` and multipart headers, must fit below 100,000,000 bytes. Duplicate folder paths can also prevent a restore.
@@ -38,13 +38,13 @@ Before a factory reset, follow the [USB setup guide](/install#backup) to compare
 Keep the tablet connected and close the USB library tab before running this check.
 
 ```sh
-bunx @bxff/weft@0.1.14 restore --before-reset --input "$HOME/reMarkable backup"
+bunx @bxff/weft@0.1.16 restore --before-reset --input "$HOME/reMarkable backup"
 ```
 
 After a reset, recreate the original folders on the tablet and restore from the verified backup.
 
 ```sh
-bunx @bxff/weft@0.1.14 restore --input "$HOME/reMarkable backup"
+bunx @bxff/weft@0.1.16 restore --input "$HOME/reMarkable backup"
 ```
 
 See [Restore and check your notebooks](/install#restore) for folder options. For another backup, use a new folder. [Repeat a USB backup](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md#repeat-a-usb-backup) explains how to reuse unchanged data on supported drives.
@@ -79,7 +79,9 @@ Generate a native ink fixture with [`weft-notebook make-rm`](https://github.com/
 
 The [local MCP server](/docs/mcp) lets an agent inspect a page and preview changes to ink and browser shapes. It starts read-only. To keep the tools focused on one notebook, set `WEFT_DOCUMENT_ID` to its ID. You can also [call the tools from a shell](/docs/mcp#use-the-cli).
 
-An unrestricted writer can move a notebook, PDF or folder. Ask it to list the items first. The [move command](https://github.com/bxff/weft/blob/main/apps/cli/MCP.md#move-an-item) checks the original folder and directory revision before saving. If a reply gets lost, list the items again to see where the file ended up.
+With write access to the whole library, an agent can [create folders and notebooks](https://github.com/bxff/weft/blob/main/apps/cli/MCP.md#create-a-folder-or-notebook), rename items, move them and pin them. It can also move items to Weft Trash, list them and [restore eligible items](https://github.com/bxff/weft/blob/main/apps/cli/MCP.md#undo-a-move-to-trash). Use the tablet to restore items from the tablet’s own Trash or to delete anything permanently.
+
+The [move command](https://github.com/bxff/weft/blob/main/apps/cli/MCP.md#move-an-item) checks the original folder and directory revision before saving. If a reply gets lost, list the items again to see where the file ended up.
 
 The underlying API key still gives access to the whole library. Keep it outside your agent’s workspace. Your MCP client may send readable text or images to its model provider.
 
@@ -87,42 +89,42 @@ The underlying API key still gives access to the whole library. Keep it outside 
 
 Install Bun, Node.js 22.2 or later, OpenSSH and a recent [GitHub CLI](https://cli.github.com/). You don’t need to sign in to GitHub. The installer uses GitHub’s attestations to verify the tablet binary, its source commit and the release tag. It checks the processor architecture and journal format before switching services.
 
-Follow [tablet setup](/install) for the backup, reset and SSH instructions. On a **new or reset tablet**, run this command from Terminal. If you host Weft yourself, replace `https://weft.page` with your site’s address. For reMarkable 1 or 2, add `--experimental-rm2` after `setup` in every install or update command.
+Follow [tablet setup](/install) for the backup, reset and SSH instructions. On a **new or reset tablet**, run this command from Terminal. If you host Weft yourself, replace `https://weft.page` with your site’s address. For reMarkable 1 or 2, add `--experimental-rm2` after `setup` in the command below.
 
 ```sh
-bunx @bxff/weft@0.1.14 setup --connect https://weft.page --release tablet-v0.3.14 --no-auto-reinstall
+bunx @bxff/weft@0.1.16 setup --connect https://weft.page --release tablet-v0.3.16 --no-auto-reinstall
 ```
 
 Open the private link on this computer, unlock Library and choose **Connect tablet**. If your browser blocks the connection, save the tablet profile and replace `--connect https://weft.page` with `--profile ~/Downloads/tablet.json`.
 
-Standard setup requires `--no-auto-reinstall` for verified releases. It checks the saved installation receipt and rejects older versions or a changed build of the same version. After a firmware update, run `bunx @bxff/weft@0.1.14 doctor` over USB and reinstall if needed.
+Standard setup requires `--no-auto-reinstall` for verified releases. It checks the saved installation receipt and rejects older versions or a changed build of the same version. After a firmware update, run `bunx @bxff/weft@0.1.16 doctor` over USB and reinstall if needed.
 
 ## Update an encrypted tablet
 
-Use the same release on each tablet and reload Weft in each browser. If a page changes while Weft is reading it, version 0.3.14 retries without waiting for another pen stroke.
+Use the same release on each tablet and reload Weft in each browser. Version 0.3.16 fixes a case where an older tablet index kept a saved page in the sync queue. If a page changes while Weft is reading it, Weft tries again without waiting for another pen stroke.
 
 **Save and close your notebooks.** Setup restarts the tablet editor. Connect over USB, leave Developer Mode on and skip the factory reset. Keep the existing profile and history.
 
-If you use [paired sync](/docs/paired-sync#return-to-weft-alone), keep both libraries and your original `paired.json`. First switch to Weft alone with `bunx @bxff/weft@0.1.14 setup --weft-only`. Use the same release when you switch back.
+If you use [paired sync on Paper Pro](/docs/paired-sync#return-to-weft-alone), keep both libraries and your original `paired.json`. First switch to Weft alone with `bunx @bxff/weft@0.1.16 setup --weft-only`. Use the same release when you switch back.
 
 Run these commands without `--connect` or `--profile`. On reMarkable 1 or 2, add `--experimental-rm2` after `setup`. If you changed the save delay, pass `--store-timeout` again with your value in milliseconds. It defaults to 500.
 
 ```sh
-bunx @bxff/weft@0.1.14 setup --release tablet-v0.3.14 --no-auto-reinstall
-bunx @bxff/weft@0.1.14 doctor
+bunx @bxff/weft@0.1.16 setup --release tablet-v0.3.16 --no-auto-reinstall
+bunx @bxff/weft@0.1.16 doctor
 ```
 
 Keep the tablet online until the offline history check finishes. If access expired, [reconnect the same tablet](/docs/self-hosting#reconnect-a-tablet) and add `--profile ~/Downloads/updated-tablet.json` to the update command.
 
-If you switched off paired sync, resume it with the same release and the original paired profile. Repeat any custom `--store-timeout` here too.
+On Paper Pro, if you switched off paired sync, resume it with the same release and the original paired profile. Repeat any custom `--store-timeout` here too.
 
 ```sh
-bunx @bxff/weft@0.1.14 setup --paired-profile paired.json --release tablet-v0.3.14 --no-auto-reinstall
+bunx @bxff/weft@0.1.16 setup --paired-profile paired.json --release tablet-v0.3.16 --no-auto-reinstall
 ```
 
 ## Uninstall and reconnect
 
-On a standard installation, close the notebook on the tablet, let pending changes sync and [back up the native files](#back-up-over-usb). Over USB, run `bunx @bxff/weft@0.1.14 uninstall`. Check that reMarkable sync resumes. The installer stops if it detects a [paired installation](/docs/paired-sync#return-to-weft-alone). Switching to Weft alone keeps both libraries on disk, so uninstall stays blocked.
+On a standard installation, close the notebook on the tablet, let pending changes sync and [back up the native files](#back-up-over-usb). Over USB, run `bunx @bxff/weft@0.1.16 uninstall`. Check that reMarkable sync resumes. The installer stops if it detects a [paired installation](/docs/paired-sync#return-to-weft-alone). Switching to Weft alone keeps both libraries on disk, so uninstall stays blocked.
 
 **Keep `/home/root/weft`.** Uninstall leaves your native notebooks, Weft profile, local history, pending edits and any verified release receipt on the tablet. To reinstall with a verified release, [repeat the update commands](#update-an-encrypted-tablet) without `--connect`. For a local build, choose **Reinstall Weft** and use the same companion options. If access expired, [refresh the existing tablet profile](/docs/self-hosting#reconnect-a-tablet).
 
