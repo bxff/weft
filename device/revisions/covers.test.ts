@@ -57,6 +57,20 @@ test('preview slots survive notebook body eviction but reject wrong scopes, keys
     } finally { root.free(); foreign.free(); vault.free(); other.free() }
 })
 
+test('a long cover read gives cancellation a turn without spending a request', async () => {
+    const budget = new PreviewBudget(true, { bytes: 4096, requests: 1 })
+    const cancel = new AbortController()
+    // Let the first slice expire before the next synchronous stage.
+    await new Promise(resolve => setTimeout(resolve, 12))
+    const beforeParse = budget.pause(cancel.signal)
+    cancel.abort(new Error('Left the library'))
+    await expect(beforeParse).rejects.toThrow('Left the library')
+
+    const next = new AbortController().signal
+    expect(budget.request(next).aborted).toBe(false)
+    expect(() => budget.request(next)).toThrow()
+})
+
 test('a preview has a shared streaming and request budget, even without content-length', async () => {
     const signal = new AbortController().signal
     expect(() => new PreviewBudget(false).request(signal)).toThrow()
