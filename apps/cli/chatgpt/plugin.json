@@ -1,0 +1,24 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "weft",
+  "version": "0.1.0",
+  "description": "Read typed notes, inspect ink and recall saved page versions from one Weft notebook.",
+  "homepage": "https://weft.page",
+  "repository": "https://github.com/bxff/weft",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Weft",
+        "shortDescription": "Read one Weft notebook on your desktop",
+        "category": "Productivity",
+        "capabilities": ["Read"],
+        "websiteURL": "https://weft.page",
+        "privacyPolicyURL": "https://weft.page/privacy",
+        "termsOfServiceURL": "https://weft.page/terms",
+        "composerIcon": "./assets/weft.png",
+        "logo": "./assets/weft.png",
+        "defaultPrompt": ["Summarize the first page and tell me which parts you could not read."]
+      }
+    }
+  }
+}
