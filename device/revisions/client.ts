@@ -1544,7 +1544,8 @@ export class Library {
                 } finally { book.close() }
             }
             const item = this.list(true).find(entry => entry.document === source)
-            if (!item || item.listingRevision !== revision || item.kind !== 'notebook' && item.kind !== 'pdf')
+            if (!item || item.listingRevision !== revision ||
+                item.kind !== 'notebook' && item.kind !== 'pdf' && item.kind !== 'epub')
                 throw staleCopy()
             const { book, tip: version } = await this.open(source)
             try {
