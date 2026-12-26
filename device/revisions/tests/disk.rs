@@ -304,6 +304,76 @@ fn registration_can_cover_a_sparse_subset_that_was_never_a_local_prefix() -> io:
 }
 
 #[test]
+fn resumed_pdf_upgrade_uses_the_verified_source_and_the_installed_catalogue() -> io::Result<()> {
+    let before = serde_json::json!({
+        "fileType":"pdf","formatVersion":1,"pages":[PAGE],"redirectionPageMap":[0],
+        "pageCount":1,"originalPageCount":1,"coverPageNumber":0
+    })
+    .to_string()
+    .into_bytes();
+    let after = serde_json::json!({
+        "fileType":"pdf","formatVersion":2,"pageCount":1,"coverPageNumber":0,
+        "cPages":{"original":{"value":1,"timestamp":"1:1"},
+            "uuids":[{"first":OTHER,"second":1}],
+            "pages":[{"id":PAGE,"idx":{"value":"ba","timestamp":"1:2"},
+                      "redir":{"value":0,"timestamp":"1:2"}}]}
+    })
+    .to_string()
+    .into_bytes();
+    for replace in [false, true] {
+        let home = tempdir()?;
+        let mut log = open(home.path())?;
+        save(&mut log, "pdf", b"%PDF-1.7\noriginal")?;
+        let old = save(&mut log, "content", &before)?;
+        log.attach(STOCK, Provenance::Stock, Some(&old))?;
+        if replace {
+            save(&mut log, "pdf", b"%PDF-1.7\nother")?;
+        }
+        save(&mut log, "content", &after)?;
+        log.confirm(&log.inventory())?;
+        #[cfg(feature = "relay")]
+        {
+            // A sidecar with the same shape but different bytes has no receipt.
+            let bytes = [before.as_slice(), b" "].concat();
+            let receipt = log.inventory().tag;
+            let count = log.ids().len();
+            for (input, allowed) in [(&before, !replace), (&bytes, false)] {
+                let result = log.capture_siblings(
+                    STOCK,
+                    std::iter::once("content"),
+                    |_| true,
+                    |_| Ok(input.clone()),
+                    || Ok(()),
+                );
+                assert_eq!(
+                    matches!(result, Ok(weft_revisions::SiblingCapture::Merged(_))),
+                    allowed
+                );
+                assert_eq!(log.inventory().tag, receipt);
+                assert_eq!(log.ids().len(), count);
+            }
+        }
+        let out = log.delivery(STOCK, false)?.unwrap();
+        log.stage_delivery(&out)?;
+        drop(log);
+        let log = open(home.path())?;
+        let d = log.delivery(STOCK, true)?.unwrap();
+        assert_eq!(
+            log.installation_pages(&d, &before, &after).is_some(),
+            !replace
+        );
+        let unverified = |bytes: &[u8]| [bytes, b" "].concat();
+        assert!(log
+            .installation_pages(&d, &unverified(&before), &after)
+            .is_none());
+        assert!(log
+            .installation_pages(&d, &before, &unverified(&after))
+            .is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn interrupted_install_preserves_its_target_while_later_changes_arrive() -> io::Result<()> {
     let dir = tempdir()?;
     let mut log = open(dir.path())?;

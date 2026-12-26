@@ -234,6 +234,16 @@ That fixed the first scan. On restart, Weft could forget which backup it had see
 
 The [restart test](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/encrypted/library/mirror/rounds.rs) does two more scans after the handwriting appears. It checks that neither scan changed a file or added a save. There’s a second notebook in the same directory, still waiting for one of its pages. Expecting the whole queue to be empty would give the wrong answer.
 
+### A second page was enough
+
+We tried the same test on a one-page PDF imported on a Mac. A stroke went from the Mac to the tablet, another came back, and the next one reached the tablet too. Then we added a blank note page. Sync stopped.
+
+The PDF itself was still 440 bytes. Its page list had changed twice over. The Mac had written a list of page IDs and a separate list of printed page numbers. The tablet replaced both with a record per page. The first record pointed at printed page zero. The second had no printed page at all.
+
+Weft had already saved both ink files. When it tried to hand them to reMarkable sync, it checked the page list with a rule written for notebooks. Every retry failed the same check.
+
+All 1,280 of our earlier restart cases had kept the page list fixed. Doubling the length of the run would have repeated them. [Seed 1286](https://github.com/bxff/weft/blob/main/docs/history-batches.md#a-restart-with-two-writers) now changes the list and delivers the old one again. The test checks the paper under each stroke as well as the strokes themselves.
+
 ### The thumbnail that only one browser could see
 
 Four thumbnails appeared in a new library. Were they on the relay yet? The first browser couldn’t tell us. It had just drawn them.

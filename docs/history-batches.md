@@ -80,12 +80,14 @@ WEFT_HISTORY_SEED=0 WEFT_HISTORY_CASES=96 \
 
 Linux also exercises the stopped worker guard, invalidates its session and checks that a successful scan clears the pending flag. Other hosts call the same directory projection without that Linux guard. Neither run starts reMarkable’s cloud client. A separate browser test checks delivery over the network.
 
-Seeds 0 through 1,279 cover both marker states, two backup names, two directory orders, an attached or deferred writer, ten starting positions in the recording, one to four new strokes and a direct write or rename. Later seeds repeat those combinations with different names.
+Seeds 0 through 1,279 cover both marker states, two backup names, two directory orders, an attached or deferred writer, ten starting positions in the recording, one to four new strokes and a direct write or rename. Seeds 1,280 through 2,559 repeat those combinations on a PDF. The desktop app starts with a version 1 page list. The tablet adds a note sheet and writes a version 2 list. Some runs also deliver the original list in a `.content.remote` file before or after the install. Check that the printed page still points at PDF page zero, the new sheet has no printed background, both ink files match and the source PDF stays byte-identical. The pattern then repeats with fresh names.
 
 ```sh
 WEFT_HISTORY_SEED=340 cargo test --locked --manifest-path device/Cargo.toml \
   -p rmsyncd --bin rmsyncd paired_rounds_seeded -- --nocapture
 ```
+
+To replay the first PDF case, use `WEFT_HISTORY_SEED=1280` in the command above. Seed 1286 also receives the old list on both sides of the install. The separate [journal test](../device/revisions/tests/disk.rs) interrupts a staged delivery and changes the source PDF in one run. Only the unchanged PDF can accept the conversion.
 
 ## Two moves of the same stroke
 

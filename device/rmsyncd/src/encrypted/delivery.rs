@@ -1237,7 +1237,7 @@ impl Notebook {
                 let old = previous.as_deref().ok_or_else(invalid)?;
                 pages = log
                     .installation_pages(delivery, old, &bytes)
-                    .ok_or_else(invalid)?;
+                    .ok_or_else(|| io::Error::other("Invalid installed catalogue"))?;
                 (
                     Target::Catalogue,
                     store.xochitl_dir.join(format!("{}.content", self.document)),

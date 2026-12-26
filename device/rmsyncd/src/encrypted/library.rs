@@ -1020,7 +1020,11 @@ impl Directory {
                     .stock_attempted(&head, tokio::time::Instant::now());
                 if let Err(e) = attempt {
                     if e.kind() != io::ErrorKind::WouldBlock {
-                        eprintln!("Encrypted paired sync pending: {}", e.kind());
+                        eprintln!(
+                            "Encrypted paired sync pending: {}{}",
+                            e.kind(),
+                            pending_reason(&e)
+                        );
                     }
                 }
             }
