@@ -153,8 +153,10 @@ export class NotebookPdf {
             await image.decode()
             signal.throwIfAborted()
             return paper
-        } catch {
+        } catch (error) {
             if (this.file === file) this.close()
+            if (error instanceof Error && (error.name === 'QuotaExceededError' ||
+                error.message === 'Reconnect to open this document')) throw error
             throw Error('Could not display this PDF page')
         }
     }

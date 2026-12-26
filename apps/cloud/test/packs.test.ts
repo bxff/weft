@@ -272,6 +272,27 @@ test("missing, expired or over-quota objects cannot leave partial ranges, pinned
   expect(await charge()).toBe(cost);
 });
 
+test("a delayed import index cannot pass an edit or another checkpoint", async () => {
+  await append([save(a, stream, 1)]);
+  const initial = (await json("inventory")).tag;
+  const first = manifest(a, stream, await put(randomBytes(256)), []);
+  const second = manifest(b, stream, await put(randomBytes(256)), []);
+  await append([save(a, stream, 2)]);
+  const changed = await json("inventory");
+  const cost = await charge();
+  await json("checkpoints", first, 412, alice, stream, initial);
+  expect(await json("inventory")).toEqual(changed);
+  expect(await charge()).toBe(cost);
+  await json("checkpoints", second, 200, alice, stream, changed.tag);
+  const paid = await charge();
+  await json("checkpoints", second, 200, alice, stream, changed.tag);
+  await json("checkpoints", first, 412, alice, stream, changed.tag);
+  expect(await charge()).toBe(paid);
+  expect((await json("inventory")).checkpoints).toEqual([second.id]);
+  await json("checkpoints", first);
+  expect((await json("inventory")).checkpoints).toEqual([first.id, second.id]);
+});
+
 test("checkpoint signatures, manifest pinning and discoverability stay outside the logical log", async () => {
   const manifestBytes = randomBytes(256), second = randomBytes(256), body = randomBytes(512);
   const root = save(a, stream, 1);

@@ -278,15 +278,27 @@ export class LocalLog {
     // The caller verified this checkpoint or asset chunk before caching it.
     // An overlapping response must never overwrite an existing local object.
     async cache(id: string, bytes: Uint8Array) {
-        if (!bytes.length || bytes.length > 4 << 20) throw Error('Invalid local object')
-        const key = this.objectKey(id)
-        await this.store.update([key], ([prior]) => {
-            if (prior) {
-                if (!sameBytes(prior, bytes)) throw Error('Conflicting local object')
-                return { result: undefined }
+        await this.cacheObjects(new Map([[id, bytes]]))
+    }
+
+    // An editor opening a checkpoint can lack every chunk of its paper.
+    // Either all of them fit together, or quota rollback keeps the books
+    // it had open before. Background reads never request an eviction.
+    async cacheObjects(newObjects: ReadonlyMap<string, Uint8Array>, paper?: string[]) {
+        const missing = Array.from(newObjects, ([id, bytes]) => {
+            if (!bytes.length || bytes.length > 4 << 20) throw Error('Invalid local object')
+            return [this.objectKey(id), bytes] as const
+        })
+        const require = paper?.filter(id => !newObjects.has(id)).map(id => this.objectKey(id)) ?? []
+        await this.store.update(missing.map(([key]) => key), prior => {
+            const insert: [string, Uint8Array][] = []
+            for (const [i, [key, bytes]] of missing.entries()) {
+                const held = prior[i]
+                if (!held) insert.push([key, bytes])
+                else if (!sameBytes(held, bytes)) throw Error('Conflicting local object')
             }
-            return { result: undefined, insert: [[key, bytes]], writes: [[this.epoch, random()]] }
-        }, { evict: false })
+            return { result: undefined, require, insert, writes: insert.length ? [[this.epoch, random()]] : [] }
+        }, { evict: !!paper })
     }
 
     private writeObjects(writes: Write[], needed: Set<string>, objects?: ReadonlyMap<string, Uint8Array>) {

@@ -64,6 +64,8 @@ export class PreviewBudget {
 }
 
 export type Connection = {
+    paper?: boolean
+    localOnly?: boolean
     budget?: PreviewBudget | undefined
     replayProgress?: ReplayProgress | undefined
     store: KeyValueStorage
@@ -315,7 +317,7 @@ export class Stream {
         return view
     }
 
-    async objects(ids: string[], given?: Units, allowNetwork = true, signal?: AbortSignal, cache: boolean | 'checkpoint' = true, repair = false) {
+    async objects(ids: string[], given?: Units, allowNetwork = true, signal?: AbortSignal, cache: boolean | 'checkpoint' | Map<string, Uint8Array> = true, repair = false) {
         const map = new Map<string, Uint8Array>()
         await parallel([...new Set(ids)], async id => {
             if (!hex.test(id)) throw Error('Invalid object reference')
@@ -324,7 +326,7 @@ export class Stream {
             if (!value && this.connection.lineage) value = await this.connection.lineage.cache.object(id)
             if (repair && value && Vault.id(value) !== id) value = null
             if (!value) {
-                if (!allowNetwork) throw Error('Incomplete local attachment')
+                if (!allowNetwork) throw Error(this.connection.localOnly && !this.last ? 'Reconnect to open this document' : 'Incomplete local attachment')
                 const source = this.connection.lineage?.log.has_object(id) ? this.connection.lineage : this
                 const response = await source.request(source.path + 'objects/' + id, { signal: signal ?? null })
                 value = new Uint8Array(await network(() => download(response, this.connection.replayProgress?.transferred).arrayBuffer(), signal))
@@ -332,7 +334,8 @@ export class Stream {
                 if (value.byteLength) this.connection.replayProgress?.object?.(id)
                 // A save and all its objects are cached atomically by receive.
                 // Partial downloads must not displace a working offline book.
-                if (cache === true) await source.cache.cache(id, value).catch(() => {})
+                if (cache instanceof Map) cache.set(id, value)
+                else if (cache === true) await source.cache.cache(id, value).catch(() => {})
             }
             map.set(id, value)
         })
@@ -340,6 +343,9 @@ export class Stream {
     }
 
     async read(version: string, key: string): Promise<Uint8Array | undefined> {
+        // A local index is enough to inspect metadata. Missing paper or
+        // attachments need an explicit online pull, even for API readers.
+        const online = !this.connection.localOnly || !!this.last
         try {
             if (key === 'pdf') {
                 const verified = this.log.take_pdf(version)
@@ -347,12 +353,17 @@ export class Stream {
             }
             const refs = this.log.read_objects(version, key)
             if (!refs.length) return withBlobs(new Map(), b => this.log.read(version, key, b))
-            const objects = await this.objects(refs)
-            return withBlobs(objects, b => this.log.read(version, key, b))
+            const paper = key === 'pdf' && this.connection.paper && !this.source && !this.connection.lineage &&
+                !this.connection.shared && !this.connection.guest && this.log.reduced()
+            const downloaded = paper ? new Map<string, Uint8Array>() : undefined
+            const objects = await this.objects(refs, undefined, online, undefined, downloaded ?? true)
+            const bytes = withBlobs(objects, b => this.log.read(version, key, b))
+            if (bytes && downloaded?.size) await this.cache.cacheObjects(downloaded, refs)
+            return bytes
         } catch (cause) {
             if (!this.log.reduced() || !String(cause).includes('Read the original saves')) throw cause
             const pin = this.log.freeze(version)
-            await this.originals()
+            await this.originals(undefined, online)
             return this.read(this.log.remember(pin), key)
         }
     }
@@ -947,6 +958,22 @@ export class Stream {
         return 'checked'
     }
 
+    // The directory transaction has already published the original save.
+    // Never race a newer checkpoint, an edit, a repair or a key change.
+    async publishInitialIndex(index: import('./import-source').InitialIndex, signal: AbortSignal) {
+        const view = await this.inventory(signal)
+        if (view.tag !== index.tag || view.checkpoints.length || !await this.unchanged(null)) return
+        await this.stage({ objects: new Map([[index.info.id, index.manifest]]) }, signal)
+        if (await this.unchanged(null)) await this.confirmIndex(index.info, signal, index.tag)
+    }
+
+    private async confirmIndex(info: unknown, signal?: AbortSignal, initial?: string) {
+        const request = post(info, signal)
+        if (initial) request.headers = { ...request.headers, 'if-match': initial }
+        const accepted = await json<{ ok: boolean }>(await this.request(this.path + 'checkpoints', request))
+        if (!accepted.ok) throw Error('Checkpoint not confirmed')
+    }
+
     async checkpoint(signal?: AbortSignal) {
         if (this.connection.guest || this.connection.shared || this.connection.lineage || !this.log.can_checkpoint() ||
             this.disagreement || this.unsaved.size || this.last?.tag !== this.log.tag() ||
@@ -965,8 +992,7 @@ export class Stream {
         const count = this.log.count()
         await this.stage({ objects }, signal)
         if (!await this.unchanged(token) || !current() || this.log.count() !== count) return
-        const accepted = await json<{ ok: boolean }>(await this.request(this.path + 'checkpoints', post(info, signal)))
-        if (!accepted.ok) throw Error('Checkpoint not confirmed')
+        await this.confirmIndex(info, signal)
         if (this.checkpoints >= count || !await this.unchanged(token) || this.signal.aborted || signal?.aborted) return
         this.checkpoints = count
         // Edits made during the upload belong to the next interval.

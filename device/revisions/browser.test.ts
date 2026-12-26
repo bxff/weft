@@ -229,6 +229,24 @@ test('rotation can reseal an outstanding retired writer exactly once without adv
     expect(following.native[page]).toBe(16)
 })
 
+test('a PDF from a checkpoint keeps all verified chunks together across racing downloads', async () => {
+    const db = new MemoryStorage(), log = new LocalLog(db, stream, undefined, wrap)
+    const chunks = [id(1), id(2), id(3)]
+    const first = Uint8Array.of(1), second = Uint8Array.of(2), third = Uint8Array.of(3)
+    await log.cache(id(1), first)
+    await expect(log.cacheObjects(new Map([[id(2), second]]), chunks)).rejects.toThrow('Missing local object')
+    expect(await log.object(id(2))).toBeNull()
+    await expect(log.cacheObjects(new Map([[id(2), second], [id(3), third], [id(1), third]]), chunks))
+        .rejects.toThrow('Conflicting local object')
+    expect(await log.object(id(2))).toBeNull()
+    expect(await log.object(id(3))).toBeNull()
+    await log.cacheObjects(new Map([[id(2), second], [id(3), third]]), chunks)
+    const epoch = await db.get('v3/' + stream + '/changed')
+    await log.cacheObjects(new Map([[id(2), second], [id(3), third]]), chunks)
+    expect(await db.get('v3/' + stream + '/changed')).toEqual(epoch)
+    expect(await Promise.all(chunks.map(key => log.object(key)))).toEqual([first, second, third])
+})
+
 test('temporary checkpoint downloads are immutable and evictable until a manifest claims them', async () => {
     const db = new MemoryStorage(), log = new LocalLog(db, stream, undefined, wrap)
     await log.cache(id(8), Uint8Array.of(8))
