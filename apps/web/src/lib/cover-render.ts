@@ -4,7 +4,7 @@ import { progressivePaperProInk, readViewerInkArgb, supportsPaperProInk, viewerG
 import { getStyleFn, penColorRgb, penToBrush } from '@weft/rm-ink/pure'
 import { requireTextLayout } from '@weft/sync-engine'
 import type { CoverRenderer } from '../../../../device/revisions/client'
-import { NotebookPdf } from './pdf-render'
+import { NotebookPdf, whileOpen } from './pdf-render'
 import { imageFaces, imageFrame } from './tldraw/image-texture'
 import { PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT, PDF_INK_PER_PT, notebookWidth } from './tldraw/sheet'
 import { paragraphsToRichText } from './tldraw/device-text-richtext'
@@ -13,7 +13,6 @@ import { MARKER_BASELINE_DROP_INK, nativeTextFontSpecs } from './tldraw/text-met
 import { computeAnchorOffsets } from './tldraw/text-anchor-layout'
 
 type Context = CanvasRenderingContext2D
-const width = 288, height = 384
 
 // Use the same measured lines and individual glyph positions as device-text.
 // Keep the preview out of the editor's live layout and undo caches.
@@ -104,7 +103,7 @@ export const renderCover: CoverRenderer = async ({ doc, source }, read, signal) 
         signal.throwIfAborted()
         const paper = source?.fileIndex != null
             ? await pdf.render(source.pdfId!, source.fileIndex, () => read('pdf'), signal, true) : undefined
-        const text = await textLayout(doc)
+        const text = await whileOpen(textLayout(doc), signal)
         signal.throwIfAborted()
         const anchors = computeAnchorOffsets(doc)
         const colors = new Map<string, number | undefined>()
@@ -140,6 +139,7 @@ export const renderCover: CoverRenderer = async ({ doc, source }, read, signal) 
         const w = paper ? paper.w * PDF_INK_PER_PT : notebookWidth(pro, centered)
         const h = paper ? paper.h * PDF_INK_PER_PT : 0
         // Supersample fine handwriting, then cache only the card-sized PNG.
+        const width = paper ? 384 : 288, height = paper ? 512 : 384
         canvas.width = width * 2
         canvas.height = height * 2
         const ctx = canvas.getContext('2d', { willReadFrequently: true })!
@@ -151,7 +151,7 @@ export const renderCover: CoverRenderer = async ({ doc, source }, read, signal) 
         if (paper && !paper.blank) {
             const background = new Image()
             background.src = paper.data
-            await background.decode()
+            await whileOpen(background.decode(), signal)
             signal.throwIfAborted()
             ctx.drawImage(background, -w / 2, 0, w, h)
         }
@@ -182,7 +182,7 @@ export const renderCover: CoverRenderer = async ({ doc, source }, read, signal) 
             await flush()
             ctx.save()
             ctx.translate(dx, dy)
-            if (item.kind === 'image') await photo(ctx, item, read, signal)
+            if (item.kind === 'image') await whileOpen(photo(ctx, item, read, signal), signal)
             if (item.kind === 'line') legacyInk(ctx, item)
             if (item.kind === 'glyphRange') {
                 const [r, g, b, a] = viewerGlyphColor(item.color, argb)
@@ -198,12 +198,13 @@ export const renderCover: CoverRenderer = async ({ doc, source }, read, signal) 
         small.width = width
         small.height = height
         const preview = small.getContext('2d')!
+        preview.imageSmoothingQuality = 'high'
         preview.drawImage(canvas, 0, 0, width, height)
         const pixels = preview.getImageData(0, 0, width, height)
         if (new Uint32Array(pixels.data.buffer).every(pixel => pixel === 0xffffffff)) return
-        const blob = await new Promise<Blob | null>(resolve => small.toBlob(resolve))
+        const blob = await whileOpen(new Promise<Blob | null>(resolve => small.toBlob(resolve)), signal)
         if (!blob) throw Error('Cannot draw preview')
-        return new Uint8Array(await blob.arrayBuffer())
+        return new Uint8Array(await whileOpen(blob.arrayBuffer(), signal))
     } finally {
         close()
         signal.removeEventListener('abort', close)

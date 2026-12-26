@@ -10,7 +10,7 @@ import type { PageJournal } from '../../packages/sync-engine/src/offline-session
 import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import init, { EditSet, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, valid_asset_filename, valid_image } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
-import { Stream, PreviewBudget, type ReplayProgress, origin, json, post, randomKey, RelayUnavailable, TabletRequired, withBlobs } from './stream'
+import { Stream, PreviewBudget, type PreviewAllowance, type ReplayProgress, origin, json, post, randomKey, RelayUnavailable, TabletRequired, withBlobs } from './stream'
 import type { Allocation, Save, Sealed } from './browser'
 import type { ShareKey, BranchKey, BranchLog } from './branches'
 import type { TemplateSource } from './branch-log'
@@ -354,7 +354,7 @@ function availability(value: unknown): Availability {
 }
 
 type Access = 'online' | 'local' | 'prefer-online'
-type OpenMode = Access | { preview: Access; budget?: PreviewBudget } | { pdf: Access }
+type OpenMode = Access | { preview: Access; budget?: PreviewBudget; paper?: boolean } | { pdf: Access }
 
 // One encrypted directory points to independent notebook histories. Its
 // revision changes when the library changes, regardless of how often we draw.
@@ -1248,7 +1248,7 @@ export class Library {
 
     // The grid can hydrate hundreds of cached cards without replaying the
     // notebooks. Only a cache miss or a changed stream needs a page read.
-    async cover(document: string, signal: AbortSignal) {
+    async cover(document: string, signal: AbortSignal, allowance?: PreviewAllowance) {
         const session = this.#current
         const { entries, store, key, root } = session
         const entry = entries.find(item => item.document === document)
@@ -1264,7 +1264,7 @@ export class Library {
         }
         if (!active()) return
         const slot = await coverSlot(store, root.main.log, [key.relay, key.library, String(root.generation), document],
-            book.library, JSON.stringify([book.revision, entry.indexed]), active)
+            book.library, JSON.stringify([book.revision, entry.indexed]), active, book.kind !== 'notebook')
         if (!active()) return
 
         const publish = async (result: Cover): Promise<Cover | undefined> => {
@@ -1283,11 +1283,12 @@ export class Library {
             const stop = AbortSignal.any([lifetime, AbortSignal.timeout(15_000)])
             const stream = new Stream({ ...book, relay: key.relay }, {
                 store: new MemoryStorage(), token: s => credential(session.token, s), signal: stop,
-                generation: root.generation, budget: new PreviewBudget(true),
+                generation: root.generation, budget: new PreviewBudget(true, allowance),
             })
             try {
                 const result = await legacyCover(stream)
                 stop.throwIfAborted()
+                if (slot.upgrade && result.tag === slot.cached?.tag) return slot.cached
                 return publish(result)
             } finally { stream.close() }
         }
@@ -1295,7 +1296,7 @@ export class Library {
             const online = source === 'online'
             if (online ? !await canDownload() : !slot.local || !active()) return
             const stop = AbortSignal.any([lifetime, AbortSignal.timeout(online ? 15_000 : 60_000)])
-            const { book: reader, tip } = await this.#open(document, { preview: source, budget: new PreviewBudget(online) },
+            const { book: reader, tip } = await this.#open(document, { preview: source, budget: new PreviewBudget(online, allowance), paper: book.kind !== 'notebook' },
                 stop, online ? new MemoryStorage() : undefined)
             try {
                 const content = await reader.read(tip, 'content')
@@ -1316,7 +1317,7 @@ export class Library {
                 return publish({ tag: reader.main.tag, image })
             } finally { reader.close() }
         }
-        return { cached: slot.cached, local: slot.local, paper: book.kind !== 'notebook', draw, fallback }
+        return { cached: slot.cached, upgrade: slot.upgrade, local: slot.local, paper: book.kind !== 'notebook', draw, fallback }
     }
 
     async setSync(document: string, enabled: boolean) {
@@ -2295,7 +2296,7 @@ export class Notebook {
             replayProgress:options.replayProgress,budget:preview ? access.budget : undefined }
         const stream=new Stream(key,connection)
         const book=new Notebook(key,stream,preview)
-        stream.preparingPdf=typeof access!=='string' && 'pdf' in access
+        stream.preparingPdf=typeof access!=='string' && ('pdf' in access || !!access.paper)
         try {
             // A local grid cover has no network budget, outbox or writes.
             // A concurrent eviction can cost it a preview. Holding an editor

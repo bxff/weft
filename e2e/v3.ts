@@ -20,7 +20,7 @@ export function notebookAppend(request: Request, directory: string) {
 }
 
 type Action = 'covers' | 'photo' | 'blank-paper' | 'status' | 'search' | 'untag'
-    | 'replace-paper'
+    | 'replace-paper' | 'redirect-cover' | 'note-cover'
 export type LabelErase = ['pierce-label'] | ['erase-glyphs', number, ...number[]]
 
 // Hand the disposable profile to a separate Bun process. Keep the owner

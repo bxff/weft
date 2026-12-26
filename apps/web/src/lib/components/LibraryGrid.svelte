@@ -26,7 +26,7 @@
         error: string
     } = $props()
 
-    const cover = previews(() => library, () => online, () => revision, () => opening)
+    const cover = previews(() => library, () => online, () => revision, () => opening || busy || !!moving || !!dragged)
     let selected = $state.raw<string[]>([])
     let moving = $state.raw<Item[]>()
     let dragged = $state.raw<Item>()

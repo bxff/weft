@@ -3,7 +3,7 @@ import { expect, type Locator } from '@playwright/test'
 import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { tabletFixture } from './v3'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
-import { colorPagesPdf, onePagePdf } from './pdf-fixture'
+import { colorPagesPdf, onePagePdf, pdfObjects } from './pdf-fixture'
 
 test.use({ serviceWorkers: 'block', trace: 'off', video: 'off', screenshot: 'off' })
 
@@ -28,7 +28,7 @@ async function pixels(image: Locator) {
     })
 }
 
-test('draw nearby typed pages once, warm cached cards on reload, revoke previews on sign-out', async ({ page, baseURL }) => {
+test('prioritize nearby typed pages, draw distant cards before scrolling, warm encrypted previews on reload', async ({ page, baseURL }) => {
     await createLibrary(page)
     const tablet = await tabletFixture(page, baseURL!)
     const scopes = (await tablet('covers')).split('\n')
@@ -55,11 +55,19 @@ test('draw nearby typed pages once, warm cached cards on reload, revoke previews
     expect(await images.last().getAttribute('src')).toBeNull()
     expect(scopes.filter(scope => journals.some(path => path.includes('/' + scope + '/'))).length).toBeLessThan(4)
     const first = await images.first().getAttribute('src')
+    // No intersection, pointer movement or scroll is needed for a small
+    // cold notebook. Check the actual pixels, not just a network request.
+    await expect.poll(async () => (await pixels(images.last()))?.marks ?? 0, { timeout: 12_000 }).toBeGreaterThan(20)
+    expect(await page.evaluate(() => scrollY)).toBe(0)
+    const distant = await images.last().getAttribute('src')
+    const beforeScroll = journals.filter(path => path.endsWith('/read')).length
     for (const image of await images.all()) {
         await image.locator('..').scrollIntoViewIfNeeded()
         await expect.poll(async () => (await pixels(image))?.marks ?? 0).toBeGreaterThan(20)
     }
-    expect(journals.some(path => path.endsWith('/read'))).toBe(true)
+    expect(beforeScroll).toBeGreaterThan(0)
+    expect(journals.filter(path => path.endsWith('/read'))).toHaveLength(beforeScroll)
+    expect(await images.last().getAttribute('src')).toBe(distant)
     expect(await images.first().getAttribute('src')).toBe(first)
     const reads = journals.length
     await page.evaluate(() => window.scrollTo(0, 0))
@@ -91,6 +99,116 @@ test('draw nearby typed pages once, warm cached cards on reload, revoke previews
     } finally { release() }
 })
 
+test('scrolling defers distant lookups and dragging cancels an active lookup', async ({ page, baseURL }) => {
+    await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    await tablet('covers')
+    await page.setViewportSize({ width: 360, height: 520 })
+    await page.addInitScript(() => {
+        const fetch = window.fetch
+        const network = Object.assign(new EventTarget(), { saveData: false, effectiveType: '4g' })
+        Object.defineProperty(navigator, 'connection', { value: network, configurable: true })
+        window.addEventListener('change-data-plan', () => {
+            network.saveData = !network.saveData
+            network.dispatchEvent(new Event('change'))
+        })
+        window.addEventListener('DOMContentLoaded', () => {
+            const style = document.createElement('style')
+            style.textContent = '.wf-library-grid {grid-template-columns:1fr!important;row-gap:2500px!important}'
+            document.head.append(style)
+            const timer = setInterval(() => window.dispatchEvent(new Event('scroll')), 35)
+            window.addEventListener('dragend', () => clearInterval(timer), { once: true, capture: true })
+        })
+        window.fetch = (url, options) => {
+            if (!String(url).endsWith('/sizes') || document.body.dataset.resumed) return fetch(url, options)
+            const { dataset } = document.body
+            dataset.lookups = String(Number(dataset.lookups || 0) + JSON.parse(String(options?.body)).length)
+            return new Promise((_, reject) => {
+                options?.signal?.addEventListener('abort', () => {
+                    dataset.cancelled = 'yes'
+                    reject(options.signal?.reason)
+                }, { once: true })
+            })
+        }
+    })
+    await page.goto('/library')
+    const body = page.locator('body')
+    await expect(body).toHaveAttribute('data-lookups', '1')
+    // Keep scrolling past the idle threshold. Only one card is nearby.
+    await page.waitForTimeout(700)
+    await expect(body).toHaveAttribute('data-lookups', '1')
+    const card = page.locator('.wf-library-card-link').first()
+    const transfer = await page.evaluateHandle(() => new DataTransfer())
+    await card.dispatchEvent('dragstart', { dataTransfer: transfer })
+    await expect(body).toHaveAttribute('data-cancelled', 'yes')
+    const changePlan = () => page.evaluate(() => window.dispatchEvent(new Event('change-data-plan')))
+    await changePlan()
+    await body.evaluate(node => { node.dataset.resumed = 'yes' })
+    await card.dispatchEvent('dragend', { dataTransfer: transfer })
+    await transfer.dispose()
+    const images = page.locator('.wf-library-cover img')
+    await expect(images.first()).toHaveAttribute('src', /^blob:/)
+    await page.waitForTimeout(700)
+    await expect(images.nth(1)).not.toHaveAttribute('src', /^blob:/)
+    await changePlan()
+    await expect(images.last()).toHaveAttribute('src', /^blob:/, { timeout: 12_000 })
+})
+
+test('a blocked encoder releases the PDF slot on wake and small source pages keep their fine detail', async ({ page }) => {
+    await createLibrary(page)
+    await page.evaluate(() => {
+        const encode = HTMLCanvasElement.prototype.toBlob
+        HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+            if (this.width === 384 && this.height === 512 && !document.body.dataset.held) {
+                document.body.dataset.held = 'yes'
+                return
+            }
+            return encode.call(this, callback, ...args)
+        }
+    })
+    const paint = '0 0 0 rg ' + Array.from({ length: 125 }, (_, i) => (i * 0.8).toFixed(1) + ' 0 0.4 100 re f').join('\n')
+    const buffer = pdfObjects([
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>',
+        `<< /Length ${paint.length} >>\nstream\n${paint}\nendstream`,
+    ])
+    await page.getByLabel('Import files').setInputFiles({ name: 'Lines.pdf', mimeType: 'application/pdf', buffer })
+    await expect(page.locator('body')).toHaveAttribute('data-held', 'yes')
+    await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+    const image = page.locator('.wf-library-cover img')
+    await expect.poll(() => image.evaluate((node: HTMLImageElement) => node.naturalWidth)).toBe(384)
+    const edges = await image.evaluate((node: HTMLImageElement) => {
+        const canvas = document.createElement('canvas')
+        canvas.width = 384
+        canvas.height = 512
+        const ctx = canvas.getContext('2d')!
+        ctx.drawImage(node, 0, 0)
+        const line = ctx.getImageData(0, 100, 384, 1).data.filter((_, i) => i % 4 === 0)
+        return line.filter((v, i) => i > 0 && (v > 127) !== (line[i - 1]! > 127)).length
+    })
+    // A 200px source bitmap only preserves ~149 of 249 transitions.
+    expect(edges).toBeGreaterThan(235)
+})
+
+test('the tablet’s second sheet can show PDF page three or an inserted note', async ({ page, baseURL }) => {
+    await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    await page.goto('/library')
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Redirect.pdf', mimeType: 'application/pdf', buffer: colorPagesPdf(['1 0 0', '0 1 0', '0 0 1']),
+    })
+    const image = page.locator('.wf-library-cover img')
+    await expect.poll(async () => (await pixels(image))?.red ?? 0).toBeGreaterThan(20_000)
+    await tablet('redirect-cover')
+    await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+    await expect.poll(async () => (await pixels(image))?.blue ?? 0, { timeout: 12_000 }).toBeGreaterThan(20_000)
+    expect(await pixels(image)).toMatchObject({ red: 0, green: 0 })
+    await tablet('note-cover')
+    await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+    await expect(image).not.toHaveAttribute('src', /.+/, { timeout: 12_000 })
+})
+
 test('a replaced PDF re-renders without a directory edit and a blank replacement clears the old image', async ({ page, baseURL }) => {
     await createLibrary(page)
     const tablet = await tabletFixture(page, baseURL!)
@@ -100,6 +218,7 @@ test('a replaced PDF re-renders without a directory edit and a blank replacement
     })
     const image = page.locator('.wf-library-cover img')
     await expect.poll(async () => (await pixels(image))?.red ?? 0).toBeGreaterThan(20_000)
+    expect(await pixels(image)).toMatchObject({ w: 384, h: 512 })
     const wake = () => page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
     // A second refresh can cancel a PDF while its worker is starting.
     // A pending worker must not hold the cover queue after cancellation.
@@ -156,6 +275,46 @@ test('local tldraw projections, native layer visibility and embedded photos appe
     })
     await expect.poll(async () => (await pixels(image('Layers')))?.blue ?? 0).toBeGreaterThan(50)
     expect((await pixels(image('Layers')))?.red).toBe(0)
+})
+
+test('an unrelated update during PNG encoding cannot replace a local PDF preview with an empty fallback', async ({ page }, info) => {
+    await page.addInitScript(() => {
+        const Channel = window.BroadcastChannel
+        let cards: BroadcastChannel | undefined
+        window.BroadcastChannel = class extends Channel {
+            constructor(name: string) {
+                super(name)
+                if (name.startsWith('weft-cards/')) cards = this
+            }
+        }
+        const encode = HTMLCanvasElement.prototype.toBlob
+        HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+            if (!cards || this.width !== 384 || this.height !== 512 || document.body.dataset.hint)
+                return encode.call(this, callback, ...args)
+            const other = new Channel(cards.name)
+            const resume = (event: MessageEvent) => {
+                if (event.data !== 'size') return
+                cards?.removeEventListener('message', resume)
+                document.body.dataset.hint = 'received'
+                requestAnimationFrame(() => encode.call(this, callback, ...args))
+            }
+            cards.addEventListener('message', resume)
+            other.postMessage('size')
+            other.close()
+        }
+    })
+    await createLibrary(page)
+    const file = info.outputPath('Keep.pdf')
+    await writeFile(file, onePagePdf(306, 396, 0, 9 << 20))
+    const fallbacks: string[] = []
+    page.on('request', request => {
+        if (request.url().endsWith('/cover')) fallbacks.push(request.url())
+    })
+    await page.getByLabel('Import files').setInputFiles(file)
+    await expect(page.locator('body')).toHaveAttribute('data-hint', 'received', { timeout: 30_000 })
+    const image = page.locator('.wf-library-cover img')
+    await expect.poll(async () => (await pixels(image))?.red ?? 0).toBeGreaterThan(20_000)
+    expect(fallbacks).toEqual([])
 })
 
 test('large PDFs draw from a local import or normal open, never from a background file download', async ({ page, browser, baseURL }, info) => {
@@ -267,7 +426,7 @@ test('a slow local cover lets other tabs evict the book while an editor protects
     await page.evaluate(() => {
         const encode = HTMLCanvasElement.prototype.toBlob
         HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
-            if (this.width !== 288 || this.height !== 384) return encode.call(this, callback, ...args)
+            if (this.width !== 384 || this.height !== 512) return encode.call(this, callback, ...args)
             HTMLCanvasElement.prototype.toBlob = encode
             document.body.dataset.encoding = 'cover'
             window.addEventListener('finish-cover', () => encode.call(this, callback, ...args), { once: true })

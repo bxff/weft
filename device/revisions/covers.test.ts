@@ -38,6 +38,14 @@ test('preview slots survive notebook body eviction but reject wrong scopes, keys
         expect((await slot('lib', root, 'next')).cached).toBeUndefined()
         expect((await slot('lib', foreign)).cached).toBeUndefined()
         expect((await slot('other')).cached).toBeUndefined()
+        const pdf = () => coverSlot(disk, root, ['lib'], 'book', 'old', () => true, true)
+        const oldPaper = await pdf()
+        expect(oldPaper.upgrade).toBe(true)
+        expect(oldPaper.cached).toEqual(result)
+        expect(await oldPaper.save(result)).toBe(true)
+        expect((await pdf()).upgrade).toBe(false)
+        expect((await pdf()).cached).toEqual(result)
+        expect((await slot()).cached).toBeUndefined()
         const [path] = await disk.keys('covers/page-1/')
         await disk.set(path!, Uint8Array.of(1, 2, 3))
         expect((await slot()).cached).toBeUndefined()
@@ -62,6 +70,23 @@ test('a preview has a shared streaming and request budget, even without content-
     const requests = new PreviewBudget(true)
     for (let i = 0; i < 16; i++) requests.request(signal)
     expect(() => requests.request(signal)).toThrow()
+})
+
+test('distant cards share a streaming budget without limiting visible cards', async () => {
+    const signal = new AbortController().signal
+    const group = { bytes: 8, requests: 2 }
+    const a = new PreviewBudget(true, group), b = new PreviewBudget(true, group)
+    a.request(signal)
+    const active = b.request(signal)
+    await a.limit(new Response('12345')).arrayBuffer()
+    await expect(b.limit(new Response('6789')).arrayBuffer()).rejects.toThrow()
+    expect(active.aborted).toBe(true)
+    expect(() => new PreviewBudget(true, group).request(signal)).toThrow()
+    expect(new PreviewBudget(true).request(signal).aborted).toBe(false)
+
+    const requests = { bytes: 100, requests: 1 }
+    new PreviewBudget(true, requests).request(signal)
+    expect(() => new PreviewBudget(true, requests).request(signal)).toThrow()
 })
 
 test('optional cover bytes and count are capped without evicting notebooks, even for a corrupt index or a full disk', async () => {

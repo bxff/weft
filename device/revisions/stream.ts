@@ -27,11 +27,15 @@ export type ReplayProgress = {
 // Optional grid reads share one budget across the inventory, original
 // saves, parallel attachments and checkpoint fallback. Never let a stale
 // size hint start an unbounded download. Local previews cannot fetch at all.
+export type PreviewAllowance = { requests: number; bytes: number }
+
 export class PreviewBudget {
     private readonly stop = new AbortController()
     private bytes = 6 << 20
     private requests: number
-    constructor(online: boolean) { this.requests = online ? 16 : 0 }
+    constructor(online: boolean, private readonly shared?: PreviewAllowance) {
+        this.requests = online ? 16 : 0
+    }
 
     private exceeded(): never {
         const error = Error('Preview requires opening the notebook')
@@ -40,16 +44,18 @@ export class PreviewBudget {
     }
 
     request(signal: AbortSignal) {
-        if (--this.requests < 0) this.exceeded()
+        if (--this.requests < 0 || this.shared && (this.shared.bytes <= 0 || --this.shared.requests < 0)) this.exceeded()
         return AbortSignal.any([signal, this.stop.signal])
     }
 
     limit(response: Response) {
         if (!response.body) return response
-        if (Number(response.headers.get('content-length')) > this.bytes) this.exceeded()
+        if (Number(response.headers.get('content-length')) > Math.min(this.bytes, this.shared?.bytes ?? Infinity))
+            this.exceeded()
         const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
             transform: (chunk, controller) => {
-                if ((this.bytes -= chunk.byteLength) < 0) this.exceeded()
+                if ((this.bytes -= chunk.byteLength) < 0 || this.shared && (this.shared.bytes -= chunk.byteLength) < 0)
+                    this.exceeded()
                 controller.enqueue(chunk)
             },
         }))
