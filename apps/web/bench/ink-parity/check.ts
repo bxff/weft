@@ -1,17 +1,34 @@
 // Run with bun run bench:ink. The tablet images are independent, read-only inputs.
+import { deepStrictEqual, strictEqual } from "node:assert";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
+import { parseArgs } from "node:util";
 import { decode } from "fast-png";
 import { RmDocument, type Group, type Line } from "@weft/rm-format";
 import { rasterizePaperProInk } from "@weft/rm-ink/paper-pro";
 import { swatches } from "./palette";
 import published from "./swatches.json";
-import { deepStrictEqual } from "node:assert";
 import cases from "./cases.json";
 import expectedDetails from "./details.json";
 import { cropFor, groups, labels, pageFor, renderers } from "./samples";
 
 const root = import.meta.dir;
 const camera = { width: 1632, height: 2154, x: 822, y: -6, scale: 1 };
+const { values: { rebuild, captures } } = parseArgs({
+  args: Bun.argv.slice(2),
+  options: { rebuild: { type: "string" }, captures: { type: "string" } },
+});
+
+// Keep the public claim tied to 14 distinct inputs and tablet references.
+strictEqual(cases.length, 14);
+strictEqual(new Set(cases.map(c => c.input)).size, cases.length);
+strictEqual(new Set(cases.map(c => c.sample)).size, cases.length);
+if (rebuild) {
+  const script = join(root, "compare-tools.py");
+  for (const args of [[script], [script, "--library", rebuild]]) {
+    execFileSync(process.env.PYTHON || "python3", args, { stdio: "inherit" });
+  }
+}
 
 function* visibleLines(group: Group): Generator<Line> {
   if (group.visible?.value === false) return;
@@ -62,6 +79,7 @@ function compare(
 }
 
 const rows = groups.flatMap(group => group.rows);
+const exact = { weft: 0, librm_lines: 0, rmc: 0 };
 const scores: Record<string, Record<string, number>> = {};
 let pixels = 0;
 let foreground = 0;
@@ -73,7 +91,18 @@ for (const { input, bounds, sample, homeCrop, differences } of cases) {
   // These fixtures are flat pages with palette colours, no text or custom colours.
   const rgba = rasterizePaperProInk(strokes, camera);
   const tablet = await loadRGB(join(root, "../../static/ink/pages", sample + "-paper-pro.png"));
+  if (captures) {
+    const frame = decode(await Bun.file(join(captures, sample + ".png")).bytes());
+    if (frame.depth !== 8 || frame.palette || (frame.channels !== 3 && frame.channels !== 4)) {
+      throw Error(sample + ": expected an 8-bit RGB or RGBA tablet frame");
+    }
+    strictEqual(frame.width, camera.width, sample + ": wrong frame width");
+    strictEqual(frame.height, camera.height, sample + ": wrong frame height");
+    const delta = compare(tablet, frame.data, frame.width, frame.channels, bounds);
+    strictEqual(delta.changed, 0, `${sample}: ${delta.changed} pixels differ from the published capture`);
+  }
   const { changed, ink } = compare(tablet, rgba, camera.width, 4, bounds);
+  if (!changed) exact.weft++;
   const area = tablet.width * tablet.height;
   console.log(`${input}: ${changed} / ${area} pixels differ (${ink} ink pixels)`);
   pixels += area;
@@ -100,6 +129,7 @@ for (const { input, bounds, sample, homeCrop, differences } of cases) {
     const image = await loadRGB(join(root, "../../static/ink/pages", `${sample}-${name}.png`));
     const actual = compare(image, tablet.data, tablet.width, 3, [0, 0, tablet.width, tablet.height]).changed;
     if (name !== "weft") {
+      if (!actual) exact[name]++;
       for (const { id, crop } of details) {
         scores[id][name] = compare(tablet, image.data, image.width, 3, [0, 0, image.width, image.height], crop).changed;
       }
@@ -138,5 +168,11 @@ for (const id of new Set([...Object.keys(baseline), ...Object.keys(scores)])) {
   }
 }
 console.log(`${rows.length} documentation rows, ${cases.filter(c => c.homeCrop).length} homepage samples`);
-console.log(`${cases.length} pages, ${foreground} ink pixels, ${mismatch} / ${pixels} RGB pixels differ`);
+if (captures) console.log(`Verified all ${cases.length} reference crops against supplied tablet captures`);
+console.log(`weft: ${cases.length} pages, ${foreground} ink pixels, ${mismatch} / ${pixels} RGB pixels differ`);
+console.log("Exact matches to the Paper Pro at 1× (entire captured area)");
+for (const [name, count] of Object.entries(exact)) {
+  const source = name === "weft" || rebuild ? "rendered now" : "saved output";
+  console.log(`  ${name}: ${count}/${cases.length} (${source})`);
+}
 if (failed || mismatch || !pixels) process.exitCode = 1;

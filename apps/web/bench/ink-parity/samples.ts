@@ -1,7 +1,7 @@
 import cases from './cases.json'
 
 export const renderers = [
-    ['paper-pro', 'Paper Pro'], ['weft', 'weft'],
+    ['weft', 'weft'], ['paper-pro', 'Paper Pro'],
     ['librm_lines', 'librm_lines'], ['rmc', 'rmc'],
 ] as const
 export const labels: Record<string, string> = {

@@ -7,7 +7,7 @@ bun install --frozen-lockfile
 bun run bench:ink
 ```
 
-The expected total is `14 pages, 204057 ink pixels, 0 / 3160516 RGB pixels differ`. The nine handwriting details in the docs all come from one page, which counts once. Thirteen separate pages test pen behaviour. The private capture suite is separate.
+The expected total is `14 pages, 204057 ink pixels, 0 / 3160516 RGB pixels differ`. The nine handwriting details in the docs all come from one page, which counts once. Thirteen separate pages test pen behaviour. The summary labels each result. By default weft runs from source and the two other tools use saved output. A page counts as an exact match only if every RGB value in its captured area matches the reference. This measures fidelity to one tablet at one zoom level. It does not rank the tools for other uses.
 
 ## How the comparison works
 
@@ -40,8 +40,31 @@ python -m pip install Pillow==13.0.0 CairoSVG==2.9.1 \
 python compare-tools.py
 ```
 
-For [librm_lines](https://github.com/RedTTGMoss/librm_lines/tree/ccdd08bfdaf46b40d481c5ca71357b1a078b874f), build the linked revision as a shared library in Release mode following the upstream CMake instructions. The native frame call uses the [interactive viewer’s default](https://github.com/RedTTGMoss/librm_lines/blob/ccdd08bfdaf46b40d481c5ca71357b1a078b874f/tests/interactive_test.py#L386) of no antialiasing. We tested both settings on all 14 pages. This setting was closer to the Paper Pro on every page. Pass the path to the resulting library, for example on macOS.
+For [librm_lines](https://github.com/RedTTGMoss/librm_lines/tree/ccdd08bfdaf46b40d481c5ca71357b1a078b874f), build the linked revision as a shared library in Release mode following the upstream CMake instructions. The native frame call uses the [interactive viewer’s default](https://github.com/RedTTGMoss/librm_lines/blob/ccdd08bfdaf46b40d481c5ca71357b1a078b874f/tests/interactive_test.py#L386) of no antialiasing. With Git, CMake and a C++ compiler installed, you can build it in a temporary directory. These commands use the macOS library filename.
 
 ```sh
-python compare-tools.py --library /path/to/librm_lines.dylib
+work=$(mktemp -d)
+git clone https://github.com/RedTTGMoss/librm_lines.git "$work/lines"
+git -C "$work/lines" checkout --detach ccdd08bfdaf46b40d481c5ca71357b1a078b874f
+cmake -S "$work/lines" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+cmake --build "$work/build" --target rm_lines --parallel
+python compare-tools.py --library "$work/build/librm_lines.dylib"
 ```
+
+With the virtual environment active, run all three renderers together from the repository root. On Linux, pass the path to the shared `.so` file instead. Set `PYTHON` if your interpreter is not called `python3`.
+
+```sh
+bun run bench:ink --rebuild "$work/build/librm_lines.dylib"
+```
+
+This checks the two fresh renders of every input against their respective saved PNGs before scoring them against the tablet. Any difference stops the run. The script never replaces the published images.
+
+## Check your own tablet captures
+
+The default run checks against the published crops. To independently check their source, open each [input](inputs) on a Paper Pro using the firmware, white background and camera described above. Capture the full display buffer as a lossless 1632 × 2154 RGB or RGBA PNG at 1×. Use the `sample` field in [cases.json](cases.json) for each filename. For example, save the frame for `writing-tools.rm` as `writing.png` and the frame for `probe.rm` as `pencil.png`.
+
+```sh
+bun run bench:ink --captures /path/to/frames
+```
+
+The script checks the RGB channels inside each page’s published bounds. It ignores alpha and everything outside those bounds. All 14 frames are required. You can combine `--captures` with `--rebuild`. A photo of the screen or a PDF export uses a different rendering path and cannot serve as a display buffer capture.
