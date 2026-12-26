@@ -4,7 +4,7 @@ import type { Cover } from '../../../../device/revisions/covers'
 
 type Task = () => Promise<void>
 type Paint = { paper: boolean; defer(): void }
-type Probe = { doc: string; tag: string; upgrade: boolean; signal: AbortSignal; queue: (fallback: boolean) => void; done: () => void }
+type Probe = { doc: string; tag: string; upgrade: boolean; signal: AbortSignal; changed: () => void; queue: (fallback: boolean) => void; done: () => void }
 type Attempt = { scope: string; cancel(): void; after?: () => void }
 
 export function previews(library: () => Library, online: () => boolean, revision: () => number, opening: () => boolean) {
@@ -100,8 +100,10 @@ export function previews(library: () => Library, online: () => boolean, revision
             try {
                 const tags = new Map(cards.filter(card => card.tag).map(card => [card.doc, [card.tag]]))
                 // A failed tag lookup must not also stall unrelated cold cards.
-                if (tags.size && canRequest()) changed = await open.searchChanges(tags, signal).catch(() => undefined)
+                if (tags.size && canRequest()) changed = await open.changedCovers(tags, signal).catch(() => undefined)
                 if (signal.aborted || open !== library()) return
+                for (const card of cards)
+                    if (!card.signal.aborted && changed?.has(card.doc)) card.changed()
                 const needed = cards.filter(card => !card.signal.aborted && (!card.tag || card.upgrade || changed?.has(card.doc)))
                 if (needed.length && canRequest())
                     sizes = await open.syncedSizes(signal, new Set(needed.map(card => card.doc)))
@@ -133,6 +135,21 @@ export function previews(library: () => Library, online: () => boolean, revision
     network?.addEventListener?.('change', () => { limited = constrained() }, { signal: stop.signal })
     let visible = $state(!document.hidden)
     let refresh = $state(0)
+    // A single stroke can announce a local write, a new size and a receipt.
+    // Batch only cover checks. Opening a book or waking a tab is immediate.
+    let checkedRevision = $state(untrack(revision))
+    let burst = 0
+    $effect(() => {
+        const next = revision()
+        if (next === untrack(() => checkedRevision)) return
+        const now = performance.now()
+        if (!burst) burst = now
+        const timer = setTimeout(() => {
+            burst = 0
+            checkedRevision = next
+        }, Math.min(400, Math.max(0, burst + 2000 - now)))
+        return () => clearTimeout(timer)
+    })
     const timer = setInterval(() => { if (!document.hidden && online()) refresh++ }, 120_000)
     let wakeTimer: ReturnType<typeof setTimeout>
     function wake() {
@@ -141,6 +158,8 @@ export function previews(library: () => Library, online: () => boolean, revision
         wakeTimer = setTimeout(() => {
             if (document.hidden) return
             visible = true
+            burst = 0
+            checkedRevision = revision()
             refresh++
             pause()
         }, 100)
@@ -160,7 +179,8 @@ export function previews(library: () => Library, online: () => boolean, revision
     })
 
     return (node: HTMLImageElement) => {
-        let tag = '', owner = library(), size = 0, checked = ''
+        let tag = '', input: string | undefined, owner = library(), size = 0, checked = ''
+        let superseded: string | undefined
         let active: Attempt | undefined
         let near = $state(false)
         const card = node.parentElement!
@@ -185,13 +205,19 @@ export function previews(library: () => Library, online: () => boolean, revision
             node.removeAttribute('src')
             node.hidden = true
             tag = checked = ''
+            input = undefined
             size = 0
         }
         function show(cover?: Cover) {
-            if (cover?.tag === tag && (cover.image?.length ?? 0) === size) return
+            if (cover?.input && cover.input === input) {
+                tag = cover.tag
+                return
+            }
+            if (cover?.tag === tag && cover.input === input && (cover.image?.length ?? 0) === size) return
             release()
             if (!cover) return
             tag = cover.tag
+            input = cover.input
             if (!cover.image) return // a verified blank sheet
             node.src = URL.createObjectURL(new Blob([new Uint8Array(cover.image)], { type: 'image/png' }))
             node.hidden = false
@@ -207,19 +233,19 @@ export function previews(library: () => Library, online: () => boolean, revision
                 return
             }
             active?.cancel()
-            if (open !== owner) { release(); owner = open }
+            if (open !== owner) { release(); superseded = undefined; owner = open }
             if (!scope) return
             if (foreground) forget()
             else {
                 keep()
-                if (tag) return
+                if (tag && size) return
             }
             if (checked === generation) return
             const request = new AbortController()
             const signal = request.signal
             const doc = node.dataset.document!
             let slot: Awaited<ReturnType<Library['cover']>>
-            let probe: Probe | undefined, fallback = false, upgrade = false
+            let probe: Probe | undefined, fallback = false, upgrade = false, replacing = false
             const probes = foreground ? nearbyChecks : distantChecks
             function defer() {
                 if (active !== attempt) return
@@ -230,6 +256,7 @@ export function previews(library: () => Library, online: () => boolean, revision
             const attempt: Attempt = { scope, cancel() {
                 active = undefined
                 request.abort()
+                if (replacing) release()
                 if (probe) probes.pending.delete(probe)
                 warm.delete(hydrate)
                 local.delete(render)
@@ -239,9 +266,11 @@ export function previews(library: () => Library, online: () => boolean, revision
             } }
             active = attempt
             function done() {
-                slot = undefined
                 if (active !== attempt) return
+                if (replacing && superseded) void slot?.expire(superseded).catch(() => {})
+                slot = undefined
                 active = undefined
+                if (replacing && (!attempt.after || superseded === tag)) release()
                 checked = generation
                 if (!foreground) keep()
                 attempt.after?.()
@@ -252,6 +281,8 @@ export function previews(library: () => Library, online: () => boolean, revision
                         await slot?.draw(source, (await import('./cover-render')).renderCover)
                     if (cover && !signal.aborted) {
                         upgrade = false
+                        replacing = false
+                        superseded = undefined
                         if (!attempt.after) show(cover)
                         return true
                     }
@@ -267,7 +298,10 @@ export function previews(library: () => Library, online: () => boolean, revision
             function inspect() {
                 if (signal.aborted || !connected || !foreground && (!!tag && !upgrade ||
                     allowance.bytes <= 0 || allowance.requests <= 0)) return done()
-                probe = { doc, tag, upgrade, signal, queue, done }
+                probe = { doc, tag, upgrade, signal, queue, done, changed() {
+                    superseded = tag
+                    replacing = true
+                } }
                 probes.pending.add(probe)
                 probes.schedule()
             }
@@ -281,7 +315,8 @@ export function previews(library: () => Library, online: () => boolean, revision
             async function hydrate() {
                 slot = await open.cover(doc, signal, foreground ? undefined : allowance).catch(() => undefined)
                 if (signal.aborted) return
-                show(slot?.cached)
+                replacing = !!slot?.local && !!size && tag === slot.previousTag
+                if (!replacing) show(slot?.cached?.tag === superseded ? undefined : slot?.cached)
                 if (!slot) return done()
                 upgrade = slot.upgrade
                 if ((!slot.cached || upgrade) && slot.local) {
@@ -299,7 +334,7 @@ export function previews(library: () => Library, online: () => boolean, revision
             const foreground = near
             const connected = enabled && online() && (foreground || !limited)
             const scope = enabled ? [refresh, foreground, connected].join('/') : ''
-            const generation = foreground ? scope + '/' + revision() : scope
+            const generation = foreground ? scope + '/' + checkedRevision : scope
             untrack(() => start(open, foreground, connected, scope, generation))
         })
         return { destroy() {

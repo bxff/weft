@@ -10,7 +10,15 @@ const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 const digest = (inputs: unknown[]) => Vault.id(encoder.encode(JSON.stringify(inputs)))
 
-export type Cover = { tag: string; image: Uint8Array | undefined }
+export type Cover = { tag: string; image: Uint8Array | undefined; input?: string }
+
+// An edit to another sheet changes the notebook tag without changing the
+// cover. Check the actual background, marks and photo bytes before reuse.
+export function coverInput(stream: Stream, tip: string, page: string, source: unknown, template: string | undefined,
+    photos: string[]) {
+    const fields = ['ink', 'overlay', ...photos]
+    return digest([page, source, template, fields.map(key => [key, stream.fingerprint(tip, page + '/' + key)])])
+}
 
 function validCover(bytes: Uint8Array) {
     if (bytes.length > 4 << 20 || !valid_image('cover.png', bytes)) return false
@@ -64,31 +72,49 @@ export async function coverSlot(store: KeyValueStorage, root: ClientLog, scope: 
     let packet = prior
     const priorBinding = path + '/' + digest([listing, epoch && Vault.id(epoch)])
     const binding = paper ? priorBinding + '/paper-2' : priorBinding
+    // A v3 packet authenticates the epoch inside the ciphertext. This lets
+    // the next epoch recheck the selected sheet without trusting old pixels.
+    const rendered = path + '/sheet-3/' + digest([listing, paper])
+    const stamp = digest([epoch && Vault.id(epoch)])
+    const valid = (id: string) => /^[0-9a-f]{64}$/.test(id)
+    let previous: Cover | undefined
     let upgrade = false
     let cached: Cover | undefined
     if (active() && packet && packet.length <= (4 << 20) + 256) {
         try {
-            // Display an authenticated older raster while the higher resolution
-            // replacement is prepared. Never relax the document/epoch binding.
-            let bytes: Uint8Array
-            try { bytes = root.open_local(binding, packet) } catch (error) {
-                if (!paper) throw error
-                bytes = root.open_local(priorBinding, packet)
-                upgrade = true
+            let bytes: Uint8Array, input: string | undefined, stale = false
+            try {
+                bytes = root.open_local(rendered, packet)
+                stale = decoder.decode(bytes.subarray(0, 64)) !== stamp
+                input = decoder.decode(bytes.subarray(64, 128))
+                bytes = bytes.subarray(128)
+            } catch {
+                // Keep showing pre-v3 previews while upgrading the raster.
+                try { bytes = root.open_local(binding, packet) } catch (error) {
+                    if (!paper) throw error
+                    bytes = root.open_local(priorBinding, packet)
+                    upgrade = true
+                }
             }
             const tag = decoder.decode(bytes.subarray(0, 64))
             const image = bytes.length > 64 ? bytes.subarray(64) : undefined
-            if (/^[0-9a-f]{64}$/.test(tag) && (!image || validCover(image))) cached = { tag, image }
+            if (valid(tag) && (input === undefined || valid(input)) && (!image || validCover(image))) {
+                const cover = input ? { tag, image, input } : { tag, image }
+                if (stale) previous = cover
+                else cached = cover
+            }
         } catch { /* Absent, stale or damaged optional data can always be redrawn. */ }
     }
 
-    async function save({ tag, image }: Cover) {
+    let persisted = cached?.tag
+    async function save({ tag, image, input }: Cover) {
         if (!active()) return false
-        if (!/^[0-9a-f]{64}$/.test(tag) || image && !validCover(image)) throw Error('Invalid preview')
-        const bytes = new Uint8Array(64 + (image?.length ?? 0))
-        bytes.set(encoder.encode(tag))
-        if (image) bytes.set(image, 64)
-        const next = root.seal_local(binding, bytes)
+        if (!valid(tag) || input !== undefined && !valid(input) || image && !validCover(image)) throw Error('Invalid preview')
+        const header = encoder.encode(input ? stamp + input + tag : tag)
+        const bytes = new Uint8Array(header.length + (image?.length ?? 0))
+        bytes.set(header)
+        if (image) bytes.set(image, header.length)
+        const next = root.seal_local(input ? rendered : binding, bytes)
         // Compare the local notebook epoch and previous cover together.
         // An edit or another tab's newer preview wins over a slow render.
         const saved = await store.update([covers, path, cursor], ([index, old, now]) => {
@@ -118,8 +144,17 @@ export async function coverSlot(store: KeyValueStorage, root: ClientLog, scope: 
             const [latest, now] = await store.getPair(path, cursor)
             return active() && sameBytes(latest, packet) && sameBytes(now, epoch)
         }
-        if (saved) packet = next
+        if (saved) {
+            packet = next
+            persisted = tag
+        }
         return saved
     }
-    return { cached, epoch, upgrade: upgrade && !!cached?.image, local: !!epoch, save }
+    // A new tag is confirmed but the size lookup or render failed.
+    // Keep the old tag for the next inventory check, with no old pixels.
+    // The same packet + epoch check protects a concurrent successful draw.
+    async function expire(tag: string) {
+        if (tag === persisted) await save({ tag, image: undefined })
+    }
+    return { cached, previous, epoch, expire, upgrade: upgrade && !!cached?.image, local: !!epoch, save }
 }

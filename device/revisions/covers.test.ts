@@ -130,3 +130,44 @@ test('optional cover bytes and count are capped without evicting notebooks, even
         expect(await current.save(blank)).toBe(false)
     } finally { root.free(); vault.free() }
 })
+
+test('a changed epoch requires a fresh sheet proof and cannot leak pixels into another listing', async () => {
+    const disk = new MemoryStorage()
+    const vault = new Vault(new Uint8Array(16).fill(6), Vault.generate_key())
+    const root = new ClientLog(vault)
+    const slot = (scope = 'lib', listing = 'first', paper = true) =>
+        coverSlot(disk, root, [scope], 'book', listing, () => true, paper)
+    const image = await Bun.file('fixtures/test-photo.png').bytes()
+    const result = { image, tag: 'bc'.repeat(32), input: '24'.repeat(32) }
+    try {
+        const cursor = 'v3/book/changed'
+        await disk.set(cursor, Uint8Array.of(1))
+        expect(await (await slot()).save(result)).toBe(true)
+        expect((await slot()).cached).toEqual(result)
+        const late = await slot()
+        const redrawn = { ...result, tag: 'cd'.repeat(32) }
+        await (await slot()).save(redrawn)
+        await late.expire(result.tag)
+        expect((await slot()).cached).toEqual(redrawn)
+        await (await slot()).expire(redrawn.tag)
+        expect((await slot()).cached).toEqual({ tag: redrawn.tag, image: undefined })
+        await (await slot()).save(result)
+        await disk.set(cursor, Uint8Array.of(2))
+        const changed = await slot()
+        expect(changed.cached).toBeUndefined()
+        expect(changed.previous).toEqual(result)
+        for (const other of [await slot('other'), await slot('lib', 'second'), await slot('lib', 'first', false)]) {
+            expect(other.cached).toBeUndefined()
+            expect(other.previous).toBeUndefined()
+        }
+        const [path] = await disk.keys('covers/page-1/')
+        const raw = (await disk.get(path!))!
+        expect(Buffer.from(raw).includes(result.input)).toBe(false)
+        expect(Buffer.from(raw).includes(result.tag)).toBe(false)
+        expect(Buffer.from(raw).includes(Buffer.from(image))).toBe(false)
+        await disk.set(cursor, Uint8Array.of(3))
+        expect(await changed.save(result)).toBe(false)
+        await disk.set(path!, raw.slice(0, -1))
+        expect((await slot()).previous).toBeUndefined()
+    } finally { root.free(); vault.free() }
+})

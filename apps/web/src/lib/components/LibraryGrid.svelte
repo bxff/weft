@@ -227,7 +227,7 @@
                     {#if !item.availability}
                         {#key item.listingRevision}
                             <img use:cover data-document={id} hidden alt="" draggable="false"
-                                class="absolute inset-0 h-full w-full bg-gray-1 object-cover object-top" />
+                                class="absolute inset-0 h-full w-full bg-gray-1 object-contain object-top" />
                         {/key}
                     {/if}
                     {#if selecting() && !item.availability}{@render check(id)}{/if}
