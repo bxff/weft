@@ -111,6 +111,25 @@ impl Journal {
         Ok(())
     }
 
+    // A physical receipt can override the file selected by the log. Only
+    // stream that exceptional case. Most notes need just two saved digests.
+    pub(super) fn same_pdf(&self, before: &str, after: &str) -> bool {
+        let digest = |id| {
+            if self.view(id).is_some_and(|v| v.files.contains_key("pdf")) {
+                let mut hash = Sha256::new();
+                self.visit_file(id, "pdf", |part| {
+                    hash.update(part);
+                    Ok(())
+                })
+                .ok()?
+                .then(|| hex::encode(hash.finalize()))
+            } else {
+                self.log.file_hash(self.selected(id), "pdf").ok()?
+            }
+        };
+        digest(before).is_some_and(|hash| digest(after).as_ref() == Some(&hash))
+    }
+
     pub fn installation_pages(
         &self,
         d: &Delivery,
@@ -125,7 +144,10 @@ impl Journal {
             {
                 return None;
             }
-            catalogue::installed_appends(before, after)
+            catalogue::installed_appends(before, after).or_else(|| {
+                let change = catalogue::installed_pdf_notes(before, after)?;
+                self.same_pdf(&d.parent, &d.source).then_some(change)
+            })
         })
     }
 

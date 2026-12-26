@@ -26,6 +26,14 @@ async fn paired_rounds_seeded() -> io::Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paired_pdf_page_upgrade() -> io::Result<()> {
+    for seed in [1280, 1281, 1286, 1295] {
+        scenario(seed).await?;
+    }
+    Ok(())
+}
+
 // A writer can renumber author slots. Check the recorded stroke bodies
 // directly, independently of the state hash used to check their identities.
 fn strokes(bytes: &[u8]) -> Vec<&[u8]> {
@@ -66,7 +74,18 @@ async fn scenario(seed: u64) -> io::Result<()> {
     let meta = format!(
         r#"{{"type":"DocumentType","parent":"","visibleName":"Book{seed}","lastOpened":"12","version":1,"lastModified":"10"}}"#
     );
-    let content = format!(r#"{{"fileType":"notebook","pages":["{PAGE}"]}}"#);
+    // A desktop PDF can stay in the old layout until the first note page
+    // is inserted on the tablet. The original PDF remains immutable.
+    let pdf = (seed / 1280) & 1 != 0;
+    let content = if pdf {
+        serde_json::json!({"fileType":"pdf", "formatVersion":1, "originalPageCount":1,
+            "pageCount":1,"pages":[PAGE],"redirectionPageMap":[0],"coverPageNumber":0})
+        .to_string()
+    } else {
+        format!(r#"{{"fileType":"notebook","pages":["{PAGE}"]}}"#)
+    };
+    let paper = b"%PDF-1.7\n%%EOF";
+    let note = "40000000-1111-4222-a333-444444444444";
     let cuts = crate::encrypted::recordings();
     let offset = (seed / 16 % 10) as usize;
     let before = cuts[offset];
@@ -96,7 +115,9 @@ async fn scenario(seed: u64) -> io::Result<()> {
             (key.clone(), before),
             (opaque::key(&relative), &proof),
         ]
-        .map(|(name, data)| Ok((name, data.to_vec()))),
+        .map(|(name, data)| Ok((name, data.to_vec())))
+        .into_iter()
+        .chain(pdf.then(|| Ok(("pdf".into(), paper.to_vec())))),
         || Ok(()),
     )?;
     let initial = log.initial().unwrap().to_owned();
@@ -107,7 +128,7 @@ async fn scenario(seed: u64) -> io::Result<()> {
     let book = Book {
         library: scope.clone(),
         key: "02".repeat(32),
-        kind: "notebook".into(),
+        kind: if pdf { "pdf" } else { "notebook" }.into(),
         revision: initial.clone(),
     };
     let mut entries = [
@@ -245,7 +266,24 @@ async fn scenario(seed: u64) -> io::Result<()> {
     {
         let mut j = first.lock().unwrap();
         assert_eq!(j.ids().len(), 1);
-        j.capture(&remote.writer, [Ok((key.clone(), ink.to_vec()))], || Ok(()))?;
+        let mut save = vec![Ok((key.clone(), ink.to_vec()))];
+        if pdf {
+            let v2 = serde_json::json!({
+                "fileType":"pdf","formatVersion":2,"pageCount":2,"coverPageNumber":0,
+                "cPages":{"original":{"timestamp":"1:1","value":1},
+                    "lastOpened":{"timestamp":"1:4","value":note},
+                    "uuids":[{"first":DOC,"second":1}],
+                    "pages":[
+                        {"id":PAGE,"idx":{"timestamp":"1:2","value":"ba"},
+                         "redir":{"timestamp":"1:2","value":0},
+                         "template":{"timestamp":"1:2","value":"Blank"}},
+                        {"id":note,"idx":{"timestamp":"1:2","value":"bb"},
+                         "template":{"timestamp":"1:2","value":"Blank"}}]}
+            });
+            save.push(Ok(("content".into(), serde_json::to_vec(&v2)?)));
+            save.push(Ok((format!("{note}/ink"), before.to_vec())));
+        }
+        j.capture(&remote.writer, save, || Ok(()))?;
         assert_eq!(j.ids().len(), 2);
     }
     if (seed / 640) & 1 == 0 {
@@ -276,8 +314,17 @@ async fn scenario(seed: u64) -> io::Result<()> {
     let mut log = Journal::open(&folder, vault)?;
     log.confirm(&log.inventory())?;
     let last = attach(&mut dir, log)?;
+    let sibling = root.join(format!("{DOC}.content.remote"));
+    if pdf && seed & 2 != 0 {
+        fs::write(&sibling, content.as_bytes())?;
+    }
     pass!(true);
+    if pdf && seed & 4 != 0 {
+        // A retry can encounter a late copy after installation, too.
+        fs::write(&sibling, content.as_bytes())?;
+    }
     pass!(true);
+    assert!(!sibling.exists());
     let private = |dir: &Directory| -> io::Result<_> {
         let (writer, history) = dir
             .local_history("stock-partial", &dir.relay.writer, partial, true)?
@@ -304,6 +351,14 @@ async fn scenario(seed: u64) -> io::Result<()> {
     }
     assert!(fs::read(&arriving)? == ink);
     assert!(!registry.lock().unwrap().contains_key(partial));
+    if pdf {
+        let bytes = fs::read(root.join(format!("{DOC}.content")))?;
+        let layout = weft_revisions::catalogue::page_index;
+        assert_eq!(layout(&bytes, PAGE), Ok(0));
+        assert_eq!(layout(&bytes, note), Ok(-1));
+        assert_eq!(fs::read(root.join(format!("{DOC}.pdf")))?, paper);
+        assert!(fs::read(root.join(DOC).join(format!("{note}.rm")))? == before);
+    }
     let got = fs::read(&main)?;
     let final_log = last.lock().unwrap();
     let expected = final_log.read(&final_log.inventory().tag, &key)?.unwrap();

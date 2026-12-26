@@ -1503,6 +1503,114 @@ pub(crate) fn appends(left: &[u8], right: &[u8]) -> Option<[Vec<Value>; 2]> {
     Some([l, r])
 }
 
+// A desktop PDF may stay in v1 until the tablet inserts a note sheet.
+// Accept only a forward, journal-proven install. The browser's notebook
+// operations still have no authority to edit a PDF's printed page map.
+#[cfg(any(test, unix))]
+pub(crate) fn installed_pdf_notes(before: &[u8], after: &[u8]) -> Option<PageChanges> {
+    let (mut old, authors) = structure(serde_json::from_slice(before).ok()?, true)?;
+    let (mut new, next) = structure(serde_json::from_slice(after).ok()?, true)?;
+    if old["fileType"] != "pdf"
+        || new["fileType"] != "pdf"
+        || new["formatVersion"] != 2
+        || !authors.is_subset(&next)
+        || ["pages", "redirectionPageMap", "originalPageCount"]
+            .iter()
+            .any(|k| new.get(*k).is_some())
+    {
+        return None;
+    }
+    let legacy = old["formatVersion"] == 1;
+    let count = new["cPages"]["original"]["value"].as_u64()?;
+    if !(1..=MAX_PAGES as u64).contains(&count) {
+        return None;
+    }
+    let cover = |doc: &Value, order: &[(&str, i64)]| {
+        if doc["pageCount"].as_u64()? != order.len() as u64 {
+            return None;
+        }
+        match doc["coverPageNumber"].as_i64()? {
+            -1 => Some(String::new()),
+            n => Some(order.get(n as usize)?.0.to_owned()),
+        }
+    };
+    let prior = layout(&old)?;
+    let current = layout(&new)?;
+    if cover(&old, &prior)? != cover(&new, &current)?
+        || prior
+            .iter()
+            .any(|&(_, i)| i >= count as i64 || legacy && i < 0)
+    {
+        return None;
+    }
+    if legacy {
+        if old.get("cPages").is_some() || old["originalPageCount"] != count {
+            return None;
+        }
+    } else if old["formatVersion"] != 2 || old["cPages"]["original"] != new["cPages"]["original"] {
+        return None;
+    }
+
+    // Retain every original page and its background in the same order.
+    // Compare previously assigned registers by author UUID, including
+    // retired pages, so an old ID cannot be reused as a new note.
+    let mut shared = prior.iter().copied().peekable();
+    let mut added = HashSet::new();
+    for (id, index) in current {
+        if shared.next_if_eq(&(id, index)).is_none() {
+            if index != -1 {
+                return None;
+            }
+            added.insert(id.to_owned());
+        }
+    }
+    if shared.next().is_some() || !legacy && added.is_empty() {
+        return None;
+    }
+    let previous = old["cPages"]["pages"].as_array();
+    let mut retained = previous.into_iter().flatten();
+    for page in new["cPages"]["pages"].as_array()? {
+        let id = page["id"].as_str()?;
+        if added.contains(id) {
+            for key in ["idx", "template"] {
+                let (id, clock) = page[key]["timestamp"].as_str()?.split_once(':')?;
+                if !uuid(id) || clock == "0" {
+                    return None;
+                }
+            }
+            if page.get("deleted").is_some() || !template_name(page["template"]["value"].as_str()?)
+            {
+                return None;
+            }
+        } else if legacy {
+            if deleted(page)? || page.get("template").is_some_and(|t| t["value"] != "Blank") {
+                return None;
+            }
+        } else if retained.next()? != page {
+            return None;
+        }
+    }
+    if retained.next().is_some() {
+        return None;
+    }
+    for doc in [&mut old, &mut new] {
+        let root = doc.as_object_mut()?;
+        for field in ["formatVersion", "pageCount", "coverPageNumber", "cPages"] {
+            root.remove(field);
+        }
+    }
+    if legacy {
+        let root = old.as_object_mut()?;
+        for field in ["originalPageCount", "pages", "redirectionPageMap"] {
+            root.remove(field);
+        }
+    }
+    (old == new).then_some(PageChanges {
+        added,
+        ..Default::default()
+    })
+}
+
 // During installation a peer may already own one half of the join. Its
 // clocks are unchanged even when its original slot now belongs to a peer.
 #[cfg(any(test, unix))]
@@ -2057,6 +2165,71 @@ fn generated_stock_requires_the_exact_projection_and_matching_listing() {
         changed[key] = value;
         assert!(!accepts(&editor, &stock, &meta, &changed));
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn adding_a_note_sheet_never_moves_existing_annotations_to_other_paper() {
+    let [a, b, note, next] = [1, 2, 3, 4].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
+    let v1 = json!({"fileType":"pdf","formatVersion":1,"originalPageCount":2,"pageCount":2,
+        "coverPageNumber":1,"pages":[a,b],"redirectionPageMap":[0,1]});
+    let mut v2 = json!({"fileType":"pdf","formatVersion":2,"pageCount":2,"coverPageNumber":1,
+        "cPages":{"original":{"value":2,"timestamp":"1:1"},"uuids":[{"first":a,"second":1}],
+        "pages":[{"id":a,"idx":{"value":"ba","timestamp":"1:2"},"redir":{"value":0,"timestamp":"1:2"}},
+                 {"id":b,"idx":{"value":"bc","timestamp":"1:2"},"redir":{"value":1,"timestamp":"1:2"}}]}});
+    let place = |old: &Value, new: &Value| {
+        let from = old.to_string();
+        let to = new.to_string();
+        assert!(check_catalogue(from.as_bytes(), to.as_bytes()).is_none());
+        installed_pdf_notes(from.as_bytes(), to.as_bytes()).map(|p| p.added)
+    };
+    assert_eq!(place(&v1, &v2), Some(HashSet::new()));
+    let prior = v2.clone();
+    v2["pageCount"] = 3.into();
+    v2["coverPageNumber"] = 2.into();
+    v2["cPages"]["pages"].as_array_mut().unwrap().push(json!({
+        "id":note, "idx":{"value":"bb","timestamp":"1:2"},
+        "template":{"value":"Blank","timestamp":"1:2"}}));
+    for before in [&v1, &prior] {
+        assert_eq!(place(before, &v2), Some(HashSet::from([note.clone()])));
+        for (path, bad) in [
+            ("/cPages/original/value", json!(3)),
+            ("/cPages/pages/0/redir/value", json!(1)),
+            ("/cPages/pages/0/id", json!(next)),
+            ("/cPages/pages/1/idx/value", json!("aa")),
+            ("/cPages/pages/2/id", json!(a)),
+            ("/cPages/pages/2/idx/value", json!("bc")),
+            ("/cPages/pages/2/template/timestamp", json!("2:4")),
+            ("/cPages/pages/2/template/timestamp", json!("0:1")),
+            ("/cPages/pages/2/idx/timestamp", json!("1:0")),
+            ("/coverPageNumber", json!(1)),
+            ("/pageCount", json!(2)),
+            ("/fileType", json!("epub")),
+        ] {
+            let mut changed = v2.clone();
+            *changed.pointer_mut(path).unwrap() = bad;
+            assert!(place(before, &changed).is_none(), "{path}");
+        }
+        for field in ["redir", "deleted", "unknown"] {
+            let mut changed = v2.clone();
+            changed["cPages"]["pages"][2][field] = json!({"value":0,"timestamp":"1:3"});
+            assert!(place(before, &changed).is_none(), "{field}");
+        }
+    }
+    let mut malformed = prior.clone();
+    let mut still_bad = v2.clone();
+    for doc in [&mut malformed, &mut still_bad] {
+        doc["cPages"]["pages"][1]["redir"]["value"] = 2.into();
+    }
+    assert!(place(&malformed, &still_bad).is_none());
+    let mut more = v2.clone();
+    more["pageCount"] = 4.into();
+    more["cPages"]["pages"].as_array_mut().unwrap().push(json!({
+        "id":next, "idx":{"value":"bd","timestamp":"1:6"},
+        "template":{"value":"Blank","timestamp":"1:6"}}));
+    assert_eq!(place(&v2, &more), Some(HashSet::from([next])));
+    more["cPages"]["pages"][2]["template"]["timestamp"] = json!("1:8");
+    assert!(place(&v2, &more).is_none());
 }
 
 #[cfg(all(test, unix))]

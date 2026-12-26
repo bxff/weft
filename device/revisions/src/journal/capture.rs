@@ -962,6 +962,19 @@ impl Journal {
                 conflict |= !catalogue::matching_listing(&prior, &bytes).ok_or_else(invalid)?;
             } else if key == "content" {
                 if !catalogue::same_catalogue(&published, &bytes) {
+                    // Stock may leave its pre-upgrade page list beside the
+                    // new one, including after a crash between install and
+                    // cleanup. Never publish that echo as a second edit.
+                    if catalogue::installed_pdf_notes(&bytes, &published).is_some()
+                        && self.same_pdf(&primary, &main)
+                        && (current == bytes
+                            || current == published
+                                && self.file_saves_since(&main, "new", key).iter().any(|id| {
+                                    self.matches_entry(id, key, &bytes) && self.same_pdf(id, &main)
+                                }))
+                    {
+                        continue;
+                    }
                     let delta =
                         catalogue::check_catalogue(&published, &bytes).ok_or_else(invalid)?;
                     conflict |= current != published
