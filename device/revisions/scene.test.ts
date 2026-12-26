@@ -5,7 +5,7 @@ import { beforeAll, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import init, { Blobs, ClientLog, EditSet, guest_ink, merge_scene, new_catalogue, Vault } from '../target/revisions/weft_revisions.js'
 import {
-    createRootText, crdtId, deleteText, insertFormatCode, insertText, linearizeRootText, lww, Pen, PenColor, RmDocument, rootTextCharPositions,
+    createRootText, crdtId, deleteText, insertFormatCode, insertText, planFormatEdits, linearizeRootText, lww, Pen, PenColor, RmDocument, rootTextCharPositions,
     setParagraphStyle, ParagraphStyle, uuidToBytesLE, type Line, type SceneLineItemBlock,
 } from '../../packages/rm-format/src/index'
 
@@ -218,7 +218,7 @@ for (const seed of flowSeeds(6)) test(`branch edits converge after repeated publ
 
 // Each edit starts from the same observed page. Prepare both saves before
 // receiving either one so they cannot accidentally observe one another.
-function replay(base: Uint8Array, edits: RmDocument[], overlay?: Uint8Array) {
+function replay(base: Uint8Array, edits: RmDocument[], overlay?: Uint8Array, resume = false) {
     using vault = new Vault(uuidToBytesLE(owner), Vault.generate_key())
     using log = new ClientLog(vault)
     using blobs = new Blobs()
@@ -245,7 +245,17 @@ function replay(base: Uint8Array, edits: RmDocument[], overlay?: Uint8Array) {
     expect(reverse.state_hash()).toBe(log.state_hash())
     const page = RmDocument.parse(log.read('', inkKey, blobs)!)
     const shapes = log.read('', overlayKey, blobs)
-    return { pending, page, shapes: shapes && JSON.parse(new TextDecoder().decode(shapes)) }
+    let checkpoint: Uint8Array | undefined
+    if (resume) {
+        const snapshot = reverse.checkpoint(Buffer.from(Vault.generate_key()).toString('hex'), 0)
+        const id = JSON.parse(snapshot.info()).id
+        using parts = snapshot.blobs()
+        using restored = new ClientLog(vault)
+        restored.resume(id, parts)
+        expect(restored.state_hash()).toBe(log.state_hash())
+        checkpoint = restored.read('', inkKey, blobs)
+    }
+    return { pending, page, checkpoint, shapes: shapes && JSON.parse(new TextDecoder().decode(shapes)) }
 }
 
 function resolve(base: Uint8Array, local: RmDocument, head: RmDocument, observed = true, assets: string[] = []) {
@@ -351,6 +361,37 @@ test('new layers and independent visible registers retain their native author an
     expect(merged.layers().map(({ label, visible }) => [label, visible]))
         .toEqual([['Layer 1', false], ['Tablet notes', true]])
     expect([...merged.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(2)
+})
+
+test('pen edits preserve formatting when a marker names a missing clock or a tombstone', () => {
+    for (const code of [1, 3]) for (const endpoint of ['missing left', 'missing right', 'deleted', 'end']) {
+        const initial = RmDocument.empty(owner)
+        createRootText(initial)
+        const row = (clock: number, left: number, right: number, value: string | number | null, deletedLength = 0) => ({
+            itemId: crdtId(1, clock), leftId: crdtId(left ? 1 : 0, left), rightId: crdtId(right ? 1 : 0, right), value, deletedLength,
+        })
+        const items = initial.rootTextBlock!.textItems
+        // 990 is the second clock of the deleted run. It is still an anchor.
+        if (endpoint === 'deleted') items.push(row(989, 0, 0, null, 2))
+        items.push(row(1000, 0, 0, 'A'),
+            row(1010, endpoint === 'missing left' ? 990 : 0, 1000, code),
+            row(1011, 1000, endpoint === 'missing right' || endpoint === 'deleted' ? 990 : 0, code + 1))
+        const { base, local, head } = branches(initial)
+        const active = endpoint === 'deleted' || endpoint === 'end'
+        const expected = { bold: active && code === 1, italic: active && code === 3 }
+        const check = (doc: RmDocument) => {
+            const text = doc.rootTextBlock!.text
+            expect(linearizeRootText(text)[0]!.spans).toEqual([{ text: 'A', ...expected }])
+            expect(planFormatEdits(text, [expected])).toEqual({ deleteIds: [], inserts: [] })
+        }
+        check(local)
+        local.appendLine(line(20), { authorUuid: tablet })
+        head.appendLine(line(40), { authorUuid: relay })
+        check(replay(base, [local]).page!)
+        const { page, checkpoint } = replay(base, [local, head], undefined, true)
+        check(page!)
+        check(RmDocument.parse(checkpoint!, { readOnly: true }))
+    }
 })
 
 test('concurrent root text additions retain the original clocks and implicit character history', () => {

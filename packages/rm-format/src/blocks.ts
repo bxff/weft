@@ -283,7 +283,11 @@ export function storedTextSequence(items: readonly TextItem[], authors?: Readonl
     for (const item of items) {
         const count = runLength(item)
         if (!count) continue
-        sequence.merge({ ...item, leftId: tail, rightId: END_MARKER, value: item.value ?? '' })
+        // Physical order tells us where a marker appears, not whether the
+        // two clocks it references are present in this text.
+        const view: CrdtSequenceItem<string | number> = { ...item, leftId: tail, rightId: END_MARKER, value: item.value ?? '' }
+        if (typeof item.value === 'number') view.formatOrigins = { leftId: item.leftId, rightId: item.rightId }
+        sequence.merge(view)
         tail = crdtId(item.itemId.part1, item.itemId.part2 + count - 1)
     }
     return sequence

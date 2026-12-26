@@ -23,6 +23,8 @@ export interface CrdtSequenceItem<T> {
     itemId: CrdtId
     leftId: CrdtId
     rightId: CrdtId
+    /** Original marker links when the display sequence supplies its own neighbours. */
+    formatOrigins?: { leftId: CrdtId; rightId: CrdtId }
     /** > 0 marks a tombstone: the item is deleted but must be kept forever. */
     deletedLength: number
     value: T
