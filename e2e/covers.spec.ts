@@ -489,3 +489,77 @@ test('cancelling a PDF while its worker starts releases it without transferring 
     await openNotebook(page, 'Fixture')
     await expect(page.getByTestId('pdf-underlay')).toBeVisible()
 })
+
+test('a sibling drawing on page two leaves the cover in place until page one changes', async ({ page }) => {
+    await createLibrary(page)
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Two.pdf', mimeType: 'application/pdf', buffer: colorPagesPdf(['1 0 0', '0 1 0']),
+    })
+    const image = page.locator('.wf-library-cover img')
+    await expect.poll(async () => (await pixels(image))?.red ?? 0).toBeGreaterThan(20_000)
+    const peer = await page.context().newPage()
+    try {
+        await peer.goto('/library')
+        await openNotebook(peer, 'Two')
+        await button(peer, 'Next page').click()
+        await expect(button(peer, 'Page 2')).toBeVisible()
+        const url = await image.getAttribute('src')
+        let workers = 0
+        page.on('worker', worker => { if (worker.url().includes('pdf.worker')) workers++ })
+        async function sketch(count: number) {
+            const box = (await canvas(peer).boundingBox())!
+            const x = box.x + box.width / 2, y = box.y + box.height / 2
+            await peer.keyboard.press('d')
+            for (let i = 0; i < count; ++i) {
+                await peer.mouse.move(x - 40, y + i * 14)
+                await peer.mouse.down()
+                await peer.mouse.move(x + 40, y + i * 14 + 10, { steps: 3 })
+                await peer.mouse.up()
+            }
+            await expect(peer.locator('.tl-shape[data-shape-type=draw]')).toHaveCount(count)
+        }
+        await sketch(6)
+        // Wait for the library's post-save inventory check so the test
+        // can't pass just because an edit is still sitting in the outbox.
+        await page.waitForResponse(r => r.url().endsWith('/changes') && r.ok())
+        expect(await image.getAttribute('src')).toBe(url)
+        expect(workers).toBe(0)
+        await button(peer, 'Previous page').click()
+        await expect(button(peer, 'Page 1')).toBeVisible()
+        await sketch(1)
+        await expect.poll(async () => {
+            const next = await image.getAttribute('src')
+            return !!next && next !== url && ((await pixels(image))?.red ?? 0) > 20_000
+        }, { timeout: 12_000 }).toBe(true)
+        expect(workers).toBeGreaterThan(0)
+    } finally { await peer.close() }
+})
+
+test('a superseded PDF cannot come back while a new cover is unavailable', async ({ page, baseURL }) => {
+    await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    await page.goto('/library')
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Color.pdf', mimeType: 'application/pdf', buffer: colorPagesPdf(['1 0 0']),
+    })
+    const image = page.locator('.wf-library-cover img')
+    await expect.poll(async () => (await pixels(image))?.red ?? 0).toBeGreaterThan(20_000)
+    const wake = () => page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+    await page.route('**/sizes', route => route.fulfill({ status: 503 }))
+    await tablet('replace-paper')
+    await wake()
+    await expect(image).toBeHidden()
+    const retry = page.waitForResponse(r => r.url().endsWith('/sizes') && r.status() === 503)
+    await wake()
+    await retry
+    await expect(image).not.toHaveAttribute('src', /.+/)
+    await page.route('**/changes', route => route.fulfill({ status: 503 }))
+    const down = page.waitForResponse(r => r.url().endsWith('/changes') && r.status() === 503)
+    await page.reload()
+    await down
+    await expect(image).toBeHidden()
+    await page.unroute('**/changes')
+    await page.unroute('**/sizes')
+    await wake()
+    await expect.poll(async () => (await pixels(image))?.green ?? 0, { timeout: 12_000 }).toBeGreaterThan(20_000)
+})

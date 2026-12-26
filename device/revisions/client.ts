@@ -21,7 +21,7 @@ import { sealSource, type Source, type Prepared } from './import-source'
 import { previousEdits, PreviousEdits } from './browser-import'
 import { recent, type Cursor, type RecentSaves } from './recent'
 import { RotationRequest } from './rotation-request'
-import { covers, coverSlot, legacyCover, selectedPage, type Cover } from './covers'
+import { coverInput, covers, coverSlot, legacyCover, selectedPage, type Cover } from './covers'
 
 import { checkCopySelection, copyPages, matchPages, originalPage, sealOrigin, staleCopy } from './duplicate'
 
@@ -424,7 +424,7 @@ async function keepListing(session: OpenLibrary, receipt: ListingReceipt, active
             { evict: false, listing: { epoch, active } })
         if (!installed || !cover || !active()) return
         const slot = await bookCover(session, entry, active, upgrade)
-        if (sameBytes(installed, slot.epoch) && !slot.cached) await slot.save({ tag, image: cover.image })
+        if (sameBytes(installed, slot.epoch) && !slot.cached) await slot.save({ ...cover, tag })
     } finally { stream.close() }
 }
 
@@ -1216,6 +1216,19 @@ export class Library {
 
     // Covers and search both recheck opaque tags in batches, without
     // disclosing search terms or reading live pages.
+    // A changed remote tag cannot supersede a cover painted from a
+    // browser draft. Look up queued streams once for the whole grid.
+    async changedCovers(prior: Map<string, string[]>, signal: AbortSignal) {
+        const { store, entries } = this.#current
+        const changed = await this.searchChanges(prior, signal)
+        if (changed.size) {
+            const pending = new Set(await LocalLog.pendingStreams(store))
+            for (const { document, book } of entries)
+                if (book && pending.has(book.library)) changed.delete(document)
+        }
+        return changed
+    }
+
     async searchChanges(prior: Map<string, string[]>, signal: AbortSignal) {
         const { key, entries, token, signal: account, excluded, trash } = this.#current
         const docs = new Map<string, string>()
@@ -1367,6 +1380,12 @@ export class Library {
                 const page = selectedPage(document_pages(content), decode(content), metadata ? decode(metadata) : {})
                 if (!page || !active()) return
                 const data = await reader.page(tip, page, 'preview')
+                const photos = data.doc.blocks.flatMap(block => block.type === 'sceneImageInfo'
+                    ? block.images.map(photo => photo.filename.value) : [])
+                const input = coverInput(reader.main, tip, page, data.source, data.template, photos)
+                const prior = slot.previous ?? (online ? slot.cached : undefined)
+                if (prior?.input === input)
+                    return publish({ tag: reader.main.tag, input, image: prior.image })
                 const image = await paint(data, async name => {
                     stop.throwIfAborted()
                     if (name === 'pdf' && data.source?.fileIndex != null) return reader.read(tip, 'pdf')
@@ -1376,10 +1395,11 @@ export class Library {
                     return bytes
                 }, stop)
                 stop.throwIfAborted()
-                return publish({ tag: reader.main.tag, image })
+                return publish({ tag: reader.main.tag, image, input })
             } finally { reader.close() }
         }
-        return { cached: slot.cached, upgrade: slot.upgrade, local: slot.local, paper: book.kind !== 'notebook', draw, fallback }
+        return { cached: slot.cached, previousTag: slot.previous?.tag, upgrade: slot.upgrade,
+            expire: slot.expire, local: slot.local, paper: book.kind !== 'notebook', draw, fallback }
     }
 
     async setSync(document: string, enabled: boolean) {
