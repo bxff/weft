@@ -1,5 +1,5 @@
 use super::*;
-use crate::ink::native::retained::read as retained_scene;
+use crate::ink::native::retained::{import_retired_erases, read as retained_scene};
 use crate::{
     log::{Batch, Log, Package, WriteContext},
     Vault,
@@ -113,6 +113,32 @@ fn independent_pens_keep_the_full_column_and_retired_chain() {
 }
 
 #[test]
+fn explicit_import_only_skips_the_proven_overflow_erases() {
+    let original = erases(48);
+    let cleaned = import_retired_erases(&original).unwrap();
+    assert_eq!(cleaned, erases(0));
+    assert!(native_changes(None, &original).is_none());
+    assert!(native_changes(None, &cleaned).is_some());
+    let extra = pen(&original, 4, 2);
+    let projected = import_retired_erases(&extra).unwrap();
+    let mut expected = original_rows(&cleaned);
+    expected.push(scene::rows(&extra).last().unwrap());
+    assert_eq!(original_rows(&projected), expected);
+    assert_eq!(authors(&projected), authors(&extra));
+    let mut unknown = original.clone();
+    unknown.extend([0, 0, 0, 0, 0, 0, 1, 97]);
+    for other in [
+        unknown,
+        cleaned,
+        column(true),
+        column(false),
+        original[..original.len() - 1].to_vec(),
+    ] {
+        assert!(import_retired_erases(&other).is_none());
+    }
+}
+
+#[test]
 fn retained_proof_rejects_unexplained_text_ids_and_erase_rows() {
     let mut raw = column(false);
     let idx = raw.windows(3).position(|q| q == [0x2f, 2, 43]).unwrap();
@@ -141,6 +167,7 @@ fn retained_proof_rejects_unexplained_text_ids_and_erase_rows() {
     };
     stroke(&mut bad, (2, FIRST + 2), (2, FIRST + 1), 0, true);
     assert!(!retained_page(&bad.data)); // interrupted chain
+    assert!(import_retired_erases(&bad.data).is_none());
     for (clock, left, deleted) in [
         (FIRST + 1, 50, true),
         (FIRST, 51, true),
@@ -155,6 +182,7 @@ fn retained_proof_rejects_unexplained_text_ids_and_erase_rows() {
         bad.data.truncate(bad.data.len() - final_pen);
         stroke(&mut bad, (2, clock), (2, left), 0, deleted);
         assert!(!retained_page(&bad.data));
+        assert!(import_retired_erases(&bad.data).is_none());
     }
     let a = pen(&raw, 3, 1);
     let b = pen(&erases(3), 4, 2);

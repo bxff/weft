@@ -1,7 +1,7 @@
 //! Older writers left a small number of columns with non-editable text
 //! identities, or continued a pen erase beyond the native clock limit.
 //! Validate these complete observations separately. Neither exception is
-//! available to incremental decoders, imports or global identity proofs.
+//! available to incremental decoders or global identity proofs.
 use super::*;
 
 const FIRST: u64 = 1 << 48;
@@ -109,6 +109,33 @@ pub(super) fn read(raw: &[u8]) -> Option<Page<'_>> {
 
 pub(crate) fn retained_page(raw: &[u8]) -> bool {
     read(raw).is_some()
+}
+
+/// Only for a new document explicitly imported from a tablet export.
+/// The 3.29 reader discards the out-of-range erasures recognized above.
+/// Preserve every other frame, including the valid erasure before them.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn import_retired_erases(raw: &[u8]) -> Option<Vec<u8>> {
+    let page = read(raw)?;
+    let mut records = page.order.iter();
+    let mut clean = HEADER.to_vec();
+    let mut skipped = 0;
+    for row in scene::rows(raw) {
+        // read() rejects unbound lines. Only Frames::retired can leave
+        // a raw type-5 frame in a page that passed that proof.
+        if let Record::Raw(frame) = records.next()? {
+            require(row == *frame)?;
+            if row[7] == 5 {
+                skipped += row.len();
+                continue;
+            }
+        }
+        clean.extend_from_slice(row);
+    }
+    require(skipped > 0 && clean.len() + skipped == raw.len() && records.next().is_none())?;
+    changes::native_changes(None, &clean)?;
+    Some(clean)
 }
 
 pub(crate) fn retained_join(base: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
