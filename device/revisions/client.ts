@@ -1041,6 +1041,7 @@ export class Library {
     }
 
     get id() { return this.#current.key.library }
+    get directoryRevision() { return this.#current.tip }
     events(account: string) { return this.#current.root.main.events(account) }
 
     get keyFile() {
@@ -1739,16 +1740,16 @@ export class Library {
         return this.#update(new Map([[document, revision]]), request)
     }
 
-    async moveItems(items: readonly { document: string; listingRevision: string }[], source: string, parent: string) {
+    async moveItems(items: readonly { document: string; listingRevision: string }[], source: string, parent: string, reviewed?: string) {
         if (!Array.isArray(items) || !items.length || typeof source !== 'string' || typeof parent !== 'string' ||
             source === parent || items.some(item => typeof item?.document !== 'string' || typeof item.listingRevision !== 'string'))
             throw Error('Invalid library move')
         const selected = new Map(items.map(({ document, listingRevision }) => [document, listingRevision]))
         if (selected.size !== items.length) throw Error('Duplicate library item')
-        return this.#update(selected, { parent }, source)
+        return this.#update(selected, { parent }, source, reviewed)
     }
 
-    async #update(selected: Map<string, string>, request: ListingPatch, source?: string) {
+    async #update(selected: Map<string, string>, request: ListingPatch, source?: string, reviewed?: string) {
         const base = this.#current.tip
         const target = request.parent && this.list(true).find(item => item.document === request.parent && item.kind === 'folder')
         if (source !== undefined && request.parent && !target) throw Error('Missing folder')
@@ -1758,6 +1759,9 @@ export class Library {
             // edits. A stale directory guard at commit would be too late.
             await this.refresh()
             const { root, entries, tip } = this.#current
+            // A scripted move must still refer to the listing the caller reviewed,
+            // including after a concurrent write forced a conditional retry.
+            if (reviewed !== undefined && tip !== reviewed) throw stale
             const visible = new Map(this.list(true).map(item => [item.document, item]))
             const folders = new Map<string, Map<string, string>>()
             // The destination shown in the dialog includes every ancestor.

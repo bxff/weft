@@ -12,7 +12,7 @@ import { apiAccess, init, ScriptSession, type Library, type Notebook } from '../
 import { readSecret } from '../../../device/revisions/examples/key-file'
 import { MAX_TEXT_UNITS, PageTextError, parseTextPage } from '../../../packages/sync-engine/src/page-text'
 
-const uuid = S.String.check(S.isPattern(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/))
+const uuid = S.String.check(S.isPattern(/^[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$/))
 const revision = S.String.check(S.isPattern(/^[a-f0-9]{64}$/))
 const folderParent = S.Union([uuid, S.Literal('')])
 const page = { document: uuid, page: uuid }
@@ -90,8 +90,9 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
     add('list_documents', 'List visible Weft notebooks, PDFs and folders. Optionally filter by name.',
         { ...pagination, query: S.optionalKey(S.String.check(S.isMaxLength(256))) }, async (lib, input) => {
             const found = visible(lib).filter(d => !input.query || d.metadata.visibleName.toLowerCase().includes(input.query.toLowerCase()))
-            return batch(found.map(d => ({ document: d.document, name: d.metadata.visibleName, kind: d.kind,
+            const result = batch(found.map(d => ({ document: d.document, name: d.metadata.visibleName, kind: d.kind,
                 parent: scope ? undefined : d.metadata.parent, availability: d.availability })), input)
+            return write && !scope ? { ...result, directoryRevision: lib.directoryRevision } : result
         })
 
     add('list_pages', 'List pages in reading order. Use page IDs for inspection and editing.',
@@ -155,26 +156,28 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
         add('create_notebook', 'Create a blank synced notebook at the library root. Check list_documents before retrying.',
             { name }, async (lib, input) =>
                 ({ document: await lib.createItem('notebook', input.name) }), true)
-        add('move_item', 'Move a notebook, PDF or folder to another folder. Use an empty parent for the library root.',
-            { document: uuid, parent: folderParent }, async (lib, input) => {
-                const items = lib.list(true)
-                const item = items.find(d => d.document === input.document)
+        add('move_item', 'Move an item from its current folder to parent. Use the current parent as from and the directoryRevision returned by list_documents. Use an empty folder ID for the root. Check the listing after a lost reply.',
+            { document: uuid, from: folderParent, parent: folderParent, directoryRevision: revision }, async (lib, input) => {
+                const items = new Map(lib.list(true).map(item => [item.document, item]))
+                const item = items.get(input.document)
                 if (!item) throw new InputError('Unknown item. Check list_documents.')
+                const stale = new InputError('Item or folder changed. Check list_documents and try again.')
+                if (input.directoryRevision !== lib.directoryRevision || item.metadata.parent !== input.from) throw stale
                 if (item.availability) throw new InputError('Open this item on your tablet to sync it before moving.')
-                if (input.parent) {
-                    if (!items.some(d => d.document === input.parent && d.kind === 'folder'))
-                        throw new InputError('Choose a folder from list_documents.')
-                    for (let id = input.parent; id;) {
-                        if (id === input.document)
-                            throw new InputError('Cannot move a folder into itself or a child folder.')
-                        id = items.find(d => d.document === id)?.metadata.parent ?? ''
-                    }
+                const ancestors = new Set<string>()
+                for (let id = input.parent; id;) {
+                    const folder = items.get(id)
+                    if (!folder || folder.kind !== 'folder') throw new InputError('Choose a folder from list_documents.')
+                    if (id === input.document || ancestors.has(id))
+                        throw new InputError('Cannot move a folder into itself or a child folder.')
+                    ancestors.add(id)
+                    id = folder.metadata.parent
                 }
                 try {
-                    await lib.updateItem(input.document, item.listingRevision, { parent: input.parent })
+                    if (input.from !== input.parent) await lib.moveItems([item], input.from, input.parent, input.directoryRevision)
                 } catch (error) {
                     if (error instanceof Error && 'status' in error && (error.status === 409 || error.status === 412))
-                        throw new InputError('Item or folder changed. Check list_documents and try again.')
+                        throw stale
                     if (error instanceof Error && 'status' in error && error.status === 423)
                         throw new InputError('Open this item on your tablet to sync it before moving.')
                     throw error
