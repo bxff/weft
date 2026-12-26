@@ -23,7 +23,13 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
     return api
   }
   function prime() {
-    return runtime ??= initializeRuntime()
+    if (!runtime) {
+      const pending = initializeRuntime()
+      runtime = pending
+      // A failed background warm-up must let the next draw try again.
+      void pending.catch(() => { if (runtime === pending) runtime = undefined })
+    }
+    return runtime
   }
 
   async function warmFaces(rows) {
