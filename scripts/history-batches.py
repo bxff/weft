@@ -19,6 +19,7 @@ from pathlib import Path
 TEST = "ink::native::tests::histories::ordinary_edit_histories"
 INSTALL = "encrypted::worker::tests::installation::interrupted_installs_converge"
 HANDOFF = "encrypted::library::mirror::stopped_handoff_seeded_changes"
+PAIRED = "encrypted::library::mirror::rounds::paired_rounds_seeded"
 LIMIT = 1 << 64
 STOP = 0
 
@@ -134,6 +135,9 @@ def install(binary, first, count, run):
     output = rust_cases(binary, HANDOFF, first, count, run)
     summary = f"checked {count} stopped handoffs, first seed {first}"
     require(output.count(summary) == 1, f"Missing handoff summary: {summary}")
+    output = rust_cases(binary, PAIRED, first, count, run)
+    summary = f"checked {count} paired restarts, first seed {first}"
+    require(output.count(summary) == 1, f"Missing paired restart summary: {summary}")
 
 
 def generate(binary, path, first, count, run):
@@ -201,6 +205,7 @@ def resume(path, options):
             "installs": 0,
             "exits": 0,
             "handoffs": 0,
+            "pairedRestarts": 0,
             "batches": 0,
             "pending": 0,
             "comparator": options.compare,
@@ -212,6 +217,7 @@ def resume(path, options):
     state.setdefault("installs", 0)
     state.setdefault("exits", 0)
     state.setdefault("handoffs", 0)
+    state.setdefault("pairedRestarts", 0)
     require(
         state["version"] == 1
         and 0 <= first < LIMIT
@@ -221,6 +227,8 @@ def resume(path, options):
         and type(state["installs"]) is int
         and type(state["exits"]) is int
         and type(state["handoffs"]) is int
+        and type(state["pairedRestarts"]) is int
+        and 0 <= state["pairedRestarts"] <= state["handoffs"]
         and 0 <= state["handoffs"] <= state["exits"] <= state["installs"] <= checked
         and type(state["batches"]) is int
         and 0 <= state["batches"] <= checked
@@ -294,6 +302,7 @@ def batches(options, lock):
             installs=state["installs"] + count,
             exits=state["exits"] + count,
             handoffs=state["handoffs"] + count,
+            pairedRestarts=state["pairedRestarts"] + count,
             batches=state["batches"] + 1,
         )
         save(path, state)
@@ -311,6 +320,7 @@ def batches(options, lock):
                     "installs": state["installs"],
                     "exits": state["exits"],
                     "handoffs": state["handoffs"],
+                    "pairedRestarts": state["pairedRestarts"],
                 }
             ),
             flush=True,

@@ -100,6 +100,7 @@ class HistoryBatches(unittest.TestCase):
         self.assertEqual(rows[-1]["installs"], 6)
         self.assertEqual(rows[-1]["exits"], 6)
         self.assertEqual(rows[-1]["handoffs"], 6)
+        self.assertEqual(rows[-1]["pairedRestarts"], 6)
         self.assertFalse(rows[-1]["compared"])
         self.call("--seed", "340", "--count", "1", failed=True)
         resumed = json.loads(self.call("--count", "1").stdout)
@@ -111,6 +112,7 @@ class HistoryBatches(unittest.TestCase):
         del state["installs"]
         del state["exits"]
         del state["handoffs"]
+        del state["pairedRestarts"]
         (self.work / "progress.json").write_text(json.dumps(state))
         resumed = json.loads(self.call("--count", "1").stdout)
         self.assertEqual((resumed["checked"], resumed["installs"]), (2, 1))
@@ -120,6 +122,7 @@ class HistoryBatches(unittest.TestCase):
         state = self.progress()
         del state["exits"]
         del state["handoffs"]
+        del state["pairedRestarts"]
         (self.work / "progress.json").write_text(json.dumps(state))
         resumed = json.loads(self.call("--count", "1").stdout)
         self.assertEqual((resumed["checked"], resumed["installs"], resumed["exits"]), (3, 3, 1))
@@ -128,9 +131,29 @@ class HistoryBatches(unittest.TestCase):
         self.call("--seed", "73", "--count", "1")
         state = self.progress()
         del state["handoffs"]
+        del state["pairedRestarts"]
         (self.work / "progress.json").write_text(json.dumps(state))
         next_batch = json.loads(self.call("--count", "1").stdout)
         self.assertEqual((next_batch["exits"], next_batch["handoffs"]), (2, 1))
+
+    def test_old_handoffs_do_not_count_as_paired_restarts(self):
+        self.call("--seed", "5", "--count", "1")
+        state = self.progress()
+        del state["pairedRestarts"]
+        (self.work / "progress.json").write_text(json.dumps(state))
+        resumed = json.loads(self.call("--count", "1").stdout)
+        self.assertEqual((resumed["handoffs"], resumed["pairedRestarts"]), (2, 1))
+
+    def test_paired_restart_must_report_the_complete_matching_range_once(self):
+        runner = runpy.run_path(str(RUNNER))
+        installs = ["checked 2 tablet installs and 2 worker exits, first seed 7"]
+        handoffs = ["checked 2 stopped handoffs, first seed 7"]
+        ok = "checked 2 paired restarts, first seed 7"
+        for summary in ([], [ok, ok], [ok.replace("seed 7", "seed 8")], [ok.replace("2 ", "1 ")]):
+            results = {runner["INSTALL"]: installs, runner["HANDOFF"]: handoffs, runner["PAIRED"]: summary}
+            with patch.dict(runner["install"].__globals__, rust_cases=lambda _, case, *a, **kw: results[case]):
+                with self.assertRaisesRegex(ValueError, "Missing paired restart"):
+                    runner["install"]("unused", 7, 2, None)
 
     def test_failed_install_retries_the_same_history_before_comparison(self):
         daemon = self.work.parent / "dbus-daemon"
@@ -144,6 +167,7 @@ class HistoryBatches(unittest.TestCase):
         self.assertEqual((state["checked"], state["installs"], state["pending"]), (0, 0, 1))
         self.assertEqual(state["exits"], 0)
         self.assertEqual(state["handoffs"], 0)
+        self.assertEqual(state["pairedRestarts"], 0)
         self.assertEqual(state["next"], "341")
         retry = json.loads(self.call("--count", "1", *self.compare).stdout)
         self.assertEqual((retry["sha256"], retry["next"]), (state["digest"], "342"))

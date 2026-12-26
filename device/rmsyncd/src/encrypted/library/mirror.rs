@@ -3,6 +3,9 @@
 //! existing journal and connection.
 use super::*;
 
+#[cfg(test)]
+mod rounds;
+
 impl Directory {
     #[cfg(target_os = "linux")]
     pub(super) async fn project(
