@@ -4,6 +4,7 @@
     import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
+    import SyncFeature from '$lib/features/SyncFeature.svelte'
     import McpFeature from '$lib/features/McpFeature.svelte'
     import heroManifest from '$lib/home-hero.json'
 
@@ -73,9 +74,7 @@
 
                 <p class="my-4">
                     <a href="/install" class="wf-link">Set up a Paper Pro</a> or try experimental support for reMarkable 1 and 2.
-                    Back up your notes first. Enabling Developer Mode erases the Paper Pro. The standard setup pauses reMarkable Cloud sync. Optional
-                    <a class="wf-link" href="/docs/paired-sync">paired sync</a> gives reMarkable&rsquo;s
-                    service a separate readable copy on Paper Pro.
+                    Back up your notes first. Enabling Developer Mode erases the Paper Pro. The standard setup pauses reMarkable Cloud sync.
                 </p>
 
                 <p class="my-4">
@@ -83,6 +82,7 @@
                     The code is open source if you&rsquo;d rather run it yourself.
                 </p>
 
+                <SyncFeature />
                 <McpFeature />
 
                 <section id="pricing" aria-labelledby="pricing-heading" class="my-8">
