@@ -888,9 +888,9 @@ networkTest('recover editable shapes on a tablet duplicate without redrawing the
     await page.route('**/api/encrypted/**', async route => {
         if (disconnected) return route.abort()
         const request = route.request()
-        if (!request.url().endsWith('/api/encrypted/v3/commit')) return route.continue()
-        const { items } = request.postDataJSON()
-        if (items.length !== 1 || items[0].stream === directory) return route.continue()
+        if (!notebookAppend(request, directory) || !request.headers()['if-match']) return route.continue()
+        expect(request.headers()['x-weft-directory']).toMatch(new RegExp('^' + directory + '/[a-f0-9]{64}$'))
+        expect(request.postDataJSON().saves).toHaveLength(1)
         expect((await route.fetch()).ok()).toBe(true)
         disconnected = ++writes === 1
         return route.abort()

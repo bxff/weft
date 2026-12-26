@@ -84,12 +84,12 @@
         <p>
             Weft’s optional MCP server lets an AI assistant read text and handwriting,
             preview drawings and look through page history in your reMarkable notebooks.
-            With your permission, it can edit pages and organise your library. You can
-            do the same from the command line with <code>weft tool</code>.
+            With permission, it can edit pages and organise your library.
+            It can do the same from the command line with <code>weft tool</code>.
         </p>
         <p>
-            Developers can install <code>weft-tablet</code> separately to give an agent
-            control of a reMarkable. It can see the screen, tap, zoom and draw with the pen.
+            Developers can install <code>weft-tablet</code> separately for computer use
+            on a reMarkable. The agent can see the screen, tap, zoom and draw with the pen.
         </p>
         <a class="wf-link" href="/docs/mcp">Set up MCP or the CLI &rarr;</a>
     </div>

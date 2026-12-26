@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { decode } from 'fast-png'
+import { colorPagesPdf } from '../../../e2e/pdf-fixture'
 import { startCloud } from '../../cloud/src/server'
 import { testDatabase } from '../../cloud/test/postgres'
 import { init, Library, MemoryStorage } from '../../../device/revisions/client'
@@ -29,8 +30,8 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
     const root = mkdtempSync(join(tmpdir(), 'weft-mcp-'))
     const file = join(root, 'key')
     const env = { ...childEnv, WEFT_RELAY: url, WEFT_API_KEY_FILE: file }
-    async function tool(name: string, args: Record<string, unknown>, config: Record<string, string> = env) {
-        const proc = Bun.spawn([runtime, cli, 'tool', name], {
+    async function tool(name: string, args: Record<string, unknown>, config: Record<string, string> = env, write = false) {
+        const proc = Bun.spawn([runtime, cli, 'tool', ...(write ? ['--write'] : []), name], {
             env: config, stdin: new Blob([JSON.stringify(args)]), stdout: 'pipe',
         })
         const output = await new Response(proc.stdout).json()
@@ -101,6 +102,12 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
             expect(reader.names).not.toContain(name)
         }
         const writer = await connect(true)
+        const libraryTools = ['rename_item', 'set_pinned']
+        const pageTools = ['add_page', 'move_page', 'rename_page']
+        for (const name of [...libraryTools, ...pageTools]) {
+            expect(reader.names).not.toContain(name)
+            expect(writer.names).toContain(name)
+        }
         const { document } = await writer.call('create_notebook', { name: 'Sketch' })
         const folder = await library.createItem('folder', 'Archive', '', 'AAAAAAAA-1111-2222-3333-444444444444')
         const child = await library.createItem('folder', 'Child', folder)
@@ -143,6 +150,8 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         expect(await move(child, '', folder, await reviewedDirectory(), true)).toEqual(unknown)
         expect(await move(document, '', child, await reviewedDirectory(), true)).toEqual({ error: 'Choose a folder from list_documents.' })
         const { names, call } = await connect(true, document)
+        for (const name of libraryTools) expect(names).not.toContain(name)
+        for (const name of pageTools) expect(names).toContain(name)
         expect(names).not.toContain('create_notebook')
         expect(names).not.toContain('move_item')
         expect(await call('list_documents', {})).not.toHaveProperty('directoryRevision')
@@ -286,6 +295,16 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         await call('page_history', { ...target, revision: erased.revision, offset: 1 }, true)
         expect((await call('page_history', { ...target, revision: history.revision, offset: 1, limit: 1 })).items)
             .toEqual([{ id: erased.revision }])
+        const historical = { ...target, revision: history.revision, source: text.revision }
+        const previousPage = await reader.call('read_page', historical)
+        expect(previousPage.revision).toBe(text.revision)
+        expect(previousPage.strokes.total).toBe(1)
+        expect((await tool('read_text', historical)).text).toBe('Robot studies')
+        expect((await reader.call('render_ink', { ...historical, viewport: { x: 0, y: 0, width: 120, height: 120, scale: 1 } })).png).toBe(preview.png)
+        await reader.call('read_page', { ...historical, source: history.revision }, true)
+        await reader.call('read_text', { ...historical, revision: text.revision }, true)
+        await reader.call('render_ink', { ...historical, source: 'a'.repeat(64) }, true)
+        expect((await call('read_page', target)).revision).toBe(history.revision)
         await call('restore_page', { ...target, revision: added.revision, source: added.revision }, true)
         await call('restore_page', { ...target, revision: added.revision, source: text.revision })
         const restored = await call('read_page', target)
@@ -412,6 +431,63 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         } finally {
             for (const { book, client } of clients) { book.close(); client.close() }
         }
+        const rename = (document: string, name: string, directoryRevision: string, fail = false) =>
+            writer.call('rename_item', { document, name, directoryRevision }, fail)
+        const priorDirectory = await reviewedDirectory()
+        expect(await rename(document, '\u0085Sketchbook', priorDirectory)).toEqual({ document, name: 'Sketchbook' })
+        await rename(document, 'Stale name', priorDirectory, true)
+        await writer.call('set_pinned', { document, pinned: true, directoryRevision: priorDirectory }, true)
+        await writer.call('set_pinned', { document, pinned: true, directoryRevision: await reviewedDirectory() })
+        expect((await reader.call('list_documents', { query: 'Sketchbook' })).items)
+            .toEqual([expect.objectContaining({ document, pinned: true })])
+        await writer.call('set_pinned', { document, pinned: false, directoryRevision: await reviewedDirectory() })
+        await rename(folder, 'Reference', await reviewedDirectory())
+        expect((await listing()).items).toContainEqual(expect.objectContaining({ document: folder, name: 'Reference' }))
+        expect((await listing()).items).toContainEqual(expect.objectContaining({ document, pinned: false }))
+        await rename(child, 'Hidden', await reviewedDirectory(), true)
+        await rename(document, ' ', await reviewedDirectory(), true)
+
+        const initial = await call('list_pages', { document })
+        const append = { document, revision: initial.revision }
+        await call('add_page', { ...append, document: other }, true)
+        await call('add_page', { ...append, after: crypto.randomUUID() }, true)
+        const last = await call('add_page', append)
+        await call('add_page', append, true)
+        const inserted = await call('add_page', { document, revision: last.revision, after: target.page })
+        const selected = { document, ...inserted }
+        await call('rename_page', { ...selected, name: ' ' }, true)
+        await call('rename_page', { ...selected, name: 'a'.repeat(257) }, true)
+        const named = await tool('rename_page', { ...selected, name: 'Notes' }, env, true)
+        expect((await tool('list_pages', { document })).items.map((v: { page: string }) => v.page))
+            .toEqual([target.page, inserted.page, last.page])
+        await call('move_page', { ...selected, after: null }, true)
+        await call('move_page', { ...named, document, after: inserted.page }, true)
+        const firstPage = await call('move_page', { ...named, document, after: null })
+        expect((await call('move_page', { ...firstPage, document, after: null })).revision).toBe(firstPage.revision)
+        await call('rename_page', { ...selected, name: 'Stale' }, true)
+        expect((await reader.call('list_pages', { document })).items[0]).toEqual({ page: inserted.page, name: 'Notes' })
+        expect((await reader.call('read_page', { document, page: inserted.page })).strokes.total).toBe(0)
+        const revised = await call('replace_text', { document, ...firstPage, text: 'New page' })
+        await call('move_page', { document, revision: revised.revision, page: inserted.page, after: last.page })
+        for (const name of ['read_page', 'render_ink', 'read_text']) {
+            expect((await call(name, { ...target, source: revised.revision }, true)).error)
+                .toBe('Choose an earlier version of this page from page_history.')
+        }
+        expect((await tool('list_pages', { document })).items.map((v: { page: string }) => v.page))
+            .toEqual([target.page, last.page, inserted.page])
+        expect((await tool('read_text', { document, page: inserted.page })).text).toBe('New page')
+        expect((await tool('read_text', target)).text).toMatch(/^Draft /)
+        await library.refresh()
+        const pdf = crypto.randomUUID()
+        await library.importPdf('Reference', '', pdf, new Blob([Uint8Array.from(colorPagesPdf(['1 0 0', '0 0 1']))]), 2)
+        const beforePdf = await writer.call('list_pages', { document: pdf })
+        const pdfInput = { document: pdf, revision: beforePdf.revision, after: beforePdf.items[1].page }
+        for (const [action, args] of [
+            ['add_page', pdfInput], ['move_page', { ...pdfInput, page: beforePdf.items[0].page }],
+        ] as const) {
+            expect((await writer.call(action, args, true)).error).toBe('Only notebooks support adding or moving pages.')
+        }
+        expect(await writer.call('list_pages', { document: pdf })).toEqual(beforePdf)
         await relay.store.revoke('u', 'apikey', account.id)
         await call('list_documents', {}, true)
     } finally {

@@ -7,11 +7,13 @@ Use the Model Context Protocol (MCP) to let an agent work in your reMarkable not
 
 Connecting an agent is optional. Start with one notebook and preview a drawing before you allow writes. You can give your client the [agent guide](/mcp/agent.md) or [use the CLI](#use-the-cli) from a terminal or script.
 
-Neither option gives the agent control of the tablet screen. For that, developers can install [`weft-tablet`](/docs/tools#tablet-tools) separately. It can capture the display and send taps, swipes, pinch gestures and pen input. Those actions affect the open app on the device.
+For computer use on a reMarkable, developers can install [`weft-tablet`](/docs/tools#tablet-tools) separately. As on a desktop, the agent sees the screen and acts on the open app. It can tap, swipe, pinch to zoom and draw with the pen. MCP and `weft tool` alone don’t give an agent control of the screen.
 
 ## Available tools
 
-Weft offers eight tools by default. Adding `--write` enables four more for the connected notebook. Two more let an agent create and move items when you give it write access to the library.
+Weft starts with eight read tools. Add `--write` to edit pages. Library changes also require a connection without a document limit.
+
+This table covers the [source build](https://github.com/bxff/weft/blob/main/apps/cli/MCP.md#connect). CLI 0.1.15 lacks page organisation, renaming, pinning and previews of earlier versions. Check your connection’s tool list before starting.
 
 | Tool | What the agent can do | Access |
 | --- | --- | --- |
@@ -23,12 +25,17 @@ Weft offers eight tools by default. Adding `--write` enables four more for the c
 | [`get_brushes`](/docs/mcp-reference#pen-controls) | Look up pens, colours and pressure settings. | Read |
 | [`preview_ops`](/docs/mcp-reference#preview-and-save) | Show how an edit would look without saving it. | Read |
 | [`page_history`](/docs/mcp-reference#read-a-page) | List earlier versions of a page, newest first. | Read |
+| [`add_page`](/docs/mcp-reference#organise-pages) | Insert a blank notebook page or append one at the end. | Write |
+| [`move_page`](/docs/mcp-reference#organise-pages) | Move a page within its notebook. | Write |
+| [`rename_page`](/docs/mcp-reference#organise-pages) | Change a page’s name without touching its contents. | Write |
 | [`apply_preview`](/docs/mcp-reference#preview-and-save) | Save the last drawing preview from this MCP connection. | Write |
 | [`apply_ops`](/docs/mcp-reference#preview-and-save) | Save drawings, shapes and layer changes directly. | Write |
 | [`replace_text`](/docs/mcp-reference#preview-and-save) | Replace all typed text on a page. | Write |
 | [`restore_page`](/docs/mcp-reference#preview-and-save) | Restore a whole page from an earlier save. | Write |
 | [`create_notebook`](/docs/mcp-reference#library) | Create a blank notebook in My files. | Library write |
 | [`move_item`](/docs/mcp-reference#library) | Move a notebook, PDF or folder into another folder. | Library write |
+| [`rename_item`](/docs/mcp-reference#library) | Rename a notebook, PDF or folder. | Library write |
+| [`set_pinned`](/docs/mcp-reference#library) | Pin an item or unpin it. | Library write |
 
 The [MCP reference](/docs/mcp-reference) lists each tool’s inputs. For the edits you can combine in a single preview or save, see [native ink and layers](/docs/mcp-reference#native-ink-and-layers), [editable shapes](/docs/mcp-reference#editable-shapes) and [canvas commands](/docs/mcp-reference#canvas-commands).
 
@@ -69,7 +76,7 @@ export WEFT_DOCUMENT_ID="NOTEBOOK_UUID"
 printf '{"document":"%s"}\n' "$WEFT_DOCUMENT_ID" | weft tool list_pages
 ```
 
-The CLI supports 13 of the 14 tools. Only `apply_preview` needs a running MCP connection to remember the preview. In a shell, [preview and save the same edit](/docs/mcp-reference#preview-and-save) by passing the same file to `preview_ops` and then to `weft tool --write apply_ops`.
+Only `apply_preview` needs a running MCP connection to remember the preview. In a shell, [preview and save the same edit](/docs/mcp-reference#preview-and-save) by passing the same file to `preview_ops` and then to `weft tool --write apply_ops`.
 
 ## Connect your client
 
@@ -108,6 +115,12 @@ To enable writes, change the arguments to `["mcp", "--write"]` and reconnect. Ke
 With `--write`, the agent can save without previewing. Weft checks the notebook revision on every save. If you changed another page in the meantime, ask the agent to read the notebook again and make a fresh preview.
 
 Open Sketchbook on your reMarkable. Try selecting a line and moving it. For an editable label in the browser, ask for a tldraw text object. Weft keeps the text and sends the tablet its pen marks.
+
+To keep the first drawing intact, try another page.
+
+> Add a blank page after the leaf and call it “Studies”. Move it to the front of Sketchbook.
+
+Before restoring a page, you can ask the agent to show you the ink and typed text from an earlier version. Opening that preview leaves your current work in place.
 
 ## Move notebooks into a folder
 

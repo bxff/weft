@@ -1763,7 +1763,7 @@ export class Library {
 
     // The directory and notebook move together. A pen edit may change the
     // notebook tip while a move is in flight, so retry from the new pair.
-    async updateItem(document: string, revision: string, patch: ListingPatch) {
+    async updateItem(document: string, revision: string, patch: ListingPatch, reviewed?: string) {
         if (typeof revision !== 'string' || !patch || typeof patch !== 'object' || !Object.keys(patch).length ||
             Object.keys(patch).some(k => !['name', 'parent', 'pinned'].includes(k) || patch[k as keyof ListingPatch] === undefined) ||
             patch.parent !== undefined && typeof patch.parent !== 'string' ||
@@ -1771,7 +1771,7 @@ export class Library {
             throw Error('Invalid library change')
         const request = { ...patch }
         if (request.name !== undefined) request.name = itemName(request.name)
-        return this.#update(new Map([[document, revision]]), request)
+        return this.#update(new Map([[document, revision]]), request, undefined, reviewed)
     }
 
     async moveItems(items: readonly { document: string; listingRevision: string }[], source: string, parent: string, reviewed?: string) {
@@ -1885,6 +1885,16 @@ export class Library {
             if (next.every((entry, i) => entry === entries[i])) return
             try {
                 await this.#save(tip, next, rows.length ? rows.filter(Boolean) : undefined)
+                if (reviewed !== undefined) {
+                    // The receipt pull can already include a later directory edit.
+                    const current = new Map(this.list(true).map(item => [item.document, item.metadata]))
+                    for (const id of selected.keys()) {
+                        const saved = current.get(id)
+                        if (!saved || request.name !== undefined && saved.visibleName !== request.name ||
+                            request.pinned !== undefined && !!saved.pinned !== request.pinned ||
+                            request.parent !== undefined && saved.parent !== request.parent) throw stale
+                    }
+                }
                 if (receipts.length && active()) await keyLock(session.store, false, async () => {
                     for (const receipt of receipts) {
                         const { document, book, indexed } = receipt.entry
@@ -3127,9 +3137,15 @@ export class Notebook {
         const proposal = await stream.propose(batch, kind, parent)
         await stream.stage(proposal)
         this.exactParent(parent)
-        const items: Upload[] = [{ stream: stream.scope, tag: parent, save: proposal.save }]
+        // A pause or a move to Trash can change only the directory. Check
+        // both inventories inside the transaction that accepts the edit.
+        const request = post({ saves: [proposal.save] })
+        const headers = new Headers(request.headers)
+        headers.set('if-match', parent)
+        const directory = this[guard]?.()
+        if (directory) headers.set('x-weft-directory', directory)
         try {
-            const receipt = await json<{ ok: true }>(await stream.request('/api/encrypted/v3/commit', post({ items })))
+            const receipt = await json<{ ok: true }>(await stream.request(stream.path + 'append', { ...request, headers }))
             if (receipt.ok !== true) throw Error('Missing commit receipt')
         } catch (error) {
             if ((error as {status?: number})?.status === 412)
@@ -3205,6 +3221,11 @@ export class Notebook {
             await this.pull()
             return this.savePage(parent, page, ops, undefined, undefined, true)
         })
+    }
+
+    // A valid version can disappear from the grouped timeline as history grows.
+    isPriorPageVersion(page: string, parent: string, source: string) {
+        return this.active.log.prior_page_version(page, parent, source)
     }
 
     // Save IDs for historical page selections are pinned when page_history
@@ -3308,7 +3329,7 @@ export class Notebook {
             if (mode === 'exact') {
                 await this.pull()
                 this.exactParent(parent)
-                if (!s.log.prior_page_version(page, parent, source))
+                if (!this.isPriorPageVersion(page, parent, source))
                     throw new PageTextError(409, 'Choose a prior version from page_history')
             }
             await s.originals()
@@ -3512,7 +3533,13 @@ export class Notebook {
         })
     }
 
-    async updatePageName(parent: string, page: string, name: string) {
+    async updatePageName(parent: string, page: string, name: string, mode: 'merge' | 'exact' = 'merge') {
+        if (mode === 'exact') return this.edit(async () => {
+            await this.pull()
+            this.exactParent(parent)
+            const changes = await this.pageRename(parent, page, name)
+            return changes ? this.commitExact(parent, changes) : parent
+        })
         if (!this.sameVersion(parent,this.head(this.library))) throw Object.assign(Error('Read the page again'), { status: 409 })
         const changes = await this.pageRename(parent, page, name)
         return changes ? this.commitLive(parent, changes) : parent
@@ -3535,7 +3562,16 @@ export class Notebook {
         return this.edit(() => this.editOrder(parent, pages, change))
     }
 
-    private async editOrder(parent: string, pages: string[], change?: { add: string } | { retire: string }) {
+    // Scripted page changes must not land in the browser's offline retry queue.
+    updatePageOrder(parent: string, pages: string[], add?: string) {
+        return this.edit(async () => {
+            await this.pull()
+            this.exactParent(parent)
+            return this.editOrder(parent, pages, add ? { add } : undefined, true)
+        })
+    }
+
+    private async editOrder(parent: string, pages: string[], change?: { add: string } | { retire: string }, exact = false) {
         const before = await this.read(parent, 'content')
         if (!before) throw Error('Reopen the notebook before moving pages')
         this.requireParent(parent)
@@ -3548,7 +3584,7 @@ export class Notebook {
         const changes = new EditSet()
         changes.put('content', before, after)
         if (add) changes.put(add + '/ink', undefined, RmDocument.empty(actor).serialize())
-        return this.recordEdit(parent, changes)
+        return exact ? this.commitExact(parent, changes) : this.recordEdit(parent, changes)
     }
 
     async pdfPages(tip:string) {
