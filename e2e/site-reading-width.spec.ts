@@ -60,7 +60,10 @@ for (const width of [320, 390, 900, 1100, 1440]) {
         const feature = page.locator('#mcp')
         const stage = (await feature.locator('.stage').boundingBox())!
         const prompt = (await feature.getByRole('button', { name: /Replay the drawing/ }).boundingBox())!
-        const copy = (await feature.locator('p').boundingBox())!
+        const copy = (await feature.locator('.copy').boundingBox())!
+        const playback = (await feature.locator('.playback').boundingBox())!
+        expect(playback.x).toBeGreaterThan(stage.x + stage.width / 2)
+        expect(playback.y + playback.height <= prompt.y || playback.y >= prompt.y + prompt.height).toBe(true)
         expect(stage.x).toBeCloseTo(artwork.x, 0)
         expect(prompt.x).toBeGreaterThan(stage.x)
         expect(prompt.x + prompt.width).toBeLessThanOrEqual(stage.x + stage.width)
