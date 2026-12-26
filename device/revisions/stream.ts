@@ -1,7 +1,7 @@
 // One encrypted stream. Only writer coverage and the locations of sealed
 // bytes are public. Wall time, file names and branch links stay inside saves.
 import {
-    Vault, Blobs, ClientLog, EditSet, missing_ranges,
+    Vault, Blobs, ClientLog, EditSet, compiled_module, missing_ranges,
     type Outgoing,
 } from '../target/revisions/weft_revisions.js'
 import { origin } from './relay-access'
@@ -112,6 +112,33 @@ export function unpack(outgoing: Outgoing): Sealed {
     const save: Save = JSON.parse(outgoing.save())
     const clock = JSON.parse(outgoing.clock())
     return { save, clock, objects: collect(outgoing.blobs()) }
+}
+
+// Retain the caller's ciphertext for quota-atomic caching and the normal
+// verified fallback if a worker is blocked, crashes or cannot start.
+async function readPdf(key: StreamKey, plan: string, objects: Units, signal: AbortSignal) {
+    let worker: Worker | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let failed: (() => void) | undefined
+    try {
+        return await new Promise<Uint8Array | undefined>(resolve => {
+            signal.throwIfAborted()
+            worker = new Worker(new URL('./read-paper.worker.ts', import.meta.url), { type: 'module' })
+            failed = () => resolve(undefined)
+            signal.addEventListener('abort', failed)
+            // Leave time for the verified fallback within the 20 s opening deadline.
+            timer = setTimeout(failed, 10_000)
+            worker.onerror = failed
+            worker.addEventListener('messageerror', failed)
+            worker.onmessage = ({ data }) => resolve(data instanceof Uint8Array ? data : undefined)
+            worker.postMessage({ module: compiled_module(), library: key.library, key: key.key, plan, objects })
+        })
+    } catch { return undefined }
+    finally {
+        if (failed) signal.removeEventListener('abort', failed)
+        clearTimeout(timer)
+        worker?.terminate()
+    }
 }
 
 export function withBlobs<T>(objects: Units, use: (blobs: Blobs) => T) {
@@ -351,9 +378,22 @@ export class Stream {
             if (!refs.length) return withBlobs(new Map(), b => this.log.read(version, key, b))
             const paper = key === 'pdf' && this.connection.paper && !this.source && !this.connection.lineage &&
                 !this.connection.shared && !this.connection.guest && this.log.reduced()
+            const plan = paper && refs.length > 1 && typeof window !== 'undefined' && typeof Worker !== 'undefined'
+                ? this.log.pdf_plan(version) : undefined
             const downloaded = paper ? new Map<string, Uint8Array>() : undefined
             const objects = await this.objects(refs, undefined, online, undefined, downloaded ?? true)
-            const bytes = withBlobs(objects, b => this.log.read(version, key, b))
+            this.signal.throwIfAborted()
+            let bytes: Uint8Array | undefined
+            if (plan) {
+                const pdf = await readPdf(this.key, plan, objects, this.signal)
+                this.signal.throwIfAborted()
+                // An unpinned read may have crossed a paper replacement.
+                // Retry once at a fixed selection with its own object list.
+                if (plan !== this.log.pdf_plan(version)) {
+                    if (!version) return this.read(this.log.pin(), key)
+                } else if (pdf && pdf.byteLength === JSON.parse(plan).len) bytes = pdf
+            }
+            bytes ??= withBlobs(objects, b => this.log.read(version, key, b))
             if (bytes && downloaded?.size) await this.cache.cacheObjects(downloaded, refs)
             return bytes
         } catch (cause) {
