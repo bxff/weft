@@ -3,6 +3,7 @@ import { expect, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { colorPagesPdf } from './pdf-fixture'
+import { ebook } from '../fixtures/epub'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
 // WebKit can route requests through the worker before Playwright's
@@ -577,9 +578,12 @@ test('duplicate grouped ink in the original paint order', async ({ page }) => {
     expect([...scene.walk()].flatMap(([, line]) => line.kind === 'line' ? [line.color] : [])).toEqual([...colors, ...colors])
 })
 
-for (const kind of ['notebook', 'PDF']) test('Duplicate keeps an editable ' + kind + ' with read-only original history', async ({ page, context }) => {
+for (const kind of ['notebook', 'PDF', 'EPUB']) test('Duplicate keeps an editable ' + kind + ' with read-only original history', async ({ page, context }) => {
     await createLibrary(page)
     if (kind === 'notebook') await createItem(page, 'Original')
+    else if (kind === 'EPUB') await page.getByLabel('Import files').setInputFiles({
+        name: 'Original.epub', mimeType: 'application/epub+zip', buffer: ebook(),
+    })
     else await page.getByLabel('Import files').setInputFiles({
         name: 'Original.pdf', mimeType: 'application/pdf', buffer: colorPagesPdf(['1 0 0', '0 0 1']),
     })
@@ -610,7 +614,7 @@ for (const kind of ['notebook', 'PDF']) test('Duplicate keeps an editable ' + ki
     expect(address).not.toBe(original)
     const text = page.locator('.tl-shape[data-shape-type=text]:visible')
     await expect(text).toHaveText('Editable')
-    if (kind === 'PDF') await expect(page.getByTestId('pdf-underlay')).toBeVisible()
+    if (kind !== 'notebook') await expect(page.getByTestId('pdf-underlay')).toBeVisible()
     await page.keyboard.press('ControlOrMeta+a')
     await publish(page, () => page.keyboard.press('Delete'))
     await expect(text).toHaveCount(0)

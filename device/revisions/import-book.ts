@@ -120,14 +120,8 @@ async function archive(name: string, parent: string, document: string, source: E
         name, parent, createdTime: Date.now(), pdfPages,
         pages: pages.map(page => ({ ...page, id: keys.get(page.id) })),
     }))))
-    copySettings(original, content, keys)
+    copySettings(original, content, keys, metadata, meta.lastOpenedPage)
     content.fileType = kind
-    if (!Object.hasOwn(original, 'coverPageNumber')) content.coverPageNumber = -1
-    const last = original.formatVersion === 2 ? original.cPages?.lastOpened?.value : ids[meta.lastOpenedPage]
-    if (last && keys.has(last)) {
-        metadata.lastOpenedPage = ids.indexOf(last)
-        content.cPages.lastOpened.value = keys.get(last)
-    }
     const files = filesFor(document, metadata, content)
     if (sidecar) files.set('pagedata', utf8.encode(pages.map(p => p.template + '\n').join('')))
     if (pdf) files.set('pdf', pdf)

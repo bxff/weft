@@ -26,6 +26,7 @@ export type Catalogue = Record<string, unknown> & {
 }
 const paperFields = ['orientation', 'customZoomOrientation', 'customZoomCenterX', 'customZoomCenterY',
     'customZoomPageWidth', 'customZoomPageHeight', 'customZoomScale', 'zoomMode']
+const readingFields = ['fontName', 'textScale', 'textAlignment', 'lineHeight', 'margins']
 
 async function catalogue(stream: Stream, tip: string) {
     await checkCopySelection(stream, tip)
@@ -35,10 +36,11 @@ async function catalogue(stream: Stream, tip: string) {
     const content: Catalogue = JSON.parse(decoder.decode(raw))
     const kind = content.fileType || 'notebook'
     const pdf = stream.fingerprint(tip, 'pdf')
-    if (kind !== 'notebook' && kind !== 'pdf' || kind === 'notebook' && content.formatVersion !== 2 ||
-        !!pdf !== (kind === 'pdf') || stream.fingerprint(tip, 'epub')) throw mismatch()
+    const epub = stream.fingerprint(tip, 'epub')
+    if (kind !== 'notebook' && kind !== 'pdf' && kind !== 'epub' || kind === 'notebook' && content.formatVersion !== 2 ||
+        !!pdf !== (kind !== 'notebook') || !!epub !== (kind === 'epub')) throw mismatch()
     const { pages, pdfPages, names } = sheetLayout(content, ids, await stream.read(tip, 'pagedata'), !!pdf)
-    return { pages, content, kind, pdf, pdfPages, names }
+    return { pages, content, kind, pdf, epub, pdfPages, names }
 }
 
 // Archive imports and library copies both assign new page IDs. The order
@@ -70,12 +72,20 @@ export function sheetLayout(content: Catalogue, ids: string[], sidecar: Uint8Arr
     return { pages, pdfPages, names }
 }
 
-export function copySettings(content: Catalogue, copy: Record<string, unknown>, ids: Map<string, string>) {
-    for (const field of [...paperFields, 'textScale', 'textAlignment', 'lineHeight', 'margins', 'coverPageNumber', 'tags']) {
+export function copySettings(content: Catalogue, copy: Catalogue, ids: Map<string, string>,
+    metadata: { lastOpenedPage: number }, legacyIndex?: number) {
+    for (const field of [...paperFields, ...readingFields, 'tags']) {
         if (Object.hasOwn(content, field)) copy[field] = content[field]
     }
     if (Array.isArray(content.pageTags)) copy.pageTags = content.pageTags.flatMap(tag =>
-        ids.has(tag?.pageId) ? [{ ...tag, pageId: ids.get(tag.pageId) }] : [])
+        ids.has(tag?.pageId) ? [{ ...tag, pageId: ids.get(tag.pageId)! }] : [])
+    copy.coverPageNumber = content.coverPageNumber ?? -1
+    const pages = [...ids.keys()]
+    const index = content.formatVersion === 2 ? pages.indexOf(content.cPages?.lastOpened?.value ?? '') : legacyIndex
+    if (index !== undefined && Number.isSafeInteger(index) && pages[index] && copy.cPages?.lastOpened) {
+        metadata.lastOpenedPage = index
+        copy.cPages.lastOpened.value = ids.get(pages[index])!
+    }
 }
 
 function overlay(data: Uint8Array | undefined): OverlayDocument {
@@ -105,14 +115,17 @@ export async function copyPages(stream: Stream, tip: string, changes: EditSet, n
         name, parent, createdTime: Date.now(), pdfPages,
         pages: pages.map(page => ({ ...page, id: ids.get(page.id) })),
     }))))
-    copySettings(content, copy, ids)
+    if (kind === 'epub') copy.fileType = 'epub'
+    copySettings(content, copy, ids, metadata, listing.lastOpenedPage)
     changes.put('metadata', undefined, encode(metadata))
     changes.put('content', undefined, encode(copy))
     if (names) changes.put('pagedata', undefined, encoder.encode(pages.map(p => p.template + '\n').join('')))
-    if (pdf) {
-        const bytes = await stream.read(tip, 'pdf')
+    // Handwriting is measured against the saved paper. Never repaginate
+    // the original book, even if the same fonts are available here.
+    for (const file of kind === 'epub' ? ['epub', 'pdf'] : pdf ? ['pdf'] : []) {
+        const bytes = await stream.read(tip, file)
         if (!bytes?.length) throw mismatch()
-        changes.put('pdf', undefined, bytes)
+        changes.put(file, undefined, bytes)
     }
     for (const [to, from] of pairs) {
         const label = await stream.read(tip, 'page-' + from + '/name')
@@ -138,8 +151,9 @@ export async function copyPages(stream: Stream, tip: string, changes: EditSet, n
 // Only the original selected by the owner may supply shapes. Reordered page
 // IDs and file-local author slots are allowed, ambiguous matches are not.
 async function scan(stream: Stream, tip: string) {
-    const { pages, pdf, pdfPages, content, names } = await catalogue(stream, tip)
-    const paper = JSON.stringify([pdf, pdfPages, ...paperFields.map(key => content[key])])
+    const { pages, pdf, epub, pdfPages, content, names } = await catalogue(stream, tip)
+    const fields = epub ? [...paperFields, ...readingFields] : paperFields
+    const paper = JSON.stringify([pdf, epub, pdfPages, ...fields.map(key => content[key])])
     const files = new Map<string, { id: string; data: Uint8Array | undefined }>()
     let size = 0
     for (const [index, { id, template, fileIndex }] of pages.entries()) {

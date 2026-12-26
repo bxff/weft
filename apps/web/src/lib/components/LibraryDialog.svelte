@@ -117,13 +117,14 @@
     {#if action.kind === 'recover'}
         {@const copy = action.doc}
         {@const checked = match?.original === name}
+        {@const type = copy.type === 'epub' ? 'EPUB' : copy.type === 'pdf' ? 'PDF' : 'notebook'}
         {@const originals = docs.filter(d => d.type === copy.type && d.id !== copy.id).sort((a, b) => a.name.localeCompare(b.name))}
         <h3 id="library-action-title">Recover shapes</h3>
         <p class="wf-library-move-name">Copy editable shapes to “{copy.name}”</p>
         <label class="block mt-4">
-            Original {copy.type === 'pdf' ? 'PDF' : 'notebook'}
+            Original {type}
             <select class="wf-dialog-input" bind:value={name} disabled={busy}>
-                <option value="">Choose a {copy.type === 'pdf' ? 'PDF' : 'notebook'}</option>
+                <option value="">Choose {type === 'EPUB' ? 'an' : 'a'} {type}</option>
                 {#each originals as doc, i (doc.id)}
                     {@const sameName = originals[i - 1]?.name === doc.name || originals[i + 1]?.name === doc.name}
                     <option value={doc.id}>{doc.name}{sameName ? ' · ' + doc.id.slice(0, 8) : ''}</option>
@@ -144,7 +145,7 @@
         </div>
     {:else if action.kind === 'rename' || action.kind === 'duplicate'}
         {@const copying = action.kind === 'duplicate'}
-        <h3 id="library-action-title">{copying ? 'Duplicate' : 'Rename'} {copying && action.doc.type === 'pdf' ? 'PDF' : target}</h3>
+        <h3 id="library-action-title">{copying ? 'Duplicate' : 'Rename'} {copying && (action.doc.type === 'pdf' || action.doc.type === 'epub') ? action.doc.type.toUpperCase() : target}</h3>
         {#if copying}
             <p class="mb-3">The copy keeps your editable shapes. Its History links to earlier versions in the original. You can edit each file independently.</p>
         {/if}

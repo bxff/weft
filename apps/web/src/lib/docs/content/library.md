@@ -71,9 +71,9 @@ For a paused item, use **Restore** in **Settings → Storage & sync**, then turn
 
 Only the tablet can permanently delete the original. Emptying its Trash leaves the last synced copy in Weft.
 
-## Duplicate a notebook or PDF
+## Duplicate a notebook, PDF or EPUB
 
-Finish syncing, then choose **Duplicate** from the file’s menu in [Library](/library). Name the copy and choose **Duplicate**. It appears in the same folder with the current pages, photos and editable shapes. For a PDF, you also get the original file and your annotations.
+Finish syncing, then choose **Duplicate** from the file’s menu in [Library](/library). Name the copy and choose **Duplicate**. It appears in the same folder with the current pages, photos and editable shapes. A PDF or EPUB copy includes the original file and your annotations. An EPUB keeps its exact page layout.
 
 Each file has its own history. In the copy, open **History → Original history** to read earlier versions of that page up to the time you made the copy. The original needs to be available in the same library. Later changes stay with the file you edit.
 
@@ -83,7 +83,7 @@ A copy made on the tablet gets a new ID. Labels and shapes can look like ordinar
 
 Before editing the copy, sync both files. In the copy’s menu, choose **Recover shapes**, select the original and choose **Check pages**. If the pages match, choose **Copy editable shapes**. You can then open **Original history** from the copy’s History.
 
-Each page must match exactly one original page, including its background and photos. For PDFs, both files need the same underlying PDF. Weft can compare up to 128 MiB of ink and shapes per file.
+Each page must match exactly one original page, including its background and photos. Both copies need the same underlying PDF and, for books, the same EPUB. Weft can compare up to 128 MiB of ink and shapes per file.
 
 ## Choose what syncs
 

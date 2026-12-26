@@ -1519,7 +1519,7 @@
                         <Download size={16} /> Download original {item.kind.toUpperCase()}
                     </DropdownMenu.Item>
                 {/if}
-                {#if item.kind === 'notebook' || item.kind === 'pdf'}
+                {#if item.kind === 'notebook' || item.kind === 'pdf' || item.kind === 'epub'}
                     <DropdownMenu.Item disabled={!connected || !!imports.length} onSelect={() => { error = ''; editing = { kind: 'duplicate', item } }}>
                         <Copy size={16} /> Duplicate
                     </DropdownMenu.Item>
