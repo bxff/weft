@@ -92,6 +92,12 @@ impl Log {
             .then(|| missing(observed, &self.archived))
             .transpose()?;
         let observed = main.as_deref().unwrap_or(observed);
+        // Only the complete current view may reuse the cached bindings.
+        // An earlier pin from another tab still needs its own selection.
+        let current_view = batch.named_draft.is_none()
+            && main.is_none()
+            && self.waiting.is_empty()
+            && observed == self.index.have;
         let mut shapes = vec![];
         for (key, (prior, next)) in &batch.entries {
             let (Some(page), Some(before), Some(after)) = (key.strip_suffix("/ink"), prior, next)
@@ -114,7 +120,7 @@ impl Log {
                 None => None,
             };
             let Some(current) = self
-                .view(&overlay, Some(observed))?
+                .view(&overlay, (!current_view).then_some(observed))?
                 .bytes(self, |_| Err(MISSING))?
             else {
                 continue;
@@ -128,7 +134,7 @@ impl Log {
             if edit.is_empty() {
                 continue;
             }
-            let Some(merged) = ink::native_apply(None, &[old, edit]) else {
+            let Some(merged) = ink::apply_borrowed(None, &[&old, &edit]) else {
                 continue;
             };
             if let Some(adjusted) =
@@ -140,6 +146,14 @@ impl Log {
             } else if edited.is_some() {
                 return Err(INVALID);
             }
+            // This is exactly the ordinary /ink change that capture would
+            // compute again. Held bytes require a different representation.
+            if !batch.held_ink.contains_key(key) {
+                batch.captured_ink.insert(key.clone(), Change::Native(edit));
+            }
+        }
+        for key in batch.captured_ink.keys() {
+            batch.entries.remove(key);
         }
         for (key, before, after) in shapes {
             batch.entries.remove(&key);
@@ -304,4 +318,75 @@ impl Log {
         }
         Ok(changes)
     }
+}
+
+#[test]
+fn current_and_historical_erases_use_the_overlay_the_writer_saw() -> R<()> {
+    let mut log = Log::new(Vault::new(&[3; 16], &[4; 32])?);
+    let page = "10000000-1111-4111-8111-111111111111";
+    let ink = format!("{page}/ink");
+    let overlay = format!("{page}/overlay");
+    let original = include_bytes!("../../../../fixtures/ferrari-bridge-real-page.rm").to_vec();
+    let pen = ink::live_lines(&original)
+        .unwrap()
+        .into_keys()
+        .min()
+        .unwrap();
+    let label = serde_json::json!({"shapes":[{
+        "shapeId":"title","kind":"text","props":{"text":"X"},
+        "x":1,"y":2,"rotation":0,"version":{"actor":"a","ts":1},
+        "state":"live","renderRevision":"c",
+        "rendered":[{"partKey":"glyph:0","sourceLength":1,"contentHash":"b",
+          "items":[{"authorUuid":ink::uuid_string(pen.0),"clock":pen.1}]}]
+    }]})
+    .to_string()
+    .into_bytes();
+    let mut first = Batch::default();
+    first.put(ink.clone(), None, Some(original.clone()))?;
+    first.put(overlay.clone(), None, Some(label.clone()))?;
+    let initial = log.prepare(WriteContext::new(&[8; 32], 1, (0, 0), 1, 0), "edit", first)?;
+    log.receive(&initial.save, &initial.objects)?;
+    let seen = log.index.have.clone();
+    let mut after = original.clone();
+    ink::retire_lines(&mut after, [pen].into()).unwrap();
+    let mut erase = Batch::default();
+    erase.put(ink.clone(), Some(original.clone()), Some(after.clone()))?;
+
+    // Erasing the title must remove its inherited binding too.
+    let name = format!("page-{page}/name");
+    erase.put(name.clone(), None, Some(b"Title".to_vec()))?;
+    let mut live = erase.clone();
+    log.cache.borrow_mut().clear();
+    log.follow_lines(&mut live, &seen)?;
+    assert!(log.cache.borrow().contains_key(&overlay));
+    assert!(live.entries.contains_key(&overlay));
+    let expected = ink::native_changes(Some(&original), &after).unwrap();
+    assert!(live.captured_ink.get(&ink) == Some(&Change::Native(expected)));
+    assert!(!live.entries.contains_key(&ink));
+    let published = log.prepare(
+        WriteContext::new(&[7; 32], 1, (0, 0), 2, 0),
+        "edit",
+        erase.clone(),
+    )?;
+    let mut peer = log.clone();
+    peer.receive(&published.save, &published.objects)?;
+    assert_eq!(
+        peer.read("", &name, |_| Err(MISSING))?,
+        Some(b"Title".to_vec())
+    );
+
+    // Another tab has since removed the binding. A delayed pen save must
+    // still follow the original label, even with the latest view cached.
+    let mut remove = Batch::default();
+    remove.put(overlay.clone(), Some(label), None)?;
+    let next = log.prepare(WriteContext::new(&[9; 32], 1, (0, 0), 2, 0), "edit", remove)?;
+    log.receive(&next.save, &next.objects)?;
+    log.view(&overlay, None)?;
+    let mut stale = erase.clone();
+    log.follow_lines(&mut stale, &seen)?;
+    assert_eq!(live.entries, stale.entries);
+    assert!(live.captured_ink == stale.captured_ink);
+    log.follow_lines(&mut erase, &log.index.have)?;
+    assert!(!erase.entries.contains_key(&overlay));
+    Ok(())
 }
