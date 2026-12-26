@@ -5,9 +5,15 @@ description: Organize notebooks, import pages and move notes onto a revised PDF.
 
 In [My files](/library), open a notebook or PDF to read it. Use the arrow beside its name to rename, pin or move it.
 
-Your browser draws each cover from a synced page. A blank page or a file the browser hasn’t loaded yet may show a file icon. Weft stores encrypted previews separately. Viewing a cover doesn’t count as opening the file.
-
 To find large files, choose **Sort documents → Synced size** while online. The size includes attachments and history.
+
+## Which page appears on the cover?
+
+Weft uses the cover page you picked on the tablet. For an automatic cover, it uses the last page the tablet reported, or the first page if that page is missing. Turning pages in the browser only changes your local bookmark. A blank page can show a file icon.
+
+The browser loads nearby covers first, then works ahead while the library is visible. It caches them encrypted. Looking at a cover doesn’t renew the file’s sync window.
+
+On a new browser, a large book can show a file icon until one of your devices supplies a preview. Open the book once while online to let Weft draw it. With Data Saver on, the browser skips background downloads for distant covers.
 
 ## Import a file
 
