@@ -101,6 +101,11 @@ impl Journal {
         self.log
             .remember(&basis.tag, &basis.have)
             .map_err(io::Error::other)?;
+        if origin == basis.tag {
+            self.state
+                .origins
+                .insert(origin.clone(), basis.have.clone());
+        }
         let mut view = View {
             id: observed.unwrap_or(&basis.tag).to_owned(),
             basis,

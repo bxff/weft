@@ -523,6 +523,69 @@ async fn a_cancelled_pen_install_journals_the_newer_view_without_writing() -> io
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changing_ink_during_capture_retries_without_another_file_event() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let copy = Local {
+        state: &f.state,
+        writer: Some(&f.writer),
+        stock: None,
+        wake: &f.signal.wake,
+        deliver: true,
+    };
+    let before = f.book.journal.lock().unwrap().head(&f.writer);
+    f.book.stamps = inventory(&f.state.store, DOC)?;
+    // The metadata changed, but the page was clean at scan time.
+    let renamed = br#"{"type":"DocumentType","parent":"","visibleName":"Renamed"}"#;
+    fs::write(
+        f.state.store.xochitl_dir.join(format!("{DOC}.metadata")),
+        renamed,
+    )?;
+    let input = Inputs::read(&f.book, copy, false);
+    // Only the final inventory check sees this save.
+    fs::write(f.page(), DIVERGED)?;
+    // A standalone tablet has no relay writer, but runs the same editor.
+    let standalone = Local {
+        writer: None,
+        ..copy
+    };
+    let error = f
+        .book
+        .update_observed(standalone, input.files.as_ref())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    let error = f
+        .book
+        .update_observed(copy, input.files.as_ref())
+        .await
+        .unwrap_err();
+    {
+        let log = f.book.journal.lock().unwrap();
+        assert_eq!(log.head(&f.writer), before);
+        assert!(log.delivery(&f.writer, true)?.is_none());
+    }
+    assert!(fs::read(f.page())? == DIVERGED);
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    let mut worker = Worker {
+        pin: None,
+        failure: Some(Failure::new(None, input, error.kind(), None)),
+    };
+    // No file notification or repair sweep. The short retry alone must wake us.
+    tokio::time::timeout(Duration::from_secs(2), worker.wait(&f.signal))
+        .await
+        .expect("concurrent save waited for a repair sweep");
+    f.step(&mut worker).await?;
+    assert!(worker.failure.is_none());
+    assert!(f.signal.recording.load(Acquire));
+    let log = f.book.journal.lock().unwrap();
+    let head = log.head(&f.writer).unwrap();
+    assert!(log.matches_entry(&head, &format!("{PAGE}/ink"), DIVERGED));
+    assert!(log.matches_entry(&head, "metadata", renamed));
+    assert!(fs::read(f.page())? == DIVERGED);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_writes_defer_installation_but_not_local_capture() -> io::Result<()> {
     let mut f = Fixture::new()?;
     let mut worker = Worker::default();

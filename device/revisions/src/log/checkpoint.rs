@@ -193,6 +193,11 @@ impl Log {
         )?;
         let snapshot: Snapshot = wire::decode(&signed.data)?;
         if snapshot.rules != RULES
+            || snapshot
+                .prefix
+                .values
+                .values()
+                .any(|v| matches!(v, Cached::Page(page) if page.needs_move_replay()))
             || snapshot.history.values().any(|path| {
                 path.values()
                     .any(|v| matches!(v.data, Change::ArchiveAppend(..)))

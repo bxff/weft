@@ -1,5 +1,15 @@
 import { IdbStorage, sameBytes, type KeyValueStorage, type MemoryStorage } from '../../packages/sync-engine/src/storage'
 
+// Promise callbacks alone can replay a whole local history before the
+// browser dispatches input. Let it dispatch input before the next synchronous step.
+export function inputTurn() {
+    return new Promise<void>(resolve => {
+        const { port1, port2 } = new MessageChannel()
+        port1.onmessage = () => { port1.close(); port2.close(); resolve() }
+        port2.postMessage(null)
+    })
+}
+
 export type Save = {
     writer: string; seq: number; commitment: string; signature: string
     generation: number; sealer: string; seal: string; header: string; body: string; objects: string[]
@@ -142,6 +152,14 @@ export class LocalLog {
         })
     }
 
+    // A draft hint is never a reservation. append checks the current state.
+    async draftClock(page: string) {
+        const raw = await this.store.get(this.authorKey)
+        if (!raw) return
+        const { authorUuid, native } = this.authorState(raw)
+        return { authorUuid, clockFloor: native[page] ?? 0 }
+    }
+
     // In particular, the latest native clock must be read *inside* the same
     // transaction as the append. Two tabs may have rendered the same basis.
     async append<T extends Sealed>(seal: (at: Allocation) => T, active = () => true,
@@ -278,15 +296,27 @@ export class LocalLog {
     // The caller verified this checkpoint or asset chunk before caching it.
     // An overlapping response must never overwrite an existing local object.
     async cache(id: string, bytes: Uint8Array) {
-        if (!bytes.length || bytes.length > 4 << 20) throw Error('Invalid local object')
-        const key = this.objectKey(id)
-        await this.store.update([key], ([prior]) => {
-            if (prior) {
-                if (!sameBytes(prior, bytes)) throw Error('Conflicting local object')
-                return { result: undefined }
+        await this.cacheObjects(new Map([[id, bytes]]))
+    }
+
+    // An editor opening a checkpoint can lack every chunk of its paper.
+    // Either all of them fit together, or quota rollback keeps the books
+    // it had open before. Background reads never request an eviction.
+    async cacheObjects(newObjects: ReadonlyMap<string, Uint8Array>, paper?: string[]) {
+        const missing = Array.from(newObjects, ([id, bytes]) => {
+            if (!bytes.length || bytes.length > 4 << 20) throw Error('Invalid local object')
+            return [this.objectKey(id), bytes] as const
+        })
+        const require = paper?.filter(id => !newObjects.has(id)).map(id => this.objectKey(id)) ?? []
+        await this.store.update(missing.map(([key]) => key), prior => {
+            const insert: [string, Uint8Array][] = []
+            for (const [i, [key, bytes]] of missing.entries()) {
+                const held = prior[i]
+                if (!held) insert.push([key, bytes])
+                else if (!sameBytes(held, bytes)) throw Error('Conflicting local object')
             }
-            return { result: undefined, insert: [[key, bytes]], writes: [[this.epoch, random()]] }
-        }, { evict: false })
+            return { result: undefined, require, insert, writes: insert.length ? [[this.epoch, random()]] : [] }
+        }, { evict: !!paper })
     }
 
     private writeObjects(writes: Write[], needed: Set<string>, objects?: ReadonlyMap<string, Uint8Array>) {
@@ -408,7 +438,11 @@ export class LocalLog {
     }
 
     async receive(saves: Save[], objects?: ReadonlyMap<string, Uint8Array>,
-        { evict = true, repair }: { evict?: boolean; repair?: Uint8Array | undefined } = {}) {
+        { evict = true, repair, listing }: {
+            evict?: boolean
+            repair?: Uint8Array | undefined
+            listing?: { epoch: Uint8Array; active(): boolean }
+        } = {}) {
         const rows = new Map<string, Save>()
         const declared = new Set<string>()
         for (const save of saves) {
@@ -422,8 +456,11 @@ export class LocalLog {
         const keys = [...rows.keys()].flatMap(id => [
             this.root + 'seen/' + id, this.root + 'save/' + id, this.outbox + id,
         ])
+        const epoch = random()
+        if (listing) keys.push(this.epoch)
         if (repair) keys.push(this.holdKey)
         const changed = await this.store.update(keys, before => {
+            if (listing && (!listing.active() || !sameBytes(listing.epoch, before[rows.size * 3]!))) return { result: false }
             if (repair && !sameBytes(repair, before.at(-1)!)) throw Error('Comparison changed')
             const writes: Write[] = []
             const refs = new Set<string>()
@@ -459,10 +496,11 @@ export class LocalLog {
             if (!writes.length) return { result: false }
             const needed = objects && new Map([...objects].filter(([id]) => refs.has(id)))
             const require = this.writeObjects(writes, refs, needed)
-            writes.push([this.epoch, random()])
+            writes.push([this.epoch, epoch])
             return { result: true, writes, require }
         }, { evict })
-        if (changed && !repair) notifyBrowser(this.store, 'content')
+        if (changed && !repair && !listing) notifyBrowser(this.store, 'content')
+        return changed ? epoch : undefined
     }
 
     private manifests(bytes: Uint8Array | null) {

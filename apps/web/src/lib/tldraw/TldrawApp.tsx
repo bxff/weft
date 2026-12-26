@@ -106,18 +106,19 @@ import {
 
 const controllers = new WeakMap<Editor, StudioController>()
 
-// Weft has one paper theme. Ignore dark preferences saved by older SDK versions
-// and keep light authoritative if another tab broadcasts a preference update.
-if (typeof localStorage !== 'undefined') {
-    const preferences = getUserPreferences()
-    if (preferences.colorScheme !== 'light') setUserPreferences({ ...preferences, colorScheme: 'light' })
-}
+// Keep paper light across tabs without changing the stored SDK theme.
 const lightUser = createTLCurrentUser({
     userPreferences: computed('weftLightPreferences', () => ({
         ...getUserPreferences(),
         colorScheme: 'light' as const,
     })),
-    setUserPreferences: preferences => setUserPreferences({ ...preferences, colorScheme: 'light' }),
+    setUserPreferences: preferences => {
+        const { colorScheme } = getUserPreferences()
+        if (colorScheme === undefined) {
+            const { colorScheme: _theme, ...rest } = preferences
+            setUserPreferences(rest)
+        } else setUserPreferences({ ...preferences, colorScheme })
+    },
 })
 
 // The SDK keeps this callback for the lifetime of the editor, across page switches.
@@ -416,10 +417,8 @@ function TabletWidthGuides({ geo }: { geo: PageGeometry }) {
         vp: editor.getViewportPageBounds(),
         zoom: editor.getZoomLevel(),
     }), [editor])
-    // visible-width guide only applies to centered Paper Pro pages (legacy
-    // uncentered pages span 0..1404).
-    if (!interacting || !geo.centered) return null
-    const half = PAPER_PRO_SCREEN_WIDTH * RM_SCALE / 2
+    if (!interacting) return null
+    const half = (geo.templateSize?.[0] ?? PAPER_PRO_SCREEN_WIDTH) * RM_SCALE / 2
     // The native guide is two screen pixels wide, with four on and eight off.
     const width = 2 / zoom
     const top = Math.max(geo.y, vp.y)

@@ -62,6 +62,36 @@ pub(super) fn concurrent<'a>(
     let Change::Opaque(Some(prior), file) = &row.data else {
         return Err(UNREADABLE);
     };
+    let Selection {
+        base,
+        observed,
+        history,
+    } = selection(log, name, &rows, seen, prior, budget)?;
+    let incoming = file.retained(log).ok_or(UNREADABLE)?;
+    // The observed selection can differ from the installed selection by
+    // several offline pens. Its own edits still require an exact proof.
+    ink::retained_replay(&observed, &observed, incoming, &[], budget).ok_or(UNREADABLE)?;
+    // Always assign author slots against the same enrollment, including
+    // intermediate joins reconstructed for a later observer.
+    ink::retained_replay(base, current, incoming, &history, budget).ok_or(UNREADABLE)
+}
+
+struct Selection<'a> {
+    base: &'a [u8],
+    observed: std::borrow::Cow<'a, [u8]>,
+    history: Vec<&'a [u8]>,
+}
+
+// A writer may have seen a join that never existed as a single file.
+// Replay just the observations that belong to its signed selection.
+fn selection<'a>(
+    log: &'a Log,
+    name: &str,
+    rows: &[(&'a Rank, &'a Located)],
+    seen: &[Have],
+    prior: &[u8; 32],
+    budget: &mut usize,
+) -> R<Selection<'a>> {
     // A migration establishes a complete signed starting point. A later
     // pen edit cannot bridge a reset, conversion or an unobserved import.
     let frozen = rows
@@ -120,11 +150,82 @@ pub(super) fn concurrent<'a>(
     if Sha256::digest(&observed)[..] != *prior {
         return Err(UNREADABLE);
     }
-    let incoming = file.retained(log).ok_or(UNREADABLE)?;
-    // The observed selection can differ from the installed selection by
-    // several offline pens. Its own edits still require an exact proof.
-    ink::retained_replay(&observed, &observed, incoming, &[], budget).ok_or(UNREADABLE)?;
-    // Always assign author slots against the same enrollment, including
-    // intermediate joins reconstructed for a later observer.
-    ink::retained_replay(base, current, incoming, &history, budget).ok_or(UNREADABLE)
+    Ok(Selection {
+        base,
+        observed,
+        history,
+    })
+}
+
+// Before conversion two retained copies use the ordinary retained join.
+// After conversion the active page also contains native-only witnesses.
+// Old clients sent the same stock return as a complete opaque file.
+pub(super) fn parallel_return(
+    log: &Log,
+    incoming: &Change,
+    current: Option<&File>,
+    converted: bool,
+) -> bool {
+    match incoming {
+        Change::Converted(prior, _) => converted || current.is_some_and(|f| f.digest() != *prior),
+        Change::Opaque(Some(prior), next) => {
+            converted
+                || current.is_some_and(|f| {
+                    f.digest() != *prior
+                        && f.retained(log).is_some_and(ink::retired_erasures)
+                        && next
+                            .retained(log)
+                            .is_some_and(|raw| !ink::retired_erasures(raw))
+                })
+        }
+        _ => false,
+    }
+}
+
+// A predecessor fingerprint alone cannot establish which edits the
+// signer received. Check the selection and the contents independently.
+pub(super) fn verified_return<'a>(
+    log: &'a Log,
+    name: &str,
+    removed: Option<&Rank>,
+    mut entries: impl Iterator<Item = (&'a Rank, &'a Located)>,
+    budget: &mut usize,
+) -> R<(&'a [u8], ink::NativeCheckpoint)> {
+    let (rank, row) = entries.next().ok_or(UNREADABLE)?;
+    let seen = observed(log, name, removed, rank, row)?;
+    let (prior, next, declared) = match &row.data {
+        Change::Converted(old, full) => (old, full.original(), Some(full)),
+        Change::Opaque(Some(old), file) => (old, file.retained(log), None),
+        _ => return Err(UNREADABLE),
+    };
+    let next = next.ok_or(UNREADABLE)?;
+    let mut rows = vec![];
+    let mut concurrent = false;
+    for (at, earlier) in entries {
+        if earlier.visible(Some(seen)) {
+            rows.push((at, earlier));
+        } else {
+            direct(at, earlier, log)?;
+            concurrent = true;
+        }
+    }
+    if !concurrent {
+        return Err(UNREADABLE);
+    }
+    rows.reverse();
+    let Selection { base, observed, .. } = selection(log, name, &rows, seen, prior, budget)?;
+    *budget = budget
+        .checked_sub(observed.len() + next.len())
+        .ok_or(UNREADABLE)?;
+    if declared.is_none() && !ink::retired_erasures(&observed) && ink::retired_erasures(base) {
+        // An older writer saw a proved stock return but missed a peer's
+        // intervening pen. Its own input is already in ordinary format.
+        let page = ink::continued_return(None, &observed, next).ok_or(UNREADABLE)?;
+        return Ok((base, page));
+    }
+    let checked = ink::retired_edit(&observed, next).ok_or(UNREADABLE)?;
+    if declared.is_some() && checked.conversion.as_ref() != declared {
+        return Err(UNREADABLE);
+    }
+    Ok((base, checked.next))
 }

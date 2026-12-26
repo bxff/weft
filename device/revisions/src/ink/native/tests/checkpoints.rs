@@ -793,6 +793,43 @@ fn non_owning_references_follow_placements_across_repeated_drags() {
     }
 }
 
+fn shifted_photo(author: u8, clock: u64, copy: bool, x: f32) -> Vec<u8> {
+    let mut bytes = drag(&photo(), [author; 16], clock, copy);
+    bytes[HEADER.len() + 5..HEADER.len() + 7].copy_from_slice(&[1, 1]);
+    let idx = bytes
+        .windows(6)
+        .rposition(|v| v == [0x3c, 65, 0, 0, 0, 16])
+        .unwrap()
+        + 6;
+    for pos in [idx, idx + 16, idx + 32, idx + 48] {
+        let old = f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        bytes[pos..pos + 4].copy_from_slice(&(old + x).to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn hidden_photo_payload_survives_checkpoint() {
+    let low = shifted_photo(4, 18, false, 40.);
+    let rival = shifted_photo(4, 18, false, 65.);
+    let high = shifted_photo(3, 19, false, 92.);
+    let originals = [initial(&low), initial(&high), initial(&rival)];
+    assert!(native_apply(None, &originals).is_none());
+    let pair = round_trip(&native_apply(None, &originals[..2]).unwrap());
+    assert!(native_apply(Some(&pair), &originals[2..]).is_none());
+    assert!(native_merge(&pair, &checkpoint(&rival)).is_none());
+    assert_eq!(native_merge(&pair, &checkpoint(&low)).unwrap(), pair);
+    let deleted = initial(&erase_photo(&low));
+    let reduced = native_apply(Some(&pair), &[initial(&rival), deleted.clone()]).unwrap();
+    let mut full = originals.to_vec();
+    full.push(deleted);
+    assert_eq!(reduced, native_apply(None, &full).unwrap());
+    assert_eq!(
+        visible_photos(reduced.page()),
+        BTreeSet::from([([3; 16], 19)])
+    );
+}
+
 // Synthetic controls replayed through the 3.29 reader, integration and
 // saver, then reopened and retried through the same native routines. The
 // first digest pins every input page. The second covers the saved author,
@@ -800,20 +837,6 @@ fn non_owning_references_follow_placements_across_repeated_drags() {
 #[test]
 fn native_photo_save_reopen_and_retry_controls() {
     use sha2::{Digest, Sha256};
-    fn source(author: u8, clock: u64, copy: bool, x: f32) -> Vec<u8> {
-        let mut bytes = drag(&photo(), [author; 16], clock, copy);
-        bytes[HEADER.len() + 5..HEADER.len() + 7].copy_from_slice(&[1, 1]);
-        let idx = bytes
-            .windows(6)
-            .rposition(|v| v == [0x3c, 65, 0, 0, 0, 16])
-            .unwrap()
-            + 6;
-        for pos in [idx, idx + 16, idx + 32, idx + 48] {
-            let old = f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
-            bytes[pos..pos + 4].copy_from_slice(&(old + x).to_le_bytes());
-        }
-        bytes
-    }
     fn records(bytes: &[u8]) -> Vec<[u8; 6]> {
         let names = authors(bytes).unwrap();
         let mut data = &bytes[HEADER.len()..];
@@ -853,8 +876,8 @@ fn native_photo_save_reopen_and_retry_controls() {
             for cb in [16, 17, 19] {
                 for (copy_a, copy_b) in [(false, false), (false, true), (true, false), (true, true)]
                 {
-                    let left = source(a, ca, copy_a, 200.);
-                    let right = source(b, cb, copy_b, 600.);
+                    let left = shifted_photo(a, ca, copy_a, 200.);
+                    let right = shifted_photo(b, cb, copy_b, 600.);
                     let expected = native_apply(None, &[initial(&left), initial(&right)]).unwrap();
                     for (first, second) in [(&left, &right), (&right, &left)] {
                         inputs.update(first);
@@ -1865,3 +1888,50 @@ mod retained;
 mod scene_info;
 
 mod unattached;
+
+#[test]
+fn a_retired_photo_keeps_its_identity_as_an_original_or_a_move() {
+    for copy in [true, false] {
+        let first = shifted_photo(4, 18, copy, 40.);
+        let other = shifted_photo(4, 18, !copy, 40.);
+        let mut page = read(&first);
+        let names = authors(&first).unwrap();
+        let item = page
+            .items
+            .values_mut()
+            .find(|v| v.links.id.1 == 18)
+            .unwrap();
+        *item = item.erase(item.header);
+        let deleted = page.write(&names, &names, 0).unwrap();
+        let high = shifted_photo(3, 19, false, 92.);
+        histories::retired(&photo(), [&first, &high, &deleted, &other]).unwrap();
+        let reports = [initial(&first), initial(&deleted), initial(&other)];
+        assert!(native_apply(None, &reports).is_none());
+        let resumed = round_trip(&native_apply(None, &reports[..2]).unwrap());
+        assert!(!resumed.needs_move_replay());
+        assert!(native_apply(Some(&resumed), &reports[2..]).is_none());
+        let unknown = checkpoint(&deleted);
+        assert!(native_apply(Some(&unknown), &reports[2..]).is_some());
+        let mut encoded = serde_json::to_value(&resumed).unwrap();
+        let mut bare = serde_json::to_value(&unknown).unwrap();
+        bare["rules"] = "Original".into();
+        let legacy: NativeCheckpoint = serde_json::from_value(bare).unwrap();
+        assert!(legacy.needs_move_replay());
+        assert!(native_apply(Some(&legacy), &reports[2..]).is_none());
+        if copy {
+            let local = &encoded["rules"]["Moves"][0]["plain"][0];
+            let mut split = encoded.clone();
+            let id = authors(resumed.page()).unwrap()[&(local[0].as_u64().unwrap() as Slot)];
+            split["view"]["evidence"]["implicit"] = serde_json::json!([[id, local[1]]]);
+            let invalid = serde_json::from_value(split).unwrap();
+            assert!(native_apply(Some(&invalid), &[]).is_none());
+            let keys = encoded["rules"]["Moves"][0]["plain"]
+                .as_array_mut()
+                .unwrap();
+            assert!(!keys.is_empty());
+            keys.push(keys[0].clone());
+            let invalid = serde_json::from_value(encoded).unwrap();
+            assert!(native_apply(Some(&invalid), &[]).is_none());
+        }
+    }
+}

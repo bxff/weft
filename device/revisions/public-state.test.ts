@@ -207,3 +207,54 @@ test('no catalogue writes, unrelated assets, page escapes, forged bindings or ex
         await expect(validateIncoming(frozen(result), frozen(shared))).rejects.toMatchObject({ sharing: 'shape' })
     }
 })
+
+test('a page-only preview never reads the other sheet or its private attachments', async () => {
+    const values = source()
+    const extra = crypto.randomUUID()
+    const attachment = extra + '/' + crypto.randomUUID() + '.png'
+    const pages = [{ id: extra, idx: {value:'aa'}, template:{value:secret} },
+        { id: page, idx: {value:'ab'}, template:{value:'Blank'} }]
+    values.set('content', encode({ ...content, cPages: { pages } }))
+    values.set(extra + '/ink', encode(secret))
+    values.set(extra + '/overlay', encode(secret))
+    values.set(attachment, png)
+    const reads: string[] = []
+    const focus = { id: page, number: 2, total: 2, only: true }
+    const output = await publicState(frozen(values, reads), undefined, async () => {
+        throw Error('Read an unrelated template')
+    }, true, focus)
+    expect(document_pages(output.get('content')!)).toEqual([page])
+    expect([...output.keys()].sort()).toEqual([ink, 'content'].sort())
+    expect(reads.some(key => key.includes(extra))).toBeFalse()
+    expect(text(output.get('content')!)).not.toContain(extra)
+    await expect(publicState(frozen(values), undefined, undefined, false, focus)).rejects.toThrow()
+    for (const invalid of [{...focus, id:previous}, {...focus, number:1}, {...focus, number:0}, {...focus, total:3}])
+        await expect(publicState(frozen(values), undefined, undefined, true, invalid)).rejects.toThrow()
+})
+
+test('a blank inserted sheet can be published without reading or attaching the original PDF', async () => {
+    const other = crypto.randomUUID()
+    const values = new Map([
+        ['content', encode({ ...content, fileType:'pdf', originalPageCount:1, cPages: { pages:[
+            {id:other, idx:{value:'aa'}, redir:{value:0}}, {id:page, idx:{value:'ab'}, redir:{value:-1}},
+        ] } })],
+        ['pdf', encode(secret)],
+    ])
+    const reads: string[] = []
+    const output = await publicState(frozen(values, reads), undefined, undefined, true, { id: page, number: 2, total: 2, only: true })
+    expect(document_pages(output.get('content')!)).toEqual([page])
+    expect(JSON.parse(text(output.get('content')!)).fileType).toBe('notebook')
+    expect([...output.keys()].sort()).toEqual([ink,'content'].sort())
+    expect(reads.includes('pdf')).toBeFalse()
+    expect(guest_assets(output.get(ink)!)).toHaveLength(0)
+})
+
+test('an EPUB archive behind a PDF catalogue blocks publication before fetching paper', async () => {
+    const reads: string[] = []
+    const data = source().set('content', encode({
+        ...content, fileType: 'pdf', originalPageCount: 1,
+        cPages: { pages: [{ id: page, idx: { value: 'ab' }, redir: { value: 0 } }] },
+    })).set('pdf', encode('paper')).set('epub', encode('orphaned archive'))
+    await expect(publicState(frozen(data, reads))).rejects.toMatchObject({ sharing: 'source' })
+    expect(reads).toEqual(['content'])
+})

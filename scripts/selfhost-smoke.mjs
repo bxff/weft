@@ -104,8 +104,7 @@ try {
         await file.delete()
         return bytes
     }
-    const recovery = button('Use a recovery code')
-    await recovery.click()
+    await recoveryForm(page)
     const code = await page.getByTestId('recovery-code').innerText()
     await page.getByLabel('I’ve saved my recovery code').check()
     await button('Create library').click()

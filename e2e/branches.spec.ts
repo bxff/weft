@@ -1,6 +1,7 @@
 import { expect, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { colorPagesPdf } from './pdf-fixture'
+import { ebook } from '../fixtures/epub'
 import { tabletFixture } from './v3'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
@@ -106,8 +107,10 @@ async function openPublic(page: Page, url: string, access: 'Can edit' | 'View on
     const [token, key] = url.split('.').slice(-2)
     expect(!!token && !!key && token !== key).toBe(true)
     const leak: string[] = []
+    let accessChecks = 0
     page.on('request', req => {
         if (!req.url().includes('/api/')) return
+        if (req.url().endsWith('/api/shares/access')) accessChecks++
         const headers = req.headers()
         if (req.url().includes(token!) || req.url().includes(key!) ||
             JSON.stringify(headers).includes(key!) || req.postDataBuffer()?.includes(key!) || headers.cookie)
@@ -126,6 +129,7 @@ async function openPublic(page: Page, url: string, access: 'Can edit' | 'View on
     const stored = await page.evaluate(() => JSON.stringify([location.href, history.state, localStorage, sessionStorage]))
     expect(stored.includes(key!) || stored.includes(token!)).toBe(false)
     expect(leak).toEqual([])
+    expect(accessChecks).toBe(1)
     return leak
 }
 
@@ -380,10 +384,12 @@ test('two independent editors reconnect from the same public page without replac
     }
 })
 
-test('a guest PDF annotation invalidates an open review and survives a fresh merge on the correct background', async ({ page, browser }) => {
-    const pdf = colorPagesPdf(['1 0 0', '0 0 1'])
+for (const type of ['PDF', 'EPUB']) test('a guest ' + type + ' annotation invalidates an open review and merges on the correct background', async ({ page, browser }) => {
+    const file = type === 'PDF'
+        ? { name: 'Private plans.pdf', mimeType: 'application/pdf', buffer: colorPagesPdf(['1 0 0', '0 0 1']) }
+        : { name: 'Private plans.epub', mimeType: 'application/epub+zip', buffer: ebook() }
     await createLibrary(page)
-    await page.getByLabel('Import files').setInputFiles({ name: 'Private plans.pdf', mimeType: 'application/pdf', buffer: pdf })
+    await page.getByLabel('Import files').setInputFiles(file)
     await openNotebook(page, 'Private plans')
     await expect(page.getByTestId('pdf-underlay')).toBeVisible()
     await createBranch(page)
@@ -431,8 +437,8 @@ test('a guest PDF annotation invalidates an open review and survives a fresh mer
         await click(page, 'Close')
         await click(page, 'Actions for Private plans')
         const saved = page.waitForEvent('download')
-        await page.getByRole('menuitem', { name: 'Download original PDF' }).click()
-        expect(await readFile(await (await saved).path())).toEqual(pdf)
+        await page.getByRole('menuitem', { name: 'Download original ' + type }).click()
+        expect(await readFile(await (await saved).path())).toEqual(file.buffer)
         expect(leaks).toEqual([])
     } finally { await guest.close() }
 })
@@ -693,26 +699,242 @@ test('different paper requires explicit review of incoming annotations against t
     await expect(paper).toHaveAttribute('src', replacement!)
 })
 
-test('shared notebooks stay on the light theme even with a stored dark preference', async ({ page, browser }) => {
-    await createLibrary(page)
+test('Show link notices a revoke in a different browser during the grant lookup', async ({ page, browser, baseURL }) => {
+    const code = await createLibrary(page)
     await createItem(page, notebook)
     await openNotebook(page, notebook)
     await click(page, 'Share')
     await click(page, 'Create view link')
-    const view = await page.getByLabel('View link', { exact: true }).inputValue()
+    await expect(dialog(page).getByLabel('View link', { exact: true })).toBeVisible()
     await click(page, 'Close branches')
-    const guest = await browser.newPage({ colorScheme: 'dark' })
+    await click(page, 'Share')
+    const other = await browser.newPage({ baseURL: baseURL! })
+    let release!: () => void
+    let fetched!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    const started = new Promise<void>(resolve => { fetched = resolve })
     try {
-        await guest.addInitScript(() => {
-            localStorage.setItem('TLDRAW_USER_DATA_v3', JSON.stringify({
-                version: 14,
-                user: { id: 'legacy-dark', colorScheme: 'dark' },
-            }))
+        await login(other)
+        await unlock(other, code)
+        await openNotebook(other, notebook)
+        await click(other, 'Share')
+        await expect(button(other, 'Revoke view link')).toBeEnabled()
+        await page.route('**/api/shares', async route => {
+            if (route.request().method() !== 'POST' || !route.request().postDataJSON()?.list) return route.continue()
+            const before = await route.fetch()
+            fetched()
+            await held
+            await route.fulfill({ response: before })
         })
+        await click(page, 'Show view link')
+        await started
+        await click(other, 'Revoke view link')
+        await click(other, 'Confirm revoke')
+        await expect(button(other, 'Create view link')).toBeEnabled()
+        release()
+        await expect(dialog(page)).toContainText('The notebook, branch or link changed')
+        await expect(dialog(page).getByLabel('View link', { exact: true })).toHaveCount(0)
+        await expect(button(page, 'Create view link')).toBeEnabled()
+    } finally {
+        release()
+        await other.close()
+    }
+})
+
+test('one-page previews share just the current sheet while whole-book links start there', async ({ page, browser }) => {
+    await createLibrary(page)
+    await createItem(page, notebook)
+    await openNotebook(page, notebook)
+    await addText(page, 'Unshared plans')
+    await click(page, 'Page 1')
+    await click(page, 'Create new page')
+    await expect(button(page, 'Page 2')).toBeVisible()
+    await placeLabel(page, 'Send this')
+    await click(page, 'Share')
+    const modal = dialog(page)
+    await modal.getByRole('radio', { name: 'This page only' }).check()
+    await click(page, 'Create view link')
+    const only = await modal.getByLabel('View link', { exact: true }).inputValue()
+    await expect(modal).toContainText('Page 2 only')
+    await click(page, 'Close branches')
+    await click(page, 'Share')
+    await expect(modal).toContainText('Page 2 only')
+    await click(page, 'Show view link')
+    expect(await modal.getByLabel('View link', { exact: true }).inputValue() === only).toBe(true)
+    const preview = await browser.newPage({ viewport: { width: 360, height: 740 } })
+    try {
+        await openPublic(preview, only, 'View only')
+        await expect(textShape(preview, 'Send this')).toHaveCount(1)
+        await expect(textShape(preview, 'Unshared plans')).toHaveCount(0)
+        await expect(button(preview, 'Previous page')).toHaveCount(0)
+        await expect(button(preview, 'Next page')).toHaveCount(0)
+    } finally { await preview.close() }
+    await page.bringToFront()
+    await click(page, 'Revoke view link')
+    await click(page, 'Confirm revoke')
+    await modal.getByRole('radio', { name: 'All pages' }).check()
+    await click(page, 'Create view link')
+    const all = await modal.getByLabel('View link', { exact: true }).inputValue()
+    await click(page, 'Create edit link')
+    const edit = await modal.getByLabel('Edit link', { exact: true }).inputValue()
+    for (const [url, permission] of [[all, 'View only'], [edit, 'Can edit']] as const) {
+        const guest = await browser.newPage()
+        try {
+            await openPublic(guest, url, permission)
+            await expect(button(guest, 'Page 2')).toBeVisible()
+            await expect(textShape(guest, 'Send this')).toHaveCount(1)
+            await click(guest, 'Previous page')
+            await expect(textShape(guest, 'Unshared plans')).toHaveCount(1)
+        } finally { await guest.close() }
+    }
+})
+
+test('a single PDF sheet from a draft has only the selected paper and ink', async ({ page, browser }) => {
+    await createLibrary(page)
+    const pdf = Buffer.concat([colorPagesPdf(['1 0 0', '0 0 1']), Buffer.from('\n%Private appendix')])
+    await page.getByLabel('Import files').setInputFiles({ name: 'Private plans.pdf', mimeType: 'application/pdf', buffer: pdf })
+    await openNotebook(page, 'Private plans')
+    await createBranch(page)
+    await click(page, 'Next page')
+    await expect(button(page, 'Page 2')).toBeVisible()
+    await expect(page.getByTestId('pdf-underlay')).toBeVisible()
+    await placeLabel(page, 'Blue paper')
+    await page.setViewportSize({ width: 375, height: 745 })
+    await click(page, 'Share')
+    await dialog(page).getByRole('radio', { name: 'This page only' }).check()
+    await click(page, 'Create view link')
+    const link = await dialog(page).getByLabel('View link', { exact: true }).inputValue()
+    expect(await dialog(page).evaluate(dialog => dialog.scrollWidth <= dialog.clientWidth)).toBe(true)
+    const preview = await browser.newPage()
+    try {
+        // Check the decrypted PDF transferred to PDF.js. A one-item page
+        // selector could still conceal a second sheet in the received file.
+        await preview.addInitScript(() => {
+            const state = { sheets: [] as number[], original: false }
+            Object.defineProperty(window, 'receivedPaper', { value: state })
+            Worker.prototype.postMessage = new Proxy(Worker.prototype.postMessage, {
+                apply(send, worker, args) {
+                    for (const v of Array.isArray(args[1]) ? args[1] : []) {
+                        if (!(v instanceof ArrayBuffer) || v.byteLength < 5 ||
+                            new DataView(v).getUint32(0) !== 0x25504446) continue
+                        const pdf = new TextDecoder().decode(v)
+                        state.sheets.push(pdf.match(/\/Type\s*\/Page\b/g)?.length ?? 0)
+                        state.original ||= pdf.includes('Private appendix') || pdf.includes('1 0 0 rg')
+                    }
+                    return Reflect.apply(send, worker, args)
+                },
+            })
+        })
+        await openPublic(preview, link, 'View only')
+        await expect(button(preview, 'Next page')).toHaveCount(0)
+        await expect(textShape(preview, 'Blue paper')).toHaveCount(1)
+        const paper = preview.getByTestId('pdf-underlay')
+        await expect(paper).toBeVisible()
+        const [red, , blue] = await paper.evaluate(async (element: HTMLImageElement) => {
+            await element.decode()
+            const ctx = document.createElement('canvas').getContext('2d')!
+            ctx.drawImage(element, element.naturalWidth / 2, element.naturalHeight / 2, 1, 1, 0, 0, 1, 1)
+            return [...ctx.getImageData(0, 0, 1, 1).data]
+        })
+        expect(red).toBeLessThan(20)
+        expect(blue).toBeGreaterThan(230)
+        const received = await preview.evaluate(() =>
+            (window as Window & { receivedPaper?: { original: boolean; sheets: number[] } }).receivedPaper)
+        expect(received?.original).toBe(false)
+        expect(received?.sheets.length).toBeGreaterThan(0)
+        expect(received?.sheets.every(count => count === 1)).toBe(true)
+    } finally { await preview.close() }
+})
+
+test('preview sharing uses the past page order after deleting the first page on Main', async ({ page, browser }) => {
+    await createLibrary(page)
+    await createItem(page, notebook)
+    await openNotebook(page, notebook)
+    await placeLabel(page, 'Unshared plans')
+    await renamePage(page, 'Page 1', 'Private')
+    await click(page, 'Private')
+    await click(page, 'Create new page')
+    await renamePage(page, 'Page 2', 'Notes')
+    await placeLabel(page, 'Keep this page')
+    await click(page, 'Sync')
+    await expect(button(page, 'Sync')).toBeEnabled()
+    await click(page, 'Previous page')
+    await click(page, 'Private')
+    page.once('dialog', prompt => prompt.accept())
+    await click(page, 'Remove page…')
+    await expect(button(page, 'Notes')).toBeVisible()
+    await click(page, 'Sync')
+    await expect(button(page, 'Sync')).toBeEnabled()
+    await click(page, 'History')
+    await page.getByLabel('Page version', { exact: true }).selectOption({ label: 'Version 1' })
+    await expect(button(page, 'Restore')).toBeVisible()
+    await click(page, 'Share')
+    await dialog(page).getByRole('radio', { name: 'This page only' }).check()
+    await expect(dialog(page)).toContainText('Page 2 only')
+    await click(page, 'Create view link')
+    const url = await dialog(page).getByLabel('View link', { exact: true }).inputValue()
+    const guest = await browser.newPage()
+    try {
+        await openPublic(guest, url, 'View only')
+        await expect(textShape(guest, 'Unshared plans')).toHaveCount(0)
+        await expect(button(guest, 'Previous page')).toHaveCount(0)
+        await expect(button(guest, 'Next page')).toHaveCount(0)
+    } finally { await guest.close() }
+})
+
+test('shared notebooks stay on the light theme even with a stored dark preference', async ({ page, browser }) => {
+    function darkPreferences() {
+        localStorage.setItem('TLDRAW_USER_DATA_v3', JSON.stringify({
+            version: 14,
+            user: { id: 'legacy-dark', colorScheme: 'dark', showTooltips: true },
+        }))
+    }
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await page.addInitScript(darkPreferences)
+    await createLibrary(page)
+    await createItem(page, notebook)
+    await openNotebook(page, notebook)
+    await expect(page.locator('.tl-container').first()).toHaveClass(/tl-theme__light/)
+    await click(page, 'Share')
+    await click(page, 'Create view link')
+    const view = await page.getByLabel('View link', { exact: true }).inputValue()
+    await click(page, 'Create edit link')
+    const edit = await page.getByLabel('Edit link', { exact: true }).inputValue()
+    await click(page, 'Close branches')
+    const context = await browser.newContext({ colorScheme: 'dark' })
+    const guest = await context.newPage()
+    try {
+        await guest.addInitScript(darkPreferences)
         await openPublic(guest, view, 'View only')
         await expect(guest.locator('html')).toHaveCSS('color-scheme', 'light')
-        await expect(guest.locator('.tl-container')).not.toHaveClass(/tl-theme__dark/)
+        await expect(guest.locator('.tl-container').first()).toHaveClass(/tl-theme__light/)
         await expect(guest.locator('body')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
-        expect(await guest.evaluate(() => JSON.parse(localStorage.getItem('TLDRAW_USER_DATA_v3') || '{}').user?.colorScheme)).toBe('light')
-    } finally { await guest.close() }
+        const saved = () => guest.evaluate(() => JSON.parse(localStorage.getItem('TLDRAW_USER_DATA_v3') || '{}').user)
+        expect(await saved()).toMatchObject({ id: 'legacy-dark', colorScheme: 'dark' })
+
+        // Check the other editor's actual menu. Shared localStorage alone
+        // would also pass if that editor never received the broadcast.
+        async function tooltips(tab: Page) {
+            await tab.getByTestId('main-menu.button').click()
+            await tab.getByTestId('main-menu-sub.preferences-button').hover()
+            const menu = tab.getByTestId('main-menu-sub.preferences-content')
+            await expect(menu).toBeVisible()
+            await expect(menu.getByText('Theme', { exact: true })).toHaveCount(0)
+            return menu.getByRole('menuitemcheckbox', { name: /tooltips/i })
+        }
+        const editor = await context.newPage()
+        const second = await context.newPage()
+        try {
+            await openPublic(editor, edit, 'Can edit')
+            await openPublic(second, edit, 'Can edit')
+            const first = await tooltips(editor)
+            await expect(first).toBeChecked()
+            await (await tooltips(second)).click()
+            await expect(first).toHaveAttribute('aria-checked', 'false')
+            await expect.poll(saved).toMatchObject({ id: 'legacy-dark', colorScheme: 'dark', showTooltips: false })
+            await expect(editor.locator('.tl-container').first()).toHaveClass(/tl-theme__light/)
+            await expect(second.locator('.tl-container').first()).toHaveClass(/tl-theme__light/)
+            await expect(guest.locator('.tl-container').first()).toHaveClass(/tl-theme__light/)
+        } finally { await second.close(); await editor.close() }
+    } finally { await context.close() }
 })

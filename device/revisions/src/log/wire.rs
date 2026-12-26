@@ -137,6 +137,18 @@ pub(super) struct Chunks {
     pub digest: [u8; 32],
     pub ids: Vec<String>,
 }
+#[derive(Default)]
+pub(super) struct Cursor {
+    position: usize,
+    hash: Sha256,
+    loaded: Option<Vec<u8>>,
+}
+pub(super) enum Step {
+    Loaded,
+    Plaintext(Vec<u8>),
+    Complete,
+}
+
 impl Chunks {
     pub fn store(vault: &Vault, kind: &str, bytes: &[u8], objects: &mut Objects) -> R<Self> {
         let mut ids = Vec::new();
@@ -161,16 +173,29 @@ impl Chunks {
         Ok(self.len as usize)
     }
 
-    pub(super) fn visit(
+    pub(super) fn checked_as_paper(&self, paper: Option<&Option<(Self, Vec<u8>)>>) -> bool {
+        paper
+            .and_then(Option::as_ref)
+            .is_some_and(|(ready, _)| ready == self)
+    }
+
+    // The same object authentication and complete-file digest for both
+    // synchronous consumers and the browser's cooperative paper replay.
+    pub(super) fn next(
         &self,
+        cursor: &mut Cursor,
         vault: &Vault,
         kind: &str,
         mut fetch: impl FnMut(&str) -> R<Vec<u8>>,
-        mut emit: impl FnMut(&[u8]) -> R<()>,
-    ) -> R<()> {
-        let mut left = self.size()?;
-        let mut hash = Sha256::new();
-        for id in &self.ids {
+    ) -> R<Step> {
+        let total = self.size()?;
+        let Some(id) = self.ids.get(cursor.position) else {
+            if self.digest != <[u8; 32]>::from(cursor.hash.clone().finalize()) {
+                return Err(INVALID);
+            }
+            return Ok(Step::Complete);
+        };
+        let Some(bytes) = cursor.loaded.take() else {
             if !identifier(id, 64) {
                 return Err(INVALID);
             }
@@ -178,18 +203,33 @@ impl Chunks {
             if bytes.len() > 4 << 20 || Vault::id(&bytes) != *id {
                 return Err(INVALID);
             }
-            let chunk = vault.decrypt(Kind::Data, &bytes, kind)?;
-            if chunk.len() != left.min(PIECE) {
-                return Err(INVALID);
-            }
-            left -= chunk.len();
-            hash.update(&chunk);
-            emit(&chunk)?;
-        }
-        if self.digest != <[u8; 32]>::from(hash.finalize()) {
+            cursor.loaded = Some(bytes);
+            return Ok(Step::Loaded);
+        };
+        let chunk = vault.decrypt(Kind::Data, &bytes, kind)?;
+        if chunk.len() != (total - cursor.position * PIECE).min(PIECE) {
             return Err(INVALID);
         }
-        Ok(())
+        cursor.position += 1;
+        cursor.hash.update(&chunk);
+        Ok(Step::Plaintext(chunk))
+    }
+
+    pub(super) fn visit(
+        &self,
+        vault: &Vault,
+        kind: &str,
+        mut fetch: impl FnMut(&str) -> R<Vec<u8>>,
+        mut emit: impl FnMut(&[u8]) -> R<()>,
+    ) -> R<()> {
+        let mut cursor = Cursor::default();
+        loop {
+            match self.next(&mut cursor, vault, kind, &mut fetch)? {
+                Step::Loaded => (),
+                Step::Plaintext(chunk) => emit(&chunk)?,
+                Step::Complete => return Ok(()),
+            }
+        }
     }
 
     pub fn verify(

@@ -2,6 +2,10 @@ import { beforeAll, expect, spyOn, test } from 'bun:test'
 import { startCloud } from '../../apps/cloud/src/server'
 import { testDatabase } from '../../apps/cloud/test/postgres'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
+import { new_catalogue } from '../target/revisions/weft_revisions.js'
+import { RmDocument } from '../../packages/rm-format/src/index'
+import { selectedPage } from './covers'
+import { type BookSource } from './import-book'
 import { EditSet, init, Library, MemoryStorage, type Notebook } from './client'
 
 beforeAll(async () => {
@@ -126,6 +130,34 @@ test('a duplicate keeps current live pages and editable shapes, with private rea
     await peer.setSync(id, false)
     await expect(link!.open()).rejects.toMatchObject({ status: 423 })
     expect(await reopened.text(tip, first)).toBe('Copy only')
+})
+
+test('a checkpoint keeps local moves small without turning an offline paper read into a download', async () => {
+    await using f = await fixture()
+    const file = new Blob(['%PDF-1.7', new Uint8Array(2 << 20)])
+    const id = await f.lib.importPdf('Archive', '', uuid(), file, 1)
+    const source = await f.open(id)
+    expect(source.main.log.reduced()).toBe(true)
+    expect(await source.main.prune()).toBe(true)
+    source.close()
+    const requests: string[] = []
+    const original = globalThis.fetch
+    const track = spyOn(globalThis, 'fetch').mockImplementation((async (request, options) => {
+        if (String(request).includes('/objects/') && options?.method !== 'PUT') requests.push(String(request))
+        return original(request, options)
+    }) as typeof fetch)
+    try {
+        const { book, tip } = await f.lib.open(id, 'local')
+        try {
+            expect(decode(await book.read(tip, 'metadata')).visibleName).toBe('Archive')
+            await expect(book.read(tip, 'pdf')).rejects.toThrow('Reconnect to open this document')
+            await expect(f.lib.open(id, { pdf: 'local' })).rejects.toThrow('Reconnect to open this document')
+            expect(requests).toHaveLength(0)
+            await book.main.pull()
+            expect(await book.read(tip, 'pdf')).toEqual(new Uint8Array(await file.arrayBuffer()))
+            expect(requests.length).toBeGreaterThan(0)
+        } finally { book.close() }
+    } finally { track.mockRestore() }
 })
 
 test('a PDF copy preserves sparse and redirected sheets, zoom, tags, original bytes and annotations', async () => {
@@ -385,4 +417,96 @@ test('a concurrent tablet edit between checking and committing cannot receive a 
     expect(await fresh.text(fresh.editorTip(), sheet)).toBe('Tablet wins')
     expect(await fresh.read(fresh.editorTip(), 'origin/point')).toBeUndefined()
     expect(await fresh.read(fresh.editorTip(), sheet + '/overlay')).toBeUndefined()
+})
+
+test('archive copies remap page tags and the automatic cover without carrying a retired sheet', async () => {
+    await using f = await fixture()
+    const old = uuid(), target = uuid(), one = uuid(), two = uuid(), retired = uuid()
+    const [metadata, content] = decode(new_catalogue(encode({
+        name: 'Old', parent: '', createdTime: Date.now(),
+        pages: [{ id: one, template: 'Lines' }, { id: two, template: 'Blank' }],
+    })))
+    delete content.coverPageNumber
+    content.cPages.lastOpened.value = two
+    content.fontName = 'Book serif'
+    content.pageTags = [{ pageId: two, name: 'Work' }, { pageId: retired, name: 'Draft' }]
+    const ink = RmDocument.empty(uuid()).serialize()
+    const members = new Map([
+        [old + '.metadata', encode(metadata)],
+        [old + '.content', encode(content)],
+        [old + '.pagedata', new TextEncoder().encode('Lines\nGrid\nBlank\n')],
+        [old + '/' + one + '.rm', ink],
+        [old + '/' + two + '.rm', ink],
+    ])
+    const source: BookSource = {
+        type: 'rmdoc', imageSize: async () => { throw Error('Unexpected image') },
+        archive: {
+            names: new Set(members.keys()), read: async key => members.get(key)!,
+            pdfSheets: async () => { throw Error('Unexpected PDF') },
+        },
+    }
+    const input = () => new Blob([...members.values()].map(value => value.slice()))
+    await f.lib.importBook('New', '', target, input(), source)
+    const next = await f.peer()
+    expect(await next.importBook('New', '', target, input(), source)).toBe(target)
+    const book = await f.open(target, next)
+    const tip = book.editorTip()
+    const pages = await book.pages(tip)
+    expect(pages).toHaveLength(2)
+    expect([one, two, retired].some(id => pages.includes(id))).toBe(false)
+    const copy = decode(await book.read(tip, 'content'))
+    expect(copy.pageTags).toEqual([{ pageId: pages[1], name: 'Work' }])
+    expect(selectedPage(pages, copy, {})).toBe(pages[1])
+    const duplicate = await f.open(await f.copy(target))
+    const fresh = duplicate.editorTip()
+    const sheets = await duplicate.pages(fresh)
+    const layout = decode(await duplicate.read(fresh, 'content'))
+    expect(layout.fontName).toBe('Book serif')
+    expect(selectedPage(sheets, layout, {})).toBe(sheets[1])
+    expect(decode(await duplicate.read(fresh, 'metadata')).lastOpenedPage).toBe(1)
+    expect(new TextDecoder().decode(await book.read(tip, 'pagedata'))).toBe('Lines\nBlank\n')
+    content.coverPageNumber = 0
+    members.set(old + '.content', encode(content))
+    await expect(next.importBook('New', '', target, input(), source)).rejects.toThrow('Document ID already in use')
+    expect(await book.pages(tip)).toEqual(pages)
+})
+
+test('a duplicated book keeps the source EPUB, printed PDF and editable overlay without a new layout', async () => {
+    await using f = await fixture()
+    const original = new Blob(['unmodified source'])
+    const pdf = new TextEncoder().encode('%PDF-1.7\nPaper')
+    const create = (file: Blob) => f.lib.importBook('Reader', '', uuid(), file, { type: 'epub', pdf, count: 2 })
+    const id = await create(original)
+    const book = await f.open(id)
+    const [, page] = await book.pages(book.editorTip()) as [string, string]
+    await book.saveOps(book.editorTip(), page, [label()])
+    expect(await book.syncEditor()).toEqual([])
+    const copy = await f.copy(id)
+    const peer = await f.peer()
+    expect(listing(peer, copy).kind).toBe('epub')
+    const reader = await f.open(copy, peer)
+    const tip = reader.editorTip()
+    const [blank, annotated] = await reader.pages(tip) as [string, string]
+    expect(annotated).not.toBe(page)
+    expect(decode(await reader.read(tip, 'content')).fileType).toBe('epub')
+    expect(await reader.read(tip, 'epub')).toEqual(new Uint8Array(await original.arrayBuffer()))
+    expect(await reader.read(tip, 'pdf')).toEqual(pdf)
+    expect(await reader.read(tip, blank + '/ink')).toBeUndefined()
+    const sheet = await reader.page(tip, annotated)
+    expect(sheet.source).toMatchObject({ docType: 'epub', fileIndex: 1 })
+    expect(sheet.overlay.shapes).toHaveLength(1)
+
+    const ink = (await book.read(book.editorTip(), page + '/ink'))!
+    async function paired(file: Blob) {
+        const target = await create(file)
+        const tablet = await f.open(target)
+        const [, leaf] = await tablet.pages(tablet.editorTip()) as [string, string]
+        await edit(tablet, [[leaf + '/ink', ink]])
+        return target
+    }
+    await expect(f.lib.recoverShapes(id, await paired(new Blob(['different book'])))).rejects.toMatchObject({ status: 422 })
+    const target = await paired(original)
+    const checked = await f.lib.recoverShapes(id, target)
+    expect(checked).toMatchObject({ shapes: 1, pages: 2 })
+    await f.lib.recoverShapes(id, target, checked)
 })

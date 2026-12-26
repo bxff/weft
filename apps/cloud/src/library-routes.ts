@@ -17,6 +17,21 @@ async function ensurePrivate(tx: SQL, user: string, stream: string) {
   }
 }
 
+// Inventory and the first history read leave 14 attachment requests in
+// one browser preview. Count distinct live objects, never staging or old
+// rollback pins. Stop at the 15th match in this owner and stream.
+function manyObjects(tx: SQL) {
+  return tx`EXISTS (SELECT 1 FROM pack_objects o WHERE o.user_id=s.user_id AND o.stream=s.stream
+      AND o.active_refs>0 OFFSET 14 LIMIT 1)`;
+}
+
+function previewVersion(req: Request) {
+  switch (req.headers.get("accept")) {
+    case "application/vnd.weft.covers+json": return 0;
+    case "application/vnd.weft.covers+json; version=4": return 4;
+  }
+}
+
 async function changes(req: Request, ctx: PackContext) {
   const have = await readJson(req, 128 << 10);
   if (!Array.isArray(have) || have.length > 512 || !have.length || have.some(row =>
@@ -29,7 +44,23 @@ async function changes(req: Request, ctx: PackContext) {
       AND (state!='returning' OR device IS DISTINCT FROM ${ctx.device ?? ""})`;
     const blocked = new Set(held.map(row => row.library));
     const tags = await inventoryTags(tx, ctx.user, streams);
-    return Response.json(streams.filter((stream,i) => !blocked.has(stream) && tags[i] !== have[i][1]));
+    const changed = streams.filter((stream,i) => !blocked.has(stream) && tags[i] !== have[i][1]);
+    const version = previewVersion(req);
+    if (!ctx.owner || version === undefined) return Response.json(changed);
+    // Only an owner with the current revision can offer a missing preview.
+    const same = new Map(streams.flatMap((stream, i) =>
+      !blocked.has(stream) && tags[i] === have[i][1] ? [[stream, tags[i]] as const] : []));
+    const needed: string[] = [], available: string[] = [];
+    if (same.size) {
+      const candidates = await tx<{stream: string; tip: string | null}[]>`SELECT s.stream,c.tip FROM pack_streams s
+        LEFT JOIN encrypted_covers c ON c.user_id=s.user_id AND c.library=s.stream
+          AND (${version === 0} OR c.renderer>=${version} AND c.renderer_id=c.id)
+        WHERE s.user_id=${ctx.user} AND NOT s.shared AND s.revision>0
+          AND (${version === 4} OR s.bytes>4194304 OR ${manyObjects(tx)})
+          AND s.stream IN (SELECT jsonb_array_elements_text(${[...same.keys()]}::jsonb))`;
+      for (const row of candidates) (row.tip === same.get(row.stream) ? available : needed).push(row.stream);
+    }
+    return Response.json({ changed, needed, available });
   });
 }
 
@@ -62,7 +93,7 @@ async function reports(req: Request, ctx: PackContext, root: string) {
   }, root);
 }
 
-async function covers(req: Request, ctx: PackContext, library: string, usage: Usage) {
+async function covers(req: Request, ctx: PackContext, library: string, usage: Usage, browser = false) {
   const { user } = ctx;
   if (req.method === "GET") {
     return ctx.transaction(false, async tx => {
@@ -80,21 +111,27 @@ async function covers(req: Request, ctx: PackContext, library: string, usage: Us
     }, library);
   }
   if (req.method !== "PUT") throw missing();
-  if (!ctx.device) throw tabletOnly();
+  if (browser && !ctx.owner) throw Response.json({ error: "Owner required" }, { status: 403 });
+  if (!browser && !ctx.device) throw tabletOnly();
   const tip = req.headers.get("x-base-revision");
   if (!hash(tip) || !req.headers.has("x-weft-directory")) throw changed();
-  const data = await readBytes(req, (4 << 20) + 57);
+  const cap = browser ? 256 << 10 : 4 << 20;
+  const data = await readBytes(req, cap + 57);
   const overhead = data[0] === 1 ? 41 : data[0] === 2 ? 57 : 0;
-  if (!overhead || data.length < overhead || data.length > (4 << 20) + overhead) throw invalid();
+  if (!overhead || data.length < overhead) throw invalid();
+  if (data.length > cap + overhead) throw browser ? Response.json({ error: "too large" }, { status: 413 }) : invalid();
   const id = Bun.SHA256.hash(data, "hex");
   return ctx.transaction(true, async (tx, _, generation) => {
     await checkStream(tx, user, library);
     await ensurePrivate(tx, user, library);
     if (req.headers.get("x-weft-generation") !== String(generation) || tip !== await inventoryTag(tx, user, library)) throw changed();
-    const [old] = await tx`SELECT tip,id,octet_length(bytes)+512 AS size,sha256(bytes)=decode(id,'hex') AS intact
+    const renderer = browser ? previewVersion(req) ?? 0 : 4;
+    const [old] = await tx`SELECT tip,id,CASE WHEN renderer_id=id THEN renderer ELSE 0 END AS renderer,
+      octet_length(bytes)+512 AS size,sha256(bytes)=decode(id,'hex') AS intact
       FROM encrypted_covers WHERE user_id=${user} AND library=${library}`;
+    if (browser && old?.intact && old.tip === tip && old.renderer >= renderer) return new Response(null, { status: 204 });
     if (old?.intact && req.headers.get("if-none-match") === "*") return new Response(null, { status: 412 });
-    if (old?.intact && old.id === id && old.tip === tip) return new Response(null, { status: 204 });
+    if (old?.intact && old.id === id && old.tip === tip && old.renderer === renderer) return new Response(null, { status: 204 });
     const { bytes, limit } = await usage.report(user, tx);
     // The transaction already holds this account's exclusive lock. Cache
     // pressure in one tenant must not preclude previews for other owners.
@@ -105,8 +142,10 @@ async function covers(req: Request, ctx: PackContext, library: string, usage: Us
         !usage.hasSpace(data.length * 2 + (32 << 20)))) {
       throw Response.json({ error: "Cover cache full" }, { status: 507 });
     }
-    await tx`INSERT INTO encrypted_covers VALUES (${user},${library},${tip},${id},${Buffer.from(data)})
-      ON CONFLICT(user_id,library) DO UPDATE SET tip=excluded.tip,id=excluded.id,bytes=excluded.bytes`;
+    await tx`INSERT INTO encrypted_covers(user_id,library,tip,id,bytes,renderer,renderer_id)
+      VALUES (${user},${library},${tip},${id},${Buffer.from(data)},${renderer},${id})
+      ON CONFLICT(user_id,library) DO UPDATE SET tip=excluded.tip,id=excluded.id,bytes=excluded.bytes,
+        renderer=excluded.renderer,renderer_id=excluded.id`;
     if (growth > 0) await usage.admission(tx, user, growth, false, true);
     return new Response(null, { status: 204 });
   }, library);
@@ -120,7 +159,7 @@ export async function encryptedRoute(req: Request, ctx: PackContext, usage: Usag
     return ctx.transaction(false, async tx => Response.json(await importPage(tx, ctx.user, url.searchParams.get("after"), url.searchParams.get("library"))));
   }
   if (url.pathname === "/api/encrypted/v3/changes" && req.method === "POST") return changes(req, ctx);
-  const match = /^\/api\/encrypted\/v3\/([a-f0-9]{32})\/(window|missing-covers|sizes|cover|status)$/.exec(url.pathname);
+  const match = /^\/api\/encrypted\/v3\/([a-f0-9]{32})\/(window|missing-covers|sizes|cover|browser-cover|status)$/.exec(url.pathname);
   if (!match) {
     const response = await handlePacks(req, ctx);
     if (!response) throw missing();
@@ -132,6 +171,10 @@ export async function encryptedRoute(req: Request, ctx: PackContext, usage: Usag
   }
   const root = match[1]!, op = match[2];
   if (op === "status") return reports(req, ctx, root);
+  if (op === "browser-cover") {
+    if (req.method !== "PUT") throw missing();
+    return covers(req, ctx, root, usage, true);
+  }
   if (op === "cover") return covers(req, ctx, root, usage);
   if (req.method !== "POST") throw missing();
   const input = await readJson(req, 1 << 20);
@@ -143,15 +186,46 @@ export async function encryptedRoute(req: Request, ctx: PackContext, usage: Usag
   if (preview && !ctx.device) throw tabletOnly();
   if (!Array.isArray(input) || input.length > (preview ? 48 : 8192) ||
       input.some((scope, i) => !isStream(scope) || i && input[i-1] >= scope)) throw invalid();
+  const version = previewVersion(req);
+  const sources = !preview && ctx.owner && input.length <= 256 && version !== undefined;
   return ctx.transaction(false, async tx => {
-    const rows = await tx`SELECT q.scope,s.bytes::float8 AS n,c.id,w.state FROM
+    const rows = await tx`SELECT q.scope,s.bytes::float8 AS n,c.id,w.state,
+      ${sources} AND s.bytes<=4194304 AND ${manyObjects(tx)} AS many,
+      c.tip=encode(s.tag,'hex') AS current,
+      (${!version} OR c.renderer>=${version ?? 0} AND c.renderer_id=c.id) AS compatible,
+      ${sources} AND EXISTS (SELECT 1 FROM pack_checkpoints p
+          WHERE p.user_id=s.user_id AND p.stream=s.stream) AS checkpoint FROM
       jsonb_array_elements_text(${input}::jsonb) WITH ORDINALITY q(scope,ord)
       LEFT JOIN pack_streams s ON s.user_id=${ctx.user} AND s.stream=q.scope AND s.revision>0 AND NOT s.shared
       LEFT JOIN encrypted_covers c ON c.user_id=${ctx.user} AND c.library=q.scope
       LEFT JOIN sync_window w ON w.user_id=${ctx.user} AND w.library=q.scope ORDER BY q.ord`;
-    return Response.json(rows.flatMap((row: {scope:string;n:number|null;id:string|null;state:string|null}): unknown[] => {
+    return Response.json(rows.flatMap((row: {
+      scope:string; n:number|null; id:string|null; state:string|null;
+      many:boolean; current:boolean|null; compatible:boolean|null; checkpoint:boolean;
+    }): unknown[] => {
       const online = !row.state || row.state === "online";
-      return preview ? online && !row.id ? [row.scope] : [] : [online ? row.n : null];
+      if (preview) return online && !row.id ? [row.scope] : [];
+      if (!online || row.n === null) return [null];
+      // Owners with a matching sheet renderer can use a current preview
+      // for any book. Older readers only expect this for many attachments.
+      if (sources && version === 4 && !row.many && row.n <= 4194304 && row.current && row.compatible)
+        return [{ cover: row.n, renderable: true }];
+      // The total includes old saves and off-page objects. A verified
+      // checkpoint can leave only a small cover and a few recent saves.
+      if (sources && version === 4 && row.n > 4194304 && row.checkpoint && !(row.current && row.compatible))
+        return [{ cover: row.n, checkpoint: true, ...(row.current && { prior: row.id }) }];
+      if (sources && row.many) {
+        // A previous renderer can have a valid PDF or tablet image. Only
+        // the reader can tell. Prefer a cheap page over an outdated raster.
+        if (row.current) {
+          if (row.compatible) return [{ cover: row.n }];
+          return [row.checkpoint ? {cover:row.n, checkpoint:true} : {cover:row.n, prior:row.id}];
+        }
+        // A checkpoint can reconstruct the first sheet without downloading
+        // images from later pages. Without one, wait for the owner's preview.
+        if (!row.checkpoint) return [null];
+      }
+      return [row.n];
     }));
   }, root);
 }

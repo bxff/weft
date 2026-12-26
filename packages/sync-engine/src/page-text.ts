@@ -1,6 +1,6 @@
 import {
     assertNoOpaqueRootText, createRootText, deleteText, diffCodePoints, insertText,
-    crdtIdKey, linearizeRootText, RmDocument, rootTextCharPositions, writeBlocks, type CrdtId,
+    crdtIdKey, linearizeRootText, RmDocument, rootTextCharPositions, rootTextIdentity, type CrdtId,
 } from '@weft/rm-format'
 import { sameBytes } from './storage'
 import { SYSTEM_AUTHOR } from './refs'
@@ -89,12 +89,7 @@ export class TextHistory {
     // Keep only the latest native text. A local inverse can restore a previous
     // state under new IDs. An identical-looking edit from a peer cannot.
     observe(doc: RmDocument, restored?: symbol): symbol {
-        const block = doc.rootTextBlock
-        const bytes = writeBlocks(block ? [block] : [])
-        const ids = new Set(block?.textItems.map(item => item.itemId.part1))
-        if (block) for (const style of block.text.styles.values()) ids.add(style.timestamp.part1)
-        const table = doc.authorTable()
-        const authors = [...ids].map(id => table.get(id)).join(',')
+        const { bytes, authors } = rootTextIdentity(doc.rootTextBlock, doc.authorTable())
         if (!restored && this.current?.authors === authors && sameBytes(this.current.bytes, bytes)) return this.current.id
         this.current = { id: restored ?? Symbol(), bytes, authors }
         return this.current.id

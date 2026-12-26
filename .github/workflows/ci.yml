@@ -375,14 +375,7 @@ jobs:
           node-version: "22.22.3"
       - run: bun install --frozen-lockfile
       - name: Install Chromium
-        run: |
-          # Playwright only needs Ubuntu packages. A failed Microsoft feed can block apt update.
-          for feed in /etc/apt/sources.list.d/*.{list,sources}; do
-            if grep -qsF 'packages.microsoft.com/ubuntu/' "$feed"; then
-              sudo mv "$feed" "$feed.disabled"
-            fi
-          done
-          node node_modules/@playwright/test/cli.js install --with-deps --no-shell chromium
+        run: bash scripts/install-ci-chromium.sh
       - name: Upgrade a running self-host install with pending browser edits
         run: bash scripts/test-selfhost-upgrade.sh
 
@@ -417,14 +410,7 @@ jobs:
           node-version: "22.22.3"
       - run: bun install --frozen-lockfile
       - name: Install Chromium
-        run: |
-          # Playwright only needs Ubuntu packages. A failed Microsoft feed can block apt update.
-          for feed in /etc/apt/sources.list.d/*.{list,sources}; do
-            if grep -qsF 'packages.microsoft.com/ubuntu/' "$feed"; then
-              sudo mv "$feed" "$feed.disabled"
-            fi
-          done
-          node node_modules/@playwright/test/cli.js install --with-deps --no-shell chromium
+        run: bash scripts/install-ci-chromium.sh
       - name: Follow a browser edit to the tablet and a pen stroke back to both browsers
         run: node node_modules/@playwright/test/cli.js test --config=playwright.delivery.config.ts --workers=1 --reporter=list
 
@@ -476,14 +462,7 @@ jobs:
           node-version: "22.22.3"
       - run: bun install --frozen-lockfile
       - name: Install Chromium
-        run: |
-          # Playwright only needs Ubuntu packages. A failed Microsoft feed can block apt update.
-          for feed in /etc/apt/sources.list.d/*.{list,sources}; do
-            if grep -qsF 'packages.microsoft.com/ubuntu/' "$feed"; then
-              sudo mv "$feed" "$feed.disabled"
-            fi
-          done
-          node node_modules/@playwright/test/cli.js install --with-deps --no-shell chromium
+        run: bash scripts/install-ci-chromium.sh
       - name: Smoke test password-based self-hosting without Weft’s hosted servers
         if: matrix.suite == 'self-host'
         run: bash scripts/test-selfhost.sh

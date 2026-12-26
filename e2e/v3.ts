@@ -19,22 +19,26 @@ export function notebookAppend(request: Request, directory: string) {
     return request.method() === 'POST' && !!match && match[1] !== directory
 }
 
-type Action = 'covers' | 'photo' | 'blank-paper' | 'status' | 'search' | 'untag'
-    | 'replace-paper'
+type Action = 'covers' | 'nested-covers' | 'photo' | 'blank-paper' | 'status' | 'search' | 'untag'
+    | 'cover-scope' | 'prior-raster' | 'old-browser-raster' | 'later-photo' | 'replace-paper' | 'redirect-cover' | 'note-cover'
 export type LabelErase = ['pierce-label'] | ['erase-glyphs', number, ...number[]]
 
 // Hand the disposable profile to a separate Bun process. Keep the owner
 // token and key out of the test arguments, diagnostics and browser storage.
-export async function tabletFixture(page: Page, origin: string) {
+export async function tabletFixture(page: Page, origin: string, generatedLabels = false) {
     if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw Error('Expected a disposable local relay')
     await page.getByRole('link', { name: 'Settings' }).click()
     await button(page, 'Add tablet').click()
     const save = page.waitForEvent('download')
     await button(page, 'Save tablet profile').click()
     const file = await (await save).path()
-    return async (...[action, ...offsets]: [Action] | LabelErase) => {
+    return async (...[action, ...offsets]: [Action] | LabelErase | ['prior-tag' | 'oversized-tag', string]) => {
+        const env: NodeJS.ProcessEnv = { HOME: homedir() }
+        if (generatedLabels && (action === 'erase-glyphs' || action === 'pierce-label')
+            && process.env.WEFT_TEST_PAGE_READER !== undefined)
+            env.WEFT_TEST_PAGE_READER = process.env.WEFT_TEST_PAGE_READER
         const { stdout } = await promisify(execFile)(homedir() + '/.bun/bin/bun',
-            ['--no-env-file', 'e2e/tablet-fixture.ts', action, origin, file, ...offsets.map(String)], { env: { HOME: homedir() } })
+            ['--no-env-file', 'e2e/tablet-fixture.ts', action, origin, file, ...offsets.map(String)], { env })
         return stdout.trim()
     }
 }

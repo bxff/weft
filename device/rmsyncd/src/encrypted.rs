@@ -1187,14 +1187,21 @@ impl Notebook {
         }
         let verify = |files: &Files| {
             let current = inventory(store, &self.document)?;
-            if current.len() != files.len() + private.len()
+            let changed = current.len() != files.len() + private.len()
                 || files
                     .iter()
                     .chain(&private)
-                    .any(|(k, stamp)| current.get(k) != Some(stamp))
-                || self.kind.is_some() && store.hidden(&self.document)?
+                    .any(|(k, stamp)| current.get(k) != Some(stamp));
+            // An editor write can outrun its last filesystem notification.
+            // Discard this observation and rescan after the quiet period.
+            // Stock treats WouldBlock as an incomplete download.
+            if (changed && (local.stock.is_some() || enrolling))
+                || (self.kind.is_some() && store.hidden(&self.document)?)
             {
                 return Err(io::Error::other("Notebook changed during capture"));
+            }
+            if changed {
+                return Err(io::ErrorKind::WouldBlock.into());
             }
             local.verify_document(&self.document)
         };

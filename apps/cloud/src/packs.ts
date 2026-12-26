@@ -110,7 +110,7 @@ export async function handlePacks(req: Request, ctx: PackContext): Promise<Respo
     const publication = checkpoint(stream, await readJson(req, 512 << 10));
     await ctx.transaction(true, async (tx, admit, current) => {
       const { generation } = await authority(tx, ctx, stream, current, true);
-      await publishCheckpoint(tx, ctx.user, stream, generation, admit, publication);
+      await publishCheckpoint(tx, ctx.user, stream, generation, admit, publication, req.headers.get("if-match"));
     }, stream);
     return json({ ok: true });
   }

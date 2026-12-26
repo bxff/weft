@@ -26,9 +26,19 @@ test('the share template uses the light paper theme even when the browser prefer
     try {
         await page.goto('/share')
         await expect(page.getByRole('heading', { name: 'Shared notebook' })).toBeVisible()
+        await expect(page.getByRole('alert')).toContainText('This link is incomplete')
         await expect(page.locator('html')).toHaveCSS('color-scheme', 'light')
         await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
         await expect(page.locator('body')).toHaveCSS('color', 'rgb(52, 64, 84)')
+    } finally { await page.close() }
+})
+
+test('the first share paint is light without running the app', async ({ browser, baseURL }) => {
+    const page = await browser.newPage({ baseURL, javaScriptEnabled: false, colorScheme: 'dark' })
+    try {
+        await page.goto('/share')
+        await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute('content', 'light')
+        await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
     } finally { await page.close() }
 })
 

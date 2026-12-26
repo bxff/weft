@@ -3,7 +3,7 @@ import { startCloud } from '../../apps/cloud/src/server'
 import { testDatabase } from '../../apps/cloud/test/postgres'
 import {
     createRootText, insertText, lww, writeBlocks, crdtId, crdtIdKey, linearizeRootText,
-    ParagraphStyle, Pen, PenColor, RmDocument, rootTextCharPositions,
+    ANCHOR_TEXT_END, DataStream, ParagraphStyle, Pen, PenColor, RmDocument, rootTextCharPositions,
 } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
@@ -72,6 +72,77 @@ function canvasLabel(shapeId: string, kind: 'text' | 'arrow' = 'text', x = 10) {
             renderRevision: 'I' + x, version: { ts: x / 10, actor: 'a' } },
     }
 }
+
+// An older tablet continued one pen erase beyond the 48-bit clock limit.
+// Build the exceptional rows directly since the current writer forbids those IDs.
+function signedEraseFixture() {
+    const author = crypto.randomUUID(), doc = RmDocument.empty(author)
+    createRootText(doc)
+    const layer = doc.blocks.find(b => b.type === 'treeNode' && b.nodeId.part2 === 11)!
+    if (layer.type !== 'treeNode') throw Error('Missing layer')
+    const stamp = crdtId(1, 19)
+    layer.anchorId = lww(stamp, ANCHOR_TEXT_END)
+    layer.anchorType = lww(stamp, 2)
+    layer.anchorThreshold = lww(stamp, 0)
+    layer.anchorOriginX = lww(stamp, -464)
+    doc.reserveThrough(49)
+    const erased = draw(doc, 0)
+    erased.line = null
+    erased.deletedLength = 1
+    const { part1: slot, part2: left } = erased.itemId
+    for (let i = 0; i < 48; i++) {
+        const data = new DataStream(), clock = 2 ** 48 + i
+        data.writeUint8(0x1f)
+        data.writeCrdtId(erased.parentId)
+        data.writeBytes(Uint8Array.of(0x2f, slot))
+        data.writeVaruint(clock)
+        data.writeBytes(Uint8Array.of(0x3f, slot))
+        data.writeVaruint(i ? clock - 1 : left)
+        data.writeBytes(Uint8Array.of(0x4f, 0, 0, 0x54, 1, 0, 0, 0))
+        doc.blocks.push({ type: 'raw', blockType: 5, data: data.getBytes(), parseError: null,
+            version: erased.version, extraData: new Uint8Array() })
+    }
+    draw(doc, 42, author)
+    return doc.serialize()
+}
+
+for (const kind of ['updateText', 'saveText', 'column', 'photo']) test(kind + ' on signed retained erasures preserves the original', async () => {
+    const profile = newNotebookKey(relay), book = await notebook(profile)
+    const page = crypto.randomUUID(), ink = page + '/ink', original = signedEraseFixture()
+    const seed = new EditSet()
+    seed.put('content', undefined, encode(JSON.stringify({ fileType: 'notebook', formatVersion: 2,
+        cPages: { pages: [{ id: page, idx: { value: 'aa' } }] } })))
+    seed.put(ink, undefined, original)
+    const root = await book.stage(profile.library, 'new', seed)
+    await book.publish(root)
+    const assetUuid = crypto.randomUUID(), filename = assetUuid + '.png'
+    const photo = await Bun.file('fixtures/test-photo.png').bytes()
+    if (kind === 'updateText') expect((await book.updateText(root, page, 'Hello')).text).toBe('Hello')
+    else if (kind === 'saveText') await book.saveText(root, page, 'Hello')
+    else if (kind === 'column') {
+        await book.saveOps(root, page, [{ type: 'edit-root-text', inserts: [{ afterKey: null, text: 'Hello' }] }])
+    } else {
+        const journal = await book.editorPage(page)
+        await journal.commit(journal.revision, [{ type: 'insert-image', assetUuid, filename,
+            vertices: [0, 0, 0, 0, 80, 0, 1, 0, 80, 60, 1, 1, 0, 60, 0, 1] }], photo)
+    }
+    expect(await book.syncEditor()).toEqual([])
+    await book.saveOps(book.editorTip(), page, [canvasLabel('later')])
+    expect(await book.syncEditor()).toEqual([])
+    const peer = await notebook(profile, new MemoryStorage(), 'online')
+    const tip = peer.editorTip(), { doc, overlay } = await peer.page(tip, page)
+    // The signed save ID travels with the log. A source browser’s temporary view of it may not.
+    expect(await peer.read(root, ink)).toEqual(original)
+    expect(doc.blocks.some(b => b.type === 'raw' && b.blockType === 5)).toBe(false)
+    expect(doc.blocks.some(b => b.type === 'sceneLineItem' && b.deletedLength === 1)).toBe(true)
+    expect(doc.blocks.some(b => b.type === 'sceneLineItem' && b.line?.points[0]?.x === 42)).toBe(true)
+    if (kind === 'photo') {
+        expect(doc.blocks.some(b => b.type === 'sceneImageItem' && b.image)).toBe(true)
+        expect(await peer.read(tip, page + '/' + filename)).toEqual(photo)
+    } else expect(pageText(doc)).toBe('Hello')
+    expect(overlay.shapes.map(s => s.shapeId)).toEqual(['later'])
+    expect(auditOverlay(doc, overlay)).toEqual([])
+})
 
 // This fixture has no paragraph styles or width edits. Adding an ink
 // writer can reorder the native author table. Compare the complete compact
@@ -440,4 +511,33 @@ for (const reconnect of ['first', 'second', 'restart']) test('offline moves of o
         expect((await fresh.page(fresh.editorTip(), page)).overlay.shapes).toHaveLength(4)
     }
     fresh.close()
+})
+
+test('a restored writer retries the paste once from pristine bytes and a no-op preserves the page', async () => {
+    const key = newNotebookKey(relay), disk = new MemoryStorage(), page = crypto.randomUUID()
+    const book = await notebook(key, disk)
+    const root = await book.stage(key.library, 'new', blankNotebook(crypto.randomUUID(), 'Notebook', '', page))
+    const writerKey = 'v3/' + key.library + '/writer'
+    const initial = await disk.get(writerKey)
+    expect(initial).not.toBeNull()
+    const journal = await book.editorPage(page)
+    const paste = (x: number) => ({ type: 'paste-ink' as const, source: draw(RmDocument.empty(page), x).line! })
+    const first = await journal.commit(root, [paste(10)])
+    const before = first.doc.serialize()
+    await disk.set(writerKey, initial!)
+    const marks = [paste(20), paste(30)]
+    const second = await journal.commit(first.revision, marks)
+    expect(first.doc.serialize()).toEqual(before)
+    expect(second.nativeIds?.size).toBe(2)
+    const lines = second.doc.blocks.flatMap(b => b.type === 'sceneLineItem' && b.line ? [b.line] : [])
+    expect(lines.map(line => line.points[0]!.x)).toEqual([10, 20, 30])
+    const read = await book.page(second.revision, page)
+    expect(second.doc.serialize()).toEqual(read.doc.serialize())
+    const pending = await book.main.cache.pending()
+    expect(new Set(pending.map(row => row.writer)).size).toBe(2)
+    const same = await journal.commit(second.revision, [])
+    expect(same.revision).toBe(second.revision)
+    expect(same.doc.serialize()).toEqual(read.doc.serialize())
+    expect(same.overlay).toEqual(read.overlay)
+    expect(await book.main.cache.pending()).toEqual(pending)
 })

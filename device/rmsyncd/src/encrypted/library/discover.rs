@@ -390,7 +390,7 @@ impl Directory {
         store: &Store,
         siblings: &Files,
         current: &dyn Fn() -> bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Files> {
         let root = &store.xochitl_dir;
         let scan = || {
             let mut files = available_files(
@@ -415,14 +415,14 @@ impl Directory {
                 .is_some_and(|p| p.stock && p.stock_files == files)
         {
             // The ordinary writer already holds this exact generation.
-            return Ok(());
+            return Ok(files);
         }
         // No catalogue proves the meaning of an unfamiliar loose file.
         // Retain its exact name and bytes before keeping the handoff pending.
         let loose = !files.contains_key("metadata")
             && !files.contains_key("content")
             && files.keys().any(|k| opaque::opaque(k));
-        self.archive(doc, store, true, files, |saved| {
+        self.archive(doc, store, true, files.clone(), |saved| {
             if !current() || &scan()? != saved {
                 return Err(invalid());
             }
@@ -431,7 +431,7 @@ impl Directory {
         if loose {
             return Err(invalid());
         }
-        Ok(())
+        Ok(files)
     }
 
     fn discover(&mut self, doc: String, store: &Store) -> io::Result<Option<Entry>> {
