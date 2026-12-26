@@ -364,6 +364,10 @@ impl Notebook {
         owned(&folder, &marker, pin)?;
         state.store.check_local_lock(doc)?;
         fs::remove_file(folder.join(marker))?;
-        sync_directory(&folder)
+        sync_directory(&folder)?;
+        if state.dbus.is_some() {
+            crate::timing::reload_receipt();
+        }
+        Ok(())
     }
 }

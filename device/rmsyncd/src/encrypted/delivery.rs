@@ -892,6 +892,9 @@ impl Notebook {
             return Ok(false);
         }
         self.finish(local, &delivery, &changes, original)?;
+        if state.dbus.is_some() && !paths.is_empty() {
+            crate::timing::reload_receipt();
+        }
         if handoff {
             for change in &changes {
                 if matches!(change.target_file, Target::RetireAsset(..)) {
