@@ -52,6 +52,36 @@ function open() {
     return { session, journal, photos, fail: (value: boolean) => { fail = value }, updates: () => updates }
 }
 
+test('a text draft follows the writer through a pen save that renumbers slots and reorders styles', () => {
+    const draft = (first: string, reverse = false) => {
+        const doc = RmDocument.empty(first)
+        createRootText(doc)
+        const start = insertText(doc, null, 'A\nB', { authorUuid })
+        const newline = { ...start, part2: start.part2 + 1 }
+        const styles = doc.rootTextBlock!.text.styles
+        styles.set('0:0', { timestamp: { ...start, part2: 40 }, value: ParagraphStyle.HEADING })
+        styles.set(crdtIdKey(newline), { timestamp: { ...start, part2: 41 }, value: 1 })
+        if (reverse) doc.rootTextBlock!.text.styles = new Map([...styles].reverse())
+        return RmDocument.parse(doc.serialize())
+    }
+    const history = new TextHistory()
+    const original = draft(authorUuid)
+    const state = history.observe(original)
+    const saved = draft(tablet, true)
+    const bytes = saved.serialize()
+    expect(bytes).not.toEqual(original.serialize())
+    expect(history.observe(saved)).toBe(state)
+    expect(saved.serialize()).toEqual(bytes)
+    const root = saved.rootTextBlock!
+    const style = root.text.styles.get('0:0')!
+    root.text.styles.set('0:0', { ...style, timestamp: { ...style.timestamp, part2: 42 } })
+    expect(history.observe(saved)).not.toBe(state)
+    root.text.styles.set('0:0', style)
+    const same = history.observe(saved)
+    root.text.posX += 1
+    expect(history.observe(saved)).not.toBe(same)
+})
+
 test('Undo cannot restore a deletion after a peer restores the page', () => {
     const history = new TextHistory()
     const start = {}, end = {}

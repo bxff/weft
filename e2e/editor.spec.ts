@@ -1,7 +1,7 @@
 import { directoryId, notebookAppend } from './v3'
 import { expect, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
-import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
+import { Pen, PenColor, RmDocument, createRootText, insertText } from '../packages/rm-format/src/index'
 import { colorPagesPdf } from './pdf-fixture'
 import { ebook } from '../fixtures/epub'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
@@ -217,6 +217,50 @@ async function typeColumn(page: Page, text: string, at = 'End') {
     await page.keyboard.press('Escape')
     await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
 }
+
+test('draw on imported text, then edit the same column after the ink renumbers its author', async ({ page, browser }) => {
+    const key = await createLibrary(page)
+    // A browser adding its first mark sorts before this writer on the next save.
+    const authorUuid = 'ffffffff-ffff-4fff-bfff-ffffffffffff'
+    const doc = RmDocument.empty(authorUuid)
+    createRootText(doc)
+    insertText(doc, null, 'Sketch', { authorUuid })
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Imported.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
+    })
+    await openNotebook(page, 'Imported')
+    const column = page.locator('[data-shape-type=device-text]')
+    await expect(column).toHaveText('Sketch')
+    await publish(page, async () => {
+        await page.keyboard.press('d')
+        await page.mouse.move(520, 300)
+        await page.mouse.down()
+        await page.mouse.move(640, 350, { steps: 10 })
+        await page.mouse.up()
+    })
+    const written = RmDocument.parse(await downloadPage(page))
+    const slot = written.rootTextBlock!.textItems[0]!.itemId.part1
+    expect(written.authorTable().get(slot)).toBe(authorUuid)
+    expect(slot).not.toBe(doc.rootTextBlock!.textItems[0]!.itemId.part1)
+    await page.getByTestId('tools.device-text').click()
+    await expect(column.locator('.ProseMirror')).toBeFocused()
+    await page.keyboard.press('End')
+    await page.keyboard.insertText(' notes')
+    await publish(page, async () => {
+        await page.keyboard.press('Escape')
+        await expect(page.getByTestId('device-text-conflict')).toHaveCount(0)
+    })
+    await publish(page, () => replay(page, 'Undo'))
+    await expect(column).toHaveText('Sketch')
+    await publish(page, () => replay(page, 'Redo'))
+    const peer = await browser.newPage()
+    await login(peer)
+    await unlock(peer, key)
+    await openNotebook(peer, 'Imported')
+    await expect(peer.locator('[data-shape-type=device-text]')).toHaveText('Sketch notes')
+    await expect(peer.locator('[data-shape-type=draw]')).toHaveCount(1)
+    await peer.close()
+})
 
 test('Undo in the typed column edits just the local characters', async ({ page, browser }) => {
     const key = await createLibrary(page)
