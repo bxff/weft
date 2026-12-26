@@ -373,6 +373,94 @@ fn resumed_pdf_upgrade_uses_the_verified_source_and_the_installed_catalogue() ->
     Ok(())
 }
 
+#[cfg(feature = "relay")]
+#[test]
+fn delayed_pdf_list_must_precede_the_installed_list_on_the_same_paper() -> io::Result<()> {
+    use serde_json::json;
+    use weft_revisions::SiblingCapture::Merged;
+
+    let original = json!({"fileType":"pdf","formatVersion":1,"pages":[PAGE],
+        "redirectionPageMap":[0],"pageCount":1,"originalPageCount":1,"coverPageNumber":0})
+    .to_string()
+    .into_bytes();
+    let note = |id: &str, pos: &str| {
+        json!({"id":id,"idx":{"value":pos,"timestamp":"1:3"},
+        "template":{"value":"Blank","timestamp":"1:3"}})
+    };
+    let first = json!({"fileType":"pdf","formatVersion":2,"pageCount":2,"coverPageNumber":0,
+        "cPages":{"original":{"value":1,"timestamp":"1:1"},"uuids":[{"first":OTHER,"second":1}],
+        "pages":[{"id":PAGE,"idx":{"value":"ba","timestamp":"1:2"},
+                  "redir":{"value":0,"timestamp":"1:2"}},note(OTHER,"bb")]}});
+    for case in ["same", "paper", "restamp", "unrelated", "missing"] {
+        let home = tempdir()?;
+        let mut journal = open(home.path())?;
+        save(&mut journal, "pdf", b"%PDF-1.7\noriginal")?;
+        if case != "unrelated" {
+            save(&mut journal, "content", &original)?;
+        }
+        if case == "paper" {
+            save(&mut journal, "pdf", b"%PDF-1.7\nreplacement")?;
+        }
+        let installed = save(&mut journal, "content", first.to_string().as_bytes())?;
+        journal.confirm(&journal.inventory())?;
+        journal.attach(STOCK, Provenance::Stock, Some(&installed))?;
+        if case == "unrelated" {
+            // The original bytes occur in the journal, but only AFTER B.
+            save(&mut journal, "content", &original)?;
+        }
+        let mut next = first.clone();
+        next["pageCount"] = 3.into();
+        let pages = next["cPages"]["pages"].as_array_mut().unwrap();
+        pages.push(note("00000000-0000-4000-8000-000000000003", "bc"));
+        if case == "restamp" {
+            pages[1]["idx"]["timestamp"] = "1:4".into();
+        }
+        if case == "missing" {
+            pages.remove(1);
+            next["pageCount"] = 2.into();
+        }
+        save(&mut journal, "content", next.to_string().as_bytes())?;
+        let receipt = journal.inventory();
+        let count = journal.ids().len();
+        drop(journal);
+        let mut journal = open(home.path())?;
+        let echo = |j: &mut Journal, bytes: &[u8]| {
+            j.capture_siblings(
+                STOCK,
+                std::iter::once("content"),
+                |_| true,
+                |_| Ok(bytes.to_vec()),
+                || Ok(()),
+            )
+        };
+        let pending = echo(&mut journal, &original);
+        if case == "same" {
+            assert!(matches!(
+                pending,
+                Ok(weft_revisions::SiblingCapture::Captured)
+            ));
+        } else {
+            assert!(!matches!(pending, Ok(Merged(_))), "{case}");
+        }
+        journal.confirm(&receipt)?;
+        let unknown = [original.as_slice(), b" "].concat();
+        assert!(
+            !matches!(echo(&mut journal, &unknown), Ok(Merged(_))),
+            "{case}"
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                matches!(echo(&mut journal, &original), Ok(Merged(_))),
+                case == "same",
+                "{case}"
+            );
+            assert_eq!(journal.inventory().tag, receipt.tag);
+            assert_eq!(journal.ids().len(), count);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn interrupted_install_preserves_its_target_while_later_changes_arrive() -> io::Result<()> {
     let dir = tempdir()?;

@@ -74,20 +74,39 @@ WEFT_HISTORY_SEED=0 WEFT_HISTORY_CASES=96 \
 [One schedule](../device/rmsyncd/src/encrypted/library/mirror/rounds.rs) uses a tablet recording to replay a save with both the editor copy and the private sync copy present. A second notebook has downloaded one of its two pages. A folder arrives in the same scan.
 
 1. The editor keeps a local backup next to the page. Check that it never becomes a required installation on the other side.
-2. Add more pen records on the editor side and replace the page in the incomplete download. Withhold the first notebook’s receipt. The private copy must still contain its first page version.
-3. Reopen the journal, confirm the save and scan again. The installed bytes must equal the confirmed snapshot. Compare the stroke payloads directly with the recording, then check the normalized native hash. The two files can assign different numbers to the same author.
+2. Save a change on the editor side and replace the page in the incomplete download. Withhold the first document’s receipt. The private copy must still contain its prior page and catalogue.
+3. Reopen the journal, confirm the save and scan both copies again. The installed private bytes must equal the confirmed snapshot. Compare the stroke payloads directly with the recording, then check the normalized native hash. The two files can assign different numbers to the same author.
 4. Run two more scans without editing. Check the file stamps, the saved IDs in both journals, the private index and the backup. Only the second notebook should still be waiting for a page. A clear first notebook must have a writer receipt.
 
 Linux also exercises the stopped worker guard, invalidates its session and checks that a successful scan clears the pending flag. Other hosts call the same directory projection without that Linux guard. Neither run starts reMarkable’s cloud client. A separate browser test checks delivery over the network.
 
-Seeds 0 through 1,279 cover both marker states, two backup names, two directory orders, an attached or deferred writer, ten starting positions in the recording, one to four new strokes and a direct write or rename. Seeds 1,280 through 2,559 repeat those combinations on a PDF. The desktop app starts with a version 1 page list. The tablet adds a note sheet and writes a version 2 list. Some runs also deliver the original list in a `.content.remote` file before or after the install. Check that the printed page still points at PDF page zero, the new sheet has no printed background, both ink files match and the source PDF stays byte-identical. The pattern then repeats with fresh names.
+Seeds 0 through 1,279 cover notebooks with both marker states, two backup names, two directory orders, a ready or deferred writer, ten starting positions in the recording, one to four new strokes and a direct write or rename. Seeds 1,280 through 3,839 exercise [eight PDF layouts](../device/rmsyncd/src/encrypted/library/mirror/rounds/pdf.rs). The schedule repeats every 3,840 seeds with a fresh book title.
+
+- Start with one printed page and add a blank native note, or upgrade a three-page PDF without adding a note. The three printed pages map to PDF indices 0, 2 and 1.
+- Insert a note before, between or after the three printed pages. Repeat those positions as a second edit after installing a first note on both sides. Change the pen setting and keep the earlier note, its template and the cover.
+- Write to the original page in the same save as the catalogue change or in a later save after the restart. Check every page ID, background and stroke against its own recording on both disks and verify both writer receipts. The source PDF must stay byte-identical.
+- Deliver no sibling, leave an old `.content.remote` during the unconfirmed scan, deliver it after restart before installation, deliver it after installation, or deliver it on both sides of installation. Starting at seed 1280, advance by 16 to step through those five timings with the same remaining choices.
+
+The ordinary daemon suite runs 16 notebook restarts and 40 PDF restarts. It checks that all eight layouts met all five timings, both file replacement methods and both pen schedules. It also checks coverage of the backup, marker, directory order, writer and stroke choices. Replay a failure with its printed seed. Seed 1344 receives the old page list both before and after installation.
+
+For a delayed Mac list, use seed 1696, 1712 or 1728. The first tablet note is already installed. The original version 1 list arrives while a second note waits for confirmation, after restart before installation, or after installation, respectively. Seed 1792 delivers the intermediate version 2 list before the second install.
 
 ```sh
-WEFT_HISTORY_SEED=340 cargo test --locked --manifest-path device/Cargo.toml \
+WEFT_HISTORY_SEED=1712 cargo test --offline --locked --manifest-path device/Cargo.toml \
   -p rmsyncd --bin rmsyncd paired_rounds_seeded -- --nocapture
 ```
 
-To replay the first PDF case, use `WEFT_HISTORY_SEED=1280` in the command above. Seed 1286 also receives the old list on both sides of the install. The separate [journal test](../device/revisions/tests/disk.rs) interrupts a staged delivery and changes the source PDF in one run. Only the unchanged PDF can accept the conversion.
+To run all 2,560 PDF restarts on their own, use five bounded batches of 512.
+
+```sh
+for first in 1280 1792 2304 2816 3328; do
+  WEFT_HISTORY_SEED="$first" WEFT_HISTORY_CASES=512 \
+    cargo test --release --offline --locked --manifest-path device/Cargo.toml \
+      -p rmsyncd --bin rmsyncd paired_rounds_seeded -- --nocapture || break
+done
+```
+
+The separate [journal test](../device/revisions/tests/disk.rs) interrupts a staged delivery and changes the source PDF in one run. Only the unchanged PDF can accept the conversion.
 
 ## Two moves of the same stroke
 
