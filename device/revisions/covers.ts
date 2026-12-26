@@ -27,6 +27,32 @@ function validCover(bytes: Uint8Array) {
     return width <= 4096 && height <= 4096 && width * height <= 4_000_000
 }
 
+// A private PNG chunk after IHDR binds the pixels to the revision
+// inside the per-book envelope. Older PNG readers can skip it.
+const afterHeader = 33
+const marker = (tag: string) => 'wfSt' + digest(['sheet-3', tag])
+
+export function paperPacket(vault: Vault, value: Cover) {
+    const image = value.image
+    if (!value.input || !image || !validCover(image)) return
+    const body = encoder.encode(marker(value.tag))
+    const added = body.length + 8 // length, type + payload, CRC
+    if (image.length + added > 256 << 10) return
+    const marked = new Uint8Array(image.length + added)
+    const view = new DataView(marked.buffer)
+    marked.set(image.subarray(0, afterHeader))
+    view.setUint32(afterHeader, body.length - 4)
+    marked.set(body, afterHeader + 4)
+    let crc = 0xffffffff
+    for (const byte of body) {
+        crc ^= byte
+        for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0)
+    }
+    view.setUint32(afterHeader + added - 4, crc ^ 0xffffffff)
+    marked.set(image.subarray(afterHeader), afterHeader + added)
+    return vault.seal(Kind.Cover, marked)
+}
+
 // A cold, oversized file may still have an old encrypted thumbnail. Only
 // use a matching version. Cache a miss until a normal open or a new tag.
 export async function legacyCover(stream: Stream): Promise<Cover> {
@@ -45,6 +71,9 @@ export async function legacyCover(stream: Stream): Promise<Cover> {
     if (packet.length > (4 << 20) + 57) return blank
     try {
         const image = stream.vault.open(Kind.Cover, id, packet)
+        const offset = afterHeader + 4
+        if (decoder.decode(image.subarray(offset, offset + 4)) === 'wfSt' &&
+            decoder.decode(image.subarray(offset, offset + 68)) !== marker(tag)) return blank
         return validCover(image) ? { tag, image } : blank
     } catch { return blank }
 }

@@ -4,7 +4,10 @@ import type { Cover } from '../../../../device/revisions/covers'
 
 type Task = () => Promise<void>
 type Paint = { paper: boolean; defer(): void }
-type Probe = { doc: string; tag: string; upgrade: boolean; signal: AbortSignal; changed: () => void; queue: (fallback: boolean) => void; done: () => void }
+type Probe = {
+    doc: string; tag: string; upgrade: boolean; absent: boolean; signal: AbortSignal
+    changed(): void; offer(): boolean; queue(fallback: boolean): void; done(): void
+}
 type Attempt = { scope: string; cancel(): void; after?: () => void }
 
 export function previews(library: () => Library, online: () => boolean, revision: () => number, opening: () => boolean) {
@@ -17,6 +20,10 @@ export function previews(library: () => Library, online: () => boolean, revision
     const recent = new Map<() => void, number>()
     const warm = new Set<Task>(), local = new Map<Task, Paint>(), remote = new Map<Task, Paint>()
     const later = new Map<Task, Paint>()
+    // Sending an existing cover doesn't allocate another visible card.
+    const uploads = new Map<Task, Paint>()
+    const offers = new Map<string, number>()
+    const transfers = { bytes: 4 << 20, requests: 32 }
     const allowance = { bytes: 64 << 20, requests: 1024 }
     const stop = new AbortController()
     let bytes = 0, running = 0, warming = 0, paperBusy = false
@@ -40,9 +47,9 @@ export function previews(library: () => Library, online: () => boolean, revision
             void read().finally(() => { warming--; pump() })
         }
         distantChecks.schedule()
-        for (const queue of [local, remote, later]) {
-            const idle = queue === later
-            if (idle && (!quiet || background || !room() || nearbyChecks.busy())) break
+        for (const queue of [local, remote, uploads, later]) {
+            const idle = queue === later || queue === uploads
+            if (idle && (!quiet || background || nearbyChecks.busy() || queue === later && !room())) break
             for (const [draw, task] of queue) {
                 const { paper } = task
                 if (running >= 2 || paper && background?.paper) {
@@ -89,6 +96,7 @@ export function previews(library: () => Library, online: () => boolean, revision
                 pending.delete(card)
                 card.signal.addEventListener('abort', leave)
             }
+            const hints = { needed: new Set<string>(), available: new Set<string>() }
             let sizes: Map<string, number> | undefined, changed: Set<string> | undefined
             function canRequest() {
                 if (!idle) return true
@@ -100,11 +108,15 @@ export function previews(library: () => Library, online: () => boolean, revision
             try {
                 const tags = new Map(cards.filter(card => card.tag).map(card => [card.doc, [card.tag]]))
                 // A failed tag lookup must not also stall unrelated cold cards.
-                if (tags.size && canRequest()) changed = await open.changedCovers(tags, signal).catch(() => undefined)
+                if (tags.size && canRequest()) {
+                    try { changed = await open.changedCovers(tags, signal, hints) }
+                    catch { hints.needed.clear(); hints.available.clear() }
+                }
                 if (signal.aborted || open !== library()) return
                 for (const card of cards)
                     if (!card.signal.aborted && changed?.has(card.doc)) card.changed()
-                const needed = cards.filter(card => !card.signal.aborted && (!card.tag || card.upgrade || changed?.has(card.doc)))
+                const needed = cards.filter(card => !card.signal.aborted &&
+                    (!card.tag || card.upgrade || changed?.has(card.doc) || card.absent && hints.available.has(card.doc)))
                 if (needed.length && canRequest())
                     sizes = await open.syncedSizes(signal, new Set(needed.map(card => card.doc)))
             } catch { /* A future inventory check can retry. */ }
@@ -113,6 +125,7 @@ export function previews(library: () => Library, online: () => boolean, revision
                 for (const card of cards) {
                     card.signal.removeEventListener('abort', leave)
                     if (card.signal.aborted) continue
+                    if (!signal.aborted && open === library() && hints.needed.has(card.doc) && card.offer()) continue
                     const size = sizes?.get(card.doc)
                     if (size === undefined || signal.aborted || open !== library()) { card.done(); continue }
                     const legacy = size > 4 << 20
@@ -180,7 +193,7 @@ export function previews(library: () => Library, online: () => boolean, revision
 
     return (node: HTMLImageElement) => {
         let tag = '', input: string | undefined, owner = library(), size = 0, checked = ''
-        let superseded: string | undefined
+        let superseded: string | undefined, localPaper = false
         let active: Attempt | undefined
         let near = $state(false)
         const card = node.parentElement!
@@ -233,19 +246,24 @@ export function previews(library: () => Library, online: () => boolean, revision
                 return
             }
             active?.cancel()
-            if (open !== owner) { release(); superseded = undefined; owner = open }
+            if (open !== owner) { release(); superseded = undefined; localPaper = false; owner = open }
             if (!scope) return
+            const doc = node.dataset.document!
+            function eligible() {
+                return !!(localPaper && size && input && tag && connected && online() && !constrained() &&
+                    transfers.requests > 0 && transfers.bytes >= size && (offers.get(doc + '/' + tag) ?? 0) < 2)
+            }
             if (foreground) forget()
             else {
                 keep()
-                if (tag && size) return
+                if (tag && size && !eligible()) return
             }
             if (checked === generation) return
             const request = new AbortController()
             const signal = request.signal
-            const doc = node.dataset.document!
             let slot: Awaited<ReturnType<Library['cover']>>
             let probe: Probe | undefined, fallback = false, upgrade = false, replacing = false
+            let retry: ReturnType<typeof setTimeout> | undefined
             const probes = foreground ? nearbyChecks : distantChecks
             function defer() {
                 if (active !== attempt) return
@@ -263,6 +281,8 @@ export function previews(library: () => Library, online: () => boolean, revision
                 remote.delete(download)
                 later.delete(render)
                 later.delete(download)
+                clearTimeout(retry)
+                uploads.delete(upload)
             } }
             active = attempt
             function done() {
@@ -295,10 +315,40 @@ export function previews(library: () => Library, online: () => boolean, revision
                 const pending = foreground ? remote : later
                 pending.set(download, { paper: !legacy && !!slot?.paper, defer })
             }
+            async function upload() {
+                if (!visible || !eligible() || signal.aborted || !slot) return done()
+                const key = doc + '/' + tag
+                const count = offers.get(key) ?? 0
+                // A canceled PUT may already have reached the server.
+                // Charge it on dispatch, even if a wake cancels this card.
+                const sent = () => offers.set(key, count + 1)
+                const outcome = await slot.offer(tag, transfers, sent).catch(() => 'retry')
+                if (signal.aborted) return
+                if (outcome === 'stored') offers.set(key, 2)
+                if (outcome === 'retry') {
+                    offers.set(key, count + 1)
+                    if (eligible()) {
+                        retry = setTimeout(() => {
+                            if (!offer()) done()
+                            else pump()
+                        }, 1500)
+                        return
+                    }
+                }
+                done()
+            }
+            function offer() {
+                if (signal.aborted || !eligible()) return false
+                uploads.set(upload, { paper: false, defer })
+                return true
+            }
             function inspect() {
-                if (signal.aborted || !connected || !foreground && (!!tag && !upgrade ||
+                // A warm, locally painted paper can help another browser
+                // even if this card never enters the viewport.
+                const opportunity = slot?.paper && (!size && !input || eligible())
+                if (signal.aborted || !connected || !foreground && (!!tag && !upgrade && !opportunity ||
                     allowance.bytes <= 0 || allowance.requests <= 0)) return done()
-                probe = { doc, tag, upgrade, signal, queue, done, changed() {
+                probe = { doc, tag, upgrade, signal, queue, done, offer, absent: !!tag && !size && !input, changed() {
                     superseded = tag
                     replacing = true
                 } }
@@ -315,6 +365,7 @@ export function previews(library: () => Library, online: () => boolean, revision
             async function hydrate() {
                 slot = await open.cover(doc, signal, foreground ? undefined : allowance).catch(() => undefined)
                 if (signal.aborted) return
+                localPaper = !!slot?.local && slot.paper
                 replacing = !!slot?.local && !!size && tag === slot.previousTag
                 if (!replacing) show(slot?.cached?.tag === superseded ? undefined : slot?.cached)
                 if (!slot) return done()

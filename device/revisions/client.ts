@@ -21,7 +21,7 @@ import { sealSource, type Source, type Prepared } from './import-source'
 import { previousEdits, PreviousEdits } from './browser-import'
 import { recent, type Cursor, type RecentSaves } from './recent'
 import { RotationRequest } from './rotation-request'
-import { coverInput, covers, coverSlot, legacyCover, selectedPage, type Cover } from './covers'
+import { paperPacket, coverInput, covers, coverSlot, legacyCover, selectedPage, type Cover } from './covers'
 
 import { checkCopySelection, copyPages, matchPages, originalPage, sealOrigin, staleCopy } from './duplicate'
 
@@ -325,6 +325,7 @@ type Folder = { document: string; metadata: string }
 // readers understand the marker. Only a tablet may clear its own marker.
 const browserTrash = '776566742d7765622d74726173682d31' // weft-web-trash-1
 
+type CoverHints = { needed: Set<string>; available: Set<string> }
 type Entry = Folder & { trashed_by?: string[]; excluded?: true; indexed?: string; book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
 const guard = Symbol()
 const sharedTemplates = Symbol()
@@ -1226,18 +1227,22 @@ export class Library {
     // disclosing search terms or reading live pages.
     // A changed remote tag cannot supersede a cover painted from a
     // browser draft. Look up queued streams once for the whole grid.
-    async changedCovers(prior: Map<string, string[]>, signal: AbortSignal) {
+    async changedCovers(prior: Map<string, string[]>, signal: AbortSignal, hints?: CoverHints) {
         const { store, entries } = this.#current
-        const changed = await this.searchChanges(prior, signal)
-        if (changed.size) {
+        const changed = await this.searchChanges(prior, signal, hints)
+        if (changed.size || hints?.needed.size || hints?.available.size) {
             const pending = new Set(await LocalLog.pendingStreams(store))
             for (const { document, book } of entries)
-                if (book && pending.has(book.library)) changed.delete(document)
+                if (book && pending.has(book.library)) {
+                    changed.delete(document)
+                    hints?.needed.delete(document)
+                    hints?.available.delete(document)
+                }
         }
         return changed
     }
 
-    async searchChanges(prior: Map<string, string[]>, signal: AbortSignal) {
+    async searchChanges(prior: Map<string, string[]>, signal: AbortSignal, hints?: CoverHints) {
         const { key, entries, token, signal: account, excluded, trash } = this.#current
         const docs = new Map<string, string>()
         const changes = new Set<string>()
@@ -1256,10 +1261,24 @@ export class Library {
             const authorization = 'Bearer ' + await credential(token, stop)
             const response = await fetch(key.relay + '/api/encrypted/v3/changes', {
                 method: 'POST', signal: stop, credentials: 'omit', redirect: 'error', cache: 'no-store',
-                headers: { authorization, 'content-type': 'application/json' }, body: JSON.stringify(batch),
+                headers: { authorization, 'content-type': 'application/json',
+                    accept: hints ? 'application/vnd.weft.covers+json' : 'application/json' },
+                body: JSON.stringify(batch),
             })
             if (!response.ok) throw Error('Could not refresh the search index')
-            const scopes: unknown = await response.json()
+            let scopes: unknown = await response.json()
+            if (hints && scopes && typeof scopes === 'object' && !Array.isArray(scopes)) {
+                const extra = scopes as Record<string, unknown>
+                for (const kind of ['needed', 'available'] as const) {
+                    const rows = extra[kind]
+                    if (!Array.isArray(rows) || rows.length > batch.length) throw Error('Invalid cover hints')
+                    for (const stream of rows) {
+                        if (!expected.delete(stream)) throw Error('Invalid cover hint')
+                        hints[kind].add(docs.get(stream)!)
+                    }
+                }
+                scopes = extra.changed
+            }
             stop.throwIfAborted()
             if (!Array.isArray(scopes) || scopes.length > batch.length) throw Error('Invalid inventory response')
             for (const scope of scopes) {
@@ -1350,16 +1369,49 @@ export class Library {
         const slot = await bookCover(session, entry, active)
         if (!active()) return
 
+        let candidate = slot.cached
         const publish = async (result: Cover): Promise<Cover | undefined> => {
             if (!active()) return
             const saved = await slot.save(result)
             if (!active()) return
+            if (saved) candidate = result
             return saved ? result : (await this.cover(document, signal))?.cached
         }
         // A scratch download cannot contain this browser's queued edits.
         const canDownload = async () => {
             if (slot.local && (await LocalLog.pendingStreams(store)).includes(book.library)) return false
             return active()
+        }
+        // Only a local render with a verified sheet fingerprint can seed
+        // another profile. A downloaded tablet thumbnail has no such proof.
+        const offer = async (tag: string, limit: PreviewAllowance, sent: () => void) => {
+            const current = candidate
+            if (book.kind === 'notebook' || !slot.local || !current?.input || !current.image ||
+                current.tag !== tag || !active() || limit.requests <= 0 || !await canDownload()) return
+            const vault = Vault.from_hex(book.library, book.key)
+            let data: Uint8Array | undefined
+            try { data = paperPacket(vault, current) } finally { vault.free() }
+            if (!data) return
+            const stop = AbortSignal.any([lifetime, AbortSignal.timeout(6000)])
+            const authorization = 'Bearer ' + await credential(session.token, stop)
+            stop.throwIfAborted()
+            if (!active() || limit.requests <= 0 || limit.bytes < data.length) return
+            limit.requests--
+            limit.bytes -= data.length
+            sent()
+            const response = await fetch(key.relay + '/api/encrypted/v3/' + book.library + '/browser-cover', {
+                method: 'PUT', signal: stop, cache: 'no-store', credentials: 'omit', redirect: 'error',
+                referrerPolicy: 'no-referrer',
+                headers: {
+                    authorization, 'x-weft-generation': String(root.generation), 'x-base-revision': tag,
+                    'x-weft-directory': key.library + '/' + root.main.tag, 'content-type': 'application/octet-stream',
+                },
+                body: new Uint8Array(data),
+            })
+            await response.body?.cancel()
+            if (response.ok) return 'stored'
+            if ([403, 404, 429, 507].includes(response.status)) limit.requests = 0
+            else if (response.status >= 500 || response.status === 408) return 'retry'
         }
         const fallback = async () => {
             if (!await canDownload()) return
@@ -1406,7 +1458,7 @@ export class Library {
                 return publish({ tag: reader.main.tag, image, input })
             } finally { reader.close() }
         }
-        return { cached: slot.cached, previousTag: slot.previous?.tag, upgrade: slot.upgrade,
+        return { offer, cached: slot.cached, previousTag: slot.previous?.tag, upgrade: slot.upgrade,
             expire: slot.expire, local: slot.local, paper: book.kind !== 'notebook', draw, fallback }
     }
 
