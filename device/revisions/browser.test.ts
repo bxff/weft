@@ -127,6 +127,24 @@ test('an aborted save cannot consume a number or a native clock, leave an object
     expect(retry.native[page]).toBe(16)
 })
 
+test('a confirmed listing is cached only on the clean local epoch prepared for it', async () => {
+    const db = new MemoryStorage(), log = new LocalLog(db, stream, undefined, wrap)
+    const first = (await log.receive([packet(1)]))!
+    const listing = { epoch: first, active: () => true }
+    const second = packet(2)
+    expect(await log.receive([second], undefined, { listing: { ...listing, active: () => false } })).toBeUndefined()
+    expect(await log.saved()).toEqual([packet(1)])
+    const installed = await log.receive([second], undefined, { listing })
+    if (!installed) throw Error('Listing was not cached')
+    expect(await db.get('v3/' + stream + '/changed')).toEqual(installed)
+    expect(installed).not.toEqual(first)
+    const { save } = await log.append(commit)
+    const stale = { epoch: installed, active: () => true }
+    expect(await log.receive([packet(3)], undefined, { listing: stale })).toBeUndefined()
+    expect(await log.pending()).toEqual([save])
+    expect((await log.saved()).map(row => row.commitment)).not.toContain(id(3))
+})
+
 test('only user edits advance the browser date, and a corrupt marker cannot substitute a pending save', async () => {
     const db = new MemoryStorage(), log = new LocalLog(db, stream, undefined, wrap)
     const date = 'v3/' + stream + '/modified'

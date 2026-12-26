@@ -365,6 +365,34 @@ type OpenLibrary = ReturnType<typeof listing> & {
     tip: string; bytes: Uint8Array
 }
 
+type CheckedListing = NonNullable<Awaited<ReturnType<Stream['checkListing']>>>
+type ListingReceipt = { entry: Entry; checked: CheckedListing; cover?: Cover; upgrade: boolean }
+
+function bookCover(session: OpenLibrary, entry: Entry, active: () => boolean, upgrade = false) {
+    const { key, store, root } = session
+    const book = entry.book!
+    return coverSlot(store, root.main.log, [key.relay, key.library, String(root.generation), entry.document],
+        book.library, JSON.stringify([book.revision, entry.indexed]), active, !upgrade && book.kind !== 'notebook')
+}
+
+// The old reader may have held a whole PDF. Reopen just its local journal
+// for the verified metadata receipt. A racing tab, removal or quota error
+// can drop this optimization without undoing a successful remote move.
+async function keepListing(session: OpenLibrary, receipt: ListingReceipt, active: () => boolean) {
+    const { entry, checked, cover, upgrade } = receipt
+    const { proposal, epoch, tag } = checked
+    const stream = new Stream({ ...entry.book!, relay: session.key.relay }, {
+        store: session.store, token: s => credential(session.token, s), signal: session.signal,
+    })
+    try {
+        const installed = await stream.cache.receive([proposal.save], proposal.objects,
+            { evict: false, listing: { epoch, active } })
+        if (!installed || !cover || !active()) return
+        const slot = await bookCover(session, entry, active, upgrade)
+        if (sameBytes(installed, slot.epoch) && !slot.cached) await slot.save({ tag, image: cover.image })
+    } finally { stream.close() }
+}
+
 // A tab saving a draft and another activating a new key cannot both
 // assume the draft was included. Share the lock for ordinary writes.
 const changing = new WeakSet<KeyValueStorage>()
@@ -1263,8 +1291,7 @@ export class Library {
                 current.book.revision === book.revision && current.indexed === entry.indexed
         }
         if (!active()) return
-        const slot = await coverSlot(store, root.main.log, [key.relay, key.library, String(root.generation), document],
-            book.library, JSON.stringify([book.revision, entry.indexed]), active, book.kind !== 'notebook')
+        const slot = await bookCover(session, entry, active)
         if (!active()) return
 
         const publish = async (result: Cover): Promise<Cover | undefined> => {
@@ -1544,6 +1571,8 @@ export class Library {
         if (source !== undefined && request.parent && !target) throw Error('Missing folder')
         const stale = Object.assign(Error('Read the item again'), { status: 409 })
         for (let attempt = 0; ; attempt++) {
+            // Refresh exclusions before opening children or flushing pending
+            // edits. A stale directory guard at commit would be too late.
             await this.refresh()
             const { root, entries, tip } = this.#current
             const visible = new Map(this.list(true).map(item => [item.document, item]))
@@ -1569,11 +1598,15 @@ export class Library {
             }
             // One of the relay's 128 rows is the directory. Never split a move.
             if (books > 127) throw Object.assign(Error('Move up to 127 notebooks at once'), { status: 413 })
-            const rows: Upload[] = []
+            const session = this.#current
+            const rows: Upload[] = [], receipts: ListingReceipt[] = []
             const next = entries.slice()
-            for (const [i, entry] of entries.entries()) {
-                const revision = selected.get(entry.document)
-                if (revision === undefined) continue
+            const active = () => this.#session === session && !this.#children.signal.aborted && !session.signal?.aborted
+            const prepare = async (i: number) => {
+                const entry = entries[i]!, revision = selected.get(entry.document)!
+                // Take the old slot before opening a cold child changes its
+                // local epoch. Only the exact signed pre-move tag may reuse it.
+                const prior = entry.book ? await bookCover(session, entry, active).catch(() => undefined) : undefined
                 const child = entry.book && await this.open(entry.document)
                 try {
                     // The atomic listing write compares the notebook and
@@ -1581,7 +1614,7 @@ export class Library {
                     // first so the comparison never includes a local-only save.
                     if (child && (await child.book.pending()).length) await child.book.main.sync()
                     const at = child ? child.book.main.version() : tip
-                    const { metadata: raw, row } = await (child?.book ?? root)[editListing](entry, at, revision, request, folders, source)
+                    const { metadata: raw, row, checked } = await (child?.book ?? root)[editListing](entry, at, revision, request, folders, source)
                     const meta = JSON.parse(raw)
                     const parent = meta.parent
                     if (parent && visible.get(parent)?.kind !== 'folder') throw Error('Missing folder')
@@ -1591,21 +1624,58 @@ export class Library {
                     let metadata = raw
                     if (shown && !row && shown.visibleName === meta.visibleName && shown.parent === parent &&
                         (shown.pinned ?? false) === (meta.pinned ?? false)) {
-                        if (openedTime(shown.lastOpened) >= openedTime(meta.lastOpened)) continue
+                        if (openedTime(shown.lastOpened) >= openedTime(meta.lastOpened)) return
                         metadata = JSON.stringify({ ...shown, lastOpened: meta.lastOpened })
                     } else if (shown && openedTime(shown.lastOpened) > openedTime(meta.lastOpened)) {
                         metadata = JSON.stringify({ ...meta, lastOpened: shown.lastOpened })
                     }
-                    if (metadata === entry.metadata && !row) continue
+                    if (metadata === entry.metadata && !row) return
                     const changed = { ...entry, metadata }
-                    if (row) changed.indexed = row.save.commitment
-                    if (row) rows.push(row)
+                    if (row) {
+                        changed.indexed = row.save.commitment
+                        rows[i] = row
+                        if (checked) {
+                            const cover = prior?.cached?.tag === row.tag ? prior.cached : undefined
+                            receipts.push({ entry: changed, checked, ...cover && { cover }, upgrade: !!prior?.upgrade })
+                        }
+                    }
                     next[i] = changed
                 } finally { child?.book.close() }
             }
+            // Keep one PDF at most in memory. Small unrelated notebooks can
+            // verify concurrently, but still commit as one ordered request.
+            const notes: number[] = [], paper: number[] = []
+            for (const [i, entry] of entries.entries()) {
+                if (!selected.has(entry.document)) continue
+                if (!entry.book) await prepare(i)
+                else if (entry.book.kind === 'notebook') notes.push(i)
+                else paper.push(i)
+            }
+            let failed = false
+            const worker = async (files: boolean) => {
+                while (!failed) {
+                    const i = (files ? paper.shift() : undefined) ?? notes.shift()
+                    if (i === undefined) return
+                    try { await prepare(i) } catch (error) { failed = true; throw error }
+                }
+            }
+            const prepared = await Promise.allSettled([worker(true), worker(false), worker(false)])
+            for (const result of prepared) if (result.status === 'rejected') throw result.reason
             if (next.every((entry, i) => entry === entries[i])) return
             try {
-                await this.#save(tip, next, rows.length ? rows : undefined)
+                await this.#save(tip, next, rows.length ? rows.filter(Boolean) : undefined)
+                if (receipts.length && active()) await keyLock(session.store, false, async () => {
+                    for (const receipt of receipts) {
+                        const { document, book, indexed } = receipt.entry
+                        const current = () => {
+                            if (!active() || session.excluded.has(document) || session.trash.has(document)) return false
+                            const entry = session.entries.find(item => item.document === document)
+                            return !!entry?.book && entry.indexed === indexed && entry.book.library === book!.library &&
+                                entry.book.key === book!.key && entry.book.revision === book!.revision
+                        }
+                        if (current()) await keepListing(session, receipt, current).catch(() => {})
+                    }
+                }).catch(() => {})
                 return
             } catch (e) {
                 if (attempt >= 2 || (e as { status?: number })?.status !== 412) throw e
@@ -2560,9 +2630,10 @@ export class Notebook {
         if (!entry.book || metadata === before) return { metadata }
         const changes = new EditSet(), encoder = new TextEncoder()
         changes.put(key, encoder.encode(before), encoder.encode(metadata))
-        const {save,objects}=await this.main.propose(changes,'listing',tip)
-        if(objects?.size) await this.main.stage({objects})
-        return {metadata,row:{stream:this.library,tag:tip,save}}
+        const proposal = await this.main.propose(changes, 'listing', tip)
+        if (proposal.objects?.size) await this.main.stage(proposal)
+        const checked = await this.main.checkListing(proposal, tip)
+        return { metadata, row: { stream: this.library, tag: tip, save: proposal.save }, checked }
     }
 
     trace(){

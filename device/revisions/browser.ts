@@ -408,7 +408,11 @@ export class LocalLog {
     }
 
     async receive(saves: Save[], objects?: ReadonlyMap<string, Uint8Array>,
-        { evict = true, repair }: { evict?: boolean; repair?: Uint8Array | undefined } = {}) {
+        { evict = true, repair, listing }: {
+            evict?: boolean
+            repair?: Uint8Array | undefined
+            listing?: { epoch: Uint8Array; active(): boolean }
+        } = {}) {
         const rows = new Map<string, Save>()
         const declared = new Set<string>()
         for (const save of saves) {
@@ -422,8 +426,11 @@ export class LocalLog {
         const keys = [...rows.keys()].flatMap(id => [
             this.root + 'seen/' + id, this.root + 'save/' + id, this.outbox + id,
         ])
+        const epoch = random()
+        if (listing) keys.push(this.epoch)
         if (repair) keys.push(this.holdKey)
         const changed = await this.store.update(keys, before => {
+            if (listing && (!listing.active() || !sameBytes(listing.epoch, before[rows.size * 3]!))) return { result: false }
             if (repair && !sameBytes(repair, before.at(-1)!)) throw Error('Comparison changed')
             const writes: Write[] = []
             const refs = new Set<string>()
@@ -459,10 +466,11 @@ export class LocalLog {
             if (!writes.length) return { result: false }
             const needed = objects && new Map([...objects].filter(([id]) => refs.has(id)))
             const require = this.writeObjects(writes, refs, needed)
-            writes.push([this.epoch, random()])
+            writes.push([this.epoch, epoch])
             return { result: true, writes, require }
         }, { evict })
-        if (changed && !repair) notifyBrowser(this.store, 'content')
+        if (changed && !repair && !listing) notifyBrowser(this.store, 'content')
+        return changed ? epoch : undefined
     }
 
     private manifests(bytes: Uint8Array | null) {

@@ -235,19 +235,29 @@
                 <span class="wf-library-card-title" title={item.metadata.visibleName}>{item.metadata.visibleName}</span>
                 {#if item.availability}<span class="sr-only">{syncLabel(item)}</span>{/if}
             {/snippet}
-            {#if selecting() || item.availability}
-                <button class="wf-library-card-link block w-full text-left cursor-pointer" disabled={busy || selecting() && !!item.availability}
+            {#if item.availability}
+                <button class="wf-library-card-link block w-full text-left cursor-pointer" disabled={busy || selecting()}
                     aria-describedby={item.metadata.pinned ? 'library-pinned' : undefined}
-                    aria-pressed={selecting() && !item.availability ? checked.has(id) : undefined}
-                    onclick={() => selecting() ? toggle(id) : visit(item)}>
+                    onclick={() => visit(item)}>
                     {@render card()}
                 </button>
             {:else}
-                <a class="wf-library-card-link block w-full text-left cursor-pointer" href={'/library#' + library.id + '/app/' + id}
+                <!-- Keep the image, observer and blob URL through selection changes. -->
+                <a class="wf-library-card-link block w-full text-left cursor-pointer"
+                    href={selecting() ? undefined : '/library#' + library.id + '/app/' + id}
+                    role={selecting() ? 'button' : undefined}
+                    tabindex={selecting() ? 0 : undefined}
+                    aria-pressed={selecting() ? checked.has(id) : undefined}
                     aria-describedby={item.metadata.pinned ? 'library-pinned' : undefined}
-                    inert={busy} draggable={!readOnly}
+                    inert={busy} draggable={!readOnly && !selecting()}
                     ondragstart={e => drag(e, item)} ondragend={() => { dragged = undefined; target = '' }}
+                    onkeydown={event => {
+                        if (!selecting() || event.key !== ' ' && event.key !== 'Enter') return
+                        event.preventDefault()
+                        if (!event.repeat) toggle(id)
+                    }}
                     onclick={event => {
+                        if (selecting()) { event.preventDefault(); toggle(id); return }
                         if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
                         event.preventDefault()
                         visit(item)

@@ -121,5 +121,5 @@ export async function coverSlot(store: KeyValueStorage, root: ClientLog, scope: 
         if (saved) packet = next
         return saved
     }
-    return { cached, upgrade: upgrade && !!cached?.image, local: !!epoch, save }
+    return { cached, epoch, upgrade: upgrade && !!cached?.image, local: !!epoch, save }
 }
