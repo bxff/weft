@@ -12,7 +12,10 @@ function pageSize(page: PDFPageProxy) {
 
 export async function paintPage(page: PDFPageProxy, signal: AbortSignal, preview = false): Promise<PaperImage> {
     const { w, h, scale } = pageSize(page)
-    const viewport = page.getViewport({ scale: preview ? Math.min(scale, 320 / Math.max(w, h)) : scale })
+    // Match the cover's supersampled canvas. Scaling a 320 px raster up
+    // and then down again loses fine lettering on dense title pages.
+    const viewport = page.getViewport({ scale: preview ? Math.min(768 / w, 1024 / h) : scale })
+    if (viewport.width < 1 || viewport.height < 1) throw Error('Invalid PDF dimensions')
     const canvas = document.createElement('canvas')
     canvas.width = viewport.width
     canvas.height = viewport.height
@@ -43,7 +46,7 @@ async function renderer() {
 
 // PDF.js may leave a loading promise pending after destroy(). Release the
 // preview slot on cancellation even during worker startup or page decoding.
-async function whileOpen<T>(work: Promise<T>, signal: AbortSignal) {
+export async function whileOpen<T>(work: Promise<T>, signal: AbortSignal) {
     let cancel!: () => void
     const stopped = new Promise<never>((_, reject) => { cancel = () => reject(signal.reason) })
     signal.addEventListener('abort', cancel, { once: true })

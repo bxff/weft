@@ -143,6 +143,23 @@ try {
             for (const name of ['A', 'B', 'C', 'D']) console.log(await seedCover(name))
             break
         case 'photo': console.log(await seedCover('Photo', true)); break
+        case 'redirect-cover':
+        case 'note-cover': {
+            const item = owner.list().find(item => item.kind === 'pdf')!
+            const { book, tip } = await owner.open(item.document)
+            try {
+                const content = JSON.parse(new TextDecoder().decode(await book.read(tip, 'content')))
+                const [, second, third] = content.cPages.pages
+                content.coverPageNumber = 1
+                if (action === 'redirect-cover') {
+                    const old = second.redir
+                    second.redir = third.redir
+                    third.redir = old
+                } else second.redir = { timestamp: '0:31', value: -1 }
+                await book.main.commit(new Map([['content', encoder.encode(JSON.stringify(content))]]))
+            } finally { book.close() }
+            break
+        }
         case 'blank-paper':
         case 'replace-paper': await replacePaper(); break
         case 'status': await postStatus(); break

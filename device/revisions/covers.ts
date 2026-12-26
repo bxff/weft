@@ -57,16 +57,25 @@ export function selectedPage(pages: string[], content: {
 // The directory key protects both the pixels and inventory tag. Only an
 // opaque slot and ciphertext size are visible in the browser's cache index.
 export async function coverSlot(store: KeyValueStorage, root: ClientLog, scope: string[], stream: string,
-    listing: string, active: () => boolean) {
+    listing: string, active: () => boolean, paper = false) {
     const path = prefix + digest([...scope, stream])
     const cursor = 'v3/' + stream + '/changed'
     const [prior, epoch] = await store.getPair(path, cursor)
     let packet = prior
-    const binding = path + '/' + digest([listing, epoch && Vault.id(epoch)])
+    const priorBinding = path + '/' + digest([listing, epoch && Vault.id(epoch)])
+    const binding = paper ? priorBinding + '/paper-2' : priorBinding
+    let upgrade = false
     let cached: Cover | undefined
     if (active() && packet && packet.length <= (4 << 20) + 256) {
         try {
-            const bytes = root.open_local(binding, packet)
+            // Display an authenticated older raster while the higher resolution
+            // replacement is prepared. Never relax the document/epoch binding.
+            let bytes: Uint8Array
+            try { bytes = root.open_local(binding, packet) } catch (error) {
+                if (!paper) throw error
+                bytes = root.open_local(priorBinding, packet)
+                upgrade = true
+            }
             const tag = decoder.decode(bytes.subarray(0, 64))
             const image = bytes.length > 64 ? bytes.subarray(64) : undefined
             if (/^[0-9a-f]{64}$/.test(tag) && (!image || validCover(image))) cached = { tag, image }
@@ -112,5 +121,5 @@ export async function coverSlot(store: KeyValueStorage, root: ClientLog, scope: 
         if (saved) packet = next
         return saved
     }
-    return { cached, local: !!epoch, save }
+    return { cached, upgrade: upgrade && !!cached?.image, local: !!epoch, save }
 }
