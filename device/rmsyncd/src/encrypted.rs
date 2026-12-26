@@ -233,6 +233,7 @@ impl Local<'_> {
 
 enum Join {
     Waiting,
+    AwaitingReceipt,
     Untouched,
     Recheck,
 }
@@ -1033,11 +1034,11 @@ impl Notebook {
 
     // Local enrollment never waits for the network. While one copy is
     // waiting for an editor reload the other can still exchange changes.
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(test)]
     async fn join(&mut self, local: Local<'_>, pin: &str, deferred: bool) -> io::Result<bool> {
         Ok(!matches!(
             self.join_state(local, pin, deferred).await?,
-            Join::Waiting
+            Join::Waiting | Join::AwaitingReceipt
         ))
     }
 
@@ -1080,7 +1081,12 @@ impl Notebook {
         let slot = relay::SCANS.acquire().await.unwrap();
         let selected = tokio::task::block_in_place(|| {
             let mut pins = if self.kind.is_some() {
-                self.restore_pins(root, pin, writer, deferred && local.stock.is_some())?
+                let Some(pins) =
+                    self.restore_pins(root, pin, writer, local.stock.map(|_| deferred))?
+                else {
+                    return Ok(None);
+                };
+                pins
             } else {
                 Pins {
                     selected: pin.to_owned(),
@@ -1090,10 +1096,13 @@ impl Notebook {
             if (!joined || staged) && !self.restore_missing(local, &pins.selected, writer)? {
                 self.capture(local, Some(&mut pins))?;
             }
-            Ok::<_, io::Error>(pins.selected)
+            Ok::<_, io::Error>(Some(pins.selected))
         })?;
         drop(slot);
         local.verify_document(&self.document)?;
+        let Some(selected) = selected else {
+            return Ok(Join::AwaitingReceipt);
+        };
         self.finish_restore(local.state, writer, &selected).await?;
         Ok(Join::Recheck)
     }
@@ -2253,7 +2262,9 @@ mod tests {
         let page = state.store.page_path(doc, page);
         let tree = root.path().join(".tree");
         fs::write(&tree, b"stock")?;
-        assert!(book.join(install, &pin, false).await.is_err());
+        assert!(matches!(book.join_state(install, &pin, false).await?, Join::AwaitingReceipt));
+        assert!(!page.exists());
+        assert!(book.journal.lock().unwrap().head(&writer).is_none());
         confirm(&mut book.journal.lock().unwrap())?;
         assert!(!book.join(capture, &pin, false).await?);
         assert!(!page.exists());

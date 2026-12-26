@@ -456,17 +456,15 @@ impl Directory {
             // The directory scan checks sidecars and membership. Also
             // fence same-name edits to the primary and new install markers
             // right before the stopped generation can be handed back.
+            recheck(&expected)?;
             for (doc, hold) in holds {
-                let book = self
-                    .opened
-                    .get(doc)
-                    .and_then(Option::as_ref)
-                    .ok_or_else(invalid)?;
-                if !hold.unchanged(&state.store, doc, &book.stock)? {
+                // recheck() verified every archived file, including siblings.
+                if matches!(&hold.primary, HeldPrimary::Partial(files) if expected.get(doc) != Some(files))
+                    || !hold.unchanged(&state.store, doc)?
+                {
                     return Err(invalid());
                 }
             }
-            recheck(&expected)?;
             // Archived Trash bypasses OpenBook::project. Retire its old
             // pending flag only after the stopped scan has succeeded.
             for doc in self.trash[1].keys() {
@@ -685,18 +683,32 @@ impl OpenBook {
             self.stock_state = StockState::Unresolved;
             return Err(failure.kind.into());
         }
+        // A metadata-only download has no full inventory. Pin its available
+        // files before enrollment so disappearance also aborts the handoff.
+        let partial = files.filter(|_| input.files.is_none()).and_then(|f| {
+            download_inputs(&copy.state.store, doc, Some(f))
+                .ok()
+                .filter(|present| {
+                    !present.contains_key("content") && present.contains_key("metadata")
+                })
+        });
         let mut captured = None;
+        let mut waiting = false;
         let result = async {
             if deferred && files.is_none() && !self.journal.lock().unwrap().fully_confirmed() {
                 // With no stock files to preserve, only this install has to wait.
                 return Ok(false);
             }
-            if !book.join(copy, &self.key.revision, deferred).await? {
-                return if files.is_some() {
-                    Err(io::Error::other("Stock notebook is incomplete"))
-                } else {
-                    Ok(false)
-                };
+            match book.join_state(copy, &self.key.revision, deferred).await? {
+                Join::AwaitingReceipt => {
+                    waiting = true;
+                    return Ok(false);
+                }
+                Join::Waiting if files.is_some() => {
+                    return Err(io::Error::other("Stock notebook is incomplete"))
+                }
+                Join::Waiting => return Ok(false),
+                Join::Untouched | Join::Recheck => {}
             }
             if let Some(f) = files.filter(|f| !f.siblings.is_empty()) {
                 return book.siblings(copy, &f.siblings).await;
@@ -723,6 +735,7 @@ impl OpenBook {
         }
         .await;
         self.stock = std::mem::take(&mut book.stamps);
+        let pending_files = waiting.then(|| input.files.take()).flatten();
         // Do not release the stopped generation on an unchanged failure.
         // Incomplete downloads and ancestry checks can advance independently.
         self.stock_failure = match &result {
@@ -733,6 +746,7 @@ impl OpenBook {
         };
         self.stock_state = match &result {
             Err(_) => StockState::Unresolved,
+            Ok(_) if waiting => StockState::Unresolved,
             Ok(_) if relay::held(&self.journal.lock().unwrap()) => StockState::Unresolved,
             Ok(false) if files.is_none() => self.stock_state,
             Ok(_) if files.is_some_and(|f| !f.siblings.is_empty()) => StockState::Unresolved,
@@ -749,15 +763,24 @@ impl OpenBook {
             Ok(_) => StockState::Clear,
         };
         self.stock_reader_update = result.as_ref().is_err_and(reader_update);
-        if self.stock_reader_update && copy.deliver {
+        if waiting || self.stock_reader_update && copy.deliver {
             let writer = copy.writer.ok_or_else(invalid)?;
             let log = self.journal.lock().unwrap();
             let joined = log.head(writer).is_some();
-            if !log.install_blocked() && reader_can_wait(files, joined, captured.is_some()) {
+            if !log.install_blocked()
+                && (waiting && !joined || reader_can_wait(files, joined, captured.is_some()))
+            {
                 drop(log);
                 let store = &copy.state.store;
-                let hold = ReaderHold {
-                    absent: files.is_none(),
+                let hold = InstallHold {
+                    primary: match files {
+                        None => HeldPrimary::Absent,
+                        Some(_) if waiting => match pending_files {
+                            Some(complete) => HeldPrimary::Captured(complete),
+                            None => HeldPrimary::Partial(partial.ok_or_else(invalid)?),
+                        },
+                        Some(_) => HeldPrimary::Captured(self.stock.clone()),
+                    },
                     marker: store
                         .xochitl_dir
                         .join(doc)
@@ -765,10 +788,12 @@ impl OpenBook {
                     staged: store.xochitl_dir.join(book.staged_metadata(writer)),
                 };
                 // Never reinterpret a failed check as a partial download.
-                if copy.verify().is_ok() && hold.unchanged(store, doc, &self.stock).unwrap_or(false)
-                {
+                if copy.verify().is_ok() && hold.unchanged(store, doc).unwrap_or(false) {
                     return Ok(Projection::Held(captured.unwrap_or(false), hold));
                 }
+            }
+            if waiting {
+                return Err(invalid());
             }
         }
         result.map(Projection::Applied)
@@ -777,27 +802,37 @@ impl OpenBook {
 
 enum Projection {
     Applied(bool),
-    Held(bool, ReaderHold),
+    Held(bool, InstallHold),
 }
 
-struct ReaderHold {
-    absent: bool,
+enum HeldPrimary {
+    Absent,
+    // keep_partial and download_inputs prove this copy even if only
+    // metadata has arrived. A full inventory would require .content.
+    Partial(Files),
+    Captured(Files),
+}
+
+struct InstallHold {
+    primary: HeldPrimary,
     marker: PathBuf,
     staged: PathBuf,
 }
 
-impl ReaderHold {
-    // Only an untouched first install or a new, unstaged delivery may
-    // wait for firmware independently of the stopped stock generation.
-    fn unchanged(&self, store: &crate::store::Store, doc: &str, stock: &Files) -> io::Result<bool> {
+impl InstallHold {
+    // Only untouched, unstaged files can wait for firmware or a receipt
+    // independently of the stopped generation. Never adopt them as a base.
+    fn unchanged(&self, store: &crate::store::Store, doc: &str) -> io::Result<bool> {
         store.check_local_lock(doc)?;
         if !restore::absent(&self.staged)? || !restore::absent(&self.marker)? {
             return Ok(false);
         }
-        if self.absent {
-            restore::absent(&store.xochitl_dir.join(doc))
-        } else {
-            Ok(!stock.is_empty() && inventory(store, doc)? == *stock)
+        match &self.primary {
+            HeldPrimary::Absent => restore::absent(&store.xochitl_dir.join(doc)),
+            HeldPrimary::Partial(_) => Ok(true),
+            HeldPrimary::Captured(stock) => {
+                Ok(!stock.is_empty() && inventory(store, doc)? == *stock)
+            }
         }
     }
 }
@@ -2004,7 +2039,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
     let second = "20000000-1111-2222-3333-444444444444";
     let page = "10000000-1111-2222-3333-444444444444";
     let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
-    for (stage, notified) in (0..19).flat_map(|stage| [(stage, false), (stage, true)]) {
+    for (stage, notified) in (0..21).flat_map(|stage| [(stage, false), (stage, true)]) {
         let modern = serde_json::to_vec(&serde_json::json!({
             "fileType":"pdf","formatVersion":2,"pageCount":2,
             "cPages":{"uuids":[],"original":{"timestamp":"0:1","value":2},"pages":[
@@ -2077,13 +2112,17 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             || Ok(()),
         )?;
         let pin = log.head(&scope).unwrap();
-        log.confirm(&log.inventory())?;
+        if stage != 20 {
+            log.confirm(&log.inventory())?;
+        }
+        let mut remote = sync.connect(&scope, Some(pin.clone()))?;
+        remote.select_book();
         let folder = root.join(doc);
         if stage < 3 {
             fs::create_dir(&folder)?;
             fs::write(folder.join(format!(".weft-enroll-{writer}")), &pin)?;
-        } else if stage == 3 {
-            let editor = "03".repeat(16);
+        } else if matches!(stage, 3 | 19 | 20) {
+            let editor = remote.writer.clone();
             log.attach(&editor, Provenance::Editor, None)?;
             log.capture(
                 &editor,
@@ -2123,7 +2162,13 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
         reg.lock()
             .unwrap()
             .insert(doc.into(), (scope.clone(), signal));
-        dir.local.deferred.insert(scope, 0);
+        if stage == 19 {
+            let signal = reg.lock().unwrap()[doc].1.clone();
+            assert!(signal.resume(&remote, &log));
+            assert!(signal.ready());
+        } else {
+            dir.local.deferred.insert(scope, 0);
+        }
         let log = Arc::new(Mutex::new(log));
         dir.opened
             .insert(doc.into(), Some(OpenBook::new(&key, &log)));
@@ -2164,6 +2209,86 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             dir.offline.report(&mut health);
             health["pairedPending"].clone()
         };
+        if matches!(stage, 19 | 20) {
+            // Stock has the original. The editor has a newer local save.
+            // Stage 20 also lacks the initial receipt for a Free reservation.
+            // Waiting for a receipt must not prevent the next download.
+            fs::write(root.join(format!("{doc}.metadata")), metadata)?;
+            // rm-sync may deliver the listing one session before the payload.
+            for baseline in [false, true] {
+                assert!(!scan(&mut dir, baseline).await?);
+                assert_eq!(paired(&dir), 1);
+                assert!(!root.join(format!("{doc}.content")).exists());
+                assert!(!root.join(format!("{doc}.pdf")).exists());
+                assert!(log.lock().unwrap().head(&writer).is_none());
+            }
+            fs::write(root.join(format!("{doc}.pdf")), pdf)?;
+            fs::write(root.join(format!("{doc}.content")), content)?;
+            for baseline in [false, true] {
+                assert!(!scan(&mut dir, baseline).await?);
+                assert_eq!(paired(&dir), 1);
+                assert_eq!(
+                    fs::read(root.join(format!("{doc}.metadata")))?,
+                    metadata.as_bytes()
+                );
+                assert!(!folder.join(format!(".weft-enroll-{writer}")).exists());
+                assert!(!root.join(format!(".weft-install-{writer}-{doc}")).exists());
+                let log = log.lock().unwrap();
+                assert!(log.head(&writer).is_none());
+                assert!(log.unpublished(&remote.writer));
+            }
+            // At the last generation check a new staged file or enrollment
+            // marker is absent from the ordinary native inventory.
+            let marker = if notified {
+                fs::create_dir_all(&folder)?;
+                folder.join(format!(".weft-enroll-{writer}"))
+            } else {
+                root.join(format!(".weft-install-{writer}-{doc}"))
+            };
+            use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+            let calls = AtomicUsize::new(0);
+            let listing = root.join(format!("{doc}.content"));
+            for step in 0..4 {
+                let last = calls.swap(0, Relaxed);
+                dir.moves.begin(&entries)?;
+                let result = dir
+                    .mirror(
+                        &entries,
+                        &reg,
+                        &stock,
+                        &|| {
+                            let n = calls.fetch_add(1, Relaxed) + 1;
+                            if step == 1 && n == last {
+                                fs::write(&marker, b"late").unwrap();
+                            } else if step == 3 && n + 2 == last {
+                                fs::remove_file(&listing).unwrap();
+                            }
+                            true
+                        },
+                        true,
+                        (&sync, &mut vec![]),
+                    )
+                    .await;
+                assert_eq!(result.is_err(), step % 2 == 1);
+                if step == 1 {
+                    assert_eq!(fs::read(&marker)?, b"late");
+                    fs::remove_file(&marker)?;
+                }
+            }
+            assert!(!listing.exists());
+            assert!(!scan(&mut dir, true).await?);
+            assert!(log.lock().unwrap().head(&writer).is_none());
+            fs::write(&listing, content)?;
+            {
+                let mut log = log.lock().unwrap();
+                let receipt = log.inventory();
+                log.confirm(&receipt)?;
+            }
+            scan(&mut dir, true).await?;
+            assert!(log.lock().unwrap().head(&writer).is_some());
+            assert_eq!(paired(&dir), 0);
+            continue;
+        }
         if stage == 12 {
             // The stock service still has the original PDF page map. Verify
             // bytes and mapping independently before upgrading the catalogue.

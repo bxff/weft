@@ -135,6 +135,12 @@ impl Signal {
         self.transferring.try_lock().is_err()
     }
 
+    pub(super) fn resume(&self, relay: &Relay, log: &Journal) -> bool {
+        let ready = relay.ready(log);
+        self.ready.store(ready, Ordering::Release);
+        self.pending(relay, log) || (!ready && relay.from.is_some())
+    }
+
     pub fn ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
@@ -294,12 +300,7 @@ pub(super) async fn run(
     signal: Arc<Signal>,
     root: Option<Arc<Signal>>,
 ) {
-    let mut active = {
-        let log = journal.lock().unwrap();
-        let ready = relay.ready(&log);
-        signal.ready.store(ready, Ordering::Release);
-        signal.pending(&relay, &log) || (!ready && relay.from.is_some())
-    };
+    let mut active = signal.resume(&relay, &journal.lock().unwrap());
     let mut retry = Duration::from_secs(5);
     loop {
         if !active || signal.paused() {
