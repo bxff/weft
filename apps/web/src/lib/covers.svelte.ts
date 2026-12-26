@@ -193,7 +193,7 @@ export function previews(library: () => Library, online: () => boolean, revision
 
     return (node: HTMLImageElement) => {
         let tag = '', input: string | undefined, owner = library(), size = 0, checked = ''
-        let superseded: string | undefined, localPaper = false
+        let superseded: string | undefined, localSource = false
         let active: Attempt | undefined
         let near = $state(false)
         const card = node.parentElement!
@@ -246,11 +246,11 @@ export function previews(library: () => Library, online: () => boolean, revision
                 return
             }
             active?.cancel()
-            if (open !== owner) { release(); superseded = undefined; localPaper = false; owner = open }
+            if (open !== owner) { release(); superseded = undefined; localSource = false; owner = open }
             if (!scope) return
             const doc = node.dataset.document!
             function eligible() {
-                return !!(localPaper && size && input && tag && connected && online() && !constrained() &&
+                return !!(localSource && size && input && tag && connected && online() && !constrained() &&
                     transfers.requests > 0 && transfers.bytes >= size && (offers.get(doc + '/' + tag) ?? 0) < 2)
             }
             if (foreground) forget()
@@ -343,9 +343,9 @@ export function previews(library: () => Library, online: () => boolean, revision
                 return true
             }
             function inspect() {
-                // A warm, locally painted paper can help another browser
-                // even if this card never enters the viewport.
-                const opportunity = slot?.paper && (!size && !input || eligible())
+                // Both notebooks and PDFs can receive a late cover from
+                // another browser, even when the card stays offscreen.
+                const opportunity = !size && !input || eligible()
                 if (signal.aborted || !connected || !foreground && (!!tag && !upgrade && !opportunity ||
                     allowance.bytes <= 0 || allowance.requests <= 0)) return done()
                 probe = { doc, tag, upgrade, signal, queue, done, offer, absent: !!tag && !size && !input, changed() {
@@ -365,7 +365,7 @@ export function previews(library: () => Library, online: () => boolean, revision
             async function hydrate() {
                 slot = await open.cover(doc, signal, foreground ? undefined : allowance).catch(() => undefined)
                 if (signal.aborted) return
-                localPaper = !!slot?.local && slot.paper
+                localSource = !!slot?.local
                 replacing = !!slot?.local && !!size && tag === slot.previousTag
                 if (!replacing) show(slot?.cached?.tag === superseded ? undefined : slot?.cached)
                 if (!slot) return done()
@@ -385,7 +385,9 @@ export function previews(library: () => Library, online: () => boolean, revision
             const foreground = near
             const connected = enabled && online() && (foreground || !limited)
             const scope = enabled ? [refresh, foreground, connected].join('/') : ''
-            const generation = foreground ? scope + '/' + checkedRevision : scope
+            // A visible card stays online in data saver. Recheck the offer
+            // when the restriction ends, without interrupting its current read.
+            const generation = foreground ? scope + '/' + checkedRevision + '/' + limited : scope
             untrack(() => start(open, foreground, connected, scope, generation))
         })
         return { destroy() {

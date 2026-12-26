@@ -183,3 +183,72 @@ test('old pen coordinates use the mapped PDF crop and rotation, including a loos
         expect(mark.width).toBe(Math.round(10 * scale))
     }
 })
+
+test('another browser can show large handwritten notebooks without loading their history', async ({ page, browser, baseURL }) => {
+    await page.addInitScript(() => {
+        const network = Object.assign(new EventTarget(), { saveData: true, effectiveType: '4g' })
+        Object.defineProperty(navigator, 'connection', { value: network, configurable: true })
+        window.addEventListener('resume-preview', () => {
+            network.saveData = false
+            network.dispatchEvent(new Event('change'))
+        })
+    })
+    const code = await createLibrary(page)
+    const ink = await readFile('fixtures/mako-p1.rm')
+    // Seven sheets of native ink put the encrypted notebook above the
+    // background download limit without a PDF or a custom attachment.
+    const pages = Array.from({ length: 7 }, () => crypto.randomUUID())
+    const book = zip([
+        [id + '.metadata', metadata],
+        [id + '.content', JSON.stringify({ formatVersion: 1, fileType: 'notebook', pages })],
+        [id + '.pagedata', 'Blank\n'.repeat(pages.length)],
+        ...pages.map((p): [string, Buffer] => [id + '/' + p + '.rm', ink]),
+    ])
+    const uploads: number[] = []
+    let stream = ''
+    page.on('response', r => {
+        if (!r.url().endsWith('/browser-cover')) return
+        uploads.push(r.status())
+        stream = r.url().slice(0, -'browser-cover'.length)
+    })
+    const checked = page.waitForResponse(r => r.url().endsWith('/changes') && r.request().headers().accept?.includes('weft.covers') === true)
+    await page.getByLabel('Import files').setInputFiles(input('Handwriting.rmdoc', book))
+    const selector = '.wf-library-cover img'
+    const source = page.locator(selector)
+    await expect(source).toBeVisible({ timeout: 30_000 })
+    // The encrypted preview carries an extra PNG chunk. Compare pixels.
+    const image = (p: Page) => p.locator(selector).evaluate(async (node: HTMLImageElement) => {
+        await node.decode()
+        const canvas = document.createElement('canvas')
+        canvas.width = node.naturalWidth
+        canvas.height = node.naturalHeight
+        const ctx = canvas.getContext('2d')!
+        ctx.drawImage(node, 0, 0)
+        const bytes = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+        return [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))]
+    })
+    const original = await image(page)
+    await checked
+    expect(uploads).toEqual([])
+    await page.evaluate(() => window.dispatchEvent(new Event('resume-preview')))
+    await expect.poll(() => uploads, { timeout: 15_000 }).toEqual([204])
+    const cold = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+    try {
+        const reads: string[] = []
+        cold.on('request', r => {
+            if (r.url().startsWith(stream)) reads.push(r.url().slice(stream.length).split('/')[0]!)
+        })
+        await login(cold)
+        await unlock(cold, code)
+        await expect(cold.locator(selector)).toBeVisible()
+        expect(await image(cold)).toEqual(original)
+        await cold.reload()
+        await expect(cold.locator(selector)).toBeVisible()
+        expect(await image(cold)).toEqual(original)
+        expect(reads.filter(op => op === 'cover')).toHaveLength(1)
+        expect(reads).not.toContain('read')
+        expect(reads).not.toContain('objects')
+        expect(reads).not.toContain('browser-cover')
+        expect(uploads).toEqual([204])
+    } finally { await cold.close() }
+})
