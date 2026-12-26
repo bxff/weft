@@ -49,6 +49,7 @@ pub(super) struct Failure {
     retry_at: Instant,
     backoff: Duration,
     pub(super) kind: io::ErrorKind,
+    index: Option<crate::store::IndexMismatch>,
 }
 
 impl Failure {
@@ -81,13 +82,40 @@ impl Failure {
         Self {
             input,
             kind: error,
+            index: None,
             retry_at: Instant::now() + backoff,
             backoff,
         }
     }
 
+    fn for_install(
+        previous: Option<Self>,
+        input: Inputs,
+        error: &io::Error,
+        quiet: Option<Duration>,
+    ) -> Self {
+        if let Some(mismatch) = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<crate::store::IndexMismatch>())
+        {
+            // Replaying the same signed predecessor costs much more than
+            // rechecking a lock. Wake early on a new index or journal input.
+            let mut hold = Self::new(
+                previous,
+                input,
+                error.kind(),
+                Some(Duration::from_secs(120)),
+            );
+            hold.index = Some(mismatch.clone());
+            return hold;
+        }
+        Self::new(previous, input, error.kind(), quiet)
+    }
+
     pub(super) fn unchanged(&self, input: &Inputs) -> bool {
-        self.retry_at > Instant::now() && self.input == *input
+        self.retry_at > Instant::now()
+            && self.input == *input
+            && self.index.as_ref().is_none_or(|index| index.unchanged())
     }
 }
 
@@ -159,10 +187,10 @@ impl Worker {
                 let quiet = (error.kind() == io::ErrorKind::WouldBlock)
                     .then(|| copy.state.store.quiet_in(&book.document))
                     .flatten();
-                Some(Failure::new(
+                Some(Failure::for_install(
                     self.failure.take(),
                     input,
-                    error.kind(),
+                    error,
                     quiet,
                 ))
             }

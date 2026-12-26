@@ -480,8 +480,9 @@ async fn interrupted_installs_converge() {
         let result = AssertUnwindSafe(async {
             exercise(&case, &mut probe).await?;
             crash.run(&mut probe).await?;
-            if seed % 16 == 0 {
-                crash::indexed_restart(seed / 16, &mut probe).await?;
+            // A default nine-seed run hits each real index failure family.
+            if seed % 4 == 0 {
+                crash::indexed_restart(seed / 4, &mut probe).await?;
             }
             Ok::<_, io::Error>(())
         })
