@@ -8,7 +8,7 @@ export function zip(members: [string, Uint8Array | string][], failCrc = false) {
     for (const [name, value] of members) {
         const filename = Buffer.from(name)
         const data = typeof value === 'string' ? Buffer.from(value) : value
-        const stored = data.length >= 100_000_000
+        const stored = name === 'mimetype' || data.length >= 100_000_000
         const compressed = stored ? data : deflateRawSync(data)
         const header = Buffer.alloc(30)
         header.writeUInt32LE(0x04034b50)

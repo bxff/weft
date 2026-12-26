@@ -13,6 +13,8 @@ Choose the page number or name to jump to a page. Its menu lets you **Rename pag
 
 Bookmark the page in your browser. The link requires the same account. This browser remembers your zoom and position on recent pages.
 
+If you import an EPUB, your notes stay on the pages laid out at import. The original EPUB download contains the book without your handwriting.
+
 In a notebook, open **Page templates** to choose a background from your tablet.
 
 ## Did my edit sync?

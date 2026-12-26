@@ -14,9 +14,12 @@ To find large files, choose **Sort documents → Synced size** while online. The
 Open the destination folder and choose **Import files** while online. You can select several files or drop them on an empty part of the Library.
 
 - A PDF can be up to 128 MiB and 650 pages. Remove any password before importing it.
+- An unprotected EPUB can be up to 128 MiB. Your browser lays it out once, then saves the original and a PDF of the pages. The PDF must fit the same limits. Choose **Download original EPUB** in the book’s menu for the untouched file.
 - A reMarkable export (`.rmdoc`, up to 128 MiB) becomes a new notebook with its pages, ink and photos. For annotated books, include the original file and the PDF the tablet used for the page backgrounds.
 - A JPEG or PNG up to 20 MiB becomes a movable photo on a new page.
 - Each standalone reMarkable v6 `.rm` file becomes a one-page notebook. It can be up to 32 MiB and must have no linked images.
+
+EPUBs use Weft’s fonts and margins. Some scripts appear as images and won’t be selectable. For a fixed layout, vector illustrations or a book you’ve already written on, export a PDF or `.rmdoc` from your tablet instead.
 
 If an import pauses, keep the tab open, reconnect and choose **Retry import**. Weft reuses the same file ID in case the upload finished before the connection dropped.
 

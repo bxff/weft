@@ -23,6 +23,7 @@
     import LibrarySearch from './LibrarySearch.svelte'
     import { SvelteMap } from 'svelte/reactivity'
     import type { Index } from '$lib/library-search'
+    import type { ImportItem } from '$lib/import-file'
     import LibraryGrid from './LibraryGrid.svelte'
     import LibraryCreate from './LibraryCreate.svelte'
     import PdfRevision from './PdfRevision.svelte'
@@ -893,7 +894,7 @@
 
     // Retry the same document ID in the selected folder after a lost reply.
     // Only the unlocked view holds the selected File objects.
-    let imports = $state.raw<{ file: File; document: string; parent: string }[]>([])
+    let imports = $state.raw<ImportItem[]>([])
     let skippedImports = $state('')
     function finishImport() {
         imports = []
@@ -929,9 +930,10 @@
         } else importFiles(files)
     }
 
-    async function importOne({ file, document, parent }: typeof imports[number]) {
+    async function importOne(item: ImportItem) {
+        const { file, document, parent } = item
         if (!navigator.onLine) throw Error()
-        if (!/\.(pdf|rm|rmdoc|jpe?g|png)$/i.test(file.name)) return 'Choose a PDF, .rmdoc, .rm, JPEG or PNG.'
+        if (!/\.(pdf|epub|rm|rmdoc|jpe?g|png)$/i.test(file.name)) return 'Choose a PDF, EPUB, .rmdoc, .rm, JPEG or PNG.'
         const name = file.name.replace(/\.[^.]+$/, '').trim() || 'Imported'
         const pdf = /\.pdf$/i.test(file.name)
         const single = /\.rm$/i.test(file.name)
@@ -946,7 +948,7 @@
             } else if (single) await library!.importPage(name, parent, document, file)
             else {
                 const { importFile } = await import('../import-file')
-                if (access.current()) return await importFile(library!, file, name, parent, document, access.signal)
+                if (access.current()) return await importFile(library!, item, name, access.signal)
             }
         } catch (cause) {
             if (cause instanceof Error && cause.name === 'BookImportError') return cause.message
@@ -1120,16 +1122,18 @@
             : 'Couldn’t create the tablet profile.')
     }
 
-    function originalPdf(item: Item) {
+    function originalFile(item: Item) {
+        const kind = item.kind === 'epub' ? 'epub' : 'pdf'
         return run(async () => {
             const { book } = await library!.open(item.document, { pdf: mode() })
             try {
-                const source = await book.read(book.editorTip(), 'pdf')
+                const source = await book.read(book.editorTip(), kind)
                 if (!source) throw Error()
                 const name = item.metadata.visibleName
-                download(/\.pdf$/i.test(name) ? name : name + '.pdf', new Blob([source as BlobPart], { type: 'application/pdf' }))
+                const type = kind === 'epub' ? 'application/epub+zip' : 'application/pdf'
+                download(name.toLowerCase().endsWith('.' + kind) ? name : name + '.' + kind, new Blob([source as BlobPart], { type }))
             } finally { book.close() }
-        }, 'Couldn’t download the original PDF.')
+        }, 'Couldn’t download the original ' + kind.toUpperCase() + '.')
     }
 
     function directory(change: (library: Library) => Promise<unknown>, failure: Failure) {
@@ -1304,10 +1308,11 @@
             let ready!: () => void
             const painted = new Promise<void>(resolve => { ready = resolve })
             opening = { name: item.metadata.visibleName, signal, ready, stop }
-            if (item.kind === 'pdf' && !branchId) pdf.prepare()
+            const paper = item.kind === 'pdf' || item.kind === 'epub'
+            if (paper && !branchId) pdf.prepare()
             const load = async (progress: () => void, replay: ReplayProgress) => {
                 const open = (source: ReturnType<typeof mode>) =>
-                    library!.open(item.document, item.kind === 'pdf' ? { pdf: source } : source, stop.signal, replay)
+                    library!.open(item.document, paper ? { pdf: source } : source, stop.signal, replay)
                 const local = async () => {
                     const saved = await open('local')
                     if (!page) return saved
@@ -1508,8 +1513,10 @@
                     }}>
                         <FileText size={16} /> Revise PDF
                     </DropdownMenu.Item>
-                    <DropdownMenu.Item onSelect={() => void originalPdf(item)}>
-                        <Download size={16} /> Download original PDF
+                {/if}
+                {#if item.kind === 'pdf' || item.kind === 'epub'}
+                    <DropdownMenu.Item onSelect={() => void originalFile(item)}>
+                        <Download size={16} /> Download original {item.kind.toUpperCase()}
                     </DropdownMenu.Item>
                 {/if}
                 {#if item.kind === 'notebook' || item.kind === 'pdf'}
@@ -1894,7 +1901,7 @@
                                 {#snippet upload()}
                                     <label class="wf-library-tool" data-tooltip="Import files">
                                         <Upload size={16} aria-hidden="true" />
-                                        <input class="sr-only" type="file" accept=".pdf,.rmdoc,.rm,.jpg,.jpeg,.png" multiple aria-label="Import files"
+                                        <input class="sr-only" type="file" accept=".pdf,.epub,.rmdoc,.rm,.jpg,.jpeg,.png" multiple aria-label="Import files"
                                             disabled={busy || !!imports.length || grid?.selecting()}
                                             onchange={e => { importFiles(e.currentTarget.files); e.currentTarget.value = '' }} />
                                     </label>

@@ -13,7 +13,7 @@ export type InitialIndex = { tag: string; info: { id: string }; manifest: Uint8A
 export type Prepared = { sealed: Sealed; index?: InitialIndex }
 
 // The same signed checkpoint as an idle editor, but only if it fits in
-// one small manifest. A PDF contributes references, never a second copy.
+// one small manifest. PDFs and EPUBs contribute references only.
 function initialIndex(stream: Stream, sealed: Sealed): InitialIndex | undefined {
     if (!sealed.objects?.size) return
     const log = stream.log
@@ -42,8 +42,8 @@ export async function sealSource({ key, generation, files, request }: Source, si
         const batch = edits
         edits = undefined
         const sealed = stream.prepare(batch, 'import')
-        const pdf = files.get('pdf')
-        if (pdf && (pdf instanceof Uint8Array ? pdf.length : pdf.size) >= 1 << 20) {
+        const bytes = (file?: Uint8Array | Blob) => file instanceof Uint8Array ? file.length : file?.size ?? 0
+        if (bytes(files.get('pdf')) + bytes(files.get('epub')) >= 1 << 20) {
             try {
                 const index = initialIndex(stream, sealed)
                 if (index) return { sealed, index }

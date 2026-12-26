@@ -1,10 +1,23 @@
 import type { Library } from '../../../../device/revisions/client'
 import { inspectPdf } from './pdf-render'
+import type { PrintedBook } from './epub'
 import { PDF_INK_PER_PT } from './tldraw/sheet'
 
 const unreadable = 'Choose a complete, unencrypted .rmdoc export of one document.'
 
-export async function importFile(library: Library, file: File, name: string, parent: string, document: string, signal: AbortSignal) {
+export type ImportItem = { file: File; document: string; parent: string; layout?: PrintedBook }
+
+export async function importFile(library: Library, item: ImportItem, name: string, signal: AbortSignal) {
+    const { file, document, parent } = item
+    if (/\.epub$/i.test(file.name)) {
+        const { paginateEpub } = await import('./epub')
+        // Only the current queue item keeps this paper through a retry.
+        // Release it with that item after success, dismissal or account change.
+        const book = item.layout ??= await paginateEpub(file, signal)
+        signal.throwIfAborted()
+        await library.importBook(name, parent, document, file, { type: 'epub', ...book })
+        return
+    }
     const imageSize = async (bytes: Uint8Array) => {
         signal.throwIfAborted()
         const bitmap = await createImageBitmap(new Blob([bytes.slice()]))
