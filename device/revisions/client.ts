@@ -325,6 +325,7 @@ type Folder = { document: string; metadata: string }
 // readers understand the marker. Only a tablet may clear its own marker.
 const browserTrash = '776566742d7765622d74726173682d31' // weft-web-trash-1
 
+export type CoverSource = 'offered' | 'checkpoint' | 'preferred' | 'prior'
 type CoverHints = { needed: Set<string>; available: Set<string> }
 type Entry = Folder & { trashed_by?: string[]; excluded?: true; indexed?: string; book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
 const guard = Symbol()
@@ -1188,7 +1189,7 @@ export class Library {
         return { directory: profileDirectory(library, key, relay, directory.from, pins), sync }
     }
 
-    async syncedSizes(signal?: AbortSignal, selected?: ReadonlySet<string>, useCover?: Map<string, 'offered' | 'checkpoint' | 'preferred'>) {
+    async syncedSizes(signal?: AbortSignal, selected?: ReadonlySet<string>, useCover?: Map<string, CoverSource>) {
         const { entries, root, trash, excluded } = this.#current
         const docs = new Map<string, string>()
         for (const { book, document } of entries) {
@@ -1210,8 +1211,11 @@ export class Library {
                 if (!Number.isSafeInteger(size) || size <= 0) throw Error('Invalid usage')
                 const document = docs.get(scope)!
                 if (preview) {
-                    if (this.#obsoleteCovers.has(cell.prior)) return
-                    useCover.set(document, cell.checkpoint === true ? 'checkpoint' : cell.renderable === true ? 'preferred' : 'offered')
+                    const obsolete = this.#obsoleteCovers.has(cell.prior)
+                    if (obsolete && !cell.checkpoint) return
+                    if (cell.checkpoint === true)
+                        useCover.set(document, cell.prior && !obsolete ? 'prior' : 'checkpoint')
+                    else useCover.set(document, cell.renderable === true ? 'preferred' : 'offered')
                 }
                 result.set(document, size)
             })
@@ -1428,22 +1432,33 @@ export class Library {
             })
             await response.body?.cancel()
             if (response.ok) return 'stored'
-            if ([403, 404, 429, 507].includes(response.status)) limit.requests = 0
+            if (response.status === 429) {
+                const after = response.headers.get('retry-after') ?? ''
+                const delay = /^\d+$/.test(after) ? 1000 * Number(after) : Date.parse(after) - Date.now()
+                limit.pausedUntil = Date.now() + Math.min(2_147_483_647, Math.max(1000, delay || 3000))
+                return 'retry'
+            }
+            if ([403, 404, 507].includes(response.status)) limit.requests = 0
             else if (response.status >= 500 || response.status === 408) return 'retry'
         }
-        const fallback = async (source: 'large' | 'offered' = 'large') => {
+        // Trying an older raster and then drawing its replacement is one
+        // automatic read. The two attempts spend the same per-book budget.
+        let probe: PreviewBudget | undefined
+        const fallback = async (source: 'large' | 'offered' | 'preferred' | 'prior' = 'large') => {
             if (!await canDownload()) return
             const stop = AbortSignal.any([lifetime, AbortSignal.timeout(15_000)])
+            const budget = new PreviewBudget(true, allowance, source === 'prior')
+            if (source === 'prior' || source === 'preferred') probe = budget
             const stream = new Stream({ ...book, relay: key.relay }, {
                 store: new MemoryStorage(), token: s => credential(session.token, s), signal: stop,
-                generation: root.generation, budget: new PreviewBudget(true, allowance),
+                generation: root.generation, budget,
             })
             try {
                 const result = await legacyCover(stream, book.kind !== 'notebook')
                 stop.throwIfAborted()
                 // Another save can invalidate the offer between sizes and
                 // inventory. Don't label its new, potentially cheap sheet blank.
-                if (source === 'offered' && !result.image) {
+                if (source !== 'large' && !result.image) {
                     if (result.obsolete) {
                         if (this.#obsoleteCovers.size >= 512) this.#obsoleteCovers.clear()
                         this.#obsoleteCovers.add(result.obsolete)
@@ -1454,67 +1469,86 @@ export class Library {
                 return publish(result)
             } finally { stream.close() }
         }
-        const draw = async (source: 'local' | 'online' | 'checkpoint', paint: CoverRenderer) => {
+        const draw = async (source: 'local' | 'online' | 'checkpoint', paint: CoverRenderer, confirmedTag?: string) => {
             const online = source !== 'local'
+            if (!online && slot.cached?.deferred === 'unverified' && slot.cached.tag !== confirmedTag) return
             if (online ? !await canDownload() : !slot.local || !active()) return
             const stop = AbortSignal.any([lifetime, AbortSignal.timeout(online ? 15_000 : 60_000)])
-            const budget = new PreviewBudget(online, allowance)
+            const budget = online && probe ? probe : new PreviewBudget(online, allowance, source === 'checkpoint')
             const { book: reader, tip } = await this.#open(document, { preview: online ? 'online' : 'local', budget, paper: book.kind !== 'notebook' },
                 stop, online ? new MemoryStorage() : undefined)
             try {
+                // A remote miss can be newer than this browser's offline
+                // copy. Never relabel those old local pixels as a retry.
+                if (!online && slot.cached && !slot.cached.image &&
+                    (slot.cached.deferred === 'superseded' || slot.cached.tag !== reader.main.tag)) return
                 const content = await reader.read(tip, 'content')
                 if (!content) return
                 const metadata = await reader.read(tip, 'metadata')
                 const settings = decode(content)
-                const page = selectedPage(document_pages(content), settings, metadata ? decode(metadata) : {})
+                const pages = document_pages(content)
+                const selected = selectedPage(pages, settings, metadata ? decode(metadata) : {})
                 const landscape = settings.orientation === 'landscape'
-                if (!page || !active()) return
-                const data = await reader.page(tip, page, 'preview')
-                const photos = data.doc.blocks.flatMap(block => block.type === 'sceneImageInfo'
-                    ? block.images.map(photo => photo.filename.value) : [])
-                const input = coverInput(reader.main, tip, page, data.source, data.template, photos, landscape)
-                const prior = slot.previous ?? (online ? slot.cached : undefined)
-                if (prior?.input === input)
-                    return publish({ tag: reader.main.tag, input, image: prior.image })
-                // A checkpoint can put the entire first page within reach
-                // even when the rest of the book contains hundreds of photos.
-                // Count only uncached objects visible on the selected sheet.
-                function* objects(names: string[]) {
-                    if (data.source?.fileIndex != null) yield* reader.main.log.read_objects(tip, 'pdf')
-                    for (const name of new Set(names)) {
-                        if (!valid_asset_filename(name)) throw Error('Invalid preview image')
-                        yield* reader.main.log.read_objects(tip, page + '/' + name)
-                    }
-                }
-                let refused = 0
-                const fits = async (names: string[]) => {
-                    const count = await reader.main.previewRequests(objects(names))
-                    if (count <= budget.remainingRequests) return true
-                    refused = count
-                    return false
-                }
-                const image = await paint({ ...data, landscape }, async name => {
+                if (!selected || !active()) return
+                // Only an automatic notebook cover can fall back after a
+                // successful empty render. Keep explicit covers and all PDF
+                // page mappings, and never switch sheets on a read failure.
+                const automatic = book.kind === 'notebook' &&
+                    (settings.coverPageNumber === -1 || settings.coverPageNumber === undefined)
+                const candidates = automatic ? [selected, ...pages.filter(id => id !== selected)] : [selected]
+                let blank: string | undefined
+                for (const page of candidates) {
                     stop.throwIfAborted()
-                    if (name === 'pdf' && data.source?.fileIndex != null) return reader.read(tip, 'pdf')
-                    if (!valid_asset_filename(name)) throw Error('Invalid preview image')
-                    const bytes = await reader.read(tip, page + '/' + name)
-                    if (!bytes || !valid_image(name, bytes)) throw Error('Missing preview image')
-                    return bytes
-                }, stop, online && photos.length ? fits : undefined)
-                stop.throwIfAborted()
-                // A newer checkpoint for this same revision could leave
-                // more requests free on the next attempt. Only remember
-                // an absence when even the cheapest checkpoint cannot help.
-                if (refused) {
-                    if (source === 'checkpoint' && budget.remainingRequests > 0) {
-                        const cover = await legacyCover(reader.main, book.kind !== 'notebook', reader.main.tag)
-                        stop.throwIfAborted()
-                        if (cover.image) return publish(cover)
+                    const data = await reader.page(tip, page, 'preview')
+                    const photos = data.doc.blocks.flatMap(block => block.type === 'sceneImageInfo'
+                        ? block.images.map(photo => photo.filename.value) : [])
+                    const sheet = coverInput(reader.main, tip, page, data.source, data.template, photos, landscape)
+                    const input: string = blank ? Vault.id(encode([blank, sheet])) : sheet
+                    const prior = slot.previous ?? (online ? slot.cached : undefined)
+                    if (prior?.input === input && (prior.image || !automatic))
+                        return publish({ tag: reader.main.tag, input, image: prior.image })
+                    // A checkpoint can put the entire first page within reach
+                    // even when the rest of the book contains hundreds of photos.
+                    // Count only uncached objects visible on the selected sheet.
+                    function* objects(names: string[]) {
+                        if (data.source?.fileIndex != null) yield* reader.main.log.read_objects(tip, 'pdf')
+                        for (const name of new Set(names)) {
+                            if (!valid_asset_filename(name)) throw Error('Invalid preview image')
+                            yield* reader.main.log.read_objects(tip, page + '/' + name)
+                        }
                     }
-                    if (refused <= PreviewBudget.maxAttachments) return
-                    return publish({ tag: reader.main.tag, image: undefined })
+                    let refused = 0
+                    const fits = async (names: string[]) => {
+                        const count = await reader.main.previewRequests(objects(names))
+                        if (count <= budget.remainingRequests) return true
+                        refused = count
+                        return false
+                    }
+                    const image = await paint({ ...data, landscape }, async name => {
+                        stop.throwIfAborted()
+                        if (name === 'pdf' && data.source?.fileIndex != null) return reader.read(tip, 'pdf')
+                        if (!valid_asset_filename(name)) throw Error('Invalid preview image')
+                        const bytes = await reader.read(tip, page + '/' + name)
+                        if (!bytes || !valid_image(name, bytes)) throw Error('Missing preview image')
+                        return bytes
+                    }, stop, online && photos.length ? fits : undefined)
+                    stop.throwIfAborted()
+                    // A newer checkpoint for this same revision could leave
+                    // more requests free on the next attempt. Only remember
+                    // an absence when even the cheapest checkpoint cannot help.
+                    if (refused) {
+                        if (source === 'checkpoint' && !probe && budget.remainingRequests > 0) {
+                            const cover = await legacyCover(reader.main, book.kind !== 'notebook', reader.main.tag)
+                            stop.throwIfAborted()
+                            if (cover.image) return publish(cover)
+                        }
+                        if (refused <= PreviewBudget.maxAttachments) return
+                        return publish({ tag: reader.main.tag, image: undefined, deferred: 'oversized' })
+                    }
+                    if (image) return publish({ tag: reader.main.tag, image, input })
+                    blank = input
                 }
-                return publish({ tag: reader.main.tag, image, input })
+                return publish({ tag: reader.main.tag, image: undefined, input: blank! })
             } finally { reader.close() }
         }
         return { offer, cached: slot.cached, previousTag: slot.previous?.tag, upgrade: slot.upgrade,

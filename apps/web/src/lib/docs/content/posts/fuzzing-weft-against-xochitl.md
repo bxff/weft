@@ -221,4 +221,16 @@ That test came from a notebook that wouldn’t finish syncing. In [the second di
 
 We left the empty file there and changed the page list of a neighboring notebook while Weft checked the folder. On seed 0, the scanner said it was done. The file on disk had one page. The copy in the journal had none. Counting files would have given us the right answer both times. Now the [handoff test](https://github.com/bxff/weft/blob/main/docs/history-batches.md#the-stopped-worker) reads the two copies and compares their contents.
 
-The command above runs without reMarkable’s software. The [independent comparison](https://github.com/bxff/weft/blob/main/docs/history-batches.md#optional-local-comparison) requires a local adapter and the firmware. The browser tests run separately. To check what a person actually sees when the editor reloads a page, we still have to look at the screen.
+### The thumbnail that only one browser could see
+
+Four thumbnails appeared in a new library. Were they on the relay yet? The first browser couldn’t tell us. It had just drawn them.
+
+We started a second browser with an empty cache and counted the requests it made. It could fetch the four encrypted previews. Reading even one notebook to recreate a missing image would fail the test. We compared the decoded pixels for each notebook in both browsers.
+
+Then we dropped the first response that listed the sizes of the notebooks. Sixteen seconds later the relay still had zero previews. Scrolling a card out of view and back could start a new request. We wanted to know what would happen if we left the library alone.
+
+The interesting failure happens a little later. Say the relay stores the thumbnail, but the connection drops before it can reply. Retrying the upload sends a perfectly good image twice. Now the browser asks which previews are missing again. That check costs a short list of IDs and tags.
+
+[Sixteen schedules](https://github.com/bxff/weft/blob/main/docs/sync-verification.md#reproduce-a-browser-delivery-failure) move the cards out of view, interrupt the lookup or the upload and drop the reply on either side of the write. The drawing test could have run all night without reaching any of those requests.
+
+The history runner and both browsers run without reMarkable’s software. The [independent comparison](https://github.com/bxff/weft/blob/main/docs/history-batches.md#optional-local-comparison) requires a local adapter and the firmware. The browser tests run separately. To check what a person actually sees when the editor reloads a page, we still have to look at the screen.

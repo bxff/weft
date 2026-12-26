@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import { expect, type Locator, type Page } from '@playwright/test'
 import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { applyOps } from '../packages/sync-engine/src/apply-ops'
+import { flowSeeds } from '../scripts/flow-seeds'
 import { zip } from '../fixtures/archive'
 import { tabletFixture } from './v3'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
@@ -401,21 +403,21 @@ test('a second browser discovers a late owner cover without downloading the PDF'
 })
 
 // Put the same 22 external photos on two pages. Only the split changes.
-async function photoBook(page: Page, first: number) {
+async function photoBook(page: Page, first: number, { side = 124, count = 22, cover = 0, leading = 0 } = {}) {
     const doc = crypto.randomUUID()
-    const pages = [crypto.randomUUID(), crypto.randomUUID()]
+    const pages = Array.from({ length: leading + 2 }, () => crypto.randomUUID())
     const files: [string, string | Buffer][] = [
-        [doc + '.metadata', JSON.stringify({ type: 'DocumentType', visibleName: 'Photos', parent: '' })],
-        [doc + '.content', JSON.stringify({ formatVersion: 1, pages, coverPageNumber: 0, fileType: 'notebook' })],
-        [doc + '.pagedata', 'Blank\nBlank\n'],
+        [doc + '.metadata', JSON.stringify({ type: 'DocumentType', visibleName: 'Photos', parent: '', lastOpenedPage: leading + 1 })],
+        [doc + '.content', JSON.stringify({ formatVersion: 1, pages, coverPageNumber: cover, fileType: 'notebook' })],
+        [doc + '.pagedata', 'Blank\n'.repeat(pages.length)],
     ]
-    const photos = await page.evaluate(() => {
+    const photos = await page.evaluate(({ side, count }) => {
         // Seeded noise keeps the PNGs distinct and over the 32 KiB inline threshold.
         const canvas = document.createElement('canvas')
-        canvas.width = canvas.height = 124
-        const ctx = canvas.getContext('2d')!, img = ctx.createImageData(124, 124)
+        canvas.width = canvas.height = side
+        const ctx = canvas.getContext('2d')!, img = ctx.createImageData(side, side)
         let seed = 1
-        return Array.from({ length: 22 }, () => {
+        return Array.from({ length: count }, () => {
             for (let i = 0; i < img.data.length; i++) {
                 seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
                 img.data[i] = i % 4 === 3 ? 255 : seed >>> 24
@@ -423,10 +425,10 @@ async function photoBook(page: Page, first: number) {
             ctx.putImageData(img, 0, 0)
             return canvas.toDataURL().split(',')[1]!
         })
-    })
+    }, { side, count })
     for (const [index, sheet] of pages.entries()) {
         const authorUuid = crypto.randomUUID(), rm = RmDocument.empty(authorUuid)
-        const images = index ? photos.slice(first) : photos.slice(0, first)
+        const images = index < leading ? [] : index > leading ? photos.slice(first) : photos.slice(0, first)
         for (const [i, png] of images.entries()) {
             const assetUuid = crypto.randomUUID(), filename = assetUuid + '.png'
             const x = (i % 4 - 2) * 195, y = 190 + Math.floor(i / 4) * 235
@@ -489,6 +491,13 @@ for (const first of [1, 21]) {
                     })
                 })).toBe(true)
                 await expect(image).toBeHidden()
+                for (let wake = 0; wake < 2; wake++) {
+                    const inventory = cold.waitForResponse(r => r.url().endsWith('/changes') &&
+                        !!r.request().headers().accept?.includes('covers'))
+                    await cold.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+                    await inventory
+                }
+                expect(objects).toBe(1)
                 const offered = page.waitForResponse(r => r.url().endsWith('/browser-cover') && r.status() === 204)
                 await page.unroute('**/api/encrypted/v3/changes')
                 await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
@@ -725,6 +734,100 @@ test('a sibling drawing on page two leaves the cover in place until page one cha
     } finally { await peer.close() }
 })
 
+// Replace just the thumbnail in an otherwise intact offline profile.
+async function installPreviewTag(page: Page, baseURL: string, marker: 'prior-tag' | 'oversized-tag') {
+    const tablet = await tabletFixture(page, baseURL)
+    const stream = await tablet('cover-scope')
+    const cache = (packet?: { path: string; packet: number[] }) => page.evaluate(async ({ stream, packet }) => {
+        const name = (await indexedDB.databases()).find(d => d.name?.startsWith('weft-encrypted/'))?.name
+        if (!name) throw Error('No test profile')
+        return new Promise<number[]>((resolve, reject) => {
+            const open = indexedDB.open(name)
+            open.onerror = () => reject(open.error)
+            open.onsuccess = () => {
+                const db = open.result, tx = db.transaction('pages', 'readwrite')
+                const store = tx.objectStore('pages')
+                let epoch: Uint8Array
+                const read = store.get('v3/' + stream + '/changed')
+                read.onsuccess = () => {
+                    if (!read.result) return tx.abort()
+                    epoch = read.result
+                }
+                if (packet) {
+                    const existing = store.getKey(packet.path)
+                    existing.onsuccess = () => {
+                        if (!existing.result) return tx.abort()
+                        store.put(new Uint8Array(packet.packet), packet.path)
+                    }
+                }
+                tx.oncomplete = () => resolve(Array.from(epoch))
+                tx.onabort = () => reject(tx.error ?? Error('Missing test slot'))
+                db.close()
+            }
+        })
+    }, { stream, packet })
+    const id = createHash('sha256').update(new Uint8Array(await cache())).digest('hex')
+    await cache(JSON.parse(await tablet(marker, id)))
+    return tablet
+}
+
+test('an old ambiguous tag needs a positive inventory answer even with all PDF bytes local', async ({ page, baseURL }) => {
+    await createLibrary(page)
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Prior.pdf', mimeType: 'application/pdf', buffer: colorPagesPdf(['1 0 0']),
+    })
+    const image = page.locator('.wf-library-cover img')
+    await expect.poll(async () => (await pixels(image))?.red ?? 0).toBeGreaterThan(20_000)
+    const tablet = await installPreviewTag(page, baseURL!, 'prior-tag')
+    let answer: 'offline' | 'held' | 'same' | 'forward' = 'offline'
+    await page.route('**/sizes', r => r.fulfill({ status: 503 }))
+    await page.route('**/changes', r => {
+        if (answer === 'forward') return r.continue()
+        if (answer === 'offline') return r.fulfill({ status: 503 })
+        const batch = r.request().postDataJSON()
+        return r.fulfill({ json: { changed: [], needed: answer === 'held' ? [] : [batch[0][0]], available: [] } })
+    })
+    const wake = () => page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+    const inventory = () => page.waitForResponse(r => r.url().endsWith('/changes') &&
+        r.request().headers().accept?.includes('covers') === true)
+    for (const stage of ['offline', 'held', 'same'] as const) {
+        answer = stage
+        const reply = inventory()
+        if (stage === 'offline') await page.goto('/library')
+        else await wake()
+        await reply
+        if (stage === 'same') await expect.poll(async () => (await pixels(image))?.red ?? 0).toBeGreaterThan(20_000)
+        else {
+            await page.waitForTimeout(350)
+            await expect(image).toBeHidden()
+        }
+    }
+    answer = 'forward'
+    await tablet('replace-paper')
+    await page.unroute('**/sizes')
+    await wake()
+    await expect.poll(async () => (await pixels(image))?.green ?? 0, { timeout: 12_000 }).toBeGreaterThan(20_000)
+})
+
+test('an oversized checkpoint does not block the same sheet from local storage', async ({ page, baseURL }) => {
+    await createLibrary(page)
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Photos.rmdoc', mimeType: 'application/octet-stream', buffer: await photoBook(page, 21),
+    })
+    const image = page.locator('.wf-library-cover img')
+    await expect.poll(async () => (await pixels(image))?.marks ?? 0).toBeGreaterThan(100)
+    const expected = await pixels(image)
+    await installPreviewTag(page, baseURL!, 'oversized-tag')
+    const reads: string[] = []
+    await page.route(/\/(objects\/[^/]+|checkpoints|cover|sizes|changes)$/, r => {
+        reads.push(r.request().url())
+        return r.fulfill({ status: 503 })
+    })
+    await page.goto('/library')
+    await expect.poll(() => pixels(image)).toEqual(expected)
+    expect(reads.filter(url => !url.endsWith('/changes'))).toEqual([])
+})
+
 test('a superseded PDF cannot come back while a new cover is unavailable', async ({ page, baseURL }) => {
     await createLibrary(page)
     const tablet = await tabletFixture(page, baseURL!)
@@ -785,6 +888,19 @@ test('one slow distant notebook does not block all later covers', async ({ page,
     expect(reads).toBe(4)
 })
 
+const sheets = (tab: Page) => tab.locator('.wf-library-cover img[src^="blob:"]').evaluateAll(async nodes =>
+    Promise.all((nodes as HTMLImageElement[]).map(async img => {
+        await img.decode()
+        const canvas = document.createElement('canvas')
+        canvas.width = img.naturalWidth
+        canvas.height = img.naturalHeight
+        const ctx = canvas.getContext('2d')!
+        ctx.drawImage(img, 0, 0)
+        const rgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+        const hash = await crypto.subtle.digest('SHA-256', rgba)
+        return [img.dataset.document, ...new Uint8Array(hash)]
+    })).then(items => items.sort()))
+
 test('a cold grid seeds encrypted previews for the next browser without opening any notebook', async ({ page, browser, baseURL }) => {
     const code = await createLibrary(page)
     const tablet = await tabletFixture(page, baseURL!)
@@ -803,18 +919,6 @@ test('a cold grid seeds encrypted previews for the next browser without opening 
     await expect.poll(() => [...offers].sort(), { timeout: 9_000 }).toEqual(scopes.sort())
     expect(writes).toEqual([])
 
-    const sheets = (tab: Page) => tab.locator(painted).evaluateAll(async nodes =>
-        Promise.all((nodes as HTMLImageElement[]).map(async img => {
-            await img.decode()
-            const canvas = document.createElement('canvas')
-            canvas.width = img.naturalWidth
-            canvas.height = img.naturalHeight
-            const ctx = canvas.getContext('2d')!
-            ctx.drawImage(img, 0, 0)
-            const rgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data
-            const hash = await crypto.subtle.digest('SHA-256', rgba)
-            return [img.dataset.document, ...new Uint8Array(hash)]
-        })).then(items => items.sort()))
     const original = await sheets(page)
     const next = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
     try {
@@ -930,4 +1034,297 @@ test('entering a folder cannot bring back an old cover when the replacement was 
     await page.unroute('**/sizes')
     await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
     await expect.poll(async () => (await pixels(image))?.green ?? 0).toBeGreaterThan(20_000)
+})
+
+test('only automatic covers fall back from a blank last sheet to a drawn first sheet', async ({ page }) => {
+    await createLibrary(page)
+    for (const cover of [1, -1]) {
+        const buffer = await photoBook(page, 1, { count: 1, cover, leading: cover === 1 ? 0 : 4 })
+        await page.getByLabel('Import files').setInputFiles({
+            name: (cover === 1 ? 'Fixed' : 'Automatic') + '.rmdoc', mimeType: 'application/octet-stream', buffer,
+        })
+        await expect(page.getByLabel('Import files')).toBeEnabled()
+    }
+    const automatic = page.locator('.wf-library-card').filter({ hasText: 'Automatic' }).locator('img')
+    const fixed = page.locator('.wf-library-card').filter({ hasText: 'Fixed' }).locator('img')
+    await expect.poll(async () => (await pixels(automatic))?.marks ?? 0).toBeGreaterThan(100)
+    await expect(fixed).toHaveCount(1)
+    await expect(fixed).toBeHidden()
+    await page.reload()
+    await expect(automatic).toBeVisible()
+    await expect(fixed).toBeHidden()
+})
+
+test('a transient local encoder failure cannot make a missing PDF preview permanent', async ({ page }) => {
+    await createLibrary(page)
+    await page.evaluate(() => {
+        const encode = HTMLCanvasElement.prototype.toBlob
+        HTMLCanvasElement.prototype.toBlob = function (callback, ...rest) {
+            if (this.width === 384 && this.height === 512 && !document.body.dataset.dropped) {
+                document.body.dataset.dropped = 'true'
+                return callback(null)
+            }
+            return encode.call(this, callback, ...rest)
+        }
+    })
+    const miss = page.waitForResponse(r => r.url().endsWith('/cover'))
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Retry.pdf', mimeType: 'application/pdf', buffer: onePagePdf(120, 120, 0, 6 << 20),
+    })
+    await expect(page.locator('body')).toHaveAttribute('data-dropped', 'true')
+    expect((await miss).status()).toBe(404)
+    await page.waitForTimeout(250)
+    await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+    await expect.poll(async () => (await pixels(page.locator('.wf-library-cover img')))?.red ?? 0).toBeGreaterThan(20_000)
+})
+
+test('a large notebook with a late checkpoint needs only the photo on its cover', async ({ page, browser, baseURL }) => {
+    const code = await createLibrary(page)
+    await oldChanges(page)
+    const buffer = await photoBook(page, 1, { side: 288 })
+    expect(buffer.length).toBeGreaterThan(4 << 20)
+    await page.getByLabel('Import files').setInputFiles({ name: 'Photos.rmdoc', mimeType: 'application/octet-stream', buffer })
+    const image = '.wf-library-cover img'
+    await expect.poll(async () => (await pixels(page.locator(image)))?.marks ?? 0).toBeGreaterThan(100)
+    const expected = await pixels(page.locator(image))
+    const cold = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+    try {
+        let objects = 0, uploads = 0
+        cold.on('request', r => { if (r.url().includes('/objects/')) objects++ })
+        cold.on('response', r => { if (r.url().endsWith('/browser-cover') && r.ok()) uploads++ })
+        const first = cold.waitForResponse(r => r.url().endsWith('/cover'))
+        await login(cold)
+        await unlock(cold, code)
+        expect((await first).status()).toBe(404)
+        expect(objects).toBe(0)
+        const checkpoint = page.waitForResponse(r => r.url().endsWith('/checkpoints') && r.ok())
+        await openNotebook(page, 'Photos')
+        await checkpoint
+        await cold.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+        await expect.poll(() => pixels(cold.locator(image)), { timeout: 12_000 }).toEqual(expected)
+        await expect.poll(() => uploads).toBe(1)
+        expect(objects).toBeLessThanOrEqual(2)
+    } finally { await cold.close() }
+})
+
+// A local paint isn't the end of a successful handoff. Generate interruptions
+// before and after the relay has committed an offer. The receiving profile
+// must be able to reproduce every pixel from ciphertext alone.
+for (const seed of flowSeeds(2)) test(`cover handoff seed ${seed} survives interrupted inventory and delivery`,
+    async ({ page, browser, baseURL }) => {
+        const code = await createLibrary(page)
+        const tablet = await tabletFixture(page, baseURL!)
+        const scopes = (await tablet('covers')).split('\n')
+        const fault = seed % 4
+        const offscreen = (seed & 4) !== 0
+        const inventory = (seed & 8) ? 'changes' : 'sizes'
+        const attempts = new Map<string, number>()
+        const stored = new Set<string>()
+        const receipts: number[] = []
+        const writes: string[] = []
+        let failed = false, dropped = ''
+        await page.route('**/' + inventory, route => {
+            if (!failed && route.request().headers().accept?.includes('covers')) {
+                failed = true
+                return route.fulfill({ status: 503 })
+            }
+            return route.continue()
+        })
+        await page.route('**/browser-cover', async route => {
+            const id = new URL(route.request().url()).pathname.split('/').at(-2)!
+            attempts.set(id, (attempts.get(id) ?? 0) + 1)
+            if (!dropped) {
+                dropped = id
+                if (fault === 0) return route.abort()
+                if (fault === 1) return route.fulfill({ status: 429, headers: { 'Retry-After': '1' } })
+                if (fault === 2) return route.fulfill({ status: 503 })
+            }
+            const response = await route.fetch()
+            receipts.push(response.status())
+            if (response.ok()) stored.add(id)
+            if (fault === 3 && dropped === id && attempts.get(id) === 1) return route.abort()
+            return route.fulfill({ response })
+        })
+        page.on('request', r => {
+            if (/\/(append|window|commit)$/.test(r.url())) writes.push(new URL(r.url()).pathname)
+        })
+        if (offscreen) await page.addInitScript(() => {
+            document.addEventListener('DOMContentLoaded', () => {
+                const style = document.createElement('style')
+                style.textContent = '.wf-library-cover { transform: translateY(300vh) }'
+                document.head.append(style)
+            })
+        })
+        await page.goto('/library')
+        await expect.poll(() => failed).toBe(true)
+        await expect.poll(() => [...stored].sort(), { timeout: 16_000 }).toEqual(scopes.sort())
+        expect(receipts).toEqual(scopes.map(() => 204))
+        expect(attempts.get(dropped)).toBe(fault === 3 ? 1 : 2)
+        const original = await sheets(page)
+        expect(original).toHaveLength(scopes.length)
+        const receiver = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+        try {
+            const unexpected: string[] = []
+            receiver.on('request', request => {
+                const path = new URL(request.url()).pathname
+                if (scopes.some(id => path.includes('/' + id + '/')) &&
+                    (/\/(read|append|window|browser-cover)$|\/objects\//.test(path))) unexpected.push(path)
+            })
+            await login(receiver)
+            await unlock(receiver, code)
+            await expect.poll(() => sheets(receiver), { timeout: 12_000 }).toEqual(original)
+            expect(unexpected).toEqual([])
+            expect(writes).toEqual([])
+            // Include time for any unnecessary duplicate after a lost response.
+            expect([...attempts.values()].reduce((a, b) => a + b, 0)).toBe(scopes.length + Number(fault !== 3))
+        } finally { await receiver.close() }
+    })
+
+test('a cover probe cannot fetch a later photo on another sheet or replay a missing checkpoint', async ({ page, browser, baseURL }) => {
+    const code = await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    await oldChanges(page)
+    await page.goto('/library')
+    const checkpoint = page.waitForResponse(r => r.url().endsWith('/checkpoints') && r.ok())
+    const buffer = await photoBook(page, 1, { side: 288 })
+    await page.getByLabel('Import files').setInputFiles({ name: 'Photos.rmdoc', mimeType: 'application/octet-stream', buffer })
+    await expect(page.locator('.wf-library-cover img')).toBeVisible()
+    await openNotebook(page, 'Photos')
+    const index = await checkpoint
+    const manifest = index.request().postDataJSON().id
+    expect(manifest).toMatch(/^[0-9a-f]{64}$/)
+    await button(page, 'Close').click()
+    await tablet('later-photo')
+    for (const missing of [false, true]) {
+        const cold = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+        try {
+            const requested: string[] = []
+            const history: string[] = []
+            await cold.route('**/objects/*', route => {
+                const id = route.request().url().split('/').at(-1)!
+                requested.push(id)
+                return missing ? route.fulfill({ status: 404 }) : route.continue()
+            })
+            cold.on('request', r => {
+                if (r.url().endsWith('/read') && r.url().includes(index.url().split('/').at(-2)!)) history.push(r.url())
+            })
+            await login(cold)
+            await unlock(cold, code)
+            await expect.poll(() => requested.includes(manifest)).toBe(true)
+            if (!missing) await expect.poll(() => history.length).toBe(1)
+            await cold.waitForTimeout(750)
+            expect(requested).toEqual([manifest])
+            expect(history).toHaveLength(missing ? 0 : 1)
+            await expect(cold.locator('.wf-library-cover img')).toBeHidden()
+        } finally { await cold.close() }
+    }
+    // A matching older tablet raster is usable even though the tail
+    // prevents the checkpoint reader from reaching the cover sheet.
+    await tablet('prior-raster')
+    const prior = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+    try {
+        const requests: string[] = []
+        prior.on('request', req => {
+            if (req.url().includes('/objects/') || req.url().endsWith('/cover')) requests.push(req.url().split('/').at(-1)!)
+        })
+        await login(prior)
+        await unlock(prior, code)
+        await expect(prior.locator('.wf-library-cover img')).toBeVisible()
+        expect(requests).toEqual(['cover'])
+    } finally { await prior.close() }
+})
+
+test('an obsolete browser raster and its replacement share one foreground request budget', async ({ page, browser, baseURL }) => {
+    const code = await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    await oldChanges(page)
+    await page.goto('/library')
+    const buffer = await photoBook(page, 14, { side: 288 })
+    expect(buffer.length).toBeGreaterThan(4 << 20)
+    const checkpoint = page.waitForResponse(r => r.url().endsWith('/checkpoints') && r.ok())
+    await page.getByLabel('Import files').setInputFiles({ name: 'Photos.rmdoc', mimeType: 'application/octet-stream', buffer })
+    const selector = '.wf-library-cover img'
+    await expect(page.locator(selector)).toBeVisible()
+    const expected = await pixels(page.locator(selector))
+    await openNotebook(page, 'Photos')
+    const stream = (await checkpoint).url().split('/').at(-2)!
+    await tablet('old-browser-raster')
+    const cold = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+    try {
+        let reads: string[] = []
+        cold.on('request', request => {
+            const suffix = request.url().split('/' + stream + '/')[1]
+            if (suffix && request.method() === 'GET') reads.push(suffix)
+        })
+        await login(cold)
+        await unlock(cold, code)
+        await expect.poll(() => reads.filter(r => r.includes('objects/')).length).toBe(1)
+        // The other 14 objects cannot fit after trying an old encrypted
+        // raster. A second /cover would spend a request on the same bytes.
+        await cold.waitForTimeout(450)
+        expect(reads.filter(r => r === 'cover')).toHaveLength(1)
+        expect(reads.filter(r => r.includes('objects/'))).toHaveLength(1)
+        expect(reads.length).toBeLessThanOrEqual(16)
+        reads = []
+        await cold.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+        await expect.poll(() => pixels(cold.locator(selector)), { timeout: 12_000 }).toEqual(expected)
+        expect(reads.filter(r => r === 'cover')).toHaveLength(0)
+        expect(reads.filter(r => r.includes('objects/'))).toHaveLength(15)
+        expect(reads.length).toBeLessThanOrEqual(16)
+    } finally { await cold.close() }
+})
+
+test('a failed size check for one missing sheet does not stall the other book’s upload', async ({ page, browser, baseURL }) => {
+    const code = await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    await oldChanges(page)
+    const small = await tablet('photo')
+    await page.goto('/library')
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Photos.rmdoc', mimeType: 'application/octet-stream', buffer: await photoBook(page, 1, { side: 288 }),
+    })
+    await expect(page.locator('.wf-library-cover img:visible')).toHaveCount(2)
+    const cold = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+    try {
+        await oldChanges(cold)
+        const absent = cold.waitForResponse(r => r.url().endsWith('/cover') && r.status() === 404)
+        await login(cold)
+        await unlock(cold, code)
+        await absent
+        await expect(cold.locator('.wf-library-cover img:visible')).toHaveCount(1)
+        await cold.goto('/settings')
+        await cold.unroute('**/api/encrypted/v3/changes')
+        await cold.route('**/sizes', r => r.fulfill({ status: 503 }))
+        const inventory = cold.waitForResponse(r => r.url().endsWith('/changes') &&
+            !!r.request().headers().accept?.includes('covers') && r.request().postDataJSON().length === 2)
+        const failed = cold.waitForResponse(r => r.url().endsWith('/sizes') && r.status() === 503)
+        const offered = cold.waitForResponse(r => r.url().endsWith('/' + small + '/browser-cover'))
+        await cold.goto('/library')
+        const [shared, sizes, sent] = await Promise.all([inventory, failed, offered])
+        expect((await shared.json()).needed).toHaveLength(2)
+        expect(sizes.request().postDataJSON()).not.toContain(small)
+        expect(sent.status()).toBe(204)
+    } finally { await cold.close() }
+})
+
+test('a held warm inventory cannot block new books in the same grid', async ({ page, baseURL }) => {
+    await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    await tablet('photo')
+    await page.goto('/library')
+    const visible = page.locator('.wf-library-cover img[src^="blob:"]')
+    await expect(visible).toHaveCount(1)
+    await tablet('covers')
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const tagged = page.waitForRequest(r => r.url().endsWith('/changes') && !!r.headers().accept?.includes('covers'))
+    await page.route('**/api/encrypted/v3/changes', async route => {
+        if (route.request().headers().accept?.includes('covers')) await gate
+        await route.continue().catch(() => {})
+    })
+    try {
+        await page.reload()
+        await tagged
+        await expect(visible).toHaveCount(5, { timeout: 8000 })
+    } finally { release() }
 })
