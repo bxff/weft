@@ -1420,7 +1420,8 @@ export class Library {
         if (!file.size || file.size > 2 * pieceSize) throw invalid
         try {
             const bytes = new Uint8Array(await file.arrayBuffer())
-            inspectInk(bytes, 'loose')
+            const ink = inspectInk(bytes, 'loose')
+            if (ink !== bytes) file = new Blob([new Uint8Array(ink)], { type: file.type })
         } catch (error) {
             if (error instanceof BookImportError) throw error
             throw invalid

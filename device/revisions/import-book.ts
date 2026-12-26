@@ -3,7 +3,7 @@
 import { HEADER_V6, RmDocument, buildTree, convertLegacyPage, readBlocks, type Group } from '../../packages/rm-format/src/index'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
 import { parseTextPage } from '../../packages/sync-engine/src/page-text'
-import { document_pages, guest_assets, new_catalogue, tablet_text_compatible, valid_asset_filename, valid_image } from '../target/revisions/weft_revisions.js'
+import { document_pages, guest_assets, import_retired_erases, new_catalogue, tablet_text_compatible, valid_asset_filename, valid_image } from '../target/revisions/weft_revisions.js'
 import { copySettings, sheetLayout, type Catalogue } from './duplicate'
 
 type Archive = {
@@ -31,7 +31,16 @@ const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i
 const invalid = () => new BookImportError('Choose a complete .rmdoc export of one document.')
 
 export function inspectInk(bytes: Uint8Array, kind: 'loose' | 'note' | 'paper', page = 1) {
-    const blocks = [...readBlocks(bytes, { strictFraming: true })]
+    let blocks = [...readBlocks(bytes, { strictFraming: true })]
+    if (blocks.some(b => b.type === 'raw' && b.blockType === 5)) {
+        // This new document can drop a proven chain of impossible erase
+        // IDs. Keep the original export and every valid erasure untouched.
+        const repaired = import_retired_erases(bytes)
+        if (repaired) {
+            bytes = repaired
+            blocks = [...readBlocks(bytes, { strictFraming: true })]
+        }
+    }
     if (!blocks.some(b => b.type === 'treeNode' || b.type === 'rootText') ||
         blocks.some(b => b.type === 'raw' || kind !== 'paper' && b.type === 'sceneGlyphItem' && b.glyph ||
             kind === 'loose' && (b.type === 'sceneImageInfo' && b.images.length || b.type === 'sceneImageItem' && !b.deletedLength)))
@@ -48,6 +57,7 @@ export function inspectInk(bytes: Uint8Array, kind: 'loose' | 'note' | 'paper', 
     }
     visit(buildTree(blocks).root, 0)
     parseTextPage(bytes)
+    return bytes
 }
 
 function filesFor(document: string, metadata: unknown, content: unknown) {
@@ -145,8 +155,8 @@ async function archive(name: string, parent: string, document: string, source: E
             // Legacy coordinates are in screen units. Use the sheet the
             // annotation belongs to, after crop and rotation, not page one.
             const size = page.fileIndex === undefined ? undefined : dimensions?.[page.fileIndex]
-            const ink = HEADER_V6.every((v, i) => bytes[i] === v) ? bytes : convertLegacyPage(bytes, { ...legacy, ...size })
-            inspectInk(ink, size ? 'paper' : 'note', index + 1)
+            const native = HEADER_V6.every((v, i) => bytes[i] === v) ? bytes : convertLegacyPage(bytes, { ...legacy, ...size })
+            const ink = inspectInk(native, size ? 'paper' : 'note', index + 1)
             assets = guest_assets(ink)
             files.set(id + '/ink', ink)
         } catch (error) {
