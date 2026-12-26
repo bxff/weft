@@ -128,6 +128,34 @@ test('a duplicate keeps current live pages and editable shapes, with private rea
     expect(await reopened.text(tip, first)).toBe('Copy only')
 })
 
+test('a checkpoint keeps local moves small without turning an offline paper read into a download', async () => {
+    await using f = await fixture()
+    const file = new Blob(['%PDF-1.7', new Uint8Array(2 << 20)])
+    const id = await f.lib.importPdf('Archive', '', uuid(), file, 1)
+    const source = await f.open(id)
+    expect(source.main.log.reduced()).toBe(true)
+    expect(await source.main.prune()).toBe(true)
+    source.close()
+    const requests: string[] = []
+    const original = globalThis.fetch
+    const track = spyOn(globalThis, 'fetch').mockImplementation((async (request, options) => {
+        if (String(request).includes('/objects/') && options?.method !== 'PUT') requests.push(String(request))
+        return original(request, options)
+    }) as typeof fetch)
+    try {
+        const { book, tip } = await f.lib.open(id, 'local')
+        try {
+            expect(decode(await book.read(tip, 'metadata')).visibleName).toBe('Archive')
+            await expect(book.read(tip, 'pdf')).rejects.toThrow('Reconnect to open this document')
+            await expect(f.lib.open(id, { pdf: 'local' })).rejects.toThrow('Reconnect to open this document')
+            expect(requests).toHaveLength(0)
+            await book.main.pull()
+            expect(await book.read(tip, 'pdf')).toEqual(new Uint8Array(await file.arrayBuffer()))
+            expect(requests.length).toBeGreaterThan(0)
+        } finally { book.close() }
+    } finally { track.mockRestore() }
+})
+
 test('a PDF copy preserves sparse and redirected sheets, zoom, tags, original bytes and annotations', async () => {
     await using f = await fixture()
     const pdf = new Blob(['%PDF-1.7', new Uint8Array(48 << 10)])

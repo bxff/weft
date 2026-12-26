@@ -15,6 +15,7 @@ import type { Allocation, Save, Sealed } from './browser'
 import type { ShareKey, BranchKey, BranchLog } from './branches'
 import type { TemplateSource } from './branch-log'
 import type { OpenOptions } from './convert'
+import { sealSource, type Source, type Prepared } from './import-source'
 import { previousEdits, PreviousEdits } from './browser-import'
 import { recent, type Cursor, type RecentSaves } from './recent'
 import { RotationRequest } from './rotation-request'
@@ -140,7 +141,14 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
 /** The first revision of a native one-page notebook. */
 export function blankNotebook(document: string, name: string, parent = '', page: string = crypto.randomUUID()) {
-    return firstPage(document, name, parent, page).changes
+    const { files } = firstPage(document, name, parent, page)
+    return initialEdits(files)
+}
+
+function initialEdits(files: Map<string, Uint8Array>) {
+    const changes = new EditSet()
+    for (const [name, bytes] of files) changes.put(name, undefined, bytes)
+    return changes
 }
 
 function firstPage(document: string, name: string, parent: string, page: string, media?: Media) {
@@ -154,12 +162,11 @@ function firstPage(document: string, name: string, parent: string, page: string,
         name: name.trim(), parent, createdTime: Date.now(), pdfPages: media?.pdfPages, orientation: media?.landscape ? 'landscape' : 'portrait',
         pages,
     })))
-    const changes = new EditSet()
-    if (!media) changes.put('document', undefined, new TextEncoder().encode(document))
-    changes.put('metadata', undefined, encode(metadata))
-    changes.put('content', undefined, encode(content))
-    if (!media) changes.put(page + '/ink', undefined, RmDocument.empty(crypto.randomUUID()).serialize())
-    return { changes, pages, metadata: JSON.stringify(metadata) }
+    const files = new Map<string, Uint8Array>([
+        ['document', new TextEncoder().encode(document)], ['metadata', encode(metadata)], ['content', encode(content)],
+    ])
+    if (!media) files.set(page + '/ink', RmDocument.empty(crypto.randomUUID()).serialize())
+    return { files, pages, metadata: JSON.stringify(metadata) }
 }
 
 type PdfCopy = { source: string; revision: string; destinations: (number | null)[] }
@@ -167,45 +174,67 @@ type Media = { file: Blob; pdfPages?: number; landscape?: boolean; copy?: PdfCop
 const annotations = Symbol()
 const duplicate = Symbol()
 export type ShapeMatch = { source: string; target: string; shapes: number; pages: number }
-type NewBook = { entry: Entry; initial: Upload[]; sealed: Sealed }
+type NewBook = Prepared & { entry: Entry; initial: Upload[] }
 const transfer = Symbol()
 const cacheImport = Symbol()
 
-function sealBook(stream: Stream, key: NotebookKey, document: string, metadata: string, kind: 'pdf' | 'notebook',
-    changes: EditSet, action: 'edit' | 'import'): NewBook {
-    const sealed = stream.prepare(changes, action)
+function newBook(key: NotebookKey, document: string, metadata: string, kind: 'pdf' | 'notebook', prepared: Prepared): NewBook {
+    const { save } = prepared.sealed
     const entry: Entry = { document, metadata, book: {
-        library: key.library, key: key.key, revision: sealed.save.commitment, kind,
+        library: key.library, key: key.key, revision: save.commitment, kind,
     }}
-    return { entry, sealed, initial: [{ stream: key.library, tag: null, save: sealed.save }] }
+    return { entry, ...prepared, initial: [{ stream: key.library, tag: null, save }] }
+}
+
+async function prepareSource(input: Source, signal: AbortSignal) {
+    const pdf = input.files.get('pdf')
+    if (typeof window !== 'undefined' && typeof Worker !== 'undefined' && pdf &&
+        (pdf instanceof Uint8Array ? pdf.length : pdf.size) >= 1 << 20) {
+        const limit = AbortSignal.any([signal, AbortSignal.timeout(90_000)])
+        const { promise, resolve } = Promise.withResolvers<Prepared | undefined>()
+        const failed = () => resolve(undefined)
+        let worker: Worker | undefined
+        try {
+            signal.throwIfAborted()
+            worker = new Worker(new URL('./import-source.worker.ts', import.meta.url), { type: 'module' })
+            limit.addEventListener('abort', failed)
+            worker.onerror = worker.onmessageerror = failed
+            worker.onmessage = ({ data }) => resolve(data)
+            worker.postMessage(input)
+            const result = await promise
+            if (result) return result
+        } catch { /* A blocked worker can fall back before any upload. */ }
+        finally {
+            limit.removeEventListener('abort', failed)
+            worker?.terminate()
+        }
+    }
+    signal.throwIfAborted()
+    return sealSource(input, signal)
 }
 
 async function prepareBook(library: Library, key: NotebookKey, document: string, name: string, parent: string, signal: AbortSignal, media?: Media): Promise<NewBook> {
     const page = crypto.randomUUID()
-    const count = media?.pdfPages
-    const { changes, metadata, pages } = firstPage(document, name, parent, page, media)
-    const stream = new Stream(key, {store:new MemoryStorage(), token:async () => '', generation:library.generation, signal})
-    try {
-        if (media) {
-            const { file, copy } = media
-            changes.put('document', undefined, new TextEncoder().encode(document))
-            signal.throwIfAborted()
-            const value = new Uint8Array(await file.arrayBuffer())
-            signal.throwIfAborted()
-            changes.put(count ? 'pdf' : page + '/ink', undefined, value)
-            if (copy) {
-                const { book } = await library.open(copy.source, 'online', signal)
-                try {
-                    for await (const [name, bytes] of book[annotations](copy, pages)) {
-                        signal.throwIfAborted()
-                        changes.put(name, undefined, bytes)
-                    }
-                    changes.put('api/pdf', undefined, encode(copy))
-                } finally { book.close() }
+    const { files, metadata, pages } = firstPage(document, name, parent, page, media)
+    if (!media) {
+        const stream = new Stream(key, { store: new MemoryStorage(), token: async () => '', generation: library.generation, signal })
+        try { return newBook(key, document, metadata, 'notebook', { sealed: stream.prepare(initialEdits(files), 'edit') }) }
+        finally { stream.close() }
+    }
+    const { file, copy } = media
+    if (copy) {
+        const { book } = await library.open(copy.source, 'online', signal)
+        try {
+            for await (const [name, bytes] of book[annotations](copy, pages)) {
+                signal.throwIfAborted()
+                files.set(name, bytes)
             }
-        }
-        return sealBook(stream, key, document, metadata, count ? 'pdf' : 'notebook', changes, media ? 'import' : 'edit')
-    } finally { stream.close() }
+            files.set('api/pdf', encode(copy))
+        } finally { book.close() }
+    }
+    const source: Source = { key, generation: library.generation, files }
+    source.files.set(media.pdfPages ? 'pdf' : page + '/ink', file)
+    return newBook(key, document, metadata, media.pdfPages ? 'pdf' : 'notebook', await prepareSource(source, signal))
 }
 
 function base64(bytes: Uint8Array) {
@@ -1522,7 +1551,7 @@ export class Library {
                             changes.put('origin/point', undefined, sealOrigin(root.main, key.library, source, original.pin(version), data.pairs, request))
                             changes.request(request)
                         } catch (error) { changes.free(); throw error }
-                        prepared = sealBook(copy, key, document, metadata, item.kind, changes, 'import')
+                        prepared = newBook(key, document, metadata, item.kind, { sealed: copy.prepare(changes, 'import') })
                         if ((this.#copyPins.get(document) ?? version) !== version) throw staleCopy()
                         this.#copyPins.set(document, version)
                         await Notebook[transfer](prepared, relay, token, lifetime)
@@ -2271,8 +2300,21 @@ export class Notebook {
     }
 
     static async [cacheImport](prepared:NewBook, session:OpenLibrary, signal:AbortSignal) {
-        const s = new Stream({ ...prepared.entry.book!, relay:session.key.relay }, {token:s=>credential(session.token,s), store:session.store, signal})
-        try { await s.cache.receive([prepared.sealed.save],prepared.sealed.objects) } finally { s.close() }
+        const { sealed, index } = prepared
+        const s = new Stream({ ...prepared.entry.book!, relay: session.key.relay }, {
+            token: stop => credential(session.token, stop), store: session.store, signal, generation: sealed.save.generation,
+        })
+        try {
+            const epoch = await s.cache.receive([sealed.save], sealed.objects)
+            if (epoch && index && !signal.aborted)
+                await s.cache.checkpoint(index.info.id, index.manifest, undefined, null, epoch)
+        } finally {
+            // Keep this optional transfer off the import path, including on
+            // browsers that couldn't cache a large original locally.
+            if (index && !signal.aborted)
+                void s.publishInitialIndex(index, AbortSignal.timeout(15_000)).catch(() => {}).finally(() => s.close())
+            else s.close()
+        }
     }
 
     static async [confirmPins](key:NotebookKey, ids:string[], token:Token,signal:AbortSignal) {
@@ -2353,7 +2395,7 @@ export class Notebook {
     }
 
     static async [cached](key:NotebookKey,token:Token,store:KeyValueStorage,signal?:AbortSignal) {
-        const s=new Stream(key,{token:s=>credential(token,s),store,signal})
+        const s=new Stream(key,{token:s=>credential(token,s),store,signal,localOnly:true})
         try { await s.local(); return new Notebook(key,s,true) }
         catch (error) { s.close(); throw error }
     }
@@ -2363,7 +2405,8 @@ export class Notebook {
         const preview=typeof access!=='string' && 'preview' in access
         const mode=typeof access==='string' ? access : preview ? access.preview : access.pdf
         const connection={ store,token:(s:AbortSignal)=>credential(token,s),signal,generation:options.generation,
-            replayProgress:options.replayProgress,budget:preview ? access.budget : undefined }
+            replayProgress:options.replayProgress,budget:preview ? access.budget : undefined,
+            paper:typeof access !== 'string' && 'pdf' in access, localOnly:mode === 'local' }
         const stream=new Stream(key,connection)
         const book=new Notebook(key,stream,preview)
         stream.preparingPdf=typeof access!=='string' && ('pdf' in access || !!access.paper)
@@ -2379,6 +2422,13 @@ export class Notebook {
             await stream.local()
             if (mode === 'local' && !stream.log.count() && (await stream.cache.receipts()).length)
                 throw Error('Reconnect to open this document')
+            // An index can outlive an evicted PDF. Let the editor's local
+            // fast path retry online before it hands control to PDF.js.
+            if (mode === 'local' && connection.paper && stream.log.reduced()) {
+                const saved = new Set(await stream.cache.objectIds())
+                if (stream.log.read_objects(stream.version(), 'pdf').some(id => !saved.has(id)))
+                    throw Error('Reconnect to open this document')
+            }
             const window=windowKey(key.relay)
             const prior=await store.get(window)
             if(mode!=='local') {
