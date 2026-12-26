@@ -12,6 +12,16 @@ export function openLibraryWithDeadline<T>(stop: AbortController, signal: AbortS
     return openWithReplay(stop, signal, load, Infinity)
 }
 
+// Promise callbacks alone can replay a whole local history before the
+// browser dispatches input. Give Cancel and the opening view a turn.
+function inputTurn() {
+    return new Promise<void>(resolve => {
+        const { port1, port2 } = new MessageChannel()
+        port1.onmessage = () => { port1.close(); port2.close(); resolve() }
+        port2.postMessage(null)
+    })
+}
+
 async function openWithReplay<T>(stop: AbortController, signal: AbortSignal, load: Open<T>, maximum: number) {
     const replay: ReplayProgress = {}
     try {
@@ -29,6 +39,7 @@ async function openWithReplay<T>(stop: AbortController, signal: AbortSignal, loa
                 counts.set(stream, count)
                 progress()
             }
+            if (typeof MessageChannel !== 'undefined') replay.inputTurn = inputTurn
             if (maximum === Infinity) {
                 replay.transferred = progress
                 replay.synchronous = synchronous
@@ -36,6 +47,7 @@ async function openWithReplay<T>(stop: AbortController, signal: AbortSignal, loa
             return load(progress, replay)
         }, maximum)
     } finally {
+        delete replay.inputTurn
         delete replay.verified
         delete replay.object
         delete replay.transferred
