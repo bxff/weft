@@ -21,6 +21,7 @@
     "@weft/rm-format": "workspace:*",
     "@weft/rm-ink": "workspace:*",
     "@weft/sync-engine": "workspace:*",
+    "@zip.js/zip.js": "2.29.0",
     "bits-ui": "^2.18.1",
     "clsx": "^2.1.1",
     "gray-matter": "^4.0.3",

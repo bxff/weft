@@ -2,6 +2,10 @@ import { beforeAll, expect, spyOn, test } from 'bun:test'
 import { startCloud } from '../../apps/cloud/src/server'
 import { testDatabase } from '../../apps/cloud/test/postgres'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
+import { new_catalogue } from '../target/revisions/weft_revisions.js'
+import { RmDocument } from '../../packages/rm-format/src/index'
+import { selectedPage } from './covers'
+import { type BookSource } from './import-book'
 import { EditSet, init, Library, MemoryStorage, type Notebook } from './client'
 
 beforeAll(async () => {
@@ -413,4 +417,48 @@ test('a concurrent tablet edit between checking and committing cannot receive a 
     expect(await fresh.text(fresh.editorTip(), sheet)).toBe('Tablet wins')
     expect(await fresh.read(fresh.editorTip(), 'origin/point')).toBeUndefined()
     expect(await fresh.read(fresh.editorTip(), sheet + '/overlay')).toBeUndefined()
+})
+
+test('archive copies remap page tags and the automatic cover without carrying a retired sheet', async () => {
+    await using f = await fixture()
+    const old = uuid(), target = uuid(), one = uuid(), two = uuid(), retired = uuid()
+    const [metadata, content] = decode(new_catalogue(encode({
+        name: 'Old', parent: '', createdTime: Date.now(),
+        pages: [{ id: one, template: 'Lines' }, { id: two, template: 'Blank' }],
+    })))
+    delete content.coverPageNumber
+    content.cPages.lastOpened.value = two
+    content.pageTags = [{ pageId: two, name: 'Work' }, { pageId: retired, name: 'Draft' }]
+    const ink = RmDocument.empty(uuid()).serialize()
+    const members = new Map([
+        [old + '.metadata', encode(metadata)],
+        [old + '.content', encode(content)],
+        [old + '.pagedata', new TextEncoder().encode('Lines\nGrid\nBlank\n')],
+        [old + '/' + one + '.rm', ink],
+        [old + '/' + two + '.rm', ink],
+    ])
+    const source: BookSource = {
+        type: 'rmdoc', imageSize: async () => { throw Error('Unexpected image') },
+        archive: {
+            names: new Set(members.keys()), read: async key => members.get(key)!,
+            pdfSheets: async () => { throw Error('Unexpected PDF') },
+        },
+    }
+    const input = () => new Blob([...members.values()].map(value => value.slice()))
+    await f.lib.importBook('New', '', target, input(), source)
+    const next = await f.peer()
+    expect(await next.importBook('New', '', target, input(), source)).toBe(target)
+    const book = await f.open(target, next)
+    const tip = book.editorTip()
+    const pages = await book.pages(tip)
+    expect(pages).toHaveLength(2)
+    expect([one, two, retired].some(id => pages.includes(id))).toBe(false)
+    const copy = decode(await book.read(tip, 'content'))
+    expect(copy.pageTags).toEqual([{ pageId: pages[1], name: 'Work' }])
+    expect(selectedPage(pages, copy, {})).toBe(pages[1])
+    expect(new TextDecoder().decode(await book.read(tip, 'pagedata'))).toBe('Lines\nBlank\n')
+    content.coverPageNumber = 0
+    members.set(old + '.content', encode(content))
+    await expect(next.importBook('New', '', target, input(), source)).rejects.toThrow('Document ID already in use')
+    expect(await book.pages(tip)).toEqual(pages)
 })

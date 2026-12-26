@@ -7,6 +7,7 @@ export type Source = {
     key: StreamKey
     generation: number
     files: Map<string, Uint8Array | Blob>
+    request?: string
 }
 export type InitialIndex = { tag: string; info: { id: string }; manifest: Uint8Array }
 export type Prepared = { sealed: Sealed; index?: InitialIndex }
@@ -27,7 +28,7 @@ function initialIndex(stream: Stream, sealed: Sealed): InitialIndex | undefined 
 
 // Runs in a disposable worker for large files. Only this new notebook's
 // key enters the worker. It has no account credentials or storage handle.
-export async function sealSource({ key, generation, files }: Source, signal?: AbortSignal): Promise<Prepared> {
+export async function sealSource({ key, generation, files, request }: Source, signal?: AbortSignal): Promise<Prepared> {
     const stream = new Stream(key, { store: new MemoryStorage(), token: async () => '', generation, signal })
     let edits: EditSet | undefined = new EditSet()
     try {
@@ -37,6 +38,7 @@ export async function sealSource({ key, generation, files }: Source, signal?: Ab
             signal?.throwIfAborted()
             edits.put(name, undefined, bytes)
         }
+        if (request) edits.request(request)
         const batch = edits
         edits = undefined
         const sealed = stream.prepare(batch, 'import')

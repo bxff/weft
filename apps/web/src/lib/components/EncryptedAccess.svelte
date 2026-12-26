@@ -345,6 +345,7 @@
             syncDialog?.close()
             editing = undefined
             imports = []
+            skippedImports = ''
             managing = false
             profile = undefined
             sent = undefined
@@ -893,6 +894,12 @@
     // Retry the same document ID in the selected folder after a lost reply.
     // Only the unlocked view holds the selected File objects.
     let imports = $state.raw<{ file: File; document: string; parent: string }[]>([])
+    let skippedImports = $state('')
+    function finishImport() {
+        imports = []
+        error = skippedImports
+        skippedImports = ''
+    }
     function importFiles(files: FileList | null) {
         if (!files?.length || busy || imports.length || !access.current()) return
         imports = Array.from(files, file => ({ file, document: crypto.randomUUID(), parent: folder }))
@@ -924,10 +931,11 @@
 
     async function importOne({ file, document, parent }: typeof imports[number]) {
         if (!navigator.onLine) throw Error()
-        const name = file.name.replace(/\.(rm|pdf)$/i, '').trim() || 'Imported'
+        if (!/\.(pdf|rm|rmdoc|jpe?g|png)$/i.test(file.name)) return 'Choose a PDF, .rmdoc, .rm, JPEG or PNG.'
+        const name = file.name.replace(/\.[^.]+$/, '').trim() || 'Imported'
         const pdf = /\.pdf$/i.test(file.name)
-        const limit = pdf ? 128 : 32
-        if (!pdf && !/\.rm$/i.test(file.name)) return 'Choose a PDF or a standalone .rm page.'
+        const single = /\.rm$/i.test(file.name)
+        const limit = single ? 32 : /\.(jpe?g|png)$/i.test(file.name) ? 20 : 128
         if (file.size > limit * 1024 * 1024) return 'This file exceeds the ' + limit + ' MiB limit.'
         try {
             if (pdf) {
@@ -935,8 +943,13 @@
                 if (!access.current()) return
                 if (!info) return 'Choose a readable PDF with up to 650 pages and no password.'
                 await library!.importPdf(name, parent, document, file, info.count, info.landscape)
-            } else await library!.importPage(name, parent, document, file)
+            } else if (single) await library!.importPage(name, parent, document, file)
+            else {
+                const { importFile } = await import('../import-file')
+                if (access.current()) return await importFile(library!, file, name, parent, document, access.signal)
+            }
         } catch (cause) {
+            if (cause instanceof Error && cause.name === 'BookImportError') return cause.message
             if (cause instanceof Error && ['Invalid PDF', 'Expected a standalone v6 page without linked images'].includes(cause.message))
                 return cause.message
             throw cause
@@ -1012,8 +1025,9 @@
                     const issue = await importOne(next)
                     if (!access.current()) return
                     imports = imports.slice(1)
-                    if (issue) error += '“' + next.file.name + '” ' + issue + ' '
+                    if (issue) skippedImports += '“' + next.file.name + '” ' + issue + ' '
                 }
+                if (access.current()) finishImport()
             } finally {
                 if (access.current()) list()
             }
@@ -1878,9 +1892,9 @@
                         {#key folder}
                             <LibraryCreate disabled={busy} submit={create} {trashTool} {searchTool}>
                                 {#snippet upload()}
-                                    <label class="wf-library-tool" data-tooltip="Import PDF or .rm">
+                                    <label class="wf-library-tool" data-tooltip="Import files">
                                         <Upload size={16} aria-hidden="true" />
-                                        <input class="sr-only" type="file" accept=".pdf,.rm" multiple aria-label="Import files"
+                                        <input class="sr-only" type="file" accept=".pdf,.rmdoc,.rm,.jpg,.jpeg,.png" multiple aria-label="Import files"
                                             disabled={busy || !!imports.length || grid?.selecting()}
                                             onchange={e => { importFiles(e.currentTarget.files); e.currentTarget.value = '' }} />
                                     </label>
@@ -1984,12 +1998,15 @@
             {#if library}
                 {#if imports[0]}
                     <div class="mb-3 flex flex-wrap items-center gap-3">
-                        <span role="status">{busy ? 'Importing' : 'Import paused for'} {imports[0].file.name}</span>
+                        <span class="min-w-0 max-w-full [overflow-wrap:anywhere]" role="status">{busy ? 'Importing' : 'Import paused for'} {imports[0].file.name}</span>
                         {#if !busy}
                             <button class="wf-link" onclick={() => resumeImport()}>Retry import</button>
-                            <button class="wf-link" onclick={() => { imports = []; error = '' }}>Cancel import</button>
+                            <button class="wf-link" onclick={finishImport}>Cancel import</button>
                         {/if}
                     </div>
+                    {#if skippedImports}
+                        <p class="mb-3 text-red [overflow-wrap:anywhere]" role="status">{skippedImports}</p>
+                    {/if}
                 {/if}
                 {#if limited && !access.localOnly && connected}
                     <p class="mb-3 text-gray-7" role="status">{limited}</p>
@@ -2057,6 +2074,8 @@
         z-index: 10;
         width: fit-content;
         max-width: min(calc(100% - 2rem), 32rem);
+        max-height: 40vh;
+        overflow-y: auto;
         overflow-wrap: anywhere;
         padding: .625rem 1rem;
         background: var(--gray-0);
