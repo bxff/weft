@@ -102,6 +102,50 @@ test('opening a dense page ignores canvas shortcuts and stops on sign-out', asyn
     await expect(canvas(page)).toHaveCount(0)
 })
 
+test('editing a long text column keeps offscreen pen strokes out of the DOM', async ({ page }) => {
+    await createLibrary(page)
+    const buffer = await readFile('fixtures/mako-p1.rm')
+    await page.getByLabel('Import files').setInputFiles({ name: 'Column.rm', mimeType: 'application/octet-stream', buffer })
+    await openNotebook(page, 'Column')
+    const before = await inkState(page)
+    expect(before.ids.length).toBeGreaterThan(2000)
+    await page.getByTestId('tools.device-text').click()
+    const text = page.locator('[data-shape-type=device-text] .ProseMirror')
+    await expect(text).toBeFocused()
+    await page.keyboard.type('Notes')
+    await expect(text).toContainText('Notes')
+
+    const scan = (scroll = false) => page.evaluate(scroll => {
+        type Editor = Parameters<typeof import('../apps/web/src/lib/tldraw/ink-ownership').paperProPaint>[0]
+        const editor = (window as unknown as { editor: Editor }).editor
+        const { x, y, z } = editor.getCamera()
+        if (scroll) editor.setCamera({ x, y: y - 500 / z, z })
+        const culled = editor.getCulledShapes()
+        const visible = editor.getCurrentPageShapes().filter(s => s.meta.rmBrush && !culled.has(s.id)).map(s => s.id)
+        const mounted = new Set(Array.from(document.querySelectorAll('.tl-shape[data-shape-type=draw]'),
+            node => node.getAttribute('data-shape-id')))
+        return {
+            count: visible.length, hidden: mounted.size - visible.length, missing: visible.filter(id => !mounted.has(id)).length,
+            first: visible[0],
+        }
+    }, scroll)
+    const check = async () => {
+        await expect.poll(scan).toMatchObject({ hidden: 0, missing: 0 })
+        const snapshot = await scan()
+        expect(snapshot.count).toBeGreaterThan(0)
+        expect(snapshot.count).toBeLessThan(before.ids.length)
+        return snapshot.first
+    }
+    const first = await check()
+    await scan(true)
+    expect(await check()).not.toBe(first)
+    await page.keyboard.press('Escape')
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Column')
+    await expect(page.locator('[data-shape-type=device-text]')).toContainText('Notes')
+    expect((await inkState(page)).ids).toEqual(before.ids)
+})
+
 test('fractional insertion, send back, bring forward, undo and group duplication retain the native stack', async ({ page }) => {
     await createLibrary(page)
     const authorUuid = crypto.randomUUID()

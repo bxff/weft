@@ -110,7 +110,7 @@ type InitialInk = [CrdtId, SceneItem][]
 
 // A frame callback runs before paint. Start the next store transaction
 // after paint, with a deadline for throttled or hidden tabs.
-function openingFrame() {
+function yieldForPaint() {
     return new Promise<void>(resolve => {
         const frame = requestAnimationFrame(() => {
             clearTimeout(timer)
@@ -783,7 +783,7 @@ export class StudioController {
             doc.layers().some(layer => !layer.visible)) return
         const view = this.session.viewKey
         const current = () => !this.disposed && this.opts.notebook.current() && this.session.viewKey === view
-        await openingFrame()
+        await yieldForPaint()
         if (!current()) return
         const rows = [...doc.tree().walk()].filter(([, item]) => paintItem(item))
         // Preserve the existing all-or-nothing capacity and identity rules.
@@ -793,7 +793,7 @@ export class StudioController {
         const excluded = this.ownedItemKeys()
         const batch = 640
         for (let i = 0; i < rows.length; i += batch) {
-            await openingFrame()
+            await yieldForPaint()
             if (!current()) return
             this.remote(() => this.editor.run(() => {
                 this.renderInkItems(excluded, undefined, undefined, rows.slice(i, i + batch))
@@ -802,7 +802,7 @@ export class StudioController {
                 this.onPaperProInkImported?.()
             }, { history: 'ignore', ignoreShapeLock: true }))
         }
-        await openingFrame()
+        await yieldForPaint()
         return current() ? rows : undefined
     }
 
@@ -2364,8 +2364,12 @@ export class StudioController {
             while (this.textCommands.length && !this.disposed) {
                 await this.prepareRootTextEdit()
                 if (this.disposed) return
-                await this.saveText(this.textCommands[0]!)
+                const saved = await this.saveText(this.textCommands[0]!)
                 this.textCommands.shift()
+                // Yield only after a durable save. Stay inside the loop so Undo or
+                // Redo received while waiting also drain before the layout refresh.
+                if (saved && !this.disposed && !this.textCommands.length && this.inkShapes.size >= 1024 &&
+                    typeof requestAnimationFrame === 'function') await yieldForPaint()
             }
         } catch (error) {
             this.deviceTextSaveFailed = true
@@ -2382,7 +2386,7 @@ export class StudioController {
         this.onMetaChanged?.()
     }
 
-    private async saveText(command: TextCommand) {
+    private async saveText(command: TextCommand): Promise<boolean> {
         const { richText } = command
         const lines = richTextToLines(richText)
         const previous = 'from' in command ? command.from : command.base?.richText
@@ -2441,6 +2445,7 @@ export class StudioController {
             this.finishLocalSave(failure)
         }
         this.textMark = undefined
+        return !(result instanceof PageTextError) && !result.result && !!result.saved
     }
 
     private planDeviceTextContent(current: string, lines: RichLine[], hasText: boolean, keys: () => readonly string[]) {
