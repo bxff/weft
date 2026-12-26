@@ -10,7 +10,7 @@
              font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
              fill="currentColor" stroke-width="1.2">
           <title id="home-sync-title">How a notebook reaches your devices</title>
-          <desc id="home-sync-desc">Solid blue arrows show end-to-end encrypted sync between the browser and Paper Pro through the weft relay. The dashed line to reMarkable Cloud is not end-to-end encrypted. reMarkable Cloud can read its separate copy.</desc>
+          <desc id="home-sync-desc">Solid blue arrows show end-to-end encrypted sync between the browser and Paper Pro through the weft relay. If paired sync is enabled, the dashed line shows a separate copy that reMarkable Cloud can read.</desc>
           <defs>
             <path id="home-sync-ink" d="M0 22C8 20 20 -2 17 4S4 34 23 17S22 24 32 20Q41 10 40 19L53 16" fill="none" stroke="currentColor" stroke-width="1.65"/>
             <g id="home-sync-exchange" color="var(--blue, #275dcc)">
@@ -20,15 +20,15 @@
           </defs>
           <text x="64" y="22">Browser</text>
           <text x="240" y="22">weft relay</text>
-          <text x="405" y="22">Paper Pro</text>
+          <text x="411" y="22">Paper Pro</text>
           <g stroke="currentColor" fill="none">
             <rect x="5" y="48" width="118" height="74"/>
             <path d="M5 63H123M14 56h4m4 0h4m4 0h4"/>
-            <rect x="370" y="38" width="70" height="94"/>
-            <path d="M377 38V132"/>
+            <rect x="369" y="36" width="84" height="112"/>
+            <path d="M377 36V148"/>
           </g>
           <use href="#home-sync-ink" x="37" y="79"/>
-          <use href="#home-sync-ink" x="382" y="71"/>
+          <use href="#home-sync-ink" x="388" y="80"/>
           <use href="#home-sync-exchange" x="134" y="86"/>
           <use href="#home-sync-exchange" x="310" y="86"/>
           <g fill="var(--blue, #275dcc)" font-size="13">
@@ -40,10 +40,10 @@
           <rect x="10" y="181" width="180" height="34" stroke="var(--gray-6, #657285)" fill="none"/>
           <text x="100" y="203">reMarkable Cloud</text>
           <g stroke="var(--gray-8, #526073)" fill="none">
-            <path d="M198 198H405V139" stroke-dasharray="4 4"/>
-            <path d="M204 193l-6 5 6 5M400 145l5-6 5 6"/>
+            <path d="M198 198H411V156" stroke-dasharray="4 4"/>
+            <path d="M204 193l-6 5 6 5M406 162l5-6 5 6"/>
           </g>
-          <text x="302" y="184" fill="var(--gray-8, #526073)">Paired sync</text>
+          <text x="300" y="184" font-size="14" fill="var(--gray-8, #526073)">Paired sync (if enabled)</text>
         </svg>
     </div>
     <div class="copy">
