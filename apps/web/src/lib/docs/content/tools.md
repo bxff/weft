@@ -88,7 +88,7 @@ Install Bun, Node.js 22.2 or later, OpenSSH and a recent [GitHub CLI](https://cl
 Follow [tablet setup](/install) for the backup, reset and SSH instructions. On a **new or reset tablet**, run this command from Terminal. If you host Weft yourself, replace `https://weft.page` with your site’s address. For reMarkable 1 or 2, add `--experimental-rm2` after `setup` in every install or update command.
 
 ```sh
-bunx @bxff/weft@0.1.13 setup --connect https://weft.page --release tablet-v0.3.12 --no-auto-reinstall
+bunx @bxff/weft@0.1.13 setup --connect https://weft.page --release tablet-v0.3.13 --no-auto-reinstall
 ```
 
 Open the private link on this computer, unlock Library and choose **Connect tablet**. If your browser blocks the connection, save the tablet profile and replace `--connect https://weft.page` with `--profile ~/Downloads/tablet.json`.
@@ -97,7 +97,7 @@ Standard setup requires `--no-auto-reinstall` for verified releases. It checks t
 
 ## Update an encrypted tablet
 
-Use the same release on each tablet and reload Weft in each browser. Version 0.3.12 keeps moved and erased strokes in sync when two devices edit the same page offline.
+Use the same release on each tablet and reload Weft in each browser. Version 0.3.13 lets you restore a page from History after the tablet rewrites older erase records.
 
 **Save and close your notebooks.** Setup restarts the tablet editor. Connect over USB, leave Developer Mode on and skip the factory reset. Keep the existing profile and history.
 
@@ -106,7 +106,7 @@ If you use [paired sync](/docs/paired-sync#return-to-weft-alone), keep both libr
 Run these commands without `--connect` or `--profile`. On reMarkable 1 or 2, add `--experimental-rm2` after `setup`. If you changed the save delay, pass `--store-timeout` again with your value in milliseconds. It defaults to 500.
 
 ```sh
-bunx @bxff/weft@0.1.13 setup --release tablet-v0.3.12 --no-auto-reinstall
+bunx @bxff/weft@0.1.13 setup --release tablet-v0.3.13 --no-auto-reinstall
 bunx @bxff/weft@0.1.13 doctor
 ```
 
@@ -115,7 +115,7 @@ Keep the tablet online until the offline history check finishes. If access expir
 If you switched off paired sync, resume it with the same release and the original paired profile. Repeat any custom `--store-timeout` here too.
 
 ```sh
-bunx @bxff/weft@0.1.13 setup --paired-profile paired.json --release tablet-v0.3.12 --no-auto-reinstall
+bunx @bxff/weft@0.1.13 setup --paired-profile paired.json --release tablet-v0.3.13 --no-auto-reinstall
 ```
 
 ## Uninstall and reconnect
