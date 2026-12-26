@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, expect, test } from 'bun:test'
 import { startCloud } from '../../apps/cloud/src/server'
 import { testDatabase } from '../../apps/cloud/test/postgres'
+import { onePagePdf } from '../../e2e/pdf-fixture'
 import {
     createRootText, insertText, lww, writeBlocks, crdtId, crdtIdKey, linearizeRootText,
     ANCHOR_TEXT_END, DataStream, ParagraphStyle, Pen, PenColor, RmDocument, rootTextCharPositions,
@@ -10,6 +11,7 @@ import { pageText, parseTextPage } from '../../packages/sync-engine/src/page-tex
 import { itemRefKey } from '../../packages/sync-engine/src/types'
 import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
 import { auditOverlay } from '../../packages/sync-engine/test/audit-overlay'
+import { new_catalogue, Vault } from '../target/revisions/weft_revisions.js'
 import { EditSet, blankNotebook, MemoryStorage, Notebook, init, newNotebookKey, type NotebookKey } from './client'
 import { randomKey } from './stream'
 
@@ -71,6 +73,149 @@ function canvasLabel(shapeId: string, kind: 'text' | 'arrow' = 'text', x = 10) {
         shape: { shapeId, kind, props: { text: 'I' }, x, y: 20, rotation: 0,
             renderRevision: 'I' + x, version: { ts: x / 10, actor: 'a' } },
     }
+}
+
+// Native author slots can be renumbered after a concurrent browser save.
+// Compare every visible stroke by portable identity without collapsing duplicates.
+function pdfStrokes(doc: RmDocument) {
+    const authors = doc.authorTable()
+    return [...doc.tree().walk()].flatMap(([id, line]) => line.kind === 'line' ? [{
+        ref: itemRefKey({ authorUuid: authors.get(id.part1)!, clock: id.part2 }),
+        tool: line.tool, color: line.color, points: line.points,
+    }] : []).sort((a, b) => a.ref.localeCompare(b.ref))
+}
+
+for (const layout of ['ink', 'add sheet', 'upgrade and add sheet']) for (const first of ['browser', 'native']) {
+    const addSheet = layout !== 'ink'
+    test(`PDF browser label and native ${layout} converge with ${first} published first`, async () => {
+        const profile = newNotebookKey(relay), live = profile.library
+        const open = () => notebook(profile, new MemoryStorage(), 'online')
+        const document = crypto.randomUUID(), page = crypto.randomUUID(), note = crypto.randomUUID()
+        const ink = page + '/ink', pdf = onePagePdf(600, 800)
+        const json = (value: unknown) => encode(JSON.stringify(value))
+        const decode = (bytes?: Uint8Array) => JSON.parse(new TextDecoder().decode(bytes))
+        const [meta, content] = decode(new_catalogue(json({
+            name: 'Proofs', parent: '', createdTime: 1000, pdfPages: 1, pages: [{ id: page, fileIndex: 0 }],
+        })))
+        const author = crypto.randomUUID(), initial = RmDocument.empty(author)
+        draw(initial, 12, author)
+        const old = draw(initial, 30, author)
+        old.line!.tool = Pen.PENCIL_2
+        const original = initial.serialize(), seed = new EditSet()
+        seed.put('document', undefined, encode(document))
+        seed.put('metadata', undefined, json(meta))
+        // The desktop app still imports PDFs with the original page array.
+        // Adding a note sheet on a tablet converts that array to cPages.
+        const before = json(layout === 'upgrade and add sheet' ? {
+            fileType: 'pdf', formatVersion: 1, originalPageCount: 1, pageCount: 1,
+            pages: [page], redirectionPageMap: [0], coverPageNumber: 0,
+        } : content)
+        seed.put('content', undefined, before)
+        seed.put('pdf', undefined, pdf)
+        seed.put(ink, undefined, original)
+        const sender = await notebook(profile)
+        const root = await sender.stage(live, 'new', seed)
+        await sender.publish(root)
+
+        // Both clients finish their local edits before either publishes.
+        const browser = await open(), native = await open()
+        for (const book of [browser, native]) expect(await book.read(root, ink)).toEqual(original)
+        const label = canvasLabel('shape:proof', 'text', 60)
+        const web = await browser.saveOps(root, page, [label])
+        const binding = (await browser.page(web, page)).overlay
+        const edited = RmDocument.parse(original), changes = new EditSet()
+        const mark = draw(edited, 90)
+        mark.line!.color = PenColor.BLUE
+        mark.line!.points = polylineToPoints([{ x: 90, y: 12 }, { x: 110, y: 30 }], { width: 16, pressure: 160 })
+        const extra = RmDocument.empty(author)
+        draw(extra, 120, author)
+        if (addSheet) {
+            expect(edited.tombstone(old.itemId)).toBe(true)
+            const cPages = { ...content.cPages, lastOpened: { timestamp: '1:5', value: note },
+                pages: [...content.cPages.pages, { id: note, idx: { timestamp: '1:3', value: 'bb' },
+                    template: { timestamp: '1:4', value: 'Blank' } }] }
+            changes.put('content', before, json({ ...content, cPages, pageCount: 2 }))
+            changes.put('metadata', json(meta), json({ ...meta, pinned: true, lastOpened: '2000', lastOpenedPage: 1 }))
+            changes.put(note + '/ink', undefined, extra.serialize())
+        }
+        changes.put(ink, original, edited.serialize())
+        const pen = await native.stage(live, root, changes)
+        const writes = [[browser, web], [native, pen]] as const
+        for (const [book, id] of writes) expect(await book.pending()).toEqual([id])
+        for (const [book, id] of first === 'browser' ? writes : [...writes].reverse()) await book.publish(id)
+
+        // Compare the merged page to the independent native file and the
+        // browser operation that supplied the projected stroke.
+        const checkPage = async (book: Notebook, op: typeof label, saved: typeof binding) => {
+            const expected = [...pdfStrokes(edited), {
+                ref: itemRefKey(saved.shapes[0]!.rendered[0]!.items[0]!), tool: Pen.MARKER_2,
+                color: PenColor.BLACK, points: op.parts[0]!.strokes[0]!.points,
+            }].sort((a, b) => a.ref.localeCompare(b.ref))
+            const tip = book.editorTip()
+            expect(await book.read(tip, 'document')).toEqual(encode(document))
+            expect(await book.read(tip, 'pdf')).toEqual(new Uint8Array(pdf))
+            expect(await book.navigation(tip)).toMatchObject({
+                title: 'Proofs', pages: addSheet ? [page, note] : [page], index: addSheet ? 1 : 0,
+            })
+            expect(decode(await book.read(tip, 'metadata'))).toMatchObject({
+                pinned: addSheet, lastOpened: addSheet ? '2000' : '1000', lastOpenedPage: addSheet ? 1 : 0,
+            })
+            expect(decode(await book.read(tip, 'content')).cPages.lastOpened.value).toBe(addSheet ? note : page)
+            if (addSheet) {
+                expect(await book.read(tip, note + '/ink')).toEqual(extra.serialize())
+                expect((await book.page(tip, note)).source?.fileIndex).toBeNull()
+            }
+            const { doc, overlay, source } = await book.page(tip, page)
+            expect(overlay.shapes).toHaveLength(1)
+            expect(overlay.shapes[0]!.rendered).toHaveLength(1)
+            expect(overlay.shapes[0]!.rendered[0]!.items).toHaveLength(1)
+            expect(source).toMatchObject({ docType: 'pdf', fileIndex: 0, pdfId: Vault.id(pdf) })
+            expect(pdfStrokes(doc)).toEqual(expected)
+            expect(overlay.shapes).toMatchObject([{ shapeId: op.shape.shapeId, x: op.shape.x, state: 'live', props: { text: 'I' } }])
+            expect(overlay).toEqual(saved)
+            expect(auditOverlay(doc, overlay)).toEqual([])
+        }
+        const fresh = await open(), head = fresh.head(live)!
+        expect(await fresh.read(root, ink)).toEqual(original)
+        expect(pdfStrokes(edited)).toHaveLength(addSheet ? 2 : 3)
+        expect(fresh.main.log.includes(web, pen)).toBe(false)
+        expect(fresh.main.log.includes(pen, web)).toBe(false)
+        for (const book of [fresh, browser, native]) {
+            expect(await book.syncEditor()).toEqual([])
+            const tip = book.editorTip()
+            expect(tip).toBe(head)
+            for (const id of [root, web, pen]) expect(book.main.confirmed(id)).toBe(true)
+            await checkPage(book, label, binding)
+            expect((await book.editorHistory(page)).separate).toEqual([])
+            expect(await book.saveOps(tip, page, [label])).toBe(tip)
+            expect(await book.syncEditor()).toEqual([])
+            expect(book.head(live)).toBe(head)
+            expect(book.main.log.count()).toBe(3)
+            expect(await book.pending()).toEqual([])
+        }
+
+        // Re-edit the recovered object. Its projection must replace exactly
+        // the previous glyph, without changing an independent native stroke.
+        const moved = canvasLabel(label.shape.shapeId, 'text', 160)
+        const revision = await fresh.saveOps(head, page, [moved])
+        const updated = (await fresh.page(revision, page)).overlay
+        await fresh.publish(revision)
+        for (const book of [native, await open()]) {
+            expect(await book.syncEditor()).toEqual([])
+            const tip = book.editorTip()
+            expect(book.sameVersion(tip, revision)).toBe(true)
+            expect(book.main.confirmed(revision)).toBe(true)
+            expect(book.main.log.includes(web, revision)).toBe(true)
+            expect(book.main.log.includes(pen, revision)).toBe(true)
+            await checkPage(book, moved, updated)
+            expect((await book.editorHistory(page)).separate).toEqual([])
+            expect(await book.saveOps(tip, page, [moved])).toBe(tip)
+            expect(await book.syncEditor()).toEqual([])
+            expect(book.head(live)).toBe(tip)
+            expect(book.main.log.count()).toBe(4)
+            expect(await book.pending()).toEqual([])
+        }
+    })
 }
 
 // An older tablet continued one pen erase beyond the 48-bit clock limit.
