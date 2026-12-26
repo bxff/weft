@@ -16,16 +16,17 @@ export async function checkCopySelection(stream: Stream, tip: string) {
 }
 
 type Sheet = { id: string; template?: { value?: string }; redir?: { value?: number } }
-type Catalogue = Record<string, unknown> & {
+export type Catalogue = Record<string, unknown> & {
     fileType?: string
     formatVersion?: number
     originalPageCount?: number
     redirectionPageMap?: number[]
-    cPages?: { pages: Sheet[]; original?: { value?: number } }
+    cPages?: { pages: Sheet[]; original?: { value?: number }; lastOpened?: { value?: string } }
     pageTags?: { pageId: string }[]
 }
 const paperFields = ['orientation', 'customZoomOrientation', 'customZoomCenterX', 'customZoomCenterY',
     'customZoomPageWidth', 'customZoomPageHeight', 'customZoomScale', 'zoomMode']
+const readingFields = ['fontName', 'textScale', 'textAlignment', 'lineHeight', 'margins']
 
 async function catalogue(stream: Stream, tip: string) {
     await checkCopySelection(stream, tip)
@@ -35,29 +36,56 @@ async function catalogue(stream: Stream, tip: string) {
     const content: Catalogue = JSON.parse(decoder.decode(raw))
     const kind = content.fileType || 'notebook'
     const pdf = stream.fingerprint(tip, 'pdf')
-    if (kind !== 'notebook' && kind !== 'pdf' || kind === 'notebook' && content.formatVersion !== 2 ||
-        !!pdf !== (kind === 'pdf') || stream.fingerprint(tip, 'epub')) throw mismatch()
+    const epub = stream.fingerprint(tip, 'epub')
+    if (kind !== 'notebook' && kind !== 'pdf' && kind !== 'epub' || kind === 'notebook' && content.formatVersion !== 2 ||
+        !!pdf !== (kind !== 'notebook') || !!epub !== (kind === 'epub')) throw mismatch()
+    const { pages, pdfPages, names } = sheetLayout(content, ids, await stream.read(tip, 'pagedata'), !!pdf)
+    return { pages, content, kind, pdf, epub, pdfPages, names }
+}
+
+// Archive imports and library copies both assign new page IDs. The order
+// and PDF mapping still come from the original, including inserted sheets.
+export function sheetLayout(content: Catalogue, ids: string[], sidecar: Uint8Array | undefined, pdf: boolean, sourceCount?: number) {
     const sheets = new Map((content.cPages?.pages ?? []).map(page => [page.id, page]))
     // Older tablets can also supply a positional list of paper names.
     // Only carry it forward when it describes the current live sheets.
-    const sidecar = await stream.read(tip, 'pagedata')
     const names = sidecar && decoder.decode(sidecar).replace(/\r?\n$/, '').split(/\r?\n/)
-    if (names && names.length !== ids.length && names.some(n => n && n !== 'Blank')) throw mismatch()
+    // A tablet may leave retired pages in .pagedata. Prefer the named
+    // registers whenever every surviving sheet has a known background.
+    const positional = names?.length === ids.length ? names : undefined
+    const ambiguous = names && !positional && names.some(n => n && n !== 'Blank')
     const pages = ids.map((id, i) => {
         const sheet = sheets.get(id)
         const index = content.formatVersion === 2 ? sheet?.redir?.value ?? -1 : content.redirectionPageMap?.[i] ?? i
-        const template = sheet?.template?.value || names?.[i] || 'Blank'
+        if (ambiguous && !sheet?.template?.value && !(pdf && index >= 0)) throw mismatch()
+        const template = sheet?.template?.value || positional?.[i] || 'Blank'
         if (typeof template !== 'string' || /[\r\n]/.test(template)) throw mismatch()
         return { id, template, ...pdf && index >= 0 && { fileIndex: index } }
     })
-    const counts = [content.originalPageCount, content.cPages?.original?.value]
+    const counts = [sourceCount, content.originalPageCount, content.cPages?.original?.value]
         .filter((n): n is number => n !== undefined && n > 0)
     // A redirected sheet may be the only surviving annotation on a much
     // longer PDF. Don't infer the file length from the highest visible index.
     const pdfPages = pdf ? counts[0] ?? (pages.every((p, i) => p.fileIndex === i) ? pages.length : 0) : undefined
     if (pdfPages !== undefined && (!Number.isSafeInteger(pdfPages) || pdfPages < 1 || counts.some(n => n !== pdfPages) ||
         pages.some(p => p.fileIndex !== undefined && p.fileIndex >= pdfPages))) throw mismatch()
-    return { pages, content, kind, pdf, pdfPages, names }
+    return { pages, pdfPages, names }
+}
+
+export function copySettings(content: Catalogue, copy: Catalogue, ids: Map<string, string>,
+    metadata: { lastOpenedPage: number }, legacyIndex?: number) {
+    for (const field of [...paperFields, ...readingFields, 'tags']) {
+        if (Object.hasOwn(content, field)) copy[field] = content[field]
+    }
+    if (Array.isArray(content.pageTags)) copy.pageTags = content.pageTags.flatMap(tag =>
+        ids.has(tag?.pageId) ? [{ ...tag, pageId: ids.get(tag.pageId)! }] : [])
+    copy.coverPageNumber = content.coverPageNumber ?? -1
+    const pages = [...ids.keys()]
+    const index = content.formatVersion === 2 ? pages.indexOf(content.cPages?.lastOpened?.value ?? '') : legacyIndex
+    if (index !== undefined && Number.isSafeInteger(index) && pages[index] && copy.cPages?.lastOpened) {
+        metadata.lastOpenedPage = index
+        copy.cPages.lastOpened.value = ids.get(pages[index])!
+    }
 }
 
 function overlay(data: Uint8Array | undefined): OverlayDocument {
@@ -87,18 +115,17 @@ export async function copyPages(stream: Stream, tip: string, changes: EditSet, n
         name, parent, createdTime: Date.now(), pdfPages,
         pages: pages.map(page => ({ ...page, id: ids.get(page.id) })),
     }))))
-    for (const field of [...paperFields, 'textScale', 'textAlignment', 'lineHeight', 'margins', 'coverPageNumber', 'tags']) {
-        if (Object.hasOwn(content, field)) copy[field] = content[field]
-    }
-    if (Array.isArray(content.pageTags)) copy.pageTags = content.pageTags.flatMap(tag =>
-        ids.has(tag?.pageId) ? [{ ...tag, pageId: ids.get(tag.pageId) }] : [])
+    if (kind === 'epub') copy.fileType = 'epub'
+    copySettings(content, copy, ids, metadata, listing.lastOpenedPage)
     changes.put('metadata', undefined, encode(metadata))
     changes.put('content', undefined, encode(copy))
     if (names) changes.put('pagedata', undefined, encoder.encode(pages.map(p => p.template + '\n').join('')))
-    if (pdf) {
-        const bytes = await stream.read(tip, 'pdf')
+    // Handwriting is measured against the saved paper. Never repaginate
+    // the original book, even if the same fonts are available here.
+    for (const file of kind === 'epub' ? ['epub', 'pdf'] : pdf ? ['pdf'] : []) {
+        const bytes = await stream.read(tip, file)
         if (!bytes?.length) throw mismatch()
-        changes.put('pdf', undefined, bytes)
+        changes.put(file, undefined, bytes)
     }
     for (const [to, from] of pairs) {
         const label = await stream.read(tip, 'page-' + from + '/name')
@@ -124,8 +151,9 @@ export async function copyPages(stream: Stream, tip: string, changes: EditSet, n
 // Only the original selected by the owner may supply shapes. Reordered page
 // IDs and file-local author slots are allowed, ambiguous matches are not.
 async function scan(stream: Stream, tip: string) {
-    const { pages, pdf, pdfPages, content, names } = await catalogue(stream, tip)
-    const paper = JSON.stringify([pdf, pdfPages, ...paperFields.map(key => content[key])])
+    const { pages, pdf, epub, pdfPages, content, names } = await catalogue(stream, tip)
+    const fields = epub ? [...paperFields, ...readingFields] : paperFields
+    const paper = JSON.stringify([pdf, epub, pdfPages, ...fields.map(key => content[key])])
     const files = new Map<string, { id: string; data: Uint8Array | undefined }>()
     let size = 0
     for (const [index, { id, template, fileIndex }] of pages.entries()) {

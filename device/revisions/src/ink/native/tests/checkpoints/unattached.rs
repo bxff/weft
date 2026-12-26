@@ -849,3 +849,81 @@ fn recovered_preview_refuses_hidden_ink_and_unrepresentable_placements() {
     *origin = Some((2, 14));
     rejected(&extra);
 }
+
+#[test]
+fn a_new_import_can_separate_one_retired_pen_from_its_group() {
+    let (raw, _) = restored_move_files().pop().unwrap();
+    let mut original = read(&raw);
+    let id = (2, 19);
+    let shifted = (2, 32);
+    let names = authors(&raw).unwrap();
+    let auxiliary = (1, 110);
+    let mut reference = original.trees[&id];
+    reference.node = id;
+    reference.update = 0;
+    original.trees.insert(auxiliary, reference);
+    original.order.push(Record::Tree(auxiliary));
+    let stamp = original
+        .layers
+        .get_mut(&id)
+        .unwrap()
+        .fields
+        .values_mut()
+        .next()
+        .unwrap();
+    stamp.stamp = (2, 900);
+    let serialize = |p: &Page| p.write(&names, &names, 0).unwrap();
+    let bytes = serialize(&original);
+    let mapped = changes::prepare_ink_import(&bytes).unwrap().unwrap();
+    assert!(changes::prepare_ink_import(&mapped).unwrap().is_none());
+    let after = read(&mapped);
+    let new = after.trees[&auxiliary].node;
+    assert_eq!(new, (2, 901));
+    assert!(!after.layers.contains_key(&id) && !after.trees.contains_key(&id));
+    assert!(after.layers[&new] == original.layers[&id] && after.trees[&new] == original.trees[&id]);
+    assert!(
+        after.items[&id] == original.items[&id]
+            && after.items[&shifted] == original.items[&shifted]
+    );
+    for child in [(2, 27), (1, 28)] {
+        let mut expected = original.items[&child];
+        expected.parent = new;
+        assert!(after.items[&child] == expected);
+    }
+    assert!(after.items[&(2, 20)].value == Value::Group(new));
+    assert_eq!(after.items.len(), original.items.len());
+    assert_eq!(after.order.len(), original.order.len());
+    assert_eq!(read_runs(&mapped), read_runs(&bytes));
+    assert!(crate::ink::identity_apply(&[initial(&mapped)]).is_some());
+    assert!(native_apply(None, &[initial(&mapped)]).is_some());
+    // A tree or membership alone cannot establish the old layer.
+    let mut incomplete = original.clone();
+    incomplete.layers.shift_remove(&id);
+    incomplete.order.retain(|r| *r != Record::Layer(id));
+    assert!(changes::prepare_ink_import(&serialize(&incomplete)).is_err());
+    incomplete.trees.shift_remove(&id);
+    incomplete.order.retain(|r| *r != Record::Tree(id));
+    assert!(changes::prepare_ink_import(&serialize(&incomplete)).is_err());
+    assert!(native_apply(None, &[initial(&bytes)]).is_none());
+
+    let mut exhausted = original.clone();
+    exhausted
+        .layers
+        .get_mut(&id)
+        .unwrap()
+        .fields
+        .values_mut()
+        .next()
+        .unwrap()
+        .stamp = (1, LIMIT - 1);
+    assert!(changes::prepare_ink_import(&serialize(&exhausted)).is_err());
+    let mut no_witness = original.clone();
+    let Value::Line(_, _, origin) = &mut no_witness.items.get_mut(&shifted).unwrap().value else {
+        unreachable!()
+    };
+    *origin = None;
+    assert!(changes::prepare_ink_import(&serialize(&no_witness)).is_err());
+    let mut child = original;
+    child.trees.get_mut(&auxiliary).unwrap().parent = id;
+    assert!(changes::prepare_ink_import(&serialize(&child)).is_err());
+}

@@ -1,13 +1,27 @@
 <script lang="ts">
     import { onMount } from 'svelte'
     import { ChevronDown, X } from '@lucide/svelte'
-    import type { Library, TabletSyncStatus } from '../../../../../device/revisions/client'
+    import { RelayUnavailable, type Library, type TabletSyncStatus } from '../../../../../device/revisions/client'
     import type { Access } from '$lib/keys'
 
     let { library, access, connected, empty, tabletHolders, free }: {
         library: Library; access: Access; connected: boolean; empty: boolean; tabletHolders: (string | undefined)[]; free: boolean
     } = $props()
-    let reports = $state.raw<TabletSyncStatus[]>([])
+    type Report = TabletSyncStatus & { previous?: true }
+    let reports = $state.raw<Report[]>([])
+
+    // A tablet can send an interim heartbeat before it can count its files.
+    // Keep only numbers from this device, within this mounted library.
+    function withPreviousCounts(next: TabletSyncStatus[]): Report[] {
+        const prior = new Map(reports.map(r => [r.device, r]))
+        return next.map(report => {
+            if (!report.counting) return report
+            const last = prior.get(report.device)
+            if (!last || !last.scanned && !last.pairedPending) return report
+            const { scanned, confirmed, pending, pairedPending, transferring } = last
+            return { ...report, scanned, confirmed, pending, pairedPending, transferring, previous: true as const }
+        })
+    }
     const reportTime = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
     let received = $state(0)
     let checked = $state(false)
@@ -42,7 +56,7 @@
         else expanded = pinned = true
     }
     function statusLabel({ phase, display }: TabletSyncStatus) {
-        if (!connected) return 'Last known'
+        if (!connected || unavailable) return 'Last known'
         if (phase === 'waiting') return 'Waiting'
         if (phase === 'oversized') return 'File too large'
         if (phase === 'disconnected') return 'Offline'
@@ -50,15 +64,17 @@
     }
     function caption(report: TabletSyncStatus) {
         if (!connected) return 'Browser offline'
+        if (unavailable) return 'Status unknown'
         return report.phase === 'oversized' ? statusLabel(report) : 'Tablet ' + statusLabel(report).toLowerCase()
     }
     const copies = (count: number) => count + (count === 1 ? ' local copy to sync' : ' local copies to sync')
-    function progress({ phase, scanned, confirmed, pending, pairedPending, transferring }: TabletSyncStatus) {
-        if (phase === 'checking' && connected) return 'Checking files…'
+    function progress({ phase, scanned, confirmed, pending, pairedPending, transferring, previous }: Report) {
         const queued = (pending ?? 0) - (transferring ?? 0)
         return [
+            phase === 'checking' && connected && !unavailable && 'Checking files…',
+            (previous || unavailable && (scanned || pairedPending)) && 'Last known counts',
             scanned && (confirmed ?? 0) + ' synced',
-            transferring && transferring + (connected ? ' syncing' : ' syncing at last check'),
+            transferring && transferring + (connected && !unavailable && !previous ? ' syncing' : ' syncing at last check'),
             queued && queued + ' queued',
             pairedPending && copies(pairedPending),
         ].filter(Boolean).join(' · ')
@@ -85,18 +101,21 @@
                 if (signal.aborted) return
                 if (!next.length && reports.length) close()
                 received = Date.now()
-                reports = next
+                reports = withPreviousCounts(next)
                 checked = true
                 unavailable = false
-            } catch {
-                if (signal.aborted || !navigator.onLine) return
-                close()
+            } catch (error) {
+                if (signal.aborted) return
+                if (error instanceof RelayUnavailable && !navigator.onLine) return
                 unavailable = true
-                reports = []
+                if (!(error instanceof RelayUnavailable)) {
+                    close()
+                    reports = []
+                }
             } finally {
                 reading = false
                 const busy = reports.some(r => r.phase === 'waiting' || r.phase === 'checking' || r.phase === 'syncing')
-                if (!signal.aborted) timer = setTimeout(refresh, busy ? 6000 : 30_000)
+                if (!signal.aborted) timer = setTimeout(refresh, busy || unavailable && reports.length ? 6000 : 30_000)
             }
         }
         document.addEventListener('visibilitychange', refresh, { signal })
@@ -128,7 +147,7 @@
             onclick={toggle}>
             {#if reports.length === 1}
                 {@render indicator(reports[0])}
-                {#if connected && reports[0].phase === 'waiting'}
+                {#if connected && !unavailable && reports[0].phase === 'waiting'}
                     <span class="max-[401px]:sr-only">Waiting for your tablet.</span>
                     <span class="min-[401px]:hidden" aria-hidden="true">Waiting</span>
                 {:else}
@@ -181,7 +200,7 @@
     </div>
 {/if}
 
-{#snippet breakdown(report: TabletSyncStatus)}
+{#snippet breakdown(report: Report)}
     {@const { ageMs, syncConfirmed, phase, confirmed, scanned, pending, pairedPending, transferring } = report}
     {@const held = allocation.counts.get(report.device)}
     {#if ageMs !== undefined}
@@ -191,19 +210,24 @@
             <time datetime={time.toISOString()}>{reportTime.format(time)}</time>
         </div>
     {/if}
-    {#if phase === 'waiting'}
+    {#if unavailable}
+        Can’t check tablet sync right now.
+    {:else if phase === 'waiting'}
         Sync starts when your tablet is online.
     {:else if phase === 'empty' && !held && !allocation.unknown}No files to sync
     {:else if phase === 'oversized'}
         A PDF or EPUB exceeds 128 MiB. Back up that file and its annotations separately.
         <a class="wf-link" href="/docs/library#import-a-file">File limits</a>
     {/if}
-    {#if connected && report.readerUpdate}
+    {#if connected && !unavailable && report.readerUpdate}
         <p>Some pages can’t open safely on this tablet. Check for a software update.</p>
     {/if}
-    {#if connected && phase === 'checking'}Checking files…{:else if phase === 'stalled'}Sync waiting{:else if connected && phase === 'syncing' && transferring === undefined}Syncing now{/if}
+    {#if connected && !unavailable}
+        {#if phase === 'checking'}Checking files…{:else if phase === 'stalled'}Sync waiting{:else if phase === 'syncing' && transferring === undefined}Syncing now{/if}
+    {/if}
+    {#if report.previous || unavailable && (scanned || pairedPending)}<div>Last known counts</div>{/if}
     {#if scanned}{@render row('Synced with Weft', confirmed ?? 0, 'var(--green)')}{/if}
-    {#if transferring}{@render row(connected ? 'Syncing now' : 'Syncing at last check', transferring, 'var(--blue)')}{/if}
+    {#if transferring}{@render row(connected && !unavailable && !report.previous ? 'Syncing now' : 'Syncing at last check', transferring, 'var(--blue)')}{/if}
     {#if pending && pending > (transferring ?? 0)}{@render row('Queued', pending - (transferring ?? 0))}{/if}
     {#if pairedPending}
         {@const showHelp = explaining === report.device}
@@ -219,7 +243,7 @@
     {#if held}{@render row('Tablet only', held, 'var(--red)')}{/if}
 {/snippet}
 
-{#snippet indicator(report: TabletSyncStatus)}
+{#snippet indicator(report: Report)}
     {@const { phase, confirmed, pending, pairedPending, transferring } = report}
     {@const done = confirmed ?? 0}
     <!-- The same file can be confirmed by Weft and waiting on a local reMarkable copy. -->
@@ -227,9 +251,10 @@
     {@const held = allocation.counts.get(report.device) ?? 0}
     {@const total = done + remaining + held}
     {@const waiting = remaining - (transferring ?? 0)}
-    {@const details = done + ' synced' + (transferring ? ', ' + transferring + (connected ? ' syncing' : ' syncing at last check') : '') + ', ' + waiting + ' pending' + (held ? ', ' + held + ' not syncing' : '')
+    {@const details = done + ' synced' + (transferring ? ', ' + transferring + (connected && !unavailable && !report.previous ? ' syncing' : ' syncing at last check') : '') + ', ' + waiting + ' pending' + (held ? ', ' + held + ' not syncing' : '')
         + (pairedPending ? ', ' + copies(pairedPending) : '')}
-    {@const checking = connected && phase === 'checking'}
+    {@const checking = connected && phase === 'checking' && !unavailable}
+    {@const label = report.previous || unavailable ? 'Last known counts, ' + details : details}
     {#if phase === 'waiting'}
         {#if multiple}
             <span class="size-6 shrink-0 rounded-full border-2 border-dashed border-(--gray-5)" aria-hidden="true"></span>
@@ -237,13 +262,13 @@
             {@render tablet()}
         {/if}
     {:else}
-        <svg class="shrink-0" class:checking width="18" height="18" viewBox="0 0 20 20"
+        <svg class="shrink-0" class:checking={checking && !report.scanned} width="18" height="18" viewBox="0 0 20 20"
             fill="none" stroke="currentColor" stroke-width="2.5"
             role="progressbar" aria-label="Tablet sync progress" aria-valuemin="0"
             aria-valuenow={checking || !total ? undefined : done} aria-valuemax={checking || !total ? undefined : total}
-            aria-valuetext={checking ? 'Checking files' : details}>
+            aria-valuetext={checking ? 'Checking files' + (total || pairedPending ? ', ' + label : '') : label}>
             <circle cx="10" cy="10" r="8" stroke="var(--gray-5)" />
-            {#if checking}
+            {#if checking && !report.scanned}
                 <circle cx="10" cy="10" r="8" pathLength="100" stroke-dasharray="28 72" />
             {:else if total}
                 {#if held}

@@ -8,6 +8,7 @@ import type { OverlayDocument } from '../../packages/sync-engine/src/types'
 import { testLabel } from './branch-test-label'
 import init, { document_pages, guest_assets, new_catalogue, revise_pages, set_template } from '../target/revisions/weft_revisions.js'
 import { Branches, needsPage, type BranchLog, type ShareKey } from './branches'
+import { Notebook, openSharedBranch } from './client'
 import { ownerBranches } from './branch-log'
 import { Stream, randomKey } from './stream'
 import { validateSharedView } from './public-state'
@@ -87,11 +88,11 @@ async function fixture(run: (f: {
                     revision: v, authorUuid, source: undefined, template: undefined,
                     commit: async () => { throw Error('Preview is read only') },
                 } as Preview),
-                async ({ stream, key }, shared) => {
+                async ({ stream, key }, shared, mode) => {
                     if (opened.has(stream)) return opened.get(stream)!
                     const s = make({ library: stream, key, relay }, { ...owner, shared, ...!shared && { lineage: main } })
                     await s.local()
-                    await s.sync()
+                    if (mode !== 'fresh') await s.sync()
                     if (!shared && s.log.count()) s.log.link(main.log)
                     opened.set(stream, s)
                     return s
@@ -651,3 +652,49 @@ test('an invalid public mutation cannot change private metadata or prevent revoc
         expect(live(await sheet(active()))).toHaveLength(2)
         expect(decode(await current(active(), name))).toBe('Private page name')
     }), 40_000)
+
+test('a guest opening a link checks the current grant, including SDK callers with a supplied role', async () => {
+    await fixture(async ({ main, branches }) => {
+        const signal = AbortSignal.timeout(15_000)
+        const link = await branches.share('view')
+        const relay = main.relay
+        const { book, share } = await Notebook.openInvitation(relay, link, signal)
+        try {
+            expect(share.role).toBe('view')
+            expect((await book.navigation(book.editorTip())).pages).toEqual([page])
+        } finally { book.close() }
+        await expect(openSharedBranch(relay, { ...link, role: 'edit' }, signal)).rejects.toThrow('This link has changed')
+        const reader = await openSharedBranch(relay, link, signal)
+        reader.close()
+        await branches.revoke('view')
+        await expect(openSharedBranch(relay, link, signal)).rejects.toThrow('Access unavailable')
+    })
+})
+
+test('a one-sheet guest receives a standalone save and no original sheet or history', () =>
+    fixture(async ({ main, branches, guest }) => {
+        await main.commit(await next(main, 10))
+        const { second, label } = await addSheet(main)
+        const focus = { id: second, number: 2, total: 2, only: true }
+        await main.commit(new Map([[label, text('Unpublished heading')]]))
+        const shown = main.version()
+        await removeSheet(main, second, page)
+        await expect(branches.share('edit', shown, focus)).rejects.toMatchObject({ status: 412 })
+        expect(branches.current).toBeUndefined()
+        await expect(branches.share('view', main.version(), focus)).rejects.toThrow()
+        expect((await branches.directory()).mainPreviewAt).toBeUndefined()
+        const invitation = await branches.share('view', shown, focus)
+        expect((await branches.directory()).mainPreviewPage).toBe(2)
+        expect((await branches.link('view')).focus).toEqual(focus)
+        const reader = guest(invitation)
+        await reader.sync()
+        await validateSharedView(reader, reader.version())
+        expect(reader.log.count()).toBe(1)
+        expect(reader.keys(reader.version()).sort()).toEqual(['content', second + '/ink'].sort())
+        const content = (await current(reader, 'content'))!
+        expect(document_pages(content)).toEqual([second])
+        expect(decode(content)).not.toContain(page)
+        expect(decode(content)).not.toContain('Unpublished heading')
+        await branches.revoke('view')
+        expect((await branches.directory()).mainPreviewPage).toBeUndefined()
+    }))

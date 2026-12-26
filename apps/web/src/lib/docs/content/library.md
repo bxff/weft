@@ -5,16 +5,27 @@ description: Organize notebooks, import pages and move notes onto a revised PDF.
 
 In [My files](/library), open a notebook or PDF to read it. Use the arrow beside its name to rename, pin or move it.
 
-Your browser draws each cover from a synced page. A blank page or a file the browser hasn’t loaded yet may show a file icon. Weft stores encrypted previews separately. Viewing a cover doesn’t count as opening the file.
-
 To find large files, choose **Sort documents → Synced size** while online. The size includes attachments and history.
+
+## Which page appears on the cover?
+
+Weft keeps the cover page you picked on the tablet, even if it’s blank. With an automatic cover, it tries the last page the tablet reported. If that page is empty in a notebook, Weft looks for the first page with something on it. PDFs keep their original page selection. Turning pages in the browser only changes your local bookmark.
+
+Weft draws the covers nearest you first. Leave the library visible and it works through the other folders in the background. A browser that draws a page can send an encrypted thumbnail to the relay. Your next browser can show that preview without downloading the notebook. A preview doesn’t count as opening the file or renew its sync window.
+
+If a large PDF has no preview yet, Weft avoids downloading the whole file just to make one. Opening it once while online lets this browser draw the cover when you return to the library. Data Saver pauses background downloads for distant covers.
 
 ## Import a file
 
-Open the destination folder and choose **Import PDF or .rm** while online. You can select several files or drop them on an empty part of the Library.
+Open the destination folder and choose **Import files** while online. You can select several files or drop them on an empty part of the Library.
 
 - A PDF can be up to 128 MiB and 650 pages. Remove any password before importing it.
+- An unprotected EPUB can be up to 128 MiB. Your browser lays it out once, then saves the original and a PDF of the pages. The PDF must fit the same limits. Choose **Download original EPUB** in the book’s menu for the untouched file.
+- A reMarkable export (`.rmdoc`, up to 128 MiB) becomes a new notebook with its pages, ink and photos. For annotated books, include the original file and the PDF the tablet used for the page backgrounds.
+- A JPEG or PNG up to 20 MiB becomes a movable photo on a new page.
 - Each standalone reMarkable v6 `.rm` file becomes a one-page notebook. It can be up to 32 MiB and must have no linked images.
+
+EPUBs use Weft’s fonts and margins. Some scripts appear as images and won’t be selectable. For a fixed layout, vector illustrations or a book you’ve already written on, export a PDF or `.rmdoc` from your tablet instead.
 
 If an import pauses, keep the tab open, reconnect and choose **Retry import**. Weft reuses the same file ID in case the upload finished before the connection dropped.
 
@@ -66,9 +77,9 @@ For a paused item, use **Restore** in **Settings → Storage & sync**, then turn
 
 Only the tablet can permanently delete the original. Emptying its Trash leaves the last synced copy in Weft.
 
-## Duplicate a notebook or PDF
+## Duplicate a notebook, PDF or EPUB
 
-Finish syncing, then choose **Duplicate** from the file’s menu in [Library](/library). Name the copy and choose **Duplicate**. It appears in the same folder with the current pages, photos and editable shapes. For a PDF, you also get the original file and your annotations.
+Finish syncing, then choose **Duplicate** from the file’s menu in [Library](/library). Name the copy and choose **Duplicate**. It appears in the same folder with the current pages, photos and editable shapes. A PDF or EPUB copy includes the original file and your annotations. An EPUB keeps its exact page layout.
 
 Each file has its own history. In the copy, open **History → Original history** to read earlier versions of that page up to the time you made the copy. The original needs to be available in the same library. Later changes stay with the file you edit.
 
@@ -78,11 +89,19 @@ A copy made on the tablet gets a new ID. Labels and shapes can look like ordinar
 
 Before editing the copy, sync both files. In the copy’s menu, choose **Recover shapes**, select the original and choose **Check pages**. If the pages match, choose **Copy editable shapes**. You can then open **Original history** from the copy’s History.
 
-Each page must match exactly one original page, including its background and photos. For PDFs, both files need the same underlying PDF. Weft can compare up to 128 MiB of ink and shapes per file.
+Each page must match exactly one original page, including its background and photos. Both copies need the same underlying PDF and, for books, the same EPUB. Weft can compare up to 128 MiB of ink and shapes per file.
 
 ## Choose what syncs
 
-Tap the ring in Library or hover over it for counts. Green means synced with Weft, blue means transferring, gray means waiting and red means **Not syncing**. A notebook can count as synced with Weft while its reMarkable copy is pending.
+Weft syncs automatically. The cloud button in the editor checks for updates immediately.
+
+Tap the ring in Library or hover over it. Green means synced with Weft, blue means transferring, gray means waiting and red means **Not syncing**.
+
+- **Checking files** means the tablet is scanning your library. Counts may be partial. **Last known counts** come from an earlier report.
+- **Queued** files are waiting for a turn. **Last synced** appears when the tablet confirms it’s caught up.
+- **Local copies to sync** means Weft is still checking or updating files in reMarkable’s folder on the tablet. A notebook can already be backed up in Weft while its second copy waits.
+
+If the editor asks you to check a version, open [History on that page](/docs/editing#when-edits-overlap).
 
 In [Settings](/settings), open **Storage & sync**. Uncheck a file or folder to hide it from **My files** and pause sync. Weft keeps any copies you’ve already synced. Check it again to resume. Resuming a folder leaves individually paused files alone.
 

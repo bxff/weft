@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { RmDocument } from '@weft/rm-format'
-import { hasLayer, layerIdToRef, layerRefToId } from '../src/apply-ops'
+import { applyOps, hasLayer, layerIdToRef, layerRefToId } from '../src/apply-ops'
 import { layerKey, RefResolver, SYSTEM_AUTHOR } from '../src/refs'
 
 const page = (name: string) =>
@@ -52,4 +52,19 @@ test('a photo move link needs a known author and no unrecognized trailing fields
     expect(bridge.knownImageLink(Uint8Array.of(0x5f, 0, 0))).toBe(true)
     expect(mako.knownImageLink(Uint8Array.of(...moved, 0x6c, 1))).toBe(false)
     expect(() => mako.knownImageLink(Uint8Array.of(0x5f, 1))).toThrow()
+})
+
+test('a cached system layer cannot stand in for an unknown paste destination', () => {
+    const doc = page('ferrari-bridge-real-page')
+    const layer = layerIdToRef(doc, doc.defaultLayerId()!)
+    expect(layer.authorUuid).toBeNull()
+    const mark = doc.blocks.find(b => b.type === 'sceneLineItem' && b.line)
+    if (mark?.type !== 'sceneLineItem' || !mark.line) throw Error('Expected a pen mark')
+    const first = { type: 'paste-ink' as const, source: mark.line, layer }
+    const paste = (authorUuid: string) => applyOps(page('ferrari-bridge-real-page'), { shapes: [] }, [
+        first, { ...first, layer: { ...layer, authorUuid } },
+    ], { authorUuid: 'b4220a71-0218-4ae7-9e11-ef998a7ada8d' })
+    expect(paste(SYSTEM_AUTHOR).nativeIds?.size).toBe(2)
+    expect(() => paste('@')).toThrow('missing or ambiguous author')
+    expect(() => paste('eb03415f-ce23-48ea-aa38-4395e2aeeadb')).toThrow('missing or ambiguous author')
 })

@@ -76,6 +76,7 @@ export {
     type TextItem,
     type RawBlock,
     readBlocks,
+    rootTextIdentity,
     writeBlocks,
     toSequenceItem,
     bytesToUuidLE,

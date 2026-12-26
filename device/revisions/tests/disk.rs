@@ -217,6 +217,93 @@ fn verify_even_no_ops_and_preserve_the_exact_first_physical_copy() -> io::Result
 }
 
 #[test]
+fn registration_outlives_the_installed_page_and_the_relay_receipt() -> io::Result<()> {
+    let dir = tempdir()?;
+    let mut log = open(dir.path())?;
+    let key = "api/file";
+    let other = tempdir()?;
+    let mut remote = open(other.path())?;
+    let offline = save(&mut remote, "api/extra", b"offline")?;
+    let first = save(&mut log, key, b"registered")?;
+    save(&mut log, key, b"browser")?;
+    log.confirm(&log.inventory())?;
+    let editor = log.head(SCOPE).unwrap();
+    log.attach(EDITOR, Provenance::Editor, Some(&editor))?;
+    // An older edit can arrive after enrollment. Clock order cannot
+    // reconstruct the set of saves the editor installed.
+    receive(&mut log, &remote, &offline)?;
+    let later = save(&mut log, key, b"tablet")?;
+    log.confirm(&log.inventory())?;
+    let stock = log.head(SCOPE).unwrap();
+    log.attach(STOCK, Provenance::Stock, Some(&stock))?;
+
+    for bytes in [b"updated".as_slice(), b"another edit"] {
+        let next = save(&mut log, key, bytes)?;
+        log.confirm(&log.inventory())?;
+        for writer in [EDITOR, STOCK] {
+            let d = log.delivery(writer, false)?.unwrap();
+            log.stage_delivery(&d)?;
+            log.finish_delivery(&d, || Ok(()))?;
+        }
+        let ids = log.log().versions();
+        drop(log);
+        log = open(dir.path())?;
+        assert_eq!(log.log().versions(), ids);
+        assert!(log.live_range(SCOPE, &first, &editor));
+        assert!(log.live_range(SCOPE, &later, &stock));
+        assert!(!log.live_range(SCOPE, &later, &editor));
+        assert!(!log.live_range(EDITOR, &first, &editor));
+        assert!(!log.live_range(SCOPE, &offline, &editor));
+        assert!(log.live_range(SCOPE, &offline, &stock));
+        for (writer, origin, before) in [
+            (EDITOR, &editor, b"browser".as_slice()),
+            (STOCK, &stock, b"tablet"),
+        ] {
+            assert_eq!(log.attached(writer), Some(origin.as_str()));
+            assert!(!log.live_range(SCOPE, &next, origin));
+            assert!(log.verify_entry(origin, key, before)?);
+            assert!(log.verify_entry(&log.head(writer).unwrap(), key, bytes)?);
+            assert!(log.delivery(writer, true)?.is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn registration_can_cover_a_sparse_subset_that_was_never_a_local_prefix() -> io::Result<()> {
+    let home = tempdir()?;
+    let other = tempdir()?;
+    let mut log = open(home.path())?;
+    let mut remote = open(other.path())?;
+    let local = save(&mut log, "api/local", b"local")?;
+    let first = save(&mut remote, "api/first", b"one")?;
+    let gap = save(&mut remote, "api/gap", b"two")?;
+    let last = save(&mut remote, "api/last", b"three")?;
+    let partial = tempdir()?;
+    let mut source = open(partial.path())?;
+    for id in [&first, &last] {
+        receive(&mut source, &remote, id)?;
+        receive(&mut log, &remote, id)?;
+    }
+    let sparse = source.inventory();
+    log.confirm(&sparse)?;
+    log.attach(EDITOR, Provenance::Editor, Some(&sparse.tag))?;
+    receive(&mut log, &remote, &gap)?;
+    log.confirm(&log.inventory())?;
+    let d = log.delivery(EDITOR, false)?.unwrap();
+    log.stage_delivery(&d)?;
+    log.finish_delivery(&d, || Ok(()))?;
+    drop(log);
+    let log = open(home.path())?;
+    assert_eq!(log.log().selection(&sparse.tag).unwrap(), sparse.have);
+    assert!(log.live_range(SCOPE, &first, &sparse.tag));
+    assert!(!log.live_range(SCOPE, &gap, &sparse.tag));
+    assert!(!log.live_range(SCOPE, &local, &sparse.tag));
+    assert!(log.verify_entry(&log.head(EDITOR).unwrap(), "api/gap", b"two")?);
+    Ok(())
+}
+
+#[test]
 fn interrupted_install_preserves_its_target_while_later_changes_arrive() -> io::Result<()> {
     let dir = tempdir()?;
     let mut log = open(dir.path())?;

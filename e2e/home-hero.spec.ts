@@ -5,6 +5,36 @@ test.beforeEach(home)
 
 test.use({ serviceWorkers: 'block' })
 
+test('the MCP example respects reduced motion and links to every published tool', async ({ page, request }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.goto('/')
+    const feature = page.locator('#mcp')
+    await feature.scrollIntoViewIfNeeded()
+    const video = feature.locator('video')
+    await expect(video).toHaveJSProperty('paused', true)
+    await expect(video).toHaveJSProperty('loop', true)
+    await expect(feature).toContainText('It can do the same from the command line with weft tool.')
+    await expect(feature).toContainText('computer use on a reMarkable')
+    await feature.getByRole('button', { name: 'Play drawing' }).click()
+    await expect(video).toHaveJSProperty('paused', false)
+    await expect(video).toHaveJSProperty('muted', true)
+    await feature.getByRole('button', { name: 'Pause drawing' }).click()
+    await expect(video).toHaveJSProperty('paused', true)
+    await feature.getByRole('button', { name: /Replay the drawing/ }).click()
+    await expect(video).toHaveJSProperty('paused', false)
+    const guide = feature.getByRole('link')
+    await expect(guide).toHaveCount(1)
+    await expect(guide).toHaveAccessibleName(/Set up MCP or the CLI/)
+    await guide.click()
+    await expect(page).toHaveURL(/\/docs\/mcp$/)
+    const tools: { name: string }[] = await (await request.get('/mcp/tools.json')).json()
+    const listed = page.locator('main tbody td:first-child a')
+    await expect(listed).toHaveCount(tools.length)
+    expect((await listed.allTextContents()).sort()).toEqual(tools.map(t => t.name).sort())
+    await listed.filter({ hasText: 'preview_ops' }).click()
+    await expect(page).toHaveURL(/\/docs\/mcp-reference#preview-and-save$/)
+})
+
 for (const [width, height, dpr] of [
     [320, 700, 3],
     [390, 844, 2],

@@ -6,6 +6,28 @@ mod opaque;
 mod relay;
 mod restore;
 mod worker;
+
+// Real tablet saves cut immediately after complete pen records.
+#[cfg(test)]
+fn recordings() -> Vec<&'static [u8]> {
+    use weft_revisions::codec;
+    const RECORDING: &[u8] = include_bytes!("../../../fixtures/ferrari-poc-append-history.rm");
+    let mut rest = RECORDING.strip_prefix(codec::HEADER).unwrap();
+    let mut cuts = vec![];
+    while !rest.is_empty() && cuts.len() < 14 {
+        let block = codec::read_frame(&mut rest).unwrap();
+        let end = RECORDING.len() - rest.len();
+        if end >= 2450 && block.header[3] == 5 {
+            cuts.push(&RECORDING[..end]);
+        }
+    }
+    assert_eq!(
+        cuts[..4].iter().map(|v| v.len()).collect::<Vec<_>>(),
+        [2450, 3437, 3878, 4193]
+    );
+    cuts
+}
+
 use crate::native_capture::{
     migration::linked_image, open_separate_capture_directory, regular_file, require_private, uuid,
     MAX_ASSET_BYTES, MAX_PAGE_BYTES,
@@ -233,6 +255,7 @@ impl Local<'_> {
 
 enum Join {
     Waiting,
+    AwaitingReceipt,
     Untouched,
     Recheck,
 }
@@ -1033,11 +1056,11 @@ impl Notebook {
 
     // Local enrollment never waits for the network. While one copy is
     // waiting for an editor reload the other can still exchange changes.
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(test)]
     async fn join(&mut self, local: Local<'_>, pin: &str, deferred: bool) -> io::Result<bool> {
         Ok(!matches!(
             self.join_state(local, pin, deferred).await?,
-            Join::Waiting
+            Join::Waiting | Join::AwaitingReceipt
         ))
     }
 
@@ -1080,7 +1103,12 @@ impl Notebook {
         let slot = relay::SCANS.acquire().await.unwrap();
         let selected = tokio::task::block_in_place(|| {
             let mut pins = if self.kind.is_some() {
-                self.restore_pins(root, pin, writer, deferred && local.stock.is_some())?
+                let Some(pins) =
+                    self.restore_pins(root, pin, writer, local.stock.map(|_| deferred))?
+                else {
+                    return Ok(None);
+                };
+                pins
             } else {
                 Pins {
                     selected: pin.to_owned(),
@@ -1090,10 +1118,13 @@ impl Notebook {
             if (!joined || staged) && !self.restore_missing(local, &pins.selected, writer)? {
                 self.capture(local, Some(&mut pins))?;
             }
-            Ok::<_, io::Error>(pins.selected)
+            Ok::<_, io::Error>(Some(pins.selected))
         })?;
         drop(slot);
         local.verify_document(&self.document)?;
+        let Some(selected) = selected else {
+            return Ok(Join::AwaitingReceipt);
+        };
         self.finish_restore(local.state, writer, &selected).await?;
         Ok(Join::Recheck)
     }
@@ -1187,14 +1218,21 @@ impl Notebook {
         }
         let verify = |files: &Files| {
             let current = inventory(store, &self.document)?;
-            if current.len() != files.len() + private.len()
+            let changed = current.len() != files.len() + private.len()
                 || files
                     .iter()
                     .chain(&private)
-                    .any(|(k, stamp)| current.get(k) != Some(stamp))
-                || self.kind.is_some() && store.hidden(&self.document)?
+                    .any(|(k, stamp)| current.get(k) != Some(stamp));
+            // An editor write can outrun its last filesystem notification.
+            // Discard this observation and rescan after the quiet period.
+            // Stock treats WouldBlock as an incomplete download.
+            if (changed && (local.stock.is_some() || enrolling))
+                || (self.kind.is_some() && store.hidden(&self.document)?)
             {
                 return Err(io::Error::other("Notebook changed during capture"));
+            }
+            if changed {
+                return Err(io::ErrorKind::WouldBlock.into());
             }
             local.verify_document(&self.document)
         };
@@ -1348,6 +1386,7 @@ impl Notebook {
                     .any(|(k, v)| !journal.matches_entry(pin, k, v));
                 for &key in expected.difference(&keys) {
                     if !missing.contains_key(key)
+                        && !journal.local_backup(pin, key)
                         && !(local.stock.is_some()
                             && self.kind.is_some()
                             && journal.is_confirmed(pin)
@@ -2246,7 +2285,9 @@ mod tests {
         let page = state.store.page_path(doc, page);
         let tree = root.path().join(".tree");
         fs::write(&tree, b"stock")?;
-        assert!(book.join(install, &pin, false).await.is_err());
+        assert!(matches!(book.join_state(install, &pin, false).await?, Join::AwaitingReceipt));
+        assert!(!page.exists());
+        assert!(book.journal.lock().unwrap().head(&writer).is_none());
         confirm(&mut book.journal.lock().unwrap())?;
         assert!(!book.join(capture, &pin, false).await?);
         assert!(!page.exists());

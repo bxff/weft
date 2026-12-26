@@ -1482,14 +1482,20 @@ pub(crate) fn appends(left: &[u8], right: &[u8]) -> Option<[Vec<Value>; 2]> {
         }
     }
     for p in l.iter().chain(&r) {
-        if p.as_object()?.len() != 3 || !p["template"]["value"].is_string() || position(p).is_none()
+        if p.as_object()?.len() != 3
+            || !template_name(p["template"]["value"].as_str()?)
+            || position(p).is_none()
         {
             return None;
         }
+        // xochitl may stamp a new page's position and template together.
+        // A previous page can carry that stamp too. Only an exact, one-way
+        // installation can use the new page ID to disambiguate the registers.
+        let native = l.is_empty() && p["idx"]["timestamp"] == p["template"]["timestamp"];
         for field in ["idx", "template"] {
             let stamp = p[field]["timestamp"].as_str()?;
             let (owner, time) = stamp.split_once(':')?;
-            if !uuid(owner) || time == "0" || !clocks.insert(stamp) {
+            if !uuid(owner) || time == "0" || !clocks.insert(stamp) && !native {
                 return None;
             }
         }
@@ -2501,6 +2507,105 @@ fn reorder_preserves_cover_and_retired_pages_across_offline_moves() {
             "{path}"
         );
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn tablet_adds_a_page_with_one_stamp_for_multiple_registers() -> std::io::Result<()> {
+    let [a, b, author] = [1, 2, 3].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
+    let mut doc = json!({"fileType":"notebook","formatVersion":2,"coverPageNumber":-1,
+        "pageCount":1,"sizeInBytes":"10","cPages":{"uuids":[{"first":author,"second":1}],
+        "lastOpened":{"timestamp":"1:1","value":a},"pages":[{"id":a,
+          "idx":{"timestamp":"1:2","value":"aa"},"modifed":"9",
+          "scrollTime":{"timestamp":"1:1","value":"10"},
+          "verticalScroll":{"timestamp":"1:1","value":12}}]}});
+    let before = serde_json::to_vec(&doc)?;
+    doc["pageCount"] = 2.into();
+    doc["sizeInBytes"] = "23".into();
+    doc["cPages"]["lastOpened"] = json!({"timestamp":"1:2","value":b});
+    doc["cPages"]["pages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":b,
+        "idx":{"timestamp":"1:2","value":"bb"},"modifed":"12",
+        "template":{"timestamp":"1:2","value":"Blank"}}));
+    let after = serde_json::to_vec(&doc)?;
+    // Authoring and native installation have different proof requirements.
+    assert!(check_catalogue(&before, &after).is_none());
+    assert_eq!(
+        installed_appends(&before, &after).unwrap().added,
+        HashSet::from([b.clone()])
+    );
+    assert!(installed_appends(&after, &before).is_none());
+    for (path, bad) in [
+        ("/cPages/pages/0/idx/value", json!("ac")),
+        ("/cPages/pages/1/id", json!(a)),
+        ("/cPages/pages/1/idx/timestamp", json!("1:0")),
+        ("/cPages/pages/1/template/timestamp", json!("2:2")),
+        ("/cPages/pages/1/template/timestamp", json!("0:2")),
+        ("/cPages/pages/1/template/value", json!("../Blank")),
+        ("/cPages/uuids/0/first", json!(b)),
+        ("/pageCount", json!(1)),
+    ] {
+        let mut invalid = doc.clone();
+        *invalid.pointer_mut(path).unwrap() = bad;
+        assert!(
+            installed_appends(&before, &serde_json::to_vec(&invalid)?).is_none(),
+            "{path}"
+        );
+    }
+    let mut unknown = doc.clone();
+    unknown["cPages"]["pages"][1]["future"] = true.into();
+    assert!(installed_appends(&before, &serde_json::to_vec(&unknown)?).is_none());
+
+    doc["sizeInBytes"] = "24".into();
+    let changed = serde_json::to_vec(&doc)?;
+    assert!(installed_appends(&before, &changed).is_some());
+
+    let [scope, stock, editor] = [1, 2, 3].map(|i| format!("{i:02}").repeat(16));
+    let key = format!("{b}/ink");
+    for (writer, reader) in [(&editor, &stock), (&stock, &editor)] {
+        let home = tempfile::tempdir()?;
+        let open =
+            || crate::Journal::open(home.path(), crate::Vault::new(&[1; 16], &[2; 32]).unwrap());
+        let mut log = open()?;
+        log.capture(
+            &scope,
+            [
+                Ok(("content".into(), before.clone())),
+                Ok((format!("{a}/ink"), crate::ink::empty_page(&a).unwrap())),
+            ],
+            || Ok(()),
+        )?;
+        let head = log.head(&scope).unwrap();
+        log.confirm(&log.inventory())?;
+        log.attach(&editor, crate::Provenance::Editor, Some(&head))?;
+        log.attach(&stock, crate::Provenance::Stock, Some(&head))?;
+        log.capture(
+            writer,
+            [
+                Ok(("content".into(), after.clone())),
+                Ok((key.clone(), crate::ink::empty_page(&b).unwrap())),
+            ],
+            || Ok(()),
+        )?;
+        log.confirm(&log.inventory())?;
+        let delivery = log.delivery(reader, false)?.unwrap();
+        assert!(delivery.keys.contains(&key));
+        let added = log.installation_pages(&delivery, &before, &after).unwrap();
+        assert_eq!(added.added, HashSet::from([b.clone()]));
+        assert!(log
+            .installation_pages(&delivery, &before, &changed)
+            .is_none());
+        log.stage_delivery(&delivery)?;
+        drop(log);
+        let mut log = open()?;
+        let resumed = log.delivery(reader, true)?.unwrap();
+        assert!(log.installation_pages(&resumed, &before, &after).is_some());
+        log.finish_delivery(&resumed, || Ok(()))?;
+        assert!(log.delivery(reader, false)?.is_none());
+    }
+    Ok(())
 }
 
 #[test]

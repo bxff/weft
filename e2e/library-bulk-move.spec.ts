@@ -1,7 +1,8 @@
+import { writeFile } from 'node:fs/promises'
 import { commit } from './v3'
 import { expect, type Browser, type Page, type Route } from '@playwright/test'
 import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
-import { colorPagesPdf } from './pdf-fixture'
+import { colorPagesPdf, onePagePdf } from './pdf-fixture'
 
 const tools = (page: Page) => page.getByRole('group', { name: 'Selection tools' })
 const menu = (page: Page, name: string) => page.getByRole('menuitem', { name, exact: true })
@@ -96,6 +97,107 @@ test('another tab refreshes last opened, modified order and synced size without 
     await addText(other, 'More writing')
     await expect(caption).not.toHaveText(before)
     await other.close()
+})
+
+test('a second browser can file an imported PDF before downloading any of its paper', async ({ page, browser }, info) => {
+    const key = await createLibrary(page)
+    await createItem(page, 'Archive', 'folder')
+    const file = info.outputPath('Manual.pdf')
+    await writeFile(file, onePagePdf(306, 396, 0, 9 << 20))
+    const published = page.waitForResponse(r => r.url().endsWith('/checkpoints') && r.request().method() === 'POST')
+    await page.getByLabel('Import files').setInputFiles(file)
+    await expect(button(page, 'Manual')).toBeVisible()
+    expect((await published).ok()).toBe(true)
+    const guest = await browser.newPage()
+    const sizes: number[] = []
+    guest.on('response', r => {
+        if (r.url().includes('/objects/') && r.request().method() === 'GET' && r.ok())
+            sizes.push(Number(r.headers()['content-length']))
+    })
+    try {
+        await login(guest)
+        await unlock(guest, key)
+        await button(guest, 'Actions for Manual').click()
+        await menu(guest, 'Move').click()
+        await guest.getByRole('dialog').getByRole('button', { name: 'Archive', exact: true }).click()
+        await button(guest, 'Move here').click()
+        await expect(guest.getByRole('dialog')).toHaveCount(0)
+        await expect(button(guest, 'Manual')).toHaveCount(0)
+        expect(sizes.length).toBeGreaterThan(0)
+        expect(sizes.every(size => size > 0 && size < 256 << 10)).toBe(true)
+        await button(guest, 'Archive').click()
+        await openNotebook(guest, 'Manual')
+        await expect(guest.getByTestId('pdf-underlay')).toBeVisible()
+        expect(sizes.reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(9 << 20)
+    } finally { await guest.close() }
+})
+
+test('a blocked PDF worker and refused checkpoint never undo a confirmed import', async ({ page }, info) => {
+    await createLibrary(page)
+    const file = info.outputPath('Keep.pdf')
+    await writeFile(file, onePagePdf(306, 396, 0, 2 << 20))
+    await page.evaluate(() => {
+        window.Worker = new Proxy(window.Worker, {
+            construct(target, args) {
+                if (String(args[0]).includes('import-source.worker')) {
+                    document.body.dataset.blockedImport = 'true'
+                    throw Error('Worker unavailable')
+                }
+                return Reflect.construct(target, args)
+            },
+        })
+    })
+    await page.route('**/checkpoints', route => route.fulfill({ status: 507, json: { reason: 'quota' } }))
+    const refused = page.waitForResponse(r => r.url().endsWith('/checkpoints') && r.status() === 507)
+    await page.getByLabel('Import files').setInputFiles(file)
+    await expect(button(page, 'Keep')).toBeVisible()
+    await refused
+    await expect(page.locator('body')).toHaveAttribute('data-blocked-import', 'true')
+    await page.unroute('**/checkpoints')
+    await page.context().setOffline(true)
+    await openNotebook(page, 'Keep')
+    await expect(page.getByTestId('pdf-underlay')).toBeVisible()
+})
+
+test('selection keeps card images and a moved PDF reopens from the same browser offline', async ({ page }, info) => {
+    await createLibrary(page)
+    await createItem(page, 'Archive', 'folder')
+    await createItem(page, 'Spare')
+    const file = info.outputPath('Manual.pdf')
+    await writeFile(file, onePagePdf(306, 396, 0, 9 << 20))
+    await page.getByLabel('Import files').setInputFiles(file)
+    const image = button(page, 'Manual').locator('img')
+    const width = () => image.evaluate((img: HTMLImageElement) => img.naturalWidth)
+    await expect.poll(width, { timeout: 30_000 }).toBe(384)
+    const url = await image.getAttribute('src')
+    const downloads: string[] = []
+    let renders = 0
+    page.on('worker', worker => { if (worker.url().includes('pdf.worker')) renders++ })
+    page.on('request', request => {
+        const path = new URL(request.url()).pathname
+        if (path.includes('/objects/') || path.endsWith('/cover')) downloads.push(path)
+    })
+    await begin(page, 'Spare')
+    await expect(image).toHaveAttribute('src', url!)
+    await button(page, 'Manual').press('Space')
+    await expect(button(page, 'Manual')).toHaveAttribute('aria-pressed', 'true')
+    await button(page, 'Manual').press('Enter')
+    await expect(button(page, 'Manual')).toHaveAttribute('aria-pressed', 'false')
+    await button(page, 'Done').click()
+    await expect(image).toHaveAttribute('src', url!)
+    await begin(page, 'Spare')
+    await button(page, 'Manual').click()
+    await choose(page, 2, 'Archive')
+    await button(page, 'Move here').click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(button(page, 'Manual')).toHaveCount(0)
+    await page.context().setOffline(true)
+    await button(page, 'Archive').click()
+    await expect.poll(width).toBe(384)
+    expect(renders).toBe(0)
+    expect(downloads).toEqual([])
+    await openNotebook(page, 'Manual')
+    await expect(page.locator('.tl-canvas')).toBeVisible()
 })
 
 test('moves a folder, notebook and PDF in one encrypted batch and keeps descendants in place', async ({ page, browser }) => {

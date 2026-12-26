@@ -92,8 +92,8 @@ impl Notebook {
         root: &Path,
         registered: &str,
         writer: &str,
-        deferred: bool,
-    ) -> io::Result<Pins> {
+        stock_deferred: Option<bool>,
+    ) -> io::Result<Option<Pins>> {
         let log = self.journal.lock().unwrap();
         if log.install_blocked() {
             return Err(io::ErrorKind::Unsupported.into());
@@ -121,17 +121,35 @@ impl Notebook {
         // can be an inventory tag. A deferred original must cover precisely
         // that one registered selection, with no unpublished suffix.
         let original = h.live_range(&self.library, &tip, registered);
-        if !h.live_range(&self.library, registered, &tip)
-            || h.head(writer).is_none() && !h.is_confirmed(&tip) && !(deferred && original)
-        {
+        if !h.live_range(&self.library, registered, &tip) {
             return Err(invalid());
         }
         verify_member(&log, registered, &self.document, self.kind.as_deref())?;
+        if h.head(writer).is_none()
+            && !h.is_confirmed(&tip)
+            && !(stock_deferred == Some(true) && original)
+        {
+            // An editor save can be ahead of the receipt for a stopped copy.
+            // A Free reservation can also still be waiting for its first one.
+            // Archive that input without installing or attaching the writer.
+            let known = h.is_confirmed(registered)
+                || stock_deferred == Some(true)
+                    && h.commitment(registered)
+                        .is_some_and(|anchor| h.initial() == Some(anchor));
+            if fresh
+                && stock_deferred.is_some()
+                && known
+                && absent(&root.join(self.staged_metadata(writer)))?
+            {
+                return Ok(None);
+            }
+            return Err(invalid());
+        }
         let first = (fresh && !original).then(|| registered.to_owned());
-        Ok(Pins {
+        Ok(Some(Pins {
             selected: tip,
             first,
-        })
+        }))
     }
 
     pub(super) fn staged_metadata(&self, writer: &str) -> String {

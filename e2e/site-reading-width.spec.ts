@@ -21,6 +21,27 @@ test('the tab title follows navigation from Docs to the rest of the site', async
     await expect(page).toHaveTitle('weft')
 })
 
+test('the share template uses the light paper theme even when the browser prefers dark', async ({ browser, baseURL }) => {
+    const page = await browser.newPage({ baseURL, colorScheme: 'dark' })
+    try {
+        await page.goto('/share')
+        await expect(page.getByRole('heading', { name: 'Shared notebook' })).toBeVisible()
+        await expect(page.getByRole('alert')).toContainText('This link is incomplete')
+        await expect(page.locator('html')).toHaveCSS('color-scheme', 'light')
+        await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+        await expect(page.locator('body')).toHaveCSS('color', 'rgb(52, 64, 84)')
+    } finally { await page.close() }
+})
+
+test('the first share paint is light without running the app', async ({ browser, baseURL }) => {
+    const page = await browser.newPage({ baseURL, javaScriptEnabled: false, colorScheme: 'dark' })
+    try {
+        await page.goto('/share')
+        await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute('content', 'light')
+        await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+    } finally { await page.close() }
+})
+
 for (const width of [320, 390, 900, 1100, 1440]) {
     test(`homepage copy and artwork share their left and right edges at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 900 })
@@ -31,10 +52,26 @@ for (const width of [320, 390, 900, 1100, 1440]) {
         const artwork = (await hero.boundingBox())!
         expect(artwork.width).toBeCloseTo(Math.min(width, 1280) - 32, 0)
         expect(artwork.x).toBeCloseTo((width - artwork.width) / 2, 0)
-        for (const paragraph of await page.locator('main p:not(#pricing article p)').all()) {
+        for (const paragraph of await page.locator('main > div > p').all()) {
             const copy = (await paragraph.boundingBox())!
             expect(copy.x).toBeCloseTo(artwork.x, 0)
             expect(copy.width).toBeCloseTo(artwork.width, 0)
+        }
+        const feature = page.locator('#mcp')
+        const stage = (await feature.locator('.stage').boundingBox())!
+        const prompt = (await feature.getByRole('button', { name: /Replay the drawing/ }).boundingBox())!
+        const copy = (await feature.locator('.copy').boundingBox())!
+        const playback = (await feature.locator('.playback').boundingBox())!
+        expect(playback.x).toBeGreaterThan(stage.x + stage.width / 2)
+        expect(playback.y + playback.height <= prompt.y || playback.y >= prompt.y + prompt.height).toBe(true)
+        expect(stage.x).toBeCloseTo(artwork.x, 0)
+        expect(prompt.x).toBeGreaterThan(stage.x)
+        expect(prompt.x + prompt.width).toBeLessThanOrEqual(stage.x + stage.width)
+        if (width < 800) {
+            expect(copy.y).toBeGreaterThanOrEqual(stage.y + stage.height)
+            expect(prompt.y).toBeGreaterThan(stage.y + stage.width * 0.55)
+        } else {
+            expect(copy.x).toBeGreaterThanOrEqual(stage.x + stage.width - 1)
         }
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
     })
@@ -161,7 +198,11 @@ for (const { width, javaScriptEnabled, paths } of [
                 const mark = link.locator('svg[aria-hidden=true]')
                 await expect(mark).toBeVisible()
                 await expect(mark).toHaveAttribute('viewBox', '0 0 1200 1227')
-                expect((await mark.boundingBox())!.width).toBeGreaterThanOrEqual(18)
+                const privacy = footer.getByRole('link', { name: 'Privacy', exact: true })
+                await expect(mark).toHaveCSS('fill', await privacy.evaluate(node => getComputedStyle(node).color))
+                expect((await mark.boundingBox())!.width).toBeLessThan(
+                    await privacy.evaluate(node => parseFloat(getComputedStyle(node).fontSize))
+                )
                 expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(24)
                 await expect(link).toHaveText('')
                 expect(await footer.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)

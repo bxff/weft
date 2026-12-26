@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { react, useEditor, useValue, type TLShapeId } from 'tldraw'
 import type { NativeStroke, NativeRasterRegion } from '@weft/rm-ink/paper-pro'
-import type { StudioController } from './controller'
+import type { PaintStroke, StudioController } from './controller'
 import type { InkRequest, NotesCamera, PackedStroke } from './paper-pro.worker'
 import { paperProPaint } from './ink-ownership'
 import { canProjectSimpleEditor } from './device-text-ascii-edit'
@@ -71,7 +71,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
         let requested: NotesCamera | undefined
         let submittedAt = 0
         let storeEditAt = 0
-        let scene: NativeStroke[] = []
+        let scene: PaintStroke[] = []
         let foreground: number | undefined
         let notes: NotesTextPaint | undefined
         let preparedShape: DeviceTextShape | undefined
@@ -117,6 +117,33 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             publishedNotes = undefined
             coverage = undefined
         }
+        // Diff against the last scene actually sent. Edits during a paint
+        // invalidate its revision immediately, but need no intermediate buffers.
+        const sendScene = () => {
+            const retained = new Map<NativeStroke['line'], number>()
+            const insert: { id: number; stroke: PackedStroke }[] = []
+            const order = scene.map(({ line, argb }) => {
+                const id = ids.get(line) ?? ++nextId
+                retained.set(line, id)
+                if (!ids.has(line)) {
+                    const { points, ...header } = line
+                    const packed = new Float64Array(points.length * 6)
+                    let offset = 0
+                    for (const p of points) {
+                        packed[offset++] = p.x
+                        packed[offset++] = p.y
+                        packed[offset++] = p.speed
+                        packed[offset++] = p.direction
+                        packed[offset++] = p.width
+                        packed[offset++] = p.pressure
+                    }
+                    insert.push({ id, stroke: { line: header, points: packed } })
+                }
+                return { id, argb }
+            })
+            ids = retained
+            worker!.postMessage({ revision, order, insert, foreground, notes } satisfies InkRequest, insert.map(s => s.stroke.points.buffer as ArrayBuffer))
+        }
         const paint = (sample?: NotesCamera) => {
             if (busy || !eligible || failed || surfaceLost || !controller.initialCameraReady.get()) return
             const current = sample ?? viewportCamera(editor)
@@ -133,6 +160,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
                 hide()
                 return
             }
+            if (requestedRevision !== revision) sendScene()
             requested = current
             requestedRevision = revision
             progressiveEdit = !!published && !notes && ownsPaint.get() === 'batch'
@@ -312,36 +340,20 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             const rgb = layer?.foreground?.rgb
             if (nextNotes === notes && rgb === foreground && scene.length === next.length &&
                 scene.every((s, i) => s.line === next[i]!.line && s.argb === next[i]!.argb)) return
-            const keepBatch = !notes && !nextNotes && rgb === foreground && ownsPaint.get() === 'batch' && next.length >= 160
+            // Only a drag of the same ordered strokes can present intermediate
+            // bitmaps. An erase, layer switch or reorder invalidates them.
+            const keepBatch = !notes && !nextNotes && rgb === foreground && ownsPaint.get() === 'batch' &&
+                next.length >= 160 && scene.length === next.length &&
+                scene.every((s, i) => s.source === next[i]!.source && s.argb === next[i]!.argb)
             if (!published || (!(notes && nextNotes) && !keepBatch)) hide()
             scene = next
             foreground = rgb
             notes = nextNotes
             eligible = !!scene.length || !!notes
-            const retained = new Map<NativeStroke['line'], number>()
-            const insert: { id: number; stroke: PackedStroke }[] = []
-            const order = scene.map(({ line, argb }) => {
-                const id = ids.get(line) ?? ++nextId
-                retained.set(line, id)
-                if (!ids.has(line)) {
-                    const { points, ...header } = line
-                    const packed = new Float64Array(points.length * 6)
-                    let offset = 0
-                    for (const p of points) {
-                        packed[offset++] = p.x
-                        packed[offset++] = p.y
-                        packed[offset++] = p.speed
-                        packed[offset++] = p.direction
-                        packed[offset++] = p.width
-                        packed[offset++] = p.pressure
-                    }
-                    insert.push({ id, stroke: { line: header, points: packed } })
-                }
-                return { id, argb }
-            })
-            ids = retained
+            revision++
             if (!worker && eligible) worker = startWorker()
-            worker?.postMessage({ revision: ++revision, order, insert, foreground, notes } satisfies InkRequest, insert.map(s => s.stroke.points.buffer as ArrayBuffer))
+            // A cleared page won't request another paint. Clear the worker's scene.
+            if (!eligible && worker) sendScene()
             paint()
         }
         controller.onPaperProInkImported = reload

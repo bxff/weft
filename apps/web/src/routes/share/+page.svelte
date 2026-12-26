@@ -2,14 +2,15 @@
     import { syncUpdate } from '../../../../../device/revisions/offline'
     import { onMount } from 'svelte'
     import { goto } from '$app/navigation'
-    import { parseInvitation, publicRelay, verifyInvitation, type Invitation } from '$lib/branches/link'
+    import { loadNotebookEditor } from '$lib/loadNotebookEditor'
+    import { parseInvitation, publicRelay, type Invitation } from '$lib/branches/link'
     import type { Notebook } from '../../../../../device/revisions/client'
     import type { ShareKey } from '../../../../../device/revisions/branches'
     import type SharedNotebook from '$lib/branches/SharedNotebook.svelte'
     import type { GuestRecovery } from '../../../../../device/revisions/guest-recovery'
     import GuestDownloads from '$lib/branches/GuestDownloads.svelte'
 
-    type Session = { book: Notebook; share: ShareKey; signal: AbortSignal; Editor: typeof SharedNotebook }
+    type Session = { book: Notebook; share: ShareKey; startPage?: string; signal: AbortSignal; Editor: typeof SharedNotebook }
     let session = $state.raw<Session>()
     let active: AbortController | undefined
     let editor = $state.raw<ReturnType<typeof SharedNotebook>>()
@@ -44,7 +45,8 @@
     }
 
     async function open() {
-        if (!invitation) return failed('invalid')
+        const request = invitation
+        if (!request) return failed('invalid')
         stop()
         const current = active = new AbortController()
         message = ''
@@ -53,15 +55,16 @@
             if (active === current && !session) failed('open')
         }, 30_000)
         try {
-            const share = await verifyInvitation(relay, invitation, current.signal)
-            const [client, { default: Editor }] = await Promise.all([
-                import('../../../../../device/revisions/client'), import('$lib/branches/SharedNotebook.svelte'),
-            ])
+            // The address bar has already been scrubbed. Fetch only app code
+            // in parallel with verification. No notebook is opened on denial.
+            void loadNotebookEditor().catch(() => {})
+            const shell = import('$lib/branches/SharedNotebook.svelte')
+            const access = import('../../../../../device/revisions/client')
+            const [client, { default: Editor }] = await Promise.all([access, shell])
             current.signal.throwIfAborted()
-            await client.init()
-            const book = await client.openSharedBranch(relay, share, current.signal)
+            const { book, share } = await client.Notebook.openInvitation(relay, request, current.signal)
             if (active !== current) return book.close()
-            session = { book, share, signal: current.signal, Editor }
+            session = { book, share, startPage: request.startPage, signal: current.signal, Editor }
         } catch (cause) {
             if (active !== current) return
             const status = (cause as { status?: number })?.status
@@ -118,7 +121,8 @@
 
 {#if session}
     {#key session}
-        <session.Editor bind:this={editor} book={session.book} share={session.share} signal={session.signal} {failed} />
+        <session.Editor bind:this={editor} book={session.book} share={session.share}
+            startPage={session.startPage} signal={session.signal} {failed} />
     {/key}
     {#if message}<p class="fixed top-16 left-3 z-[999] bg-gray-0 p-3" role="alert">{message}</p>{/if}
 {:else}
