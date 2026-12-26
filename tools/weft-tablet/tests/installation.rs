@@ -150,3 +150,76 @@ fn only_an_explicit_hold_acquires_a_bounded_lease() {
         format!("hold-awake 90000000000ns\nrelease-kernel-awake {id}\n")
     );
 }
+
+// Stub only the compiler and transport. The script must run the freshly
+// installed host CLI, whose regular SSH and device checks are still active.
+#[test]
+fn standalone_install_works_offline_from_a_different_directory() {
+    let tablet = fixture();
+    let root = tablet.path();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
+    fs::write(root.join("arm"), GOOD).unwrap();
+    for name in ["zig", "cargo-zigbuild", "rustup", "cargo"] {
+        let file = root.join(name);
+        fs::write(
+            &file,
+            r#"#!/bin/sh
+set -eu
+[ "$CARGO_NET_OFFLINE" = true ]
+[ "$RUSTUP_AUTO_INSTALL" = 0 ]
+case "$CARGO_HOME" in /*/"cached crates") ;; *) exit 1 ;; esac
+case "$RUSTUP_HOME" in /*/"rust tools") ;; *) exit 1 ;; esac
+case "${0##*/} $*" in
+    'rustup target list --installed') echo "$MODEL" ;;
+    "cargo zigbuild --locked --release --target $MODEL --target-dir $CARGO_TARGET_DIR")
+        mkdir -p "$CARGO_TARGET_DIR/$MODEL/release"
+        cp "$TABLET/arm" "$CARGO_TARGET_DIR/$MODEL/release/weft-tablet" ;;
+    "cargo install --locked --path . --root $CARGO_INSTALL_ROOT")
+        mkdir -p "$CARGO_INSTALL_ROOT/bin"
+        ln -sf "$CLI" "$CARGO_INSTALL_ROOT/bin/weft-tablet" ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let run = |args: &[&str], model: &str, ok: bool| {
+        let result = Command::new(&script)
+            .arg("--offline")
+            .args(args)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("HOME", root)
+            .env("CARGO_INSTALL_ROOT", root.join("my tools"))
+            .env("CARGO_TARGET_DIR", "scratch space")
+            .env("CARGO_HOME", "cached crates")
+            .env("RUSTUP_HOME", "rust tools")
+            .env("CLI", env!("CARGO_BIN_EXE_weft-tablet"))
+            .env("MODEL", model)
+            .env("TABLET", root)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{args:?}: {result:?}");
+        assert_eq!(
+            fs::read(root.join("home/root/weft/journal.v3")).unwrap(),
+            b"pending"
+        );
+    };
+    let pro = "aarch64-unknown-linux-musl";
+    let rm2 = "armv7-unknown-linux-musleabihf";
+    let device = root.join(HELPER);
+    run(&[], pro, false);
+    run(&["--host", "-bad"], pro, false);
+    run(&["--host", "paper"], rm2, false);
+    assert!(!root.join("my tools").exists());
+    run(&["--host", "usb"], pro, false);
+    assert!(!device.exists());
+    run(&["--host", "root@192.0.2.11"], pro, true);
+    assert_eq!(fs::read_to_string(&device).unwrap(), GOOD);
+    run(&["--host", "paper", "--rm2"], rm2, true);
+    fs::write(root.join("arm"), "not the helper").unwrap();
+    run(&["--host", "paper"], pro, false);
+    assert_eq!(fs::read_to_string(device).unwrap(), GOOD);
+}

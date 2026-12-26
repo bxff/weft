@@ -55,19 +55,17 @@ The optional [`weft-tablet` helper](https://github.com/bxff/weft/tree/main/tools
 
 On Paper Pro, [back up the tablet before enabling Developer Mode](/install). That change erases the tablet. Use an awake tablet with a trusted Wi-Fi SSH connection, key authentication and a verified host key. Replace `192.0.2.11` with your Wi-Fi address or use an SSH alias. This tool refuses the USB address.
 
-With Rust, Zig and `cargo-zigbuild` installed, run these commands from your Weft checkout. The first install adds the command to your computer. Check for `"reachable":true` before building and installing the Paper Pro helper.
+On macOS or Linux, install Rust with rustup, Zig, `cargo-zigbuild` and OpenSSH. Run the installer from the checkout. It builds the command for your computer and sends the Paper Pro helper directly to the tablet over SSH. This works without a Weft account or relay.
 
 ```sh
-cd tools/weft-tablet
-cargo install --locked --path .
 export WEFT_TABLET_HOST=root@192.0.2.11
+./tools/weft-tablet/install.sh
 weft-tablet status
-rustup target add aarch64-unknown-linux-musl
-cargo zigbuild --locked --release --target aarch64-unknown-linux-musl
-weft-tablet install target/aarch64-unknown-linux-musl/release/weft-tablet
 weft-tablet doctor
 weft-tablet screenshot before.png
 ```
+
+Add `--rm2` for the experimental reMarkable 2 build. Once the Rust target and crates are cached, `--offline` builds without downloading anything. Keep the tablet connected to Wi-Fi. The [manual steps](https://github.com/bxff/weft/tree/main/tools/weft-tablet#manual-build) show how to check SSH first.
 
 The last line of `doctor` shows the helper version. Check the screenshot before sending a real gesture. On a disposable page, try `weft-tablet tap 0.5 0.5`, then `weft-tablet screenshot after.png`. `0.5 0.5` taps the center. Coordinates are fractions measured from the top left of the screenshot.
 

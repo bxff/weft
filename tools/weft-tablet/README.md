@@ -6,7 +6,21 @@
 
 Use a tablet you control. You need an awake tablet on a trusted network, a working root SSH key and a verified tablet host key. On Paper Pro you also need Developer Mode. **Enabling Developer Mode erases a Paper Pro.** Follow the [backup and setup guide](https://weft.page/install) first if it’s off.
 
-1. On your Mac or Linux computer, install stable Rust with rustup, Zig, `cargo-zigbuild` and OpenSSH. Open the `tools/weft-tablet` directory of your Weft checkout. Build and install the command on this computer.
+On a Mac or Linux computer with stable Rust, rustup, Zig, `cargo-zigbuild` and OpenSSH, run this from the checkout. Substitute the tablet’s Wi-Fi address or an SSH alias.
+
+```sh
+export WEFT_TABLET_HOST=root@192.0.2.11
+./tools/weft-tablet/install.sh
+weft-tablet doctor
+```
+
+The script builds the Paper Pro helper locally, installs the host command in Cargo’s bin directory and sends the helper over SSH. To set the address for a single install, use `--host root@ADDRESS`. Add `--rm2` for the experimental reMarkable 2 target. The host must be explicit so a missing address can’t select a relay alias by accident.
+
+Direct Wi-Fi needs no Weft account, companion or server. The first build can fetch a Rust target and crates. After a successful build, `./tools/weft-tablet/install.sh --offline` reuses installed tools and cached crates. A missing dependency stops the build before upload. SSH still needs a path to the tablet. No service starts at boot. Run the script again to update.
+
+### Manual build
+
+1. Open the `tools/weft-tablet` directory of your Weft checkout. Build and install the command on this computer.
 
    ```sh
    cargo install --locked --path .
