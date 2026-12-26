@@ -12,6 +12,7 @@ import { env } from '$env/dynamic/public'
 import { editorAssets } from './editor-assets'
 import { ProjectionFontLoader } from './projection-fonts'
 import {
+    AccessibilityMenu,
     ArrowDownToolbarItem,
     ArrowLeftToolbarItem,
     ArrowRightToolbarItem,
@@ -21,6 +22,7 @@ import {
     CheckBoxToolbarItem,
     CloudToolbarItem,
     CommandPaletteActionGroup,
+    CommandPaletteMenuItem,
     CommandPaletteArrangeGroup,
     CommandPaletteEditGroup,
     CommandPaletteExportGroup,
@@ -29,21 +31,28 @@ import {
     CommandPaletteSelectionGroup,
     CommandPaletteStylesGroup,
     CommandPaletteToolsGroup,
-    CommandPaletteViewGroup,
+    computed,
+    createTLCurrentUser,
     DefaultCommandPalette,
     DefaultImageToolbar,
     DefaultKeyboardShortcutsDialog,
     DefaultKeyboardShortcutsDialogContent,
-    DefaultMainMenuContent,
     DefaultToolbar,
     DiamondToolbarItem,
+    EditSubmenu,
+    ExportFileContentSubMenu,
+    ExtrasGroup,
     DrawToolbarItem,
     EllipseToolbarItem,
     EraserToolbarItem,
+    getUserPreferences,
     HandToolbarItem,
     HeartToolbarItem,
     HexagonToolbarItem,
     HighlightToolbarItem,
+    InputModeMenu,
+    KeyboardShortcutsMenuItem,
+    LanguageMenu,
     LaserToolbarItem,
     LineToolbarItem,
     NoteToolbarItem,
@@ -51,9 +60,20 @@ import {
     RectangleToolbarItem,
     RhombusToolbarItem,
     SelectToolbarItem,
+    setUserPreferences,
     renderHtmlFromRichText,
     StarToolbarItem,
     TextToolbarItem,
+    ToggleDebugModeItem,
+    ToggleDynamicSizeModeItem,
+    ToggleEdgeScrollingItem,
+    ToggleFocusModeItem,
+    ToggleGridItem,
+    TogglePasteAtCursorItem,
+    ToggleSnapModeItem,
+    ToggleToolLockItem,
+    ToggleTooltipsItem,
+    ToggleWrapModeItem,
     Tldraw,
     type TldrawOptions,
     TldrawUiButton,
@@ -69,6 +89,7 @@ import {
     TldrawUiMenuSubmenu,
     TldrawUiToolbarButton,
     TrapezoidToolbarItem,
+    ViewSubmenu,
     TriangleToolbarItem,
     XBoxToolbarItem,
     useActions,
@@ -84,6 +105,21 @@ import {
 } from 'tldraw'
 
 const controllers = new WeakMap<Editor, StudioController>()
+
+// Keep paper light across tabs without changing the stored SDK theme.
+const lightUser = createTLCurrentUser({
+    userPreferences: computed('weftLightPreferences', () => ({
+        ...getUserPreferences(),
+        colorScheme: 'light' as const,
+    })),
+    setUserPreferences: preferences => {
+        const { colorScheme } = getUserPreferences()
+        if (colorScheme === undefined) {
+            const { colorScheme: _theme, ...rest } = preferences
+            setUserPreferences(rest)
+        } else setUserPreferences({ ...preferences, colorScheme })
+    },
+})
 
 // The SDK keeps this callback for the lifetime of the editor, across page switches.
 function getShapeVisibility(shape: TLShape, editor: Editor): 'hidden' | 'inherit' {
@@ -132,6 +168,7 @@ const uiOverrides: TLUiOverrides = {
         // Alt+Right would create an SDK page outside this notebook.
         delete actions['change-page-next']
         delete actions['change-page-prev']
+        delete actions['toggle-dark-mode']
         // device text: create the typed-text column if absent, then edit it.
         actions['insert-device-text'] = {
             id: 'insert-device-text',
@@ -247,6 +284,50 @@ function PhotoToolbar() {
     )
 }
 
+function WeftMainMenuContent() {
+    return (
+        <>
+            <TldrawUiMenuGroup id="basic">
+                <EditSubmenu />
+                <ViewSubmenu />
+                <ExportFileContentSubMenu />
+                <ExtrasGroup />
+            </TldrawUiMenuGroup>
+            <TldrawUiMenuGroup id="preferences">
+                <TldrawUiMenuSubmenu id="preferences" label="menu.preferences">
+                    <TldrawUiMenuGroup id="preferences-actions">
+                        <ToggleSnapModeItem />
+                        <ToggleToolLockItem />
+                        <ToggleGridItem />
+                        <ToggleWrapModeItem />
+                        <ToggleFocusModeItem />
+                        <ToggleEdgeScrollingItem />
+                        <ToggleDynamicSizeModeItem />
+                        <TogglePasteAtCursorItem />
+                        <ToggleTooltipsItem />
+                        <ToggleDebugModeItem />
+                    </TldrawUiMenuGroup>
+                    <TldrawUiMenuGroup id="user-interface-submenus">
+                        <AccessibilityMenu />
+                        <InputModeMenu />
+                    </TldrawUiMenuGroup>
+                </TldrawUiMenuSubmenu>
+                <LanguageMenu />
+                <KeyboardShortcutsMenuItem />
+                <CommandPaletteMenuItem />
+            </TldrawUiMenuGroup>
+        </>
+    )
+}
+
+function WeftCommandPaletteViewGroup() {
+    return (
+        <TldrawUiMenuGroup id="command-palette-view" label="menu.view">
+            <CommandPaletteActionGroup group="view" />
+        </TldrawUiMenuGroup>
+    )
+}
+
 function WeftCommandPalette(props: TLUiCommandPaletteProps) {
     return (
         <DefaultCommandPalette {...props}>
@@ -254,7 +335,7 @@ function WeftCommandPalette(props: TLUiCommandPaletteProps) {
             <CommandPaletteArrangeGroup />
             <CommandPaletteStylesGroup />
             <CommandPaletteEditGroup />
-            <CommandPaletteViewGroup />
+            <WeftCommandPaletteViewGroup />
             <CommandPaletteExportGroup />
             <CommandPaletteToolsGroup />
             <CommandPalettePreferencesGroup />
@@ -317,7 +398,7 @@ function weftMainMenu(controller: StudioController, pageId: string, target?: HTM
                             </TldrawUiMenuSubmenu>
                             {notebookActions}
                         </TldrawUiMenuGroup>
-                        <DefaultMainMenuContent />
+                        <WeftMainMenuContent />
                     </TldrawUiMenuContextProvider>
                 </TldrawUiDropdownMenuContent>
             </TldrawUiDropdownMenuRoot>, target,
@@ -721,6 +802,8 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
             <CanvasPageContext.Provider value={underlay}>
                 <Tldraw
                     licenseKey={env.PUBLIC_TLDRAW_LICENSE_KEY || undefined}
+                    colorScheme="light"
+                    user={lightUser}
                     {...weftRendererOptions}
                     getShapeVisibility={getShapeVisibility}
                     options={editorOptions}

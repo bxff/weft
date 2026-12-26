@@ -881,3 +881,60 @@ test('preview sharing uses the past page order after deleting the first page on 
         await expect(button(guest, 'Next page')).toHaveCount(0)
     } finally { await guest.close() }
 })
+
+test('shared notebooks stay on the light theme even with a stored dark preference', async ({ page, browser }) => {
+    function darkPreferences() {
+        localStorage.setItem('TLDRAW_USER_DATA_v3', JSON.stringify({
+            version: 14,
+            user: { id: 'legacy-dark', colorScheme: 'dark', showTooltips: true },
+        }))
+    }
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await page.addInitScript(darkPreferences)
+    await createLibrary(page)
+    await createItem(page, notebook)
+    await openNotebook(page, notebook)
+    await expect(page.locator('.tl-container').first()).toHaveClass(/tl-theme__light/)
+    await click(page, 'Share')
+    await click(page, 'Create view link')
+    const view = await page.getByLabel('View link', { exact: true }).inputValue()
+    await click(page, 'Create edit link')
+    const edit = await page.getByLabel('Edit link', { exact: true }).inputValue()
+    await click(page, 'Close branches')
+    const context = await browser.newContext({ colorScheme: 'dark' })
+    const guest = await context.newPage()
+    try {
+        await guest.addInitScript(darkPreferences)
+        await openPublic(guest, view, 'View only')
+        await expect(guest.locator('html')).toHaveCSS('color-scheme', 'light')
+        await expect(guest.locator('.tl-container').first()).toHaveClass(/tl-theme__light/)
+        await expect(guest.locator('body')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+        const saved = () => guest.evaluate(() => JSON.parse(localStorage.getItem('TLDRAW_USER_DATA_v3') || '{}').user)
+        expect(await saved()).toMatchObject({ id: 'legacy-dark', colorScheme: 'dark' })
+
+        // Check the other editor's actual menu. Shared localStorage alone
+        // would also pass if that editor never received the broadcast.
+        async function tooltips(tab: Page) {
+            await tab.getByTestId('main-menu.button').click()
+            await tab.getByTestId('main-menu-sub.preferences-button').hover()
+            const menu = tab.getByTestId('main-menu-sub.preferences-content')
+            await expect(menu).toBeVisible()
+            await expect(menu.getByText('Theme', { exact: true })).toHaveCount(0)
+            return menu.getByRole('menuitemcheckbox', { name: /tooltips/i })
+        }
+        const editor = await context.newPage()
+        const second = await context.newPage()
+        try {
+            await openPublic(editor, edit, 'Can edit')
+            await openPublic(second, edit, 'Can edit')
+            const first = await tooltips(editor)
+            await expect(first).toBeChecked()
+            await (await tooltips(second)).click()
+            await expect(first).toHaveAttribute('aria-checked', 'false')
+            await expect.poll(saved).toMatchObject({ id: 'legacy-dark', colorScheme: 'dark', showTooltips: false })
+            await expect(editor.locator('.tl-container').first()).toHaveClass(/tl-theme__light/)
+            await expect(second.locator('.tl-container').first()).toHaveClass(/tl-theme__light/)
+            await expect(guest.locator('.tl-container').first()).toHaveClass(/tl-theme__light/)
+        } finally { await second.close(); await editor.close() }
+    } finally { await context.close() }
+})
