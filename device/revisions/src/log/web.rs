@@ -40,6 +40,30 @@ impl Blobs {
     }
 }
 
+// Share compiled code only. The disposable worker has its own Wasm memory.
+#[wasm_bindgen]
+pub fn compiled_module() -> JsValue {
+    wasm_bindgen::module()
+}
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(typescript_type = "Map<string, Uint8Array>")]
+    pub type PaperObjects;
+    #[wasm_bindgen(method, structural, catch)]
+    fn get(this: &PaperObjects, id: &str) -> Result<Option<Vec<u8>>, JsValue>;
+}
+
+// Fetch one ciphertext at a time. Chunks::read verifies every object ID,
+// authenticated chunk, length and final digest before returning any bytes.
+#[wasm_bindgen]
+pub fn read_pdf(vault: &Vault, plan: &str, objects: &PaperObjects) -> R<Vec<u8>> {
+    let paper: wire::Chunks = parse(plan)?;
+    paper.read(vault, delta::ASSET, |id| {
+        objects.get(id).map_err(|_| MISSING)?.ok_or(MISSING)
+    })
+}
+
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct EditSet(Batch);
@@ -394,6 +418,23 @@ impl ClientLog {
         let r = self.0.ids.get(id).ok_or(MISSING)?;
         let e = &self.0.timeline[r];
         json(&(r.writer.as_str(), r.seq, e.kind.as_str(), e.time, r.clock))
+    }
+    // Only the owner stream may use its own key for this detached read.
+    // Resolve the selection here, in the same verified log as read().
+    pub fn pdf_plan(&self, version: &str) -> R<Option<String>> {
+        use delta::{Cached, File};
+        if !self.reduced() || self.0.linked.is_some() {
+            return Ok(None);
+        }
+        let have = self.0.selected(version)?;
+        match self.0.view("pdf", have.as_deref())? {
+            Cached::File(File::External(c)) | Cached::Opaque(File::External(c))
+                if !c.ids.iter().any(|id| self.0.inherited_assets.contains(id)) =>
+            {
+                json(&c).map(Some)
+            }
+            _ => Ok(None),
+        }
     }
     pub fn read_objects(&self, v: &str, key: &str) -> R<Vec<String>> {
         self.0.read_objects(v, key)
