@@ -108,6 +108,33 @@ function fixture(seed: number) {
     return { seed, order, resaved, authorUuid, title }
 }
 
+// A confirmed notebook can stay idle after a matching /changes response.
+// Require a successful book check either way. A silent or offline process
+// must not pass just because it emitted no extra editor reloads.
+async function cleanRestart(health: string) {
+    await expect.poll(async () => {
+        const state = await (await fetch(health)).json()
+        return {
+            captured: state.syncTimings.capture.count > 0,
+            checked: state.bookChecks > 0,
+            pending: state.historyPending,
+            paired: state.pairedPending,
+            mismatches: state.indexMismatches,
+            merge: state.mergePending ?? 0,
+            paused: state.uploadPaused ?? false,
+        }
+    }, { timeout }).toEqual({
+        captured: true, checked: true, pending: 0, paired: 0, mismatches: 0, merge: 0, paused: false,
+    })
+}
+
+// A D-Bus notification precedes the final disk checks and durable receipt.
+// Crash tests stop inside that gap. A clean restart must wait for the commit.
+async function delivered(health: string, count = 1) {
+    await expect.poll(async () => (await (await fetch(health)).json()).reloadReceipts,
+        { timeout }).toBeGreaterThanOrEqual(count)
+}
+
 type Delivery = {
     root: string
     native: string
@@ -240,8 +267,9 @@ for (const sample of flowSeeds(4).map(fixture)) test(sample.title, async ({ page
         expect(readFileSync(tree)).toEqual(unrelated)
         expect(await drain(1)).toHaveLength(0)
         writeFileSync(tree, index(firstFile))
-        await start()
+        const penHealth = await start()
         await expect.poll(() => heard(relative), { timeout }).toBe(true)
+        await delivered(penHealth)
         const installed = readFileSync(file)
         expect(readFileSync(tree)).toEqual(index(installed))
         expect(pens(installed)).toEqual(latest)
@@ -284,6 +312,7 @@ for (const sample of flowSeeds(4).map(fixture)) test(sample.title, async ({ page
             expect(!target.equals(edited)).toBe(normalized)
             const reloads = normalized ? 2 : 1
             await expect.poll(() => refreshes().length, { timeout }).toBe(reloads)
+            await delivered(penHealth, reloads)
             const matched = await drain(2)
             expect(matched).toHaveLength(reloads)
             for (const signal of matched) expect(signal).toContain('"' + spot.id + '"')
@@ -310,10 +339,11 @@ for (const sample of flowSeeds(4).map(fixture)) test(sample.title, async ({ page
                 .filter(mark => mark.id.authorUuid !== authorUuid).map(mark => mark.points)
             expect(labelPoints(revised).length).toBeGreaterThan(0)
             expect(labelPoints(revised)).not.toEqual(labelPoints(expected))
-            await start()
+            const labelHealth = await start()
             await expect.poll(() => digest(readFileSync(file)), { timeout }).toEqual(digest(changed))
             await expect.poll(() => readFileSync(tree), { timeout }).toEqual(index(changed))
             await expect.poll(() => refreshes().length, { timeout }).toBe(reloads + 1)
+            await delivered(labelHealth)
             const notifications = await drain(3)
             expect(notifications).toHaveLength(reloads + 1)
             expect(notifications.at(-1)).toContain('"' + spot.id + '"')
@@ -328,15 +358,7 @@ for (const sample of flowSeeds(4).map(fixture)) test(sample.title, async ({ page
             await expect(page.getByTestId('detached-actions')).toHaveCount(0)
             expect(await exported(page)).toEqual(changed)
 
-            // This last restart must actually open the registration, scan
-            // the file and run an exchange. A dead worker is silent too.
-            const again = await start()
-            await expect.poll(async () => {
-                const status = await (await fetch(again)).json()
-                return status.syncTimings.capture.count > 0 && status.syncTimings.exchange.count > 0
-                    && status.historyPending === 0 && status.indexMismatches === 0
-                    && !status.mergePending && !status.uploadPaused
-            }, { timeout }).toBe(true)
+            await cleanRestart(await start())
             expect(await drain(4)).toHaveLength(reloads + 1)
             expect(readFileSync(file)).toEqual(changed)
             expect(readFileSync(tree)).toEqual(index(changed))
@@ -373,7 +395,7 @@ test('a .rmdoc photo and its native placement reach the tablet together and surv
     const relative = spot.id + '/' + spot.page
     await button(page, 'Close').click()
     await withTablet(page, baseURL, relative + '.rm', async ({ native, start, drain, heard }) => {
-        await start()
+        const firstHealth = await start()
         await expect.poll(() => heard(spot.id + '.content'), { timeout }).toBe(true)
         const check = () => {
             expect(readFileSync(join(native, relative + '.rm'))).toEqual(ink)
@@ -381,13 +403,9 @@ test('a .rmdoc photo and its native placement reach the tablet together and surv
             expect(existsSync(join(native, id))).toBe(false)
         }
         check()
+        await delivered(firstHealth)
         const count = (await drain(1)).length
-        const health = await start()
-        await expect.poll(async () => {
-            const state = await (await fetch(health)).json()
-            return state.syncTimings.capture.count > 0 && state.syncTimings.exchange.count > 0 &&
-                !state.historyPending && !state.mergePending && !state.uploadPaused
-        }, { timeout }).toBe(true)
+        await cleanRestart(await start())
         expect(await drain(2)).toHaveLength(count)
         check()
     })
@@ -411,7 +429,7 @@ test('the tablet receives the original EPUB, the browser paper and ink addressed
     await button(page, 'Close').click()
     const relative = spot.id + '/' + spot.page + '.rm'
     await withTablet(page, baseURL, relative, async ({ native, start, drain, heard }) => {
-        await start()
+        const firstHealth = await start()
         const path = join(native, spot.id)
         await expect.poll(() => heard(spot.id + '.content'), { timeout }).toBe(true)
         await expect.poll(() => existsSync(join(native, relative)), { timeout }).toBe(true)
@@ -426,13 +444,9 @@ test('the tablet receives the original EPUB, the browser paper and ink addressed
             expect(pens(readFileSync(join(native, relative)))).toEqual(pen)
         }
         check()
+        await delivered(firstHealth)
         const notices = await drain(1)
-        const health = await start()
-        await expect.poll(async () => {
-            const state = await (await fetch(health)).json()
-            return state.syncTimings.capture.count > 0 && state.syncTimings.exchange.count > 0 &&
-                !state.historyPending && !state.mergePending && !state.uploadPaused
-        }, { timeout }).toBe(true)
+        await cleanRestart(await start())
         expect(await drain(2)).toHaveLength(notices.length)
         check()
     })

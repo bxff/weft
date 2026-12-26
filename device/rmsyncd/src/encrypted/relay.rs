@@ -274,6 +274,14 @@ pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
             .collect();
         match connection.changed(&reports).await {
             Ok(changed) => {
+                crate::timing::book_check(|| {
+                    let changed: BTreeSet<_> = changed.iter().collect();
+                    reports.iter().any(|(id, tips)| {
+                        !tips.is_empty()
+                            && !changed.contains(id)
+                            && clients[id].recording.load(Ordering::Acquire)
+                    })
+                });
                 for id in changed {
                     clients[&id].wake.notify_one();
                 }
@@ -333,6 +341,7 @@ pub(super) async fn run(
                 continue;
             }
         };
+        crate::timing::book_check(|| result.is_ok());
         *signal.refused.lock().unwrap() = result.as_ref().err().and_then(StorageLimit::from_error);
         let newly_ready = result.is_ok() && !signal.ready.swap(true, Ordering::AcqRel);
         if result.is_err() {

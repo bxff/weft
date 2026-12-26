@@ -1,12 +1,109 @@
 //! Run a stopped private scan, a real journal restart and repeat scans.
 //! The oracle is the original filesystem, not the projection code.
+mod pdf;
 use super::*;
 use crate::encrypted::opaque;
+use pdf::Document;
 use std::sync::atomic::Ordering;
 
 const DOC: &str = "00000000-1111-4222-a333-444444444444";
 const PAGE: &str = "10000000-1111-4222-a333-444444444444";
 const OTHER: &str = "20000000-1111-4222-a333-444444444444";
+
+const PDF_START: u64 = 1280;
+const PERIOD: u64 = 3840;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Arrival {
+    None,
+    BeforeRestart,
+    BeforeInstall,
+    AfterInstall,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Schedule {
+    layout: Option<u64>,
+    arrival: Arrival,
+    late_ink: bool,
+    rename: bool,
+    start: usize,
+    added: usize,
+}
+
+fn schedule(seed: u64) -> Schedule {
+    let n = seed % PERIOD;
+    // Keep the original notebook prefix. The low four bits always choose
+    // marker, backup, directory order and writer readiness.
+    let (layout, arrival, late_ink, rename, cut) = if n < PDF_START {
+        (None, Arrival::None, false, n >= 640, n / 16)
+    } else {
+        let group = (n - PDF_START) / 16;
+        let arrival = [
+            Arrival::None,
+            Arrival::BeforeRestart,
+            Arrival::BeforeInstall,
+            Arrival::AfterInstall,
+            Arrival::Both,
+        ][(group % 5) as usize];
+        let variant = group / 5;
+        // Vary the recording without changing it when replaying the same
+        // schedule at another sibling arrival time.
+        (
+            Some(variant % 8),
+            arrival,
+            variant & 8 != 0,
+            variant & 16 != 0,
+            variant + 3 * (n % 16),
+        )
+    };
+    Schedule {
+        layout,
+        arrival,
+        late_ink,
+        rename,
+        start: (cut % 10) as usize,
+        added: (cut / 10 % 4 + 1) as usize,
+    }
+}
+
+#[test]
+fn paired_schedule_boundaries() {
+    assert_eq!(schedule(PDF_START - 1).layout, None);
+    assert_eq!(schedule(PDF_START).layout, Some(0));
+    assert_eq!(schedule(PERIOD - 1).layout, Some(7));
+    assert_eq!(schedule(PERIOD), schedule(0));
+    assert_eq!(schedule(u64::MAX), schedule(u64::MAX % PERIOD));
+    let mut cases = BTreeSet::new();
+    for seed in PDF_START..PERIOD {
+        let s = schedule(seed);
+        assert!(cases.insert((seed % 16, s.layout, s.arrival, s.late_ink, s.rename)));
+        let first = schedule(seed - ((seed - PDF_START) / 16 % 5) * 16);
+        assert_eq!(
+            s,
+            Schedule {
+                arrival: s.arrival,
+                ..first
+            }
+        );
+    }
+}
+
+async fn replay(seed: u64) -> Vec<i32> {
+    use futures_util::FutureExt;
+    match std::panic::AssertUnwindSafe(scenario(seed))
+        .catch_unwind()
+        .await
+    {
+        Ok(Ok(pages)) => pages,
+        Ok(Err(e)) => panic!("paired round {seed}: {e:?}"),
+        Err(e) => {
+            eprintln!("replay paired_rounds_seeded with WEFT_HISTORY_SEED={seed}");
+            std::panic::resume_unwind(e);
+        }
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paired_rounds_seeded() -> io::Result<()> {
@@ -16,9 +113,7 @@ async fn paired_rounds_seeded() -> io::Result<()> {
     assert!((1..=512).contains(&count));
     for i in 0..count {
         let seed = start.unwrap_or(0).wrapping_add(i);
-        scenario(seed)
-            .await
-            .unwrap_or_else(|e| panic!("paired round {seed}: {e:?}"));
+        replay(seed).await;
     }
     if let Some(first) = start {
         eprintln!("checked {count} paired restarts, first seed {first}");
@@ -27,11 +122,35 @@ async fn paired_rounds_seeded() -> io::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn paired_pdf_page_upgrade() -> io::Result<()> {
-    for seed in [1280, 1281, 1286, 1295] {
-        scenario(seed).await?;
+async fn paired_pdf_page_upgrade() {
+    // One real run per layout × arrival time. Rotate the remaining inputs
+    // and check breadth against the schedules that actually completed.
+    let mut runs = vec![];
+    let mut layouts = BTreeSet::new();
+    for i in 0..40 {
+        let flags = (i + i / 4) % 16;
+        let seed = PDF_START + 16 * (i + 40 * (i % 4)) + flags;
+        let result = replay(seed).await;
+        let plan = schedule(seed);
+        assert!(
+            layouts.insert((result, plan.arrival)),
+            "duplicate page map at {seed}"
+        );
+        runs.push((flags, plan));
     }
-    Ok(())
+    fn count<T: Ord>(items: impl Iterator<Item = T>) -> usize {
+        items.collect::<BTreeSet<_>>().len()
+    }
+    assert_eq!(layouts.len(), 40);
+    assert_eq!(count(runs.iter().map(|(f, s)| (f & 6, s.arrival))), 20);
+    assert_eq!(count(runs.iter().map(|(f, s)| (f & 9, s.arrival))), 20);
+    assert_eq!(count(runs.iter().map(|(f, _)| *f)), 16);
+    assert_eq!(
+        count(runs.iter().map(|(_, s)| (s.layout, s.late_ink, s.rename))),
+        32
+    );
+    assert_eq!(count(runs.iter().map(|(_, s)| s.start)), 10);
+    assert_eq!(count(runs.iter().map(|(_, s)| s.added)), 4);
 }
 
 // A writer can renumber author slots. Check the recorded stroke bodies
@@ -51,12 +170,11 @@ fn strokes(bytes: &[u8]) -> Vec<&[u8]> {
             strokes.push(data);
         }
     }
-    assert!(!strokes.is_empty());
     strokes.sort_unstable();
     strokes
 }
 
-async fn scenario(seed: u64) -> io::Result<()> {
+async fn scenario(seed: u64) -> io::Result<Vec<i32>> {
     let cache = tempfile::tempdir()?;
     let live = tempfile::tempdir()?;
     let stock_root = tempfile::tempdir()?;
@@ -74,22 +192,14 @@ async fn scenario(seed: u64) -> io::Result<()> {
     let meta = format!(
         r#"{{"type":"DocumentType","parent":"","visibleName":"Book{seed}","lastOpened":"12","version":1,"lastModified":"10"}}"#
     );
-    // A desktop PDF can stay in the old layout until the first note page
-    // is inserted on the tablet. The original PDF remains immutable.
-    let pdf = (seed / 1280) & 1 != 0;
-    let content = if pdf {
-        serde_json::json!({"fileType":"pdf", "formatVersion":1, "originalPageCount":1,
-            "pageCount":1,"pages":[PAGE],"redirectionPageMap":[0],"coverPageNumber":0})
-        .to_string()
-    } else {
-        format!(r#"{{"fileType":"notebook","pages":["{PAGE}"]}}"#)
-    };
-    let paper = b"%PDF-1.7\n%%EOF";
-    let note = "40000000-1111-4222-a333-444444444444";
+    let plan = schedule(seed);
     let cuts = crate::encrypted::recordings();
-    let offset = (seed / 16 % 10) as usize;
-    let before = cuts[offset];
-    let ink = cuts[offset + 1 + (seed / 160 % 4) as usize];
+    let before = cuts[plan.start];
+    let ink = cuts[plan.start + plan.added];
+    assert_eq!(strokes(ink).len(), strokes(before).len() + plan.added);
+    // Give every other sheet its own recording so a swap cannot pass.
+    let mut spare = cuts.into_iter().filter(|&c| c != before && c != ink);
+    let mut prior = Document::initial(plan.layout, before, &mut spare);
     let key = format!("{PAGE}/ink");
     let suffix = if seed & 2 == 0 {
         "clean"
@@ -111,13 +221,11 @@ async fn scenario(seed: u64) -> io::Result<()> {
         [
             ("document".into(), DOC.as_bytes()),
             ("metadata".into(), meta.as_bytes()),
-            ("content".into(), content.as_bytes()),
-            (key.clone(), before),
             (opaque::key(&relative), &proof),
         ]
-        .map(|(name, data)| Ok((name, data.to_vec())))
         .into_iter()
-        .chain(pdf.then(|| Ok(("pdf".into(), paper.to_vec())))),
+        .chain(prior.files())
+        .map(|(name, data)| Ok((name, data.to_vec()))),
         || Ok(()),
     )?;
     let initial = log.initial().unwrap().to_owned();
@@ -128,8 +236,35 @@ async fn scenario(seed: u64) -> io::Result<()> {
     let book = Book {
         library: scope.clone(),
         key: "02".repeat(32),
-        kind: if pdf { "pdf" } else { "notebook" }.into(),
+        kind: if plan.layout.is_some() {
+            "pdf"
+        } else {
+            "notebook"
+        }
+        .into(),
         revision: initial.clone(),
+    };
+    fs::write(editor.join(format!("{DOC}.metadata")), &meta)?;
+    prior.save(editor, None)?;
+    let state = AppState {
+        store: crate::store::Store::new(editor.clone()),
+        ..stock.clone()
+    };
+    let local = Local {
+        state: &state,
+        writer: Some(&remote.writer),
+        stock: None,
+        wake: &tokio::sync::Notify::new(),
+        deliver: true,
+    };
+    let open_editor = |journal: &Arc<Mutex<Journal>>| Notebook {
+        document: DOC.into(),
+        library: scope.clone(),
+        kind: Some(book.kind.clone()),
+        journal: journal.clone(),
+        relay: None,
+        stamps: Files::new(),
+        indexed: None,
     };
     let mut entries = [
         Entry {
@@ -263,30 +398,55 @@ async fn scenario(seed: u64) -> io::Result<()> {
     pass!(true);
     assert!(fs::read(&main)? == before, "initial install at {seed}");
     assert!(root.join(format!("{OTHER}.metadata")).exists());
-    {
-        let mut j = first.lock().unwrap();
-        assert_eq!(j.ids().len(), 1);
-        let mut save = vec![Ok((key.clone(), ink.to_vec()))];
-        if pdf {
-            let v2 = serde_json::json!({
-                "fileType":"pdf","formatVersion":2,"pageCount":2,"coverPageNumber":0,
-                "cPages":{"original":{"timestamp":"1:1","value":1},
-                    "lastOpened":{"timestamp":"1:4","value":note},
-                    "uuids":[{"first":DOC,"second":1}],
-                    "pages":[
-                        {"id":PAGE,"idx":{"timestamp":"1:2","value":"ba"},
-                         "redir":{"timestamp":"1:2","value":0},
-                         "template":{"timestamp":"1:2","value":"Blank"}},
-                        {"id":note,"idx":{"timestamp":"1:2","value":"bb"},
-                         "template":{"timestamp":"1:2","value":"Blank"}}]}
-            });
-            save.push(Ok(("content".into(), serde_json::to_vec(&v2)?)));
-            save.push(Ok((format!("{note}/ink"), before.to_vec())));
+    let writers = [writer.as_str(), remote.writer.as_str()];
+    let mut device = open_editor(&first);
+    device.update(local).await?;
+    let mut saves = 1;
+    prior.verify(root, editor, &first.lock().unwrap(), writers)?;
+    let legacy = prior.content.clone();
+    if matches!(plan.layout, Some(5..=7)) {
+        // Deliver a real first note, so the next edit has to retain it and
+        // the private writer has already acknowledged a v2 catalogue.
+        let mut next = prior.clone();
+        next.upgrade(4, spare.next().unwrap());
+        next.save(editor, Some(&prior))?;
+        device.update(local).await?;
+        {
+            let mut j = first.lock().unwrap();
+            let inventory = j.inventory();
+            j.confirm(&inventory)?;
         }
-        j.capture(&remote.writer, save, || Ok(()))?;
-        assert_eq!(j.ids().len(), 2);
+        device.update(local).await?;
+        pass!(true);
+        next.verify(root, editor, &first.lock().unwrap(), writers)?;
+        prior = next;
+        saves += 1;
     }
-    if (seed / 640) & 1 == 0 {
+    let mut next = prior.clone();
+    if let Some(layout) = plan.layout {
+        next.upgrade(layout, spare.next().unwrap());
+    }
+    if !plan.late_ink {
+        next.write(ink);
+    }
+    assert_eq!(first.lock().unwrap().ids().len(), saves);
+    next.save(editor, Some(&prior))?;
+    device.update(local).await?;
+    saves += 1;
+    assert_eq!(first.lock().unwrap().ids().len(), saves);
+    assert!(!first.lock().unwrap().fully_confirmed());
+    let sibling = root.join(format!("{DOC}.content.remote"));
+    // A delayed Mac v1 can cross two tablet saves. The other two
+    // follow-up layouts deliver the immediately preceding v2 instead.
+    let delayed = if plan.layout == Some(5) {
+        &legacy
+    } else {
+        &prior.content
+    };
+    if plan.arrival == Arrival::BeforeRestart {
+        fs::write(&sibling, delayed)?;
+    }
+    if !plan.rename {
         fs::write(&arriving, ink)?;
     } else {
         let tmp = arriving.with_extension("writing");
@@ -298,6 +458,13 @@ async fn scenario(seed: u64) -> io::Result<()> {
         fs::read(&main)? == before,
         "published before confirmation at {seed}"
     );
+    assert_eq!(
+        fs::read(root.join(format!("{DOC}.content")))?,
+        prior.content
+    );
+    if plan.arrival == Arrival::BeforeRestart {
+        assert_eq!(&fs::read(&sibling)?, delayed);
+    }
     #[cfg(target_os = "linux")]
     {
         peer.test_disconnect();
@@ -308,23 +475,40 @@ async fn scenario(seed: u64) -> io::Result<()> {
             .is_err());
         peer = crate::paired::Peer::stopped_for_test(root, editor)?;
     }
+    drop(device);
     drop(first);
     drop(dir);
     dir = test_stock(cache.path(), root)?.0;
     let mut log = Journal::open(&folder, vault)?;
     log.confirm(&log.inventory())?;
     let last = attach(&mut dir, log)?;
-    let sibling = root.join(format!("{DOC}.content.remote"));
-    if pdf && seed & 2 != 0 {
-        fs::write(&sibling, content.as_bytes())?;
+    let mut device = open_editor(&last);
+    device.update(local).await?;
+    if matches!(plan.arrival, Arrival::BeforeInstall | Arrival::Both) {
+        fs::write(&sibling, delayed)?;
     }
     pass!(true);
-    if pdf && seed & 4 != 0 {
-        // A retry can encounter a late copy after installation, too.
-        fs::write(&sibling, content.as_bytes())?;
+    next.verify(root, editor, &last.lock().unwrap(), writers)?;
+    assert!(!sibling.exists());
+    if matches!(plan.arrival, Arrival::AfterInstall | Arrival::Both) {
+        fs::write(&sibling, delayed)?;
+    }
+    if plan.late_ink {
+        let installed = next.clone();
+        next.write(ink);
+        next.save(editor, Some(&installed))?;
+        device.update(local).await?;
+        {
+            let mut j = last.lock().unwrap();
+            let inventory = j.inventory();
+            j.confirm(&inventory)?;
+        }
+        device.update(local).await?;
+        saves += 1;
     }
     pass!(true);
     assert!(!sibling.exists());
+    next.verify(root, editor, &last.lock().unwrap(), writers)?;
     let private = |dir: &Directory| -> io::Result<_> {
         let (writer, history) = dir
             .local_history("stock-partial", &dir.relay.writer, partial, true)?
@@ -338,11 +522,24 @@ async fn scenario(seed: u64) -> io::Result<()> {
         Ok((tip, ids))
     };
     let folder_metadata = root.join(format!("{OTHER}.metadata"));
-    let stamps = || [&main, &arriving, &folder_metadata, &sidecar].map(|p| stamp_of(p));
+    let stamps = || {
+        (
+            next.paths(root)
+                .chain(next.paths(editor))
+                .map(|p| stamp_of(&p))
+                .collect::<Vec<_>>(),
+            [&arriving, &folder_metadata, &sidecar].map(|p| stamp_of(p)),
+        )
+    };
+    let ids = || last.lock().unwrap().ids().cloned().collect::<Vec<_>>();
+    let saved = ids();
     let stable = stamps();
     let pending = private(&dir)?;
     for _ in 0..2 {
+        assert!(!device.update(local).await?);
         pass!(true);
+        assert_eq!(ids(), saved, "quiet scan changed the journal at {seed}");
+        assert!(!sibling.exists());
         assert!(stable == stamps(), "a quiet scan rewrote a file at {seed}");
         assert!(
             private(&dir)? == pending,
@@ -351,35 +548,9 @@ async fn scenario(seed: u64) -> io::Result<()> {
     }
     assert!(fs::read(&arriving)? == ink);
     assert!(!registry.lock().unwrap().contains_key(partial));
-    if pdf {
-        let bytes = fs::read(root.join(format!("{DOC}.content")))?;
-        let layout = weft_revisions::catalogue::page_index;
-        assert_eq!(layout(&bytes, PAGE), Ok(0));
-        assert_eq!(layout(&bytes, note), Ok(-1));
-        assert_eq!(fs::read(root.join(format!("{DOC}.pdf")))?, paper);
-        assert!(fs::read(root.join(DOC).join(format!("{note}.rm")))? == before);
-    }
-    let got = fs::read(&main)?;
     let final_log = last.lock().unwrap();
-    let expected = final_log.read(&final_log.inventory().tag, &key)?.unwrap();
-    assert!(
-        got == expected,
-        "disk differs from confirmed snapshot at {seed}"
-    );
-    assert!(
-        strokes(&got) == strokes(ink),
-        "changed stroke bodies at {seed}"
-    );
-    let hash = weft_revisions::ink::native_hash(&got).unwrap();
-    assert_eq!(Some(hash), weft_revisions::ink::native_hash(ink));
-    assert_eq!(
-        final_log.ids().len(),
-        2,
-        "a scan generated extra saves at {seed}"
-    );
-    let tip = final_log.head(&writer).expect("no stock writer receipt");
-    assert!(final_log.matches_entry(&tip, &key, &got));
-    assert!(!final_log.needs_install(&writer));
+    let pages = next.verify(root, editor, &final_log, writers)?;
+    assert_eq!(final_log.ids().len(), saves, "unexpected saves at {seed}");
     assert!(dir.incomplete[1].keys().map(String::as_str).eq([partial]));
     // Discovery schedules the incomplete neighbor for retry. No active
     // document should appear here and nothing exceeded the file limit.
@@ -390,5 +561,5 @@ async fn scenario(seed: u64) -> io::Result<()> {
     assert!(final_log.pending_keys().is_empty());
     let book = dir.opened[DOC].as_ref().unwrap();
     assert_eq!(book.stock_state, StockState::Clear);
-    Ok(())
+    Ok(pages)
 }

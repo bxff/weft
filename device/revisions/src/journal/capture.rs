@@ -897,6 +897,51 @@ impl Journal {
         Ok(true)
     }
 
+    // A delayed desktop page list can predate several note insertions.
+    // A direct A -> C comparison alone cannot protect a note first seen at B.
+    #[cfg(feature = "relay")]
+    fn previous_pdf_list(
+        &self,
+        primary: &str,
+        main: &str,
+        sibling: &[u8],
+        current: &[u8],
+        published: &[u8],
+    ) -> bool {
+        if catalogue::installed_pdf_notes(sibling, published).is_none()
+            || !self.same_pdf(primary, main)
+        {
+            return false;
+        }
+        if current == sibling {
+            return true;
+        }
+        let installed = if current == published {
+            main
+        } else {
+            if catalogue::installed_pdf_notes(sibling, current).is_none()
+                || catalogue::installed_pdf_notes(current, published).is_none()
+            {
+                return false;
+            }
+            // Only search the history behind the installed page list.
+            // As in visit_file, stock can pin this file independently.
+            let basis = match self.view(primary).and_then(|v| v.files.get("content")) {
+                None => self.selected(primary),
+                Some(Value::At(save)) => save,
+                Some(Value::Pinned(s)) => &s.tag,
+                Some(_) => return false,
+            };
+            if !self.same_pdf(basis, main) {
+                return false;
+            }
+            basis
+        };
+        self.file_saves_since(installed, "new", "content")
+            .iter()
+            .any(|id| self.matches_entry(id, "content", sibling) && self.same_pdf(id, main))
+    }
+
     /// A stock sidecar is a second native observation. It can be removed
     /// only after durable publication and verification of all its resources.
     #[cfg(feature = "relay")]
@@ -965,14 +1010,7 @@ impl Journal {
                     // Stock may leave its pre-upgrade page list beside the
                     // new one, including after a crash between install and
                     // cleanup. Never publish that echo as a second edit.
-                    if catalogue::installed_pdf_notes(&bytes, &published).is_some()
-                        && self.same_pdf(&primary, &main)
-                        && (current == bytes
-                            || current == published
-                                && self.file_saves_since(&main, "new", key).iter().any(|id| {
-                                    self.matches_entry(id, key, &bytes) && self.same_pdf(id, &main)
-                                }))
-                    {
+                    if self.previous_pdf_list(&primary, &main, &bytes, &current, &published) {
                         continue;
                     }
                     let delta =

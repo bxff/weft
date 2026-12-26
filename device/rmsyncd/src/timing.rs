@@ -14,6 +14,22 @@ pub(crate) fn index_mismatch() {
 }
 
 static INDEX_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+static BOOK_CHECKS: AtomicU64 = AtomicU64::new(0);
+static RELOAD_RECEIPTS: AtomicU64 = AtomicU64::new(0);
+
+// A completed exchange or a batch that confirmed at least one book.
+// Exclude failed attempts, empty polls and directory-only checks.
+pub(crate) fn book_check(verified: impl FnOnce() -> bool) {
+    if ENABLED.load(Relaxed) && verified() {
+        BOOK_CHECKS.fetch_add(1, Relaxed);
+    }
+}
+
+pub(crate) fn reload_receipt() {
+    if ENABLED.load(Relaxed) {
+        RELOAD_RECEIPTS.fetch_add(1, Relaxed);
+    }
+}
 
 pub(crate) fn enable() {
     ENABLED.store(true, Relaxed);
@@ -26,6 +42,8 @@ macro_rules! stages {
         pub(crate) fn report(health: &mut serde_json::Value) {
             if ENABLED.load(Relaxed) {
                 health["indexMismatches"] = INDEX_MISMATCHES.load(Relaxed).into();
+                health["bookChecks"] = BOOK_CHECKS.load(Relaxed).into();
+                health["reloadReceipts"] = RELOAD_RECEIPTS.load(Relaxed).into();
                 health["syncTimings"] = serde_json::json!({
                     $($label: $name.snapshot()),+
                 });
