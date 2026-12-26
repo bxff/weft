@@ -901,7 +901,7 @@ fn archive_append_requires_the_signed_import_and_its_page_lifetime() -> R<()> {
     let mut batch = Batch::default();
     batch.import(&"a".repeat(64), branch, [6; 32])?;
     let before = main.archived_binding_ink(prior_pin, INK)?.normalized_hash();
-    batch.imported_ink.insert(
+    batch.captured_ink.insert(
         INK.into(),
         Change::ArchiveAppend(before, 1, ink::native_changes(None, &old).ok_or(INVALID)?),
     );
@@ -912,7 +912,7 @@ fn archive_append_requires_the_signed_import_and_its_page_lifetime() -> R<()> {
         Err(INVALID)
     );
     let signed = prepare(&seed, batch.clone())?;
-    let Some(Change::ArchiveAppend(_, prefix, _)) = batch.imported_ink.get_mut(INK) else {
+    let Some(Change::ArchiveAppend(_, prefix, _)) = batch.captured_ink.get_mut(INK) else {
         unreachable!()
     };
     *prefix += 1;
