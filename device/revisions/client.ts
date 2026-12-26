@@ -2502,10 +2502,12 @@ export class Notebook {
         const mode=typeof access==='string' ? access : preview ? access.preview : access.pdf
         const connection={ store,token:(s:AbortSignal)=>credential(token,s),signal,generation:options.generation,
             replayProgress:options.replayProgress,budget:preview ? access.budget : undefined,
-            paper:typeof access !== 'string' && 'pdf' in access, localOnly:mode === 'local' }
+            // Cover generation can reopen the same large paper just as the user
+            // starts editing. It must yield between pieces too.
+            paper:typeof access !== 'string' && ('pdf' in access || !!access.paper), localOnly:mode === 'local' }
         const stream=new Stream(key,connection)
         const book=new Notebook(key,stream,preview)
-        stream.preparingPdf=typeof access!=='string' && ('pdf' in access || !!access.paper)
+        stream.preparingPdf=connection.paper
         try {
             // A local grid cover has no network budget, outbox or writes.
             // A concurrent eviction can cost it a preview. Holding an editor
@@ -2520,7 +2522,7 @@ export class Notebook {
                 throw Error('Reconnect to open this document')
             // An index can outlive an evicted PDF. Let the editor's local
             // fast path retry online before it hands control to PDF.js.
-            if (mode === 'local' && connection.paper && stream.log.reduced()) {
+            if (!preview && mode === 'local' && connection.paper && stream.log.reduced()) {
                 const saved = new Set(await stream.cache.objectIds())
                 if (stream.log.read_objects(stream.version(), 'pdf').some(id => !saved.has(id)))
                     throw Error('Reconnect to open this document')
