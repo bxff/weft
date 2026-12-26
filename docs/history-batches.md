@@ -1,6 +1,6 @@
 # Test page edits and interrupted tablet installs
 
-Each seed generates a page history, reopens an interrupted installation and stops a real worker during a separate installation. The three cases use the same seed and different inputs. The tests use temporary notebooks, a loopback relay and a private D-Bus session. They never connect to your tablet. See [where a save can get stuck](sync-verification.md) for the browser, relay and tablet round trip.
+Each seed generates a page history, reopens an interrupted installation, stops a real worker during a separate installation and changes files during a private sync handoff. The four cases use the same seed and different inputs. The tests use temporary notebooks, a loopback relay and a private D-Bus session. They never connect to your tablet. See [where a save can get stuck](sync-verification.md) for the browser, relay and tablet round trip.
 
 Run from the repository root on Linux or macOS with Python 3.10+, Cargo and `dbus-daemon` on your path. Run `cargo fetch --locked --manifest-path device/Cargo.toml` once. The batch runner builds both test executables offline. Add `--release` for longer runs.
 
@@ -23,9 +23,9 @@ python3 scripts/history-batches.py "$run"
 - Use a dedicated directory for each run. A new directory starts at a random unsigned 64-bit seed unless you specify `--seed`. After the largest seed the next batch starts at zero.
 - `--batch-size` accepts 1 through 512 histories and defaults to 32. Smaller batches save progress more often. Each batch uses a temporary directory that the runner removes on success, failure, deadline or interrupt.
 - `--count` limits histories in this invocation. `--seconds` limits elapsed time after the build. With both, the first limit wins. The timer can stop a batch partway through, so only previously confirmed batches count.
-- Each successful batch prints a JSON line with its range, edit count, cumulative history, install and process exit counts, export digest and whether a comparator ran. The digest identifies the exact exported JSONL bytes.
+- Each successful batch prints a JSON line with its range, edit count, cumulative history, install, process exit and handoff counts, export digest and whether a comparator ran. The digest identifies the exact exported JSONL bytes.
 
-The runner locks the directory and atomically saves the pending range in `progress.json` before starting work. It advances `next` only after verifying the exported seeds in order, the edit count, the install result for the same range and any requested comparison. A missing `installs` or `exits` counter starts at zero. Resuming an old run gives no credit for tests it didn't run. A failed check exits nonzero. An interrupted batch stays pending. Use the printed retry command to run just that batch again. Changing the batch size affects subsequent batches, and `--count` must cover the pending range.
+The runner locks the directory and atomically saves the pending range in `progress.json` before starting work. It advances `next` only after verifying the exported seeds in order, the edit count, the install, worker exit and handoff results for the same range and any requested comparison. A missing `installs`, `exits` or `handoffs` counter starts at zero. Resuming an old run gives no credit for tests it didn't run. A failed check exits nonzero. An interrupted batch stays pending. Use the printed retry command to run just that batch again. Changing the batch size affects subsequent batches, and `--count` must cover the pending range.
 
 For a single seed in a new directory, use `--seed 340 --count 1`. On a Rust disagreement the generator also removes edits while preserving valid selections and the same failure. To replay its reduced example directly, use the printed `WEFT_HISTORY_REPLAY` value with `cargo test --offline --locked --manifest-path device/Cargo.toml -p weft-revisions --no-default-features --lib ordinary_edit_histories -- --nocapture`. The batch runner ignores inherited replay settings.
 
@@ -56,6 +56,18 @@ The [process test](../device/rmsyncd/src/encrypted/worker/tests/installation/cra
 The first 360 seeds cover both sets of restart schedules. Their pairing repeats every 12,600 seeds. The external reader receives the generated page. The installer runs separately against the recorded page.
 
 Every sixteenth seed, including zero, also exercises [a stale editor index](../device/rmsyncd/src/encrypted/worker/tests/installation/crash/index.rs). Two erase ranges at the end of the recorded drawing can be written as one. Vary both lengths. Stop after installing the page, then supply the wrong digest or size. The worker must leave the index, pen file and pending receipt alone. Restore the old index, interrupt the worker again and watch the private bus. The next start must reload the page exactly once. A further restart must stay silent. The runner counts the original schedules, so these extra process exits do not change the seed numbers.
+
+## The stopped worker
+
+A download can leave an empty `.dirty` file for the editor. On a paired tablet, the private copy has no editor to acknowledge it. The [handoff test](../device/rmsyncd/src/encrypted/library/mirror.rs) leaves this marker in place and replaces a file in a neighboring partial download. Seed 0 changes the contents without changing the filename, just before the final check. If the scan reports success, the test opens the private journal and compares its latest bytes with the files on disk. If the scan defers, the test checks again after the next quiet scan. A lock always requires a deferral.
+
+Seeds 0–95 vary the neighboring marker, four files (`.content`, `.pagedata`, `.content.remote` and `.lock`), three points during capture, direct write or rename, and retry in memory or after restart. Later seeds repeat these schedules with different contents. This test exercises Weft’s handoff in temporary directories. It never runs the stock service.
+
+```sh
+WEFT_HISTORY_SEED=0 WEFT_HISTORY_CASES=96 \
+  cargo test --locked --manifest-path device/Cargo.toml -p rmsyncd \
+    --bin rmsyncd stopped_handoff_seeded_changes -- --nocapture
+```
 
 ## Two moves of the same stroke
 

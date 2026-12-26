@@ -29,6 +29,7 @@ enum StockState {
     Clear,
     #[cfg(any(test, target_os = "linux"))]
     Waiting,
+    #[cfg(any(test, target_os = "linux"))]
     Unresolved,
 }
 

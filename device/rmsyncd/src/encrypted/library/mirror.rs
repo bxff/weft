@@ -100,7 +100,7 @@ impl Directory {
         }
         // Check for new sidecars once per batch while the worker is stopped.
         if captured {
-            let latest = documents(root)?;
+            let latest = documents(root)?.books;
             trashed.retain(|doc| {
                 let native = local.get_mut(doc).unwrap();
                 native.blocked = latest.get(doc) != Some(native);
@@ -130,8 +130,36 @@ impl Directory {
             return Err(invalid());
         }
         let root = &state.store.xochitl_dir;
+        let Inventory {
+            books: mut files,
+            downloads,
+        } = tokio::task::block_in_place(|| documents(root))?;
+        // The stopped worker cannot legitimately create a new book or
+        // sidecar. Weft can install a book and consume existing sidecars.
+        let mut seen: BTreeSet<_> = files.keys().cloned().collect();
+        let siblings: BTreeMap<_, _> = files
+            .iter()
+            .filter(|(_, file)| !file.siblings.is_empty())
+            .map(|(doc, file)| (doc.clone(), file.siblings.clone()))
+            .collect();
+        let downloads = Arc::new(downloads);
+        let mut expected = BTreeMap::new();
+        let mut stopped = state.clone();
+        stopped.store.stopped_downloads = Arc::downgrade(&downloads);
+        let state = &stopped;
         let (mut local, inactive, empty) = tokio::task::block_in_place(|| {
-            let mut files = documents(root)?;
+            let mut rejected = BTreeMap::new();
+            for doc in downloads.keys() {
+                match download_inputs(&state.store, doc, files.get(doc)) {
+                    Ok(inputs) => {
+                        expected.insert(doc.clone(), inputs);
+                    }
+                    Err(error) => {
+                        files.entry(doc.clone()).or_default().blocked = true;
+                        rejected.insert(doc.clone(), error.kind() == io::ErrorKind::FileTooLarge);
+                    }
+                }
+            }
             let (inactive, empty) = self.inspect_stock(&state.store, &mut files, current)?;
             let allowed = |doc: &str| {
                 current()
@@ -148,6 +176,19 @@ impl Directory {
                 }
             }
             self.scan(entries, sync, state, registry, Some(&allowed), additions)?;
+            // Discovery replaces the prior status and does not inspect a
+            // blocked input. Retain its reason until a scan can read it.
+            if !rejected.is_empty() {
+                self.offline.0.lock().unwrap().skipped[1].extend(rejected);
+            }
+            for doc in &empty {
+                expected.entry(doc.clone()).or_default();
+            }
+            for (doc, inputs) in &self.trash[1] {
+                expected
+                    .entry(doc.clone())
+                    .or_insert_with(|| inputs.clone());
+            }
             Ok::<_, io::Error>((files, inactive, empty))
         })?;
         let mut visible = BTreeSet::from([String::new()]);
@@ -272,7 +313,20 @@ impl Directory {
                         }
                         continue;
                     }
-                    Ok(Projection::Applied(installed)) => Ok(installed),
+                    Ok(Projection::Applied(installed)) => {
+                        if !installed {
+                            if let Some(files) = files {
+                                // The notebook has already verified these stamps.
+                                // They include primary files, but not sidecars.
+                                let mut captured = book.stock.clone();
+                                for (key, item) in &files.siblings {
+                                    captured.insert(format!("remote/{key}"), item.clone());
+                                }
+                                expected.entry(doc.clone()).or_insert(captured);
+                            }
+                        }
+                        Ok(installed)
+                    }
                     Err(error) => Err(error),
                 }
             } else {
@@ -290,6 +344,15 @@ impl Directory {
             };
             match action {
                 Ok(installed) => {
+                    if installed {
+                        seen.insert(doc.clone());
+                    }
+                    if installed || entry.book.is_none() && files.is_some() {
+                        let after = tokio::task::block_in_place(|| {
+                            download_inputs(&state.store, doc, files)
+                        })?;
+                        expected.insert(doc.clone(), after);
+                    }
                     local.remove(doc);
                     changed |= installed;
                 }
@@ -318,8 +381,12 @@ impl Directory {
                     return Err(invalid());
                 }
                 if native.markers.is_empty() {
-                    result =
-                        result.and(self.keep_partial(doc, &state.store, &native.siblings, current));
+                    match self.keep_partial(doc, &state.store, &native.siblings, current) {
+                        Ok(inputs) => {
+                            expected.entry(doc.clone()).or_insert(inputs);
+                        }
+                        Err(error) => result = result.and(Err(error)),
+                    }
                 }
                 if native.blocked || !native.markers.is_empty() {
                     result = result.and(Err(invalid()));
@@ -334,12 +401,33 @@ impl Directory {
         // Registration and merge eligibility can depend on a later stock
         // pass. Release this pass only after every remaining input is safe.
         tokio::task::block_in_place(|| {
-            if !current()
-                || (!local.is_empty() || !withheld.is_empty()) && {
-                    !still_captured(&local, &withheld, &documents(root)?)
+            let recheck = |expected: &BTreeMap<String, Files>| {
+                if !current() {
+                    return Err(invalid());
                 }
-            {
-                return Err(invalid());
+                let latest = documents(root)?;
+                if latest.downloads != *downloads
+                    || latest.books.iter().any(|(doc, file)| {
+                        file.blocked
+                            || !seen.contains(doc)
+                            || file.siblings.iter().any(|(key, item)| {
+                                siblings.get(doc).and_then(|files| files.get(key)) != Some(item)
+                            })
+                    })
+                    || downloads.keys().any(|doc| !expected.contains_key(doc))
+                    || !still_captured(&local, &withheld, &latest.books)
+                {
+                    return Err(invalid());
+                }
+                for (doc, inputs) in expected {
+                    if download_inputs(&state.store, doc, latest.books.get(doc))? != *inputs {
+                        return Err(invalid());
+                    }
+                }
+                Ok(())
+            };
+            if !repairs.is_empty() {
+                recheck(&expected)?;
             }
             // Only after the stopped inventory is durably archived. The next
             // scan re-reads any repair through normal enrollment.
@@ -349,7 +437,12 @@ impl Directory {
                 };
                 let book = self.opened[doc].as_ref().ok_or_else(invalid)?;
                 let writer = relay::Relay::book_writer(&self.relay.writer, &book.key.library, true);
-                changed |= book.align_stock(&state.store, doc, &writer, saved, current)?;
+                if book.align_stock(&state.store, doc, &writer, saved, current)? {
+                    changed = true;
+                    if let Some(inputs) = expected.get_mut(doc) {
+                        *inputs = download_inputs(&state.store, doc, local.get(doc))?;
+                    }
+                }
             }
             // The directory scan checks sidecars and membership. Also
             // fence same-name edits to the primary and new install markers
@@ -364,9 +457,7 @@ impl Directory {
                     return Err(invalid());
                 }
             }
-            if !current() {
-                return Err(invalid());
-            }
+            recheck(&expected)?;
             // Archived Trash bypasses OpenBook::project. Retire its old
             // pending flag only after the stopped scan has succeeded.
             for doc in self.trash[1].keys() {
@@ -788,15 +879,24 @@ impl Notebook {
             if log.head(&self.library).as_ref() != Some(&live) {
                 return Err(pending());
             }
-            // Check the entire set against the same catalogue before cleanup.
+            // Delivery can change the primary. Tie each verified byte to
+            // its new stamp and keep that inventory through cleanup.
+            let primary = inventory(&copy.state.store, &self.document)?;
             for (key, (path, _)) in files {
-                if !log.verify_entry(&live, key, &discover::read(&path.with_extension(""))?)? {
+                let (original, stamp) = primary.get(key).ok_or_else(pending)?;
+                if *original != path.with_extension("")
+                    || !log.verify_entry(&live, key, &read_stamped(original, stamp)?)?
+                {
                     return Err(pending());
                 }
             }
             for (path, stamp) in files.values() {
                 super::folders::remove_sibling(path, stamp, || {
-                    copy.verify_document(&self.document)
+                    copy.verify_document(&self.document)?;
+                    if inventory(&copy.state.store, &self.document)? != primary {
+                        return Err(pending());
+                    }
+                    Ok(())
                 })?;
             }
             Ok(true)
@@ -896,8 +996,48 @@ struct Native {
     markers: BTreeSet<String>,
 }
 
-fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
-    let mut local = BTreeMap::new();
+// A .dirty persists across many stopped scans. Its stamp cannot tell us
+// whether the underlying page or a sidecar changed during this scan.
+fn download_inputs(
+    store: &crate::store::Store,
+    doc: &str,
+    native: Option<&Native>,
+) -> io::Result<Files> {
+    let mut files = available_files(
+        &store.xochitl_dir,
+        doc,
+        &[
+            "metadata",
+            "content",
+            "pagedata",
+            "pdf",
+            "epub",
+            "tombstone",
+            "cloudarchive",
+        ],
+    )?;
+    if let Some(native) = native {
+        if native.blocked {
+            return Err(invalid());
+        }
+        for (key, (path, _)) in &native.siblings {
+            // A verified install may already have consumed this sidecar.
+            if !restore::absent(path)? {
+                add(&mut files, format!("remote/{key}"), path.clone())?;
+            }
+        }
+    }
+    scan_pages(files, store, doc)
+}
+
+struct Inventory {
+    books: BTreeMap<String, Native>,
+    downloads: BTreeMap<String, FileStamp>,
+}
+
+fn documents(root: &Path) -> io::Result<Inventory> {
+    let mut local = BTreeMap::<String, Native>::new();
+    let mut downloads = BTreeMap::new();
     let mut markers = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -912,11 +1052,26 @@ fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
             markers.push(doc.to_owned());
             continue;
         }
-        let files = local.entry(doc.to_owned()).or_insert_with(Native::default);
+        if name.strip_suffix(".dirty") == Some(doc) {
+            // A notification alone is not a document. DirEntry::metadata
+            // never follows symlinks. Leave the worker's marker untouched.
+            if let Some(stamp) = entry
+                .metadata()
+                .ok()
+                .and_then(|m| FileStamp::download_marker(&m))
+            {
+                downloads.insert(doc.to_owned(), stamp);
+            } else {
+                local.entry(doc.to_owned()).or_default().blocked = true;
+            }
+            continue;
+        }
+        let files = local.entry(doc.to_owned()).or_default();
         if let Some((_, marker @ ("tombstone" | "cloudarchive"))) = name.split_once('.') {
             files.markers.insert(marker.into());
             continue;
         }
+        files.blocked |= name.strip_suffix(".lock") == Some(doc);
         files.metadata |= name.strip_suffix(".metadata") == Some(doc);
         if name.strip_suffix(".metadata.remote") == Some(doc) {
             files.blocked |= add(&mut files.siblings, "metadata".into(), entry.path()).is_err();
@@ -943,7 +1098,10 @@ fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
             other => local.entry(doc).or_default().blocked = other.is_err(),
         }
     }
-    Ok(local)
+    Ok(Inventory {
+        books: local,
+        downloads,
+    })
 }
 
 fn scan_remote(dir: fs::DirEntry, mut pages: Option<&mut Files>) -> io::Result<bool> {
@@ -1568,6 +1726,8 @@ async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
     create("12345678-0000-4000-a000-000000000001")?;
     let source = fs::OpenOptions::new().write(true).open(&pdf)?;
     source.set_len(MAX_SOURCE_BYTES + 1)?;
+    let notification = live.path().join(format!("{doc}.dirty"));
+    fs::write(&notification, [])?;
     assert!(pass().await.is_err());
     assert!(reg.lock().unwrap().is_empty());
     let mut health = serde_json::json!({});
@@ -1576,6 +1736,7 @@ async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
     assert_eq!(health["sourceOversized"], 1);
     assert_eq!(source.metadata()?.len(), MAX_SOURCE_BYTES + 1);
     source.set_len(MAX_SOURCE_BYTES)?;
+    fs::remove_file(notification)?;
     inventory(&stock.store, doc)?;
     drop(source);
     create("12345678-0000-4000-a000-000000000001")?;
@@ -1827,7 +1988,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
     let second = "20000000-1111-2222-3333-444444444444";
     let page = "10000000-1111-2222-3333-444444444444";
     let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
-    for stage in 0..15 {
+    for (stage, notified) in (0..15).flat_map(|stage| [(stage, false), (stage, true)]) {
         let modern = serde_json::to_vec(&serde_json::json!({
             "fileType":"pdf","formatVersion":2,"pageCount":2,
             "cPages":{"uuids":[],"original":{"timestamp":"0:1","value":2},"pages":[
@@ -1839,6 +2000,16 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
         let tmp = tempfile::tempdir()?;
         let live = tempfile::tempdir()?;
         let root = live.path();
+        let dirty = root.join(format!("{doc}.dirty"));
+        if notified {
+            fs::write(&dirty, [])?;
+        }
+        let stamp = || {
+            fs::symlink_metadata(&dirty)
+                .ok()
+                .and_then(|m| FileStamp::from_metadata(&m))
+        };
+        let expected = stamp();
         if matches!(stage, 6 | 7) {
             // Stock clears an incomplete download, with or without excluded
             // metadata. Neither should suppress the first install on restart.
@@ -1950,15 +2121,18 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
         }];
         let project = async |dir: &mut Directory, items: &[Entry], baseline| {
             dir.moves.begin(items)?;
-            dir.mirror(
-                items,
-                &reg,
-                &stock,
-                &|| true,
-                baseline,
-                (&sync, &mut vec![]),
-            )
-            .await
+            let result = dir
+                .mirror(
+                    items,
+                    &reg,
+                    &stock,
+                    &|| true,
+                    baseline,
+                    (&sync, &mut vec![]),
+                )
+                .await;
+            assert!(stamp() == expected, "changed marker at stage {stage}");
+            result
         };
         let scan = async |dir: &mut Directory, baseline| project(dir, &entries, baseline).await;
         {
@@ -2546,6 +2720,40 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             fs::write(&path, bytes)?;
             assert!(!scan(&mut dir, false).await?);
         }
+        if stage == 0 {
+            // Repeat a quiet scan, this time replacing the page list at
+            // the last admission check. An unchanged marker says nothing
+            // about this write. Run this for unmarked books as well.
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let path = root.join(format!("{doc}.content"));
+            let scan_until = async |dir: &mut Directory, stop: usize| {
+                let calls = AtomicUsize::new(0);
+                let current = || {
+                    if calls.fetch_add(1, Ordering::Relaxed) == stop {
+                        fs::write(&path, [content, b" "].concat()).unwrap();
+                    }
+                    true
+                };
+                dir.moves.begin(&entries).unwrap();
+                let result = dir
+                    .mirror(
+                        &entries,
+                        &reg,
+                        &stock,
+                        &current,
+                        false,
+                        (&sync, &mut vec![]),
+                    )
+                    .await;
+                (calls.load(Ordering::Relaxed), result)
+            };
+            let (n, stable) = scan_until(&mut dir, usize::MAX).await;
+            assert!(!stable?);
+            let (_, changed) = scan_until(&mut dir, n - 1).await;
+            assert_eq!(fs::read(&path)?, [content, b" "].concat());
+            assert!(changed.is_err(), "missed late content, marker {notified}");
+            fs::write(&path, content)?;
+        }
         let path = root.join(format!("{doc}.metadata.remote"));
         // A PDF's first annotation can arrive before any local .rm exists.
         fs::write(folder.join(format!("{page}.rm.remote")), ink)?;
@@ -2814,7 +3022,7 @@ fn local_format_marker_is_not_a_document_or_an_importable_resource() -> io::Resu
     let path = root.join(&name);
     let marker = b"{\n    \"contentFormatVersion\": 2\n}\n";
     fs::write(&path, marker)?;
-    assert!(documents(&root)?.is_empty());
+    assert!(documents(&root)?.books.is_empty());
     let editor = crate::store::Store::new(root.clone());
     let stock = crate::store::Store::new(root.clone()).with_stock_index();
     for store in [&editor, &stock] {
@@ -2825,7 +3033,7 @@ fn local_format_marker_is_not_a_document_or_an_importable_resource() -> io::Resu
     // Preserve any unrecognized payload in the ordinary opaque inventory.
     let future = br#"{"contentFormatVersion":2,"more":true}"#;
     fs::write(&path, future)?;
-    assert!(documents(&root)?.contains_key(doc));
+    assert!(documents(&root)?.books.contains_key(doc));
     let key = opaque::key(&name);
     for store in [&editor, &stock] {
         let files = scan_pages(Files::new(), store, doc)?;
@@ -2844,7 +3052,7 @@ fn local_format_marker_is_not_a_document_or_an_importable_resource() -> io::Resu
     // One unreadable marker cannot abort the inventory for every other book.
     let orphan = "20000000-1111-2222-3333-444444444444";
     fs::hard_link(&path, root.join(format!("{orphan}.local")))?;
-    let local = documents(&root)?;
+    let local = documents(&root)?.books;
     assert!(local[orphan].blocked);
     assert!(local.contains_key(doc));
     assert!(scan_pages(Files::new(), &editor, doc).is_err());
@@ -2935,6 +3143,389 @@ fn live_document_lock_stays_busy_and_is_never_captured() -> io::Result<()> {
         let files = scan(store, doc)?;
         assert_eq!(files.len(), 1);
         assert!(files.contains_key(&opaque::key(&nested)));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_download_does_not_wait_for_an_editor_in_the_private_library() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let root = live.path();
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let other = "10000000-1111-2222-3333-444444444444";
+    let dirty = root.join(format!("{doc}.dirty"));
+    let pdf = b"%PDF-1.7\n%%EOF";
+    for id in [doc, other] {
+        fs::write(root.join(format!("{id}.pdf")), pdf)?;
+        fs::write(
+            root.join(format!("{id}.metadata")),
+            br#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#,
+        )?;
+        fs::write(
+            root.join(format!("{id}.content")),
+            br#"{"fileType":"pdf","pages":["12345678-0000-4000-a000-000000000001"]}"#,
+        )?;
+    }
+    fs::write(&dirty, [])?;
+    let stamp = FileStamp::from_metadata(&fs::symlink_metadata(&dirty)?).unwrap();
+    let _pause = relay::TRANSFERS
+        .acquire_many(weft_revisions::relay::MAX_TRANSFERS as u32)
+        .await
+        .unwrap();
+    let mut captured = BTreeMap::new();
+    for pass in 0..2 {
+        let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
+        let reg = Registry::default();
+        dir.mirror(&[], &reg, &stock, &|| true, false, (&sync, &mut vec![]))
+            .await?;
+        for id in [doc, other] {
+            let book = dir.local.books.get(id).ok_or_else(invalid)?;
+            let log = book.log.as_ref().unwrap().lock().unwrap();
+            let (_, pin) = book.initial(&log)?.unwrap();
+            assert!(log.matches_entry(&pin, "pdf", pdf));
+            assert_eq!(log.ids().count(), 1);
+            if pass == 0 {
+                captured.insert(id, pin);
+            } else {
+                assert_eq!(captured[id], pin);
+            }
+            assert!(stock.store.extra_paths(id)?.is_empty());
+        }
+        assert!(FileStamp::from_metadata(&fs::symlink_metadata(&dirty)?).as_ref() == Some(&stamp));
+        for pending in dir.local.books.values_mut() {
+            pending.stop().await;
+        }
+        // A stock path by itself grants no permission outside the stopped pass.
+        assert_eq!(
+            stock.store.check_local_lock(doc).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn download_permission_expires_with_the_stopped_scan() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let dirty = root.join(format!("{doc}.dirty"));
+    let lock = root.join(format!("{doc}.lock"));
+    let aside = root.join("other");
+    let mut store = crate::store::Store::new(root.to_owned()).with_stock_index();
+    let busy = |store: &crate::store::Store| {
+        let err = store.check_local_lock(doc).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EWOULDBLOCK));
+        assert!(!incomplete(&err));
+    };
+    fs::write(&dirty, [])?;
+    busy(&store);
+    let stamp = documents(root)?.downloads.remove(doc).unwrap();
+    let downloads = Arc::new(BTreeMap::from([(doc.to_owned(), stamp)]));
+    store.stopped_downloads = Arc::downgrade(&downloads);
+    store.check_local_lock(doc)?;
+    let mut editor = store.clone();
+    editor.stock_owns_index = false;
+    busy(&editor);
+    fs::write(&lock, [])?;
+    busy(&store);
+    fs::remove_file(&lock)?;
+    store.check_local_lock(doc)?;
+    let copy = store.clone();
+    drop(downloads);
+    busy(&copy);
+
+    // A new generation cannot use the first scan's stamp, even for a
+    // replacement empty file with the same name.
+    let stamp = documents(root)?.downloads.remove(doc).unwrap();
+    let downloads = Arc::new(BTreeMap::from([(doc.to_owned(), stamp)]));
+    store.stopped_downloads = Arc::downgrade(&downloads);
+    store.check_local_lock(doc)?;
+    fs::rename(&dirty, &aside)?;
+    busy(&store);
+    fs::write(&dirty, [])?;
+    busy(&store);
+    fs::write(&dirty, b"pending")?;
+    busy(&store);
+    assert!(documents(root)?.books[doc].blocked);
+    fs::remove_file(&dirty)?;
+    fs::hard_link(&aside, &dirty)?;
+    busy(&store);
+    assert!(documents(root)?.books[doc].blocked);
+    fs::remove_file(&dirty)?;
+    symlink(&aside, &dirty)?;
+    busy(&store);
+    assert!(documents(root)?.books[doc].blocked);
+    fs::remove_file(&dirty)?;
+    fs::create_dir(&dirty)?;
+    busy(&store);
+    assert!(documents(root)?.books[doc].blocked);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_download_notification_does_not_complete_a_partial_book() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let path = |suffix: &str| live.path().join(format!("{doc}.{suffix}"));
+    fs::write(path("dirty"), [])?;
+    let (mut dir, sync, stock) = test_stock(tmp.path(), live.path())?;
+    let registry = Registry::default();
+    for stage in 0..3 {
+        if stage == 1 {
+            fs::write(
+                path("content"),
+                br#"{"fileType":"pdf","pages":["10000000-1111-2222-3333-444444444444"]}"#,
+            )?;
+        }
+        if stage == 2 {
+            fs::write(
+                path("metadata"),
+                br#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#,
+            )?;
+        }
+        let mut additions = vec![];
+        assert!(
+            !dir.mirror(
+                &[],
+                &registry,
+                &stock,
+                &|| true,
+                true,
+                (&sync, &mut additions)
+            )
+            .await?
+        );
+        assert!(additions.is_empty());
+        assert!(registry.lock().unwrap().is_empty());
+        assert!(!path("pdf").exists());
+        assert_eq!(fs::metadata(path("dirty"))?.len(), 0);
+        if stage != 0 {
+            let (branch, log) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            let tip = log.head(&branch).unwrap();
+            assert!(log.matches_entry(&tip, &archive_key("content"), &fs::read(path("content"))?));
+            assert!(!log
+                .keys(&tip)
+                .contains(opaque::key(&format!("{doc}.dirty")).as_str()));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn download_release_rechecks_late_files() -> io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for suffix in ["content", "metadata.remote", "extra.remote", "lock"] {
+        let tmp = tempfile::tempdir()?;
+        let live = tempfile::tempdir()?;
+        let doc = "00000000-1111-2222-3333-444444444444";
+        let path = |ext: &str| live.path().join(format!("{doc}.{ext}"));
+        fs::write(path("dirty"), [])?;
+        let (mut dir, sync, stock) = test_stock(tmp.path(), live.path())?;
+        let calls = AtomicUsize::new(0);
+        let current = || {
+            if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                fs::write(path(suffix), b"late").unwrap();
+            }
+            true
+        };
+        let result = dir
+            .mirror(
+                &[],
+                &Registry::default(),
+                &stock,
+                &current,
+                true,
+                (&sync, &mut vec![]),
+            )
+            .await;
+        assert_eq!(fs::read(path(suffix))?, b"late");
+        assert!(result.is_err(), "uncaptured {suffix} released");
+    }
+    Ok(())
+}
+
+#[test]
+fn download_release_ignores_an_empty_notification_for_a_reader_hold() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let dirty = tmp.path().join(format!("{doc}.dirty"));
+    fs::write(&dirty, [])?;
+    assert!(still_captured(
+        &BTreeMap::new(),
+        &[doc],
+        &documents(tmp.path())?.books
+    ));
+    fs::set_permissions(&dirty, fs::Permissions::from_mode(0o666))?;
+    assert!(documents(tmp.path())?.books[doc].blocked);
+    Ok(())
+}
+
+#[test]
+fn download_release_sees_same_name_replacements() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let path = |ext: &str| root.join(format!("{doc}.{ext}"));
+    let mut stock = crate::store::Store::new(root.to_owned()).with_stock_index();
+    fs::write(path("dirty"), [])?;
+    fs::write(path("content"), b"one")?;
+    fs::write(path("metadata.remote"), b"two")?;
+    let initial = documents(root)?;
+    let downloads = Arc::new(initial.downloads);
+    stock.stopped_downloads = Arc::downgrade(&downloads);
+    let mut before = download_inputs(&stock, doc, initial.books.get(doc))?;
+    for name in ["content", "metadata.remote"] {
+        fs::write(root.join("replacement"), b"new")?;
+        fs::rename(root.join("replacement"), path(name))?;
+        let latest = documents(root)?;
+        assert!(latest.downloads == *downloads);
+        let after = download_inputs(&stock, doc, latest.books.get(doc))?;
+        assert!(before != after);
+        before = after;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn download_release_checks_other_books_even_after_an_empty_scan() -> io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for initial_marker in [false, true] {
+        for suffix in ["lock", "dirty", "content", "metadata.remote"] {
+            let tmp = tempfile::tempdir()?;
+            let live = tempfile::tempdir()?;
+            if initial_marker {
+                fs::write(
+                    live.path()
+                        .join("00000000-1111-2222-3333-444444444444.dirty"),
+                    [],
+                )?;
+            }
+            let path = live
+                .path()
+                .join(format!("10000000-1111-2222-3333-444444444444.{suffix}"));
+            let (mut dir, sync, stock) = test_stock(tmp.path(), live.path())?;
+            let calls = AtomicUsize::new(0);
+            let current = || {
+                if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                    fs::write(&path, b"late").unwrap();
+                }
+                true
+            };
+            let result = dir
+                .mirror(
+                    &[],
+                    &Registry::default(),
+                    &stock,
+                    &current,
+                    true,
+                    (&sync, &mut vec![]),
+                )
+                .await;
+            assert_eq!(fs::read(path)?, b"late");
+            assert!(result.is_err(), "uncaptured {suffix} released");
+        }
+    }
+    Ok(())
+}
+
+// The independent oracle is the current filesystem and the last private
+// capture. A successful handoff must cover the exact bytes on disk. A
+// deferred handoff must finish when the directory stops changing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_handoff_seeded_changes() -> io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let number = |name| {
+        std::env::var(name)
+            .ok()
+            .map(|n| n.parse::<u64>().expect("decimal seed"))
+    };
+    let start = number("WEFT_HISTORY_SEED");
+    let count = number("WEFT_HISTORY_CASES").unwrap_or(if start.is_some() { 1 } else { 24 });
+    assert!((1..=512).contains(&count));
+    for i in 0..count {
+        let seed = start.unwrap_or(0).wrapping_add(i);
+        let variant = seed / 24;
+        let doc = "10000000-1111-2222-3333-444444444444";
+        let tmp = tempfile::tempdir()?;
+        let live = tempfile::tempdir()?;
+        let root = live.path();
+        let path = |ext: &str| root.join(format!("{doc}.{ext}"));
+        fs::write(root.join("00000000-1111-2222-3333-444444444444.dirty"), [])?;
+        if seed % 2 == 1 {
+            fs::write(path("dirty"), [])?;
+        }
+        fs::write(
+            path("content"),
+            br#"{"fileType":"notebook","formatVersion":1,"pages":[]}"#,
+        )?;
+        let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
+        let reg = Registry::default();
+        dir.mirror(&[], &reg, &stock, &|| true, false, (&sync, &mut vec![]))
+            .await?;
+        let ext = ["content", "pagedata", "content.remote", "lock"][(seed / 2 % 4) as usize];
+        let gate = [3, 2, 1][(seed / 8 % 3) as usize];
+        let calls = AtomicUsize::new(0);
+        let bytes = match ext {
+            "content" | "content.remote" => format!(
+                r#"{{"fileType":"notebook","formatVersion":1,"pages":["12345678-0000-4000-a000-{:012x}"]}}"#,
+                seed & 0xffffffffffff
+            ),
+            "pagedata" => "Blank\n".repeat(1 + (seed % 7) as usize),
+            _ => String::new(),
+        };
+        let current = || {
+            if calls.fetch_add(1, Ordering::Relaxed) == gate {
+                if variant & 1 == 0 {
+                    let next = root.join("replacement");
+                    fs::write(&next, &bytes).unwrap();
+                    fs::rename(next, path(ext)).unwrap();
+                } else {
+                    fs::write(path(ext), &bytes).unwrap();
+                }
+            }
+            true
+        };
+        let pass = dir
+            .mirror(&[], &reg, &stock, &current, true, (&sync, &mut vec![]))
+            .await;
+        assert_eq!(fs::read(path(ext))?, bytes.as_bytes(), "seed {seed}");
+        let verified = |dir: &Directory| -> io::Result<bool> {
+            let (writer, log) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            let tip = log.head(&writer).unwrap();
+            let matches = |name: &str, key: &str| -> io::Result<bool> {
+                Ok(!path(name).exists() || log.matches_entry(&tip, key, &fs::read(path(name))?))
+            };
+            Ok(!path("lock").exists()
+                && matches("content", &archive_key("content"))?
+                && matches("pagedata", "pagedata")?
+                && matches("content.remote", "remote/content")?)
+        };
+        assert!(
+            pass.is_err() || verified(&dir)?,
+            "released before capture at seed {seed}"
+        );
+        if ext == "lock" {
+            fs::remove_file(path(ext))?;
+        }
+        if variant & 2 != 0 {
+            drop(dir);
+            dir = test_stock(tmp.path(), root)?.0;
+        }
+        dir.mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+            .await?;
+        assert!(verified(&dir)?, "missed retry at seed {seed}");
+    }
+    if let Some(first) = start {
+        eprintln!("checked {count} stopped handoffs, first seed {first}");
     }
     Ok(())
 }

@@ -644,11 +644,27 @@ pub(super) fn remove_sibling(
 ) -> io::Result<()> {
     let dir = crate::native_capture::directory(path.parent().ok_or_else(invalid)?)?;
     let name = path.file_name().ok_or_else(invalid)?;
+    // The check can re-read the primary and its agreement. Resolve the
+    // sidecar by name *after* that work, just before consuming it.
+    verify()?;
     let current = regular_file(&dir, name, MAX_PAGE_BYTES)?;
     if FileStamp::from_metadata(&current.metadata()?).as_ref() != Some(stamp) {
         return Err(invalid());
     }
-    verify()?;
     crate::native_capture::remove_at(&dir, name, 0)?;
     dir.sync_all()
+}
+
+#[test]
+fn a_replacement_sidecar_is_never_unlinked() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().canonicalize()?.join("page.rm.remote");
+    let replacement = tmp.path().join("next");
+    fs::write(&path, b"old")?;
+    let stamp = FileStamp::from_metadata(&path.symlink_metadata()?).unwrap();
+    fs::write(&replacement, b"new")?;
+    let result = remove_sibling(&path, &stamp, || fs::rename(&replacement, &path));
+    assert!(result.is_err());
+    assert_eq!(fs::read(&path)?, b"new");
+    Ok(())
 }
