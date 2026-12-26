@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { once } from 'node:events'
 import { zip } from '../fixtures/archive'
+import { ebook } from '../fixtures/epub'
 import { applyOps } from '../packages/sync-engine/src/apply-ops'
 import { place } from '../apps/web/src/lib/library-link'
 import { flowSeeds } from '../scripts/flow-seeds'
@@ -388,6 +389,51 @@ test('a .rmdoc photo and its native placement reach the tablet together and surv
                 !state.historyPending && !state.mergePending && !state.uploadPaused
         }, { timeout }).toBe(true)
         expect(await drain(2)).toHaveLength(count)
+        check()
+    })
+})
+
+test('the tablet receives the original EPUB, the browser paper and ink addressed to its second sheet', async ({ page, baseURL }) => {
+    await createLibrary(page)
+    const source = ebook({ picture: readFileSync('fixtures/test-photo.png') })
+    await page.getByLabel('Import files').setInputFiles({ name: 'Crossing.epub', buffer: source, mimeType: 'application/epub+zip' })
+    await openNotebook(page, 'Crossing')
+    await button(page, 'Next page').click()
+    await expect(button(page, 'Page 2')).toBeVisible()
+    await expect(page.getByTestId('pdf-underlay')).toBeVisible()
+    const spot = place(new URL(page.url()).hash)
+    if (!spot?.scope || !spot.page || spot.kind !== 'app') throw Error('Missing page address')
+    const saved = page.waitForResponse(r => r.ok() && notebookAppend(r.request(), spot.scope!), { timeout })
+    await addText(page, 'We crossed here')
+    await saved
+    const pen = pens(await exported(page))
+    expect(pen.length).toBeGreaterThan(0)
+    await button(page, 'Close').click()
+    const relative = spot.id + '/' + spot.page + '.rm'
+    await withTablet(page, baseURL, relative, async ({ native, start, drain, heard }) => {
+        await start()
+        const path = join(native, spot.id)
+        await expect.poll(() => heard(spot.id + '.content'), { timeout }).toBe(true)
+        await expect.poll(() => existsSync(join(native, relative)), { timeout }).toBe(true)
+        const paper = readFileSync(path + '.pdf')
+        expect(paper.toString('latin1').match(/\/Type\s*\/Page\b/g)).toHaveLength(2)
+        const check = () => {
+            const content = JSON.parse(readFileSync(path + '.content', 'utf8'))
+            expect(content.fileType).toBe('epub')
+            expect(content.cPages.pages.find((p: { id: string }) => p.id === spot.page)?.redir.value).toBe(1)
+            expect(readFileSync(path + '.pdf')).toEqual(paper)
+            expect(readFileSync(path + '.epub')).toEqual(source)
+            expect(pens(readFileSync(join(native, relative)))).toEqual(pen)
+        }
+        check()
+        const notices = await drain(1)
+        const health = await start()
+        await expect.poll(async () => {
+            const state = await (await fetch(health)).json()
+            return state.syncTimings.capture.count > 0 && state.syncTimings.exchange.count > 0 &&
+                !state.historyPending && !state.mergePending && !state.uploadPaused
+        }, { timeout }).toBe(true)
+        expect(await drain(2)).toHaveLength(notices.length)
         check()
     })
 })

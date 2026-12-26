@@ -11,7 +11,7 @@ type Archive = {
     read: (name: string, limit: number) => Promise<Uint8Array>
     pdfSheets: (pdf: Uint8Array) => Promise<{ width: number; height: number }[] | undefined>
 }
-export type BookSource = (
+export type BookSource = { type: 'epub'; pdf: Uint8Array; count: number } | (
     | { type: 'rmdoc'; archive: Archive }
     | { type: 'photo'; extension: 'jpg' | 'png' }
 ) & { imageSize: (image: Uint8Array) => Promise<{ width: number; height: number }> }
@@ -171,8 +171,28 @@ async function archive(name: string, parent: string, document: string, source: E
     return { kind, metadata: JSON.stringify(metadata), files }
 }
 
+// The EPUB is the downloadable original. The layout is made once so
+// another browser can't move an existing mark by choosing different fonts.
+function ebook(file: Blob, name: string, parent: string, document: string,
+    source: Extract<BookSource, { type: 'epub' }>): BookImport {
+    const { pdf, count } = source
+    if (!file.size || file.size > 128 << 20 || !Number.isSafeInteger(count) || count < 1 || count > 650 ||
+        pdf.length > 128 << 20 || decoder.decode(pdf.subarray(0, 5)) !== '%PDF-')
+        throw new BookImportError('Choose an EPUB up to 128 MiB that fits in 650 pages.')
+    const [metadata, content] = JSON.parse(decoder.decode(new_catalogue(encode({
+        name, parent, createdTime: Date.now(), pdfPages: count,
+        pages: Array.from({ length: count }, (_, fileIndex) => ({ id: crypto.randomUUID(), fileIndex })),
+    }))))
+    content.fileType = 'epub'
+    const files = filesFor(document, metadata, content)
+    files.set('epub', file)
+    files.set('pdf', pdf)
+    return { kind: 'epub', metadata: JSON.stringify(metadata), files }
+}
+
 export async function importBook(file: Blob, name: string, parent: string, document: string, source: BookSource, signal: AbortSignal) {
     signal.throwIfAborted()
+    if (source.type === 'epub') return ebook(file, name, parent, document, source)
     try {
         if (source.type === 'photo') {
             if (!file.size || file.size > 20 << 20) throw new BookImportError('Choose a JPEG or PNG up to 20 MiB.')
