@@ -71,6 +71,7 @@ import {
     PenColor,
     type Line,
     type SceneLineItemBlock,
+    type CrdtId,
     type GlyphRange,
     type SceneItem,
     type Image,
@@ -104,6 +105,20 @@ import { extractPlainText, projectionKeys, projectionRevision, RETRY_TEXT_PROJEC
 import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts'
 import { atom, getPointsFromDrawSegments } from 'tldraw'
 import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
+
+type InitialInk = [CrdtId, SceneItem][]
+
+// A frame callback runs before paint. Start the next store transaction
+// after paint, with a deadline for throttled or hidden tabs.
+function openingFrame() {
+    return new Promise<void>(resolve => {
+        const frame = requestAnimationFrame(() => {
+            clearTimeout(timer)
+            setTimeout(resolve, 0)
+        })
+        const timer = setTimeout(() => { cancelAnimationFrame(frame); resolve() }, 64)
+    })
+}
 
 function paintItem(item: SceneItem): item is Line | Image | GlyphRange {
     return item.kind === 'line' || item.kind === 'image' ||
@@ -353,7 +368,14 @@ export class StudioController {
                 ? next : { ...next, selectedShapeIds, erasingShapeIds }
         })
         this.nativeGuardUnsub = this.guardNativeMarks()
-        this.renderInitial()
+        // SDK shortcuts also run on window, outside the inert canvas.
+        // Keep them off until every shape, binding and font is ready.
+        const restoreFocus = editor.getIsFocused()
+        editor.blur({ blurContainer: false })
+        const prepared = this.session.document.blocks.length >= 1024 && typeof requestAnimationFrame === 'function'
+            ? await this.stageInitialInk() : undefined
+        if (this.disposed || !notebook.current()) return false
+        this.renderInitial(prepared)
         // first render measured wraps before the RM webfonts were resident;
         // re-settle device-text layout once they load (no-op if cached)
         void this.settleDeviceFonts()
@@ -454,7 +476,9 @@ export class StudioController {
         this.completedDrawUnsub = () => this.editor.off('event', completeDraw)
         // The first offline text edit needs the font and its outline parser.
         await drawFont
-        return !this.disposed && notebook.current()
+        if (this.disposed || !notebook.current()) return false
+        if (restoreFocus) editor.focus({ focusContainer: false })
+        return true
     }
 
     private hasOnlyFreshCompletedDraws(): boolean {
@@ -745,8 +769,41 @@ export class StudioController {
 
     // ----- initial render -----
 
-    private renderInitial(): void {
-        this.remote(() => this.editor.run(() => this.renderSceneShapes(), { history: 'ignore', ignoreShapeLock: true }))
+    private renderInitial(prepared?: InitialInk): void {
+        this.remote(() => this.editor.run(() => this.renderSceneShapes(undefined, undefined, prepared),
+            { history: 'ignore', ignoreShapeLock: true }))
+    }
+
+    // The opening surface stays inert until start finishes. Stage only a
+    // complete, ungrouped native line stack in an empty SDK page. Use the
+    // same remote, history-free creation path and bind only actual inserts.
+    private async stageInitialInk(): Promise<InitialInk | undefined> {
+        const doc = this.session.document
+        if (this.editor.getCurrentPageShapeIds().size || this.session.currentOverlay.shapes.some(s => s.kind === 'group') ||
+            doc.layers().some(layer => !layer.visible)) return
+        const view = this.session.viewKey
+        const current = () => !this.disposed && this.opts.notebook.current() && this.session.viewKey === view
+        await openingFrame()
+        if (!current()) return
+        const rows = [...doc.tree().walk()].filter(([, item]) => paintItem(item))
+        // Preserve the existing all-or-nothing capacity and identity rules.
+        if (rows.length < 1024 || rows.length >= this.editor.options.maxShapesPerPage ||
+            rows.some(([, item]) => item.kind !== 'line') || new RefResolver(doc).ambiguousAuthors ||
+            new Set(rows.map(([id]) => crdtIdKey(id))).size !== rows.length) return
+        const excluded = this.ownedItemKeys()
+        const batch = 640
+        for (let i = 0; i < rows.length; i += batch) {
+            await openingFrame()
+            if (!current()) return
+            this.remote(() => this.editor.run(() => {
+                this.renderInkItems(excluded, undefined, undefined, rows.slice(i, i + batch))
+                // Keep the native column below ink from the first paint.
+                if (!i) this.syncDeviceTextShape()
+                this.onPaperProInkImported?.()
+            }, { history: 'ignore', ignoreShapeLock: true }))
+        }
+        await openingFrame()
+        return current() ? rows : undefined
     }
 
     /** Device-text wrap points are measured with canvas measureText, which
@@ -881,7 +938,7 @@ export class StudioController {
 
     /** Create the ink + overlay shapes for the current session state. Caller
      *  owns the remote() wrapper (so it composes inside onPatch). */
-    private renderSceneShapes(unreadable = this.unreadableShapes(), loose?: Set<string>): void {
+    private renderSceneShapes(unreadable = this.unreadableShapes(), loose?: Set<string>, prepared?: InitialInk): void {
         const _t = performance.now()
         const _lap = (l: string) =>
             console.debug(`weft:render ${l} +${(performance.now() - _t).toFixed(0)}ms`)
@@ -901,7 +958,7 @@ export class StudioController {
             }
         }
         const { groups, ink } = canvasGroups(readable, loose ?? new Set())
-        this.renderInkItems(owned, undefined, ink)
+        if (!prepared) this.renderInkItems(owned, undefined, ink)
         // Snapshot page poses before changing the parent transforms. A
         // separately moved native stroke retains its own placement.
         const poses = new Map<TLShapeId, { parentId: TLShape['parentId']; pose: Mat }>()
@@ -992,7 +1049,7 @@ export class StudioController {
         }
         if (reparent.length) this.editor.updateShapes(reparent)
         this.restoreOverlayArrowLinks()
-        this.applyBrowserOrder()
+        this.applyBrowserOrder(prepared)
         // Re-apply per-layer visibility on every render: the scene walk yields
         // hidden-layer items too, so without this a hidden layer renders VISIBLE
         // on open / re-bootstrap / editRootText. Idempotent (reads the doc).
@@ -1028,7 +1085,7 @@ export class StudioController {
     /** Native sequence order, including pen marks, highlights and photos, is authoritative.
      * A received revision only changes the SDK display. It cannot emit another
      * journal operation or replace a user's still-pending placement. */
-    private applyBrowserOrder(): void {
+    private applyBrowserOrder(prepared?: InitialInk): void {
         this.browserOrderNeedsRefresh = this.pending.size > 0
         if (this.browserOrderNeedsRefresh) return
         const doc = this.session.document
@@ -1046,7 +1103,7 @@ export class StudioController {
             }
         }
         const ordered: TLShapeId[] = []
-        for (const [id, item] of doc.tree().walk()) {
+        for (const [id, item] of prepared ?? doc.tree().walk()) {
             if (!paintItem(item)) continue
             const ref = refs.toRef(id)
             const owner = ref && owners.get(itemRefKey(ref))
@@ -1293,7 +1350,7 @@ export class StudioController {
     private readonly insertingPhotos = new Set<string>()
 
     private renderInkItems(
-        excluded: Set<string>, localPhoto?: string, grouped?: ReturnType<typeof canvasGroups>['ink'],
+        excluded: Set<string>, localPhoto?: string, grouped?: ReturnType<typeof canvasGroups>['ink'], initial?: InitialInk,
     ): void {
         const _t = performance.now()
         const doc = this.session.document
@@ -1318,7 +1375,7 @@ export class StudioController {
         const moves: { key: string; offset: AnchorOffset; change: TLShapePartial }[] = []
         const selected = this.editor.inputs.getIsPointing() ? new Set(this.editor.getSelectedShapeIds()) : null
         const reserved = new Set(this.session.currentOverlay.shapes.map(s => s.shapeId))
-        for (const [itemId, item] of doc.tree().walk()) {
+        for (const [itemId, item] of initial ?? doc.tree().walk()) {
             if (!paintItem(item)) continue
             const ref = resolver.toRef(itemId)
             if (!ref) continue
@@ -1497,7 +1554,7 @@ export class StudioController {
             }
         }
         console.debug(`weft:render ink-createShapes +${(performance.now() - _c).toFixed(0)}ms`)
-        if (!localPhoto) this.syncDeviceTextShape()
+        if (!localPhoto && !initial) this.syncDeviceTextShape()
     }
 
     private nativePointsInParent(

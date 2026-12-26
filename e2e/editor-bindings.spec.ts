@@ -23,6 +23,85 @@ async function nativePage(page: Page) {
     return RmDocument.parse(await downloadPage(page))
 }
 
+async function inkState(page: Page) {
+    // The SDK debug panel exposes the real shapes even when one canvas paints all strokes.
+    await page.keyboard.press('ControlOrMeta+k')
+    await page.getByText('Toggle debug mode', { exact: true }).click()
+    await page.waitForFunction(() => 'editor' in window)
+    return page.evaluate(() => {
+        type Editor = Parameters<typeof import('../apps/web/src/lib/tldraw/ink-ownership').paperProPaint>[0]
+        const editor = (window as unknown as { editor: Editor }).editor
+        const ids = editor.getCurrentPageShapesSorted().filter(s => s.meta.rmBrush).map(s => s.id)
+        return { ids, tool: editor.getCurrentToolId(), undo: editor.getCanUndo(), selected: editor.getSelectedShapeIds() }
+    })
+}
+
+test('shortcuts cannot edit a small page while its first font is loading', async ({ page }) => {
+    await page.addInitScript(() => {
+        const load = FontFace.prototype.load
+        FontFace.prototype.load = function () {
+            if (!this.family.includes('tldraw_draw')) return load.call(this)
+            FontFace.prototype.load = load
+            document.documentElement.dataset.fontHeld = 'true'
+            return new Promise<FontFace>((resolve, reject) => {
+                window.addEventListener('release-font', () => load.call(this).then(resolve, reject), { once: true })
+            })
+        }
+    })
+    await createLibrary(page)
+    const buffer = await readFile('fixtures/ferrari-bridge-real-page.rm')
+    await page.getByLabel('Import files').setInputFiles({ name: 'Short.rm', mimeType: 'application/octet-stream', buffer })
+    const inserted = page.waitForEvent('console', line => line.text().startsWith('weft:render ink-createShapes '))
+    await button(page, 'Short').click()
+    await inserted
+    await expect(page.locator('html')).toHaveAttribute('data-font-held', 'true')
+    await expect(page.locator('[inert] .tl-canvas')).toHaveCount(1)
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.keyboard.press('Delete')
+    await page.keyboard.press('r')
+    await page.evaluate(() => window.dispatchEvent(new Event('release-font')))
+    await expect(page.locator('.wf-editor-opening').first()).toBeHidden()
+    const state = await inkState(page)
+    expect(state.ids).toHaveLength(7)
+    expect(state).toMatchObject({ selected: [], undo: false, tool: 'select' })
+    expect(await downloadPage(page)).toEqual(buffer)
+})
+
+test('opening a dense page ignores canvas shortcuts and stops on sign-out', async ({ page, context }) => {
+    await createLibrary(page)
+    const buffer = await readFile('fixtures/mako-p1.rm')
+    const source = RmDocument.parse(buffer)
+    const refs = new RefResolver(source)
+    const expected = [...source.tree().walk()].flatMap(([id, mark]) => {
+        if (mark.kind !== 'line') return []
+        const ref = refs.toRef(id)!
+        return ['shape:native-' + ref.authorUuid + '-' + ref.clock]
+    })
+    await page.getByLabel('Import files').setInputFiles({ name: 'Dense.rm', mimeType: 'application/octet-stream', buffer })
+    const start = async () => {
+        // Wait for a real store insertion, independent of the renderer and machine speed.
+        const inserted = page.waitForEvent('console', line => line.text().startsWith('weft:render ink-createShapes '))
+        await button(page, 'Dense').evaluate((link: HTMLElement) => link.click())
+        await inserted
+        expect(await page.evaluate(() => !!document.querySelector('.tl-canvas')?.closest('[inert]'))).toBe(true)
+    }
+    await start()
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.keyboard.press('Delete')
+    await expect(page.locator('.wf-editor-opening').first()).toBeHidden()
+    const result = await inkState(page)
+    expect(result).toEqual({ ids: expected, tool: 'select', undo: false, selected: [] })
+    await button(page, 'Close').click()
+    const settings = await context.newPage()
+    await settings.goto('/settings')
+    await expect(button(settings, 'Sign out')).toBeVisible()
+    await page.bringToFront()
+    await start()
+    await button(settings, 'Sign out').evaluate((link: HTMLElement) => link.click())
+    await page.waitForURL('**/login')
+    await expect(canvas(page)).toHaveCount(0)
+})
+
 test('fractional insertion, send back, bring forward, undo and group duplication retain the native stack', async ({ page }) => {
     await createLibrary(page)
     const authorUuid = crypto.randomUUID()
