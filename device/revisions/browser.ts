@@ -1,5 +1,15 @@
 import { IdbStorage, sameBytes, type KeyValueStorage, type MemoryStorage } from '../../packages/sync-engine/src/storage'
 
+// Promise callbacks alone can replay a whole local history before the
+// browser dispatches input. Let it dispatch input before the next synchronous step.
+export function inputTurn() {
+    return new Promise<void>(resolve => {
+        const { port1, port2 } = new MessageChannel()
+        port1.onmessage = () => { port1.close(); port2.close(); resolve() }
+        port2.postMessage(null)
+    })
+}
+
 export type Save = {
     writer: string; seq: number; commitment: string; signature: string
     generation: number; sealer: string; seal: string; header: string; body: string; objects: string[]
@@ -140,6 +150,14 @@ export class LocalLog {
             const state = this.authorState(prior)
             return { result: state.authorUuid, writes: prior ? [] : [[this.authorKey, this.wrapper.seal(encode(state))]] }
         })
+    }
+
+    // A draft hint is never a reservation. append checks the current state.
+    async draftClock(page: string) {
+        const raw = await this.store.get(this.authorKey)
+        if (!raw) return
+        const { authorUuid, native } = this.authorState(raw)
+        return { authorUuid, clockFloor: native[page] ?? 0 }
     }
 
     // In particular, the latest native clock must be read *inside* the same

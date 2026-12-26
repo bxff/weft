@@ -1,3 +1,4 @@
+import { inputTurn } from '../../../../device/revisions/browser'
 import type { ReplayProgress } from '../../../../device/revisions/stream'
 export type { ReplayProgress }
 
@@ -10,16 +11,6 @@ export function openNotebookWithDeadline<T>(stop: AbortController, signal: Abort
 
 export function openLibraryWithDeadline<T>(stop: AbortController, signal: AbortSignal, load: Open<T>) {
     return openWithReplay(stop, signal, load, Infinity)
-}
-
-// Promise callbacks alone can replay a whole local history before the
-// browser dispatches input. Give Cancel and the opening view a turn.
-function inputTurn() {
-    return new Promise<void>(resolve => {
-        const { port1, port2 } = new MessageChannel()
-        port1.onmessage = () => { port1.close(); port2.close(); resolve() }
-        port2.postMessage(null)
-    })
 }
 
 async function openWithReplay<T>(stop: AbortController, signal: AbortSignal, load: Open<T>, maximum: number) {
