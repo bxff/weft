@@ -53,6 +53,9 @@ A test that starts with a page ready for delivery skips the wait for a private d
 | [Offline PDF access](../e2e/offline-shell.spec.ts) | Limit Chromium to 7 MiB. Open two 3 MiB files, revisit one offline, import a third and interrupt the first verification. | The revisited file and the new file open offline. Download the older file on demand. |
 | [Replace the PDF while it opens](../device/revisions/initial-paper.test.ts) | Finish reading the previous paper after a replacement arrives. Cancel another read after its first step. | The newer PDF stays selected. A canceled read exposes no partial file and advances no writer. |
 | [Two sheet sizes on one page](../apps/cli/test/scene.test.ts) | Reverse the classic and Paper Pro size records. Neither has an edit time. | Both files must use the Paper Pro sheet. |
+| [A missing thumbnail](../e2e/covers.spec.ts) | Drop a size or tag lookup. Interrupt an upload before or after commit, or return 429 or 503. Vary whether the four notebooks are on screen. | A fresh profile gets the same decoded RGBA pixels from encrypted previews alone. No notebook read, edit or sync renewal. A lost acknowledgement must not cause a second upload. |
+| [An ambiguous cache entry after an upgrade](../e2e/covers.spec.ts) | Start from an encrypted tag without pixels. Withhold the inventory, omit the stream, then confirm the current tag. Fail a second book’s size lookup. | No old pixels appear before confirmation. An eligible preview can upload without the other book. The old preview and checkpoint share one download allowance. |
+| [A costly cover](../e2e/covers.spec.ts) | Supply a checkpoint, add a photo on another page, then withdraw the checkpoint. Open a sheet with 21 photos twice. | The grid neither fetches the unrelated photo nor replays all the original saves. An unchanged refusal is cached until a preview arrives. |
 | [A notebook nobody opened](../e2e/covers.spec.ts) | Prepare four covers in the first browser. Start a clean second browser. Corrupt a preview in a separate run, switch folders mid-refresh and keep two nested notes unavailable. | Read the same pixels without downloading book history, use a verified page if a small preview is damaged and never offer a hidden or superseded sheet. |
 | [A cover arrives late](../e2e/covers.spec.ts) | Hold one distant read. In a separate test, open the library in a second browser before the preview arrives. | Other covers keep loading. The second browser can fetch the preview without reading the source PDF. |
 | [A slow cover](../e2e/covers.spec.ts) | Hold image encoding while the library renders a local preview. Inspect the browser’s shared locks and compare with opening an editor. | A background cover lets another tab reclaim the cached file. An open editor still protects it. |
@@ -160,6 +163,14 @@ WEFT_BINDING_SEED=512 WEFT_BINDING_CASES=32 bunx playwright test \
 ```
 
 The first command checks the exact author table, scene information and load count observed on Paper Pro 3.29.1-1831. The second passes generated glyph erasures through the reader before the tablet fixture signs them. A changed reader version needs its own comparison. The repository contains no firmware.
+
+### Reproduce a browser delivery failure
+
+Run the browser suite against a disposable relay as above. These 16 schedules cover two visibility states, two inventory failures and four upload outcomes. A single seed selects one schedule. Each case uses two clean browser profiles. Run the private handoff generator [separately](history-batches.md#the-stopped-worker).
+
+```sh
+WEFT_FLOW_CASES=16 bunx playwright test e2e/covers.spec.ts --workers=1 -g 'cover handoff seed'
+```
 
 ## When a check fails
 

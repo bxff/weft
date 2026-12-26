@@ -58,6 +58,33 @@ test('preview slots survive notebook body eviction but reject wrong scopes, keys
     } finally { root.free(); foreign.free(); vault.free(); other.free() }
 })
 
+test('an old expiry and an old miss both need inventory before local pixels, a new miss can retry directly', async () => {
+    const disk = new MemoryStorage()
+    const vault = new Vault(new Uint8Array(16).fill(2), Vault.generate_key())
+    const root = new ClientLog(vault)
+    const tag = 'ab'.repeat(32)
+    const epoch = Uint8Array.of(12)
+    const id = (...v: unknown[]) => Vault.id(Buffer.from(JSON.stringify(v)))
+    const path = 'covers/page-1/' + id('lib', 'book')
+    const binding = path + '/' + id('list', Vault.id(epoch)) + '/preview-4'
+    await disk.set('v3/book/changed', epoch)
+    try {
+        for (const paper of [true, false]) {
+            const open = () => coverSlot(disk, root, ['lib'], 'book', 'list', () => true, paper)
+            // The previous client wrote the same 64 bytes after a cache miss
+            // and after confirming that newer ink existed on another device.
+            await disk.set(path, root.seal_local(binding + (paper ? '/paper-2' : ''), Buffer.from(tag)))
+            const old = await open()
+            expect(old.local).toBe(true)
+            expect(old.cached).toEqual({ tag, image: undefined, deferred: 'unverified' })
+            expect(await old.save({ tag, image: undefined })).toBe(true)
+            expect((await open()).cached).toEqual({ tag, image: undefined })
+            await (await open()).expire(tag)
+            expect((await open()).cached?.deferred).toBe('superseded')
+        }
+    } finally { root.free(); vault.free() }
+})
+
 test('a long cover read gives cancellation a turn without spending a request', async () => {
     const budget = new PreviewBudget(true, { bytes: 4096, requests: 1 })
     const cancel = new AbortController()
@@ -165,7 +192,11 @@ test('a changed epoch requires a fresh sheet proof and cannot leak pixels into a
         await late.expire(result.tag)
         expect((await slot()).cached).toEqual(redrawn)
         await (await slot()).expire(redrawn.tag)
-        expect((await slot()).cached).toEqual({ tag: redrawn.tag, image: undefined })
+        const expired = await slot()
+        expect(expired.cached).toEqual({ tag: redrawn.tag, image: undefined, deferred: 'superseded' })
+        expect(await expired.save({ tag: redrawn.tag, image: undefined, deferred: 'oversized' })).toBe(true)
+        expect((await slot()).cached?.deferred).toBe('oversized')
+        await expect(expired.save({ ...result, deferred: 'oversized' })).rejects.toThrow('Invalid deferred preview')
         await (await slot()).save(result)
         await disk.set(cursor, Uint8Array.of(2))
         const changed = await slot()

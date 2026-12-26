@@ -10,7 +10,7 @@ const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 const digest = (inputs: unknown[]) => Vault.id(encoder.encode(JSON.stringify(inputs)))
 
-export type Cover = { tag: string; image: Uint8Array | undefined; input?: string }
+export type Cover = { tag: string; image: Uint8Array | undefined; input?: string; deferred?: 'superseded' | 'oversized' | 'unverified' }
 
 // An edit to another sheet changes the notebook tag without changing the
 // cover. Check the actual background, marks and photo bytes before reuse.
@@ -126,6 +126,9 @@ export async function coverSlot(store: KeyValueStorage, root: ClientLog, scope: 
     const sheet = digest([listing, paper])
     const rendered = path + '/sheet-4/' + sheet
     const stamp = digest([epoch && Vault.id(epoch)])
+    // Older empty notebook proofs did not check for a drawn fallback
+    // page. Retain every nonempty image and recheck only those blanks.
+    const blankStamp = digest([stamp, 'automatic-cover'])
     const valid = (id: string) => /^[0-9a-f]{64}$/.test(id)
     let previous: Cover | undefined
     let upgrade = false
@@ -139,7 +142,7 @@ export async function coverSlot(store: KeyValueStorage, root: ClientLog, scope: 
                     bytes = root.open_local(path + '/sheet-3/' + sheet, packet)
                     if (!paperRaster(bytes.subarray(192))) throw error
                 }
-                stale = decoder.decode(bytes.subarray(0, 64)) !== stamp
+                stale = decoder.decode(bytes.subarray(0, 64)) !== (!paper && bytes.length === 192 ? blankStamp : stamp)
                 input = decoder.decode(bytes.subarray(64, 128))
                 bytes = bytes.subarray(128)
             } catch {
@@ -160,11 +163,18 @@ export async function coverSlot(store: KeyValueStorage, root: ClientLog, scope: 
                 }
             }
             const tag = decoder.decode(bytes.subarray(0, 64))
-            const image = bytes.length > 64 ? bytes.subarray(64) : undefined
+            // These are authenticated cache entries, scoped to this listing
+            // and local epoch. They carry no pixels or blank-sheet proof.
+            // A legacy tag alone could mean either a miss or a confirmed
+            // replacement. Recheck it before painting an older local copy.
+            const marker = !input && bytes.length === 65 ? bytes[64] : undefined
+            const deferred = !input && bytes.length === 64 ? 'unverified'
+                : marker === 1 ? 'superseded' : marker === 2 ? 'oversized' : undefined
+            const image = !deferred && marker !== 0 && bytes.length > 64 ? bytes.subarray(64) : undefined
             // Downloads were authenticated at their source tag. A later
             // metadata-only move can legitimately rebind the same pixels.
             if (valid(tag) && (input === undefined || valid(input)) && (!image || validCover(image))) {
-                const cover = input ? { tag, image, input } : { tag, image }
+                const cover: Cover = input ? { tag, image, input } : deferred ? { tag, image, deferred } : { tag, image }
                 if (stale) previous = cover
                 else cached = cover
             }
@@ -172,13 +182,18 @@ export async function coverSlot(store: KeyValueStorage, root: ClientLog, scope: 
     }
 
     let persisted = cached?.tag
-    async function save({ tag, image, input }: Cover) {
+    async function save({ tag, image, input, deferred }: Cover) {
         if (!active()) return false
         if (!valid(tag) || input !== undefined && !valid(input) || image && !validCover(image)) throw Error('Invalid preview')
-        const header = encoder.encode(input ? stamp + input + tag : tag)
-        const bytes = new Uint8Array(header.length + (image?.length ?? 0))
+        const version = !paper && !image ? blankStamp : stamp
+        const header = encoder.encode(input ? version + input + tag : tag)
+        if (deferred && (image || input)) throw Error('Invalid deferred preview')
+        // A zero marker identifies a new, retryable miss without pixels.
+        const marker = !input && !image && deferred !== 'unverified'
+        const bytes = new Uint8Array(header.length + (marker ? 1 : image?.length ?? 0))
         bytes.set(header)
         if (image) bytes.set(image, header.length)
+        if (marker) bytes[header.length] = deferred === 'superseded' ? 1 : deferred === 'oversized' ? 2 : 0
         const next = root.seal_local(input ? rendered : binding, bytes)
         // Compare the local notebook epoch and previous cover together.
         // An edit or another tab's newer preview wins over a slow render.
@@ -219,7 +234,7 @@ export async function coverSlot(store: KeyValueStorage, root: ClientLog, scope: 
     // Keep the old tag for the next inventory check, with no old pixels.
     // The same packet + epoch check protects a concurrent successful draw.
     async function expire(tag: string) {
-        if (tag === persisted) await save({ tag, image: undefined })
+        if (tag === persisted) await save({ tag, image: undefined, deferred: 'superseded' })
     }
     return { cached, previous, epoch, expire, upgrade: upgrade && !!cached?.image, local: !!epoch, save }
 }

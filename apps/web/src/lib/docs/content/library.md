@@ -9,7 +9,7 @@ To find large files, choose **Sort documents → Synced size** while online. The
 
 ## Which page appears on the cover?
 
-Weft uses the cover page you picked on the tablet. For an automatic cover, it uses the last page the tablet reported, or the first page if that page is missing. Turning pages in the browser only changes your local bookmark. A blank page can show a file icon.
+Weft keeps the cover page you picked on the tablet, even if it’s blank. With an automatic cover, it tries the last page the tablet reported. If that page is empty in a notebook, Weft looks for the first page with something on it. PDFs keep their original page selection. Turning pages in the browser only changes your local bookmark.
 
 Weft draws the covers nearest you first. Leave the library visible and it works through the other folders in the background. A browser that draws a page can send an encrypted thumbnail to the relay. Your next browser can show that preview without downloading the notebook. A preview doesn’t count as opening the file or renew its sync window.
 

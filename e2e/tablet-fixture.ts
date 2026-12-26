@@ -1,6 +1,7 @@
 // Only invoked by e2e/v3.ts against the test's isolated self-hosted relay.
+import { crc32 } from 'node:zlib'
 import { init, Library, MemoryStorage, Changes } from '../device/revisions/client'
-import { Vault, Kind, revise_pages } from '../device/target/revisions/weft_revisions.js'
+import { Vault, Kind, revise_pages, ClientLog } from '../device/target/revisions/weft_revisions.js'
 import { OfflineSession } from '../packages/sync-engine/src/offline-session'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { itemRefKey } from '../packages/sync-engine/src/types'
@@ -116,6 +117,73 @@ async function eraseLabel() {
     } finally { book.close() }
 }
 
+async function addLaterPhoto() {
+    const item = owner.list().find(i => i.kind === 'notebook')!
+    const { book, tip } = await owner.open(item.document)
+    try {
+        const [, second] = await book.pages(tip)
+        const { doc } = await book.page(tip, second!)
+        const [name] = doc.blocks.flatMap(block => block.type === 'sceneImageInfo'
+            ? block.images.map(photo => photo.filename.value) : [])
+        const image = await book.read(tip, second + '/' + name)
+        if (!image || image.length <= 32 << 10) throw Error('Expected an external photo')
+        const session = new OfflineSession(await book.editorPage(second!), () => {})
+        const assetUuid = crypto.randomUUID()
+        await session.insertJournalImage({ type: 'insert-image', assetUuid, filename: assetUuid + '.png',
+            vertices: [0, 0, 0, 0, 800, 0, 1, 0, 800, 600, 1, 1, 0, 600, 0, 1] }, image)
+        await session.disposeAndDrainLocalWrites()
+        await book.syncEditor()
+    } finally { book.close() }
+}
+
+// Recreate the on-disk tag from the last release in this disposable
+// profile. Only the epoch digest and the sealed fixture leave the process.
+async function priorPreview(epoch: string, oversized: boolean) {
+    if (!/^[a-f0-9]{64}$/.test(epoch)) throw Error('Expected a fixture epoch')
+    const item = owner.list().find(item => item.kind !== 'folder')!
+    const { library, keyFile, book } = await owner.open(item.document)
+    book.close()
+    const { revision } = JSON.parse(keyFile)
+    const listing = JSON.stringify([revision, item.listingRevision === revision ? null : item.listingRevision])
+    const id = (...args: unknown[]) => Vault.id(encoder.encode(JSON.stringify(args)))
+    const path = 'covers/page-1/' + id(origin, root, String(owner.generation), item.document, library)
+    const binding = path + '/' + id(listing, epoch) + '/preview-4' + (item.kind === 'pdf' ? '/paper-2' : '')
+    const vault = Vault.from_hex(root, directory.key)
+    const log = new ClientLog(vault)
+    try {
+        const { tag } = await inventory(library)
+        const bytes = encoder.encode(tag + (oversized ? '\x02' : ''))
+        console.log(JSON.stringify({ path, packet: Array.from(log.seal_local(binding, bytes)) }))
+    } finally { log.free(); vault.free() }
+}
+
+// Prior browser releases could store a tablet PNG without a renderer ID.
+async function priorRaster() {
+    const item = owner.list().find(item => item.kind === 'notebook')!
+    const { library, book, keyFile } = await owner.open(item.document)
+    book.close()
+    const vault = Vault.from_hex(library, JSON.parse(keyFile).key)
+    try {
+        const { tag, generation } = await inventory(library)
+        let image = await Bun.file('fixtures/test-photo.png').bytes()
+        if (action === 'old-browser-raster') {
+            const proof = Vault.id(encoder.encode(JSON.stringify(['sheet-3', tag])))
+            const marker = Buffer.from('wfSt' + proof)
+            const chunk = Buffer.alloc(marker.length + 8)
+            chunk.writeUInt32BE(64)
+            marker.copy(chunk, 4)
+            chunk.writeUInt32BE(crc32(marker), chunk.length - 4)
+            image = new Uint8Array(Buffer.concat([image.subarray(0, 33), chunk, image.subarray(33)]))
+        }
+        const response = await fetch(endpoint(library) + '/browser-cover', {
+            method: 'PUT', body: new Uint8Array(vault.seal(Kind.Cover, image)), redirect: 'error',
+            headers: { origin, authorization: 'Bearer ' + token, 'x-weft-generation': String(generation),
+                'x-base-revision': tag, 'x-weft-directory': root + '/' + (await inventory(root)).tag },
+        })
+        if (!response.ok) throw Error('Could not store the old cover, status ' + response.status)
+    } finally { vault.free() }
+}
+
 async function replacePaper() {
     const item = owner.list().find(item => item.kind === 'pdf')
     if (!item) throw Error('Expected a PDF in this fixture')
@@ -171,6 +239,17 @@ try {
             } finally { book.close() }
             break
         }
+        case 'cover-scope': {
+            const { library, book } = await owner.open(owner.list().find(i => i.kind !== 'folder')!.document)
+            book.close()
+            console.log(library)
+            break
+        }
+        case 'prior-tag':
+        case 'oversized-tag': await priorPreview(offsets[0]!, action === 'oversized-tag'); break
+        case 'old-browser-raster':
+        case 'prior-raster': await priorRaster(); break
+        case 'later-photo': await addLaterPhoto(); break
         case 'blank-paper':
         case 'replace-paper': await replacePaper(); break
         case 'status': await postStatus(); break

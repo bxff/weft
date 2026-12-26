@@ -29,7 +29,7 @@ export type ReplayProgress = {
 // Optional grid reads share one budget across the inventory, original
 // saves, parallel attachments and checkpoint fallback. Never let a stale
 // size hint start an unbounded download. Local previews cannot fetch at all.
-export type PreviewAllowance = { requests: number; bytes: number }
+export type PreviewAllowance = { requests: number; bytes: number; pausedUntil?: number }
 
 export class PreviewBudget {
     private readonly stop = new AbortController()
@@ -38,7 +38,7 @@ export class PreviewBudget {
     // Inventory and a read or checkpoint cost at least two requests.
     static readonly maxAttachments = 14
 
-    constructor(online: boolean, private readonly shared?: PreviewAllowance) {
+    constructor(online: boolean, private readonly shared?: PreviewAllowance, readonly checkpointOnly = false) {
         this.requests = online ? PreviewBudget.maxAttachments + 2 : 0
     }
 
@@ -497,6 +497,10 @@ export class Stream {
         const retry = network && this.unsaved.has(save.commitment)
         if (!this.log.eligible(raw) && !retry) return
         if (this.connection.budget) await this.connection.budget.pause(this.signal)
+        // A tail save must be verified as a whole. The grid may not
+        // download unrelated attachments merely to reach the cover.
+        if (network && this.connection.budget?.checkpointOnly && save.objects.length)
+            throw Error('Preview needs an updated checkpoint')
         const objects = await this.objects(save.objects, given, !!network, signal, false, !!repair)
         const fast = this.preparingPdf && this.connection.paper && !this.source && !this.connection.lineage &&
             !this.connection.shared && !this.connection.guest && !this.log.reduced() && objects.size > 1 &&
@@ -746,6 +750,9 @@ export class Stream {
             }
         }
         if (!this.log.count()) await this.resume(view.checkpoints, view, signal)
+        // The advertised checkpoint may have rotated out. A grid card
+        // must never replay the whole book as a substitute.
+        if (!this.log.count() && this.connection.budget?.checkpointOnly) throw Error('Preview checkpoint unavailable')
         await this.fetchPages(view, signal)
         if (this.log.held()) throw Error('Waiting for missing saves')
         return view
@@ -772,6 +779,7 @@ export class Stream {
     // The caller already holds the stream guard.
     private async expand(signal?: AbortSignal, allowNetwork = true) {
         if (!this.log.reduced()) return
+        if (this.connection.budget?.checkpointOnly) throw Error('Preview requires opening the notebook')
         // Keep the displayed history intact until every signed original
         // is available. An empty cache must not resume this checkpoint again.
         const original = new Stream(this.key, { ...this.connection, signal: this.signal, generation: this.generation_ }, this.source)
