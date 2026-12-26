@@ -1186,8 +1186,9 @@
         }
         const moved = await directory(async lib => {
             status = ''
+            // The atomic move already pulls the directory and reconciles
+            // a newer winning move before returning.
             await lib.moveItems(items, items[0]!.metadata.parent, parent)
-            await lib.refresh(access.signal)
         }, code => code === 413
             ? items.filter(item => item.kind !== 'folder').length > 127 ? 'Move up to 127 files at a time.'
                 : 'That selection is too large to move at once. Select fewer items.'

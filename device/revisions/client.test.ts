@@ -609,6 +609,88 @@ test('an offline edit, concurrent replacement, aborted tab and closed library fe
     } finally { library.close(); await relay.stop() }
 })
 
+test('moving a stale card cannot upload offline ink after a second browser pauses the book', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const token = (await relay.store.mintApiKey('u', 'test')).key, auth = async () => token
+    const library = await Library.create(url, auth, new MemoryStorage())
+    try {
+        const folder = await library.createItem('folder', 'Archive')
+        const doc = await library.createItem('notebook', 'Draft')
+        const prior = library.list().find(item => item.document === doc)!
+        const peer = await Library.recover(library.keyFile, url, auth, new MemoryStorage())
+        const { book, tip } = await library.open(doc)
+        try {
+            await book.saveText(tip, (await book.pages(tip))[0]!, 'Offline edit')
+            const pending = await book.pending()
+            expect(pending).toHaveLength(1)
+            await peer.setSync(doc, false)
+            const writes: string[] = []
+            const observe = interceptFetch(path => {
+                if (/\/(append|commit)$/.test(path)) writes.push(path)
+                return undefined
+            })
+            try { await expect(library.moveItems([prior], '', folder)).rejects.toThrow() }
+            finally { observe.mockRestore() }
+            expect(writes).toEqual([])
+            expect(await book.pending()).toEqual(pending)
+            await peer.setSync(doc, true)
+            const remote = await peer.open(doc)
+            try { expect(remote.tip).toBe(tip) }
+            finally { remote.book.close() }
+        } finally { book.close(); peer.close() }
+    } finally { library.close(); await relay.stop() }
+})
+
+test('a move keeps only the pixels from the exact signed child and keeps that listing usable offline', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const token = (await relay.store.mintApiKey('u', 'test')).key
+    const auth = async () => token
+    const library = await Library.create(url, auth, new MemoryStorage())
+    const signal = new AbortController().signal
+    const image = await Bun.file('fixtures/test-photo.png').bytes()
+    try {
+        const folder = await library.createItem('folder', 'Archive')
+        const doc = await library.createItem('notebook', 'Preview')
+        const item = () => library.list().find(item => item.document === doc)!
+        const load = async () => (await library.cover(doc, signal))!
+        const before = await (await load()).draw('local', async () => image)
+        expect(before?.image).toEqual(image)
+        await library.moveItems([item()], '', folder)
+        const moved = (await load()).cached
+        expect(moved?.image).toEqual(image)
+        expect(moved?.tag).not.toEqual(before?.tag)
+        const local = await library.open(doc, 'local')
+        try {
+            expect(local.book.main.tag).toBe(moved?.tag)
+            const meta = JSON.parse(new TextDecoder().decode(await local.book.read(local.tip, 'metadata')))
+            expect(meta.parent).toBe(folder)
+        } finally { local.book.close() }
+
+        // A new page save on a different device can keep the same directory.
+        // The old pixels must not be relabelled as if they included this text.
+        const other = await Library.recover(library.keyFile, url, auth, new MemoryStorage())
+        try {
+            const { book, tip } = await other.open(doc)
+            try {
+                await book.saveText(tip, (await book.pages(tip))[0]!, 'New text')
+                expect(await book.syncEditor()).toEqual([])
+            } finally { book.close() }
+        } finally { other.close() }
+        await library.moveItems([item()], folder, '')
+        expect((await load()).cached).toBeUndefined()
+        const visible = await (await load()).draw('local', async ({ doc }) => {
+            expect(doc.rootTextBlock?.text).toBeDefined()
+            return image
+        })
+        expect(visible?.tag).not.toBe(moved?.tag)
+        expect(visible?.image).toEqual(image)
+    } finally { library.close(); await relay.stop() }
+})
+
 test('a foreground visit renews Free once, even if the tab closed offline', async () => {
     await using db = await testDatabase()
     const relay = await startCloud({ db: db.url, port: 0, testLocal: true })

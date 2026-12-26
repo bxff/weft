@@ -752,6 +752,19 @@ export class Stream {
         finally { input.free() }
     }
 
+    // Only used on the temporary child opened for a directory edit. Verify
+    // the listing in memory, then close the book. The directory transaction
+    // must succeed before the caller can install this save in IndexedDB.
+    async checkListing(proposal: Sealed, before: string) {
+        const epoch = this.verifiedEpoch
+        if (!epoch || this.disagreement || this.unsaved.size || this.last?.tag !== before ||
+            this.log.tag() !== before || this.log.held()) return
+        await this.accept(proposal.save, proposal.objects)
+        if (this.log.held() || !this.log.receipt(proposal.save.writer, BigInt(proposal.save.seq),
+            proposal.save.commitment, proposal.save.signature)) return
+        return { epoch, tag: this.log.tag(), proposal }
+    }
+
     // Previews and one-off initialization have no durable writer to advance.
     prepare(batch: EditSet, kind: string, from = this.version(), generation = this.generation) {
         if (this.connection.guest === 'view') throw Error('Read-only link')

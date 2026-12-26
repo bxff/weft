@@ -1,7 +1,8 @@
+import { writeFile } from 'node:fs/promises'
 import { commit } from './v3'
 import { expect, type Browser, type Page, type Route } from '@playwright/test'
 import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
-import { colorPagesPdf } from './pdf-fixture'
+import { colorPagesPdf, onePagePdf } from './pdf-fixture'
 
 const tools = (page: Page) => page.getByRole('group', { name: 'Selection tools' })
 const menu = (page: Page, name: string) => page.getByRole('menuitem', { name, exact: true })
@@ -96,6 +97,47 @@ test('another tab refreshes last opened, modified order and synced size without 
     await addText(other, 'More writing')
     await expect(caption).not.toHaveText(before)
     await other.close()
+})
+
+test('selection keeps card images and a moved PDF reopens from the same browser offline', async ({ page }, info) => {
+    await createLibrary(page)
+    await createItem(page, 'Archive', 'folder')
+    await createItem(page, 'Spare')
+    const file = info.outputPath('Manual.pdf')
+    await writeFile(file, onePagePdf(306, 396, 0, 9 << 20))
+    await page.getByLabel('Import files').setInputFiles(file)
+    const image = button(page, 'Manual').locator('img')
+    const width = () => image.evaluate((img: HTMLImageElement) => img.naturalWidth)
+    await expect.poll(width, { timeout: 30_000 }).toBe(384)
+    const url = await image.getAttribute('src')
+    const downloads: string[] = []
+    let renders = 0
+    page.on('worker', worker => { if (worker.url().includes('pdf.worker')) renders++ })
+    page.on('request', request => {
+        const path = new URL(request.url()).pathname
+        if (path.includes('/objects/') || path.endsWith('/cover')) downloads.push(path)
+    })
+    await begin(page, 'Spare')
+    await expect(image).toHaveAttribute('src', url!)
+    await button(page, 'Manual').press('Space')
+    await expect(button(page, 'Manual')).toHaveAttribute('aria-pressed', 'true')
+    await button(page, 'Manual').press('Enter')
+    await expect(button(page, 'Manual')).toHaveAttribute('aria-pressed', 'false')
+    await button(page, 'Done').click()
+    await expect(image).toHaveAttribute('src', url!)
+    await begin(page, 'Spare')
+    await button(page, 'Manual').click()
+    await choose(page, 2, 'Archive')
+    await button(page, 'Move here').click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(button(page, 'Manual')).toHaveCount(0)
+    await page.context().setOffline(true)
+    await button(page, 'Archive').click()
+    await expect.poll(width).toBe(384)
+    expect(renders).toBe(0)
+    expect(downloads).toEqual([])
+    await openNotebook(page, 'Manual')
+    await expect(page.locator('.tl-canvas')).toBeVisible()
 })
 
 test('moves a folder, notebook and PDF in one encrypted batch and keeps descendants in place', async ({ page, browser }) => {
