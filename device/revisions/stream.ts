@@ -39,6 +39,18 @@ export class PreviewBudget {
         this.requests = online ? 16 : 0
     }
 
+    // In-memory reads resolve in the same browser task as the previous
+    // one. Keep a single time budget across verification and decoding.
+    private nextTurn = performance.now() + 6
+
+    async pause(signal: AbortSignal) {
+        if (performance.now() >= this.nextTurn && typeof MessageChannel !== 'undefined') {
+            await inputTurn()
+            this.nextTurn = performance.now() + 6
+        }
+        signal.throwIfAborted()
+    }
+
     private exceeded(): never {
         const error = Error('Preview requires opening the notebook')
         this.stop.abort(error)
@@ -381,6 +393,7 @@ export class Stream {
     }
 
     async read(version: string, key: string): Promise<Uint8Array | undefined> {
+        if (this.connection.budget) await this.connection.budget.pause(this.signal)
         // A local index is enough to inspect metadata. Missing paper or
         // attachments need an explicit online pull, even for API readers.
         const online = !this.connection.localOnly || !!this.last
@@ -450,6 +463,7 @@ export class Stream {
         const raw = string(save)
         const retry = network && this.unsaved.has(save.commitment)
         if (!this.log.eligible(raw) && !retry) return
+        if (this.connection.budget) await this.connection.budget.pause(this.signal)
         const objects = await this.objects(save.objects, given, !!network, signal, false, !!repair)
         const fast = this.preparingPdf && this.connection.paper && !this.source && !this.connection.lineage &&
             !this.connection.shared && !this.connection.guest && !this.log.reduced() && objects.size > 1 &&

@@ -2998,6 +2998,7 @@ export class Notebook {
 
     private async nativePage(tip: string, page: string, allowInkOnly: boolean | 'preview' = false, stream = this.active) {
         const { ink, ...info } = await this.nativeBytes(tip, page, stream)
+        if (stream.connection.budget) await stream.connection.budget.pause(stream.signal)
         return { ...info, doc: parseTextPage(ink, allowInkOnly) }
     }
 

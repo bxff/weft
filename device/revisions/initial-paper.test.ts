@@ -146,3 +146,30 @@ test('reopening the library yields between parts of the same PDF as the editor',
         stream.close()
     }
 })
+
+test('leaving the grid during cover replay stops before loading paper and leaves the original readable', async () => {
+    const { key, stream, pdf, save, objects } = fixture('import')
+    const stop = new AbortController()
+    const budget = new PreviewBudget(false)
+    const pause = budget.pause.bind(budget)
+    budget.pause = async signal => {
+        stop.abort(Error('Left the library'))
+        await pause(signal)
+    }
+    const preview = new Stream(key, {
+        store: stream.store, signal: stop.signal, token: async () => { throw Error('offline') },
+        generation: 1, budget, localOnly: true,
+    })
+    const load = spyOn(preview.cache, 'object')
+    try {
+        await stream.cache.receive([JSON.parse(save)], objects)
+        await expect(preview.local()).rejects.toThrow('Left the library')
+        expect(load).not.toHaveBeenCalled()
+        const paper = await stream.read(stream.version(), 'pdf')
+        expect(Buffer.from(paper!).equals(Buffer.from(pdf))).toBeTrue()
+    } finally {
+        load.mockRestore()
+        preview.close()
+        stream.close()
+    }
+})

@@ -133,6 +133,13 @@ export const renderCover: CoverRenderer = async ({ doc, source }, read, signal) 
                 items.push({ item, dx, dy, argb: colors.get(crdtIdKey(id)) })
             }
         }
+        // Traversing a dense layer and the first brush pass each take
+        // a frame on their own. Leave room for a click between them.
+        async function pause() {
+            await new Promise(resolve => setTimeout(resolve, 0))
+            signal.throwIfAborted()
+        }
+        if (doc.blocks.length >= 512) await pause()
         visit(tree.root)
         if (!text && !items.length && (!paper || paper.blank)) return
         const centered = !!paper || pro || minX < -50
@@ -157,6 +164,7 @@ export const renderCover: CoverRenderer = async ({ doc, source }, read, signal) 
         }
         text?.(ctx)
 
+        if (items.length >= 512) await pause()
         const strokes: NativeStroke[] = []
         const camera = { x, y: 0, scale, width: canvas.width, height: canvas.height }
         async function flush() {
@@ -166,8 +174,7 @@ export const renderCover: CoverRenderer = async ({ doc, source }, read, signal) 
             const passes = progressivePaperProInk(strokes, camera, pixels.data)
             while (!passes.next().done) {
                 if (performance.now() - start < 8) continue
-                await new Promise(resolve => setTimeout(resolve, 0))
-                signal.throwIfAborted()
+                await pause()
                 start = performance.now()
             }
             ctx.putImageData(pixels, 0, 0)
