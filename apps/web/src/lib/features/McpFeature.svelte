@@ -87,10 +87,7 @@
             look through page history. You can also allow it to edit pages and organise
             your library.
         </p>
-        <div class="links">
-            <a class="wf-link" href="/docs/mcp">Connect your agent &rarr;</a>
-            <a class="wf-link" href="/docs/mcp#available-tools">All tools &rarr;</a>
-        </div>
+        <a class="wf-link" href="/docs/mcp">Connect your agent &rarr;</a>
     </div>
 </section>
 
@@ -194,7 +191,6 @@
         margin-bottom: 0.5rem;
     }
     p { margin-bottom: 1rem; }
-    .links { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; }
     @media (max-width: 597px), (min-width: 800px) and (max-width: 958px) {
         .stage { aspect-ratio: auto; }
     }
