@@ -90,7 +90,7 @@ Install Bun, Node.js 22.2 or later, OpenSSH and a recent [GitHub CLI](https://cl
 Follow [tablet setup](/install) for the backup, reset and SSH instructions. On a **new or reset tablet**, run this command from Terminal. If you host Weft yourself, replace `https://weft.page` with your site’s address. For reMarkable 1 or 2, add `--experimental-rm2` after `setup` in the command below.
 
 ```sh
-bunx @bxff/weft@0.1.16 setup --connect https://weft.page --release tablet-v0.3.17 --no-auto-reinstall
+bunx @bxff/weft@0.1.16 setup --connect https://weft.page --release tablet-v0.3.18 --no-auto-reinstall
 ```
 
 Open the private link on this computer, unlock Library and choose **Connect tablet**. If your browser blocks the connection, save the tablet profile and replace `--connect https://weft.page` with `--profile ~/Downloads/tablet.json`.
@@ -99,7 +99,7 @@ Standard setup requires `--no-auto-reinstall` for verified releases. It checks t
 
 ## Update an encrypted tablet
 
-Use the same release on each tablet and reload Weft in each browser. Version 0.3.17 fixes a sync delay after adding a blank note page to a PDF imported from the desktop app. Weft checks that the original pages still match the same PDF before it sends the new page.
+Use the same release on each tablet and reload Weft in each browser. Version 0.3.18 fixes a delay when you add notes to a PDF imported on your computer. If the tablet still has an older page list after several edits, Weft checks it against the original PDF before syncing the new sheets.
 
 **Save and close your notebooks.** Setup restarts the tablet editor. Connect over USB, leave Developer Mode on and skip the factory reset. Keep the existing profile and history.
 
@@ -108,7 +108,7 @@ If you use [paired sync on Paper Pro](/docs/paired-sync#return-to-weft-alone), k
 Run these commands without `--connect` or `--profile`. On reMarkable 1 or 2, add `--experimental-rm2` after `setup`. If you changed the save delay, pass `--store-timeout` again with your value in milliseconds. It defaults to 500.
 
 ```sh
-bunx @bxff/weft@0.1.16 setup --release tablet-v0.3.17 --no-auto-reinstall
+bunx @bxff/weft@0.1.16 setup --release tablet-v0.3.18 --no-auto-reinstall
 bunx @bxff/weft@0.1.16 doctor
 ```
 
@@ -117,7 +117,7 @@ Keep the tablet online until the offline history check finishes. If access expir
 On Paper Pro, if you switched off paired sync, resume it with the same release and the original paired profile. Repeat any custom `--store-timeout` here too.
 
 ```sh
-bunx @bxff/weft@0.1.16 setup --paired-profile paired.json --release tablet-v0.3.17 --no-auto-reinstall
+bunx @bxff/weft@0.1.16 setup --paired-profile paired.json --release tablet-v0.3.18 --no-auto-reinstall
 ```
 
 ## Uninstall and reconnect
