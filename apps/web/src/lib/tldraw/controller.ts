@@ -181,6 +181,8 @@ function overlayShapeType({ kind, props }: OverlayShape): TLShape['type'] {
     return 'draw'
 }
 
+// Keep the native source stable when a drag shifts the painted points.
+export type PaintStroke = NativeStroke & { source: Line }
 export type DeviceTextConflict = { text: string; richText: TLRichText; problem?: string; editable?: boolean }
 type TextProjection = { state: symbol; richText: TLRichText }
 type TextCommand = { richText: TLRichText } & ({ base: TextProjection | null } | { from: TLRichText })
@@ -1174,7 +1176,7 @@ export class StudioController {
 
     /** Original native records for an ordered ink layer beneath ordinary shapes. */
     paperProInkScene(withTextPaint = false): {
-        strokes: NativeStroke[]
+        strokes: PaintStroke[]
         foreground?: { rgb: number; zIndex: number }
         textZIndex?: number
     } | undefined {
@@ -1182,7 +1184,7 @@ export class StudioController {
         const keys = new Map([...this.inkShapes].map(([key, id]) => [id, key]))
         const document = this.session.document
         const colors = this.nativeColors(document)
-        const strokes: NativeStroke[] = []
+        const strokes: PaintStroke[] = []
         let aboveInk = false
         let textBelow = false
         let firstInk: TLShapeId | undefined
@@ -1234,7 +1236,7 @@ export class StudioController {
                 }
                 placed = origin.placement.line
             }
-            strokes.push({ line: placed, argb })
+            strokes.push({ line: placed, argb, source: line })
         }
         if (withTextPaint) {
             if (!textBelow) return
