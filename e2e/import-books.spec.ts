@@ -33,7 +33,10 @@ test('a lost .rmdoc reply keeps one editable copy with the original tablet ink a
         [id + '.content', JSON.stringify({ formatVersion: 1, fileType: 'notebook', pages: [second, first] })],
         [id + '.pagedata', 'Blank\nBlank\n'],
         [id + '/' + first + '.rm', empty()],
+        // A USB backup may carry old versions alongside the live page.
+        [id + '/' + second + '.rm.clean', empty()],
         [id + '/' + second + '.rm', ink],
+        [id + '/' + second + '.rm.bak-crosshatch', empty()],
     ])
     let commits = 0
     await page.route(commit, async route => {
@@ -81,6 +84,9 @@ test('bad members and missing files do not block later imports or leave partial 
         input('Duplicate.rmdoc', zip([...members, members[2]!])),
         input('Checksum.rmdoc', zip(members, true)),
         input('Incomplete.rmdoc', zip(members.slice(0, 2))),
+        input('Orphan.rmdoc', zip([...members.slice(0, 2), [id + '/' + first + '.rm.clean', empty()]])),
+        input('Other.rmdoc', zip([...members, [id + '/' + second + '.rm.clean', empty()]])),
+        input('Unrecognized.rmdoc', zip([...members, [id + '/' + first + '.rm.remote', empty()]])),
         input('Unsupported.rmdoc', zip([...members, [id + '.unknown', 'important']])),
         input('Unreadable.rmdoc', zip([...members.slice(0, 2), [members[2]![0], 'incomplete']])),
         input('Long.rmdoc', zip([...members.slice(0, 2), [members[2]![0], nativePage('漢字'.repeat(1800))]])),
@@ -91,6 +97,9 @@ test('bad members and missing files do not block later imports or leave partial 
     await expect(button(page, 'Photo')).toBeEnabled()
     const message = page.getByRole('alert')
     for (const name of ['Duplicate', 'Checksum', 'Incomplete', 'Unsupported', 'Unreadable'])
+        await expect(message).toContainText(name + '.rmdoc')
+    await expect(message).toContainText('“Incomplete.rmdoc” Page 1 is missing')
+    for (const name of ['Orphan', 'Other', 'Unrecognized'])
         await expect(message).toContainText(name + '.rmdoc')
     await expect(message).toContainText('“Long.rmdoc” The tablet can’t safely reopen')
     await expect(message).toContainText('“Long.rm” The tablet can’t safely reopen')
