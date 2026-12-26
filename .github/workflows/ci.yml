@@ -116,6 +116,7 @@ jobs:
         with:
           node-version: "22.22.3"
       - run: bun install --frozen-lockfile
+      - run: bun run bench:ink
       - run: bun run check
         working-directory: apps/web
         env:

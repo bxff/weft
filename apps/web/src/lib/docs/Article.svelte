@@ -1,6 +1,8 @@
 <script lang="ts">
+    import type { Snippet } from 'svelte'
     import type { RenderedDoc } from './render'
-    let { data }: { data: RenderedDoc } = $props()
+    let { data, children }: { data: RenderedDoc; children?: Snippet } = $props()
+    const parts = $derived(data.html.split('<!-- ink-comparison -->'))
 
     let article: HTMLDivElement
     $effect(() => {
@@ -24,5 +26,9 @@
 <h1 class="wf-page-title">{data.title}</h1>
 <div class="wf-article-body" bind:this={article}>
     <!-- eslint-disable-next-line svelte/no-at-html-tags (build-time rendered markdown) -->
-    {@html data.html}
+    {@html parts[0]}
+    {#if parts.length > 1}
+        {@render children?.()}
+        {@html parts[1]}
+    {/if}
 </div>

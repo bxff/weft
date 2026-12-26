@@ -19,6 +19,7 @@ export const docNav: { title: string; pages: DocLink[] }[] = [
         title: 'Developers',
         pages: [
             { title: 'How sync works', url: '/docs/sync' },
+            { title: 'Ink rendering', url: '/docs/ink-parity' },
             { title: 'Relay protocol', url: '/docs/relay' },
             { title: 'HTTP API', url: '/docs/api' },
             { title: 'MCP reference', url: '/docs/mcp-reference' },

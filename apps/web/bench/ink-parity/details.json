@@ -1,0 +1,152 @@
+{
+  "writing": {
+    "weft": 0,
+    "july": 1251,
+    "librm_lines": 2870,
+    "rmc": 2462
+  },
+  "Ballpoint": {
+    "weft": 0,
+    "july": 4685,
+    "librm_lines": 5389,
+    "rmc": 3214
+  },
+  "Fineliner": {
+    "weft": 0,
+    "july": 1104,
+    "librm_lines": 3302,
+    "rmc": 1671
+  },
+  "Marker": {
+    "weft": 0,
+    "july": 941,
+    "librm_lines": 3776,
+    "rmc": 2030
+  },
+  "Mechanical pencil": {
+    "weft": 0,
+    "july": 3971,
+    "librm_lines": 4343,
+    "rmc": 2431
+  },
+  "Paintbrush": {
+    "weft": 0,
+    "july": 11679,
+    "librm_lines": 4799,
+    "rmc": 13095
+  },
+  "Highlighter": {
+    "weft": 0,
+    "july": 23930,
+    "librm_lines": 5690,
+    "rmc": 22605
+  },
+  "Calligraphy": {
+    "weft": 0,
+    "july": 2299,
+    "librm_lines": 6011,
+    "rmc": 8125
+  },
+  "Thin and thick": {
+    "weft": 0,
+    "july": 8483,
+    "librm_lines": 10239,
+    "rmc": 7278
+  },
+  "pencil": {
+    "weft": 0,
+    "july": 2401,
+    "librm_lines": 2308,
+    "rmc": 1397
+  },
+  "home/pencil": {
+    "weft": 0,
+    "july": 2401,
+    "librm_lines": 2308,
+    "rmc": 1397
+  },
+  "brush": {
+    "weft": 0,
+    "july": 1246,
+    "librm_lines": 1718,
+    "rmc": 2720
+  },
+  "home/brush": {
+    "weft": 0,
+    "july": 1246,
+    "librm_lines": 1718,
+    "rmc": 2720
+  },
+  "overlap": {
+    "weft": 0,
+    "july": 11269,
+    "librm_lines": 8627,
+    "rmc": 11272
+  },
+  "shader": {
+    "weft": 0,
+    "july": 7527,
+    "librm_lines": 8306,
+    "rmc": 6936
+  },
+  "marker": {
+    "weft": 0,
+    "july": 1630,
+    "librm_lines": 1816,
+    "rmc": 1874
+  },
+  "ballpoint": {
+    "weft": 0,
+    "july": 4736,
+    "librm_lines": 4331,
+    "rmc": 4477
+  },
+  "mechanical": {
+    "weft": 0,
+    "july": 6102,
+    "librm_lines": 6887,
+    "rmc": 6992
+  },
+  "calligraphy": {
+    "weft": 0,
+    "july": 6015,
+    "librm_lines": 7057,
+    "rmc": 8299
+  },
+  "fineliner": {
+    "weft": 0,
+    "july": 422,
+    "librm_lines": 964,
+    "rmc": 1475
+  },
+  "taps": {
+    "weft": 0,
+    "july": 650,
+    "librm_lines": 535,
+    "rmc": 414
+  },
+  "stack": {
+    "weft": 0,
+    "july": 5220,
+    "librm_lines": 5596,
+    "rmc": 6740
+  },
+  "alpha": {
+    "weft": 0,
+    "july": 1158,
+    "librm_lines": 1702,
+    "rmc": 1393
+  },
+  "palette": {
+    "weft": 0,
+    "july": 16733,
+    "librm_lines": 21262,
+    "rmc": 20607
+  },
+  "home/palette": {
+    "weft": 0,
+    "july": 3328,
+    "librm_lines": 3532,
+    "rmc": 4888
+  }
+}
