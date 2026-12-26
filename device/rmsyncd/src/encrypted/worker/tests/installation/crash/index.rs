@@ -70,6 +70,8 @@ fn later_pen(installed: &[u8]) -> Vec<u8> {
 }
 
 const HELD: &str = "00000000-1111-2222-3333-444444444447";
+const SHAPES: &[u8] = br#"{"shapes":[{"shapeId":"shape:group","kind":"group","props":{},"state":"live",
+    "x":1,"y":2,"rotation":0,"renderRevision":"prior","version":{"ts":1,"actor":"web"},"rendered":[]}]}"#;
 const FUTURE: &[u8] = b"reMarkable .lines file, version=9    ";
 const RENAME: &[u8] = br#"{"type":"DocumentType","parent":"","visibleName":"New name","lastModified":"1700000002000"}"#;
 
@@ -81,6 +83,7 @@ struct Interrupted {
     tree: PathBuf,
     key: String,
     installed: Vec<u8>,
+    basis: Vec<u8>,
     sibling: Vec<u8>,
     original: Vec<u8>,
     held: Vec<u8>,
@@ -91,6 +94,8 @@ struct Interrupted {
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
     Single,
+    Reloaded,
+    SignedBasis,
     Group,
     MissingBasis,
 }
@@ -115,7 +120,12 @@ impl Interrupted {
         let sibling_key = format!("{OTHER}/ink");
         let indexed = recordings()[0];
         let split = loaded(indexed, &[first, second]);
-        let compact = loaded(indexed, &[first + second]);
+        let mut compact = loaded(indexed, &[first + second]);
+        if case == Case::Reloaded {
+            // The editor opened the page once more before recording the
+            // compact erase. The signed split page has the first load.
+            increment_load(&mut compact);
+        }
         let content = format!(r#"{{"fileType":"notebook","pages":["{PAGE}","{OTHER}","{HELD}"]}}"#);
         let mut log = open(&root)?;
         let initial = if case == Case::MissingBasis {
@@ -123,14 +133,29 @@ impl Interrupted {
         } else {
             loaded(indexed, &[first])
         };
+        let mut prior = serde_json::from_str::<serde_json::Value>(&content)?;
+        let mut overlay = br#"{"shapes":[]}"#.to_vec();
+        if case == Case::SignedBasis {
+            // xochitl refreshed the stored size after Weft patched the
+            // digest. View state can advance without changing the sheets.
+            prior["sizeInBytes"] = "9652".into();
+            overlay = SHAPES.to_vec();
+        }
         log.capture(
             LIVE,
             [
                 Ok(("document".into(), DOC.as_bytes().to_vec())),
-                Ok(("content".into(), content.as_bytes().to_vec())),
+                Ok((
+                    "content".into(),
+                    if case == Case::SignedBasis {
+                        serde_json::to_vec(&prior)?
+                    } else {
+                        content.as_bytes().to_vec()
+                    },
+                )),
                 Ok(("metadata".into(), TITLE.to_vec())),
                 Ok((key.clone(), initial)),
-                Ok((format!("{PAGE}/overlay"), br#"{"shapes":[]}"#.to_vec())),
+                Ok((format!("{PAGE}/overlay"), overlay)),
                 Ok((sibling_key.clone(), indexed.to_vec())),
                 Ok((format!("{HELD}/ink"), ink::empty_page(HELD).unwrap())),
             ],
@@ -142,7 +167,20 @@ impl Interrupted {
         log.confirm(&log.inventory())?;
         let basis = log.read("", &key)?.unwrap();
         log.attach(WRITER, Provenance::Editor, Some(&log.head(LIVE).unwrap()))?;
-        log.capture(WRITER, [Ok((key.clone(), compact.clone()))], || Ok(()))?;
+        let mut observed = vec![Ok((key.clone(), compact.clone()))];
+        if case == Case::SignedBasis {
+            observed.push(Ok(("content".into(), content.as_bytes().to_vec())));
+        }
+        log.capture(WRITER, observed, || Ok(()))?;
+        if case == Case::SignedBasis {
+            // A later delivery advances beyond the signed basis while
+            // the editor has an independently coalesced file.
+            log.capture(
+                LIVE,
+                [Ok((key.clone(), loaded(indexed, &[first, second, 1])))],
+                || Ok(()),
+            )?;
+        }
         if case == Case::Group {
             log.capture(
                 LIVE,
@@ -161,7 +199,10 @@ impl Interrupted {
         let held = log.read(&delivery.parent, &format!("{HELD}/ink"))?.unwrap();
         let sibling = log.read(&delivery.source, &sibling_key)?.unwrap();
         assert_eq!(sibling != original, case == Case::Group);
-        assert_eq!(basis != installed, case == Case::MissingBasis);
+        assert_eq!(
+            basis != installed,
+            matches!(case, Case::MissingBasis | Case::SignedBasis)
+        );
         assert_ne!(installed, compact);
         assert!(log.verify_entry(&delivery.parent, &key, &compact)?);
         let saves = log.ids().cloned().collect::<Vec<_>>();
@@ -169,8 +210,8 @@ impl Interrupted {
             saves.len(),
             match case {
                 Case::MissingBasis => 2,
-                Case::Single => 3,
-                Case::Group => 4,
+                Case::Single | Case::Reloaded => 3,
+                Case::Group | Case::SignedBasis => 4,
             }
         );
         fs::write(&path, &compact)?;
@@ -186,6 +227,7 @@ impl Interrupted {
             tree,
             key,
             installed,
+            basis,
             sibling,
             original,
             held,
@@ -201,7 +243,7 @@ impl Interrupted {
         assert!(fs::read(&fixture.path)? == fixture.installed);
         assert_eq!(
             fixture.recognized(&open(&fixture.root)?),
-            case != Case::MissingBasis
+            !matches!(case, Case::MissingBasis | Case::SignedBasis)
         );
         Ok(fixture)
     }
@@ -251,6 +293,121 @@ impl Interrupted {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_recovery_rechecks_the_entire_install_before_rename_and_reload() -> io::Result<()> {
+    let mut probe = ReloadProbe::start().await;
+    let f = Interrupted::start(Case::Group).await?;
+    for path in [
+        f.other.clone(),
+        f.root.join("native").join(format!("{DOC}.content")),
+        f.root.join("native").join(format!("{DOC}.metadata")),
+    ] {
+        for when in ["older-index-proof", "before-reload"] {
+            let original = fs::read(&path)?;
+            let mut saved = original.clone();
+            saved.push(b' ');
+            let replacement = saved.clone();
+            let changed = path.clone();
+            let hook = move |at: &str| {
+                if when == at {
+                    fs::write(&changed, &replacement).unwrap();
+                }
+            };
+            fs::write(&f.tree, f.old())?;
+            delivery::EDIT_DURING_INSTALL
+                .scope(Box::new(hook), f.blocked(&mut probe))
+                .await?;
+            assert!(fs::read(&path)? == saved);
+            if when == "older-index-proof" {
+                assert_eq!(fs::read(&f.tree)?, f.old());
+            }
+            fs::write(&path, original)?;
+            f.pending()?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_recovery_waits_for_changed_evidence_after_a_bad_digest() -> io::Result<()> {
+    let f = Interrupted::start(Case::SignedBasis).await?;
+    let mut worker = Worker::default();
+    let error = advance_with(&f.root, None, &mut worker).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    let hold = worker.failure.as_ref().unwrap();
+    assert!(hold.index.is_some());
+    assert!(hold.retry_at > tokio::time::Instant::now() + Duration::from_secs(60));
+    assert!(hold.unchanged(&hold.input));
+    let mut probe = ReloadProbe::start().await;
+    let mut changed = f.old();
+    changed.push(0);
+    fs::write(&f.tree, changed)?;
+    assert!(!hold.unchanged(&hold.input));
+    fs::write(
+        &f.tree,
+        f.index(
+            &Sha256::digest(&f.basis),
+            recordings()[0].len(),
+            &f.original,
+        ),
+    )?;
+    advance_with(&f.root, probe.as_ref().map(ReloadProbe::bus), &mut worker).await?;
+    assert!(worker.failure.is_none());
+    if let Some(wire) = probe.as_mut() {
+        wire.expect(DOC, &[&format!("{DOC}/{PAGE}.rm")]).await;
+    }
+    let log = open(&f.root)?;
+    assert!(log.delivery(WRITER, true)?.is_none());
+    assert!(log.ids().eq(&f.saves));
+    Ok(())
+}
+
+fn increment_load(bytes: &mut [u8]) {
+    let mut rest = bytes.strip_prefix(codec::HEADER).unwrap();
+    while !rest.is_empty() {
+        let start = bytes.len() - rest.len();
+        if codec::read_frame(&mut rest).unwrap().header[3] == 10 {
+            bytes[start + 9] += 1;
+            return;
+        }
+    }
+    panic!("missing page counter")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_recovery_after_an_extra_editor_open() -> io::Result<()> {
+    let f = Interrupted::start(Case::Reloaded).await?;
+    let stamp = file_stamp(&f.path)?;
+    let mut probe = ReloadProbe::start().await;
+    finish(&f, &mut probe, stamp).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_recovery_from_the_confirmed_page_behind_a_local_save() -> io::Result<()> {
+    // A compact tablet spelling differs from the last installed signed
+    // rendering. Only its digest was patched then. The size can be older.
+    let f = Interrupted::start(Case::SignedBasis).await?;
+    let stamp = file_stamp(&f.path)?;
+    let mut probe = ReloadProbe::start().await;
+    let digest = Sha256::digest(&f.basis);
+    let len = recordings()[0].len();
+    assert_ne!(f.basis.len(), len);
+    let log = open(&f.root)?;
+    assert!(log.matches_earlier_index(&f.delivery, DOC, &f.key, &digest, len as u64));
+    assert!(!log.matches_earlier_index(&f.delivery, OTHER, &f.key, &digest, len as u64));
+    assert!(!log.matches_earlier_index(
+        &f.delivery,
+        DOC,
+        &f.key,
+        &Sha256::digest(&f.sibling),
+        len as u64
+    ));
+    drop(log);
+    f.blocked(&mut probe).await?;
+    fs::write(&f.tree, f.index(&digest, len, &f.original))?;
+    finish(&f, &mut probe, stamp).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifies_the_entire_indexed_prefix_after_an_interrupted_install() -> io::Result<()> {
     let f = Interrupted::start(Case::Single).await?;
     let stamp = file_stamp(&f.path)?;
@@ -270,14 +427,7 @@ async fn verifies_the_entire_indexed_prefix_after_an_interrupted_install() -> io
     }
     let mut altered = indexed.to_vec();
     // Preserve all pen IDs and points but change the local page counter.
-    let mut rest = indexed.strip_prefix(codec::HEADER).unwrap();
-    while !rest.is_empty() {
-        let start = indexed.len() - rest.len();
-        if codec::read_frame(&mut rest).unwrap().header[3] == 10 {
-            altered[start + 9] += 1;
-            break;
-        }
-    }
+    increment_load(&mut altered);
     let old = f.old();
     let mut flagged = old.clone();
     let status = entry(OTHER, &Sha256::digest(&f.original), f.original.len()).len()
@@ -322,11 +472,20 @@ pub(in super::super) async fn exercise(
 ) -> io::Result<()> {
     let first = 1 + (seed % 19) as u8;
     let second = 1 + (seed % 23) as u8;
-    let f = Interrupted::with_erases(Case::Single, first, second).await?;
+    let case = match seed % 3 {
+        0 => Case::Single,
+        1 => Case::Reloaded,
+        _ => Case::SignedBasis,
+    };
+    let f = Interrupted::with_erases(case, first, second).await?;
     let stamp = file_stamp(&f.path)?;
-    let mut hash = Sha256::digest(recordings()[0]);
+    let signed = case == Case::SignedBasis;
+    let mut hash = Sha256::digest(if signed { &f.basis } else { recordings()[0] });
     let mut size = recordings()[0].len();
-    if seed & 1 == 0 {
+    let valid = f.index(&hash, size, &f.original);
+    // A prior Weft install patches the digest alone. A stale size is
+    // possible only on the direct signed-basis path of these fixtures.
+    if signed || seed & 1 == 0 {
         hash[((seed >> 1) % 32) as usize] ^= 1 << ((seed >> 6) % 8);
     } else {
         size += usize::from(second);
@@ -337,12 +496,12 @@ pub(in super::super) async fn exercise(
     f.pending()?;
     assert_eq!(fs::read(&f.tree)?, wrong);
     assert!(file_stamp(&f.path)? == stamp);
-    fs::write(&f.tree, f.old())?;
+    fs::write(&f.tree, &valid)?;
     if seed & 2 != 0 {
         let original = file_stamp(&f.tree)?;
         interrupt(&f.root, "before-index", &[]).await?;
         f.pending()?;
-        assert_eq!(fs::read(&f.tree)?, f.old());
+        assert_eq!(fs::read(&f.tree)?, valid);
         assert!(file_stamp(&f.tree)? == original);
         assert!(file_stamp(&f.path)? == stamp);
     }

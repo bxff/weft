@@ -20,7 +20,13 @@ use weft_revisions::{
 pub(super) static INSTALL_EXIT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 #[cfg(test)]
+tokio::task_local! {
+    pub(super) static EDIT_DURING_INSTALL: Box<dyn Fn(&str) + Send + Sync>;
+}
+
+#[cfg(test)]
 fn exit_after(point: &str) {
+    let _ = EDIT_DURING_INSTALL.try_with(|f| f(point));
     if INSTALL_EXIT.get().is_some_and(|at| at == point) {
         std::process::exit(86);
     }
@@ -126,6 +132,17 @@ struct Change<'a> {
     prepared: Option<Vec<u8>>,
     // On restart a later tablet save can extend the bytes we installed.
     continued: Option<String>,
+}
+
+fn group_pages(changes: &[Change<'_>]) -> io::Result<Files> {
+    let mut pages = Files::new();
+    for c in changes
+        .iter()
+        .filter(|c| matches!(c.target_file, Target::Ink(_)))
+    {
+        add(&mut pages, c.key.into(), c.path.clone())?;
+    }
+    Ok(pages)
 }
 
 impl Change<'_> {
@@ -520,7 +537,14 @@ impl Notebook {
         for page in affected {
             guards.push(store.page_lock(doc, page).await.lock_owned().await);
         }
-        let (catalogue, complete) = tokio::task::block_in_place(|| {
+        let recoverable = resume
+            && !cancel
+            && original.is_none()
+            && changes.iter().all(|part| {
+                part.continued.is_none()
+                    && matches!(part.target_file, Target::Ink(_) | Target::Metadata(_))
+            });
+        let (catalogue, complete, completed_pages) = tokio::task::block_in_place(|| {
             #[cfg(target_os = "linux")]
             let locks = store.lock_editor_page(doc)?;
             store.check_quiet(doc)?;
@@ -534,6 +558,10 @@ impl Notebook {
             };
             // A verified cancellation pins the editor's exact newer file.
             // Never enter the remote write path if that file changed again.
+            // Pin all the candidate pages before checking their bytes. A
+            // partial install can legitimately have missing files, so only
+            // require these stamps if the whole group was already installed.
+            let pending = recoverable.then(|| group_pages(&changes));
             let complete = resume && changes.iter().all(|c| matches!(c.installed(), Ok(true)));
             if cancel && !complete {
                 return Err(invalid());
@@ -547,7 +575,7 @@ impl Notebook {
                 for c in &changes {
                     sync_directory(c.path.parent().ok_or_else(invalid)?)?;
                 }
-                return Ok::<_, io::Error>((catalogue, ack_only));
+                return Ok::<_, io::Error>((catalogue, ack_only, pending.transpose()?));
             }
             // Two filenames can share an image. Give the link its own bytes
             // before replacing or removing either name, even across a restart.
@@ -738,9 +766,22 @@ impl Notebook {
                 #[cfg(test)]
                 exit_after(c.key);
             }
-            Ok((catalogue, false))
+            Ok((catalogue, false, None))
         })?;
         drop(guards);
+        // A proof can outlive the editor's quiet window. The checked
+        // rename and reload must still refer to the same *whole* install.
+        let verify_group = || {
+            if let Some(pages) = &completed_pages {
+                local.verify_document(doc)?;
+                if group_pages(&changes)? != *pages
+                    || document_files(&store.xochitl_dir, doc)? != catalogue
+                {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+            }
+            Ok(())
+        };
         let mut paths = Vec::new();
         for c in &changes {
             match c.target_file {
@@ -755,27 +796,26 @@ impl Notebook {
                     #[cfg(test)]
                     exit_after("before-index");
                     store
-                        .certify_page_for_refresh(doc, page, &prior, &c.target, |digest, size| {
-                            // This exception certifies only a completed install.
-                            // Never authorize a page write, cancellation or
-                            // acknowledgement of a later pen from index data.
-                            complete
-                                && !cancel
-                                && original.is_none()
-                                && changes.iter().all(|part| {
-                                    part.continued.is_none()
-                                        && matches!(
-                                            part.target_file,
-                                            Target::Ink(_) | Target::Metadata(_)
+                        .certify_page_for_refresh(
+                            doc,
+                            page,
+                            &prior,
+                            &c.target,
+                            |digest, size| {
+                                // This exception certifies only a completed install.
+                                // Never authorize a page write, cancellation or
+                                // acknowledgement of a later pen from index data.
+                                completed_pages.is_some()
+                                    && tokio::task::block_in_place(|| {
+                                        #[cfg(test)]
+                                        exit_after("older-index-proof");
+                                        self.journal.lock().unwrap().matches_earlier_index(
+                                            &delivery, doc, c.key, digest, size,
                                         )
-                                })
-                                && tokio::task::block_in_place(|| {
-                                    self.journal
-                                        .lock()
-                                        .unwrap()
-                                        .matches_earlier_index(&delivery, doc, c.key, digest, size)
-                                })
-                        })
+                                    })
+                            },
+                            verify_group,
+                        )
                         .await?;
                     #[cfg(test)]
                     exit_after("after-index");
@@ -798,6 +838,9 @@ impl Notebook {
                     .into_owned(),
             );
         }
+        #[cfg(test)]
+        exit_after("before-reload");
+        verify_group()?;
         if document_files(&store.xochitl_dir, doc)? != catalogue {
             return Err(invalid());
         }
@@ -806,6 +849,7 @@ impl Notebook {
             // A pen save after the guarded rename must also prevent a
             // reload. Retain the receipt and re-check every file on resume.
             store.check_quiet(doc)?;
+            verify_group()?;
             if !crate::dbus::trigger_reload(bus, doc, &paths).await {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,

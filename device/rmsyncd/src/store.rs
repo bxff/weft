@@ -61,6 +61,37 @@ pub(crate) struct FileStamp {
     changed: (i64, i64),
 }
 
+/// A conflicting index is stable evidence, unlike a transient editor lock.
+/// Keep the original file identity so a replacement ends the retry delay.
+#[derive(Clone)]
+pub(crate) struct IndexMismatch(PathBuf, FileStamp);
+
+impl IndexMismatch {
+    pub(crate) fn unchanged(&self) -> bool {
+        self.0
+            .symlink_metadata()
+            .ok()
+            .filter(|info| info.is_file())
+            .and_then(|info| FileStamp::from_metadata(&info))
+            .as_ref()
+            == Some(&self.1)
+    }
+}
+
+impl std::fmt::Display for IndexMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(".tree does not match this install's predecessor")
+    }
+}
+
+impl std::fmt::Debug for IndexMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for IndexMismatch {}
+
 /// Read a newly opened native file only if it stays at the expected revision.
 pub(crate) fn read_stable(
     file: &std::fs::File,
@@ -333,25 +364,29 @@ impl Store {
         previous: &[String],
         revision: &str,
         earlier: impl FnOnce(&[u8], u64) -> bool,
+        check_group: impl Fn() -> io::Result<()>,
     ) -> io::Result<()> {
         let lock = self.page_lock(doc, page).await;
         let _guard = lock.lock().await;
+        // Never wait on another notebook's proof with Qt's shared
+        // enumeration lock held. A competing writer needs it to finish.
+        let _tree_guard = self.tree_lock.lock().await;
         self.check_local_lock(doc)?;
         #[cfg(target_os = "linux")]
-        let native_locks = self.lock_editor_page(doc)?;
+        let native_locks = std::cell::RefCell::new(self.lock_editor_page(doc)?);
         let (hash, stamp) = self.sync_installed_page(doc, page, revision)?;
         if self.stock_owns_index {
             return Ok(());
         }
-        let _tree_guard = self.tree_lock.lock().await;
         let path = self.page_path(doc, page);
         let verify_page = || {
             self.check_local_lock(doc)?;
             #[cfg(target_os = "linux")]
-            if let Some(locks) = &native_locks {
+            if let Some(locks) = native_locks.borrow().as_ref() {
                 locks.verify()?;
             }
-            verify_installed_page_path(&path, &stamp)
+            verify_installed_page_path(&path, &stamp)?;
+            check_group()
         };
         verify_page()?;
         let previous = previous
@@ -362,7 +397,23 @@ impl Store {
                 Ok(bytes)
             })
             .collect::<io::Result<Vec<_>>>()?;
-        self.patch_tree(doc, page, &previous, &hash, earlier, verify_page)?;
+        let prove = |digest: &[u8], size| {
+            // History replay can take seconds. Let xochitl keep writing.
+            // Reacquire both native locks before verifying the exact tree
+            // and installed page again in the checked rename.
+            #[cfg(target_os = "linux")]
+            if let Some(locks) = native_locks.take() {
+                locks.verify()?;
+                drop(locks);
+            }
+            let matches = earlier(digest, size);
+            #[cfg(target_os = "linux")]
+            if matches {
+                native_locks.replace(self.lock_editor_page(doc)?);
+            }
+            Ok(matches)
+        };
+        self.patch_tree(doc, page, &previous, &hash, prove, verify_page)?;
         verify_page()?;
         Ok(())
     }
@@ -622,7 +673,7 @@ impl Store {
         page: &str,
         predecessors: &[[u8; 32]],
         new_hash: &[u8; 32],
-        earlier: impl FnOnce(&[u8], u64) -> bool,
+        earlier: impl FnOnce(&[u8], u64) -> io::Result<bool>,
         check_installed_page: impl FnOnce() -> io::Result<()>,
     ) -> std::io::Result<()> {
         let tree_path = self.tree_path();
@@ -709,12 +760,15 @@ impl Store {
             ))
         };
         if !predecessors.iter().any(|old| stored == old.as_slice())
-            && !indexed_size().is_some_and(|size| earlier(stored, size))
+            && !indexed_size()
+                .map(|size| earlier(stored, size))
+                .transpose()?
+                .unwrap_or(false)
         {
             crate::timing::index_mismatch();
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                ".tree does not match this install's predecessor",
+                IndexMismatch(tree_path, stamp),
             ));
         }
         let mut next = tree.clone();
@@ -884,10 +938,36 @@ mod tests {
                 &[],
                 &sha256_hex(b"old page"),
                 |_, _| unreachable!(),
+                || Ok(()),
             )
             .await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(std::fs::read(path).unwrap(), b"old page");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn waiting_on_the_index_never_takes_native_locks() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_owned()).with_editor_page_locks();
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+        let doc = id.trim();
+        let page = "21141ef3-d100-4f5c-bbe3-f9b506f90268";
+        let path = store.page_path(doc, page);
+        std::fs::create_dir(path.parent().unwrap())?;
+        std::fs::write(&path, b"ink")?;
+        let guard = store.tree_lock.lock().await;
+        let hash = sha256_hex(b"ink");
+        let certify =
+            store.certify_page_for_refresh(doc, page, &[], &hash, |_, _| unreachable!(), || Ok(()));
+        tokio::pin!(certify);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(certify.as_mut(), &mut context).is_pending());
+        assert!(!Path::new(&format!("/tmp/{doc}.lock")).exists());
+        // A different notebook can finish its proof while we wait.
+        drop(store.lock_editor_page(doc)?);
+        drop(guard);
+        certify.await
     }
 
     #[tokio::test]
@@ -902,18 +982,32 @@ mod tests {
         std::fs::write(store.tree_path(), tree(b"old")).unwrap();
         let unrelated = [sha256_hex(b"wrong")];
         let err = store
-            .certify_page_for_refresh("doc", "page", &unrelated, &ink, |_, _| unreachable!())
+            .certify_page_for_refresh(
+                "doc",
+                "page",
+                &unrelated,
+                &ink,
+                |_, _| unreachable!(),
+                || Ok(()),
+            )
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(std::fs::read(store.tree_path()).unwrap(), tree(b"old"));
         let prior = [sha256_hex(b"v3 rendering"), old];
         store
-            .certify_page_for_refresh("doc", "page", &prior, &ink, |_, _| unreachable!())
+            .certify_page_for_refresh(
+                "doc",
+                "page",
+                &prior,
+                &ink,
+                |_, _| unreachable!(),
+                || Ok(()),
+            )
             .await
             .unwrap();
         store
-            .certify_page_for_refresh("doc", "page", &[], &ink, |_, _| unreachable!())
+            .certify_page_for_refresh("doc", "page", &[], &ink, |_, _| unreachable!(), || Ok(()))
             .await
             .unwrap();
         assert_eq!(std::fs::read(store.tree_path()).unwrap(), tree(b"ink"));
@@ -946,12 +1040,19 @@ mod tests {
             std::fs::write(&tree, &indexed)?;
             std::fs::write(&replacement, bytes)?;
             let err = store
-                .certify_page_for_refresh("doc", "page", &[], &sha256_hex(b"ink"), |hash, size| {
-                    assert_eq!(hash, old.as_slice());
-                    assert_eq!(size, 3);
-                    std::fs::rename(&replacement, target).unwrap();
-                    true
-                })
+                .certify_page_for_refresh(
+                    "doc",
+                    "page",
+                    &[],
+                    &sha256_hex(b"ink"),
+                    |hash, size| {
+                        assert_eq!(hash, old.as_slice());
+                        assert_eq!(size, 3);
+                        std::fs::rename(&replacement, target).unwrap();
+                        true
+                    },
+                    || Ok(()),
+                )
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
@@ -968,10 +1069,17 @@ mod tests {
         std::fs::write(&replacement, &indexed)?;
         std::os::unix::fs::symlink(&replacement, &link)?;
         let err = store
-            .certify_page_for_refresh("doc", "page", &[], &sha256_hex(b"ink"), |_, _| {
-                std::fs::rename(link, &tree).unwrap();
-                true
-            })
+            .certify_page_for_refresh(
+                "doc",
+                "page",
+                &[],
+                &sha256_hex(b"ink"),
+                |_, _| {
+                    std::fs::rename(link, &tree).unwrap();
+                    true
+                },
+                || Ok(()),
+            )
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);

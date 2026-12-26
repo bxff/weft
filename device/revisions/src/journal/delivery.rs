@@ -347,18 +347,18 @@ impl Journal {
         digest: &[u8],
         size: u64,
     ) -> bool {
-        self.indexed_observation(d, document, key)
-            .is_some_and(|(signed, physical)| {
-                signed.earlier_index(&physical, digest, size).is_some()
-            })
+        self.verify_earlier_index(d, document, key, digest, size)
+            .is_some()
     }
 
-    fn indexed_observation(
+    fn verify_earlier_index(
         &self,
         d: &Delivery,
         document: &str,
         key: &str,
-    ) -> Option<(ink::NativeCheckpoint, Vec<u8>)> {
+        digest: &[u8],
+        size: u64,
+    ) -> Option<()> {
         self.verify_continuation(d, key).ok()?;
         let copy = self.state.copies.get(&d.writer)?;
         let latest = copy.latest.as_deref()?;
@@ -378,40 +378,76 @@ impl Journal {
             || !matches!(copy.view.files.get(key), Some(Value::Exact(_)))
             || d.parent != observation(&d.writer, latest)
             || self.log.kind(latest) != Some("tablet")
-            || !self.log.changed(latest).ok()?.iter().any(|k| k == key)
             || !self.included(latest, &d.selection.have)
             || !self.included(&prior.tag, &self.log.selection(latest).ok()?)
             || self.log.selection(&prior.tag).ok()? != prior.have
-            || !self.log.same_lifetime(key, &[])
+            || !self.log.same_lifetime(key, &prior.have)
             // A separate held page retains its exact local view. Any
             // uncertainty on this page or the document still blocks it.
             || self.pending_keys().iter().any(|k| !unrelated(k))
             || d.held.iter().any(|k| !unrelated(k)
                 && self.log.local_markers().get(k.as_str()) != Some(&true))
-            || self.file_saves_since(&d.source, "new", key).iter().any(|id| self.log.kind(id) == Some("restore"))
         {
             return None;
         }
-        let overlay = format!("{page}/overlay");
         let content = self.read(&d.source, "content").ok()??;
-        if catalogue::document_kind(&serde_json::from_slice(&content).ok()?)? != "notebook" {
+        let catalogue = serde_json::from_slice(&content).ok()?;
+        if catalogue::document_kind(&catalogue)? != "notebook"
+            || !catalogue::document_order(&catalogue)?
+                .iter()
+                .any(|id| id == page)
+        {
             return None;
         }
-        let signed = self.log.archived_ink(&d.source, key).ok()?;
-        for pin in [&d.parent[..], latest, &d.source] {
-            let shapes = self.read(pin, &overlay).ok()?;
-            let drawing = crate::overlay::Overlay::read(shapes.as_deref())?;
-            if !drawing.shapes.is_empty()
-                || !drawing.tombstones.is_empty()
-                || self.read(pin, "document").ok()?? != document.as_bytes()
-                || self.read(pin, "content").ok()?? != content
-                || pin != d.source && self.log.archived_ink(self.selected(pin), key).ok()? != signed
+        for pin in [&d.parent[..], latest, &d.source, &prior.tag] {
+            if self.read(pin, "document").ok()?? != document.as_bytes() {
+                return None;
+            }
+            let pinned = self.read(pin, "content").ok()??;
+            // The editor can record a new size or scroll position after
+            // installing the basis. Require the same structural registers
+            // on that earlier catalogue and exact current catalogues.
+            if pinned != content
+                && (pin != prior.tag
+                    || pin == latest
+                    || pin == d.parent
+                    || !catalogue::same_catalogue(&pinned, &content))
             {
                 return None;
             }
         }
+        // The physical tablet save may differ from the confirmed rendering it
+        // was based on. The index can still identify that exact rendering.
+        // Existing installs update only the digest, leaving the editor's old
+        // size and load time intact. Never search arbitrary older versions.
+        let base = self.log.archived_ink(&prior.tag, key).ok()?;
+        if Sha256::digest(base.page()).as_slice() == digest {
+            return Some(());
+        }
+        // Reconstructing a pre-orientation file needs a stronger proof.
+        if !self.log.changed(latest).ok()?.iter().any(|k| k == key)
+            || !self.log.same_lifetime(key, &[])
+            || self
+                .file_saves_since(&d.source, "new", key)
+                .iter()
+                .any(|id| self.log.kind(id) == Some("restore"))
+        {
+            return None;
+        }
+        let signed = self.log.archived_ink(&d.source, key).ok()?;
+        if signed != base || self.log.archived_ink(latest, key).ok()? != signed {
+            return None;
+        }
+        let overlay = format!("{page}/overlay");
+        for pin in [&d.parent[..], latest, &d.source] {
+            let shapes = self.read(pin, &overlay).ok()?;
+            let drawing = crate::overlay::Overlay::read(shapes.as_deref())?;
+            if !drawing.shapes.is_empty() || !drawing.tombstones.is_empty() {
+                return None;
+            }
+        }
         let physical = self.read(&d.parent, key).ok()??;
-        Some((signed, physical))
+        signed.earlier_index(&physical, digest, size)
     }
 
     /// A pen save can race a partially installed page. Determine which

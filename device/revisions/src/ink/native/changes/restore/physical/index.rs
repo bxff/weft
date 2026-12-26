@@ -6,9 +6,36 @@ use crate::ink::native::Writer;
 
 impl NativeCheckpoint {
     pub(crate) fn earlier_index(&self, physical: &[u8], digest: &[u8], size: u64) -> Option<()> {
+        // The editor may have opened the compact physical copy once more
+        // than the signed split page. Normalize only this counter, on a
+        // scratch copy. Both the exact indexed hash and the complete signed
+        // checkpoint must still agree. Never write the scratch page back.
         let mut names = authors(physical)?;
         let current = authors(self.page())?;
         require(current.len() == names.len() && self.conversions.is_empty())?;
+        let mut adjusted;
+        let counter = |bytes: &[u8]| {
+            let mut offset = HEADER.len();
+            let mut found = None;
+            for frame in scene::rows(bytes) {
+                if frame.get(7) == Some(&10) {
+                    require(frame.get(8) == Some(&0x14) && found.is_none())?;
+                    let loads = u32::from_le_bytes(frame.get(9..13)?.try_into().ok()?);
+                    found = Some((offset + 9, loads));
+                }
+                offset += frame.len();
+            }
+            found
+        };
+        let (offset, loads) = counter(physical)?;
+        let (_, signed_loads) = counter(self.page())?;
+        let physical = if signed_loads.checked_add(1) == Some(loads) {
+            adjusted = physical.to_vec();
+            adjusted[offset..offset + 4].copy_from_slice(&signed_loads.to_le_bytes());
+            &adjusted
+        } else {
+            physical
+        };
         let old = Page::read(physical, &Slots::new(&names, &names)?)?;
         let signed = Page::read(self.page(), &Slots::new(&current, &names)?)?;
         names.insert(0, SYSTEM);
