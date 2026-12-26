@@ -163,7 +163,7 @@
         // A hidden sibling can deliver the last edit of a tab that closed.
         if (field === 'content' || field === 'lastModified' || field === 'lastOpened') schedule(650, true)
         if (document.hidden) return
-        if (field === 'directory') schedule(0)
+        if (field === 'directory') requestCheck(0)
         // Another tab may have delivered our last edit. A receipt can
         // prompt a check, but only exchange() can confirm this canvas.
         if (field === 'size' && canvas && !canvas.preview && !access.localOnly && (background || awaitingReceipt())) {
@@ -289,10 +289,19 @@
     let canvas = $state.raw<NotebookPage>()
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let header = $state.raw<ReturnType<typeof NotebookHeader>>()
+    const watchedBook = $derived(!excluded && !active?.availability && canvas && !canvas.preview && session?.book)
     let status = $state('')
     let pendingShapes = $state(false)
+    // A local page is immediately editable. Only a successful exchange
+    // that reached this canvas can vouch for what the reader sees.
+    let verification = $state<'checking' | 'retry'>()
     const message = $derived(pendingShapes && (status === 'saved' || status === 'synced') ? 'Saving…'
-        : status === 'saved' ? 'Saved in this browser.' : status === 'synced' ? 'Synced with Weft.' : status)
+        : status === 'saved' ? 'Saved in this browser.'
+        : status && status !== 'synced' ? status
+        : watchedBook && !connected ? 'Editing offline.'
+        : watchedBook && verification === 'retry' ? 'Couldn’t check for updates. Weft will retry.'
+        : watchedBook && verification ? 'Checking for updates…'
+        : status === 'synced' ? 'Synced with Weft.' : status)
     let notice = $state<'saving' | { error: string }>()
     let pendingText = $state(false)
     let hiddenShapes = $state.raw<unknown[]>([])
@@ -308,15 +317,18 @@
     // Tabs without a shared listener can consume every HTTP/1 connection
     // with idle watches. Keep a connection for edits by polling instead.
     const listen = $derived(!!navigator.locks?.request && visiblePage && connected && !settings && !managing && !access.localOnly)
-    const watchedBook = $derived(!excluded && !active?.availability && canvas && !canvas.preview && session?.book)
     const watchedBranch = $derived(branch?.id)
 
     // One possible refresh per burst, not one per connection. Hints received
     // during a poll must still get a turn after its older reads finish.
-    function hint() {
-        if (pendingHint || !access.current() || document.hidden) return
+    function requestCheck(delay: number) {
+        if (!access.current() || document.hidden || access.localOnly) return
+        if (watchedBook) verification = 'checking'
         pendingHint = true
-        schedule(180)
+        schedule(delay)
+    }
+    function hint() {
+        if (!pendingHint) requestCheck(180)
     }
 
     $effect(() => {
@@ -372,8 +384,10 @@
         library?.close()
     })
 
-    async function poll(signal: AbortSignal) {
-        let update = false
+    async function poll(stop: AbortSignal) {
+        const deadline = AbortSignal.timeout(20_000)
+        const signal = AbortSignal.any([stop, deadline])
+        let update = false, checked = false
         // Firefox can recover connectivity after an offline reload without
         // dispatching an online event to the new document.
         connected = navigator.onLine
@@ -390,16 +404,22 @@
                 const parent = displayed
                 try {
                     await exchange(signal)
-                    if (current()) deferred = !!session?.book.editorUpdate()
+                    if (current()) {
+                        checked = true
+                        deferred = !!session?.book.editorUpdate()
+                    }
                 } catch (cause) {
                     if (!current() || access.localOnly || !canvas || displayed !== parent) return
                     deferred = true
+                    verification = 'retry'
+                    const idle = editor?.idleNotebook()
+                    if (!idle) waitingForIdle = canvas
                     const code = (cause as { status?: number })?.status
                     if (code === 426) update = true
                     else if (code === 409 || code === 423) {
                         if (status === 'synced') status = ''
                         if (await open?.refresh(signal) && current()) list()
-                    } else if (editor?.idleNotebook()) status = code === 507
+                    } else if (idle) status = code === 507
                         ? 'Waiting for storage space. Weft will retry.' : 'Sync paused. Weft will retry.'
                 }
             }
@@ -416,6 +436,16 @@
             if (current()) {
                 paused = true
                 needsUpdate = update || (cause as { status?: number })?.status === 426
+            }
+        } finally {
+            // A timed-out pass consumed its hint. A quiet live feed may
+            // never send another one. Navigation aborts need no retry.
+            if (!stop.aborted && access.current() && !access.localOnly && open === library) {
+                if (deadline.aborted) paused = true
+                if (paused && !checked && watchedBook && !needsUpdate) {
+                    if (verification !== 'retry') schedule(1000)
+                    verification = 'retry'
+                }
             }
         }
     }
@@ -455,7 +485,7 @@
             pendingHint = false
             outgoing = false
             const stop = new AbortController()
-            const task = poll(AbortSignal.any([stop.signal, AbortSignal.timeout(20_000)])).finally(() => {
+            const task = poll(stop.signal).finally(() => {
                 if (background?.stop !== stop) return
                 background = undefined
                 // A busy editor may have deferred the handoff. Allow one
@@ -478,8 +508,7 @@
         captions++
         searchRevision++
         viewed()
-        pendingHint = true
-        schedule(0)
+        requestCheck(0)
     }
 
     function syncStatus(held: string[]) {
@@ -524,8 +553,9 @@
         const held = await book.exchangeEditor(undefined, signal)
         if (!current()) return
         const target = book.editorUpdate()
+        if (target) verification = 'checking'
         if (!editor?.idleNotebook()) {
-            if (target || status === 'saved') waitingForIdle = view
+            if (verification || status === 'saved') waitingForIdle = view
             return
         }
         waitingForIdle = undefined
@@ -587,10 +617,13 @@
                 address()
             }
         }
+        if (signal.aborted || !access.current() || book !== session?.book) return
+        const caughtUp = !book.editorUpdate()
+        if (!pendingHint && caughtUp) verification = undefined
         status = book.main.disagreement
             ? 'These saves produced different pages on two devices. Weft kept both sets of edits and will check again.'
             : held.length ? syncStatus(held) : sharingIssue ?? syncStatus(held)
-        if (!visited && !held.length && !book.editorUpdate()) viewed()
+        if (!visited && !held.length && caughtUp) viewed()
     }
 
     // Reading the encrypted page can succeed even if the editor fails to load.
@@ -715,6 +748,7 @@
         inspecting = branchDialog = false
         branches = branch = undefined
         receiptView = waitingForIdle = undefined
+        verification = undefined
         session = canvas = preview = retained = undefined
         tools = {}
         recovered = []
@@ -820,7 +854,10 @@
             current: () => access.current() && !attempt?.signal.aborted && session?.book === book && !originalUnavailable(history),
             ready: () => {
                 if (canvas !== view || !view.current()) return
-                if (!view.preview) readyPage = view
+                if (!view.preview) {
+                    readyPage = view
+                    resumeHandoff()
+                }
                 attempt?.ready()
                 void labels?.prior().then(copies => {
                     if (canvas === view && access.current()) recovered = copies
@@ -884,6 +921,7 @@
         notice = undefined
         pendingText = typing = pendingShapes = false
         waitingForIdle = undefined
+        verification = view.preview ? undefined : 'checking'
         canvas = view
         if (!retained) {
             recovered = []
@@ -1014,6 +1052,7 @@
                 editor?.resumeInput()
             }
             if (library && !canvas) schedule(0)
+            else if (initial && watchedBook) requestCheck(0)
             address(!options.replace)
         }
     }
@@ -1391,8 +1430,18 @@
     function sync() {
         return run(async () => {
             const signal = AbortSignal.timeout(12_000)
-            if (canvas) await exchange(signal)
-            else {
+            if (canvas) {
+                // Manual sync cancels the background pass. Check the
+                // directory again before uploading anything on its behalf.
+                const open = library
+                verification = 'checking'
+                if (open) {
+                    const changed = await open.refresh(signal)
+                    if (signal.aborted || !access.current() || library !== open) return
+                    if (changed) list()
+                }
+                if (watchedBook) await exchange(signal)
+            } else {
                 const held = await session!.book.syncEditor(undefined, signal)
                 if (access.current()) status = syncStatus(held)
             }
@@ -1462,7 +1511,7 @@
             preview?.original?.book.close()
             displayed = retained.revision
             preview = retained = undefined
-            schedule(0)
+            requestCheck(0)
         }, 'Couldn’t reopen this page.', { exit: true, resume: true })
     }
 
