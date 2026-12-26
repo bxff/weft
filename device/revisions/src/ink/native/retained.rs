@@ -123,7 +123,6 @@ pub(crate) fn retired_erasures(raw: &[u8]) -> bool {
 /// are immutable. Log admission independently verifies the full conversion.
 /// The 3.29 reader discards the out-of-range erasures recognized above.
 /// Preserve every other frame, including the valid erasure before them.
-#[cfg(any(test, target_arch = "wasm32"))]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn import_retired_erases(raw: &[u8]) -> Option<Vec<u8>> {
     Some(without_retired(raw)?.0)

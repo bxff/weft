@@ -3126,7 +3126,7 @@ export class Notebook {
     private pageMatches(a:string,b:string,page:string){
         const s=this.active
         return s.log.already_restored(a,b,page) ||
-            ['ink','overlay'].every(k=>s.fingerprint(a,page+'/'+k)===s.fingerprint(b,page+'/'+k))
+            s.fingerprint(a,page+'/overlay')===s.fingerprint(b,page+'/overlay') && s.log.matching_ink(a,b,page)
     }
 
     async editorHistory(page:string,held:readonly string[]=[],frozen?:string,mode:Access = 'online'){

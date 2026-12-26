@@ -13,8 +13,8 @@ pub(super) mod images;
 mod observation;
 mod retained;
 pub(crate) use retained::{
-    continued_return, follow_retired, retained_join, retained_page, retained_replay, retired_edit,
-    retired_erasures,
+    continued_return, follow_retired, import_retired_erases, retained_join, retained_page,
+    retained_replay, retired_edit, retired_erasures,
 };
 mod scene;
 #[cfg(unix)]

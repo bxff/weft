@@ -681,11 +681,23 @@ fn exact_editor_and_stock_retries_after_a_retained_join() -> std::io::Result<()>
     Ok(())
 }
 
+mod restore;
+
+const OVERLAY: &str = "11111111-1111-4111-8111-111111111111/overlay";
+
+fn label(author: u8, clock: u64, layer: u64) -> Vec<u8> {
+    serde_json::json!({"shapes":[{"shapeId":"shape:label","kind":"text","props":{"text":"I"},
+            "x":0,"y":1,"rotation":0,"coordinateSpace":"page","state":"live",
+            "layer":{"authorUuid":null,"clock":layer},
+            "rendered":[{"partKey":"glyph:0","contentHash":"h0","items":[
+                {"authorUuid":uuid_string([author;16]),"clock":clock}
+            ]}],"version":{"actor":"web","ts":2},"renderRevision":"r2","browserIndex":"a1"}]})
+    .to_string()
+    .into_bytes()
+}
+
 #[test]
 fn original_retired_chain_only_proves_attached_live_overlay_pens() {
-    use serde_json::json;
-    const OVERLAY: &str = "11111111-1111-4111-8111-111111111111/overlay";
-
     let raw = erases(48);
     let next = pen(&raw, 4, 1);
     // This page is still unavailable to general identity proofs.
@@ -704,18 +716,12 @@ fn original_retired_chain_only_proves_attached_live_overlay_pens() {
     unknown.extend([0, 0, 0, 0, 0, 0, 1, 97]);
     assert!(binding_lines(&unknown, true).is_none());
     let make = |candidate: &[u8], author, clock, layer| {
-        let shape = json!({"shapes":[{"shapeId":"shape:label","kind":"text","props":{"text":"I"},
-            "x":0,"y":1,"rotation":0,"coordinateSpace":"page","state":"live",
-            "layer":{"authorUuid":null,"clock":layer},
-            "rendered":[{"partKey":"glyph:0","contentHash":"h0","items":[
-                {"authorUuid":uuid_string([author;16]),"clock":clock}
-            ]}],"version":{"actor":"web","ts":2},"renderRevision":"r2","browserIndex":"a1"}]});
         let mut changes = Batch::default();
         changes
             .put(INK.into(), Some(raw.clone()), Some(candidate.to_vec()))
             .unwrap();
         changes
-            .put(OVERLAY.into(), None, Some(shape.to_string().into_bytes()))
+            .put(OVERLAY.into(), None, Some(label(author, clock, layer)))
             .unwrap();
         base.prepare(
             WriteContext::new(&[2; 32], 1, (0, 0), 2, 0),
