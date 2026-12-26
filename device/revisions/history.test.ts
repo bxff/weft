@@ -660,7 +660,7 @@ test('only editor maintenance opens historical backup objects, even from a local
                         expect(args[2]).toBe(false)
                         expect(args[5]).toBe(true)
                         await paused.promise
-                        return packet.objects!
+                        return new Map(packet.objects!)
                     }
                     return get(...args)
                 }
