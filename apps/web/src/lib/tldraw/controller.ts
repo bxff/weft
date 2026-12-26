@@ -245,8 +245,6 @@ export interface PageGeometry {
     y: number
     w: number
     h: number
-    /** Paper Pro centered-x convention. */
-    centered: boolean
     templateSize?: [number, number]
 }
 
@@ -657,16 +655,11 @@ export class StudioController {
         return new Set(shapes.map(s => s.shapeId))
     }
 
-    private centered?: boolean
-
     /** Page rect derived from the native paper size and visible content. */
     getPageGeometry(): PageGeometry {
-        let minX = Infinity
         let maxY = -Infinity
         let isPaperProScene = false
-        // text-anchored ink renders at (x + anchorX, y + anchor line Y); extents
-        // must use the rendered positions or the centered latch reads the wrong
-        // minX and the page bottom lands mid-drawing
+        // Use the rendered anchor positions when extending the bottom of the page.
         const anchorOff = this.anchorOffsetByItem()
         for (const block of this.session.document.blocks) {
             if (block.type === 'sceneInfo' && block.paperSize) {
@@ -676,15 +669,12 @@ export class StudioController {
                 const off = anchorOff.get(crdtIdKey(block.itemId))
                 for (const rect of block.glyph.rectangles) {
                     if (!drawableRect(rect)) continue
-                    minX = Math.min(minX, rect.x + (off?.dx ?? 0))
                     maxY = Math.max(maxY, rect.y + rect.h + (off?.dy ?? 0))
                 }
             } else if (block.type === 'sceneLineItem' && block.deletedLength === 0 && block.line) {
                 const off = anchorOff.get(crdtIdKey(block.itemId))
-                const dx = off?.dx ?? 0
                 const dy = off?.dy ?? 0
                 for (const p of block.line.points) {
-                    if (p.x + dx < minX) minX = p.x + dx
                     if (p.y + dy > maxY) maxY = p.y + dy
                 }
             } else if (
@@ -694,11 +684,9 @@ export class StudioController {
             ) {
                 // an image near the bottom must grow the page like ink.
                 const off = anchorOff.get(crdtIdKey(block.itemId))
-                const dx = off?.dx ?? 0
                 const dy = off?.dy ?? 0
                 const v = block.image.vertices
                 for (let i = 0; i + 1 < v.length; i += 4) {
-                    if (v[i]! + dx < minX) minX = v[i]! + dx
                     if (v[i + 1]! + dy > maxY) maxY = v[i + 1]! + dy
                 }
             }
@@ -733,35 +721,23 @@ export class StudioController {
             const hRm = Math.max(hPage, Number.isFinite(maxY) ? maxY + 60 : 0)
             const w = wInk * s
             const x = (-wInk / 2) * s
-            return { x, y: 0, w, h: hRm * s, centered: true }
+            return { x, y: 0, w, h: hRm * s }
         }
-        // Stock Xochitl shows the long side of the stored portrait paper as
-        // the writable width on centered notebooks. The 1620-wide viewport
-        // guides are separate. Older pages can store the classic size even
-        // when viewed on a Paper Pro, so only its explicit size proves that a
-        // right-only or empty page uses the newer centered coordinates.
-        const rootTextPosX = this.session.document.tree().rootText?.posX
-        if (rootTextPosX !== undefined && rootTextPosX < minX) minX = rootTextPosX
-        // Erasing the last mark removes our only clue on a classic page.
-        // Keep its coordinate system alongside the encrypted view, even at fit zoom.
-        const view = this.opts.notebook.camera
-        const prior = this.centered ?? view?.centered ?? true
-        const centered = isPaperProScene || (Number.isFinite(minX) ? minX < -50 : prior)
-        if (prior !== centered) void view?.save({ centered }).catch(() => {})
-        this.centered = centered
-        const wRm = notebookWidth(isPaperProScene, centered)
+        // All decoded pages use a centered x origin. The legacy reader
+        // recenters older pages before they reach the editor. Moving or
+        // erasing a stroke must never change the width of the paper.
+        const wRm = notebookWidth(isPaperProScene)
         // Pages scroll indefinitely on-device, but the box must end somewhere
         // visible: one nominal screen minimum, modest room below the last
         // stroke; growth keeps extending it.
         const hRm = Math.max(2954, Number.isFinite(maxY) ? maxY + 400 : 0)
         const s = RM_SCALE
-        const x = centered ? (-wRm / 2) * s : 0
+        const x = -wRm / 2 * s
         return {
             x,
             y: 0,
             w: wRm * s,
             h: hRm * s,
-            centered,
             templateSize: isPaperProScene ? [PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT]
                 : [LEGACY_NOTEBOOK_WIDTH, LEGACY_NOTEBOOK_HEIGHT],
         }

@@ -364,7 +364,7 @@ type Availability = SyncWindow & { holders: Record<string, string>; status: [str
 // A notebook can belong to two libraries, or be opened with its own key.
 // Share the last known holds by opaque scope across tabs and registrations.
 type Holds = { holders?: Record<string, string>; plans: Record<string, SyncWindow>; status: Record<string, TabletStatus> }
-export type CoverRenderer = (page: Awaited<ReturnType<Notebook['page']>>,
+export type CoverRenderer = (page: Awaited<ReturnType<Notebook['page']>> & { landscape?: boolean },
     read: (name: string) => Promise<Uint8Array | undefined>, signal: AbortSignal,
     fits?: (names: string[]) => Promise<boolean>) => Promise<Uint8Array | undefined>
 
@@ -1451,12 +1451,14 @@ export class Library {
                 const content = await reader.read(tip, 'content')
                 if (!content) return
                 const metadata = await reader.read(tip, 'metadata')
-                const page = selectedPage(document_pages(content), decode(content), metadata ? decode(metadata) : {})
+                const settings = decode(content)
+                const page = selectedPage(document_pages(content), settings, metadata ? decode(metadata) : {})
+                const landscape = settings.orientation === 'landscape'
                 if (!page || !active()) return
                 const data = await reader.page(tip, page, 'preview')
                 const photos = data.doc.blocks.flatMap(block => block.type === 'sceneImageInfo'
                     ? block.images.map(photo => photo.filename.value) : [])
-                const input = coverInput(reader.main, tip, page, data.source, data.template, photos)
+                const input = coverInput(reader.main, tip, page, data.source, data.template, photos, landscape)
                 const prior = slot.previous ?? (online ? slot.cached : undefined)
                 if (prior?.input === input)
                     return publish({ tag: reader.main.tag, input, image: prior.image })
@@ -1477,7 +1479,7 @@ export class Library {
                     refused = count
                     return false
                 }
-                const image = await paint(data, async name => {
+                const image = await paint({ ...data, landscape }, async name => {
                     stop.throwIfAborted()
                     if (name === 'pdf' && data.source?.fileIndex != null) return reader.read(tip, 'pdf')
                     if (!valid_asset_filename(name)) throw Error('Invalid preview image')
@@ -3609,7 +3611,7 @@ export class Notebook {
         let checkpoint = await this.store.getPair(slot, cameras).catch(() => [null, null] as const)
         const [prior, data] = checkpoint
         type Camera = { x: number; y: number; z: number }
-        type View = { page: string; centered?: boolean } & (Camera | { z?: never })
+        type View = { page: string } & (Camera | { z?: never })
         const readViews = (bytes: Uint8Array | null): View[] =>
             JSON.parse(bytes && this.openPosition(stream,'cameras', bytes) || '[]')
         const views = readViews(data)
@@ -3624,15 +3626,14 @@ export class Notebook {
                     const prior = view(page)
                     return prior?.z === undefined ? undefined : prior
                 },
-                centered: view(page)?.centered,
-                save: async (camera: Camera | { centered: boolean }) => {
+                save: async (camera: Camera) => {
                     if (this.preview) return
                     // A tab may have opened the page long before another tab
                     // moved its camera. Reapply just this view on a conflict.
                     for (;;) {
                         const [bookmark, packet] = checkpoint
                         const current = packet === data ? views : readViews(packet)
-                        const updated = { page, ...current.find(v => v.page === page), ...camera }
+                        const updated = { page, x: camera.x, y: camera.y, z: camera.z }
                         const recent = [updated, ...current.filter(v => v.page !== page)].slice(0, 32)
                         const next = this.sealPosition(stream,'cameras', JSON.stringify(recent))
                         if (!this.store.commitSave) return this.store.set(cameras, next)

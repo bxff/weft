@@ -15,9 +15,9 @@ export type Cover = { tag: string; image: Uint8Array | undefined; input?: string
 // An edit to another sheet changes the notebook tag without changing the
 // cover. Check the actual background, marks and photo bytes before reuse.
 export function coverInput(stream: Stream, tip: string, page: string, source: unknown, template: string | undefined,
-    photos: string[]) {
+    photos: string[], landscape: boolean) {
     const fields = ['ink', 'overlay', ...photos]
-    return digest([page, source, template, fields.map(key => [key, stream.fingerprint(tip, page + '/' + key)])])
+    return digest([page, source, landscape, template, fields.map(key => [key, stream.fingerprint(tip, page + '/' + key)])])
 }
 
 function validCover(bytes: Uint8Array) {
