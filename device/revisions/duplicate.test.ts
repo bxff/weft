@@ -401,7 +401,8 @@ test('a concurrent tablet edit between checking and committing cannot receive a 
     const real = fetch
     let intercepted = false
     const intercept = async (url: RequestInfo | URL, init?: RequestInit) => {
-        if (!intercepted && String(url).endsWith('/commit')) {
+        // Recovery uses the same guarded single-notebook write as a script.
+        if (!intercepted && String(url).endsWith('/append') && new Headers(init?.headers).has('if-match')) {
             intercepted = true
             await sibling.saveText(sibling.editorTip(), sheet, 'Tablet wins')
             await sibling.syncEditor()

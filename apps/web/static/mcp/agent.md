@@ -42,10 +42,14 @@ Use the following as a template for `preview_ops`. Replace the placeholders, the
 
 ## Text, history and library changes
 
+- Use `list_pages` before changing page order. Only notebooks support `add_page` and `move_page`. Send document and the current revision with each call. `add_page` appends a blank page unless you supply after. `move_page` takes page and after. Use another page ID as after, or null for the first position. `rename_page` takes page and a trimmed name of 1–256 UTF-16 code units. Use the returned revision for the next operation.
+- Before restoring, inspect the earlier page_history ID via source on `read_text`, `read_page` or `render_ink`. The response revision identifies the historical version. Never use it as the current write revision.
+- `rename_item` takes a trimmed name of 1–128 UTF-16 code units. `set_pinned` takes a boolean pinned. Both require an unrestricted writer and document and directoryRevision from the same list_documents call. Refresh the listing after each edit.
+
 - `replace_text` takes document, page, revision and the entire revised native text. Read and preserve unrelated paragraphs. Limit 32768 UTF-16 units. For a tldraw text object use update_shape.
 - `page_history` takes document and page with optional revision, offset and limit. It returns newest first. Confirm the intended version and whole-page effect before `restore_page` with document, page, current revision and the earlier ID as source.
 - `create_notebook` and `create_folder` take name and return a document ID. For a subfolder or a notebook in a folder, add parent and directoryRevision from the same listing. Check for an existing item before retrying.
 - `move_item` takes document, current parent as from, destination folder ID as parent, and directoryRevision from the latest unrestricted writer listing. Use "" for root. Confirm matches if names collide. Refresh the directory after every move.
 - For `move_to_trash`, confirm the exact item and the effect on its children. Use document, current parent as from and directoryRevision from list_documents. This hides the item in Weft. It keeps the tablet original.
-- `list_trash` shows top-level items. Use `restore_item` with document and directoryRevision from that response only when restorable is true. Restore parent folders first. A tablet deletion must be undone on the tablet.
+- `list_trash` shows top-level items. For restorable items, confirm the name and original parent before restoring. Use `restore_item` with document and directoryRevision from that response only when restorable is true. Restore parent folders first. A tablet deletion must be undone on the tablet.
 - On a timeout, lost reply or revision error, read the current state before retrying. Check whether the intended change already landed. A save on another page can also invalidate a proposal. Report what was saved, what was only previewed, and any omissions. A relay save alone does not prove that a tablet has displayed it.

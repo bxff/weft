@@ -46,7 +46,7 @@ Try this request on a spare notebook.
 
 > Inspect page one. Find a clear space and preview a small robot holding a pencil on a new layer. Use a blue marker for shadows and thin black outlines. Show me the preview before saving.
 
-Add `"--write"` after `"mcp"` in the arguments to enable saves, text replacement and whole-page restore. An unrestricted writer can also create notebooks and folders, move items, list Trash and restore items. Keep confirmation enabled in your client. A writer can save directly without previewing.
+Add `"--write"` after `"mcp"` in the arguments to enable page edits, page organisation and restore. An unrestricted writer can also create notebooks and folders, rename, move or pin items, list Trash and restore items. Keep confirmation enabled in your client. A writer can save directly without previewing.
 
 ## Create a folder or notebook
 
@@ -57,6 +57,30 @@ Call `create_folder` with `{"name":"Fieldwork"}`. Use the returned `document` as
 ```
 
 Pass that input to `create_notebook` or `create_folder` with the IDs from the listing. Omit both IDs to create at the root. If a reply gets lost, check the listing before trying again.
+
+## Organise pages
+
+Only notebooks support `add_page` and `move_page`. PDF and EPUB pages keep their original order.
+
+Run `list_pages` to get the notebook revision and page IDs. Every page change needs `--write`, the `document` ID and the current `revision`. Use the revision returned by each change for the next call.
+
+| Tool | Additional inputs |
+| --- | --- |
+| `add_page` | Omit `after` to append a blank page. Pass a page ID to insert after it, or null to insert at the beginning. Returns the new `page` ID. |
+| `move_page` | Set `page` to the page to move. Set `after` to another page ID in the same document or null to move to the front. |
+| `rename_page` | Supply `page` and a trimmed `name` of 1–256 UTF-16 code units. This changes the name in the page list. |
+
+After a lost reply, list the pages before trying again. A successful insert creates a new ID.
+
+## Inspect a version before restoring it
+
+Call `page_history`. Its first entry at offset zero is current. Choose an earlier ID from the same page and use it as `source` in `read_text`, `read_page` or `render_ink`. The optional `revision` input still checks the current notebook. The response identifies the version you inspected. None of these reads changes the notebook.
+
+Use a fresh current revision for edits. Confirm the whole-page change before passing the earlier ID to `restore_page`.
+
+## Rename or pin an item
+
+An unrestricted writer can use `rename_item` with a trimmed `name` of 1–128 UTF-16 code units, or `set_pinned` with `pinned` set to true or false. Both require `document` and `directoryRevision` from the same `list_documents` result. Refresh that listing after each change to check the current name and pin state.
 
 ## Move an item
 
@@ -77,7 +101,7 @@ If the directory changes or the connection drops, list the items again. The move
 
 Use `move_to_trash` with the same `document`, `from` and `directoryRevision` as a move. Omit the destination. Weft keeps the original on the tablet and the full notebook history. A folder hides its children.
 
-Run `list_trash` and pass a restorable item's `document` and the returned `directoryRevision` to `restore_item`. If you trashed an item before its parent, restore the folder first, then list Trash again. Restore items trashed on a tablet from that tablet. There is no permanent delete tool.
+Run `list_trash`. Use the original `parent` to distinguish files with the same name. Pass a restorable item's `document` and the returned `directoryRevision` to `restore_item`. If you trashed an item before its parent, restore the folder first, then list Trash again. Restore items trashed on a tablet from that tablet. There is no permanent delete tool.
 
 ## Draw a stroke
 
