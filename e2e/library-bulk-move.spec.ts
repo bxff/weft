@@ -132,6 +132,35 @@ test('a second browser can file an imported PDF before downloading any of its pa
     } finally { await guest.close() }
 })
 
+test('large PDF imports finish in the worker without downloading a second revisions module', async ({ page, context }) => {
+    const modules: string[] = []
+    context.on('request', request => {
+        const path = new URL(request.url()).pathname
+        if (!request.serviceWorker() && /\/weft_revisions_bg.*\.wasm$/.test(path)) modules.push(path)
+    })
+    await createLibrary(page)
+    // A successful import alone could just be the main-thread fallback.
+    await page.evaluate(() => {
+        window.Worker = new Proxy(window.Worker, {
+            construct(target, args) {
+                const worker = Reflect.construct(target, args) as Worker
+                if (String(args[0]).includes('import-source.worker')) {
+                    worker.addEventListener('message', ({ data }) => {
+                        if (data?.sealed?.save) document.body.dataset.workerSealed = 'true'
+                    })
+                }
+                return worker
+            },
+        })
+    })
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Large.pdf', mimeType: 'application/pdf', buffer: onePagePdf(306, 396, 0, 2 << 20),
+    })
+    await expect(button(page, 'Large')).toBeVisible()
+    await expect(page.locator('body')).toHaveAttribute('data-worker-sealed', 'true')
+    expect(modules).toHaveLength(1)
+})
+
 test('a blocked PDF worker and refused checkpoint never undo a confirmed import', async ({ page }, info) => {
     await createLibrary(page)
     const file = info.outputPath('Keep.pdf')

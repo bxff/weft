@@ -17,6 +17,17 @@ export default defineConfig({
         apply: 'build',
         augmentChunkHash: () => process.env.PUBLIC_WEFT_PAGES_ORIGIN ? 'pages-asset-404-v2' : undefined,
     }, {
+        name: 'weft-shared-worker-assets',
+        apply: 'build',
+        config: {
+            order: 'post',
+            handler(config) {
+                const output = config.build?.rollupOptions?.output
+                if (!output || Array.isArray(output) || !output.assetFileNames) return
+                return { worker: { rollupOptions: { output: { assetFileNames: output.assetFileNames } } } }
+            },
+        },
+    }, {
         name: 'weft-relative-dynamic-preloads',
         apply: 'build',
         config: {
