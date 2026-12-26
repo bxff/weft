@@ -589,6 +589,9 @@ test('a sibling drawing on page two leaves the cover in place until page one cha
         let workers = 0
         page.on('worker', worker => { if (worker.url().includes('pdf.worker')) workers++ })
         async function sketch(count: number) {
+            // A page turn updates the toolbar before the new canvas is ready.
+            await expect(canvas(peer)).toBeVisible()
+            await expect(peer.locator('.wf-editor-opening').first()).toBeHidden()
             const box = (await canvas(peer).boundingBox())!
             const x = box.x + box.width / 2, y = box.y + box.height / 2
             await peer.keyboard.press('d')
