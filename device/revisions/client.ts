@@ -1,7 +1,7 @@
 // Browser workers and scripts share the same encrypted journal. The caller
 // owns the credential and supplies authorization separately for each request.
 import { unsafeRestoreText } from './offline'
-import { BrowserStorage, LocalLog, notifyBrowser, type BrowserField } from './browser'
+import { BrowserStorage, inputTurn, LocalLog, notifyBrowser, type BrowserField } from './browser'
 import { BookImportError, importBook, inspectInk, type BookImport, type BookSource } from './import-book'
 import { RmDocument } from '../../packages/rm-format/src/index'
 import { checkText, editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
@@ -3204,6 +3204,7 @@ export class Notebook {
     private async savePage(parent:string,page:string,edit:string|LocalOp[],photo?:Uint8Array,author?:string,exact=false){
         if (exact) this.exactParent(parent)
         else this.requireParent(parent)
+        const stream=this.active
         const inkOnly=typeof edit!=='string' && !edit.some(op=>op.type==='edit-root-text')
         const [{key,before,doc:base},prior]=await Promise.all([
             this.nativePage(parent,page,inkOnly),this.read(parent,page+'/overlay')])
@@ -3216,19 +3217,24 @@ export class Notebook {
         let draft: { doc: RmDocument; overlay: OverlayDocument } | undefined = {
             doc: raw === originalPage ? base : parseTextPage(originalPage, inkOnly), overlay: parseOverlay(prior)
         }
-        let checked: {
+        type PreparedPage = {
+            authorUuid: string
+            clockFloor: number
+            changed: boolean
+            asset: string | undefined
+            next: Uint8Array | undefined
+            clock: number
             bytes: Uint8Array
             doc: RmDocument
             encoded: Uint8Array | undefined
             overlay: OverlayDocument
             bindings: ApplyResult
-        } | undefined
+        }
+        let checked: PreparedPage | undefined
         let revision=parent
         const noop=Error('No change')
         try {
-            const build = (a: Pick<Allocation,'authorUuid'|'native'>) => {
-                const authorUuid=a.authorUuid
-                const clockFloor=a.native[page]??0
+            const prepare = (authorUuid: string, clockFloor: number): (() => PreparedPage) => {
                 const doc = draft?.doc ?? parseTextPage(originalPage, inkOnly)
                 let overlay = draft?.overlay ?? parseOverlay(prior)
                 draft = undefined
@@ -3260,17 +3266,44 @@ export class Notebook {
                     overlay = parseOverlay(next ?? prior)
                 }
                 const after = doc.serialize()
-                const saved = parseTextPage(after, inkOnly)
-                if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
-                if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
-                const changed=!sameBytes(originalPage,after)
-                if(!next&&!changed) throw noop
+                return () => {
+                    const saved = parseTextPage(after, inkOnly)
+                    if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
+                    if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
+                    const changed=!sameBytes(originalPage,after)
+                    if(!next&&!changed) throw noop
+                    return { authorUuid, clockFloor, changed, asset, next, clock: doc.maxClock(),
+                        bytes: after, doc: saved, overlay, encoded: next ?? prior, bindings }
+                }
+            }
+            let prepared: PreparedPage | undefined
+            if (author && inkOnly && edit.length && !photo && stream.store instanceof IdbStorage &&
+                originalPage.byteLength >= 512 * 1024 && typeof MessageChannel !== 'undefined') {
+                // Applying and re-reading a dense page can each cost a frame.
+                // Separate those steps before starting the write transaction.
+                try {
+                    const hint = await stream.cache.draftClock(page)
+                    if (hint) {
+                        const finish = prepare(hint.authorUuid, hint.clockFloor)
+                        await inputTurn()
+                        prepared = finish()
+                    }
+                } catch {
+                    // Even a no-op must be rechecked against the reserved clock.
+                }
+            }
+            if (stream !== this.active) throw Error('Page changed')
+            const build = (a: Pick<Allocation,'authorUuid'|'native'>) => {
+                const floor = a.native[page] ?? 0
+                // Another tab may have drawn while the draft was being built.
+                const result = prepared?.authorUuid === a.authorUuid && prepared.clockFloor === floor
+                    ? prepared : prepare(a.authorUuid, floor)()
                 const batch=new EditSet()
-                if(changed) batch.put(key,before,after)
-                if(next) batch.put(shapes,prior,next)
-                if(asset) batch.put(asset,undefined,photo)
-                checked = { bytes: after, doc: saved, overlay, encoded: next ?? prior, bindings }
-                return {batch,native:{[page]:doc.maxClock()},modified:Date.now()}
+                if(result.changed) batch.put(key,before,result.bytes)
+                if(result.next) batch.put(shapes,prior,result.next)
+                if(result.asset) batch.put(result.asset,undefined,photo)
+                checked = result
+                return {batch,native:{[page]:result.clock},modified:Date.now()}
             }
             revision = exact
                 ? await this.commitExact(parent, build)
