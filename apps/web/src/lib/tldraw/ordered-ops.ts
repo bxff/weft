@@ -210,8 +210,105 @@ export function orderedOps(gl: WebGL2RenderingContext) {
     let width = 0,
         h = 0,
         poolRows = 0
+    // A vertical pan can address the same native row commands at a different
+    // screen row. Reuse the list, never a raster or an earlier camera.
+    let reusable = false
+    let previous: NativeCamera | undefined
+    let firstY = 0,
+        lastY = 0,
+        pad = 0
+    function sameRowBounds(v: NativeCamera, origin: number) {
+        if (origin === v.y) return true
+        // event_frame rounds the translated bounds before selecting native
+        // tiles. Even an integer shift can cross a rounding boundary. Compare
+        // the exact stored top and bottom at both origins, including cache hits.
+        const strokes = new Float64Array(w.memory.buffer, header, count * 8)
+        for (let i = 0; i < strokes.length; i += 8) {
+            const top = strokes[i + 1]! * v.scale
+            const bottom = strokes[i + 3]! * v.scale
+            if (Math.floor(top + origin) - origin !== Math.floor(top + v.y) - v.y ||
+                Math.ceil(bottom + origin) - origin !== Math.ceil(bottom + v.y) - v.y)
+                return false
+        }
+        return true
+    }
+
+    function prepareRows(v: NativeCamera, bins: number, extra: number) {
+        const frameHeight = v.height + extra * 2,
+            total = bins * frameHeight,
+            tail = first + 4 * total,
+            pool = Math.ceil((tail + 4 * total) / 16) * 16
+        function capture(limit: number) {
+            reserve(pool + (limit + 1024) * 16)
+            return w.event_frame(
+                header,
+                count,
+                v.width,
+                frameHeight,
+                v.x,
+                v.y + extra,
+                v.scale,
+                first,
+                tail,
+                pool,
+                limit,
+            )
+        }
+        // Extra rows must fit the existing WASM buffer and GPU texture.
+        // Leave room for the unused first word and final upload row.
+        const limit = extra
+            ? Math.min(cap, poolRows * 1024 - 1, Math.floor((w.memory.buffer.byteLength - pool) / 16) - 1024)
+            : cap
+        if (limit <= 0) return false
+        let used = capture(limit)
+        if (extra && used > limit) return false
+        while (used > cap) {
+            if (used >= maxSize * 1024) throw RangeError('Ink command texture exceeds GPU capacity')
+            cap = 2 ** Math.ceil(Math.log2(used))
+            used = capture(cap)
+        }
+        const rows = Math.ceil((used + 1) / 1024)
+        tex(6, cmds)
+        if (rows > poolRows) {
+            poolRows = 2 ** Math.ceil(Math.log2(rows))
+            gl.texImage2D(
+                gl.TEXTURE_2D,
+                0,
+                gl.RGBA32UI,
+                1024,
+                poolRows,
+                0,
+                gl.RGBA_INTEGER,
+                gl.UNSIGNED_INT,
+                null,
+            )
+            if (gl.getError() !== gl.NO_ERROR) throw Error('Ink command allocation failed')
+        }
+        gl.texSubImage2D(
+            gl.TEXTURE_2D,
+            0,
+            0,
+            0,
+            1024,
+            rows,
+            gl.RGBA_INTEGER,
+            gl.UNSIGNED_INT,
+            new Uint32Array(w.memory.buffer, pool, rows * 4096),
+        )
+        // Budget a pair of rows at twice the observed command density. Their
+        // four bin indices (two heads and two tails) take one 16-byte word per bin.
+        const free = Math.min(cap, poolRows * 1024 - 1) - used
+        const budget = extra + Math.floor(free / (bins + 4 * used / frameHeight))
+        pad = Math.min(384, Math.floor(v.height / 4), budget)
+        firstY = v.y + extra
+        lastY = v.y - v.height - extra
+        return true
+    }
+
     return {
         load(strokes: NativeStroke[]) {
+            previous = undefined
+            reusable = true
             if ((strokes.length + 1) * 2 > 256 * maxSize || strokes.length >= 0x1000000)
                 throw RangeError('Ink palette exceeds GPU capacity')
             const indices = strokes.flatMap((s, i) => {
@@ -244,6 +341,9 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                     b = -Infinity,
                     max = 0
                 const brush = retainedBrush(line.tool)
+                // These brushes translate before subtracting the native tile
+                // origin. Keep their exact camera-dependent rounding order.
+                if (brush === 1 || brush === 3 || brush === 5) reusable = false
                 const hl = brush === 5 || brush === 1
                 const ptr = cursor
                 for (const p of line.points) {
@@ -348,43 +448,27 @@ export function orderedOps(gl: WebGL2RenderingContext) {
             gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer)
         },
         finish(v: NativeCamera) {
-            const bins = Math.ceil(v.width / 32),
-                total = bins * v.height,
-                tail = first + 4 * total,
-                pool = Math.ceil((tail + 4 * total) / 16) * 16
-            function capture() {
-                reserve(pool + (cap + 1024) * 16)
-                return w.event_frame(
-                    header,
-                    count,
-                    v.width,
-                    v.height,
-                    v.x,
-                    v.y,
-                    v.scale,
-                    first,
-                    tail,
-                    pool,
-                    cap,
-                )
+            const bins = Math.ceil(v.width / 32)
+            const vertical = reusable && Number.isInteger(v.y) && previous?.scale === v.scale &&
+                previous.x === v.x && previous.width === v.width && previous.height === v.height &&
+                Math.abs(previous.y - v.y) <= pad
+            const covered = vertical && v.y <= firstY && v.y - v.height >= lastY
+            const sameBounds = vertical && sameRowBounds(v, covered ? firstY : v.y + pad)
+            if (!covered || !sameBounds) {
+                // An interrupted capture may already have reused the command memory.
+                previous = undefined
+                if (!prepareRows(v, bins, sameBounds ? pad : 0)) {
+                    // Don't keep retrying a speculative range that does not fit.
+                    reusable = false
+                    prepareRows(v, bins, 0)
+                }
             }
-            let used = capture()
-            while (used > cap) {
-                if (used >= maxSize * 1024) throw RangeError('Ink command texture exceeds GPU capacity')
-                cap = 2 ** Math.ceil(Math.log2(used))
-                used = capture()
-            }
-            const rows = Math.ceil((used + 1) / 1024)
+            previous = Number.isInteger(v.y) ? { ...v } : undefined
             gl.bindFramebuffer(gl.FRAMEBUFFER, null)
             gl.bindVertexArray(null)
             gl.viewport(0, 0, v.width, v.height)
             gl.useProgram(resolve)
             tex(5, heads)
-            if (width !== v.width || h !== v.height) {
-                width = v.width
-                h = v.height
-                gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32UI, bins, h, 0, gl.RED_INTEGER, gl.UNSIGNED_INT, null)
-            }
             gl.texSubImage2D(
                 gl.TEXTURE_2D,
                 0,
@@ -394,34 +478,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                 h,
                 gl.RED_INTEGER,
                 gl.UNSIGNED_INT,
-                new Uint32Array(w.memory.buffer, first, total),
-            )
-            tex(6, cmds)
-            if (rows > poolRows) {
-                poolRows = 2 ** Math.ceil(Math.log2(rows))
-                gl.texImage2D(
-                    gl.TEXTURE_2D,
-                    0,
-                    gl.RGBA32UI,
-                    1024,
-                    poolRows,
-                    0,
-                    gl.RGBA_INTEGER,
-                    gl.UNSIGNED_INT,
-                    null,
-                )
-                if (gl.getError() !== gl.NO_ERROR) throw Error('Ink command allocation failed')
-            }
-            gl.texSubImage2D(
-                gl.TEXTURE_2D,
-                0,
-                0,
-                0,
-                1024,
-                rows,
-                gl.RGBA_INTEGER,
-                gl.UNSIGNED_INT,
-                new Uint32Array(w.memory.buffer, pool, rows * 4096),
+                new Uint32Array(w.memory.buffer, first + (firstY - v.y) * bins * 4, bins * h),
             )
             gl.uniform1i(height, h)
             gl.uniform2i(camera, v.x, v.y)
