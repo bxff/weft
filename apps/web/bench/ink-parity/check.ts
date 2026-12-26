@@ -3,6 +3,9 @@ import { join } from "node:path";
 import { decode } from "fast-png";
 import { RmDocument, type Group, type Line } from "@weft/rm-format";
 import { rasterizePaperProInk } from "@weft/rm-ink/paper-pro";
+import { swatches } from "./palette";
+import published from "./swatches.json";
+import { deepStrictEqual } from "node:assert";
 import cases from "./cases.json";
 import expectedDetails from "./details.json";
 import { cropFor, groups, labels, pageFor, renderers } from "./samples";
@@ -110,11 +113,14 @@ for (const { input, bounds, sample, homeCrop, differences } of cases) {
   console.log(`  ${sample}: ${counts.join(", ")}`);
   if (homeCrop) {
     const local = homeCrop.map((n, i) => n - bounds[i % 2]);
-    for (const name of ["paper-pro", "weft", "librm_lines", "rmc"]) {
+    for (const [name] of renderers) {
       const source = await loadRGB(join(root, "../../static/ink/pages", `${sample}-${name}.png`));
       const excerpt = await loadRGB(join(root, "../../static/ink", `${sample}-${name}.png`));
       if (compare(excerpt, source.data, source.width, 3, local).changed) {
         throw Error(`Homepage crop differs: ${sample}-${name}`);
+      }
+      if (sample === "palette") {
+        deepStrictEqual(swatches(excerpt), published[name], `Palette samples differ: ${name}`);
       }
     }
   }

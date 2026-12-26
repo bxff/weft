@@ -33,7 +33,9 @@ These five tests show how inks mix. In **Marker and highlighter**, the yellow hi
 
 In **Colour palette**, each row uses one colour. From left to right, the tools are mechanical pencil, marker, shader and highlighter. We wrote these combinations directly into a `.rm` file. This tests how a renderer handles saved colours, including combinations that may be unavailable in the tablet’s pen picker.
 
-For example, the Paper Pro draws the last four highlighter swatches in green, cyan, magenta and yellow. The [native librm_lines renderer](https://github.com/RedTTGMoss/librm_lines/blob/ccdd08bfdaf46b40d481c5ca71357b1a078b874f/rm_lines/headers/renderer/rm_lines_stroker/rm_pens/colors.h#L24-L32) uses red for highlighter colours it doesn’t recognise.
+The [homepage palette](/#ink) shows the marker, shader and highlighter samples as three rows. For each swatch we take the median red, green and blue values in a 5 × 5 area at the centre of the stroke.
+
+The Paper Pro draws the last four highlighter swatches in green, cyan, magenta and yellow. The [native librm_lines renderer](https://github.com/RedTTGMoss/librm_lines/blob/ccdd08bfdaf46b40d481c5ca71357b1a078b874f/rm_lines/headers/renderer/rm_lines_stroker/rm_pens/colors.h#L24-L32) uses red for highlighter colours it doesn’t recognise.
 
 ## Run the benchmark
 

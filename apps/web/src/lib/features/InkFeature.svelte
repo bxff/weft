@@ -1,10 +1,12 @@
 <script lang="ts">
+    import palette from '../../../bench/ink-parity/swatches.json'
+
     const renderers = [
         { id: 'paper-pro', name: 'Paper Pro', source: 'Tablet capture' },
         { id: 'weft', name: 'weft', source: 'Browser' },
         { id: 'librm_lines', name: 'librm_lines', source: 'C++ renderer', url: 'https://github.com/RedTTGMoss/librm_lines' },
         { id: 'rmc', name: 'rmc', source: 'SVG export', url: 'https://github.com/ricklupton/rmc' },
-    ]
+    ] as const
 </script>
 
 <section id="ink" aria-labelledby="ink-heading">
@@ -14,7 +16,7 @@
             <thead>
                 <tr>
                     <th scope="col"><span class="sr-only">Renderer</span></th>
-                    <th scope="col">Pencil</th>
+                    <th scope="col" title="Mechanical pencil">Pencil</th>
                     <th scope="col">Paintbrush</th>
                     <th scope="col">Palette</th>
                 </tr>
@@ -23,7 +25,7 @@
                 {#each renderers as renderer (renderer.id)}
                     <tr>
                         <th scope="row">
-                            {#if renderer.url}
+                            {#if 'url' in renderer}
                                 <a href={renderer.url}>{renderer.name}</a>
                             {:else}
                                 {renderer.name}
@@ -32,7 +34,15 @@
                         </th>
                         <td><img src="/ink/pencil-{renderer.id}.png" width="206" height="28" alt="" /></td>
                         <td><img src="/ink/brush-{renderer.id}.png" width="100" height="50" alt="" /></td>
-                        <td><img src="/ink/palette-{renderer.id}.png" width="106" height="52" alt="" /></td>
+                        <td>
+                            <div class="swatches" role="img" aria-label="{renderer.name} marker, shader and highlighter colours">
+                                {#each palette[renderer.id] as row}
+                                    {#each row as colour}
+                                        <span style:background-color={colour}></span>
+                                    {/each}
+                                {/each}
+                            </div>
+                        </td>
                     </tr>
                 {/each}
             </tbody>
@@ -46,11 +56,14 @@
             The other 932 checks test how the page is positioned as you pan and zoom.
         </p>
         <p>
-            The first stroke uses a mechanical pencil. The palette tests four colour values saved in a .rm file with both the shader and highlighter.
-            You can also <a class="wf-link" href="https://www.youtube.com/watch?v=Td7UtBN4N20">watch the pencil test</a>
-            to see the grain in a handwritten line.
+            We saved four colours in a .rm file and sampled the marker, shader and
+            highlighter, from top to bottom. The red swatches are librm_lines’ fallback
+            for unsupported highlighter colours.
         </p>
-        <p>For typed text, we use openly licensed Noto fonts in place of the tablet’s fonts.</p>
+        <p>
+            <a class="wf-link" href="https://www.youtube.com/watch?v=Td7UtBN4N20">Watch the pencil test</a>
+            to see how pressure changes the grain. For typed text, we use openly licensed Noto fonts in place of the tablet’s fonts.
+        </p>
         <a class="wf-link" href="/docs/ink-parity">Compare the renders &rarr;</a>
     </div>
 </section>
@@ -99,7 +112,14 @@
     tbody tr { height: 10.4cqw; border-top: 1px solid var(--gray-3); }
     img { display: block; width: 92%; height: auto; margin: auto; image-rendering: pixelated; }
     td:nth-child(3) img { width: 86%; }
-    td:last-child img { width: 75%; }
+    .swatches {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 0.42cqw 0.5cqw;
+        width: 76%;
+        margin: auto;
+    }
+    .swatches span { aspect-ratio: 2.15; border-radius: 0.55cqw; }
     h2 {
         color: var(--gray-f);
         font-size: clamp(1.25rem, 2vw, 1.625rem);
@@ -107,12 +127,19 @@
         margin-bottom: 0.5rem;
     }
     p { margin-bottom: 1rem; }
+    @media (max-width: 799px) {
+        .stage {
+            aspect-ratio: auto;
+            background: linear-gradient(155deg, #c4d3e6, #e4ecf6 42%, var(--gray-0) 88%);
+        }
+        table { margin-block: 6cqw; }
+    }
     @media (min-width: 800px) {
         section { grid-template-columns: 61% 39%; gap: 0; }
         .copy { padding-right: 5%; }
     }
     @container (max-width: 510px) {
-        table { width: 95%; font-size: clamp(10px, 3.1cqw, 14px); }
+        table { width: 92%; margin-block: 6cqw; font-size: clamp(10px, 3.1cqw, 14px); }
         th:first-child { width: 27%; padding-left: 1.6cqw; }
         th:nth-child(2) { width: 26%; }
         th:nth-child(3) { width: 22%; }
@@ -120,5 +147,9 @@
         tbody tr { height: 12cqw; }
         small, caption { font-size: max(9px, 0.82em); }
         tbody th { padding-block: 0.8cqw; }
+    }
+    @container (max-width: 340px) {
+        th:first-child { width: 32%; }
+        th:nth-child(2) { width: 23%; }
     }
 </style>
