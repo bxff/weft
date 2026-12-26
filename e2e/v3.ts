@@ -20,7 +20,7 @@ export function notebookAppend(request: Request, directory: string) {
 }
 
 type Action = 'covers' | 'nested-covers' | 'photo' | 'blank-paper' | 'status' | 'search' | 'untag'
-    | 'replace-paper' | 'redirect-cover' | 'note-cover'
+    | 'cover-scope' | 'prior-raster' | 'old-browser-raster' | 'later-photo' | 'replace-paper' | 'redirect-cover' | 'note-cover'
 export type LabelErase = ['pierce-label'] | ['erase-glyphs', number, ...number[]]
 
 // Hand the disposable profile to a separate Bun process. Keep the owner
@@ -32,7 +32,7 @@ export async function tabletFixture(page: Page, origin: string, generatedLabels 
     const save = page.waitForEvent('download')
     await button(page, 'Save tablet profile').click()
     const file = await (await save).path()
-    return async (...[action, ...offsets]: [Action] | LabelErase) => {
+    return async (...[action, ...offsets]: [Action] | LabelErase | ['prior-tag' | 'oversized-tag', string]) => {
         const env: NodeJS.ProcessEnv = { HOME: homedir() }
         if (generatedLabels && (action === 'erase-glyphs' || action === 'pierce-label')
             && process.env.WEFT_TEST_PAGE_READER !== undefined)

@@ -110,7 +110,13 @@ For example, a tablet uploads a four-page notebook. The first browser has never 
 
 The browser sends the notebook’s inventory tag to `/changes`. A match in `needed` means the owner can supply a preview. A match in `available` means the relay already has one. If the tag has changed, the browser checks the new page before sending anything. Moving a notebook or writing on a different page can change its tag without changing those pixels.
 
-The next browser verifies the encrypted preview against the current tag. If the packet is damaged, it can still draw a small sheet. The grid stops short of downloading a book over 4 MiB to draw one cover. For a small book with at least 15 live objects, `/sizes` can point to a checkpoint. The browser checks that the selected page fits within 16 requests before fetching its photos.
+The next browser verifies the encrypted preview against the current tag. If the packet is damaged, it can still draw a small sheet. When an upload loses its reply, the sender asks `/changes` again before retrying. The relay might already have stored those pixels.
+
+A notebook can have 20 MiB of history and a 40 KiB cover page. Above 4 MiB the grid can start from a [checkpoint](#resume-from-a-checkpoint). It accepts recent saves without attachments and fetches only the pictures needed for the cover. A missing checkpoint or a newer save that requires downloading other files stops that attempt. The same approach helps small books with at least 15 live objects. An automatic read gets at most 16 requests and 6 MiB, including the inventory and checkpoint. A PDF above the threshold waits for a preview or a local copy.
+
+The encrypted browser cache distinguishes a verified blank page, a missing preview, a page with too many attachments and a superseded image. A missing preview can become available later. A superseded image must stay hidden even when the next lookup fails and you reload offline.
+
+Older browsers wrote the same empty entry in two cases. The cover could be missing, or a newer page could have replaced it. To tell them apart on upgrade, Weft checks the tag with `/changes`. The relay has to confirm the tag by offering the preview or requesting one. An empty response leaves the old entry hidden. A ready upload can go ahead even if another book’s size lookup fails. Reading an old tablet preview and then falling back to a checkpoint shares the same 16 requests and 6 MiB.
 
 A browser can upload up to 256 KiB of image data per cover. Each account gets at most 64 MiB for covers, counting the encrypted bytes plus 512 bytes per row. The account’s storage limit still applies. If the cache fills up, the relay can refuse a larger preview with 507. Existing edits stay intact.
 

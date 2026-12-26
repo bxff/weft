@@ -210,6 +210,10 @@ export async function encryptedRoute(req: Request, ctx: PackContext, usage: Usag
       // for any book. Older readers only expect this for many attachments.
       if (sources && version === 4 && !row.many && row.n <= 4194304 && row.current && row.compatible)
         return [{ cover: row.n, renderable: true }];
+      // The total includes old saves and off-page objects. A verified
+      // checkpoint can leave only a small cover and a few recent saves.
+      if (sources && version === 4 && row.n > 4194304 && row.checkpoint && !(row.current && row.compatible))
+        return [{ cover: row.n, checkpoint: true, ...(row.current && { prior: row.id }) }];
       if (sources && row.many) {
         // A previous renderer can have a valid PDF or tablet image. Only
         // the reader can tell. Prefer a cheap page over an outdated raster.
