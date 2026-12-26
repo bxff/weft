@@ -54,7 +54,12 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
                 expect(result.isError).toBe(true)
                 expect(first.text).not.toContain(account.key)
                 expect(first.text).not.toContain('internal server error')
-                return
+                let text = first.text
+                try {
+                    const parsed = JSON.parse(text)
+                    if (typeof parsed === 'string') text = parsed
+                } catch { /* plain text error */ }
+                return { error: text }
             }
             if (result.isError) throw Error(first.text)
             const image = result.content[1]
@@ -83,13 +88,55 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         writeFileSync(file, key + '\n', { mode: 0o600 })
         const reader = await connect(false)
         expect(reader.names).toContain('preview_ops')
-        for (const name of ['apply_ops', 'apply_preview', 'restore_page', 'replace_text', 'create_notebook']) {
+        for (const name of ['apply_ops', 'apply_preview', 'restore_page', 'replace_text', 'create_notebook', 'move_item']) {
             expect(reader.names).not.toContain(name)
         }
         const writer = await connect(true)
         const { document } = await writer.call('create_notebook', { name: 'Sketch' })
+        const folder = await library.createItem('folder', 'Archive', '', 'AAAAAAAA-1111-2222-3333-444444444444')
+        const child = await library.createItem('folder', 'Child', folder)
+        const listing = () => writer.call('list_documents', {})
+        const reviewedDirectory = async () => (await listing()).directoryRevision
+        const move = (document: string, from: string, parent: string, directoryRevision: string, fail = false) =>
+            writer.call('move_item', { document, from, parent, directoryRevision }, fail)
+        const stale = { error: 'Item or folder changed. Check list_documents and try again.' }
+        const unknown = { error: 'Unknown item. Check list_documents.' }
+        expect(await reader.call('list_documents', {})).not.toHaveProperty('directoryRevision')
+        const beforeRename = await reviewedDirectory()
+        expect(beforeRename).toMatch(/^[a-f0-9]{64}$/)
+        await library.updateItem(folder, library.list().find(d => d.document === folder)!.listingRevision, { name: 'Work' })
+        expect(await move(document, '', folder, beforeRename, true)).toEqual(stale)
+        const beforeMove = await reviewedDirectory()
+        expect(await move(document, child, folder, beforeMove, true)).toEqual(stale)
+        await writer.call('move_item', { document, parent: folder }, true)
+        expect(await move(document, '', folder, beforeMove)).toEqual({ document, parent: folder })
+        // If the reply never reaches the caller, a retry must not move it again.
+        expect(await move(document, '', folder, beforeMove, true)).toEqual(stale)
+        expect(await move(document, '', child, beforeMove, true)).toEqual(stale)
+        expect((await writer.call('list_documents', { query: 'Sketch' })).items)
+            .toEqual([expect.objectContaining({ document, parent: folder })])
+        await move(document, folder, '', await reviewedDirectory())
+        expect((await writer.call('list_documents', { query: 'Sketch' })).items)
+            .toEqual([expect.objectContaining({ document, parent: '' })])
+        const base = await reviewedDirectory()
+        expect(await move(document, '', '', base)).toEqual({ document, parent: '' })
+        expect(await move(crypto.randomUUID(), '', '', base, true)).toEqual(unknown)
+        for (const parent of [crypto.randomUUID(), other])
+            expect(await move(document, '', parent, base, true)).toEqual({ error: 'Choose a folder from list_documents.' })
+        for (const parent of [folder, child])
+            expect(await move(folder, '', parent, base, true)).toEqual({ error: 'Cannot move a folder into itself or a child folder.' })
+        expect(await reviewedDirectory()).toBe(base)
+        await move(child, folder, '', base)
+        expect((await writer.call('list_documents', { query: 'Child' })).items)
+            .toEqual([expect.objectContaining({ document: child, parent: '' })])
+        await library.refresh()
+        await library.trashFolder(child, library.list().find(d => d.document === child)!.listingRevision)
+        expect(await move(child, '', folder, await reviewedDirectory(), true)).toEqual(unknown)
+        expect(await move(document, '', child, await reviewedDirectory(), true)).toEqual({ error: 'Choose a folder from list_documents.' })
         const { names, call } = await connect(true, document)
         expect(names).not.toContain('create_notebook')
+        expect(names).not.toContain('move_item')
+        expect(await call('list_documents', {})).not.toHaveProperty('directoryRevision')
         expect((await call('list_documents', {})).items.map((i: { document: string }) => i.document)).toEqual([document])
         await call('list_pages', { document: other }, true)
         const { items, revision } = await call('list_pages', { document })
