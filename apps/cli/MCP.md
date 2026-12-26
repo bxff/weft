@@ -2,6 +2,18 @@
 
 Weft runs a local MCP server over stdio. It reads and saves encrypted notebooks through the same SDK as the browser. You can close the editor. Your agent can work with editable pen strokes and tldraw objects without running scripts in Weft.
 
+## ChatGPT desktop
+
+The [Weft desktop plugin](./chatgpt/README.md) reads one notebook using the same local server. It requires a private configuration file and never accepts a write flag. To build the ZIP from a checkout, install Bun, Rust, Node.js 22.2 or newer and `zip`, then run these commands at the repository root.
+
+```sh
+bun install --frozen-lockfile
+sh device/revisions/build.sh
+bun run --cwd apps/cli build:chatgpt
+```
+
+Extract `apps/cli/dist/weft-chatgpt.zip` and follow its README. Keep your API key and configuration outside the extracted directory. You can exercise the packaged server with `bun test apps/cli/test/chatgpt.test.ts` using the repository’s PostgreSQL test setup and `unzip`.
+
 ## Connect
 
 To run the installed CLI, use `weft tool get_brushes`. To build from this repository, use Bun, Rust and Node 22.2 or newer.

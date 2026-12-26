@@ -7,6 +7,7 @@
   },
   "scripts": {
     "build": "bun build src/cli.ts --target=node --packages=external --outfile=dist/cli.js && bun build src/mcp.ts --target=node --minify --external=pdfjs-dist --outfile=dist/mcp.js && cp ../../device/target/revisions/weft_revisions_bg.wasm dist/ && mkdir -p dist/fonts && cp ../web/static/fonts/ShantellSans.ttf ../web/static/fonts/projection/WeftOverlaySans.woff ../web/static/fonts/projection/WeftOverlayMono.woff ../web/static/fonts/projection/WeftOverlaySerif.woff ../web/static/licenses/ibm-plex.txt ../web/static/licenses/shantell-sans.txt dist/fonts/ && cp node_modules/tldraw/LICENSE.md dist/tldraw-license.md",
+    "build:chatgpt": "bun run build && node chatgpt/build.mjs",
     "prepack": "bun run build",
     "test:package": "node test/package-smoke.mjs"
   },
