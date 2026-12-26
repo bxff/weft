@@ -87,7 +87,7 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
 
     async function preview({ stream, version }: Frozen, page: string) {
         const view = await journal(stream, version, page)
-        return { journal: view, read: (key: string) => stream.read(version, key) }
+        return { journal: view, read: (key: string, signal?: AbortSignal) => stream.read(version, key, signal) }
     }
 
     async function proposed(plan: BranchPlan, action: Action, choices: Resolution[], submit: boolean) {

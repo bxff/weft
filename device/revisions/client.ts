@@ -3084,7 +3084,8 @@ export class Notebook {
         return held
     }
 
-    read(tip:string,key:string){return this.active.read(tip,key)}
+    read(tip:string,key:string,signal?:AbortSignal){return this.active.read(tip,key,signal)}
+    fileFingerprint(tip:string,key:string){return this.active.fingerprint(tip,key)}
     private async commitLive(parent:string,batch:EditSet){
         const id=await this.saveEdit(parent,batch)
         await this.publish(id)

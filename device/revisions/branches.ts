@@ -51,7 +51,7 @@ export interface BranchLog {
     include(plan: BranchPlan, action: 'merge' | 'update', choices: Resolution[], guard: Guard): Promise<void>
     preview(source: Frozen, page: string): Promise<{
         journal: Awaited<ReturnType<import('./client').Notebook['editorPage']>>
-        read(key: string): Promise<Uint8Array | undefined>
+        read(key: string, signal?: AbortSignal): Promise<Uint8Array | undefined>
         dispose?(): void
     }>
     result(plan: BranchPlan, action: 'merge' | 'update', choices: Resolution[], page: string):

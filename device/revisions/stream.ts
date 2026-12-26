@@ -401,6 +401,7 @@ export class Stream {
             await this.previewRequests(ids, cache === 'checkpoint') > budget.remainingRequests)
             throw Error('Preview requires opening the notebook')
         await parallel([...new Set(ids)], async id => {
+            signal?.throwIfAborted()
             if (!hex.test(id)) throw Error('Invalid object reference')
             let value = given?.get(id) ?? await (cache === 'checkpoint' ? this.cache.checkpointObject(id) : this.cache.object(id))
             if (!value && this.source) value = await this.source.cache.object(id)
@@ -426,8 +427,10 @@ export class Stream {
         return map
     }
 
-    async read(version: string, key: string): Promise<Uint8Array | undefined> {
-        if (this.connection.budget) await this.connection.budget.pause(this.signal)
+    async read(version: string, key: string, signal?: AbortSignal): Promise<Uint8Array | undefined> {
+        const active = signal ? AbortSignal.any([this.signal, signal]) : this.signal
+        active.throwIfAborted()
+        if (this.connection.budget) await this.connection.budget.pause(active)
         // A local index is enough to inspect metadata. Missing paper or
         // attachments need an explicit online pull, even for API readers.
         const online = !this.connection.localOnly || !!this.last
@@ -443,26 +446,29 @@ export class Stream {
             const plan = paper && refs.length > 1 && typeof window !== 'undefined' && typeof Worker !== 'undefined'
                 ? this.log.pdf_plan(version) : undefined
             const downloaded = paper ? new Map<string, Uint8Array>() : undefined
-            const objects = await this.objects(refs, undefined, online, undefined, downloaded ?? true)
-            this.signal.throwIfAborted()
+            const objects = await this.objects(refs, undefined, online, active, downloaded ?? true)
+            active.throwIfAborted()
             let bytes: Uint8Array | undefined
             if (plan) {
-                const pdf = await readPdf(this.key, plan, objects, this.signal)
-                this.signal.throwIfAborted()
+                const pdf = await readPdf(this.key, plan, objects, active)
+                active.throwIfAborted()
                 // An unpinned read may have crossed a paper replacement.
                 // Retry once at a fixed selection with its own object list.
                 if (plan !== this.log.pdf_plan(version)) {
-                    if (!version) return this.read(this.log.pin(), key)
+                    if (!version) return this.read(this.log.pin(), key, signal)
                 } else if (pdf && pdf.byteLength === JSON.parse(plan).len) bytes = pdf
             }
             bytes ??= withBlobs(objects, b => this.log.read(version, key, b))
             if (bytes && downloaded?.size) await this.cache.cacheObjects(downloaded, refs)
+            active.throwIfAborted()
             return bytes
         } catch (cause) {
+            active.throwIfAborted()
             if (!this.log.reduced() || !String(cause).includes('Read the original saves')) throw cause
             const pin = this.log.freeze(version)
-            await this.originals(undefined, online)
-            return this.read(this.log.remember(pin), key)
+            await this.originals(active, online)
+            active.throwIfAborted()
+            return this.read(this.log.remember(pin), key, signal)
         }
     }
 

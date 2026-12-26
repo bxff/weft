@@ -76,10 +76,11 @@
         const next = new AbortController()
         const active = AbortSignal.any([signal, next.signal])
         let version = journal.revision
-        const load = (key: string) => book.read(version, key)
+        const load = (key: string, request?: AbortSignal) => book.read(version, key, request)
         const view = await pageView(selected, journal, load, pdf, active, viewer,
             () => load('templates'))
         if (signal.aborted || blocked) return
+        view.assetFingerprint = name => book.fileFingerprint(version, selected + '/' + name)
         const draft = viewer ? undefined : book.localText(selected)
         // A link change or pagehide may clear copies before the local read
         // resolves. A later mount must check its own page and authorization.

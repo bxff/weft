@@ -554,6 +554,7 @@
         if (!current()) return
         const target = book.editorUpdate()
         if (target) verification = 'checking'
+        else editor?.imagesOnline()
         if (!editor?.idleNotebook()) {
             if (verification || status === 'saved') waitingForIdle = view
             return
@@ -842,6 +843,11 @@
         title = nav.title
         const owner = library
         const labels = history || inspecting ? undefined : book.localText(page)
+        const photos = $state({ missing: false })
+        // A live editor stays mounted under History. Its latest adopted
+        // photo can differ from both the preview and its initial journal.
+        const assetRevision = (): string => canvas === view ? displayed
+            : retained?.canvas === view ? retained.revision : journal.revision
         const view: NotebookPage = {
             preview: !!history || inspecting, paper,
             tools: history || inspecting ? undefined : tools,
@@ -867,9 +873,14 @@
                 if (!view.preview && typeof requested === 'number') void nav.remember(page).catch(() => {})
                 viewed()
             },
-            asset: async name => {
+            photos,
+            assetFingerprint: name => {
+                if (originalUnavailable(history)) return
+                return reader.fileFingerprint(assetRevision(), page + '/' + name)
+            },
+            asset: async (name, signal) => {
                 if (originalUnavailable(history)) throw Error('Original unavailable')
-                return reader.read(view === canvas ? displayed : journal.revision, page + '/' + name)
+                return reader.read(assetRevision(), page + '/' + name, signal)
             },
             status: message => {
                 if (canvas !== view) return
@@ -1823,7 +1834,8 @@
                         : typing ? 'Finish editing to save text.'
                         : excluded && trash.has(session.document) ? 'Moved to Trash. Unsynced edits stay in this browser.'
                         : excluded ? 'Sync is off. Edits stay in this browser.'
-                        : notice === 'saving' ? 'Saving…' : notice?.error || (access.localOnly && status !== 'saved' ? 'Editing offline.'
+                        : notice === 'saving' ? 'Saving…' : notice?.error || (canvas?.photos?.missing ? 'Couldn’t load an image.'
+                            : access.localOnly && status !== 'saved' ? 'Editing offline.'
                             : needsUpdate ? syncUpdate
                             : active?.availability && status === 'synced' ? '' : message)}
                     {#if active?.availability && !typing && !pendingText && !error && !notice}

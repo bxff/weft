@@ -366,7 +366,14 @@ test('offline photo erases use each insert revision when a peer adds ink', async
                     expect(items.flatMap(item => item.kind === 'line' ? [item.points[0]!.x] : []).sort()).toEqual([10, 20])
                     expect(items.flatMap(item => item.kind === 'image' ? [item.filename] : []))
                         .toEqual(scenario === 'keep second' ? [second.filename] : [])
-                    for (const photo of [first, second]) expect(await reader.read(head, page + '/' + photo.filename)).toEqual(image)
+                    for (const photo of [first, second]) {
+                        const path = page + '/' + photo.filename
+                        expect(reader.fileFingerprint(head, path)).toMatch(/^[a-f0-9]{64}$/)
+                        const stop = new AbortController()
+                        stop.abort()
+                        await expect(reader.read(head, path, stop.signal)).rejects.toMatchObject({ name: 'AbortError' })
+                        expect(await reader.read(head, path)).toEqual(image)
+                    }
                 } finally { reader.close() }
             } finally { a.close(); b.close() }
         }

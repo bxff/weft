@@ -1328,3 +1328,53 @@ test('a held warm inventory cannot block new books in the same grid', async ({ p
         await expect(visible).toHaveCount(5, { timeout: 8000 })
     } finally { release() }
 })
+
+test('an evicted photo returns on reconnect even without another notebook edit', async ({ page, browser, baseURL }) => {
+    const code = await createLibrary(page)
+    await oldChanges(page)
+    const checkpoint = page.waitForResponse(r => r.url().endsWith('/checkpoints') && r.ok())
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Photos.rmdoc', mimeType: 'application/octet-stream', buffer: await photoBook(page, 0, { side: 620, count: 1 }),
+    })
+    await openNotebook(page, 'Photos')
+    await checkpoint
+    await button(page, 'Close').click()
+    const cold = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+    const visiblePhoto = async () => cold.locator('[data-shape-type=image] img').evaluateAll(imgs =>
+        imgs.some(img => img instanceof HTMLImageElement && img.complete && img.naturalWidth > 1))
+    try {
+        await login(cold)
+        await unlock(cold, code)
+        await openNotebook(cold, 'Photos')
+        await expect.poll(visiblePhoto).toBe(true)
+        await expect(cold.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+        await button(cold, 'Close').click()
+        await expect(button(cold, 'Photos')).toBeVisible()
+        // Evict just the downloaded attachment in this disposable profile.
+        // Leave the signed checkpoint and all notebook revisions intact.
+        const evicted = await cold.evaluate(async () => {
+            const name = (await indexedDB.databases()).find(db => db.name?.startsWith('weft-encrypted/'))?.name
+            if (!name) throw Error('Missing browser journal')
+            const get = <T>(r: IDBRequest<T>) => new Promise<T>((resolve, reject) => {
+                r.onsuccess = () => resolve(r.result)
+                r.onerror = () => reject(r.error)
+            })
+            const db = await get(indexedDB.open(name))
+            try {
+                const store = db.transaction('pages', 'readwrite').objectStore('pages')
+                const ids = (await get(store.getAllKeys())).filter(k => String(k).includes('/object/'))
+                for (const id of ids) await get(store.delete(id))
+                return ids.length
+            } finally { db.close() }
+        })
+        expect(evicted).toBe(1)
+        await cold.context().setOffline(true)
+        await openNotebook(cold, 'Photos')
+        await expect(cold.locator('[data-shape-type=image]')).toHaveCount(1)
+        expect(await visiblePhoto()).toBe(false)
+        await expect(cold.getByText('Couldn’t load an image.')).toBeVisible()
+        await cold.context().setOffline(false)
+        await expect.poll(visiblePhoto, { timeout: 12000 }).toBe(true)
+        await expect(cold.getByText('Couldn’t load an image.')).toBeHidden()
+    } finally { await cold.close() }
+})

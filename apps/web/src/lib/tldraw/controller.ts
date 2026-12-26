@@ -87,6 +87,7 @@ import {
     type RichLine,
 } from './device-text-richtext'
 import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
+import { ImageLoads, imageDataUrl } from './image-load'
 import {
     nativeTextFontSpecs,
     canvasMeasure,
@@ -103,7 +104,7 @@ import { CanvasHistory, guardHistory, isReplayingHistory } from './canvas-histor
 import { canvasGroups, displayStack, validIndex } from './canvas-order'
 import { extractPlainText, projectionKeys, projectionRevision, RETRY_TEXT_PROJECTION, ShapeInkProjector } from './shape-projection'
 import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts'
-import { atom, getPointsFromDrawSegments } from 'tldraw'
+import { atom, getPointsFromDrawSegments, react } from 'tldraw'
 import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
 
 type InitialInk = [CrdtId, SceneItem][]
@@ -213,7 +214,9 @@ export interface NotebookPage {
         source?: import('../../../../../device/revisions/client').PageSource | undefined
     }
     current(): boolean
-    asset(name: string): Promise<Uint8Array | undefined>
+    asset(name: string, signal?: AbortSignal): Promise<Uint8Array | undefined>
+    assetFingerprint?(name: string): string | undefined
+    photos?: { missing: boolean }
     status(message: 'saving' | 'saved' | { error: string }): void
     ready?(): void
     committed?(revision: string): void
@@ -323,6 +326,17 @@ export class StudioController {
         this.editor = editor
         const { notebook } = this.opts
         if (!notebook.preview) notebook.journal.doc.assertWritable()
+        const photos = notebook.photos
+        if (photos) {
+            // History keeps the live editor mounted. A warning belongs to just
+            // one view, and only while a shape uses the asset (including Undo).
+            const images = editor.store.query.records('shape', () => ({ type: { eq: 'image' } }))
+            this.stopPhotos = react('Missing page photos', () => {
+                const missing = this.failedImages.get()
+                photos.missing = !!missing.size && images.get().some(shape =>
+                    shape.type === 'image' && !!shape.props.assetId && missing.has(shape.props.assetId))
+            })
+        }
         this.session = new OfflineSession(notebook.journal, (before, received, remapped) => {
             if (remapped?.size) this.remapProvisionalInk(remapped)
             this.remote(() => this.canvasHistory.receive(editor, before, received))
@@ -604,7 +618,8 @@ export class StudioController {
         this.storeUnsub = null
         this.completedDrawUnsub?.()
         this.completedDrawUnsub = undefined
-        for (const loading of this.loadingNativeImages.values()) loading.abort()
+        this.stopPhotos?.()
+        this.nativeImages.clear()
         this.onMetaChanged = null
         this.onLayersChanged = null
         if (this.debounce) clearTimeout(this.debounce)
@@ -1614,47 +1629,58 @@ export class StudioController {
         return assetId
     }
 
-    private readonly nativeImageFiles = new Map<TLAssetId, string>()
-    private readonly loadingNativeImages = new Map<TLAssetId, AbortController>()
+    private readonly nativeImages = new ImageLoads<TLAssetId>()
+    private readonly failedImages = atom('Missing native photos', new Set<TLAssetId>())
+    private stopPhotos?: () => void
 
-    private loadNativeImage(id: TLAssetId, filename: string, refresh = false): void {
-        if (!this.opts.notebook.current()) return
-        const asset = this.editor.getAsset(id)
-        if (asset?.type !== 'image' || asset.props.name !== filename) {
-            this.nativeImageFiles.delete(id)
-            return
-        }
-        const existing = this.loadingNativeImages.get(id)
-        if (refresh) existing?.abort()
-        else if (existing || asset.props.src !== EMPTY_PHOTO_SRC) return
-        this.nativeImageFiles.set(id, filename)
-        const loading = new AbortController()
-        this.loadingNativeImages.set(id, loading)
-        const install = (url: string | null) => {
-            if (this.disposed || !this.opts.notebook.current() || loading.signal.aborted || !url) return
-            const live = this.editor.getAsset(id)
-            if (live?.type === 'image' && live.props.name === filename && live.props.src !== url) {
-                // An authenticated image may finish loading in a read-only preview.
-                this.remote(() => this.editor.store.put([{ ...live, props: { ...live.props, src: url } }]))
-            }
-        }
-        void this.notebookImage(this.opts.notebook, filename).then(install).catch(() => {
-            if (!this.disposed && !loading.signal.aborted) this.opts.notebook.status({ error: 'Couldn’t load an image.' })
-        }).finally(() => {
-            if (this.loadingNativeImages.get(id) === loading) this.loadingNativeImages.delete(id)
-        })
+    private imageFailed(id: TLAssetId, failed: boolean): void {
+        const before = this.failedImages.get()
+        if (before.has(id) === failed) return
+        const next = new Set(before)
+        if (failed) next.add(id)
+        else next.delete(id)
+        this.failedImages.set(next)
+        if (failed && !this.opts.notebook.photos) this.opts.notebook.status({ error: 'Couldn’t load an image.' })
     }
 
-    private async notebookImage(notebook: NotebookPage, name: string): Promise<string> {
-        if (!/^[a-z0-9_-]{1,128}\.(png|jpe?g)$/i.test(name)) throw Error()
-        const data = await notebook.asset(name)
-        if (!data) throw Error()
-        const blob = new Blob([data.slice()], { type: /\.png$/i.test(name) ? 'image/png' : 'image/jpeg' })
-        return new Promise((resolve, reject) => {
-            const reader = new FileReader()
-            reader.onload = () => resolve(reader.result as string)
-            reader.onerror = () => reject(reader.error)
-            reader.readAsDataURL(blob)
+    // A local checkpoint can open before the relay verifies its selection.
+    // Even an unchanged journal may now have a previously evicted photo.
+    imagesOnline(): void {
+        if (!this.disposed) this.nativeImages.online((id, file) => this.loadNativeImage(id, file, true))
+    }
+
+    private loadNativeImage(id: TLAssetId, filename: string, refresh = false): void {
+        const notebook = this.opts.notebook
+        if (!notebook.current()) return
+        const asset = this.editor.getAsset(id)
+        if (asset?.type !== 'image' || asset.props.name !== filename) {
+            this.nativeImages.forget(id)
+            this.imageFailed(id, false)
+            return
+        }
+        if (!/^[a-z0-9_-]{1,128}\.(png|jpe?g)$/i.test(filename)) {
+            this.nativeImages.forget(id)
+            this.imageFailed(id, true)
+            return
+        }
+        void this.nativeImages.load(id, filename, refresh, {
+            displayed: asset.props.src === EMPTY_PHOTO_SRC ? undefined : asset.props.src ?? undefined,
+            fingerprint: () => notebook.assetFingerprint?.(filename),
+            read: signal => imageDataUrl(() => notebook.asset(filename, signal), filename, signal),
+            display: url => {
+                if (this.disposed || !notebook.current()) return
+                const live = this.editor.getAsset(id)
+                const src = url ?? EMPTY_PHOTO_SRC
+                if (live?.type === 'image' && live.props.name === filename && live.props.src !== src) {
+                    // Loading a photo is local display work, including on a read-only preview.
+                    this.remote(() => this.editor.store.put([{ ...live, props: { ...live.props, src } }]))
+                }
+                if (url) this.imageFailed(id, false)
+            },
+            failed: () => {
+                if (this.disposed || !notebook.current()) return
+                this.imageFailed(id, true)
+            },
         })
     }
 
@@ -3274,7 +3300,7 @@ export class StudioController {
             this.onMetaChanged?.()
             this.onLayersChanged?.()
             void this.settleDeviceFonts()
-            for (const [id, file] of this.nativeImageFiles) this.loadNativeImage(id, file, true)
+            for (const [id, { filename }] of this.nativeImages.entries()) this.loadNativeImage(id, filename, true)
         }), { history: 'ignore' })
     }
 }
