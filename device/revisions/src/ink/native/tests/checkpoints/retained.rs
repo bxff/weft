@@ -767,3 +767,302 @@ fn original_retired_chain_only_proves_attached_live_overlay_pens() {
         assert!(log.read("", OVERLAY, |_| Err("missing")).is_err());
     }
 }
+
+#[test]
+fn signed_retired_pen_replacements_and_genuine_tablet_return() {
+    let original = erases(48);
+    let captured = pen(&original, 4, 1);
+    let prior = *retained_scene(&captured).unwrap().items.last().unwrap().1;
+    let Value::Line((bytes, color), _, _) = prior.value else {
+        unreachable!()
+    };
+    let mut translated = bytes.to_vec();
+    translated[30..34].copy_from_slice(&42f32.to_le_bytes());
+    let mut moved = prior;
+    moved.links.id.1 += 1;
+    moved.links.left = prior.links.id;
+    moved.value = Value::Line((&translated, color), moved.links.id, Some(prior.links.id));
+    let erased = erase_tail(&captured);
+    let mut output = Writer {
+        data: erased.clone(),
+        ..Default::default()
+    };
+    moved.write(&mut output);
+    let moved = output.data;
+    assert!(retained_join(&captured, &captured, &moved).is_none());
+    for edited in [&erased, &moved] {
+        let mut initial = new_log();
+        let history = save(&initial, 1, None, &original);
+        assert!(receive(&mut initial, &history));
+        let ink = save(&initial, 2, Some(&original), &captured);
+        assert!(receive(&mut initial, &ink));
+        let edit = save(&initial, 3, Some(&captured), edited);
+        assert!(receive(&mut initial, &edit));
+        assert!(initial.pending().is_empty());
+        assert_eq!(file(&initial, ""), *edited);
+        if edited == &moved {
+            // Consecutive moves both name the original. None of the
+            // three empty rows on disk can tell us where they came from.
+            let mut after = reopen(&initial);
+            let mut again = prior;
+            again.links.id.1 += 2;
+            again.links.left = (prior.links.id.0, prior.links.id.1 + 1);
+            again.value = Value::Line((bytes, color), again.links.id, Some(prior.links.id));
+            let mut second = Writer {
+                data: erase_tail(edited),
+                ..Default::default()
+            };
+            again.write(&mut second);
+            let more = save(&after, 4, Some(edited), &second.data);
+            assert!(receive(&mut after, &more));
+            assert!(after.pending().is_empty());
+            let deleted = erase_tail(&second.data);
+            let erase = save(&after, 5, Some(&second.data), &deleted);
+            assert!(receive(&mut after, &erase));
+            let stock = import_retired_erases(&deleted).unwrap();
+            let rewrite = save(&after, 6, Some(&deleted), &stock);
+            assert!(receive(&mut after, &rewrite));
+            let mut next = Writer {
+                data: stock.clone(),
+                ..Default::default()
+            };
+            stroke(&mut next, (1, 120), END, 2, false);
+            let append = save(&after, 7, Some(&stock), &next.data);
+            assert!(receive(&mut after, &append));
+            let peer = reopen(&after);
+            assert!(peer.pending().is_empty());
+            assert_eq!(file(&peer, &edit.save.commitment), moved);
+            assert_eq!(file(&peer, &more.save.commitment), second.data);
+            assert_eq!(file(&peer, &erase.save.commitment), deleted);
+            assert_eq!(file(&peer, &rewrite.save.commitment), stock);
+            let bytes = file(&peer, "");
+            let live = live_lines(&bytes).unwrap();
+            assert_eq!(live.len(), 2);
+            assert!(live.contains_key(&(uuid([1; 16]), 51)));
+            assert!(live.contains_key(&(uuid([1; 16]), 120)));
+        }
+        let mut clean = Writer {
+            data: import_retired_erases(edited).unwrap(),
+            ..Default::default()
+        };
+        stroke(&mut clean, (1, 101), END, 2, false);
+        let returned = save(&initial, 4, Some(edited), &clean.data);
+        for order in [
+            [&history, &ink, &edit, &returned],
+            [&returned, &edit, &ink, &history],
+        ] {
+            let mut peer = new_log();
+            for package in order {
+                assert!(receive(&mut peer, package));
+            }
+            for view in [&peer, &reopen(&peer)] {
+                assert!(view.pending().is_empty());
+                assert_eq!(file(view, &history.save.commitment), original);
+                assert_eq!(file(view, &ink.save.commitment), captured);
+                assert_eq!(file(view, &edit.save.commitment), *edited);
+                assert_eq!(native_hash(&file(view, "")), native_hash(&clean.data));
+            }
+        }
+    }
+}
+
+#[test]
+fn only_proven_retired_erases_can_disappear() {
+    let original = erases(48);
+    let captured = pen(&original, 4, 1);
+    let clean = import_retired_erases(&captured).unwrap();
+    let mut unknown = Writer {
+        data: clean.clone(),
+        ..Default::default()
+    };
+    unknown.frame(&[0, 0, 0, 244], |out| out.data.extend(b"opaque"));
+    let mut omitted = clean.clone();
+    omitted.truncate(clean.len() - scene::rows(&clean).last().unwrap().len());
+    let changed = pen(&original, 4, 2);
+    let malformed = pen(&erases(47), 4, 1);
+    for after in [
+        unknown.data,
+        omitted,
+        malformed,
+        changed.clone(),
+        import_retired_erases(&changed).unwrap(),
+        clean[..clean.len() - 1].to_vec(),
+    ] {
+        assert!(retired_edit(&captured, &after).is_none());
+        held_rewrite(&captured, &after);
+    }
+    assert!(retired_edit(&column(false), &clean).is_none());
+    assert!(retired_edit(&clean, &clean).is_none());
+}
+
+#[test]
+fn stock_may_pack_verified_erasures_but_cannot_omit_or_relink_them() {
+    let mut original = Writer {
+        data: erases(48),
+        ..Default::default()
+    };
+    let start = 63;
+    // The native writer can collapse these singleton pen erasures into
+    // one interval, retaining the first left link and the last right link.
+    for clock in start..start + 6 {
+        stroke(
+            &mut original,
+            (1, clock),
+            if clock == start {
+                (1, 51)
+            } else {
+                (1, clock - 1)
+            },
+            0,
+            true,
+        );
+    }
+    let original = original.data;
+    let clean = import_retired_erases(&erases(48)).unwrap();
+    let repacked = |count, left, right| {
+        let mut w = Writer {
+            data: clean.clone(),
+            ..Default::default()
+        };
+        Item {
+            header: [0, 0, 2, 5],
+            parent: (0, 11),
+            links: Links {
+                id: (1, start),
+                left,
+                right,
+                deleted: count,
+            },
+            value: Value::Empty,
+        }
+        .write(&mut w);
+        stroke(&mut w, (1, 102), (1, start + 5), 2, false);
+        w.data
+    };
+    let stock = repacked(6, (1, 51), END);
+    let checked = retired_edit(&original, &stock).unwrap();
+    assert!(checked.conversion.is_some());
+    for bad in [
+        repacked(5, (1, 51), END),
+        repacked(6, END, END),
+        repacked(6, (1, 51), (1, 102)),
+    ] {
+        assert!(retired_edit(&original, &bad).is_none());
+    }
+    let mut author = new_log();
+    let seed = save(&author, 1, None, &original);
+    assert!(receive(&mut author, &seed));
+    let replacement = save(&author, 2, Some(&original), &stock);
+    assert!(receive(&mut author, &replacement));
+    for log in [&author, &reopen(&author)] {
+        assert!(log.pending().is_empty());
+        assert_eq!(file(log, &seed.save.commitment), original);
+        assert_eq!(file(log, ""), stock);
+    }
+}
+
+#[test]
+fn retired_conversion_requires_seen_and_proven_predecessor() {
+    let raw = pen(&erases(48), 4, 1);
+    let clean = import_retired_erases(&raw).unwrap();
+    let mut omitted = clean.clone();
+    omitted.truncate(clean.len() - scene::rows(&clean).last().unwrap().len());
+    // Supplying the hash of the old bytes to a writer that never received
+    // the signed page does not authorize even an apparently good rewrite.
+    for result in [omitted, clean] {
+        let isolated = new_log();
+        let seed = save(&isolated, 1, None, &raw);
+        let unseen = save(&isolated, 2, Some(&raw), &result);
+        for order in [[&seed, &unseen], [&unseen, &seed]] {
+            let mut peer = new_log();
+            for record in order {
+                assert!(receive(&mut peer, record));
+            }
+            assert_eq!(file(&peer, &seed.save.commitment), raw);
+            assert_eq!(peer.pending(), [INK]);
+            assert!(peer.checkpoint(&[7; 32], 0).is_err());
+        }
+    }
+}
+
+#[test]
+fn retired_stock_erase_keeps_plain_pen_evidence_and_group_rows() {
+    let mut old = Writer {
+        data: erases(48),
+        ..Default::default()
+    };
+    let group = Item {
+        header: [0, 0, 1, 8],
+        parent: (0, 11),
+        links: Links {
+            id: (1, 75),
+            left: (1, 51),
+            right: END,
+            deleted: 1,
+        },
+        value: Value::Empty,
+    };
+    let mut wrong = Writer {
+        data: old.data.clone(),
+        ..Default::default()
+    };
+    group.write(&mut old);
+    Item {
+        header: [0, 0, 2, 5],
+        ..group
+    }
+    .write(&mut wrong);
+    assert!(retired_edit(&old.data, &wrong.data).is_none());
+    held_rewrite(&old.data, &wrong.data);
+    for id in 63..69 {
+        stroke(
+            &mut old,
+            (1, id),
+            if id == 63 { (1, 51) } else { (1, id - 1) },
+            1,
+            false,
+        );
+    }
+    let mut clean = Writer {
+        data: import_retired_erases(&erases(48)).unwrap(),
+        ..Default::default()
+    };
+    Item {
+        header: [0, 0, 2, 5],
+        links: Links {
+            id: (1, 63),
+            deleted: 6,
+            ..group.links
+        },
+        ..group
+    }
+    .write(&mut clean);
+    let mut changed = Writer {
+        data: clean.data.clone(),
+        ..Default::default()
+    };
+    Item {
+        header: [0, 0, 2, 5],
+        ..group
+    }
+    .write(&mut changed);
+    group.write(&mut clean);
+    assert!(retired_edit(&old.data, &changed.data).is_none());
+    let checked = retired_edit(&old.data, &clean.data).unwrap();
+
+    let mut log = new_log();
+    let seed = save(&log, 1, None, &old.data);
+    assert!(receive(&mut log, &seed));
+    let erased = save(&log, 2, Some(&old.data), &clean.data);
+    assert!(receive(&mut log, &erased));
+    for view in [&log, &reopen(&log)] {
+        assert!(view.pending().is_empty());
+        assert_eq!(file(view, ""), clean.data);
+        assert_eq!(file(view, &seed.save.commitment), old.data);
+        assert_eq!(file(view, &erased.save.commitment), clean.data);
+        assert_ne!(
+            checked.next.normalized_hash(),
+            native_hash(&clean.data).unwrap()
+        );
+    }
+}

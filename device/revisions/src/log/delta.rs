@@ -455,10 +455,11 @@ fn fold_selected(
         | Change::Pending(_)
         | Change::ArchiveAppend(..) => {
             let mut initial = None;
+            let mut witnesses = None;
             let mut opaque = None;
             if last_drop.is_none_or(|r| prior.is_some_and(|p| r < p)) {
                 match log.base(name) {
-                    Some(Cached::Page(p)) => initial = Some(p),
+                    Some(Cached::Page(p)) => initial = Some(std::borrow::Cow::Borrowed(p)),
                     Some(Cached::Opaque(f)) => opaque = Some(f.clone()),
                     _ => (),
                 }
@@ -565,6 +566,13 @@ fn fold_selected(
             };
             for (rank, v) in active().skip(skip) {
                 let prior_patch = previous_patch.take();
+                let saw_predecessor = || {
+                    let seen = retained::observed(log, name, last_drop, rank, v).ok()?;
+                    active()
+                        .take_while(|(at, _)| *at < rank)
+                        .all(|(_, earlier)| earlier.visible(Some(seen)))
+                        .then_some(())
+                };
                 if let Change::ArchiveAppend(expected, prefix, full) = &v.data {
                     let seen = v.imported.as_deref().ok_or(UNREADABLE)?;
                     if opaque.is_some()
@@ -601,7 +609,9 @@ fn fold_selected(
                         if opaque.is_some() {
                             return Err(UNREADABLE);
                         }
-                        let raw = if let Some(page) = ink::apply_borrowed(initial, &edits) {
+                        let raw = if let Some(page) =
+                            ink::apply_borrowed(initial.as_deref(), &edits)
+                        {
                             if binding.is_some() && page.selected_conversion() {
                                 return Err(UNREADABLE);
                             }
@@ -673,9 +683,27 @@ fn fold_selected(
                         if conversion == Some((old, original)) {
                             continue;
                         }
-                        if !opaque.as_ref().is_some_and(|f| f.digest() == *old) {
-                            return Err(UNREADABLE);
+                        let prior = opaque
+                            .as_ref()
+                            .filter(|f| f.digest() == *old)
+                            .ok_or(UNREADABLE)?;
+                        if let Some(raw) = prior.retained(log).filter(|r| ink::retired_erasures(r))
+                        {
+                            // A matching digest alone does not establish that this
+                            // writer saw the earlier pens, or kept them all.
+                            if !intact || saw_predecessor().is_none() {
+                                return Err(UNREADABLE);
+                            }
+                            let verified = ink::follow_retired(witnesses.as_ref(), raw, original)
+                                .ok_or(UNREADABLE)?;
+                            if verified.conversion.as_ref() != Some(edit) {
+                                return Err(UNREADABLE);
+                            }
+                            // A stock file cannot repeat the origins of pens it
+                            // already erased. Later edits must see those facts.
+                            initial = Some(std::borrow::Cow::Owned(verified.next));
                         }
+                        witnesses = None;
                         pending = None;
                         opaque = None;
                         conversion = Some((old, original));
@@ -684,7 +712,9 @@ fn fold_selected(
                         if initial.is_none() && edits.is_empty() {
                             remember(rank, None);
                         }
-                        edits.push(edit);
+                        if initial.is_none() {
+                            edits.push(edit);
+                        }
                     }
                     Change::Opaque(prior, f) => {
                         if opaque
@@ -694,7 +724,8 @@ fn fold_selected(
                             continue;
                         }
                         let installed = if !edits.is_empty() || initial.is_some() {
-                            let n = ink::apply_borrowed(initial, &edits).ok_or(UNREADABLE)?;
+                            let n = ink::apply_borrowed(initial.as_deref(), &edits)
+                                .ok_or(UNREADABLE)?;
                             if binding.is_some() && n.selected_conversion() {
                                 return Err(UNREADABLE);
                             }
@@ -731,6 +762,7 @@ fn fold_selected(
                                 current,
                                 &mut retained_budget,
                             )?;
+                            witnesses = None;
                             opaque = Some(File::Inline(joined));
                             continue;
                         }
@@ -738,18 +770,23 @@ fn fold_selected(
                         // edit kept the column, earlier strokes and erases.
                         // Require a complete enrollment or signed migration
                         // followed by observations of that exact selection.
-                        if archive.is_none() && binding.is_none() {
-                            let follows = || {
+                        if archive.is_none() {
+                            let previous = witnesses.take();
+                            let mut follows = || {
                                 let old = opaque.as_ref()?.retained(log)?;
-                                let seen =
-                                    retained::observed(log, name, last_drop, rank, v).ok()?;
-                                if !active()
-                                    .take_while(|(at, _)| *at < rank)
-                                    .all(|(_, earlier)| earlier.visible(Some(seen)))
+                                saw_predecessor()?;
+                                let next = f.retained(log)?;
+                                if previous.is_none()
+                                    && ink::retained_join(old, old, next).is_some()
                                 {
+                                    return Some(());
+                                }
+                                let checked = ink::follow_retired(previous.as_ref(), old, next)?;
+                                if checked.conversion.is_some() {
                                     return None;
                                 }
-                                ink::retained_join(old, old, f.retained(log)?)
+                                witnesses = Some(checked.next);
+                                Some(())
                             };
                             intact = v.imported.is_some()
                                 || prior.is_none()
@@ -792,7 +829,7 @@ fn fold_selected(
                 }
                 return Ok(Cached::Opaque(f));
             }
-            let Some(page) = ink::apply_borrowed(initial, &edits) else {
+            let Some(page) = ink::apply_borrowed(initial.as_deref(), &edits) else {
                 if initial.is_none() {
                     if let Some(raw) = split_original() {
                         if binding.is_none() && ink::retained_page(raw) {
@@ -822,6 +859,11 @@ fn fold_selected(
                     {
                         state = Some(projected)
                     }
+                }
+            }
+            if state.is_none() && edits.is_empty() {
+                if let Some((_, raw)) = conversion {
+                    return Ok(Cached::Original(raw.to_vec(), page.normalized_hash()));
                 }
             }
             if state.is_none() && initial.is_none() && edits.len() == 1 {

@@ -111,14 +111,30 @@ pub(crate) fn retained_page(raw: &[u8]) -> bool {
     read(raw).is_some()
 }
 
-/// Only for a new document explicitly imported from a tablet export.
+pub(crate) fn retired_erasures(raw: &[u8]) -> bool {
+    read(raw).is_some_and(|page| {
+        page.order
+            .iter()
+            .any(|r| matches!(r, Record::Raw(b) if b[7] == 5))
+    })
+}
+
+/// For a new import or the draft of a text or photo edit. Signed inputs
+/// are immutable. Log admission independently verifies the full conversion.
 /// The 3.29 reader discards the out-of-range erasures recognized above.
 /// Preserve every other frame, including the valid erasure before them.
 #[cfg(any(test, target_arch = "wasm32"))]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn import_retired_erases(raw: &[u8]) -> Option<Vec<u8>> {
+    Some(without_retired(raw)?.0)
+}
+
+// Only a private edit proof may inspect the stripped view of a signed
+// page. The exact input and the complete captured observation stay signed.
+fn without_retired(raw: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     let page = read(raw)?;
     let mut records = page.order.iter();
+    let mut offset = 0;
     let mut clean = HEADER.to_vec();
     let mut skipped = 0;
     for row in scene::rows(raw) {
@@ -127,6 +143,9 @@ pub fn import_retired_erases(raw: &[u8]) -> Option<Vec<u8>> {
         if let Record::Raw(frame) = records.next()? {
             require(row == *frame)?;
             if row[7] == 5 {
+                if skipped == 0 {
+                    offset = clean.len();
+                }
                 skipped += row.len();
                 continue;
             }
@@ -135,7 +154,76 @@ pub fn import_retired_erases(raw: &[u8]) -> Option<Vec<u8>> {
     }
     require(skipped > 0 && clean.len() + skipped == raw.len() && records.next().is_none())?;
     changes::native_changes(None, &clean)?;
-    Some(clean)
+    Some((clean, &raw[offset..offset + skipped]))
+}
+
+pub(crate) struct RetiredEdit {
+    pub before: Vec<u8>,
+    pub next: changes::NativeCheckpoint,
+    pub conversion: Option<changes::NativeChange>,
+}
+
+// The caller has already selected an exact intact signed observation.
+// Reuse ordinary native traversal, erasures, moves and layout proof.
+// An omission is never a deletion, even when a reader drops the chain.
+pub(crate) fn retired_edit(before: &[u8], after: &[u8]) -> Option<RetiredEdit> {
+    follow_retired(None, before, after)
+}
+
+pub(crate) fn follow_retired(
+    prior: Option<&changes::NativeCheckpoint>,
+    before: &[u8],
+    after: &[u8],
+) -> Option<RetiredEdit> {
+    let (old, rows) = without_retired(before)?;
+    let clean = without_retired(after);
+    let names = authors(after)?;
+    let next = if let Some((clean, retained)) = &clean {
+        require(rows == *retained)?;
+        require(
+            authors(before)?
+                .iter()
+                .all(|(slot, id)| names.get(slot) == Some(id)),
+        )?;
+        clean.as_slice()
+    } else {
+        after
+    };
+    {
+        let page = Page::read(next, &Slots::new(&names, &names)?)?;
+        // A known photo is allowed only in the ordinary result. Its asset
+        // must still pass the log's usual reference and content checks.
+        require(!page.opaque_bytes() && page.unbound.is_empty())?;
+        // Native merging tolerates some generic tombstones. A complete
+        // replacement must retain each earlier group erasure as a group,
+        // even if another record kind would win during the merge.
+        let old_names = authors(&old)?;
+        let previous = Page::read(&old, &Slots::new(&old_names, &names)?)?;
+        for item in previous.items.values() {
+            if item.header[3] == 8 && item.value == Value::Empty {
+                require(page.items.get(&item.links.id) == Some(item))?;
+            }
+        }
+    }
+    let delta = changes::native_changes(Some(&old), next)?;
+    require(delta.original().is_none())?;
+    let merged = if let Some(prior) = prior {
+        changes::apply_borrowed(Some(prior), &[&delta])?
+    } else {
+        let initial = changes::native_changes(None, &old)?;
+        changes::apply_borrowed(None, &[&initial, &delta])?
+    };
+    let full = changes::native_changes(None, next)?;
+    let observed = changes::apply_borrowed(None, &[&full])?;
+    if merged.normalized_hash() != observed.normalized_hash() {
+        require(clean.is_none() || merged.page() == observed.page())?;
+        merged.packed_erases_match(&observed)?;
+    }
+    Some(RetiredEdit {
+        before: old,
+        next: merged,
+        conversion: clean.is_none().then_some(full),
+    })
 }
 
 pub(crate) fn retained_join(base: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {

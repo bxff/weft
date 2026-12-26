@@ -1305,3 +1305,118 @@ pub(in crate::ink) fn needs_native_pair(base: &[u8], incoming: &[u8], live: &[u8
 
 #[cfg(test)]
 mod reference;
+
+// The tablet can pack a run of erased pens into a single row. A merge
+// still has the individual boundaries from the installed copy. Verify
+// those ranges without expanding a possibly very long deletion.
+impl NativeCheckpoint {
+    pub(super) fn packed_erases_match(&self, stock: &Self) -> Option<()> {
+        require(self.conversions.is_empty() && stock.conversions.is_empty())?;
+        // An erased pen no longer carries its value on disk. Retain the
+        // original insertion evidence only for IDs in matching erasures.
+        let mut plain = BTreeSet::new();
+        let mut moves = BTreeSet::new();
+        let mut check_links = |prior: &[Move], observed: &[Move]| -> Option<()> {
+            let mut remaining: BTreeSet<_> = prior.iter().copied().collect();
+            for pair in observed {
+                require(remaining.remove(pair))?;
+            }
+            for (origin, target) in remaining {
+                moves.extend([origin, target]);
+            }
+            Some(())
+        };
+        if self.rules != stock.rules {
+            let (CheckpointRules::Moves(a), CheckpointRules::Moves(b)) =
+                (&self.rules, &stock.rules)
+            else {
+                return None;
+            };
+            let ([a], [b]) = (a.as_slice(), b.as_slice()) else {
+                return None;
+            };
+            require(a.hidden == b.hidden)?;
+            check_links(&a.retired, &b.retired)?;
+            plain.extend(a.plain.as_ref()?.iter().copied());
+            for key in b.plain.as_ref()? {
+                require(plain.remove(key))?;
+            }
+        }
+        let mut evidence = self.view.evidence.clone();
+        // Moving a pen and then erasing it leaves two empty rows on
+        // disk. Keep the witnessed move only if both rows are erased.
+        check_links(&evidence.winners, &stock.view.evidence.winners)?;
+        evidence.winners.clone_from(&stock.view.evidence.winners);
+        let mut implicit: BTreeSet<_> =
+            std::mem::take(&mut evidence.implicit).into_iter().collect();
+        for id in &stock.view.evidence.implicit {
+            require(implicit.remove(id))?;
+        }
+        evidence.implicit.clone_from(&stock.view.evidence.implicit);
+        require(evidence == stock.view.evidence)?;
+        let names = authors(self.page())?;
+        require(names == authors(stock.page())?)?;
+        let slots = Slots::new(&names, &names)?;
+        let earlier = Page::read(self.page(), &slots)?;
+        let later = Page::read(stock.page(), &slots)?;
+        require(
+            earlier.extensions.is_empty()
+                && later.extensions.is_empty()
+                && earlier.format == later.format,
+        )?;
+        let erased = |i: &Item| {
+            matches!(i.header[3], 5 | 8) && i.value == Value::Empty && i.links.deleted != 0
+        };
+        // Repacking pens can reorder existing group tombstones. A group
+        // tombstone must still match in full, including its exact range.
+        // PageInfo load statistics can change on opening. Its header,
+        // fields and any extension bytes must still agree (format above).
+        let stable = |p: &Page, row: &Record| match row {
+            Record::Raw(bytes) if bytes[7] == 10 => false,
+            Record::Item(key) if p.items.get(key).is_some_and(erased) => false,
+            _ => true,
+        };
+        let a = scene::rows(self.page())
+            .zip(&earlier.order)
+            .filter(|(_, r)| stable(&earlier, r))
+            .map(|(b, _)| b);
+        let b = scene::rows(stock.page())
+            .zip(&later.order)
+            .filter(|(_, r)| stable(&later, r))
+            .map(|(b, _)| b);
+        require(a.eq(b))?;
+        let mut parts: HashMap<_, _> = earlier
+            .items
+            .values()
+            .filter(|i| erased(i))
+            .map(|i| (i.links.id, i))
+            .collect();
+        for run in later.items.values().filter(|i| erased(i)) {
+            let mut key = run.links.id;
+            let mut left = run.links.left;
+            while key.1 < run.end() {
+                let part = parts.remove(&key)?;
+                require(
+                    (run.header[3] == 5 || part.links.deleted == run.links.deleted)
+                        && part.parent == run.parent
+                        && part.header == run.header
+                        && part.links.left == left
+                        && part.links.right == run.links.right
+                        && part.end() <= run.end(),
+                )?;
+                if run.header[3] == 5 {
+                    if part.links.deleted == 1 {
+                        plain.remove(&key);
+                        moves.remove(&resolved(key, &names));
+                    }
+                    if run.links.deleted > 1 {
+                        implicit.remove(&resolved(key, &names));
+                    }
+                }
+                key.1 = part.end();
+                left = (key.0, key.1 - 1);
+            }
+        }
+        require(parts.is_empty() && implicit.is_empty() && plain.is_empty() && moves.is_empty())
+    }
+}
