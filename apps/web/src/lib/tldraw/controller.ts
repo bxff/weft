@@ -96,7 +96,7 @@ import {
 } from './text-metrics'
 import { computeAnchorOffsets } from './text-anchor-layout'
 import { PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT, LEGACY_NOTEBOOK_HEIGHT, LEGACY_NOTEBOOK_WIDTH,
-    PDF_INK_PER_PT, notebookWidth } from './sheet'
+    PDF_INK_PER_PT, notebookPaper, notebookWidth } from '@weft/rm-ink/sheet'
 import { drawableRect, pdfHighlightRecord, type PdfHighlightShape } from './PdfHighlightShapeUtil'
 import { imageFrame, imageVertices, type ImageFrame } from './image-texture'
 import { CanvasHistory, guardHistory, isReplayingHistory } from './canvas-history'
@@ -238,7 +238,7 @@ export interface ControllerOptions {
     onDeviceTextConflict?: (draft: DeviceTextConflict | null) => void
 }
 
-export { PAPER_PRO_SCREEN_WIDTH, PDF_INK_PER_PT } from './sheet'
+export { PAPER_PRO_SCREEN_WIDTH, PDF_INK_PER_PT } from '@weft/rm-ink/sheet'
 export interface PageGeometry {
     /** Writable page rect in tldraw page-space px. */
     x: number
@@ -658,14 +658,11 @@ export class StudioController {
     /** Page rect derived from the native paper size and visible content. */
     getPageGeometry(): PageGeometry {
         let maxY = -Infinity
-        let isPaperProScene = false
+        const { pro: isPaperProScene } = notebookPaper(this.session.document.blocks)
         // Use the rendered anchor positions when extending the bottom of the page.
         const anchorOff = this.anchorOffsetByItem()
         for (const block of this.session.document.blocks) {
-            if (block.type === 'sceneInfo' && block.paperSize) {
-                isPaperProScene ||= block.paperSize.includes(PAPER_PRO_SCREEN_WIDTH) &&
-                    block.paperSize.includes(PAPER_PRO_SCREEN_HEIGHT)
-            } else if (block.type === 'sceneGlyphItem' && !block.deletedLength && block.glyph) {
+            if (block.type === 'sceneGlyphItem' && !block.deletedLength && block.glyph) {
                 const off = anchorOff.get(crdtIdKey(block.itemId))
                 for (const rect of block.glyph.rectangles) {
                     if (!drawableRect(rect)) continue
