@@ -2,7 +2,7 @@
 //! its own index in the private library.
 
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -36,6 +36,9 @@ pub struct Store {
     recent: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
     extra_files: Arc<std::sync::Mutex<Option<ExtraFiles>>>,
     pub(crate) stock_owns_index: bool,
+    // Only the stopped paired scan owns the strong reference. A cloned
+    // store cannot keep that generation's handoff alive after it returns.
+    pub(crate) stopped_downloads: std::sync::Weak<BTreeMap<String, FileStamp>>,
     #[cfg(target_os = "linux")]
     editor_page_locks: bool,
 }
@@ -88,6 +91,19 @@ pub(crate) fn read_stable(
 }
 
 impl FileStamp {
+    pub(crate) fn download_marker(metadata: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if !metadata.is_file()
+            || metadata.len() != 0
+            || metadata.nlink() != 1
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o022 != 0
+        {
+            return None;
+        }
+        Self::from_metadata(metadata)
+    }
+
     #[cfg(unix)]
     pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
@@ -125,6 +141,7 @@ impl Store {
             recent: Arc::default(),
             extra_files: Arc::default(),
             stock_owns_index: false,
+            stopped_downloads: std::sync::Weak::new(),
             #[cfg(target_os = "linux")]
             editor_page_locks: false,
         }
@@ -160,19 +177,26 @@ impl Store {
     // guards. Never open it, infer staleness from its contents or remove
     // it. A dangling link still occupies the lock's name.
     pub(crate) fn check_local_lock(&self, doc: &str) -> io::Result<()> {
-        // xochitl also checks .dirty before clearing pending changes.
-        // Leave the live document to xochitl until both paths disappear.
-        for suffix in ["lock", "dirty"] {
-            match self
-                .xochitl_dir
-                .join(format!("{doc}.{suffix}"))
-                .symlink_metadata()
-            {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        // rm-sync leaves an empty .dirty for xochitl after moving a download.
+        // No editor runs in the stopped worker's private library. Only the
+        // exact notification inventoried there may remain during capture.
+        let downloads = self.stopped_downloads.upgrade();
+        let marker = downloads
+            .as_ref()
+            .filter(|_| self.stock_owns_index)
+            .and_then(|m| m.get(doc));
+        for (suffix, expected) in [("lock", None), ("dirty", marker)] {
+            let path = self.xochitl_dir.join(format!("{doc}.{suffix}"));
+            let clear = match path.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => expected.is_none(),
                 Err(e) => return Err(e),
+                Ok(info) => expected
+                    .is_some_and(|stamp| FileStamp::download_marker(&info).as_ref() == Some(stamp)),
+            };
+            if !clear {
                 // incomplete() distinguishes OS lock contention from partial
                 // downloads by the presence of a raw OS error.
-                Ok(_) => return Err(io::Error::from_raw_os_error(libc::EWOULDBLOCK)),
+                return Err(io::Error::from_raw_os_error(libc::EWOULDBLOCK));
             }
         }
         Ok(())

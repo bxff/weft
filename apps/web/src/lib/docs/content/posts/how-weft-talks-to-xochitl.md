@@ -182,6 +182,12 @@ syncStatusChanged (i)s          (1,), …
 
 The empty reply just means the call returned. `0` means busy and `1` means success. Values from `2` through `9` end the batch with an error. We start listening before making the call and ignore statuses up to the reply, otherwise we can end up counting the previous sync’s success twice. After 90 seconds without a final status Weft stops the worker and checks the files before bringing changes back.
 
+There’s a small catch to running two copies. After a download, `rm-sync` can leave an empty file called `D.dirty` next to the notebook. When `xochitl` gets the update or loads the entry, it looks for that file and removes it. On the side where you write, Weft waits.
+
+Who removes it in the second directory? Nobody. We once waited there too. Restarting Weft just found the same empty file.
+
+Now [the paired scan](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/encrypted/library/mirror.rs) waits for the private service to stop. It records the marker’s identity, checks the actual notebook and checks the marker again before letting the service run. An empty marker can sit next to a half-downloaded PDF. In that case Weft keeps the pieces it has and lets the service fetch the rest. A `.lock` still stops the write on either side.
+
 You can reproduce the two-file signal with [the wire test](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/dbus/tests.rs). It starts a private bus and skips the check if `dbus-daemon` is missing.
 
 ```sh
