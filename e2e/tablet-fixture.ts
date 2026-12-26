@@ -26,8 +26,8 @@ async function inventory(stream: string): Promise<{ generation: number; tag: str
     return response.json()
 }
 
-async function seedCover(name: string, photo = false) {
-    const id = await owner.createItem('notebook', name)
+async function seedCover(name: string, photo = false, parent = '') {
+    const id = await owner.createItem('notebook', name, parent)
     const { book, tip, library } = await owner.open(id)
     try {
         const [page] = await book.pages(tip)
@@ -142,6 +142,17 @@ try {
         case 'covers':
             for (const name of ['A', 'B', 'C', 'D']) console.log(await seedCover(name))
             break
+        case 'nested-covers': {
+            const folder = await owner.createItem('folder', 'Fieldwork')
+            const trash = await owner.createItem('folder', 'Old work')
+            console.log(await seedCover('Field notes', false, folder))
+            console.log(await seedCover('Off', false, folder))
+            console.log(await seedCover('Removed', false, trash))
+            const item = (name: string) => owner.list().find(i => i.metadata.visibleName === name)!
+            await owner.setSync(item('Off').document, false)
+            await owner.trashFolder(trash, item('Old work').listingRevision)
+            break
+        }
         case 'photo': console.log(await seedCover('Photo', true)); break
         case 'redirect-cover':
         case 'note-cover': {

@@ -26,7 +26,11 @@
         error: string
     } = $props()
 
-    const cover = previews(() => library, () => online, () => revision, () => opening || busy || !!moving || !!dragged)
+    const cover = previews(() => library, () => online, () => revision, () => opening || busy || !!moving || !!dragged, () => {
+        if (readOnly) return []
+        const shown = new Set(notebooks.map(item => item.document))
+        return library.list(true).filter(item => item.kind !== 'folder' && !item.availability && !shown.has(item.document))
+    })
     let selected = $state.raw<string[]>([])
     let moving = $state.raw<Item[]>()
     let dragged = $state.raw<Item>()

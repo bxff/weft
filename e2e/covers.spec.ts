@@ -784,3 +784,150 @@ test('one slow distant notebook does not block all later covers', async ({ page,
     await expect(drawn).toHaveCount(4)
     expect(reads).toBe(4)
 })
+
+test('a cold grid seeds encrypted previews for the next browser without opening any notebook', async ({ page, browser, baseURL }) => {
+    const code = await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    const scopes = (await tablet('covers')).split('\n')
+    const offers = new Set<string>()
+    const writes: string[] = []
+    page.on('response', response => {
+        const path = new URL(response.url()).pathname
+        if (path.endsWith('/browser-cover') && response.status() === 204)
+            offers.add(path.split('/').at(-2)!)
+        if (/\/(append|window|commit)$/.test(path)) writes.push(path)
+    })
+    await page.goto('/library')
+    const painted = '.wf-library-cover img[src^="blob:"]'
+    await expect(page.locator(painted)).toHaveCount(4)
+    await expect.poll(() => [...offers].sort(), { timeout: 9_000 }).toEqual(scopes.sort())
+    expect(writes).toEqual([])
+
+    const sheets = (tab: Page) => tab.locator(painted).evaluateAll(async nodes =>
+        Promise.all((nodes as HTMLImageElement[]).map(async img => {
+            await img.decode()
+            const canvas = document.createElement('canvas')
+            canvas.width = img.naturalWidth
+            canvas.height = img.naturalHeight
+            const ctx = canvas.getContext('2d')!
+            ctx.drawImage(img, 0, 0)
+            const rgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+            const hash = await crypto.subtle.digest('SHA-256', rgba)
+            return [img.dataset.document, ...new Uint8Array(hash)]
+        })).then(items => items.sort()))
+    const original = await sheets(page)
+    const next = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+    try {
+        const hits: string[] = [], reads: string[] = []
+        next.on('request', request => {
+            const path = new URL(request.url()).pathname
+            if (!scopes.some(scope => path.includes('/' + scope + '/'))) return
+            if (path.endsWith('/cover')) hits.push(path)
+            if (/\/(read|append|window|browser-cover)$|\/objects\//.test(path)) reads.push(path)
+        })
+        await login(next)
+        await unlock(next, code)
+        const images = next.locator(painted)
+        await expect(images).toHaveCount(4)
+        await expect.poll(async () => (await pixels(images.first()))?.marks ?? 0).toBeGreaterThan(20)
+        expect(await sheets(next)).toEqual(original)
+        expect(hits).toHaveLength(4)
+        expect(reads).toEqual([])
+    } finally { await next.close() }
+})
+
+test('a folder need not be visited to prepare its cover, but disabled and trashed books stay private', async ({ page, baseURL }) => {
+    await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    const [note, off, trash] = (await tablet('nested-covers')).split('\n')
+    const excluded: string[] = []
+    let reads = 0, offers = 0
+    page.on('request', request => {
+        const path = new URL(request.url()).pathname
+        if (path.includes('/' + off + '/') || path.includes('/' + trash + '/')) excluded.push(path)
+        if (path.endsWith('/' + note + '/read')) reads++
+        if (path.endsWith('/browser-cover')) offers++
+    })
+    const sent = page.waitForResponse(r => r.url().endsWith('/' + note + '/browser-cover') && r.status() === 204)
+    await page.goto('/library')
+    await expect(button(page, 'Fieldwork')).toBeVisible()
+    await expect(page.locator('.wf-library-cover img')).toHaveCount(0)
+    await sent
+    expect(reads).toBe(1)
+    await button(page, 'Fieldwork').click()
+    await expect.poll(async () => (await pixels(button(page, 'Field notes').locator('img')))?.marks ?? 0).toBeGreaterThan(20)
+    expect(offers).toBe(1)
+    expect(reads).toBe(1)
+    expect(excluded).toEqual([])
+})
+
+test('a damaged offer falls back to a verified small sheet, without re-uploading or looping', async ({ page, browser, baseURL }) => {
+    const code = await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    const scope = await tablet('photo')
+    const sent = page.waitForResponse(r => r.url().endsWith('/' + scope + '/browser-cover') && r.status() === 204)
+    await page.goto('/library')
+    await sent
+    const next = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+    try {
+        let hits = 0, uploads = 0, reads = 0
+        await next.route('**/' + scope + '/cover', async route => {
+            hits++
+            const response = await route.fetch()
+            const body = await response.body()
+            body[body.length - 1] = body.at(-1)! ^ 1
+            await route.fulfill({ response, body })
+        })
+        next.on('request', request => {
+            if (request.url().endsWith('/browser-cover')) uploads++
+            if (request.url().endsWith('/' + scope + '/read')) reads++
+        })
+        await login(next)
+        await unlock(next, code)
+        const cover = next.locator('.wf-library-cover img')
+        await expect.poll(async () => (await pixels(cover))?.marks ?? 0).toBeGreaterThan(20)
+        const refreshed = next.waitForResponse(r => r.url().endsWith('/changes') && r.ok())
+        await next.reload()
+        await refreshed
+        await expect.poll(async () => (await pixels(cover))?.marks ?? 0).toBeGreaterThan(20)
+        expect({ hits, uploads, reads }).toEqual({ hits: 1, uploads: 0, reads: 1 })
+    } finally { await next.close() }
+})
+
+test('entering a folder cannot bring back an old cover when the replacement was interrupted', async ({ page, baseURL }) => {
+    await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    await page.goto('/library')
+    await createItem(page, 'Fieldwork', 'folder')
+    await button(page, 'Fieldwork').click()
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Color.pdf', mimeType: 'application/pdf', buffer: colorPagesPdf(['1 0 0']),
+    })
+    const image = page.locator('.wf-library-cover img')
+    await expect.poll(async () => (await pixels(image))?.red ?? 0).toBeGreaterThan(20_000)
+    await button(page, 'Back to Library').click()
+    await expect(image).toHaveCount(0)
+
+    let resume!: () => void
+    const blocked = new Promise<void>(resolve => { resume = resolve })
+    const sizes = page.waitForRequest(r => r.url().endsWith('/sizes') && !!r.headers().accept?.includes('covers'))
+    await page.route('**/sizes', async route => {
+        await blocked
+        await route.fulfill({ status: 503 }).catch(() => {})
+    })
+    try {
+        await tablet('replace-paper')
+        await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+        await sizes
+        await page.route('**/changes', route => route.fulfill({ status: 503 }))
+        const retried = page.waitForRequest(r => r.url().endsWith('/sizes') || r.url().endsWith('/changes'))
+        await button(page, 'Fieldwork').click()
+        await expect(image).toHaveCount(1)
+        await retried
+        await expect(image).not.toHaveAttribute('src', /.+/)
+    } finally { resume() }
+    await page.unroute('**/changes')
+    await page.unroute('**/sizes')
+    await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+    await expect.poll(async () => (await pixels(image))?.green ?? 0).toBeGreaterThan(20_000)
+})

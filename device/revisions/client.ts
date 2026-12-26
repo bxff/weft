@@ -1187,7 +1187,7 @@ export class Library {
         return { directory: profileDirectory(library, key, relay, directory.from, pins), sync }
     }
 
-    async syncedSizes(signal?: AbortSignal, selected?: ReadonlySet<string>, useCover?: Map<string, 'offered' | 'checkpoint'>) {
+    async syncedSizes(signal?: AbortSignal, selected?: ReadonlySet<string>, useCover?: Map<string, 'offered' | 'checkpoint' | 'preferred'>) {
         const { entries, root, trash, excluded } = this.#current
         const docs = new Map<string, string>()
         for (const { book, document } of entries) {
@@ -1210,7 +1210,7 @@ export class Library {
                 const document = docs.get(scope)!
                 if (preview) {
                     if (this.#obsoleteCovers.has(cell.prior)) return
-                    useCover.set(document, cell.checkpoint === true ? 'checkpoint' : 'offered')
+                    useCover.set(document, cell.checkpoint === true ? 'checkpoint' : cell.renderable === true ? 'preferred' : 'offered')
                 }
                 result.set(document, size)
             })
@@ -1394,16 +1394,17 @@ export class Library {
             return saved ? result : (await this.cover(document, signal))?.cached
         }
         // A scratch download cannot contain this browser's queued edits.
+        const mayTransfer = () => active() && !session.trash.has(document)
         const canDownload = async () => {
             if (slot.local && (await LocalLog.pendingStreams(store)).includes(book.library)) return false
-            return active()
+            return mayTransfer()
         }
-        // Only a local render with a verified sheet fingerprint can seed
-        // another profile. A downloaded tablet thumbnail has no such proof.
+        // A scratch reader verifies the same sheet as a locally opened book.
+        // A downloaded thumbnail has no input proof and cannot be reoffered.
         const offer = async (tag: string, limit: PreviewAllowance, sent: () => void) => {
             const current = candidate
-            if (!slot.local || !current?.input || !current.image ||
-                current.tag !== tag || !active() || limit.requests <= 0 || !await canDownload()) return
+            if (!current?.input || !current.image || current.tag !== tag || !mayTransfer() || limit.requests <= 0 ||
+                (await LocalLog.pendingStreams(store)).includes(book.library) || !mayTransfer()) return
             const vault = Vault.from_hex(book.library, book.key)
             let data: Uint8Array | undefined
             try { data = paperPacket(vault, current) } finally { vault.free() }
@@ -1411,7 +1412,7 @@ export class Library {
             const stop = AbortSignal.any([lifetime, AbortSignal.timeout(6000)])
             const authorization = 'Bearer ' + await credential(session.token, stop)
             stop.throwIfAborted()
-            if (!active() || limit.requests <= 0 || limit.bytes < data.length) return
+            if (!mayTransfer() || limit.requests <= 0 || limit.bytes < data.length) return
             limit.requests--
             limit.bytes -= data.length
             sent()

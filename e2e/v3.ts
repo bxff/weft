@@ -19,7 +19,7 @@ export function notebookAppend(request: Request, directory: string) {
     return request.method() === 'POST' && !!match && match[1] !== directory
 }
 
-type Action = 'covers' | 'photo' | 'blank-paper' | 'status' | 'search' | 'untag'
+type Action = 'covers' | 'nested-covers' | 'photo' | 'blank-paper' | 'status' | 'search' | 'untag'
     | 'replace-paper' | 'redirect-cover' | 'note-cover'
 export type LabelErase = ['pierce-label'] | ['erase-glyphs', number, ...number[]]
 
