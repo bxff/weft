@@ -18,6 +18,10 @@ const folderParent = S.Union([uuid, S.Literal('')])
 const page = { document: uuid, page: uuid }
 const change = { ...page, revision }
 const read = { ...page, revision: S.optionalKey(revision) }
+const inspect = { ...read, source: S.optionalKey(revision).annotate({
+    description: 'Earlier ID from page_history for this page. Omit for the current version.',
+}) }
+const afterPage = S.Union([uuid, S.Null])
 const pagination = {
     offset: S.optionalKey(S.Int.check(S.isGreaterThanOrEqualTo(0))),
     limit: S.optionalKey(S.Int.check(S.isBetween({ minimum: 1, maximum: 200 }))),
@@ -91,7 +95,7 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
         { ...pagination, query: S.optionalKey(S.String.check(S.isMaxLength(256))) }, async (lib, input) => {
             const found = visible(lib).filter(d => !input.query || d.metadata.visibleName.toLowerCase().includes(input.query.toLowerCase()))
             const result = batch(found.map(d => ({ document: d.document, name: d.metadata.visibleName, kind: d.kind,
-                parent: scope ? undefined : d.metadata.parent, availability: d.availability })), input)
+                pinned: !!d.metadata.pinned, parent: scope ? undefined : d.metadata.parent, availability: d.availability })), input)
             return write && !scope ? { ...result, directoryRevision: lib.directoryRevision } : result
         })
 
@@ -102,8 +106,20 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
             return { revision: tip, ...pages, items: pages.items.map(page => ({ page, name: names[page] })) }
         }))
 
+    function inspectPage(lib: Library, input: { document: string; page: string; revision?: string | undefined; source?: string | undefined },
+        use: (book: Notebook, version: string) => Promise<Result>) {
+        return open(lib, input, async (book, tip) => {
+            if (!input.source) return use(book, tip)
+            // Pin the historical selection in this session. Never treat a save
+            // from another page as a version the caller can restore here.
+            if (input.source === tip || !book.pageVersions(tip, input.page).some(v => v.id === input.source))
+                throw new InputError('Choose an earlier version of this page from page_history.')
+            return use(book, input.source)
+        })
+    }
+
     add('read_page', 'Inspect native layers and strokes, plus editable tldraw shapes and their projected strokes. Supply strokeId for native samples. V2 width and speed are uint16, direction and pressure are bytes. Coordinates are native, x right and y down. IDs belong to this revision.',
-        { ...read, ...pagination, strokeId: S.optionalKey(S.String.check(S.isMaxLength(80))) }, (lib, input) => open(lib, input, async (book, tip) => {
+        { ...inspect, ...pagination, strokeId: S.optionalKey(S.String.check(S.isMaxLength(80))) }, (lib, input) => inspectPage(lib, input, async (book, tip) => {
             const data = await book.page(tip, input.page, true)
             const view = scene(data)
             if (input.strokeId !== undefined) {
@@ -121,7 +137,7 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
         }))
 
     add('render_ink', 'View visible native ink. Blank regions may contain text, PDF or images. Check warnings.',
-        { ...read, viewport: S.optionalKey(viewport) }, (lib, input) => open(lib, input, async (book, tip) =>
+        { ...inspect, viewport: S.optionalKey(viewport) }, (lib, input) => inspectPage(lib, input, async (book, tip) =>
             ({ revision: tip, ...render(await book.page(tip, input.page, true), input.viewport) })))
 
     function previewPlan(lib: Library, input: Plan & { viewport?: typeof viewport.Type | undefined }) {
@@ -144,15 +160,55 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
         (remember ? ' Use apply_preview to save this exact batch by previewId.' : ''),
         { ...change, ops, viewport: S.optionalKey(viewport) }, previewPlan)
 
-    add('read_text', 'Read the native typed text of a page.', read, (lib, input) =>
-        open(lib, input, async (book, tip) => ({ revision: tip, text: await book.text(tip, input.page) })))
+    add('read_text', 'Read the native typed text of a page.', inspect, (lib, input) =>
+        inspectPage(lib, input, async (book, tip) => ({ revision: tip, text: await book.text(tip, input.page) })))
 
     add('page_history', 'Review saved page versions, newest first. The first entry is current.',
         { ...read, ...pagination }, (lib, input) => open(lib, input, async (book, tip) => {
             return { revision: tip, ...batch(book.pageVersions(tip, input.page), input) }
         }))
 
+    function position(order: string[], after: string | null | undefined) {
+        if (after === undefined) return order.length
+        if (after === null) return 0
+        const index = order.indexOf(after)
+        if (index < 0) throw new InputError('Choose another page in this notebook from list_pages.')
+        return index + 1
+    }
+
+    add('add_page', 'Insert a blank page after a page ID. Omit after to append or pass null for the first position. Check list_pages before retrying.',
+        { document: uuid, revision, after: S.optionalKey(afterPage) }, (lib, input) => open(lib, input, async (book, tip, order) => {
+            const page = crypto.randomUUID()
+            order.splice(position(order, input.after), 0, page)
+            return { page, revision: await book.updatePageOrder(tip, order, page) }
+        }), true)
+
+    add('move_page', 'Move a page after another page ID in this document. Pass null for the first position.',
+        { ...change, after: afterPage }, (lib, input) => open(lib, input, async (book, tip, order) => {
+            const remaining = order.filter(id => id !== input.page)
+            remaining.splice(position(remaining, input.after), 0, input.page)
+            return { page: input.page, revision: await book.updatePageOrder(tip, remaining) }
+        }), true)
+
+    add('rename_page', 'Set the page name shown by list_pages. This does not edit typed text on the page.',
+        { ...change, name: S.String.check(S.isBetweenLength(1, 256), S.isTrimmed()) }, (lib, input) => open(lib, input, async (book, tip) =>
+            ({ page: input.page, revision: await book.updatePageName(tip, input.page, input.name, 'exact') })), true)
+
     if (!scope) {
+        const selection = { document: uuid, directoryRevision: revision }
+        async function update(lib: Library, input: { document: string; directoryRevision: string }, patch: { name: string } | { pinned: boolean }) {
+            const item = visible(lib).find(d => d.document === input.document)
+            if (!item) throw new InputError('Unknown item. Check list_documents.')
+            if (lib.directoryRevision !== input.directoryRevision) throw new InputError('Item changed. Check list_documents and try again.')
+            if (item.availability) throw new InputError('Open this item on your tablet to sync it before editing.')
+            await lib.updateItem(item.document, item.listingRevision, patch, input.directoryRevision)
+            return { document: item.document, ...patch }
+        }
+
+        add('rename_item', 'Rename an item using the directoryRevision from list_documents. Refresh the listing after editing.',
+            { ...selection, name }, (lib, input) => update(lib, input, { name: input.name }), true)
+        add('set_pinned', 'Pin or unpin an item using the directoryRevision from list_documents. Refresh the listing after editing.',
+            { ...selection, pinned: S.Boolean }, (lib, input) => update(lib, input, { pinned: input.pinned }), true)
         add('create_notebook', 'Create a blank synced notebook at the library root. Check list_documents before retrying.',
             { name }, async (lib, input) =>
                 ({ document: await lib.createItem('notebook', input.name) }), true)

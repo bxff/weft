@@ -1763,7 +1763,7 @@ export class Library {
 
     // The directory and notebook move together. A pen edit may change the
     // notebook tip while a move is in flight, so retry from the new pair.
-    async updateItem(document: string, revision: string, patch: ListingPatch) {
+    async updateItem(document: string, revision: string, patch: ListingPatch, reviewed?: string) {
         if (typeof revision !== 'string' || !patch || typeof patch !== 'object' || !Object.keys(patch).length ||
             Object.keys(patch).some(k => !['name', 'parent', 'pinned'].includes(k) || patch[k as keyof ListingPatch] === undefined) ||
             patch.parent !== undefined && typeof patch.parent !== 'string' ||
@@ -1771,7 +1771,7 @@ export class Library {
             throw Error('Invalid library change')
         const request = { ...patch }
         if (request.name !== undefined) request.name = itemName(request.name)
-        return this.#update(new Map([[document, revision]]), request)
+        return this.#update(new Map([[document, revision]]), request, undefined, reviewed)
     }
 
     async moveItems(items: readonly { document: string; listingRevision: string }[], source: string, parent: string, reviewed?: string) {
@@ -3512,7 +3512,13 @@ export class Notebook {
         })
     }
 
-    async updatePageName(parent: string, page: string, name: string) {
+    async updatePageName(parent: string, page: string, name: string, mode: 'merge' | 'exact' = 'merge') {
+        if (mode === 'exact') return this.edit(async () => {
+            await this.pull()
+            this.exactParent(parent)
+            const changes = await this.pageRename(parent, page, name)
+            return changes ? this.commitExact(parent, changes) : parent
+        })
         if (!this.sameVersion(parent,this.head(this.library))) throw Object.assign(Error('Read the page again'), { status: 409 })
         const changes = await this.pageRename(parent, page, name)
         return changes ? this.commitLive(parent, changes) : parent
@@ -3535,7 +3541,16 @@ export class Notebook {
         return this.edit(() => this.editOrder(parent, pages, change))
     }
 
-    private async editOrder(parent: string, pages: string[], change?: { add: string } | { retire: string }) {
+    // Scripted page changes must not land in the browser's offline retry queue.
+    updatePageOrder(parent: string, pages: string[], add?: string) {
+        return this.edit(async () => {
+            await this.pull()
+            this.exactParent(parent)
+            return this.editOrder(parent, pages, add ? { add } : undefined, true)
+        })
+    }
+
+    private async editOrder(parent: string, pages: string[], change?: { add: string } | { retire: string }, exact = false) {
         const before = await this.read(parent, 'content')
         if (!before) throw Error('Reopen the notebook before moving pages')
         this.requireParent(parent)
@@ -3548,7 +3563,7 @@ export class Notebook {
         const changes = new EditSet()
         changes.put('content', before, after)
         if (add) changes.put(add + '/ink', undefined, RmDocument.empty(actor).serialize())
-        return this.recordEdit(parent, changes)
+        return exact ? this.commitExact(parent, changes) : this.recordEdit(parent, changes)
     }
 
     async pdfPages(tip:string) {

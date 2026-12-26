@@ -1045,6 +1045,39 @@ test('a PDF gains its first annotation without changing the source or following 
     }
 })
 
+test('a scripted rename racing a page insert commits only one change and queues neither', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const { key } = await relay.store.mintApiKey('owner', 'test')
+    const token = async () => key
+    const library = await Library.create(url, token, new MemoryStorage())
+    try {
+        const document = await library.createItem('notebook', 'Draft')
+        const peer = await Library.recover(library.keyFile, url, token, new MemoryStorage())
+        const first = await library.open(document)
+        const second = await peer.open(document)
+        try {
+            const page = (await first.book.pages(first.tip))[0]!
+            const extra = crypto.randomUUID()
+            const results = await Promise.allSettled([
+                first.book.updatePageName(first.tip, page, 'Revised', 'exact'),
+                second.book.updatePageOrder(second.tip, [page, extra], extra),
+            ])
+            expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1)
+            expect(results.find(r => r.status === 'rejected')?.reason).toMatchObject({ status: 409 })
+            const renamed = results[0].status === 'fulfilled'
+            for (const { book } of [first, second]) {
+                expect(await book.pending()).toEqual([])
+                await book.pull()
+                const tip = book.editorTip()
+                expect(await book.pages(tip)).toEqual(renamed ? [page] : [page, extra])
+                expect(await book.pageNames(tip)).toEqual(renamed ? { [page]: 'Revised' } : {})
+            }
+        } finally { first.book.close(); second.book.close(); peer.close() }
+    } finally { library.close(); await relay.stop() }
+})
+
 test('encrypted page names follow the page, independently of ink and native order', async () => {
     await using db = await testDatabase()
     const relay = await startCloud({ db: db.url, port: 0, testLocal: true })

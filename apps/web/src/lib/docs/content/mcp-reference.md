@@ -3,7 +3,7 @@ title: MCP reference
 description: Inputs, output and access modes for every Weft MCP tool, native ink operation and tldraw command.
 ---
 
-See [all 14 tools and their access requirements](/docs/mcp#available-tools) or [connect an agent](/docs/mcp#connect-your-client). The examples use Weft CLI 0.1.15.
+See [all tools and their access requirements](/docs/mcp#available-tools) or [connect an agent](/docs/mcp#connect-your-client). This reference follows the source build. Check which tools you have with `weft tool --write`.
 
 For an MCP client, use the [agent guide](/mcp/agent.md), [tool schemas](/mcp/tools.json) and [brush settings](/mcp/brushes.json). The schemas show the tools available with write access to the whole library. Call `tools/list` to see which ones your connection offers.
 
@@ -22,9 +22,11 @@ Add a tool name to either `weft tool` command to call it with JSON on stdin. Use
 
 ## Library
 
-- **`list_documents`** accepts optional `query` (case-insensitive name substring, up to 256 characters), `offset` and `limit`. Each result has `document`, `name` and `kind`. Check `availability` before opening. Unscoped results include `parent`. With write access to the whole library you also get `directoryRevision`.
+- **`list_documents`** accepts optional `query` (case-insensitive name substring, up to 256 characters), `offset` and `limit`. Each result has `document`, `name`, `kind` and `pinned`. Check `availability` before opening. Unscoped results include `parent`. With write access to the whole library you also get `directoryRevision`.
 - **`list_pages`** takes `document` and optional `revision`, `offset` and `limit`. Returns page IDs and names in reading order, plus the current notebook revision.
 - **`create_notebook`** takes a trimmed `name` of 1–128 characters. Creates a blank notebook at the root and returns `document`. Check for an existing copy before retrying.
+- **`rename_item`** takes `document`, `directoryRevision` and a trimmed `name` of 1–128 characters.
+- **`set_pinned`** takes `document`, `directoryRevision` and `pinned` (true or false). Check the current `pinned` value in `list_documents`. Get a fresh listing after each change.
 - **`move_item`** takes `document`, `from`, `parent` and `directoryRevision`. Pass the item's current parent as `from` and the existing destination folder as `parent`. Use `""` for the root. You can move a notebook, PDF or folder. You can’t move a folder into itself or one of its subfolders. Get a fresh listing between moves.
 
 For example, find the test notebook and its destination with `list_documents`. If it currently lives at the root, send this to `move_item` after substituting the returned values.
@@ -38,6 +40,16 @@ For example, find the test notebook and its destination with `list_documents`. I
 }
 ```
 
+## Organise pages
+
+Start with `list_pages`. Pass the notebook’s `document` and current `revision` to each write. Each result contains the affected `page` ID and the revision to use next. Positions use page IDs so you can work with a long notebook without sending its entire page list.
+
+- **`add_page`** appends a blank page. To insert it at the beginning, pass `"after": null`. To insert it after a particular page, set `after` to that page’s ID.
+- **`move_page`** takes `page` and `after`. Choose another page in this document as the anchor, or use null for the first position.
+- **`rename_page`** takes `page` and a trimmed `name` of 1–256 characters. The name appears in `list_pages`. Typed text on the page stays intact.
+
+If a reply is lost, check the order and names in `list_pages` before retrying. A successful insert creates a new page ID.
+
 ## Read a page
 
 Page calls use the `document` and `page` UUIDs. Add `revision` to a read to check that the current notebook still matches. Weft rejects the read if another save has arrived. Use `page_history` to list earlier versions. Revisions are 64 lowercase hexadecimal characters.
@@ -49,6 +61,8 @@ For paginated results, `offset` starts at 0. The default `limit` is 50, with a r
 - **`render_ink`** returns a PNG of visible native ink and metadata. Check `warnings`, `omitted` and `complete`. An apparently blank area can contain a PDF, an image, a template or typed text.
 - **`page_history`** accepts `offset` and `limit`. Versions are newest first. The first entry at offset zero is current.
 - **`get_brushes`** takes `{}`. It returns the [native pens, colours, dynamics and limits](/mcp/brushes.json) without opening a page.
+
+To inspect a previous version, pass an earlier ID from `page_history` as `source` to `read_page`, `read_text` or `render_ink`. Use the same document and page. The optional input `revision` still checks the current notebook. The returned `revision` identifies the version you inspected. Read the current page again before making changes. Only `restore_page` writes the older contents back.
 
 An optional `viewport` on `render_ink` and `preview_ops` takes `x` and `y` for the native top-left corner, `width` and `height` of 32–1600 pixels each, and `scale` of 0.05–3 pixels per native unit. X increases rightward and Y downward. Use `geometry.bounds` because X can be negative. A crop only changes what you see. It does not limit an edit.
 
