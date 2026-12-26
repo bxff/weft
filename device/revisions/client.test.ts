@@ -643,6 +643,84 @@ test('moving a stale card cannot upload offline ink after a second browser pause
     } finally { library.close(); await relay.stop() }
 })
 
+test('a scripted move checks its reviewed directory again after a conditional retry', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const token = (await relay.store.mintApiKey('u', 'test')).key
+    const auth = async () => token
+    const library = await Library.create(url, auth, new MemoryStorage())
+    try {
+        const folder = await library.createItem('folder', 'Work')
+        const doc = await library.createItem('notebook', 'Draft')
+        const peer = await Library.recover(library.keyFile, url, auth, new MemoryStorage())
+        const item = () => library.list(true).find(entry => entry.document === doc)!
+        const reviewed = library.directoryRevision
+        const refresh = library.refresh.bind(library)
+        const race = spyOn(library, 'refresh').mockImplementationOnce(async signal => {
+            const changed = await refresh(signal)
+            await peer.createItem('folder', 'Concurrent')
+            return changed
+        })
+        try {
+            await expect(library.moveItems([item()], '', folder, reviewed)).rejects.toMatchObject({ status: 409 })
+            expect(race.mock.calls.length).toBeGreaterThanOrEqual(2)
+            await peer.refresh()
+            expect(peer.list(true).find(entry => entry.document === doc)?.metadata.parent).toBe('')
+            expect(peer.directoryRevision).not.toEqual(reviewed)
+            expect(library.directoryRevision).toBe(peer.directoryRevision)
+        } finally { race.mockRestore(); peer.close() }
+        await library.moveItems([item()], '', folder, library.directoryRevision)
+        expect(item().metadata.parent).toBe(folder)
+    } finally { library.close(); await relay.stop() }
+})
+
+test('a competing move and a lost move reply never overwrite a reviewed folder', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const token = (await relay.store.mintApiKey('u', 'test')).key
+    const auth = async () => token
+    const library = await Library.create(url, auth, new MemoryStorage())
+    try {
+        const one = await library.createItem('folder', 'One')
+        const two = await library.createItem('folder', 'Two')
+        const doc = await library.createItem('notebook', 'Draft')
+        const peer = await Library.recover(library.keyFile, url, auth, new MemoryStorage())
+        const item = (lib: Library) => lib.list(true).find(entry => entry.document === doc)!
+        const before = item(library), reviewed = library.directoryRevision
+        try {
+            await peer.moveItems([item(peer)], '', one)
+            await expect(library.moveItems([before], '', two, reviewed)).rejects.toMatchObject({ status: 409 })
+            expect(item(library).metadata.parent).toBe(one)
+            const reviewedAgain = library.directoryRevision, moved = item(library)
+            const send = fetch
+            let writes = 0
+            const drop = async (url: RequestInfo | URL, init?: RequestInit) => {
+                const lose = String(url).endsWith('/commit') && ++writes === 1
+                const response = await send(url, init)
+                if (lose) {
+                    expect(response.ok).toBe(true)
+                    await response.body?.cancel()
+                    throw new TypeError('Lost move reply')
+                }
+                return response
+            }
+            const lost = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(drop, { preconnect: send.preconnect }))
+            try {
+                await expect(library.moveItems([moved], one, two, reviewedAgain)).rejects.toThrow()
+                await library.refresh()
+                expect(item(library).metadata.parent).toBe(two)
+                await expect(library.moveItems([moved], one, two, reviewedAgain)).rejects.toMatchObject({ status: 409 })
+                await peer.refresh()
+                expect(item(peer).metadata.parent).toBe(two)
+                expect(peer.directoryRevision).toBe(library.directoryRevision)
+                expect(writes).toBe(1)
+            } finally { lost.mockRestore() }
+        } finally { peer.close() }
+    } finally { library.close(); await relay.stop() }
+})
+
 test('a move keeps only the pixels from the exact signed child and keeps that listing usable offline', async () => {
     await using db = await testDatabase()
     const relay = await startCloud({ db: db.url, port: 0, testLocal: true })

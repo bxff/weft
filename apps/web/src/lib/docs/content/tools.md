@@ -79,6 +79,8 @@ Generate a native ink fixture with [`weft-notebook make-rm`](https://github.com/
 
 The [local MCP server](https://github.com/bxff/weft/blob/main/apps/cli/MCP.md) lets an agent inspect a page and preview changes to ink and browser shapes. It starts read-only. To keep the tools focused on one notebook, set `WEFT_DOCUMENT_ID` to its ID.
 
+An unrestricted writer can move a notebook, PDF or folder. Ask it to list the items first. The [move command](https://github.com/bxff/weft/blob/main/apps/cli/MCP.md#move-an-item) checks the original folder and directory revision before saving. If a reply gets lost, list the items again to see where the file ended up.
+
 The underlying API key still gives access to the whole library. Keep it outside your agent’s workspace. Your MCP client may send readable text or images to its model provider.
 
 ## Install a verified tablet release

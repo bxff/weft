@@ -46,7 +46,22 @@ Try this request on a spare notebook.
 
 > Inspect page one. Find a clear space and preview a small robot holding a pencil on a new layer. Use a blue marker for shadows and thin black outlines. Show me the preview before saving.
 
-Add `"--write"` after `"mcp"` in the arguments to enable saves, text replacement and whole-page restore. An unrestricted writer can also create a notebook. Keep confirmation enabled in your client. A writer can save directly without previewing.
+Add `"--write"` after `"mcp"` in the arguments to enable saves, text replacement and whole-page restore. An unrestricted writer can also create a notebook and move items between folders. Keep confirmation enabled in your client. A writer can save directly without previewing.
+
+## Move an item
+
+Run `list_documents` with an unrestricted writer. Choose a notebook, PDF or folder and a destination folder from the same listing.
+
+| `move_item` input | Where to get it |
+| --- | --- |
+| `document` | The item’s ID |
+| `from` | The item’s current `parent` |
+| `parent` | The destination folder’s ID |
+| `directoryRevision` | The value at the top of the listing |
+
+The root folder uses `""`. Moving a folder carries its children. A folder can’t move inside itself or one of its children.
+
+If the directory changes or the connection drops, list the items again. The move may already have landed. Check both folders before sending a new request.
 
 ## Draw a stroke
 
