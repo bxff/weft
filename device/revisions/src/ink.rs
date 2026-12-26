@@ -105,8 +105,10 @@ pub(crate) use native::recovered_preview;
 #[cfg(unix)]
 pub(crate) use native::{appended_to, erased_new, extended_parent};
 pub(crate) use native::{
-    covered_glyph, erased_pen_layers, line_changes, live_line_origins, live_lines, live_placements,
-    placement_changes, retire_lines, retired, uuid_string, vacant_covered_pens, LineChanges,
+    binding_lines, continued_return, covered_glyph, erased_pen_layers, follow_retired,
+    import_retired_erases, line_changes, live_line_origins, live_lines, live_placements,
+    placement_changes, retained_join, retained_page, retained_replay, retire_lines, retired,
+    retired_edit, retired_erasures, uuid_string, vacant_covered_pens, LineChanges,
 };
 pub use native::{empty_page, guest_assets, guest_ink, Portable};
 
@@ -133,6 +135,18 @@ pub fn merge_scene(
     observed: bool,
     verified: &[String],
 ) -> Option<Vec<u8>> {
+    if native::retained_page(base) {
+        let joined = native::retained_join(base, incoming, live)?;
+        // Preserve the exact table and frame order of an uncontested
+        // observation, even if its new authors used different slots.
+        return Some(if incoming == base || incoming == live {
+            live.to_vec()
+        } else if live == base {
+            incoming.to_vec()
+        } else {
+            joined
+        });
+    }
     if native::changes::needs_native_pair(base, incoming, live)? {
         // In particular, an erase no longer has the move link that was
         // present in the common ancestor. Recover it from that ancestor.

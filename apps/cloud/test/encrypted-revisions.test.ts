@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { startCloud } from "../src/server";
 import { verifyStorageUsage } from "../src/storage-usage";
 import { jwt,origin,owner,peer,relayFixture } from "./hosted-fixture";
-import { directory,feed,libraryId,seed } from "./relay-fixture";
+import { directory,feed,libraryId,seed,sizedSave } from "./relay-fixture";
 import { digest,identity,save,tag } from "./pack-fixture";
 
 const root="/api/encrypted/v3/"+directory;
@@ -191,6 +191,55 @@ test("tablet-only reports and covers bind the owner, directory, generation and i
   expect(await (await lists("missing-covers",auth)).json()).toEqual([libraryId]);
 });
 
+test("browser previews stay with the owning account and current signed paper", async () => {
+  await using f=await relayFixture();
+  const store=f.cloud.store;
+  const dir=await seed(store,owner,directory);
+  const book=await seed(store,owner,libraryId,sizedSave(libraryId,1,(4<<20)+1));
+  // Even identical stream names and inventory tags have separate cover slots.
+  await seed(store,peer,directory,dir);
+  await seed(store,peer,libraryId,book);
+  const tip=tag(libraryId,[book]), base=directory+"/"+tag(directory,[dir]);
+  const tablet={"x-device-token":await store.mintDeviceToken(owner,"tablet")};
+  const api={"x-api-key":(await store.mintApiKey(owner,"api")).key};
+  const cover=Buffer.alloc(800,2), physical=Buffer.alloc(900,1);
+  const put=(auth:Record<string,string>,body=cover,route="browser-cover")=>fetch(f.base+feed+"/"+route,{
+    method:"PUT",body,headers:{"x-weft-generation":"0","x-base-revision":tip,"x-weft-directory":base,...auth}});
+  const changes=async (auth:Record<string,string>,accept="application/vnd.weft.covers+json")=>
+    (await fetch(f.base+"/api/encrypted/v3/changes",{method:"POST",headers:{...auth,accept},
+      body:JSON.stringify([[libraryId,tip]])})).json();
+  const read=(user:string)=>fetch(f.base+feed+"/cover",{headers:headers(user)});
+  expect(await changes(headers(),"application/json")).toEqual([]);
+  expect(await changes(tablet)).toEqual([]);
+  expect(await changes(headers())).toEqual({changed:[],needed:[libraryId],available:[]});
+  for (const auth of [api,tablet,{...headers(),origin:"https://other.invalid"}])
+    expect((await put(auth)).status).toBe(403);
+  expect((await put(headers(),cover,"cover")).status).toBe(403);
+  expect((await put({...headers(),"x-weft-generation":"1"})).status).toBe(409);
+  expect((await put({...headers(),"x-weft-directory":directory+"/"+tip})).status).toBe(409);
+  const post=await fetch(f.base+feed+"/browser-cover",{method:"POST",headers:headers(),body:JSON.stringify([libraryId])});
+  expect(post.status).toBe(404);
+  for (const [version,overhead] of [[1,41],[2,57]] as const)
+    expect((await put(headers(),Buffer.alloc((256<<10)+overhead+1,version))).status).toBe(413);
+  await store.setUserQuota(owner,1);
+  expect((await put(headers())).status).toBe(507);
+  expect((await put(headers(peer))).status).toBe(204);
+  expect((await read(owner)).status).toBe(404);
+  expect(await changes(headers(peer))).toEqual({changed:[],needed:[],available:[libraryId]});
+  expect(await changes(headers())).toEqual({changed:[],needed:[libraryId],available:[]});
+  await store.setUserQuota(owner,0);
+  expect((await put(headers())).status).toBe(204);
+  expect((await put(tablet,physical,"cover")).status).toBe(204);
+  expect((await put(headers())).status).toBe(204);
+  expect(await (await read(owner)).bytes()).toEqual(new Uint8Array(physical));
+  expect(await (await read(peer)).bytes()).toEqual(new Uint8Array(cover));
+  await seed(store,owner);
+  expect((await put(headers())).status).toBe(409);
+  expect(await changes(headers())).toEqual({changed:[libraryId],needed:[],available:[]});
+  expect(await f.db.sql`SELECT 1 FROM sync_window`).toHaveLength(0);
+  await verifyStorageUsage(f.db.sql);
+});
+
 test("agreement reports from browsers, tablets and API clients stay inside one library and never change its history", async () => {
   await using f=await relayFixture();
   const store=f.cloud.store;
@@ -250,3 +299,119 @@ test("two listeners sustain overlapping grants, retries and isolated reads for f
     await verifyStorageUsage(f.db.sql);
   } finally { await other.stop(); }
 },120_000);
+test("preview hints and uploads never include a shared stream", async () => {
+  await using f=await relayFixture();
+  const dir=await seed(f.cloud.store,owner,directory);
+  const token="weft_share_"+randomBytes(32).toString("hex");
+  const grant={stream:libraryId,role:"edit",tokenHash:digest(token)};
+  const guest={authorization:"Bearer "+token};
+  expect((await fetch(f.base+"/api/shares",{method:"POST",headers:headers(),body:JSON.stringify(grant)})).status).toBe(200);
+  const book=save(identity(),libraryId,1,1,[],Buffer.alloc((4<<20)-64));
+  expect((await fetch(f.base+feed+"/append",{method:"POST",headers:headers(),body:JSON.stringify({saves:[book]})})).status).toBe(200);
+  const tip=tag(libraryId,[book]);
+  const query=await fetch(f.base+"/api/encrypted/v3/changes",{method:"POST",
+    headers:{...headers(),accept:"application/vnd.weft.covers+json"},body:JSON.stringify([[libraryId,tip]])});
+  expect(await query.json()).toEqual({changed:[],needed:[],available:[]});
+  expect((await fetch(f.base+feed+"/inventory",{headers:guest})).status).toBe(200);
+  for (const auth of [headers(),guest]) {
+    const result=await fetch(f.base+feed+"/browser-cover",{method:"PUT",body:Buffer.alloc(512,2),headers:{...auth,
+      "x-weft-generation":"0","x-base-revision":tip,"x-weft-directory":directory+"/"+tag(directory,[dir])}});
+    expect(result.status).toBe(404);
+  }
+});
+
+test("only owner preview probes count live attachments, per account and stream", async () => {
+  await using f=await relayFixture();
+  const store=f.cloud.store;
+  const dir=await seed(store,owner,directory);
+  const first=await seed(store,owner);
+  await seed(store,peer,directory,dir);
+  await seed(store,peer,libraryId,first);
+  const ids:string[]=[];
+  for (let i=0;i<15;i++) {
+    const data=randomBytes(257),id=digest(data);
+    const response=await fetch(f.base+feed+"/objects/"+id,{method:"PUT",headers:headers(),body:data});
+    expect(response.status).toBe(200);
+    ids.push(id);
+  }
+  const media="application/vnd.weft.covers+json";
+  const sizes=async (user=owner,accept=media)=> (await fetch(f.base+root+"/sizes",{
+    method:"POST",headers:{...headers(user),accept},body:JSON.stringify([libraryId])})).json();
+  const second=await seed(store,owner,libraryId,save(identity(),libraryId,1,0,ids.slice(0,14).sort()));
+  // The staged fifteenth object does not count.
+  expect(await sizes()).toEqual([expect.any(Number)]);
+  const third=await seed(store,owner,libraryId,save(identity(),libraryId,1,0,ids.slice(14)));
+  expect(await sizes()).toEqual([null]);
+  const ordinary=await sizes(owner,"application/json");
+  expect(ordinary).toEqual([expect.any(Number)]);
+  const other=await sizes(peer);
+  expect(other).toEqual([expect.any(Number)]);
+  expect((await fetch(f.base+feed+"/browser-cover",{method:"PUT",body:Buffer.alloc(800,2),headers:{
+    ...headers(),"x-weft-directory":directory+"/"+tag(directory,[dir]),"x-weft-generation":"0",
+    "x-base-revision":tag(libraryId,[first,second,third])}})).status).toBe(204);
+  expect(await sizes()).toEqual([{cover:ordinary[0]}]);
+  // No checkpoint exists. A newer reader can still verify that the old
+  // preview is a PDF, or skip this exact ID after identifying shifted ink.
+  const v4=media+"; version=4";
+  expect(await sizes(owner,v4)).toEqual([{cover:ordinary[0],prior:digest(Buffer.alloc(800,2))}]);
+  expect(await sizes(owner,"application/json")).toEqual(ordinary);
+  expect(await sizes(peer)).toEqual(other);
+});
+
+test("a same-revision preview upgrade follows the stored ciphertext through a relay rollback", async () => {
+  await using f=await relayFixture();
+  const dir=await seed(f.cloud.store,owner,directory);
+  const book=await seed(f.cloud.store,owner,libraryId,sizedSave(libraryId,1,(4<<20)+1));
+  const tip=tag(libraryId,[book]), old="application/vnd.weft.covers+json", next=old+"; version=4";
+  const put=(accept:string,body:Buffer)=>fetch(f.base+feed+"/browser-cover",{method:"PUT",body,headers:{
+    ...headers(),accept,"x-weft-directory":directory+"/"+tag(directory,[dir]),"x-weft-generation":"0",
+    "x-base-revision":tip}});
+  const hints=async (accept:string)=>(await fetch(f.base+"/api/encrypted/v3/changes",{
+    method:"POST",headers:{...headers(),accept},body:JSON.stringify([[libraryId,tip]])})).json();
+  const read=async ()=>(await fetch(f.base+feed+"/cover",{headers:headers()})).bytes();
+  const stale=Buffer.alloc(812,2), current=Buffer.alloc(954,2);
+  expect((await put(old,stale)).status).toBe(204);
+  expect(await hints(old)).toMatchObject({available:[libraryId]});
+  expect(await hints(next)).toMatchObject({needed:[libraryId]});
+  expect((await put(next,current)).status).toBe(204);
+  expect(await hints(next)).toMatchObject({available:[libraryId]});
+  expect((await put(old,stale)).status).toBe(204);
+  expect(await read()).toEqual(new Uint8Array(current));
+  // Older relays know only these columns. Do not mistake a leftover
+  // version number for evidence about a different ciphertext.
+  await f.db.sql`UPDATE encrypted_covers SET bytes=${stale},id=${digest(stale)}
+    WHERE user_id=${owner} AND library=${libraryId}`;
+  expect(await hints(next)).toMatchObject({needed:[libraryId]});
+  expect((await put(next,current)).status).toBe(204);
+  expect(await read()).toEqual(new Uint8Array(current));
+});
+
+test("versioned owners can supply and reuse ordinary previews without exposing them across accounts", async () => {
+  await using f=await relayFixture();
+  const store=f.cloud.store;
+  const dir=await seed(store,owner,directory), book=await seed(store,owner);
+  await seed(store,peer,directory,dir);
+  await seed(store,peer,libraryId,book);
+  const plain="application/vnd.weft.covers+json", current=plain+"; version=4";
+  const tip=tag(libraryId,[book]), accept=current;
+  const changes=async (user=owner,accept=current)=>(await fetch(f.base+"/api/encrypted/v3/changes",{
+    method:"POST",headers:{...headers(user),accept},body:JSON.stringify([[libraryId,tip]])})).json();
+  const sizes=async (user=owner,accept=current)=>(await fetch(f.base+root+"/sizes",{
+    method:"POST",headers:{...headers(user),accept},body:JSON.stringify([libraryId])})).json();
+  const [size]=await sizes();
+  expect(typeof size).toBe("number");
+  expect(await changes(owner,plain)).toEqual({changed:[],needed:[],available:[]});
+  expect(await changes()).toEqual({changed:[],needed:[libraryId],available:[]});
+  expect((await fetch(f.base+feed+"/browser-cover",{method:"PUT",body:Buffer.alloc(812,2),headers:{
+    ...headers(),accept,"x-base-revision":tip,"x-weft-generation":"0","x-weft-directory":directory+"/"+tag(directory,[dir])
+  }})).status).toBe(204);
+  expect(await sizes()).toEqual([{cover:size,renderable:true}]);
+  expect(await sizes(owner,plain)).toEqual([size]);
+  expect(await sizes(peer)).toEqual([size]);
+  expect(await changes(peer)).toEqual({changed:[],needed:[libraryId],available:[]});
+  expect(await changes()).toEqual({changed:[],needed:[],available:[libraryId]});
+  await seed(store,owner);
+  expect(await changes()).toEqual({changed:[libraryId],needed:[],available:[]});
+  expect(typeof (await sizes())[0]).toBe("number");
+  expect(await f.db.sql`SELECT 1 FROM sync_window`).toHaveLength(0);
+});

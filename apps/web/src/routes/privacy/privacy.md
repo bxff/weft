@@ -17,10 +17,10 @@ Your tablet and browser encrypt your private library before it leaves the device
 
 A [sharing link](/docs/editing#branches-and-links) gives anyone who has it access to the shared copy, without a password. The link includes a separate key that opens that copy in the recipient’s browser. It doesn’t unlock your library or your private history.
 
-- A new view link shows the version you chose. Older live links keep updating until you revoke them.
-- An edit link lets people work on a branch and see later changes to that branch. You choose what to merge into Main.
+- A new view link shows one page or the whole notebook as it was when you shared it. Older live links keep updating until you revoke them.
+- An edit link lets people work on all pages in a branch and see later changes to that branch. You choose what to merge into Main.
 
-Both kinds of link can include original PDFs, images and their embedded metadata. Revoking a link stops future access through Weft. It can’t recall copies someone saved.
+A one-page preview uses a picture of the selected PDF page. Sharing all pages can include the original PDF. Shared photos and original PDFs may contain embedded metadata. Revoking a link stops future access through Weft. It can’t recall copies someone saved.
 
 ## Information we use
 

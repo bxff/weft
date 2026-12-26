@@ -62,6 +62,7 @@ test('a saved edit survives an offline reload and reaches another browser from t
     const cached = await page.evaluate(async () =>
         (await Promise.all((await caches.keys()).map(async id => (await caches.open(id)).keys()))).flat().map(req => new URL(req.url).pathname))
     expect(cached.some(path => path.includes('weft_revisions') && path.endsWith('.wasm'))).toBe(true)
+    expect(cached.some(path => path.includes('/read-paper.worker-') && path.endsWith('.js'))).toBe(true)
     expect(await page.evaluate(() => sessionStorage.getItem('requested-storage'))).toBeNull()
     expect(cached.every(path => !path.startsWith('/api/'))).toBe(true)
 })
@@ -109,6 +110,47 @@ test.describe('storage', () => {
         randomFillSync(pdf, pdf.indexOf(' '.repeat(1024)), size)
         return pdf
     }
+
+    test('a failed paper worker falls back, then a fresh offline read uses the worker again', async ({ page, browser, baseURL }) => {
+        const code = await createLibrary(page)
+        await page.getByLabel('Import files').setInputFiles({ name: 'Read.pdf', mimeType: 'application/pdf', buffer: source(6) })
+        await expect(button(page, 'Read')).toBeEnabled({ timeout: 15_000 })
+        const reader = await browser.newPage({ baseURL, serviceWorkers: 'block' })
+        await login(reader)
+        await unlock(reader, code)
+        const reads = await reader.evaluateHandle(() => {
+            const counts = { attempts: 0, replies: 0 }
+            Worker.prototype.postMessage = new Proxy(Worker.prototype.postMessage, {
+                apply(send, worker, args) {
+                    if (args[0]?.plan && args[0]?.objects instanceof Map) {
+                        if (++counts.attempts === 1) {
+                            worker.dispatchEvent(new MessageEvent('messageerror'))
+                            return
+                        }
+                        worker.addEventListener('message', (e: MessageEvent) => {
+                            if (e.data instanceof Uint8Array) counts.replies++
+                        })
+                    }
+                    return Reflect.apply(send, worker, args)
+                },
+            })
+            return counts
+        })
+        await openNotebook(reader, 'Read')
+        await expect(reader.getByTestId('pdf-underlay')).toBeVisible()
+        expect(await reads.jsonValue()).toEqual({ attempts: 1, replies: 0 })
+        await button(reader, 'Close').click()
+        // The library may already have a sealed thumbnail from the importing
+        // browser. Otherwise it reads the local paper once to draw it.
+        await expect(reader.locator('.wf-library-cover img')).toBeVisible()
+        const cover = await reads.jsonValue()
+        expect([{ attempts: 1, replies: 0 }, { attempts: 2, replies: 1 }]).toContainEqual(cover)
+        await reader.context().setOffline(true)
+        await openNotebook(reader, 'Read')
+        await expect(reader.getByTestId('pdf-underlay')).toBeVisible()
+        expect(await reads.jsonValue()).toEqual({ attempts: cover.attempts + 1, replies: cover.replies + 1 })
+        await reader.close()
+    })
 
     test('a PDF that only partly fits leaves room for the next import', async ({ page, context, baseURL }) => {
         const cdp = await context.newCDPSession(page)

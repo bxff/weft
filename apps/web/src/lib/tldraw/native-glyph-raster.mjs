@@ -26,8 +26,7 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
     if (!runtime) {
       const pending = initializeRuntime()
       runtime = pending
-      // An optional warm-up may fail before the network recovers. Keep
-      // sharing successful or in-flight loads, not a permanently failed one.
+      // A failed background warm-up must let the next draw try again.
       void pending.catch(() => { if (runtime === pending) runtime = undefined })
     }
     return runtime

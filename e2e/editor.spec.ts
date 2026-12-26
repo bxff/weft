@@ -1,8 +1,11 @@
 import { directoryId, notebookAppend } from './v3'
 import { expect, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
-import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
+import { Pen, PenColor, RmDocument, createRootText, insertText } from '../packages/rm-format/src/index'
+import { RM_SCALE } from '../packages/rm-ink/src/pen'
 import { colorPagesPdf } from './pdf-fixture'
+import { ebook } from '../fixtures/epub'
+import { zip } from '../fixtures/archive'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
 // WebKit can route requests through the worker before Playwright's
@@ -216,6 +219,50 @@ async function typeColumn(page: Page, text: string, at = 'End') {
     await page.keyboard.press('Escape')
     await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
 }
+
+test('draw on imported text, then edit the same column after the ink renumbers its author', async ({ page, browser }) => {
+    const key = await createLibrary(page)
+    // A browser adding its first mark sorts before this writer on the next save.
+    const authorUuid = 'ffffffff-ffff-4fff-bfff-ffffffffffff'
+    const doc = RmDocument.empty(authorUuid)
+    createRootText(doc)
+    insertText(doc, null, 'Sketch', { authorUuid })
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Imported.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
+    })
+    await openNotebook(page, 'Imported')
+    const column = page.locator('[data-shape-type=device-text]')
+    await expect(column).toHaveText('Sketch')
+    await publish(page, async () => {
+        await page.keyboard.press('d')
+        await page.mouse.move(520, 300)
+        await page.mouse.down()
+        await page.mouse.move(640, 350, { steps: 10 })
+        await page.mouse.up()
+    })
+    const written = RmDocument.parse(await downloadPage(page))
+    const slot = written.rootTextBlock!.textItems[0]!.itemId.part1
+    expect(written.authorTable().get(slot)).toBe(authorUuid)
+    expect(slot).not.toBe(doc.rootTextBlock!.textItems[0]!.itemId.part1)
+    await page.getByTestId('tools.device-text').click()
+    await expect(column.locator('.ProseMirror')).toBeFocused()
+    await page.keyboard.press('End')
+    await page.keyboard.insertText(' notes')
+    await publish(page, async () => {
+        await page.keyboard.press('Escape')
+        await expect(page.getByTestId('device-text-conflict')).toHaveCount(0)
+    })
+    await publish(page, () => replay(page, 'Undo'))
+    await expect(column).toHaveText('Sketch')
+    await publish(page, () => replay(page, 'Redo'))
+    const peer = await browser.newPage()
+    await login(peer)
+    await unlock(peer, key)
+    await openNotebook(peer, 'Imported')
+    await expect(peer.locator('[data-shape-type=device-text]')).toHaveText('Sketch notes')
+    await expect(peer.locator('[data-shape-type=draw]')).toHaveCount(1)
+    await peer.close()
+})
 
 test('Undo in the typed column edits just the local characters', async ({ page, browser }) => {
     const key = await createLibrary(page)
@@ -445,6 +492,90 @@ test('hidden layer survives erasing, Select All and Delete across reopen', async
     await expect(strokes).toHaveCount(1)
 })
 
+async function notebookClipboard(page: Page, denyFirstWrite = false) {
+    await page.evaluate(denied => {
+        let items: ClipboardItem[] = []
+        Object.defineProperty(navigator, 'clipboard', { value: {
+            write: async (next: ClipboardItem[]) => {
+                if (denied) {
+                    denied = false
+                    document.body.dataset.refused = 'cut'
+                    throw new DOMException('Clipboard unavailable', 'NotAllowedError')
+                }
+                items = next
+                document.body.dataset.copied = 'yes'
+            },
+            read: async () => items,
+        } })
+    }, denyFirstWrite)
+    return (type: string) => page.evaluate(name => document.dispatchEvent(
+        new ClipboardEvent(name, { bubbles: true, cancelable: true, clipboardData: new DataTransfer() })), type)
+}
+
+async function checkCover(page: Page, name: string, centerX: number, width: number) {
+    const cover = button(page, name).locator('.wf-library-cover img')
+    await expect.poll(() => cover.evaluate((node, { x, width }) => {
+        const img = node as HTMLImageElement
+        if (img.hidden || !img.naturalWidth) return Infinity
+        const canvas = document.createElement('canvas')
+        const w = canvas.width = img.naturalWidth, h = canvas.height = img.naturalHeight
+        const ctx = canvas.getContext('2d')!
+        ctx.drawImage(img, 0, 0)
+        const data = ctx.getImageData(0, 0, w, h).data
+        let left = w, right = -1
+        for (let i = 0; i < data.length; i += 4) if (data[i + 1]! < 220) {
+            left = Math.min(left, i / 4 % w)
+            right = Math.max(right, i / 4 % w)
+        }
+        return right < left ? Infinity : Math.abs((left + right + 1) / 2 - w * (0.5 + x / width))
+    }, { x: centerX, width }), { timeout: 10_000 }).toBeLessThan(1)
+}
+
+test('portrait covers crop the same writing surface that landscape covers show in full', async ({ page }) => {
+    await createLibrary(page)
+    const cases = [['Paper Pro', 1620, 2160], ['Classic', 1404, 1872]] as const
+    const files = cases.flatMap(([name, width, height]) => {
+        const authorUuid = crypto.randomUUID()
+        const doc = RmDocument.empty(authorUuid)
+        const parentId = doc.createLayer('Marks', { authorUuid })
+        const info = doc.blocks.find(block => block.type === 'sceneInfo')!
+        info.paperSize = [width, height]
+        doc.appendLine({
+            kind: 'line', color: PenColor.RED, tool: Pen.FINELINER_2, thicknessScale: 1,
+            startingLength: 0, timestamp: { part1: 0, part2: 0 }, moveId: null,
+            points: Array.from({ length: 9 }, (_, k) => ({
+                x: 460 + k * 10, y: 450, speed: 1, direction: 2, width: 56, pressure: 128,
+            })),
+        }, { authorUuid, parentId })
+        const id = crypto.randomUUID(), sheet = crypto.randomUUID()
+        const paper = Buffer.from(doc.serialize())
+        const landscape = zip([
+            [id + '.metadata', JSON.stringify({ type: 'DocumentType', visibleName: name + ' wide', parent: '' })],
+            [id + '.content', JSON.stringify({ formatVersion: 1, pages: [sheet], fileType: 'notebook', orientation: 'landscape' })],
+            [id + '.pagedata', 'Blank\n'],
+            [id + '/' + sheet + '.rm', paper],
+        ])
+        const mimeType = 'application/octet-stream'
+        return [{ name: name + '.rm', mimeType, buffer: paper },
+            { name: name + ' wide.rmdoc', mimeType, buffer: landscape }]
+    })
+    await page.getByLabel('Import files').setInputFiles(files)
+    for (const [name, width, height] of cases) {
+        await checkCover(page, name, 500, width)
+        await checkCover(page, name + ' wide', 500, height)
+        expect(await button(page, name + ' wide').locator('img').evaluate((img: HTMLImageElement) =>
+            img.naturalWidth / img.naturalHeight)).toBeCloseTo(4 / 3)
+        await openNotebook(page, name)
+        const box = await page.getByTestId('editor-page-border').evaluate(el => {
+            const { left, width } = (el as HTMLElement).style
+            return [parseFloat(left), parseFloat(width)]
+        })
+        expect(box[0]).toBeCloseTo(-height * RM_SCALE / 2, 1)
+        expect(box[1]).toBeCloseTo(height * RM_SCALE, 1)
+        await button(page, 'Close').click()
+    }
+})
+
 test('cut a native pen dot and paste it into another notebook', async ({ page }) => {
     await createLibrary(page)
     const authorUuid = crypto.randomUUID()
@@ -458,23 +589,7 @@ test('cut a native pen dot and paste it into another notebook', async ({ page })
         name: 'Dot.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
     })
     await openNotebook(page, 'Dot')
-    await page.evaluate(() => {
-        let items: ClipboardItem[] = []
-        let denied = true
-        Object.defineProperty(navigator, 'clipboard', { value: {
-            write: async (next: ClipboardItem[]) => {
-                if (denied) {
-                    denied = false
-                    document.body.dataset.refused = 'cut'
-                    throw new DOMException('Clipboard unavailable', 'NotAllowedError')
-                }
-                items = next
-            },
-            read: async () => items,
-        } })
-    })
-    const send = (type: string) => page.evaluate(name => document.dispatchEvent(
-        new ClipboardEvent(name, { bubbles: true, cancelable: true, clipboardData: new DataTransfer() })), type)
+    const send = await notebookClipboard(page, true)
     const ink = page.locator('.tl-shape[data-shape-type=draw]')
     await expect(ink).toHaveCount(1)
     await page.keyboard.press('ControlOrMeta+a')
@@ -489,13 +604,14 @@ test('cut a native pen dot and paste it into another notebook', async ({ page })
     await expect(ink).toHaveCount(1)
     await page.keyboard.press('ControlOrMeta+a')
     const border = page.getByTestId('editor-page-border')
-    await expect(border).toHaveCSS('left', '0px')
+    const left = () => border.evaluate(node => parseFloat((node as HTMLElement).style.left))
+    expect(await left()).toBeCloseTo(-936 * RM_SCALE, 1)
     await publish(page, () => send('cut'))
     await expect(ink).toHaveCount(0)
-    await expect(border).toHaveCSS('left', '0px')
+    expect(await left()).toBeCloseTo(-936 * RM_SCALE, 1)
     await button(page, 'Close').click()
     await openNotebook(page, 'Dot')
-    await expect(border).toHaveCSS('left', '0px')
+    expect(await left()).toBeCloseTo(-936 * RM_SCALE, 1)
     await button(page, 'Close').click()
     await createItem(page, 'Copy')
     await openNotebook(page, 'Copy')
@@ -503,6 +619,132 @@ test('cut a native pen dot and paste it into another notebook', async ({ page })
     await button(page, 'Close').click()
     await openNotebook(page, 'Copy')
     await expect(ink).toHaveCount(1)
+})
+
+async function copySwatches(page: Page) {
+    const code = await createLibrary(page)
+    const authorUuid = crypto.randomUUID(), doc = RmDocument.empty(authorUuid)
+    const colors = Array.from({ length: 12 }, (_, i) => [PenColor.RED, PenColor.BLUE, PenColor.BLACK][i % 3]!)
+    doc.appendLines(colors.map((color, i) => ({
+        kind: 'line', color, tool: Pen.FINELINER_2, thicknessScale: 1,
+        startingLength: 0, timestamp: { part1: 0, part2: 0 }, moveId: null,
+        points: Array.from({ length: 8 }, (_, k) => ({
+            x: -120 + k * 12, y: 150 + i * 12, speed: 1, direction: 2, width: 24, pressure: 128,
+        })),
+    })), { authorUuid })
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Swatches.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
+    })
+    await openNotebook(page, 'Swatches')
+    const send = await notebookClipboard(page)
+    const ink = page.locator('.tl-shape[data-shape-type=draw]')
+    await expect(ink).toHaveCount(colors.length)
+    await page.keyboard.press('ControlOrMeta+a')
+    await send('copy')
+    await expect(page.locator('body')).toHaveAttribute('data-copied', 'yes')
+    await button(page, 'Close').click()
+    await createItem(page, 'Destination')
+    await openNotebook(page, 'Destination')
+    return { send, ink, colors, code }
+}
+
+test('drag the pasted ink while its first local save is still committing', async ({ page, browser, baseURL }) => {
+    const { send, ink, colors, code } = await copySwatches(page)
+    const gate = await page.evaluateHandle(directory => {
+        const add = IDBObjectStore.prototype.add
+        const gate = { started: false, release: false, finished: false }
+        IDBObjectStore.prototype.add = function (this: IDBObjectStore, ...args: Parameters<typeof add>) {
+            const request = add.apply(this, args)
+            const key = args[1]
+            if (typeof key === 'string' && key.includes('/save/') && !key.includes(directory)) {
+                IDBObjectStore.prototype.add = add
+                gate.started = true
+                // Keep the real transaction open until the pointer is up.
+                const until = performance.now() + 8000
+                const hold = () => {
+                    if (gate.release || performance.now() > until) gate.finished = true
+                    else this.get(key).onsuccess = hold
+                }
+                hold()
+            }
+            return request
+        }
+        return gate
+    }, directoryId(page))
+
+    // The editor shows the 1872-unit writing area with x = 0 at its center.
+    const paper = (await page.getByTestId('editor-page-border').boundingBox())!
+    const firstX = -120 + 80 * 1872 / paper.width
+    const centerX = firstX + 7 * 12 / 2
+    let startX = 0
+    // The first DOM shape might be underneath a top or bottom resize grip.
+    const middle = () => ink.evaluateAll(nodes => {
+        const boxes = nodes.map(node => node.getBoundingClientRect())
+        const left = Math.min(...boxes.map(box => box.left))
+        const right = Math.max(...boxes.map(box => box.right))
+        const top = Math.min(...boxes.map(box => box.top))
+        const bottom = Math.max(...boxes.map(box => box.bottom))
+        return { x: (left + right) / 2, y: (top + bottom) / 2 }
+    })
+    await publish(page, async () => {
+        try {
+            await send('paste')
+            await expect.poll(() => gate.evaluate(g => g.started)).toBe(true)
+            await expect(ink).toHaveCount(colors.length)
+            await page.keyboard.press('ControlOrMeta+a')
+            const { x, y } = await middle()
+            startX = x
+            await page.mouse.move(x, y)
+            await page.mouse.down()
+            await page.mouse.move(x + 80, y, { steps: 8 })
+            await page.mouse.up()
+            await expect.poll(async () => (await middle()).x - x).toBeCloseTo(80, 0)
+            expect(await gate.evaluate(g => g.finished)).toBe(false)
+        } finally {
+            await gate.evaluate(g => { g.release = true })
+        }
+    })
+    await button(page, 'Close').click()
+    // A portrait cover shows the middle 1404 units of that same page.
+    await checkCover(page, 'Destination', centerX, 1404)
+    await openNotebook(page, 'Destination')
+    await expect(ink).toHaveCount(colors.length)
+    expect((await middle()).x - startX).toBeCloseTo(80, 0)
+    const scene = RmDocument.parse(await downloadPage(page)).tree()
+    const lines = [...scene.walk()].flatMap(([, shape]) => shape.kind === 'line' ? [shape] : [])
+    expect(lines.map(line => line.color)).toEqual(colors)
+    for (const line of lines) {
+        expect(line.points.length).toBe(8)
+        for (const [i, point] of line.points.entries()) expect(point.x).toBeCloseTo(firstX + 12 * i, 0)
+    }
+    const other = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+    try {
+        await login(other)
+        await unlock(other, code)
+        await checkCover(other, 'Destination', centerX, 1404)
+        await openNotebook(other, 'Destination')
+        const remote = RmDocument.parse(await downloadPage(other)).tree()
+        const strokes = [...remote.walk()].flatMap(([, shape]) => shape.kind === 'line' ? [shape] : [])
+        expect(strokes.map(line => line.points)).toEqual(lines.map(line => line.points))
+    } finally { await other.close() }
+})
+
+test('copy native strokes between notebooks, undo, redo and reopen in paint order', async ({ page }) => {
+    const { send, ink, colors } = await copySwatches(page)
+    await publish(page, () => send('paste'))
+    await expect(ink).toHaveCount(colors.length)
+    await publish(page, () => page.keyboard.press('ControlOrMeta+z'))
+    await expect(ink).toHaveCount(0)
+    await publish(page, () => page.keyboard.press('ControlOrMeta+Shift+z'))
+    await expect(ink).toHaveCount(colors.length)
+    await button(page, 'Close').click()
+    for (const notebook of ['Destination', 'Swatches']) {
+        await openNotebook(page, notebook)
+        await expect(ink).toHaveCount(colors.length)
+        const scene = RmDocument.parse(await downloadPage(page)).tree()
+        expect([...scene.walk()].flatMap(([, line]) => line.kind === 'line' ? [line.color] : [])).toEqual(colors)
+        await button(page, 'Close').click()
+    }
 })
 
 test('duplicate grouped ink in the original paint order', async ({ page }) => {
@@ -533,9 +775,12 @@ test('duplicate grouped ink in the original paint order', async ({ page }) => {
     expect([...scene.walk()].flatMap(([, line]) => line.kind === 'line' ? [line.color] : [])).toEqual([...colors, ...colors])
 })
 
-for (const kind of ['notebook', 'PDF']) test('Duplicate keeps an editable ' + kind + ' with read-only original history', async ({ page, context }) => {
+for (const kind of ['notebook', 'PDF', 'EPUB']) test('Duplicate keeps an editable ' + kind + ' with read-only original history', async ({ page, context }) => {
     await createLibrary(page)
     if (kind === 'notebook') await createItem(page, 'Original')
+    else if (kind === 'EPUB') await page.getByLabel('Import files').setInputFiles({
+        name: 'Original.epub', mimeType: 'application/epub+zip', buffer: ebook(),
+    })
     else await page.getByLabel('Import files').setInputFiles({
         name: 'Original.pdf', mimeType: 'application/pdf', buffer: colorPagesPdf(['1 0 0', '0 0 1']),
     })
@@ -548,19 +793,35 @@ for (const kind of ['notebook', 'PDF']) test('Duplicate keeps an editable ' + ki
     const dialog = page.getByRole('dialog', { name: 'Duplicate ' + kind })
     await expect(dialog.getByRole('textbox')).toHaveValue('Original copy')
     await button(page, 'Duplicate').click()
+    // The copy and its source have identical PDF contents, but opening the
+    // source must read from its own verified journal. Count only byte lengths.
+    const transfers = kind === 'PDF' && await page.evaluateHandle(size => {
+        const state = { files: 0 }
+        Worker.prototype.postMessage = new Proxy(Worker.prototype.postMessage, {
+            apply(send, worker, args) {
+                if (Array.isArray(args[1]) && args[1].some(v => v instanceof ArrayBuffer && v.byteLength === size))
+                    state.files++
+                return Reflect.apply(send, worker, args)
+            },
+        })
+        return state
+    }, colorPagesPdf(['1 0 0', '0 0 1']).length)
     await openNotebook(page, 'Original copy')
     const address = page.url()
     expect(address).not.toBe(original)
     const text = page.locator('.tl-shape[data-shape-type=text]:visible')
     await expect(text).toHaveText('Editable')
-    if (kind === 'PDF') await expect(page.getByTestId('pdf-underlay')).toBeVisible()
+    if (kind !== 'notebook') await expect(page.getByTestId('pdf-underlay')).toBeVisible()
     await page.keyboard.press('ControlOrMeta+a')
     await publish(page, () => page.keyboard.press('Delete'))
     await expect(text).toHaveCount(0)
     await button(page, 'History').click()
+    const before = transfers ? await transfers.evaluate(state => state.files) : 0
+    if (transfers) expect(before).toBeGreaterThan(0)
     await button(page, 'Original history').click()
     await expect(page.getByText('Original · Read only')).toBeVisible()
     await expect(text).toHaveText('Editable')
+    if (transfers) expect(await transfers.evaluate(state => state.files)).toBe(before + 1)
     await page.getByLabel('Page version', { exact: true }).selectOption({ label: 'Version 1' })
     await expect(text).toHaveCount(0)
     await expect(button(page, 'Restore')).toHaveCount(0)
@@ -696,11 +957,13 @@ test('reading History keeps Undo and Redo on the live page only', async ({ page 
     await page.keyboard.press('Delete')
     await expect(text).toHaveCount(0)
     await button(page, 'Back').click()
+    await expect(button(page, 'Text — T')).toBeVisible()
     await expect(text).toHaveText('Keep me')
     await publish(page, () => page.keyboard.press('ControlOrMeta+z'))
     await expect(text).toHaveCount(0)
     await button(page, 'History').click()
     await button(page, 'Back').click()
+    await expect(button(page, 'Text — T')).toBeVisible()
     await publish(page, () => page.keyboard.press('ControlOrMeta+Shift+z'))
     await expect(text).toHaveText('Keep me')
 })

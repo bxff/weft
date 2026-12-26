@@ -1,9 +1,16 @@
 name: PostgreSQL 18.7 tools
 description: Make the PostgreSQL server, client and physical backup tools available for private test clusters
+inputs:
+  bundle:
+    description: Private browser-test toolchain prepared by this workflow
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
     - shell: bash
+      env:
+        BUNDLE: ${{ inputs.bundle }}
       run: |
         set -euo pipefail
         bin=/usr/lib/postgresql/18/bin
@@ -13,7 +20,19 @@ runs:
             [[ -x "$bin/$program" ]] && "$bin/$program" --version | grep -E ' 18[.]7( |$)' || return 1
           done
         }
-        if ! verify_tools >/dev/null; then
+        if [[ -n "$BUNDLE" ]]; then
+          root=$(mktemp -d)
+          tar -xf "$BUNDLE" -C "$root"
+          # Test relays inherit the tool directory but clear most other
+          # environment variables. Scope liburing to the server processes.
+          mkdir "$root/bin"
+          for program in "${tools[@]}"; do
+            printf '#!/bin/bash\nexport LD_LIBRARY_PATH=%q\nexec %q "$@"\n' \
+              "$root/usr/lib/x86_64-linux-gnu" "$root$bin/$program" > "$root/bin/$program"
+            chmod +x "$root/bin/$program"
+          done
+          bin="$root/bin"
+        elif ! verify_tools >/dev/null; then
           # Use the signed PGDG archive so a newer minor version on the runner
           # cannot change the binaries between backup and independent replay.
           source /etc/os-release

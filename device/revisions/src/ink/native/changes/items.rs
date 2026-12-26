@@ -154,9 +154,16 @@ fn coverage(
     Some(())
 }
 
+fn check_placement(item: Item<'_>, original: Id, table: &Table) -> Option<()> {
+    if item.value == Value::Empty {
+        require(matches!(item.header[3], 5 | 8 | 15))
+    } else {
+        require(resolved(origin(&item)?, table) == original)
+    }
+}
+
 struct Erase<'a> {
     item: Item<'a>,
-    generated: bool,
     implicit: bool,
 }
 
@@ -167,6 +174,8 @@ pub(super) struct ItemsById<'a> {
     generated: BTreeSet<Id>,
     observed: BTreeSet<Id>,
     winners: BTreeMap<Id, Id>,
+    origins: BTreeMap<Id, Id>,
+    plain: BTreeSet<Key>,
     detached: BTreeMap<Id, Detached>,
     disputed: BTreeSet<Key>,
 }
@@ -175,6 +184,12 @@ impl<'a> ItemsById<'a> {
     fn moved(&mut self, original: Id, id: Id) -> Option<()> {
         require(
             original != (SYSTEM, 0) && id != (SYSTEM, 0) && original.1 < LIMIT && id.1 < LIMIT,
+        )?;
+        require(
+            self.origins
+                .insert(id, original)
+                .is_none_or(|old| old == original)
+                && self.origins.len() <= MAX_RECORDS,
         )?;
         let winner = self.winners.entry(original).or_insert(id);
         if rank(id) > rank(*winner) {
@@ -186,14 +201,102 @@ impl<'a> ItemsById<'a> {
     pub(super) fn collect(
         &mut self,
         page: &Page<'a>,
-        e: &Evidence,
+        source: &Source<'a>,
+        incoming: &Slots,
         table: &Table,
         slots: &BTreeMap<Uuid, Slot>,
     ) -> Option<()> {
+        let e = &source.records.evidence;
         for &(original, id) in &e.winners {
             self.moved(original, id)?;
         }
         let mut generated: BTreeSet<Id> = e.generated.iter().copied().collect();
+        let mut implicit: BTreeSet<Id> = e.implicit.iter().copied().collect();
+        require(generated.len() == e.generated.len() && implicit.len() == e.implicit.len())?;
+        if source.checkpoint && !e.winners.is_empty() {
+            // Check each source independently. A valid higher move from
+            // another input must not excuse a missing checkpoint winner.
+            let mut spans = None;
+            let mut lookup = |id: Id| {
+                let key = (*slots.get(&id.0)?, id.1);
+                if let Some(item) = page.items.get(&key) {
+                    return Some(*item);
+                }
+                if spans.is_none() {
+                    spans = Some(ranges(&page.items)?);
+                }
+                page.items.get(&covering(spans.as_ref()?, key)?).copied()
+            };
+            require(e.winners.windows(2).all(|p| p[0].0 < p[1].0))?;
+            for &(original, id) in &e.winners {
+                require(!generated.contains(&id))?;
+                check_placement(lookup(id)?, original, table)?;
+            }
+            require(source.moves.retired.windows(2).all(|p| p[0].1 < p[1].1))?;
+            for &(original, id) in &source.moves.retired {
+                let i = e.winners.binary_search_by_key(&original, |m| m.0).ok()?;
+                let item = lookup(id)?;
+                require(
+                    item.value == Value::Empty
+                        && !generated.contains(&id)
+                        && rank(e.winners[i].1) > rank(id),
+                )?;
+                check_placement(item, original, table)?;
+                self.moved(original, id)?;
+            }
+        } else {
+            require(source.moves.retired.is_empty())?;
+        }
+        if let Some(keys) = &source.moves.plain {
+            require(keys.windows(2).all(|w| w[0] < w[1]))?;
+            for &local in keys {
+                let (key, missing) = incoming.resolve(local)?;
+                let item = page.items.get(&key)?;
+                require(
+                    missing.is_none()
+                        && item.value == Value::Empty
+                        && item.links.deleted == 1
+                        && matches!(item.header[3], 5 | 8 | 15)
+                        && !generated.contains(&resolved(key, table))
+                        && !implicit.contains(&resolved(key, table)),
+                )?;
+                self.plain.insert(key);
+            }
+            require(self.plain.len() <= MAX_RECORDS)?;
+        }
+        // The exported page shows a deletion for each losing placement.
+        // Rejoin its insertion so an inconsistent later report receives
+        // the same payload comparison as it would during full replay.
+        let mut moves = BTreeMap::new();
+        let mut frames = source.moves.hidden.as_slice();
+        while !frames.is_empty() {
+            let frame = read_block(&mut frames)?;
+            require(frame.extension.is_empty() && matches!(frame.header[3], 5 | 15))?;
+            let (mut item, missing) = Item::read(frame.header, frame.payload, incoming)?;
+            require(incoming.1.get() <= e.clock)?;
+            if let Some(slot) = missing {
+                let mut pinned = Table::new();
+                item.pin_stamp(slot, table, &mut pinned)?;
+                require(
+                    pinned
+                        .into_iter()
+                        .all(|p| e.pinned.binary_search(&p).is_ok()),
+                )?;
+            }
+            let key = item.links.id;
+            let id = resolved(key, table);
+            let first = resolved(origin(&item)?, table);
+            let winner = e.winners.binary_search_by_key(&first, |m| m.0).ok()?;
+            let tomb = page.items.get(&key)?;
+            // Extensions stay with the visible frame in the page.
+            item.header[0] = tomb.header[0];
+            require(
+                generated.remove(&id)
+                    && rank(e.winners[winner].1) > rank(id)
+                    && item.erase(item.header) == *tomb
+                    && moves.insert(key, item).is_none(),
+            )?;
+        }
         let mut hidden = BTreeMap::new();
         for link in &e.detached {
             // The native page can show only one membership per layer.
@@ -225,9 +328,8 @@ impl<'a> ItemsById<'a> {
             old.header = old.header.max(link.header);
             old.covered.extend(&link.covered);
         }
-        let mut implicit: BTreeSet<Id> = e.implicit.iter().copied().collect();
         for (&key, item) in &page.items {
-            let mut item = *item;
+            let mut item = moves.remove(&key).unwrap_or(*item);
             let id = resolved(key, table);
             if let Some((node, header)) = hidden.remove(&id) {
                 require(
@@ -241,21 +343,15 @@ impl<'a> ItemsById<'a> {
                 item.links.deleted = 0;
             }
             if item.value == Value::Empty {
-                let generated = generated.remove(&id);
                 let implicit = implicit.remove(&id);
-                require(
-                    (!generated && !implicit) || (generated != implicit && item.links.deleted == 1),
-                )?;
-                if generated {
-                    // Generated group erases must have a matching node above.
-                    require(item.header[3] != 4)?;
-                    self.generated.insert(id);
+                require(!implicit || item.links.deleted == 1)?;
+                if source.checkpoint
+                    && item.links.deleted == 1
+                    && matches!(item.header[3], 5 | 8 | 15)
+                {
+                    require(source.moves.plain.is_some())?;
                 }
-                self.erases.push(Erase {
-                    item,
-                    generated,
-                    implicit,
-                });
+                self.erases.push(Erase { item, implicit });
                 continue;
             }
             if let Some(original) = origin(&item) {
@@ -333,9 +429,7 @@ impl<'a> ItemsById<'a> {
                     tomb.links.left = (slot, start - 1)
                 }
                 let mut inferred = erased.implicit || erased.item.links.deleted > 1;
-                if !erased.generated {
-                    self.observed.insert(resolved(key, table));
-                }
+                self.observed.insert(resolved(key, table));
                 if let Some(peer) = self.values.get(&key) {
                     require(
                         peer.parent == tomb.parent
@@ -358,6 +452,11 @@ impl<'a> ItemsById<'a> {
                         if !inferred {
                             require(peer.erase(tomb.header) == tomb)?;
                         }
+                        if matches!(peer.value, Value::Line(..) | Value::Image(_))
+                            && origin(peer).is_none()
+                        {
+                            self.plain.insert(key);
+                        }
                         tomb = peer.erase(tomb.header);
                         inferred = false;
                     }
@@ -375,23 +474,20 @@ impl<'a> ItemsById<'a> {
         Some(())
     }
 
-    // A checkpoint can retain an origin after its payload disappears, but
-    // the winner must still be a real move or a covered native tombstone.
-    // Reject an invented high clock that would suppress an unrelated mark.
-    fn verify_winners(&self, table: &Table, slots: &BTreeMap<Uuid, Slot>) -> Option<()> {
-        let mut targets = BTreeSet::new();
-        for (&original, &winner) in &self.winners {
-            let key = (*slots.get(&winner.0)?, winner.1);
-            require(targets.insert(key))?;
+    // A checkpoint can retain an origin after its payload disappears.
+    // Preserve every displaced link whose own erase really occurred.
+    fn retired(&self, table: &Table, slots: &BTreeMap<Uuid, Slot>) -> Option<Vec<Move>> {
+        let mut retired = Vec::new();
+        for (&id, &original) in &self.origins {
+            let key = (*slots.get(&id.0)?, id.1);
             let (&first, item) = self.values.range(..=key).next_back()?;
             require(first.0 == key.0 && key.1 < item.end())?;
-            if item.value == Value::Empty {
-                require(matches!(item.header[3], 5 | 8 | 15))?;
-            } else {
-                require(resolved(origin(item)?, table) == original)?;
+            check_placement(*item, original, table)?;
+            if item.value == Value::Empty && self.winners.get(&original) != Some(&id) {
+                retired.push((original, id));
             }
         }
-        Some(())
+        Some(retired)
     }
 
     fn resolve_layers(&mut self, table: &Table, slots: &BTreeMap<Uuid, Slot>) -> Option<()> {
@@ -606,20 +702,44 @@ impl<'a> ItemsById<'a> {
         table: &Table,
         slots: &BTreeMap<Uuid, Slot>,
         evidence: &mut Evidence,
-    ) -> Option<Items<'a>> {
+    ) -> Option<(Items<'a>, MoveEvidence)> {
+        let mut moves = Writer::default();
         self.resolve_layers(table, slots)?;
+        // An observed erase can settle differences in the payload, but
+        // never turn an insertion into a move or change its origin.
+        for (&id, &original) in &self.origins {
+            let key = (*slots.get(&id.0)?, id.1);
+            require(!self.plain.contains(&key))?;
+            if let Some(item) = self.values.get(&key) {
+                check_placement(*item, original, table)?;
+            }
+        }
         self.erase_ranges(table, evidence)?;
+        require(self.plain.len() <= MAX_RECORDS)?;
+        let plain = self
+            .values
+            .values()
+            .any(|item| {
+                item.value == Value::Empty
+                    && item.links.deleted == 1
+                    && matches!(item.header[3], 5 | 8 | 15)
+            })
+            .then(|| std::mem::take(&mut self.plain).into_iter().collect());
         require(
             self.disputed
                 .iter()
                 .all(|&key| self.observed.contains(&resolved(key, table))),
         )?;
-        self.verify_winners(table, slots)?;
+        let retired = self.retired(table, slots)?;
         for (&key, item) in &mut self.values {
             if let Some(original) = origin(item) {
                 let id = resolved(key, table);
                 if self.winners.get(&resolved(original, table)) != Some(&id) {
                     self.generated.insert(id);
+                    let mut original = *item;
+                    original.header[0] = 0;
+                    original.write(&mut moves);
+                    require(moves.data.len() <= MAX_BYTES)?;
                     *item = item.erase(item.header);
                 }
             }
@@ -629,6 +749,13 @@ impl<'a> ItemsById<'a> {
         evidence.winners = self.winners.into_iter().collect();
         evidence.detached = self.detached.into_values().collect();
         require(bounded(&evidence.detached))?;
-        Some(self.values.into_iter().collect())
+        Some((
+            self.values.into_iter().collect(),
+            MoveEvidence {
+                hidden: moves.data,
+                retired,
+                plain,
+            },
+        ))
     }
 }

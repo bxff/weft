@@ -1,3 +1,4 @@
+import { inputTurn } from '../../../../device/revisions/browser'
 import type { ReplayProgress } from '../../../../device/revisions/stream'
 export type { ReplayProgress }
 
@@ -29,6 +30,7 @@ async function openWithReplay<T>(stop: AbortController, signal: AbortSignal, loa
                 counts.set(stream, count)
                 progress()
             }
+            if (typeof MessageChannel !== 'undefined') replay.inputTurn = inputTurn
             if (maximum === Infinity) {
                 replay.transferred = progress
                 replay.synchronous = synchronous
@@ -36,6 +38,7 @@ async function openWithReplay<T>(stop: AbortController, signal: AbortSignal, loa
             return load(progress, replay)
         }, maximum)
     } finally {
+        delete replay.inputTurn
         delete replay.verified
         delete replay.object
         delete replay.transferred

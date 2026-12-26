@@ -970,6 +970,9 @@ fn confirmed_opaque_ink_can_keep_recording_without_installing_it() -> std::io::R
         record(&mut j, &editor, &original)?;
         assert_eq!(j.ids().len(), 1);
         assert!(j.fully_confirmed() && j.pending_keys().contains(&key));
+        assert!(j.log().retained_original(&pin, &key));
+        assert!(!j.log().retained_original(&pin, &overlay));
+        assert!(!j.log().retained_original("", &key));
         assert!(j.delivery(&editor, false)?.is_none());
 
         // A writer may preserve the unsupported rows or rewrite a complete
@@ -1003,6 +1006,7 @@ fn confirmed_opaque_ink_can_keep_recording_without_installing_it() -> std::io::R
         let other = scene(true, Some((1, 17)));
         record(&mut j, &stock, &other)?;
         assert_eq!(j.ids().len(), 3);
+        assert!(!j.log().retained_original(&pin, &key));
         j.confirm(&j.inventory())?;
         assert!(j.fully_confirmed() && j.pending_keys().contains(&key));
         assert!(j.read("", &key).is_err());

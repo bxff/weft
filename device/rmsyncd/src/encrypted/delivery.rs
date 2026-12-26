@@ -381,7 +381,7 @@ impl Notebook {
     }
 
     pub(super) async fn deliver(
-        &self,
+        &mut self,
         local: Local<'_>,
         expected: Option<&str>,
     ) -> io::Result<bool> {
@@ -421,7 +421,7 @@ impl Notebook {
     }
 
     async fn install(
-        &self,
+        &mut self,
         local: Local<'_>,
         delivery: Delivery,
         resume: bool,
@@ -504,6 +504,18 @@ impl Notebook {
                 }
             }
         }
+        let handoff = local.stock.is_some() && !resume;
+        let mut outputs = Files::new();
+        // Undo and image alias materialization can write files outside the
+        // delivery delta. Include the exact files we verified in the handoff.
+        let mut record_image = |key: String, path: PathBuf, bytes: &[u8]| -> io::Result<()> {
+            add(&mut outputs, key.clone(), path)?;
+            let (path, stamp) = &outputs[&key];
+            if read_stamped(path, stamp)? != bytes {
+                return Err(invalid());
+            }
+            Ok(())
+        };
         let mut guards = Vec::new();
         for page in affected {
             guards.push(store.page_lock(doc, page).await.lock_owned().await);
@@ -567,7 +579,7 @@ impl Notebook {
                     {
                         return Err(invalid());
                     }
-                    links.insert(link, (path, stamp));
+                    links.insert(link, (key, path, stamp));
                 }
             }
             // A fresh blank notebook can have a catalogue but no page directory.
@@ -635,7 +647,8 @@ impl Notebook {
                             }
                             Ok(())
                         })?;
-                        add(&mut expected, key, path)?;
+                        add(&mut expected, key.clone(), path.clone())?;
+                        record_image(key, path, &bytes)?;
                     }
                     verify_session()?;
                 }
@@ -643,8 +656,9 @@ impl Notebook {
                 #[cfg(test)]
                 exit_after("stage");
             }
-            for (link, (path, stamp)) in links {
-                atomic_write_checked(&link, &read_stamped(&path, &stamp)?, || {
+            for (link, (key, path, stamp)) in links {
+                let bytes = read_stamped(&path, &stamp)?;
+                atomic_write_checked(&link, &bytes, || {
                     verify_session()?;
                     let (target, meta) = linked_image(&store.xochitl_dir, &link)?;
                     if target != path || FileStamp::from_metadata(&meta) != Some(stamp) {
@@ -652,6 +666,9 @@ impl Notebook {
                     }
                     Ok(())
                 })?;
+                if handoff && !images.contains(&link) {
+                    record_image(key, link, &bytes)?;
+                }
             }
             // Replay a partially installed group in dependency order.
             for c in &changes {
@@ -738,7 +755,27 @@ impl Notebook {
                     #[cfg(test)]
                     exit_after("before-index");
                     store
-                        .certify_page_for_refresh(doc, page, &prior, &c.target)
+                        .certify_page_for_refresh(doc, page, &prior, &c.target, |digest, size| {
+                            // This exception certifies only a completed install.
+                            // Never authorize a page write, cancellation or
+                            // acknowledgement of a later pen from index data.
+                            complete
+                                && !cancel
+                                && original.is_none()
+                                && changes.iter().all(|part| {
+                                    part.continued.is_none()
+                                        && matches!(
+                                            part.target_file,
+                                            Target::Ink(_) | Target::Metadata(_)
+                                        )
+                                })
+                                && tokio::task::block_in_place(|| {
+                                    self.journal
+                                        .lock()
+                                        .unwrap()
+                                        .matches_earlier_index(&delivery, doc, c.key, digest, size)
+                                })
+                        })
                         .await?;
                     #[cfg(test)]
                     exit_after("after-index");
@@ -783,7 +820,13 @@ impl Notebook {
         if check(complete)? != catalogue {
             return Err(invalid());
         }
+        // The stopped library needs an exact inventory for handoff. Take
+        // each output stamp before checking its bytes. A resumed delivery
+        // goes through capture again before the library can be released.
         for c in &changes {
+            if handoff && !matches!(c.target_file, Target::RetireAsset(..)) {
+                add(&mut outputs, c.key.into(), c.path.clone())?;
+            }
             c.check_scene(store, doc)?;
             if !c.installed()? {
                 return Err(invalid());
@@ -804,8 +847,16 @@ impl Notebook {
             log.cancel_continued_ink(&delivery, c.key, &bytes)?;
             return Ok(false);
         }
-        self.finish(local, &delivery, &changes, original)
-            .map(|_| !paths.is_empty())
+        self.finish(local, &delivery, &changes, original)?;
+        if handoff {
+            for change in &changes {
+                if matches!(change.target_file, Target::RetireAsset(..)) {
+                    self.stamps.remove(change.key);
+                }
+            }
+            self.stamps.extend(outputs);
+        }
+        Ok(!paths.is_empty())
     }
 
     // A pen save can land after any file in a delivery. Prove each continuation

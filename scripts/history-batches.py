@@ -18,6 +18,7 @@ from pathlib import Path
 
 TEST = "ink::native::tests::histories::ordinary_edit_histories"
 INSTALL = "encrypted::worker::tests::installation::interrupted_installs_converge"
+HANDOFF = "encrypted::library::mirror::stopped_handoff_seeded_changes"
 LIMIT = 1 << 64
 STOP = 0
 
@@ -130,6 +131,9 @@ def install(binary, first, count, run):
     output = rust_cases(binary, INSTALL, first, count, run, WEFT_REQUIRE_DBUS="1")
     summary = f"checked {count} tablet installs and {count} worker exits, first seed {first}"
     require(output.count(summary) == 1, f"Missing installer summary: {summary}")
+    output = rust_cases(binary, HANDOFF, first, count, run)
+    summary = f"checked {count} stopped handoffs, first seed {first}"
+    require(output.count(summary) == 1, f"Missing handoff summary: {summary}")
 
 
 def generate(binary, path, first, count, run):
@@ -196,6 +200,7 @@ def resume(path, options):
             "checked": 0,
             "installs": 0,
             "exits": 0,
+            "handoffs": 0,
             "batches": 0,
             "pending": 0,
             "comparator": options.compare,
@@ -206,6 +211,7 @@ def resume(path, options):
     # Earlier runs covered the codec or a reconstructed install only.
     state.setdefault("installs", 0)
     state.setdefault("exits", 0)
+    state.setdefault("handoffs", 0)
     require(
         state["version"] == 1
         and 0 <= first < LIMIT
@@ -214,7 +220,8 @@ def resume(path, options):
         and checked >= 0
         and type(state["installs"]) is int
         and type(state["exits"]) is int
-        and 0 <= state["exits"] <= state["installs"] <= checked
+        and type(state["handoffs"]) is int
+        and 0 <= state["handoffs"] <= state["exits"] <= state["installs"] <= checked
         and type(state["batches"]) is int
         and 0 <= state["batches"] <= checked
         and state["next"] == str((first + checked) % LIMIT)
@@ -259,7 +266,7 @@ def batches(options, lock):
                 require(state.get("digest", digest) == digest, "Pending export changed on replay")
                 state["digest"] = digest
                 save(path, state)
-                # Both generators consume this seed range. The installer uses
+                # All schedules consume this seed range. The installer uses
                 # recorded pen boundaries and never touches a connected device.
                 install(companion, first, count, run)
                 if options.compare:
@@ -286,6 +293,7 @@ def batches(options, lock):
             checked=state["checked"] + count,
             installs=state["installs"] + count,
             exits=state["exits"] + count,
+            handoffs=state["handoffs"] + count,
             batches=state["batches"] + 1,
         )
         save(path, state)
@@ -302,6 +310,7 @@ def batches(options, lock):
                     "checked": state["checked"],
                     "installs": state["installs"],
                     "exits": state["exits"],
+                    "handoffs": state["handoffs"],
                 }
             ),
             flush=True,

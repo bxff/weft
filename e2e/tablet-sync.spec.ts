@@ -215,3 +215,85 @@ test('the tablet report opens above Library tools without flashing the Free expl
         await expect(panel.locator('details').getByText(/tablet[- ]only/i)).toHaveCount(0)
     }
 })
+
+test('tablet refresh labels prior counts and drops them on loss of access', async ({ page, baseURL }) => {
+    await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    const [awake, , partial, checking, empty] = (await tablet('status')).trim().split('\n')
+    const device = crypto.randomUUID()
+    const other = { device: crypto.randomUUID(), ageMs: null, sealed: null }
+    let sealed = awake, status = 200, ageMs = 1000
+    await page.route('**/api/encrypted/v3/*/status', route => route.fulfill({
+        status, json: status === 200 ? [other, { device, ageMs, sealed }] : {},
+    }))
+    await page.goto('/library')
+    await button(page, '2 tablets').tap()
+    const panel = page.getByRole('group', { name: 'Tablet sync details' })
+    const summary = panel.locator('summary').last()
+    const refresh = async (packet: string | undefined, code = 200) => {
+        sealed = packet
+        status = code
+        const response = page.waitForResponse(r => r.url().endsWith('/status') && r.status() === code)
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+        await response
+    }
+    await expect(summary).toContainText('12 synced')
+    await refresh(partial)
+    await expect(summary).toContainText('Checking files…')
+    await expect(summary).toContainText('2 synced · 1 queued')
+    await expect(summary).not.toContainText('Last known')
+    const ring = summary.getByRole('progressbar')
+    await expect(ring).toHaveAttribute('aria-valuetext', 'Checking files, 2 synced, 1 pending')
+    await expect(ring).not.toHaveAttribute('aria-valuemax')
+    await expect(ring).not.toHaveClass(/checking/)
+    await expect(ring.locator('circle').last()).toHaveAttribute('stroke', 'var(--green)')
+    await refresh(checking)
+    await expect(summary).toContainText('Last known counts')
+    await expect(ring).toHaveAttribute('aria-valuetext', 'Checking files, Last known counts, 2 synced, 1 pending')
+    await expect(summary).toContainText('2 synced · 1 queued')
+    await expect(panel.locator('summary').first()).not.toContainText('synced')
+    await summary.tap()
+    const breakdown = panel.locator('.breakdown').last()
+    await expect(breakdown).toContainText(/Last known counts.*Synced with Weft\s*2/)
+    await expect(breakdown).not.toContainText('Last synced')
+    // The same uncounted heartbeat can age offline without a new scan.
+    ageMs = 151_000
+    await refresh(checking)
+    await expect(summary).toContainText('Offline')
+    await expect(breakdown).toContainText(/Last known counts.*Synced with Weft\s*2/)
+    ageMs = 1000
+    await refresh(awake)
+    await expect(breakdown).toContainText(/Synced with Weft\s*12/)
+    await expect(breakdown).not.toContainText('Last known')
+    // A connection can fail after the status headers arrive.
+    await page.evaluate(() => {
+        const fetch = window.fetch
+        window.fetch = async (input, init) => {
+            if (!String(input).endsWith('/status')) return fetch(input, init)
+            window.fetch = fetch
+            return new Response(new ReadableStream({
+                start(controller) { controller.error(new TypeError('Failed to fetch')) },
+            }))
+        }
+        window.dispatchEvent(new Event('focus'))
+    })
+    await expect(breakdown).toContainText(/Last known counts.*Synced with Weft\s*12/)
+    await refresh(awake)
+    await expect(breakdown).not.toContainText('Last known')
+    await refresh(undefined, 503)
+    await expect(breakdown).toContainText('Last known counts')
+    await expect(breakdown).toContainText(/Synced with Weft\s*12/)
+    await expect(summary).not.toContainText('Awake')
+    await refresh(empty)
+    await expect(breakdown).toContainText('No files to sync')
+    await expect(breakdown).not.toContainText('Synced with Weft')
+    await refresh(awake)
+    await expect(breakdown).toContainText(/Synced with Weft\s*12/)
+    await refresh(undefined, 403)
+    await expect(button(page, 'Status unknown')).toBeVisible()
+    await expect(panel.locator('summary')).toHaveCount(0)
+    await refresh(checking)
+    await button(page, '2 tablets').tap()
+    await expect(summary).toContainText('Checking files…')
+    await expect(summary).not.toContainText('12 synced')
+})

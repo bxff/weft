@@ -73,17 +73,16 @@ type FileChange = (Option<Vec<u8>>, Option<Vec<u8>>);
 #[derive(Clone, Copy)]
 enum HeldInk {
     Orphan,
-    SplitText,
+    Retained,
     Replacement,
 }
 
 #[derive(Default, Clone)]
 pub struct Batch {
     entries: BTreeMap<String, FileChange>,
-    // The archive importer has to check some native edits before choosing
-    // between direct replay and a restoration. Retain the verified delta
-    // instead of both full pages. This is never populated by ordinary edits.
-    imported_ink: BTreeMap<String, Change>,
+    // Both archive import and overlay reconciliation inspect native edits
+    // before signing. Keep the verified delta instead of both full pages.
+    captured_ink: BTreeMap<String, Change>,
     // Newly recovered archive selections and edits to their exact held bytes
     // use digest-checked replacements. Prior signed imports never opt in.
     held_ink: BTreeMap<String, HeldInk>,
@@ -109,7 +108,7 @@ pub struct Batch {
 impl Batch {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
-            && self.imported_ink.is_empty()
+            && self.captured_ink.is_empty()
             && self.inherited.is_empty()
             && self.legacy.is_empty()
             && self.fork.is_none()
@@ -117,9 +116,9 @@ impl Batch {
 
     fn accepts(&self, key: &str) -> bool {
         key_ok(key)
-            && self.entries.len() + self.imported_ink.len() < MAX_KEYS
+            && self.entries.len() + self.captured_ink.len() < MAX_KEYS
             && !self.entries.contains_key(key)
-            && !self.imported_ink.contains_key(key)
+            && !self.captured_ink.contains_key(key)
     }
 
     pub(crate) fn import_ink(&mut self, key: String, edit: ink::NativeChange) -> R<()> {
@@ -127,7 +126,7 @@ impl Batch {
             return Err(INVALID);
         }
         if !edit.is_empty() {
-            self.imported_ink.insert(key, Change::Native(edit));
+            self.captured_ink.insert(key, Change::Native(edit));
         }
         Ok(())
     }
@@ -143,7 +142,7 @@ impl Batch {
             return Err(INVALID);
         }
         let full = ink::archive_append(before, bytes, prefix).ok_or(INVALID)?;
-        self.imported_ink.insert(
+        self.captured_ink.insert(
             key,
             Change::ArchiveAppend(
                 before.normalized_hash(),
@@ -185,7 +184,7 @@ impl Batch {
     ) -> R<()> {
         if !key_ok(&key)
             || key.ends_with("/ink")
-            || self.entries.len() + self.imported_ink.len() >= MAX_KEYS
+            || self.entries.len() + self.captured_ink.len() >= MAX_KEYS
         {
             return Err(INVALID);
         }
@@ -323,6 +322,13 @@ pub struct Log {
     // their frozen input, and summaries cannot contain a restart.
     restarts: BTreeMap<String, BTreeSet<Rank>>,
     assets: BTreeMap<[u8; 32], wire::Chunks>,
+    // Older writers put large ink observations in external objects. Keep
+    // verified retained scenes by content so each branch can prove its own
+    // predecessor even when a later file arrived first.
+    retained: BTreeMap<[u8; 32], std::sync::Arc<[u8]>>,
+    // Private cache of exact frozen Main selections. This is never an
+    // assignment and never enters a published draft or guest edit.
+    linked_retained: BTreeMap<String, std::sync::Arc<[u8]>>,
     inherited_assets: BTreeSet<String>,
     prefix: Option<checkpoint::Prefix>,
     cache: std::cell::RefCell<BTreeMap<String, delta::Cached>>,
@@ -353,6 +359,8 @@ impl Log {
             restarts: BTreeMap::new(),
             prefix: None,
             assets: BTreeMap::new(),
+            retained: BTreeMap::new(),
+            linked_retained: BTreeMap::new(),
             inherited_assets: BTreeSet::new(),
             page_order: Default::default(),
             paper: Default::default(),
@@ -561,7 +569,7 @@ impl Log {
         }
         let reading = self.reading_page(&changes, observed);
         let mut objects = changes.staged;
-        let mut edits = changes.imported_ink;
+        let mut edits = changes.captured_ink;
         for (key, (before, after)) in changes.entries {
             if let Some(mut change) = Change::capture(
                 self,
@@ -740,10 +748,17 @@ impl Log {
 
     /// Verify each referenced object as it is needed, without holding an
     /// entire sealed attachment in memory. Fetch must return stable bytes.
-    pub fn receive_with(
+    pub fn receive_with(&mut self, save: &Save, fetch: impl FnMut(&str) -> R<Vec<u8>>) -> R<bool> {
+        self.receive_opening(save, fetch, None)
+    }
+
+    // An editor which is about to display a PDF may consume the bytes
+    // verified during replay once. A failed receive must discard the output.
+    fn receive_opening(
         &mut self,
         save: &Save,
         mut fetch: impl FnMut(&str) -> R<Vec<u8>>,
+        mut pdf: Option<&mut Option<(wire::Chunks, Vec<u8>)>>,
     ) -> R<bool> {
         let mut seen = BTreeSet::new();
         let mut left = MAX_OBJECT_BYTES;
@@ -783,7 +798,12 @@ impl Log {
                 .chain(body.inherited.iter().flat_map(|c| c.edits.values()))
             {
                 if let Some(c) = file.chunks() {
-                    c.verify(&self.vault, delta::ASSET, &mut load)?;
+                    // A canceled cache write may retry this exact save. The
+                    // cooperative reader already checked every ID, length and
+                    // the file digest against this incoming representation.
+                    if !c.checked_as_paper(pdf.as_deref()) {
+                        c.verify(&self.vault, delta::ASSET, &mut load)?;
+                    }
                 }
             }
             return Ok(false);
@@ -847,6 +867,7 @@ impl Log {
         }
         let mut changed = BTreeSet::new();
         let mut removed = BTreeSet::new();
+        let mut retained = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for (r, id, edits) in body
             .inherited
@@ -881,7 +902,9 @@ impl Log {
                 {
                     return Err(INVALID);
                 }
-                change.verify(self, name, &mut load)?;
+                if let Some(bytes) = change.verify(self, name, &mut load, pdf.as_deref_mut())? {
+                    retained.insert(change.chunks().ok_or(INVALID)?.digest, bytes.into());
+                }
                 if let Some(known) = self.paths.get(name).and_then(|m| m.get(r)) {
                     if !known.data.same(change) {
                         return Err(REUSE);
@@ -939,6 +962,7 @@ impl Log {
                 slot.publications.insert(rank.clone());
             }
         }
+        self.retained.extend(retained);
         self.invalidate(&changed, &removed);
         let receipt = Receipt {
             intent: body.intent,
@@ -1391,7 +1415,28 @@ impl Log {
     #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn needs_originals(&self) -> R<bool> {
         Ok(self.folded_photo_evidence()
-            || self.prefix.is_some() && !self.paper_scope(None)?.expand.is_empty())
+            || self.prefix.is_some() && !self.paper_scope(None)?.expand.is_empty()
+            // Older summaries had no inline proof for large retained
+            // originals. A subsequent inline edit cannot supply that proof.
+            || self.prefix.as_ref().is_some_and(|prefix| self.paths.values().any(|path|
+                path.values().any(|v| matches!(v.data, Change::Opaque(_, delta::File::External(_)))
+                    && v.visible(Some(&prefix.have))))))
+    }
+
+    // A retained tablet original is readable as one exact file. It is
+    // still unsafe to combine or install, but it is not a second version.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn retained_original(&self, id: &str, key: &str) -> bool {
+        if !key.ends_with("/ink") || !self.ids.contains_key(id) {
+            return false;
+        }
+        let Ok(selection) = self.selected(id) else {
+            return false;
+        };
+        let Ok(delta::Cached::Opaque(current)) = self.view(key, None) else {
+            return false;
+        };
+        matches!(self.view(key, selection.as_deref()), Ok(delta::Cached::Opaque(saved)) if saved == current)
     }
 
     pub fn pending(&self) -> Vec<String> {

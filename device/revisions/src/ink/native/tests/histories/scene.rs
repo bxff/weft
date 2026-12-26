@@ -15,6 +15,27 @@ struct Mark {
     ink: Option<(Vec<u8>, Option<Key>)>,
 }
 
+impl Mark {
+    fn write(&self, writer: &mut Writer, local: impl Fn(Key) -> Key) {
+        let id = local(self.id);
+        Item {
+            header: [0, 1, 2, 5],
+            parent: local(LAYERS[self.layer as usize]),
+            links: Links {
+                id,
+                left: local(self.left),
+                right: END,
+                deleted: self.ink.is_none().into(),
+            },
+            value: match &self.ink {
+                Some((data, origin)) => Value::Line((data, None), id, origin.map(local)),
+                None => Value::Empty,
+            },
+        }
+        .write(writer);
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Scene {
     marks: Vec<Mark>,
@@ -41,6 +62,44 @@ fn stroke_data(style: u8) -> Vec<u8> {
         }
     });
     w.data
+}
+
+// Read each selection before the model replaces or retires it. A slot in
+// the writer's list and the clock of a placement are different numbers.
+pub(super) fn trace(mut out: String, history: &History) -> String {
+    use std::fmt::Write;
+    let name = |(author, clock): Key| format!("{}{clock}", ["S", "A", "B"][author as usize - 2]);
+    for (index, ops) in history.iter().enumerate() {
+        let (heading, indent) = if index == 0 {
+            ("├─ A", "│  ")
+        } else {
+            ("└─ B", "   ")
+        };
+        write!(out, "\n{heading}").unwrap();
+        let mut scene = Scene::shared();
+        let mut owned = vec![index, index + 2];
+        for (i, (id, op)) in steps(index, ops).enumerate() {
+            let branch = if i + 1 == ops.len() {
+                "└─"
+            } else {
+                "├─"
+            };
+            write!(out, "\n{indent}{branch} {op:?}").unwrap();
+            if let Move(slot, _) | Erase(slot) = op {
+                write!(out, " {}", name(scene.marks[owned[usize::from(slot)]].id)).unwrap();
+            }
+            scene.edit(id, op, &mut owned);
+            if matches!(op, Draw(..) | Move(..)) {
+                let arrow = if matches!(op, Draw(..)) {
+                    " → "
+                } else {
+                    "→"
+                };
+                write!(out, "{arrow}{}", name(scene.marks.last().unwrap().id)).unwrap();
+            }
+        }
+    }
+    out
 }
 
 impl Scene {
@@ -162,23 +221,33 @@ impl Scene {
             ..Default::default()
         };
         for mark in &self.marks {
-            let id = local(mark.id);
-            Item {
-                header: [0, 1, 2, 5],
-                parent: local(LAYERS[mark.layer as usize]),
-                links: Links {
-                    id,
-                    left: local(mark.left),
-                    right: END,
-                    deleted: mark.ink.is_none().into(),
-                },
-                value: match &mark.ink {
-                    Some((data, origin)) => Value::Line((data, None), id, origin.map(local)),
-                    None => Value::Empty,
-                },
-            }
-            .write(&mut writer);
+            mark.write(&mut writer, local);
         }
+        writer.data
+    }
+
+    // Append a pen to the actual returned bytes. Re-encoding the page
+    // through the list model would discard the independent reader's changes.
+    pub(super) fn draw_on_return(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let table = authors(bytes).unwrap();
+        self.edit((3, 24), Draw(Lower, 91), &mut Vec::new());
+        let mut writer = Writer {
+            data: bytes.to_vec(),
+            ..Default::default()
+        };
+        self.marks
+            .last()
+            .unwrap()
+            .write(&mut writer, |(author, clock)| {
+                if author == 0 {
+                    return (0, clock);
+                }
+                let (&slot, _) = table
+                    .iter()
+                    .find(|(_, name)| **name == [author as u8; 16])
+                    .unwrap();
+                (slot, clock)
+            });
         writer.data
     }
 

@@ -2,7 +2,7 @@
 //! its own index in the private library.
 
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -36,6 +36,9 @@ pub struct Store {
     recent: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
     extra_files: Arc<std::sync::Mutex<Option<ExtraFiles>>>,
     pub(crate) stock_owns_index: bool,
+    // Only the stopped paired scan owns the strong reference. A cloned
+    // store cannot keep that generation's handoff alive after it returns.
+    pub(crate) stopped_downloads: std::sync::Weak<BTreeMap<String, FileStamp>>,
     #[cfg(target_os = "linux")]
     editor_page_locks: bool,
 }
@@ -88,6 +91,19 @@ pub(crate) fn read_stable(
 }
 
 impl FileStamp {
+    pub(crate) fn download_marker(metadata: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if !metadata.is_file()
+            || metadata.len() != 0
+            || metadata.nlink() != 1
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o022 != 0
+        {
+            return None;
+        }
+        Self::from_metadata(metadata)
+    }
+
     #[cfg(unix)]
     pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
@@ -125,6 +141,7 @@ impl Store {
             recent: Arc::default(),
             extra_files: Arc::default(),
             stock_owns_index: false,
+            stopped_downloads: std::sync::Weak::new(),
             #[cfg(target_os = "linux")]
             editor_page_locks: false,
         }
@@ -160,19 +177,26 @@ impl Store {
     // guards. Never open it, infer staleness from its contents or remove
     // it. A dangling link still occupies the lock's name.
     pub(crate) fn check_local_lock(&self, doc: &str) -> io::Result<()> {
-        // xochitl also checks .dirty before clearing pending changes.
-        // Leave the live document to xochitl until both paths disappear.
-        for suffix in ["lock", "dirty"] {
-            match self
-                .xochitl_dir
-                .join(format!("{doc}.{suffix}"))
-                .symlink_metadata()
-            {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        // rm-sync leaves an empty .dirty for xochitl after moving a download.
+        // No editor runs in the stopped worker's private library. Only the
+        // exact notification inventoried there may remain during capture.
+        let downloads = self.stopped_downloads.upgrade();
+        let marker = downloads
+            .as_ref()
+            .filter(|_| self.stock_owns_index)
+            .and_then(|m| m.get(doc));
+        for (suffix, expected) in [("lock", None), ("dirty", marker)] {
+            let path = self.xochitl_dir.join(format!("{doc}.{suffix}"));
+            let clear = match path.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => expected.is_none(),
                 Err(e) => return Err(e),
+                Ok(info) => expected
+                    .is_some_and(|stamp| FileStamp::download_marker(&info).as_ref() == Some(stamp)),
+            };
+            if !clear {
                 // incomplete() distinguishes OS lock contention from partial
                 // downloads by the presence of a raw OS error.
-                Ok(_) => return Err(io::Error::from_raw_os_error(libc::EWOULDBLOCK)),
+                return Err(io::Error::from_raw_os_error(libc::EWOULDBLOCK));
             }
         }
         Ok(())
@@ -308,12 +332,13 @@ impl Store {
         page: &str,
         previous: &[String],
         revision: &str,
+        earlier: impl FnOnce(&[u8], u64) -> bool,
     ) -> io::Result<()> {
         let lock = self.page_lock(doc, page).await;
         let _guard = lock.lock().await;
         self.check_local_lock(doc)?;
         #[cfg(target_os = "linux")]
-        let _native_locks = self.lock_editor_page(doc)?;
+        let native_locks = self.lock_editor_page(doc)?;
         let (hash, stamp) = self.sync_installed_page(doc, page, revision)?;
         if self.stock_owns_index {
             return Ok(());
@@ -322,6 +347,10 @@ impl Store {
         let path = self.page_path(doc, page);
         let verify_page = || {
             self.check_local_lock(doc)?;
+            #[cfg(target_os = "linux")]
+            if let Some(locks) = &native_locks {
+                locks.verify()?;
+            }
             verify_installed_page_path(&path, &stamp)
         };
         verify_page()?;
@@ -333,14 +362,7 @@ impl Store {
                 Ok(bytes)
             })
             .collect::<io::Result<Vec<_>>>()?;
-        match self.patch_tree(doc, page, &previous, &hash, verify_page) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // A page without an indexed hash still uses the same refresh
-                // signal as the ordinary installation path.
-            }
-            Err(error) => return Err(error),
-        }
+        self.patch_tree(doc, page, &previous, &hash, earlier, verify_page)?;
         verify_page()?;
         Ok(())
     }
@@ -600,17 +622,58 @@ impl Store {
         page: &str,
         predecessors: &[[u8; 32]],
         new_hash: &[u8; 32],
+        earlier: impl FnOnce(&[u8], u64) -> bool,
         check_installed_page: impl FnOnce() -> io::Result<()>,
     ) -> std::io::Result<()> {
         let tree_path = self.tree_path();
-        let tree = std::fs::read(&tree_path)?;
+        // A proof can take longer than an ordinary hash comparison.
+        // An identical replacement still belongs to a different editor save.
+        // Missing indexes and pages without an indexed hash use the
+        // ordinary refresh. Once the index exists, a lost file is an error.
+        let info = match tree_path.symlink_metadata() {
+            Ok(info) => info,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let changed = || io::Error::new(io::ErrorKind::WouldBlock, ".tree changed during refresh");
+        if !info.is_file() {
+            return Err(changed());
+        }
+        let stamp = FileStamp::from_metadata(&info).ok_or_else(changed)?;
+        let read_index = || {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&tree_path)
+                .map_err(|e| {
+                    if e.raw_os_error() == Some(libc::ELOOP) {
+                        changed()
+                    } else {
+                        installed_page_disappeared(e)
+                    }
+                })?;
+            let bytes = read_stable(&file, u64::MAX, Some(&stamp))?;
+            let named = tree_path
+                .symlink_metadata()
+                .map_err(installed_page_disappeared)?;
+            if !named.is_file() || FileStamp::from_metadata(&named).as_ref() != Some(&stamp) {
+                return Err(changed());
+            }
+            Ok::<_, io::Error>(bytes)
+        };
+        let tree = read_index()?;
         let needle = format!("{doc}/{page}.rm");
-        let missing = || io::Error::new(io::ErrorKind::NotFound, "page path not in .tree");
         let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
-        let start = tree
+        let mut matches = tree
             .windows(needle.len())
-            .position(|w| w == needle.as_bytes())
-            .ok_or_else(missing)?;
+            .enumerate()
+            .filter_map(|(i, w)| (w == needle.as_bytes()).then_some(i));
+        let Some(start) = matches.next() else {
+            return Ok(());
+        };
+        if matches.next().is_some() {
+            return Err(invalid("ambiguous page path in .tree"));
+        }
         let end = start + needle.len();
         // Only the next seven offsets may carry a SHA-256 length marker.
         let marker = tree[end..]
@@ -627,7 +690,27 @@ impl Store {
         if stored == new_hash.as_slice() {
             return Ok(()); // already current (a prior patch or xochitl's own save)
         }
-        if !predecessors.iter().any(|old| stored == old.as_slice()) {
+        // Require the complete native page entry for a reconstructed
+        // predecessor. Older unframed indexes retain the exact-hash path.
+        let indexed_size = || {
+            let prefix = tree.get(start.checked_sub(8)?..start)?;
+            if prefix[..4] != 3u32.to_be_bytes()
+                || prefix[4..] != u32::try_from(needle.len()).ok()?.to_be_bytes()
+                || tree[end..off] != 32u32.to_be_bytes()
+                || tree.get(off + 32..off + 44)? != [0; 12]
+            {
+                return None;
+            }
+            // The editor owns the timestamp after the size. Require the
+            // complete field even though we preserve it verbatim.
+            tree.get(off + 52..off + 60)?;
+            Some(u64::from_be_bytes(
+                tree.get(off + 44..off + 52)?.try_into().ok()?,
+            ))
+        };
+        if !predecessors.iter().any(|old| stored == old.as_slice())
+            && !indexed_size().is_some_and(|size| earlier(stored, size))
+        {
             crate::timing::index_mismatch();
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -637,14 +720,12 @@ impl Store {
         let mut next = tree.clone();
         next[off..off + 32].copy_from_slice(new_hash);
         atomic_write_checked(&tree_path, &next, || {
-            if std::fs::read(&tree_path).map_err(installed_page_disappeared)? != tree {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    ".tree changed during refresh",
-                ));
+            if read_index()? != tree {
+                return Err(changed());
             }
             check_installed_page()
         })
+        .map_err(installed_page_disappeared)
     }
 }
 
@@ -797,7 +878,13 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         let result = store
-            .certify_page_for_refresh(doc, page, &[], &sha256_hex(b"old page"))
+            .certify_page_for_refresh(
+                doc,
+                page,
+                &[],
+                &sha256_hex(b"old page"),
+                |_, _| unreachable!(),
+            )
             .await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(std::fs::read(path).unwrap(), b"old page");
@@ -815,21 +902,118 @@ mod tests {
         std::fs::write(store.tree_path(), tree(b"old")).unwrap();
         let unrelated = [sha256_hex(b"wrong")];
         let err = store
-            .certify_page_for_refresh("doc", "page", &unrelated, &ink)
+            .certify_page_for_refresh("doc", "page", &unrelated, &ink, |_, _| unreachable!())
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(std::fs::read(store.tree_path()).unwrap(), tree(b"old"));
         let prior = [sha256_hex(b"v3 rendering"), old];
         store
-            .certify_page_for_refresh("doc", "page", &prior, &ink)
+            .certify_page_for_refresh("doc", "page", &prior, &ink, |_, _| unreachable!())
             .await
             .unwrap();
         store
-            .certify_page_for_refresh("doc", "page", &[], &ink)
+            .certify_page_for_refresh("doc", "page", &[], &ink, |_, _| unreachable!())
             .await
             .unwrap();
         assert_eq!(std::fs::read(store.tree_path()).unwrap(), tree(b"ink"));
+    }
+
+    #[tokio::test]
+    async fn refresh_rechecks_both_files_after_proving_the_older_index() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().into());
+        std::fs::create_dir(dir.path().join("doc"))?;
+        let path = store.page_path("doc", "page");
+        let tree = store.tree_path();
+        let name = b"doc/page.rm";
+        let old = Sha256::digest(b"old");
+        let mut indexed = 3u32.to_be_bytes().to_vec();
+        indexed.extend((name.len() as u32).to_be_bytes());
+        indexed.extend(name);
+        indexed.extend(32u32.to_be_bytes());
+        indexed.extend(old);
+        indexed.extend([0; 12]);
+        indexed.extend(3u64.to_be_bytes());
+        indexed.extend(1u64.to_be_bytes());
+        let replacement = dir.path().join("new");
+        for (target, bytes) in [
+            (&path, b"new pen".as_slice()),
+            (&tree, b"new index"),
+            (&tree, &indexed),
+        ] {
+            std::fs::write(&path, b"ink")?;
+            std::fs::write(&tree, &indexed)?;
+            std::fs::write(&replacement, bytes)?;
+            let err = store
+                .certify_page_for_refresh("doc", "page", &[], &sha256_hex(b"ink"), |hash, size| {
+                    assert_eq!(hash, old.as_slice());
+                    assert_eq!(size, 3);
+                    std::fs::rename(&replacement, target).unwrap();
+                    true
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(
+                std::fs::read(&path)?,
+                if target == &path { bytes } else { b"ink" }
+            );
+            assert_eq!(
+                std::fs::read(&tree)?,
+                if target == &tree { bytes } else { &indexed }
+            );
+        }
+        let link = dir.path().join("link");
+        std::fs::write(&replacement, &indexed)?;
+        std::os::unix::fs::symlink(&replacement, &link)?;
+        let err = store
+            .certify_page_for_refresh("doc", "page", &[], &sha256_hex(b"ink"), |_, _| {
+                std::fs::rename(link, &tree).unwrap();
+                true
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(tree.read_link()?, replacement);
+        assert_eq!(std::fs::read(&tree)?, indexed);
+        Ok(())
+    }
+
+    #[test]
+    fn a_lost_temporary_index_does_not_count_as_an_unindexed_page() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().into());
+        let tree = store.tree_path();
+        let old: [u8; 32] = Sha256::digest(b"old").into();
+        let new: [u8; 32] = Sha256::digest(b"new").into();
+        let indexed = [b"doc/page.rm\0\0 ".as_slice(), &old].concat();
+        let patch =
+            |check| store.patch_tree("doc", "page", &[old], &new, |_, _| unreachable!(), check);
+        let remove_staged = || {
+            for entry in std::fs::read_dir(dir.path())? {
+                let entry = entry?;
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(DURABLE_TEMP_PREFIX)
+                {
+                    std::fs::remove_file(entry.path())?;
+                }
+            }
+            Ok(())
+        };
+        patch(remove_staged)?;
+        std::fs::write(&tree, b"unrelated")?;
+        patch(remove_staged)?;
+        assert_eq!(std::fs::read(&tree)?, b"unrelated");
+        std::fs::write(&tree, &indexed)?;
+        assert_eq!(
+            patch(remove_staged).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(std::fs::read(&tree)?, indexed);
+        Ok(())
     }
 
     #[test]

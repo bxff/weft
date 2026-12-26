@@ -2,6 +2,7 @@ use super::*;
 use wire::Chunks;
 
 mod pending;
+mod retained;
 pub(super) use pending::ArchiveCut;
 use pending::PenPatch;
 
@@ -10,6 +11,7 @@ pub(super) enum File {
     Inline(#[serde(with = "serde_bytes")] Vec<u8>),
     External(Chunks),
 }
+
 pub(super) const ASSET: &str = "weft/asset/3";
 impl File {
     fn capture(log: &Log, bytes: Vec<u8>, objects: &mut Objects) -> R<Self> {
@@ -25,6 +27,15 @@ impl File {
         Ok(Self::External(Chunks::store(
             &log.vault, ASSET, &bytes, objects,
         )?))
+    }
+    pub(super) fn retained<'a>(&'a self, log: &'a Log) -> Option<&'a [u8]> {
+        match self {
+            Self::Inline(raw) => Some(raw),
+            Self::External(c) => {
+                let raw = log.retained.get(&c.digest)?;
+                (raw.len() as u64 == c.len).then_some(raw)
+            }
+        }
     }
     pub fn digest(&self) -> [u8; 32] {
         match self {
@@ -95,7 +106,7 @@ impl Change {
             // The browser may still add ink to the page. Keep a complete
             // replacement pending against its exact predecessor, even if
             // an external writer has rewritten the text into readable runs.
-            if matches!(held, Some(HeldInk::SplitText)) {
+            if matches!(held, Some(HeldInk::Retained)) {
                 // Overlay claims need these bytes during replay without an
                 // asset fetcher. The signed frame already chunks large pages.
                 return Ok(Some(Self::Opaque(
@@ -170,7 +181,13 @@ impl Change {
     pub fn refs(&self) -> &[String] {
         self.chunks().map_or(&[], |c| &c.ids)
     }
-    pub fn verify(&self, log: &Log, name: &str, fetch: impl FnMut(&str) -> R<Vec<u8>>) -> R<()> {
+    pub fn verify(
+        &self,
+        log: &Log,
+        name: &str,
+        fetch: impl FnMut(&str) -> R<Vec<u8>>,
+        pdf: Option<&mut Option<(Chunks, Vec<u8>)>>,
+    ) -> R<Option<Vec<u8>>> {
         match self {
             Self::File(_)
                 if name.ends_with("/ink") || name.ends_with("/overlay") || name == "directory" =>
@@ -203,10 +220,47 @@ impl Change {
         }
         if let Some(c) = self.chunks() {
             if !log.assets.get(&c.digest).is_some_and(|p| p == c) {
-                c.verify(&log.vault, ASSET, fetch)?;
+                // An editor may have already verified this exact PDF to its
+                // final digest, piece by piece, in the same vault.
+                if name == "pdf" && c.checked_as_paper(pdf.as_deref()) {
+                    return Ok(None);
+                }
+                // A later save can reuse the same asset as ink, so inspect
+                // the first authenticated chunk regardless of the first key.
+                // Only collect native candidates and a requested PDF.
+                let mut opening = pdf.filter(|_| name == "pdf" && c.len <= 128 << 20);
+                if let Some(out) = &mut opening {
+                    **out = None;
+                }
+                let mut first = true;
+                let mut bytes = None;
+                c.visit(&log.vault, ASSET, fetch, |chunk| {
+                    if first
+                        && (opening.is_some()
+                            || c.len <= 32 << 20 && chunk.starts_with(crate::codec::HEADER))
+                    {
+                        bytes = Some(Vec::with_capacity(c.len as usize));
+                    }
+                    first = false;
+                    if let Some(raw) = &mut bytes {
+                        raw.extend_from_slice(chunk);
+                    }
+                    Ok(())
+                })?;
+                if let Some(raw) = bytes {
+                    if c.len <= 32 << 20
+                        && raw.starts_with(crate::codec::HEADER)
+                        && ink::retained_page(&raw)
+                    {
+                        return Ok(Some(raw));
+                    }
+                    if let Some(out) = opening {
+                        *out = Some((c.clone(), raw));
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(None)
     }
     pub fn rewrap(
         &self,
@@ -389,11 +443,10 @@ fn fold_selected(
             if !projection.claims.is_empty() {
                 let id = name.strip_suffix("/overlay").ok_or(INVALID)?;
                 let ink = format!("{id}/ink");
-                let page = log
-                    .view(&ink, source)?
-                    .bytes(log, |_| Err(UNREADABLE))?
-                    .ok_or(UNREADABLE)?;
-                if let Err(error) = projection.check(&page) {
+                let view = log.view(&ink, source)?;
+                let original = matches!(view, Cached::Original(..));
+                let page = view.bytes(log, |_| Err(UNREADABLE))?.ok_or(UNREADABLE)?;
+                if let Err(error) = projection.check(&page, original) {
                     projection.bytes = projection
                         .archived_erases(log, path, &ink, have, &page)
                         .ok_or(error)?;
@@ -407,10 +460,11 @@ fn fold_selected(
         | Change::Pending(_)
         | Change::ArchiveAppend(..) => {
             let mut initial = None;
+            let mut witnesses = None;
             let mut opaque = None;
             if last_drop.is_none_or(|r| prior.is_some_and(|p| r < p)) {
                 match log.base(name) {
-                    Some(Cached::Page(p)) => initial = Some(p),
+                    Some(Cached::Page(p)) => initial = Some(std::borrow::Cow::Borrowed(p)),
                     Some(Cached::Opaque(f)) => opaque = Some(f.clone()),
                     _ => (),
                 }
@@ -420,8 +474,10 @@ fn fold_selected(
             let mut previous_patch = None;
             let mut edits = vec![];
             let mut state = None;
-            // A sole, authenticated split enrollment stays opaque. Only
-            // complete replacements with the exact prior digest may follow.
+            let mut intact = false;
+            let mut retained_budget = MAX_OBJECT_BYTES;
+            // Preserve a sole split enrollment as a complete observation.
+            // Only complete files can follow it, never sparse text deltas.
             let split_original = || {
                 if archive.is_some() || log.base(name).is_some() {
                     return None;
@@ -470,6 +526,23 @@ fn fold_selected(
             };
             let mut cut = anchor.map(|_| log.archive_cut.borrow_mut());
             let mut skip = 0;
+            // A linked draft has no Main receipts. Reuse only the exact
+            // selection verified at link time, never a newer Main head.
+            if let Some(raw) = log.linked_retained.get(name) {
+                skip = active()
+                    .take_while(|(_, row)| row.publications.is_empty())
+                    .count();
+                if active()
+                    .skip(skip)
+                    .any(|(_, row)| row.publications.is_empty())
+                {
+                    return Err(UNREADABLE);
+                }
+                if skip > 0 {
+                    intact = true;
+                    opaque = Some(File::Inline(raw.to_vec()));
+                }
+            }
             if let Some(existing) = cut.as_deref().and_then(Option::as_ref) {
                 if existing.matches(name, active()) {
                     skip = existing.rows.len();
@@ -498,6 +571,13 @@ fn fold_selected(
             };
             for (rank, v) in active().skip(skip) {
                 let prior_patch = previous_patch.take();
+                let saw_predecessor = || {
+                    let seen = retained::observed(log, name, last_drop, rank, v).ok()?;
+                    active()
+                        .take_while(|(at, _)| *at < rank)
+                        .all(|(_, earlier)| earlier.visible(Some(seen)))
+                        .then_some(())
+                };
                 if let Change::ArchiveAppend(expected, prefix, full) = &v.data {
                     let seen = v.imported.as_deref().ok_or(UNREADABLE)?;
                     if opaque.is_some()
@@ -534,7 +614,9 @@ fn fold_selected(
                         if opaque.is_some() {
                             return Err(UNREADABLE);
                         }
-                        let raw = if let Some(page) = ink::apply_borrowed(initial, &edits) {
+                        let raw = if let Some(page) =
+                            ink::apply_borrowed(initial.as_deref(), &edits)
+                        {
                             if binding.is_some() && page.selected_conversion() {
                                 return Err(UNREADABLE);
                             }
@@ -577,6 +659,7 @@ fn fold_selected(
                 }
                 if edits.len() == 1 && matches!(v.data, Change::Opaque(Some(_), _)) {
                     if let Some(raw) = split_original() {
+                        intact = ink::retained_page(raw);
                         opaque = Some(File::Inline(raw.to_vec()));
                         edits.clear();
                     }
@@ -598,16 +681,103 @@ fn fold_selected(
                         }
                     }
                 }
+                if let Change::Converted(old, full) = &v.data {
+                    if conversion == Some((old, full.original().ok_or(UNREADABLE)?)) {
+                        continue;
+                    }
+                }
+                if let (
+                    Change::Opaque(Some(prior), file),
+                    Some(std::borrow::Cow::Owned(current)),
+                    Some((_, before)),
+                ) = (&v.data, &mut initial, conversion)
+                {
+                    if edits.is_empty()
+                        && Sha256::digest(before)[..] == *prior
+                        && saw_predecessor().is_some()
+                    {
+                        let next = file.retained(log).ok_or(UNREADABLE)?;
+                        retained_budget =
+                            retained_budget.checked_sub(next.len()).ok_or(UNREADABLE)?;
+                        if let Some(proved) = ink::continued_return(Some(current), before, next) {
+                            *current = proved;
+                            conversion = Some((prior, next));
+                        } else {
+                            // A complete but unproved old file remains available
+                            // at its signed pin. It cannot supply active bindings.
+                            conversion = None;
+                            initial = None;
+                            opaque = Some(file.clone());
+                            intact = false;
+                            remember(rank, None);
+                        }
+                        continue;
+                    }
+                }
+                // A complete tablet return and a simultaneous browser pen
+                // share an older signed file. Prove the incoming return on
+                // that file before joining either side's native marks.
+                if archive.is_none()
+                    && pending.is_none()
+                    && retained::parallel_return(
+                        log,
+                        &v.data,
+                        opaque.as_ref().filter(|_| intact),
+                        matches!(initial, Some(std::borrow::Cow::Owned(_))),
+                    )
+                {
+                    let (base, candidate) = retained::verified_return(
+                        log,
+                        name,
+                        last_drop,
+                        active().rev().skip_while(|(at, _)| *at > rank),
+                        &mut retained_budget,
+                    )?;
+                    let current = if let Some(raw) = opaque.as_ref().and_then(|f| f.retained(log)) {
+                        retained_budget =
+                            retained_budget.checked_sub(raw.len()).ok_or(UNREADABLE)?;
+                        match witnesses.take() {
+                            Some(known) => known,
+                            None => ink::retired_edit(base, raw).ok_or(UNREADABLE)?.next,
+                        }
+                    } else {
+                        ink::apply_borrowed(initial.as_deref(), &edits).ok_or(UNREADABLE)?
+                    };
+                    let merged = ink::native_merge(&current, &candidate).ok_or(UNREADABLE)?;
+                    if merged.selected_conversion() {
+                        return Err(UNREADABLE);
+                    }
+                    initial = Some(std::borrow::Cow::Owned(merged));
+                    opaque = None;
+                    conversion = None;
+                    edits.clear();
+                    continue;
+                }
                 match &v.data {
                     Change::Native(edit) if opaque.is_none() => edits.push(edit),
                     Change::Converted(old, edit) => {
                         let original = edit.original().ok_or(UNREADABLE)?;
-                        if conversion == Some((old, original)) {
-                            continue;
+                        let prior = opaque
+                            .as_ref()
+                            .filter(|f| f.digest() == *old)
+                            .ok_or(UNREADABLE)?;
+                        if let Some(raw) = prior.retained(log).filter(|r| ink::retired_erasures(r))
+                        {
+                            // A matching digest alone does not establish that this
+                            // writer saw the earlier pens, or kept them all.
+                            if !intact || saw_predecessor().is_none() {
+                                return Err(UNREADABLE);
+                            }
+                            let verified = ink::follow_retired(witnesses.as_ref(), raw, original)
+                                .ok_or(UNREADABLE)?;
+                            if verified.conversion.as_ref() != Some(edit) {
+                                return Err(UNREADABLE);
+                            }
+                            // A stock file cannot repeat the origins of pens it
+                            // already erased. Later edits must see those facts.
+                            initial = Some(std::borrow::Cow::Owned(verified.next));
                         }
-                        if !opaque.as_ref().is_some_and(|f| f.digest() == *old) {
-                            return Err(UNREADABLE);
-                        }
+                        witnesses = None;
                         pending = None;
                         opaque = None;
                         conversion = Some((old, original));
@@ -616,7 +786,9 @@ fn fold_selected(
                         if initial.is_none() && edits.is_empty() {
                             remember(rank, None);
                         }
-                        edits.push(edit);
+                        if initial.is_none() {
+                            edits.push(edit);
+                        }
                     }
                     Change::Opaque(prior, f) => {
                         if opaque
@@ -626,7 +798,8 @@ fn fold_selected(
                             continue;
                         }
                         let installed = if !edits.is_empty() || initial.is_some() {
-                            let n = ink::apply_borrowed(initial, &edits).ok_or(UNREADABLE)?;
+                            let n = ink::apply_borrowed(initial.as_deref(), &edits)
+                                .ok_or(UNREADABLE)?;
                             if binding.is_some() && n.selected_conversion() {
                                 return Err(UNREADABLE);
                             }
@@ -643,7 +816,68 @@ fn fold_selected(
                             opaque.as_ref().map(File::digest)
                         };
                         if installed != *prior {
-                            return Err(UNREADABLE);
+                            if !intact
+                                || archive.is_some()
+                                || binding.is_some()
+                                || pending.is_some()
+                                || conversion.is_some()
+                            {
+                                return Err(UNREADABLE);
+                            }
+                            let current = opaque
+                                .as_ref()
+                                .and_then(|old| old.retained(log))
+                                .ok_or(UNREADABLE)?;
+                            let joined = retained::concurrent(
+                                log,
+                                name,
+                                last_drop,
+                                active().take_while(|(at, _)| *at <= rank),
+                                current,
+                                &mut retained_budget,
+                            )?;
+                            witnesses = None;
+                            opaque = Some(File::Inline(joined));
+                            continue;
+                        }
+                        // A preceding digest alone cannot prove that an
+                        // edit kept the column, earlier strokes and erases.
+                        // Require a complete enrollment or signed migration
+                        // followed by observations of that exact selection.
+                        if archive.is_none() {
+                            let previous = witnesses.take();
+                            let mut restored = None;
+                            let mut follows = || {
+                                let old = opaque.as_ref()?.retained(log)?;
+                                saw_predecessor()?;
+                                let next = f.retained(log)?;
+                                if previous.is_none()
+                                    && ink::retained_join(old, old, next).is_some()
+                                {
+                                    return Some(());
+                                }
+                                let checked = ink::follow_retired(previous.as_ref(), old, next)?;
+                                if checked.conversion.is_some() {
+                                    restored = Some((prior.as_ref()?, next));
+                                }
+                                witnesses = Some(checked.next);
+                                Some(())
+                            };
+                            intact = v.imported.is_some()
+                                || prior.is_none()
+                                    && (last_drop.is_none()
+                                        || retained::observed(log, name, last_drop, rank, v)
+                                            .is_ok())
+                                || intact && follows().is_some();
+                            if let Some(source) = restored {
+                                // Older writers saved the tablet return as a complete
+                                // file. Only its exact proven predecessor can admit it.
+                                initial = witnesses.take().map(std::borrow::Cow::Owned);
+                                conversion = Some(source);
+                                pending = None;
+                                opaque = None;
+                                continue;
+                            }
                         }
                         pending = None;
                         conversion = None;
@@ -666,6 +900,11 @@ fn fold_selected(
                         }
                     }
                 }
+                if intact && archive.is_none() && binding.is_none() && pending.is_none() {
+                    if let Some(raw) = f.retained(log).filter(|raw| ink::retained_page(raw)) {
+                        return Ok(Cached::Original(raw.to_vec(), f.digest()));
+                    }
+                }
                 if let (Some(hash), Some((raw, recovered))) = (pending, archive) {
                     if Sha256::digest(raw) != hash.finalize() {
                         return Err(UNREADABLE);
@@ -674,9 +913,12 @@ fn fold_selected(
                 }
                 return Ok(Cached::Opaque(f));
             }
-            let Some(page) = ink::apply_borrowed(initial, &edits) else {
+            let Some(page) = ink::apply_borrowed(initial.as_deref(), &edits) else {
                 if initial.is_none() {
                     if let Some(raw) = split_original() {
+                        if binding.is_none() && ink::retained_page(raw) {
+                            return Ok(Cached::Original(raw.to_vec(), Sha256::digest(raw).into()));
+                        }
                         return Ok(Cached::Opaque(File::Inline(raw.to_vec())));
                     }
                     let expected = archive.as_ref().map(|(raw, _)| Sha256::digest(raw).into());
@@ -703,6 +945,18 @@ fn fold_selected(
                     }
                 }
             }
+            if state.is_none() && edits.is_empty() {
+                if let Some((_, raw)) = conversion {
+                    // A signed complete file kept its raw identity in
+                    // earlier summaries. Reopening it must verify the same hash.
+                    let hash = if matches!(last.data, Change::Opaque(..)) {
+                        Sha256::digest(raw).into()
+                    } else {
+                        page.normalized_hash()
+                    };
+                    return Ok(Cached::Original(raw.to_vec(), hash));
+                }
+            }
             if state.is_none() && initial.is_none() && edits.len() == 1 {
                 if let Some(raw) = edits[0].original() {
                     return Ok(Cached::Original(raw.to_vec(), page.normalized_hash()));
@@ -711,6 +965,20 @@ fn fold_selected(
             Cached::Page(state.unwrap_or(page))
         }
     })
+}
+
+#[cfg(test)]
+impl Batch {
+    // Reproduce the complete-file observation written before stock
+    // conversions were explicitly represented in the signed log.
+    pub(crate) fn old_ink_return(key: &str, old: &[u8], new: &[u8]) -> Self {
+        let mut batch = Self::default();
+        batch.captured_ink.insert(
+            key.to_owned(),
+            Change::Opaque(Some(Sha256::digest(old).into()), File::Inline(new.to_vec())),
+        );
+        batch
+    }
 }
 
 #[test]
@@ -779,7 +1047,7 @@ fn archive_append_requires_the_signed_import_and_its_page_lifetime() -> R<()> {
     let mut batch = Batch::default();
     batch.import(&"a".repeat(64), branch, [6; 32])?;
     let before = main.archived_binding_ink(prior_pin, INK)?.normalized_hash();
-    batch.imported_ink.insert(
+    batch.captured_ink.insert(
         INK.into(),
         Change::ArchiveAppend(before, 1, ink::native_changes(None, &old).ok_or(INVALID)?),
     );
@@ -790,7 +1058,7 @@ fn archive_append_requires_the_signed_import_and_its_page_lifetime() -> R<()> {
         Err(INVALID)
     );
     let signed = prepare(&seed, batch.clone())?;
-    let Some(Change::ArchiveAppend(_, prefix, _)) = batch.imported_ink.get_mut(INK) else {
+    let Some(Change::ArchiveAppend(_, prefix, _)) = batch.captured_ink.get_mut(INK) else {
         unreachable!()
     };
     *prefix += 1;

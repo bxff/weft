@@ -839,6 +839,32 @@ class Projection {
     }
 }
 
+/** Compare a text draft across page rewrites. Use the actual encoder so
+ * origins, tombstones, width registers and unrecognized fields still count.
+ * Only file-local author numbers and paragraph map iteration order can vary. */
+export function rootTextIdentity(root: RootTextBlock | null, authors: ReadonlyMap<number, string>) {
+    if (!root) return { bytes: EMPTY, authors: '' }
+    const name = (slot: number) => slot === 0 ? '' : authors.get(slot)?.toLowerCase() ?? '?' + slot
+    const slots = new Map([['', 0]])
+    const projection = new Projection()
+    projection.id = ({ part1, part2 }) => {
+        const writer = name(part1)
+        if (!slots.has(writer)) slots.set(writer, slots.size)
+        projection.n(slots.get(writer)!)
+        projection.n(part2)
+    }
+    // Sort by the resolved paragraph anchor before assigning local numbers
+    // in first-use order. Text items themselves stay in native order.
+    const entries = [...root.text.styles].map(entry => {
+        const [slot, clock] = entry[0].split(':')
+        return { key: name(Number(slot)) + ':' + clock, entry }
+    })
+    entries.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
+    const styles = new Map(entries.map(row => row.entry))
+    projection.block({ ...root, text: { ...root.text, styles } })
+    return { bytes: projection.finish(), authors: [...slots.keys()].join(',') }
+}
+
 export function writeBlocks(blocks: Iterable<RmBlock>): Uint8Array {
     const projection = new Projection()
     for (const block of blocks) projection.block(block)
