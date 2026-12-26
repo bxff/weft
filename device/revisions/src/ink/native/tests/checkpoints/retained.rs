@@ -78,6 +78,13 @@ fn original_rows(bytes: &[u8]) -> Vec<&[u8]> {
 }
 
 #[test]
+fn a_new_import_keeps_both_forms_of_a_complete_text_column() {
+    for raw in [column(false), column(true)] {
+        assert!(changes::prepare_ink_import(&raw).unwrap().is_none());
+    }
+}
+
+#[test]
 fn independent_pens_keep_the_full_column_and_retired_chain() {
     for raw in [column(false), column(true), erases(2)] {
         assert!(retained_page(&raw));

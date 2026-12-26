@@ -948,8 +948,9 @@ pub(crate) fn pending_successor(old: &[u8], new: &[u8]) -> bool {
     continued(old, new).is_some()
 }
 
-// Only a checked pending chain may request this view. Check both physical
-// order and the canonical re-emission. The raw file stays authoritative.
+// Check physical order and canonical re-emission. Only a checked pending
+// chain may select this view in signed history. A new document may instead
+// use it to verify the source before assigning an independent group ID.
 pub(crate) fn recovered_pen(raw: &[u8]) -> Option<NativeCheckpoint> {
     let edit = observe(None, raw, |page| {
         page.occupied_layers().next().is_some()
@@ -958,6 +959,87 @@ pub(crate) fn recovered_pen(raw: &[u8]) -> Option<NativeCheckpoint> {
                 .is_some()
     })?;
     apply(None, std::iter::once(&edit), RangeUse::Recovered)
+}
+
+// A new page must stand on its own. Framing and parsing its tree alone
+// cannot tell us whether the first signed save can actually be replayed.
+// Return no replacement for an ordinary page, keeping the original bytes.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn prepare_ink_import(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    // Match the first-read paths in log/delta.rs. A complete text
+    // column may still be readable as an original. After a native
+    // capture, only an exact split-column observation can use that path.
+    let readable = match native_changes(None, raw) {
+        Some(edit) => {
+            native_apply(None, std::slice::from_ref(&edit)).is_some()
+                || edit.split_original().is_some() && retained_page(raw)
+        }
+        None => retained_page(raw),
+    };
+    if readable {
+        return Ok(None);
+    }
+    import_moved_group(raw)
+        .map(Some)
+        .ok_or_else(|| "This page needs an earlier edit or an updated reader".into())
+}
+
+// Only on fresh import, never for a signed predecessor or a merged page.
+// A moved pen's singleton erasure can also name an independent group.
+// Keep the pen's complete history. Give only the group a new identity.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn import_moved_group(raw: &[u8]) -> Option<Vec<u8>> {
+    let checked = recovered_pen(raw)?;
+    let names = authors(raw)?;
+    let slots = Slots::new(&names, &names)?;
+    let mut page = Page::read(raw, &slots)?;
+    let old = page.occupied_layers().next()?;
+    let mut last = checked
+        .max_clock()
+        .max(page.max_clock(&slots))
+        .max(page.text.as_ref().map_or(0, Text::last_utf16_clock));
+    let clock = crate::codec::reserve_clock(&mut last, 1)?;
+    let new = (old.0, clock);
+    // This group has only erased pen children. Reject extra parent
+    // references and any rewrite that would alter unrelated frames.
+    require(
+        page.trees.get(&old)?.node == END
+            && !page.trees.values().any(|t| t.parent == old)
+            && !page
+                .info
+                .as_ref()
+                .is_some_and(|n| n.target(0x1c) == Some(old))
+            && page.write(&names, &names, raw.len())? == raw,
+    )?;
+    let tree = page.trees.shift_remove(&old)?;
+    let layer = page.layers.shift_remove(&old)?;
+    require(page.trees.insert(new, tree).is_none() && page.layers.insert(new, layer).is_none())?;
+    for row in &mut page.order {
+        match row {
+            Record::Tree(id) | Record::Layer(id) if *id == old => *id = new,
+            _ => (),
+        }
+    }
+    // Auxiliary scene-tree records refer to the group by node ID.
+    for t in page.trees.values_mut() {
+        if t.node == old {
+            t.node = new;
+        }
+    }
+    for item in page.items.values_mut() {
+        if item.value == Value::Group(old) {
+            item.value = Value::Group(new);
+        }
+        if item.parent == old {
+            item.parent = new;
+        }
+    }
+    let out = page.write(&names, &names, raw.len())?;
+    let edit = native_changes(None, &out)?;
+    native_apply(None, std::slice::from_ref(&edit))?;
+    identity_apply(&[edit])?;
+    Some(out)
 }
 
 pub(crate) fn held_replacement(raw: &[u8]) -> bool {

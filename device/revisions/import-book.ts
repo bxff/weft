@@ -3,7 +3,7 @@
 import { HEADER_V6, RmDocument, buildTree, convertLegacyPage, readBlocks, type Group } from '../../packages/rm-format/src/index'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
 import { parseTextPage } from '../../packages/sync-engine/src/page-text'
-import { document_pages, guest_assets, import_retired_erases, new_catalogue, tablet_text_compatible, valid_asset_filename, valid_image } from '../target/revisions/weft_revisions.js'
+import { document_pages, guest_assets, import_retired_erases, new_catalogue, prepare_ink_import, tablet_text_compatible, valid_asset_filename, valid_image } from '../target/revisions/weft_revisions.js'
 import { copySettings, sheetLayout, type Catalogue } from './duplicate'
 
 type Archive = {
@@ -40,6 +40,13 @@ export function inspectInk(bytes: Uint8Array, kind: 'loose' | 'note' | 'paper', 
             bytes = repaired
             blocks = [...readBlocks(bytes, { strictFraming: true })]
         }
+    }
+    // Check the exact first replay before creating the new notebook. An
+    // independently verified group may need a fresh ID in this copy.
+    const mapped = prepare_ink_import(bytes)
+    if (mapped) {
+        bytes = mapped
+        blocks = [...readBlocks(bytes, { strictFraming: true })]
     }
     if (!blocks.some(b => b.type === 'treeNode' || b.type === 'rootText') ||
         blocks.some(b => b.type === 'raw' || kind !== 'paper' && b.type === 'sceneGlyphItem' && b.glyph ||
@@ -92,12 +99,18 @@ async function photo(file: Blob, name: string, parent: string, document: string,
     return { kind: 'notebook', metadata: JSON.stringify(metadata), files }
 }
 
-function checkMembers(names: Set<string>, root: string, pages: Set<string>) {
+function checkMembers(names: Set<string>, root: string, pages: Set<string>, live: Set<string>) {
     for (const path of names) {
         if (path.startsWith('__MACOSX/') || path.split('/').at(-1) === '.DS_Store') continue
         if (path.startsWith(root + '.thumbnails/') || path.startsWith(root + '.') &&
             ['metadata', 'content', 'pagedata', 'pdf', 'epub', 'epubindex', 'local', 'dirty', 'lock'].includes(path.slice(root.length + 1))) continue
         const [doc, page, asset, extra] = path.split('/')
+        // Some USB exports include earlier copies of a page. Never use
+        // those bytes as a replacement for a missing or damaged live page.
+        if (doc === root && page && asset === undefined) {
+            const backup = /^([\da-fA-F-]+)\.rm\.(?:clean|bak-crosshatch)$/.exec(page)
+            if (backup && live.has(backup[1]!) && names.has(root + '/' + backup[1] + '.rm')) continue
+        }
         if (doc === root && page && !extra && (asset ? pages.has(page) && valid_asset_filename(asset)
             : page.endsWith('.rm') && pages.has(page.slice(0, -3)))) continue
         throw new BookImportError('This export contains files Weft can’t import. Export it again from the tablet.')
@@ -117,7 +130,8 @@ async function archive(name: string, parent: string, document: string, source: E
     const kind = original.fileType || 'notebook'
     const paper = kind === 'pdf' || kind === 'epub'
     if (!paper && kind !== 'notebook') throw invalid()
-    checkMembers(names, root, new Set(original.cPages?.pages.map(p => p.id) ?? ids))
+    const live = new Set(ids)
+    checkMembers(names, root, original.cPages ? new Set(original.cPages.pages.map(p => p.id)) : live, live)
     if (names.has(root + '.pdf') !== paper || names.has(root + '.epub') !== (kind === 'epub'))
         throw new BookImportError('The original book or its page backgrounds are missing. Export it again with the source file.')
     const pdf = paper ? await read(root + '.pdf', 128 << 20) : undefined
@@ -147,7 +161,7 @@ async function archive(name: string, parent: string, document: string, source: E
         const path = root + '/' + old
         if (!names.has(path + '.rm')) {
             if (paper) continue // Printed sheets need no ink until annotated.
-            throw new BookImportError('A notebook page is missing. Sync the original before exporting it again.')
+            throw new BookImportError('Page ' + (index + 1) + ' is missing. Export the complete notebook from your tablet again.')
         }
         const bytes = await read(path + '.rm', 32 << 20)
         let assets: string[]
