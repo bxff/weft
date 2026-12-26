@@ -3,6 +3,7 @@ import { encode } from 'fast-png'
 import type { Notebook } from '../../../device/revisions/client'
 import { crdtIdKey, PenColor, type SceneItem } from '../../../packages/rm-format/src/index'
 import { rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk } from '../../../packages/rm-ink/src/paper-pro'
+import { notebookPaper, notebookWidth } from '../../../packages/rm-ink/src/sheet'
 import { RM_SCALE } from '../../../packages/rm-ink/src/pen'
 import { layerKey, RefResolver } from '../../../packages/sync-engine/src/refs'
 import { itemRefKey } from '../../../packages/sync-engine/src/types'
@@ -35,11 +36,10 @@ function union(bounds: Bounds | null, other: Bounds | null): Bounds | null {
 // Match the editor's initial page fit without a stored browser camera.
 // All decoded notebook pages use a centered horizontal origin.
 function geometry({ doc, source }: Page, inkBounds: Bounds | null, images: Bounds | null, paintBounds: Bounds | null) {
-    const paperSize = doc.blocks.find(b => b.type === 'sceneInfo')?.paperSize ?? null
-    const pro = paperSize?.includes(1620) && paperSize.includes(2160)
+    const { pro, paperSize } = notebookPaper(doc.blocks)
     const background = source && source.fileIndex !== null ? source : null
     const maxY = Math.max(inkBounds?.bottom ?? 0, images?.bottom ?? 0)
-    const width = background ? background.zoom?.pageWidth ?? 1404 : pro ? 2160 : 1872
+    const width = background ? background.zoom?.pageWidth ?? 1404 : notebookWidth(pro)
     const height = background ? Math.max(background.zoom?.pageHeight ?? 1872, maxY + 60) : Math.max(2954, maxY + 400)
     const left = -width / 2
     const bounds = { left, top: 0, right: left + width, bottom: height }

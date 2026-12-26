@@ -1,6 +1,6 @@
 import PDFDocument from 'pdfkit'
 import { create } from 'fontkit'
-import { LEGACY_NOTEBOOK_HEIGHT, LEGACY_NOTEBOOK_WIDTH, PDF_INK_PER_PT } from './tldraw/sheet'
+import { LEGACY_NOTEBOOK_HEIGHT, LEGACY_NOTEBOOK_WIDTH, PDF_INK_PER_PT } from '@weft/rm-ink/sheet'
 import type { Reading, PrintedBook } from './epub'
 
 const margin = 36

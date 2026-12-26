@@ -6,7 +6,7 @@ import { requireTextLayout } from '@weft/sync-engine'
 import type { CoverRenderer } from '../../../../device/revisions/client'
 import { NotebookPdf, whileOpen } from './pdf-render'
 import { imageFaces, imageFrame } from './tldraw/image-texture'
-import { PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT, PDF_INK_PER_PT, notebookWidth } from './tldraw/sheet'
+import { PDF_INK_PER_PT, notebookPaper, notebookWidth } from '@weft/rm-ink/sheet'
 import { paragraphsToRichText } from './tldraw/device-text-richtext'
 import { buildSvgLines, checkboxBounds } from './tldraw/device-text-svg'
 import { MARKER_BASELINE_DROP_INK, nativeTextFontSpecs } from './tldraw/text-metrics'
@@ -105,10 +105,8 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
         signal.throwIfAborted()
         const anchors = computeAnchorOffsets(doc)
         const colors = new Map<string, number | undefined>()
-        let pro = false
+        const { pro } = notebookPaper(doc.blocks)
         for (const block of doc.blocks) {
-            if (block.type === 'sceneInfo' && block.paperSize)
-                pro ||= block.paperSize.includes(PAPER_PRO_SCREEN_WIDTH) && block.paperSize.includes(PAPER_PRO_SCREEN_HEIGHT)
             if ((block.type === 'sceneLineItem' || block.type === 'sceneGlyphItem') && block.extraValueData.length)
                 colors.set(crdtIdKey(block.itemId), readViewerInkArgb(block.extraValueData, block.type === 'sceneGlyphItem' ? 10 : 8))
         }

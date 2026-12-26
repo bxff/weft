@@ -92,6 +92,24 @@ The [relay](https://github.com/bxff/weft/blob/main/apps/cloud/src/shares.ts) loo
 
 The relay sees identifiers, sizes, ranges and request times. [Free sync](/docs/library#free-sync) also tracks opens and tablet confirmations. For earlier accounts awaiting transfer and older readable backups, see [Privacy](/privacy#information-we-use).
 
+## Fetch a cover without opening a book
+
+A second browser can show the cover of an 80 MiB PDF without downloading the PDF. The first browser renders the page locally, encrypts the image and sends it to `PUT /api/encrypted/v3/{stream}/browser-cover`. The next browser reads `GET /api/encrypted/v3/{stream}/cover`. Neither request adds a save.
+
+The [relay](https://github.com/bxff/weft/blob/main/apps/cloud/src/library-routes.ts) keeps one row per `(user_id, library)` in `encrypted_covers`. Here `library` identifies the private notebook stream.
+
+| Column | What it tells the reader |
+| --- | --- |
+| `tip` | Which history tag the preview belongs to. An upload for an older tag gets a 409. |
+| `bytes`, `id` | The encrypted image packet and its SHA-256 digest. The relay checks the digest on read and uses it as the ETag. |
+| `renderer`, `renderer_id` | A compatibility version shared by tablet and browser previews. It applies only while `renderer_id` matches `id`, in case an older server replaced the image. |
+
+The owner’s browser sends `Accept: application/vnd.weft.covers+json; version=4` with `POST /api/encrypted/v3/changes`, the directory’s `POST /sizes` and `PUT /browser-cover`. Without that header a browser upload gets version 0.
+
+For books over 4 MiB or with at least 15 live objects, `/changes` tells the browser which matching previews are available and which it can supply. For a small book with many photos, `/sizes` can point the browser to a checkpoint. The browser checks whether it can draw the selected page within 16 requests before fetching the photos.
+
+A browser can upload up to 256 KiB of image data per cover. Each account gets at most 64 MiB for covers, counting the encrypted bytes plus 512 bytes per row. The account’s storage limit still applies. If the cache fills up, the relay can refuse a larger preview with 507. Existing edits stay intact.
+
 ## Resume from a checkpoint
 
 Once a private stream matches the relay tag and has no pending writes or missing dependencies, an idle browser can [publish a checkpoint](https://github.com/bxff/weft/blob/main/device/revisions/stream.ts) after 256 more saves or 1 MiB of sealed headers and bodies. It stages the encrypted parts and manifest, then posts `id`, `writer`, `generation`, `signature` and `objects` to `/checkpoints`.

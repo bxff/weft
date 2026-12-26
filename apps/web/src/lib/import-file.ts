@@ -1,7 +1,7 @@
 import type { Library } from '../../../../device/revisions/client'
 import { inspectPdf } from './pdf-render'
 import type { PrintedBook } from './epub'
-import { PDF_INK_PER_PT } from './tldraw/sheet'
+import { PDF_INK_PER_PT } from '@weft/rm-ink/sheet'
 
 const unreadable = 'Choose a complete, unencrypted .rmdoc export of one document.'
 
