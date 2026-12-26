@@ -5,7 +5,9 @@ description: How weft draws the strokes in a .rm file and how to compare them wi
 
 When we rewrote weft’s ink renderer, the goal was to match every pixel of ink on the reMarkable. Take a light pencil stroke. Even if you trace its outline perfectly, you still have to work out where the paper shows through.
 
-weft now renders the ink on all 14 pages in our [public benchmark](#run-the-benchmark) with **100% accuracy** at 1× zoom on Paper Pro.
+At 1× zoom, weft matched the Paper Pro pixel for pixel in the captured area of **all 14 pages** in the [public benchmark](#run-the-benchmark). We tested one handwritten page and 13 pages of controlled strokes. The comparison covers ink only. Typed text uses different fonts.
+
+The Paper Pro column is the reference. The other two open-source tools draw the same files using different methods. [librm_lines](https://github.com/RedTTGMoss/librm_lines) renders strokes in C++. [rmc](https://github.com/ricklupton/rmc) exports them as SVG.
 
 <span id="compare-the-renders"></span>
 
@@ -46,14 +48,14 @@ bun install --frozen-lockfile
 bun run bench:ink
 ```
 
-The test opens each `.rm` file, draws the page with the same [ink renderer](https://github.com/bxff/weft/tree/c7d10244c69aeb90eccc51595282744131dc59ac/packages/rm-ink/src/paper-pro) we use in the browser and checks the result against a capture from the Paper Pro display buffer. It checks the entire captured area, including the parts outside the detail shown in the table. Zooming in here enlarges the saved images.
+The script renders all 14 `.rm` files with the [ink renderer](https://github.com/bxff/weft/tree/c7d10244c69aeb90eccc51595282744131dc59ac/packages/rm-ink/src/paper-pro) we use in the browser. It compares the result and the saved librm_lines and rmc images with the Paper Pro captures. Each page counts once, even when the tables show several details from it. A match means every RGB value in the captured area agrees at 1×. Zooming in here enlarges the saved images.
 
-The public benchmark includes Rick Lupton’s handwritten page and 13 controlled tests. Our private benchmark also covers changes in zoom, pen angle and page orientation.
+To regenerate all three renders, follow the [build instructions](https://github.com/bxff/weft/tree/7d443510fccbbc00998fa6b8f8d0da78c49209a4/apps/web/bench/ink-parity#rebuild-the-other-renders) and run `bun run bench:ink --rebuild /path/to/librm_lines.dylib`. If you have a Paper Pro, you can also [check your own captures](https://github.com/bxff/weft/tree/7d443510fccbbc00998fa6b8f8d0da78c49209a4/apps/web/bench/ink-parity#check-your-own-tablet-captures) against the published references.
 
 ## How we made the comparison
 
 We opened the same strokes on a Paper Pro running firmware 3.29.1.0 and in each renderer, with the same page position, zoom and white background. The tablet capture comes from the display buffer before the e-ink screen refreshes.
 
-For [librm_lines](https://github.com/RedTTGMoss/librm_lines/tree/ccdd08bfdaf46b40d481c5ca71357b1a078b874f) we used the native C++ renderer with antialiasing off, as in its [interactive viewer](https://github.com/RedTTGMoss/librm_lines/blob/ccdd08bfdaf46b40d481c5ca71357b1a078b874f/tests/interactive_test.py#L386). For [rmc](https://github.com/ricklupton/rmc/tree/d140843eca0eed59a1211b26560a01cd530bcd65) we converted the SVG export to a PNG with CairoSVG. The files in `apps/web/bench/ink-parity` include the saved renders and instructions for rebuilding the two open-source comparisons.
+For [librm_lines](https://github.com/RedTTGMoss/librm_lines/tree/ccdd08bfdaf46b40d481c5ca71357b1a078b874f) we used the native C++ renderer with antialiasing off, as in its [interactive viewer](https://github.com/RedTTGMoss/librm_lines/blob/ccdd08bfdaf46b40d481c5ca71357b1a078b874f/tests/interactive_test.py#L386). For [rmc](https://github.com/ricklupton/rmc/tree/d140843eca0eed59a1211b26560a01cd530bcd65) we converted the SVG export to a PNG with CairoSVG.
 
 The result covers handwritten ink. **Typed text** can look different because we use [Noto Sans and Noto Serif](/licenses/noto.txt) in the browser. Their licence lets us distribute them with weft. We don’t bundle the tablet’s fonts.

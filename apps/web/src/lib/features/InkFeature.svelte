@@ -2,8 +2,8 @@
     import palette from '../../../bench/ink-parity/swatches.json'
 
     const renderers = [
-        { id: 'paper-pro', name: 'Paper Pro', source: 'Tablet capture' },
         { id: 'weft', name: 'weft', source: 'Browser' },
+        { id: 'paper-pro', name: 'Paper Pro', source: 'Reference' },
         { id: 'librm_lines', name: 'librm_lines', source: 'C++ renderer', url: 'https://github.com/RedTTGMoss/librm_lines' },
         { id: 'rmc', name: 'rmc', source: 'SVG export', url: 'https://github.com/ricklupton/rmc' },
     ] as const
@@ -51,18 +51,17 @@
     <div class="copy">
         <h2 id="ink-heading">100% ink parity</h2>
         <p>
-            Our private benchmark covers 2,205 checks. Across nine tools, weft’s reference
-            renderer matched the Paper Pro pixel for pixel in 1,273 comparisons.
-            The other 932 checks test how the page is positioned as you pan and zoom.
+            At 1× zoom, weft matched the reMarkable Paper Pro pixel for pixel
+            on all 14 pages in our public ink benchmark.
         </p>
         <p>
-            We saved four colours in a .rm file and sampled the marker, shader and
-            highlighter, from top to bottom. The red swatches are librm_lines’ fallback
-            for unsupported highlighter colours.
+            We ran the same files through two open-source tools, the librm_lines
+            C++ renderer and the rmc SVG converter. The red swatches show how
+            librm_lines handles unsupported highlighter colours.
         </p>
         <p>
             <a class="wf-link" href="https://www.youtube.com/watch?v=Td7UtBN4N20">Watch the pencil test</a>
-            to see how pressure changes the grain. For typed text, we use openly licensed Noto fonts in place of the tablet’s fonts.
+            to see how pressure changes the grain.
         </p>
         <a class="wf-link" href="/docs/ink-parity">Compare the renders &rarr;</a>
     </div>

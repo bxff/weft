@@ -110,8 +110,11 @@
         <thead>
             <tr>
                 <th scope="col">Sample</th>
-                {#each renderers as [, name]}
-                    <th scope="col">{name}</th>
+                {#each renderers as [key, name]}
+                    <th scope="col">
+                        {name}
+                        {#if key === 'paper-pro'}<small>Reference</small>{/if}
+                    </th>
                 {/each}
             </tr>
         </thead>
@@ -208,7 +211,8 @@
         .matrix table { display: flex; flex-direction: column; }
         .matrix tbody, .matrix thead { display: block; }
         .matrix caption { order: 1; }
-        .matrix small { display: inline; margin-left: 0.25rem; }
+        .matrix thead small { font-size: 0.9em; }
+        .matrix tbody small { display: inline; margin-left: 0.25rem; }
         .matrix tr { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
         .matrix thead th:first-child { display: none; }
         .matrix th:first-child { grid-column: 1 / -1; width: auto; }
