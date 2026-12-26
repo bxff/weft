@@ -77,7 +77,7 @@ Generate a native ink fixture with [`weft-notebook make-rm`](https://github.com/
 
 ## Connect an agent
 
-The [local MCP server](https://github.com/bxff/weft/blob/main/apps/cli/MCP.md) lets an agent inspect a page and preview changes to ink and browser shapes. It starts read-only. To keep the tools focused on one notebook, set `WEFT_DOCUMENT_ID` to its ID.
+The [local MCP server](/docs/mcp) lets an agent inspect a page and preview changes to ink and browser shapes. It starts read-only. To keep the tools focused on one notebook, set `WEFT_DOCUMENT_ID` to its ID. You can also [call the tools from a shell](/docs/mcp#use-the-cli).
 
 An unrestricted writer can move a notebook, PDF or folder. Ask it to list the items first. The [move command](https://github.com/bxff/weft/blob/main/apps/cli/MCP.md#move-an-item) checks the original folder and directory revision before saving. If a reply gets lost, list the items again to see where the file ended up.
 

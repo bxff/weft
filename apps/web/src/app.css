@@ -474,6 +474,8 @@
 }
 .wf-article-body table { font-size: 0.9375rem; }
 .wf-article-body th:first-child { width: 42%; }
+.wf-article-body #available-tools ~ table th:first-child { width: 26%; }
+.wf-article-body #available-tools ~ table th:last-child { width: 18%; }
 .wf-article-body td { vertical-align: top; }
 
 /* In narrow columns, pair each method with its description on the next line. */

@@ -52,10 +52,26 @@ for (const width of [320, 390, 900, 1100, 1440]) {
         const artwork = (await hero.boundingBox())!
         expect(artwork.width).toBeCloseTo(Math.min(width, 1280) - 32, 0)
         expect(artwork.x).toBeCloseTo((width - artwork.width) / 2, 0)
-        for (const paragraph of await page.locator('main p:not(#pricing article p)').all()) {
+        for (const paragraph of await page.locator('main > div > p').all()) {
             const copy = (await paragraph.boundingBox())!
             expect(copy.x).toBeCloseTo(artwork.x, 0)
             expect(copy.width).toBeCloseTo(artwork.width, 0)
+        }
+        const feature = page.locator('#mcp')
+        const stage = (await feature.locator('.stage').boundingBox())!
+        const prompt = (await feature.getByRole('button', { name: /Replay the drawing/ }).boundingBox())!
+        const copy = (await feature.locator('.copy').boundingBox())!
+        const playback = (await feature.locator('.playback').boundingBox())!
+        expect(playback.x).toBeGreaterThan(stage.x + stage.width / 2)
+        expect(playback.y + playback.height <= prompt.y || playback.y >= prompt.y + prompt.height).toBe(true)
+        expect(stage.x).toBeCloseTo(artwork.x, 0)
+        expect(prompt.x).toBeGreaterThan(stage.x)
+        expect(prompt.x + prompt.width).toBeLessThanOrEqual(stage.x + stage.width)
+        if (width < 800) {
+            expect(copy.y).toBeGreaterThanOrEqual(stage.y + stage.height)
+            expect(prompt.y).toBeGreaterThan(stage.y + stage.width * 0.55)
+        } else {
+            expect(copy.x).toBeGreaterThanOrEqual(stage.x + stage.width - 1)
         }
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
     })

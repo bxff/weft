@@ -9,8 +9,10 @@ for (const width of [320, 1440]) {
         await expect(docs.getByRole('heading')).toHaveText(['Users', 'Developers'])
         const groups = docs.locator('section')
         await expect(groups.first().getByRole('link')).toHaveText([
-            'Getting started', 'Library and PDFs', 'Editing and sync', 'Paired sync',
+            'Getting started', 'Library and PDFs', 'Editing and sync', 'Paired sync', 'Connect an agent',
         ])
+        await expect(groups.first().getByRole('link', { name: 'Connect an agent' })).toHaveAttribute('href', '/docs/mcp')
+        await expect(groups.last().getByRole('link', { name: 'MCP reference' })).toHaveAttribute('href', '/docs/mcp-reference')
         await expect(groups.last().getByRole('link', { name: 'HTTP API' })).toHaveAttribute('href', '/docs/api')
         await groups.last().getByRole('link', { name: 'Rust SDK' }).press('Enter')
         await expect(page).toHaveURL(/\/docs\/rust$/)
