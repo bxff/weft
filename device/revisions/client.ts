@@ -2599,7 +2599,7 @@ export class Notebook {
         const preview=typeof access!=='string' && 'preview' in access
         const mode=typeof access==='string' ? access : preview ? access.preview : access.pdf
         const connection={ store,token:(s:AbortSignal)=>credential(token,s),signal,generation:options.generation,
-            replayProgress:options.replayProgress,budget:preview ? access.budget : undefined,
+            replayProgress:options.replayProgress,budget:preview ? access.budget : undefined,editor:!preview,
             // Cover generation can reopen the same large paper just as the user
             // starts editing. It must yield between pieces too.
             paper:typeof access !== 'string' && ('pdf' in access || !!access.paper), localOnly:mode === 'local' }

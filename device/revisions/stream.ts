@@ -91,6 +91,7 @@ export class PreviewBudget {
 export type Connection = {
     paper?: boolean
     localOnly?: boolean
+    editor?: boolean
     budget?: PreviewBudget | undefined
     replayProgress?: ReplayProgress | undefined
     store: KeyValueStorage
@@ -526,6 +527,36 @@ export class Stream {
             this.unsaved.delete(save.commitment)
         }
         if (fresh) this.connection.replayProgress?.verified?.(this.scope, this.log.count())
+    }
+
+    // Only owner editor maintenance may do this extra work. A search,
+    // preview, open or sync must not wait for old page backups. Each
+    // candidate has a 32 MiB limit. Rotate past unavailable files.
+    private backupCursor = 0
+    private async checkBackups(signal: AbortSignal) {
+        if (!this.connection.editor || this.connection.budget || !this.log.reduced()) return
+        const current = this.log
+        const groups: string[][] = JSON.parse(current.backup_objects())
+        if (!groups.length) return
+        const next = AbortSignal.any([signal, AbortSignal.timeout(8000)])
+        let updated = false
+        for (let i = 0, count = Math.min(2, groups.length); i < count; i++) {
+            const ids = groups[this.backupCursor % groups.length]!
+            try {
+                const parts = await this.objects(ids, undefined, !!this.last, next, !(this.store instanceof MemoryStorage), true)
+                if (next.aborted || this.log !== current) break
+                withBlobs(parts, b => current.check_backup(b))
+                updated = true
+            } catch {
+                this.backupCursor++
+                if (next.aborted || this.log !== current) break
+                continue
+            }
+            // Advance through the initial list. Successful candidates
+            // disappear from the next list automatically.
+            groups.splice(this.backupCursor % groups.length, 1)
+        }
+        if (updated && !this.signal.aborted && this.log === current) notifyBrowser(this.store, 'content')
     }
 
     private async resume(ids: string[], view?: Inventory, signal?: AbortSignal) {
@@ -1053,6 +1084,8 @@ export class Stream {
         const pass = new AbortController()
         try {
             const signal = AbortSignal.any([this.signal, pass.signal, AbortSignal.timeout(30_000)])
+            await this.checkBackups(signal)
+            if (signal.aborted || tag !== this.tag || tag !== this.log.tag()) return
             if (await this.verifyPeers(signal) === 'conflict') return
             if (!signal.aborted && tag === this.tag && !this.disagreement) await this.checkpoint(signal)
         } catch {

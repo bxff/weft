@@ -517,6 +517,9 @@ impl OpenBook {
         let mut photo = None;
         let mut unresolved = false;
         for key in missing {
+            if log.local_backup(&pin, key) {
+                continue;
+            }
             let Some((page, name)) = key
                 .split_once('/')
                 .filter(|(page, name)| uuid(page) && valid_asset_filename(name))

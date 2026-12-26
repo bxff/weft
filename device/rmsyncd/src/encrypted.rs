@@ -1364,6 +1364,7 @@ impl Notebook {
                     .any(|(k, v)| !journal.matches_entry(pin, k, v));
                 for &key in expected.difference(&keys) {
                     if !missing.contains_key(key)
+                        && !journal.local_backup(pin, key)
                         && !(local.stock.is_some()
                             && self.kind.is_some()
                             && journal.is_confirmed(pin)

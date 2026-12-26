@@ -620,6 +620,68 @@ test('PDF replay hands the selected verified file to the first read once and che
     } finally { owner.close(); await app.stop(); app.store.close() }
 }, 60_000)
 
+test('only editor maintenance opens historical backup objects, even from a local checkpoint', async () => {
+    const profile = newNotebookKey('http://127.0.0.1:1')
+    const doc = crypto.randomUUID()
+    const text = new TextEncoder()
+    const path = text.encode(doc+'/'+p+'.rm.clean')
+    const data = new Uint8Array(await Bun.file(new URL('../../fixtures/ferrari-poc-append-history.rm', import.meta.url)).arrayBuffer())
+    const raw = new Uint8Array(37+path.length+data.length)
+    raw[0] = 1
+    new DataView(raw.buffer).setUint32(1,path.length,true)
+    raw.set(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),5)
+    raw.set(path,37)
+    raw.set(data,37+path.length)
+    const key='native/'+Buffer.from(await crypto.subtle.digest('SHA-256',path)).toString('hex')
+    const open = (editor: boolean) => new Stream(profile, {
+        editor,store: new MemoryStorage(), token: async () => { throw Error('offline') }, generation: 1,
+    })
+    const owner=open(true)
+    try {
+        const make=await owner.edits(new Map([
+            ['document',text.encode(doc)],['content',sheet()],[p+'/ink',blank(p)],[key,raw],
+        ]))
+        const packet=owner.prepare(make(),'edit')
+        withBlobs(packet.objects!,b=>owner.log.receive(JSON.stringify(packet.save),b))
+        expect(owner.log.pending()).toEqual([])
+        const cp=owner.log.checkpoint(randomKey(),1)
+        const id=JSON.parse(cp.info()).id, parts=collect(cp.blobs()), manifest=parts.get(id)!
+        parts.delete(id)
+        for (const editor of [false,true]) {
+            const stream=open(editor)
+            try {
+                await stream.cache.checkpoint(id,manifest,parts)
+                const get=stream.objects.bind(stream)
+                let asks=0
+                const paused=Promise.withResolvers<void>()
+                stream.objects=async (...args)=>{
+                    if (args[0].some(k=>packet.objects!.has(k))) {
+                        asks++
+                        expect(args[2]).toBe(false)
+                        expect(args[5]).toBe(true)
+                        await paused.promise
+                        return new Map(packet.objects!)
+                    }
+                    return get(...args)
+                }
+                await stream.local()
+                expect(stream.log.reduced()).toBe(true)
+                expect(stream.log.pending()).toEqual([key])
+                expect(asks).toBe(0)
+                stream.maintain()
+                await Bun.sleep(1350)
+                expect(asks).toBe(editor?1:0)
+                // An optional proof must not serialize foreground reads.
+                expect(await stream.read('',p+'/ink')).toBeDefined()
+                paused.resolve()
+                for(let i=0;editor && i<80 && stream.log.pending().length;i++) await Bun.sleep(10)
+                expect(stream.log.pending()).toEqual(editor?[]:[key])
+                expect(stream.log.state_hash()).toBe(owner.log.state_hash())
+            } finally {stream.close()}
+        }
+    } finally {owner.close()}
+},15_000)
+
 test('a PDF decoded during opening cannot substitute a different revision or survive a rejected save', async () => {
     const profile = newNotebookKey('http://127.0.0.1:1')
     const stream = new Stream(profile, { store: new MemoryStorage(), token: async () => { throw Error('offline') }, generation: 1 })

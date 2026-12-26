@@ -187,6 +187,7 @@ impl Change {
         name: &str,
         fetch: impl FnMut(&str) -> R<Vec<u8>>,
         pdf: Option<&mut Option<(Chunks, Vec<u8>)>>,
+        proofs: &mut backups::Proofs,
     ) -> R<Option<Vec<u8>>> {
         match self {
             Self::File(_)
@@ -237,7 +238,8 @@ impl Change {
                 c.visit(&log.vault, ASSET, fetch, |chunk| {
                     if first
                         && (opening.is_some()
-                            || c.len <= 32 << 20 && chunk.starts_with(crate::codec::HEADER))
+                            || c.len <= 32 << 20 && chunk.starts_with(crate::codec::HEADER)
+                            || backups::candidate(c.len, chunk))
                     {
                         bytes = Some(Vec::with_capacity(c.len as usize));
                     }
@@ -248,6 +250,9 @@ impl Change {
                     Ok(())
                 })?;
                 if let Some(raw) = bytes {
+                    if backups::candidate(c.len, &raw) {
+                        proofs.insert(c.digest, backups::inspect(&raw));
+                    }
                     if c.len <= 32 << 20
                         && raw.starts_with(crate::codec::HEADER)
                         && ink::retained_page(&raw)

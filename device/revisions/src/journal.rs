@@ -740,12 +740,47 @@ impl Journal {
                     && !self
                         .local_metadata_keys(&copy.view.id)
                         .is_ok_and(|keys| keys.contains(key))
+                    && !self.observed_backup(&copy.view, key).unwrap_or(false)
                     && !self.observed_photo_marker(&copy.view, key).unwrap_or(false)
             }) {
                 keys.insert(key.into());
             }
         }
         keys
+    }
+
+    // A missing local backup on the second copy never means that an
+    // active scene is missing. Keep comparing files that are present.
+    pub fn local_backup(&self, pin: &str, key: &str) -> bool {
+        let Some(page) = self.log.local_backups().get(key) else {
+            return false;
+        };
+        let id = self.selected(pin);
+        let Ok(have) = self.log.selection(id) else {
+            return false;
+        };
+        self.log.same_lifetime(&format!("{page}/ink"), &have) && self.log.owns_backup(id, key, page)
+    }
+
+    /// A physical backup can predate the winning assignment. Every signed
+    /// candidate must belong to this same live page before any can match.
+    pub fn matches_local_backup(&self, pin: &str, key: &str, bytes: &[u8]) -> bool {
+        self.local_backup(pin, key) && self.log.signed_backup(key, bytes)
+    }
+
+    fn observed_backup(&self, view: &View, key: &str) -> io::Result<bool> {
+        let Some(page) = self.log.local_backups().get(key) else {
+            return Ok(false);
+        };
+        let read = |k| self.read(&view.id, k)?.ok_or_else(invalid);
+        let doc = read("document")?;
+        let ink = format!("{page}/ink");
+        Ok(self.log.same_lifetime(&ink, &view.basis.have)
+            && self.verify_entry("", "document", &doc)?
+            && self.log.signed_backup(key, &read(key)?)
+            && crate::catalogue::document_pages(&read("content")?)
+                .is_ok_and(|ids| ids.contains(page))
+            && crate::ink::native_hash(&read(&ink)?).is_some())
     }
 
     // A captured marker may still be pinned to the tablet's copy. It must

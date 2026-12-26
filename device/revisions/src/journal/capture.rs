@@ -609,13 +609,11 @@ impl Journal {
             }
             let id = self.rows.get_key_value(&id).ok_or_else(invalid)?.0.as_str();
             let keys = self.enrollment_keys(id)?;
-            if keys
-                .iter()
-                .any(|k| !catalogue::private_file(k) && !wanted.contains_key(*k))
-                || wanted.keys().any(|k| {
-                    !keys.contains(k.as_str()) && !self.file_saves_since(tip, "new", k).is_empty()
-                })
-            {
+            if keys.iter().any(|k| {
+                !catalogue::private_file(k) && !wanted.contains_key(*k) && !self.local_backup(id, k)
+            }) || wanted.keys().any(|k| {
+                !keys.contains(k.as_str()) && !self.file_saves_since(tip, "new", k).is_empty()
+            }) {
                 continue;
             }
             fallback.get_or_insert(id);
@@ -1048,7 +1046,10 @@ impl Journal {
             return Err(stale());
         }
         let mut target = self.enrollment_keys(&selected)?;
-        target.retain(|key| !catalogue::private_file(key));
+        target.retain(|key| {
+            !catalogue::private_file(key)
+                && (original.contains(key) || !self.local_backup(&selected, key))
+        });
         if ["document", "metadata", "content"]
             .iter()
             .any(|k| !target.contains(k))

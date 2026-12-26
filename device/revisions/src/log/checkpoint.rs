@@ -62,6 +62,11 @@ impl Log {
         };
         let mut history = BTreeMap::new();
         let evidence = &self.photo_markers().evidence;
+        let page_backups = self
+            .backup_pages()
+            .into_values()
+            .map(|p| format!("{p}/ink"))
+            .collect::<BTreeSet<_>>();
         let paper = self.paper_scope(None)?;
         for (name, path) in &self.paths {
             let mut rank = path.last_key_value().map(|(r, _)| r);
@@ -81,6 +86,8 @@ impl Log {
             // unknown values. Preserve each assignment as evidence.
             let reduce = !name.starts_with("native/")
                 && !evidence.contains(name)
+                && (page_backups.is_empty() || self.base(name).is_some() && path.is_empty()
+                    || name != "document" && !page_backups.contains(name))
                 && paper.for_key(name).is_none()
                 && !matches!(name.as_str(), "content" | "metadata" | "pdf" | "epub")
                 // Imported points identify individual writes and reverts.

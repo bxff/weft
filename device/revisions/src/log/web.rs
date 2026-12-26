@@ -457,6 +457,19 @@ impl ClientLog {
     pub fn retained_original(&self, id: &str, key: &str) -> bool {
         self.0.retained_original(id, key)
     }
+    pub fn backup_objects(&self) -> R<String> {
+        json(
+            &self
+                .0
+                .backup_chunks()
+                .iter()
+                .map(|c| &c.ids)
+                .collect::<Vec<_>>(),
+        )
+    }
+    pub fn check_backup(&mut self, objects: &Blobs) -> R<()> {
+        self.0.check_backup(&objects.0)
+    }
     pub fn pending(&self) -> Vec<String> {
         self.0.pending()
     }
