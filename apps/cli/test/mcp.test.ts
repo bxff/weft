@@ -45,7 +45,12 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
             command: runtime, args: [cli, 'mcp', ...(write ? ['--write'] : [])],
             env: { ...env, ...(scope && { WEFT_DOCUMENT_ID: scope }) },
         }))
-        const names = (await client.listTools()).tools.map(t => t.name)
+        const { tools } = await client.listTools()
+        if (write && !scope) {
+            const published = await Bun.file(new URL('../../web/static/mcp/tools.json', import.meta.url)).json()
+            expect(tools).toEqual(published)
+        }
+        const names = tools.map(t => t.name)
         const call = async (name: string, args: Record<string, unknown>, error = false) => {
             const result = await client.callTool({ name, arguments: args })
             const first = result.content[0]
@@ -309,6 +314,7 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
             'highlighter', 'shader', 'paintbrush', 'calligraphy']
         await reader.call('get_brushes', { unexpected: true }, true)
         const guide = await reader.call('get_brushes', {})
+        expect(guide).toEqual(await Bun.file(new URL('../../web/static/mcp/brushes.json', import.meta.url)).json())
         expect(guide.brushes.map((b: { brush: string }) => b.brush).sort()).toEqual([...brushes].sort())
         expect(await tool('get_brushes', {}, childEnv)).toEqual(guide)
         const batch = { ...old, revision: prior.revision, ops: brushes.map((brush, i) => ({

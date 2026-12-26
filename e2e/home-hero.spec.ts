@@ -5,6 +5,25 @@ test.beforeEach(home)
 
 test.use({ serviceWorkers: 'block' })
 
+test('the MCP example respects reduced motion and links to every published tool', async ({ page, request }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.goto('/')
+    const feature = page.locator('#mcp')
+    await feature.scrollIntoViewIfNeeded()
+    const video = feature.locator('video')
+    await expect(video).toHaveJSProperty('paused', true)
+    await expect(video).toHaveJSProperty('loop', true)
+    await expect(feature.getByRole('link', { name: /Connect your agent/ })).toHaveAttribute('href', '/docs/mcp')
+    await feature.getByRole('link', { name: /All tools/ }).click()
+    await expect(page).toHaveURL(/\/docs\/mcp#available-tools$/)
+    const tools: { name: string }[] = await (await request.get('/mcp/tools.json')).json()
+    const listed = page.locator('main tbody td:first-child a')
+    await expect(listed).toHaveCount(tools.length)
+    expect((await listed.allTextContents()).sort()).toEqual(tools.map(t => t.name).sort())
+    await listed.filter({ hasText: 'preview_ops' }).click()
+    await expect(page).toHaveURL(/\/docs\/mcp-reference#preview-and-save$/)
+})
+
 for (const [width, height, dpr] of [
     [320, 700, 3],
     [390, 844, 2],

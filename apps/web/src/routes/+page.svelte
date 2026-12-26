@@ -4,6 +4,7 @@
     import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
+    import McpFeature from '$lib/features/McpFeature.svelte'
     import heroManifest from '$lib/home-hero.json'
 
     const heroImage = heroManifest.at(-1)
@@ -81,6 +82,8 @@
                     The hosted beta doesn&rsquo;t require reMarkable Connect.
                     The code is open source if you&rsquo;d rather run it yourself.
                 </p>
+
+                <McpFeature />
 
                 <section id="pricing" aria-labelledby="pricing-heading" class="my-8">
                     <h2 id="pricing-heading" class="mb-2 text-xl text-[var(--gray-f)]">Pricing</h2>
