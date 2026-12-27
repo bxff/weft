@@ -9,9 +9,8 @@ API uint32_t event_frame(const Stroke *strokes,unsigned count,int width,int heig
     for(unsigned i=0;i<count;i++){
         const Stroke *s=&strokes[i];
         endsOnly=(s->brush&16)!=0;unsigned brush=s->brush&15;
-        int pad=brush==HIGHLIGHT||brush==MARKER?2:0;
-        int l=(int)__builtin_floor(s->left*scale+x)-pad,t=(int)__builtin_floor(s->top*scale+y)-pad;
-        int r=(int)__builtin_ceil(s->right*scale+x)+pad,b=(int)__builtin_ceil(s->bottom*scale+y)+pad;
+        int l=(int)__builtin_floor(s->left*scale)+x,t=(int)__builtin_floor(s->top*scale)+y;
+        int r=(int)__builtin_ceil(s->right*scale)+x,b=(int)__builtin_ceil(s->bottom*scale)+y;
         double margin=s->maxW*scale/8.+2.;
         if(r< -margin||l>width+margin||b< -margin||t>height+margin)continue;
         strokeID=s->id;

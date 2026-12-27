@@ -1,3 +1,4 @@
+import type { Scene } from "./scenes";
 import { meshSurface } from "../../src/lib/tldraw/scene-mesh";
 import { RmDocument } from "@weft/rm-format";
 import { rasterizePaperProInk, type NativeCamera } from "@weft/rm-ink/paper-pro";
@@ -22,11 +23,17 @@ const render: Render = async (input, png, view, [left, top, right, bottom]) => {
   image.close();
   const stock = context.getImageData(0, 0, canvas.width, canvas.height).data;
   mesh.load(strokes);
-  compare(view, stock, [left, top, right, bottom], "tablet");
+  const mismatch = compare(view, stock, [left, top, right, bottom], "tablet");
+  if (mismatch) throw Error(JSON.stringify(mismatch));
   return "mesh";
 };
 
-function compare(view: NativeCamera, expected: Uint8ClampedArray, [left, top, right, bottom]: number[], source: string) {
+function compare(
+  view: NativeCamera,
+  expected: Uint8ClampedArray,
+  [left, top, right, bottom]: number[],
+  source: string,
+) {
   const { width, height } = view;
   if (surface.width !== width) surface.width = width;
   if (surface.height !== height) surface.height = height;
@@ -43,7 +50,7 @@ function compare(view: NativeCamera, expected: Uint8ClampedArray, [left, top, ri
       for (let k = 0; k < 3; k++) {
         const actual = Math.min(255, pixels[i + k] + paper);
         if (actual !== expected[j + k])
-          throw Error(`${view.scale}× (${x}, ${y}) channel ${k}: WebGL ${actual}, ${source} ${expected[j + k]}`);
+          return { source, camera: view, x, y, channel: k, actual, expected: expected[j + k] };
       }
     }
   }
@@ -56,11 +63,55 @@ function zoom(input: string, views: NativeCamera[]) {
   mesh.load(strokes);
   for (const view of views) {
     const expected = rasterizePaperProInk(strokes, view);
-    compare(view, expected, [0, 0, view.width, view.height], "reference");
+    const mismatch = compare(view, expected, [0, 0, view.width, view.height], "reference");
+    if (mismatch) throw Error(JSON.stringify(mismatch));
   }
 }
+// Each step has its own reference. Changing draw order can change the ink.
+function explore({ strokes, camera }: Scene) {
+  const cx = camera.width >> 1,
+    cy = camera.height >> 1;
+  const scale = camera.scale === 1 ? 2 : 1;
+  const other = {
+    ...camera,
+    x: Math.round(cx + ((camera.x - cx) * scale) / camera.scale) + 1,
+    y: Math.round(cy + ((camera.y - cy) * scale) / camera.scale) - 1,
+    scale,
+    rasterScale: scale,
+  };
+  function frame(step: string, scene: Scene["strokes"], view: NativeCamera) {
+    const mismatch = compare(
+      view,
+      rasterizePaperProInk(scene, view),
+      [0, 0, view.width, view.height],
+      "reference",
+    );
+    if (mismatch) return { ...mismatch, step };
+  }
+  mesh.load(strokes, camera.scale);
+  const mismatch =
+    frame("load", strokes, camera) ??
+    frame("pan", strokes, { ...camera, y: camera.y - 1 }) ??
+    frame("zoom", strokes, other) ??
+    frame("return", strokes, camera);
+  if (mismatch) return mismatch;
+  if (strokes.length > 1) {
+    const fewer = strokes.slice(0, -1);
+    mesh.load(fewer, camera.scale);
+    const removed = frame("remove", fewer, camera);
+    if (removed) return removed;
+    mesh.load(strokes, camera.scale);
+    const restored = frame("restore", strokes, camera);
+    if (restored) return restored;
+    const reversed = strokes.slice().reverse();
+    mesh.load(reversed, camera.scale);
+    return frame("reorder", reversed, camera);
+  }
+}
+window.exploreInkProbe = explore;
 declare global {
   interface Window {
+    exploreInkProbe: typeof explore;
     renderInkProbe: Render;
     zoomInkProbe: typeof zoom;
   }

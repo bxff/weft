@@ -1,5 +1,5 @@
 import { strokeCos, strokeSin } from "./stroke-angle";
-import type { RasterSpan } from "./stroke-scanline";
+import { edgeX, type RasterSpan } from "./stroke-scanline";
 import { nominalStrokeBounds } from "./stroke-bounds";
 import type { Line } from "@weft/rm-format";
 import { multiplyAdd } from "./pencil-fill";
@@ -59,7 +59,7 @@ function scanTriangle(
     const short = upper ? slope(top, middle) : slope(middle, bottom);
     const anchor = upper ? top : bottom;
     const sample = (dx: number) =>
-      f32(multiplyAdd(f32(y - anchor[1]), dx, anchor[0]) + 0.5);
+      f32(edgeX(f32(y - anchor[1]), dx, anchor[0]) + 0.5);
     const longOnLeft = upper ? long <= short : long >= short;
     const leftStep = longOnLeft ? long : short;
     const rightStep = longOnLeft ? short : long;
@@ -194,7 +194,6 @@ function shaderTileSpans(
   let previous: Sample | undefined;
   let firstSection: Section | undefined;
   let first: Sample | undefined;
-  let startCoverage = 0;
   let lastSection: Section | undefined;
   for (const point of line.points) {
     coverage = shade(point.speed, point.pressure);
@@ -219,7 +218,8 @@ function shaderTileSpans(
       if (lastSection) join(previous, lastSection, from);
       else {
         first = previous;
-        startCoverage = coverage;
+        // The first segment deposits a round tip even if the stroke later closes.
+        cap(previous, from, true);
         firstSection = from;
       }
       lastSection = to;
@@ -230,10 +230,6 @@ function shaderTileSpans(
     if (first.position[0] === previous.position[0] && first.position[1] === previous.position[1]) {
       join(previous, lastSection, firstSection);
     } else {
-      const endCoverage = coverage;
-      coverage = startCoverage;
-      cap(first, firstSection, true);
-      coverage = endCoverage;
       cap(previous, lastSection, false);
     }
   }
@@ -264,7 +260,7 @@ export function shaderStrokeSpans(
 ): RasterSpan[] {
   // The viewer culls against the nominal tool bounds before rasterization.
   // The encoded mesh can extend farther than those bounds for a wide probe.
-  const { left, top, right, bottom } = nominalStrokeBounds(line, camera, 10);
+  const { left, top, right, bottom } = nominalStrokeBounds(line, camera);
 
   const spans: RasterSpan[] = [];
   const firstX = tileStart(Math.max(0, left), grid.x, grid.width);

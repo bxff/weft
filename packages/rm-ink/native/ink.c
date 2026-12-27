@@ -57,6 +57,21 @@ static uint8_t perm[512], paper[256 * 256];
 static inline float madd(float a, float b, float c) {
     return (float)((double)a * b + c);
 }
+// A product of two float32s is exact in float64. Only a sum rounded onto
+// a float32 midpoint can round the wrong way when converted back to float.
+static __attribute__((noinline)) float round_midpoint(double product, double c, double sum) {
+    float rounded = (float)sum;
+    double error = __builtin_fabs(product) >= __builtin_fabs(c) ? (product - sum) + c : (c - sum) + product;
+    return (sum - rounded) * error > 0 ? (float)(sum + (sum - rounded)) : rounded;
+}
+static inline float edge_x(float a, float b, float c) {
+    double product = (double)a * b;
+    union { double value; uint64_t bits; } sum = {product + c};
+    // A double has 29 more fraction bits than a float.
+    if (__builtin_expect((sum.bits & 0x1fffffff) == 0x10000000, 0))
+        return round_midpoint(product, c, sum.value);
+    return (float)sum.value;
+}
 API uintptr_t heap(void) {
     return (uintptr_t)&__heap_base;
 }
@@ -124,6 +139,8 @@ static inline __attribute__((always_inline)) void pixel(View *view, int x, int y
                 *alpha = view->opacity;
         }
     } else if (grain(brush)) {
+        if (v.h == 0)
+            return;
         float ratio = ABS(v.v / v.h);
         float t = (ratio - 0.5f) * 2;
         float coverage = ratio < 0.5f ? v.t : ratio > 1 ? 0 : v.t * (1 - t * t * (3 - 2 * t));
@@ -171,7 +188,7 @@ static inline Vertex grad(Vertex a, Vertex b, float delta) {
                     (b.h - a.h) / delta};
 }
 static inline Vertex at(Vertex a, Vertex step, float offset) {
-    return (Vertex){madd(offset, step.x, a.x), 0,
+    return (Vertex){edge_x(offset, step.x, a.x), 0,
                     madd(offset, step.u, a.u), madd(offset, step.v, a.v),
                     madd(offset, step.t, a.t), madd(offset, step.h, a.h)};
 }
@@ -199,8 +216,11 @@ static inline __attribute__((always_inline)) void half(View *view, Vertex start,
     float dy = (upper ? last : first) + 0.5f - anchor.y;
     Vertex l = at(anchor, left, dy), r = at(anchor, right, dy);
     Vertex across = r.x == l.x ? (Vertex){0} : grad(l, r, r.x - l.x);
-    l = at(anchor, left, first + 0.5f - anchor.y);
-    float rx = madd(first + 0.5f - anchor.y, right.x, anchor.x);
+    float rx = r.x;
+    if (upper && first != last) {
+        l = at(anchor, left, first + 0.5f - anchor.y);
+        rx = edge_x(first + 0.5f - anchor.y, right.x, anchor.x);
+    }
     for (int y = first; y <= last; y++) {
         if ((unsigned)y < TH && (unsigned)(y + view->ty) < (unsigned)view->h) {
             int x0 = MAX(0, (int)(l.x + 0.5f));
@@ -463,27 +483,15 @@ static inline float map(double p, double scale, int offset, int precise) {
     return (float)(sum + ((leading - (sum - extra) + (offset - extra)) + p * (scale - (float)scale)));
 }
 static void mesh(View *v, const Point *points, int count, double length0, int precise) {
-#ifdef WEFT_ROW_COMMANDS
-    unsigned firstOpacity = 0;
-#endif
     Sample first = {0}, prev = {0};
     Section firstEdge = {0}, prevEdge = {0};
     int active = 0;
     float length = (float)length0 * (float)v->scale;
     for (int i = 0; i < count; i++) {
         const Point *p = points + i;
-        // Marker and Paintbrush apply the camera translation before subtracting
-        // the tile origin. Preserve that order at float32 rounding boundaries.
-#ifdef WEFT_ROW_COMMANDS
-        float x = (grain(v->brush)||v->brush==HIGHLIGHT) ? (float)((p->x * v->scale + v->ox) - v->tx)
-                                  : map(p->x, v->scale, v->ox - v->tx, precise);
-        float y = (grain(v->brush)||v->brush==HIGHLIGHT) ? (float)((p->y * v->scale + v->oy) - v->ty)
-#else
-        float x = grain(v->brush) ? (float)((p->x * v->scale + v->ox) - v->tx)
-                                  : map(p->x, v->scale, v->ox - v->tx, precise);
-        float y = grain(v->brush) ? (float)((p->y * v->scale + v->oy) - v->ty)
-#endif
-                                  : map(p->y, v->scale, v->oy - v->ty, precise);
+        // Translate once in tile space so strip offsets cannot erase a short segment.
+        float x = map(p->x, v->scale, v->ox - v->tx, precise);
+        float y = map(p->y, v->scale, v->oy - v->ty, precise);
         Sample s = {x, y, 0, length, 0};
         float w = (float)(p->width * 0.25);
         s.r = (grain(v->brush) ? w * (float)v->scale : madd(w, (float)v->scale, 0.75f)) * 0.5f;
@@ -543,8 +551,7 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
         }
         else {
             firstEdge = from;
-            firstOpacity = v->opacity;
-            if (!endsOnly && v->brush == PENCIL)
+            if (!endsOnly && (v->brush == PENCIL || v->brush == SHADER))
                 cap(v, prev, from, 1);
         }
         double dw=(p->width-points[i-1].width)/8.;
@@ -567,17 +574,14 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
         active = 1;
     }
 #ifdef WEFT_ROW_COMMANDS
-    if (active && !endsOnly && v->brush!=HIGHLIGHT) {
+    if (active && v->brush == HIGHLIGHT) {
+        if (first.x == prev.x && first.y == prev.y)
+            quad(v, prevEdge, firstEdge, 1);
+        return;
+    }
+    if (active && !endsOnly) {
 #else
     if (active) {
-#endif
-#ifdef WEFT_ROW_COMMANDS
-        if (v->brush == SHADER && (first.x != prev.x || first.y != prev.y)) {
-            unsigned endOpacity = v->opacity;
-            v->opacity = firstOpacity;
-            cap(v, first, firstEdge, 1);
-            v->opacity = endOpacity;
-        }
 #endif
         int closed = first.x == prev.x && first.y == prev.y;
         if (grain(v->brush) && !closed) cap(v, first, firstEdge, 1);

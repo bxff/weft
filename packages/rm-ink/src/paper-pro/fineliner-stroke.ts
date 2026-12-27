@@ -198,7 +198,6 @@ type Coverage = (primary: number, distance: number) => number;
 export function solidStrokeSpans(
   line: Line,
   camera: PencilCamera,
-  nominalWidth: number,
   coverageForPoint: (point: Point) => Coverage,
   lengthFrequency?: number,
 ): RasterSpan[] {
@@ -208,11 +207,7 @@ export function solidStrokeSpans(
   const height = 1080;
   const originX = Math.round(camera.x);
   const originY = Math.round(camera.y);
-  const { left, top, right, bottom } = nominalStrokeBounds(
-    line,
-    camera,
-    nominalWidth,
-  );
+  const { left, top, right, bottom } = nominalStrokeBounds(line, camera);
   const firstX =
     originX + Math.floor((Math.max(0, left) - originX) / width) * width;
   const firstY =
@@ -282,12 +277,10 @@ export function solidStrokeSpans(
 export function finelinerStrokeSpans(
   line: Line,
   camera: PencilCamera,
-  nominalWidth = 3,
 ): RasterSpan[] {
   return solidStrokeSpans(
     line,
     camera,
-    nominalWidth,
     () => (radius, distance) => {
       const dist = Math.abs(distance);
       if (dist > radius) return 0;

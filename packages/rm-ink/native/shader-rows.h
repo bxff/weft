@@ -33,8 +33,8 @@ static void shader_triangle(View *v, Vertex a, Vertex b, Vertex c) {
         float slope = (end.x - begin.x) / (end.y - begin.y);
         int longLeft = upper ? along <= slope : along >= slope;
         float dl = longLeft ? along : slope, dr = longLeft ? slope : along;
-        float l = madd(y - anchor.y, dl, anchor.x) + .5f;
-        float r = madd(y - anchor.y, dr, anchor.x) + .5f;
+        float l = edge_x(y - anchor.y, dl, anchor.x) + .5f;
+        float r = edge_x(y - anchor.y, dr, anchor.x) + .5f;
         while (y < end.y) {
             if (y >= 0) shader_row(v, (int)y, (int)l, (int)r);
             y += 1.f;

@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { edgeX } from "../src/paper-pro/stroke-scanline";
 import { DataStream, END_MARKER, PaperProPen, Pen, PenColor, TagType } from "@weft/rm-format";
 import { placeNativeLine, rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk, type NativeStroke } from "../src/paper-pro";
 
@@ -226,4 +227,40 @@ test("compiled ink preserves device pixels across tile edges, alpha layers and z
   outside.line.points[0]!.x = 2 ** 31 + 500;
   expect(paint([outside], camera)).toBeUndefined();
   expect(paint([marker], { ...camera, rasterScale: 1 + 2 ** -25 })).toBeUndefined();
+});
+
+test("scanline intersections round once on either side of a float32 midpoint", () => {
+  const a = 1 + 2 ** -12;
+  const lo = 1 + 2 ** -11;
+  const ulp = 2 ** -23;
+  // a² = lo + 0.5 ulp. The small addend vanishes when added in float64.
+  expect(edgeX(a, a, 0)).toBe(lo);
+  expect(edgeX(a, a, 2 ** -54)).toBe(lo + ulp);
+  expect(edgeX(a, a, -(2 ** -54))).toBe(lo);
+  expect(edgeX(-a, a, -(2 ** -54))).toBe(-lo - ulp);
+  // Here the addend is larger, and the product is just under half an ulp.
+  expect(edgeX((1 + ulp) / 4096, (1 - ulp) / 4096, 1 + ulp)).toBe(1 + ulp);
+});
+
+test("a strip keeps the same short segments and tile edges as a full render", async () => {
+  const { compiledInk } = await import("../src/paper-pro/compiled-ink");
+  const paint = compiledInk(new WebAssembly.Module(await Bun.file(new URL("../native/ink.wasm", import.meta.url)).arrayBuffer()));
+  // A translation can swallow a very short segment at zero, or round a
+  // nominal brush boundary onto the next tile at zooms adjacent to 1×.
+  for (const side of [0, -1, 1]) {
+    const ink = stroke(Pen.MARKER_2, PenColor.BLACK);
+    ink.line.points = [0, 1].map(i => ({
+      x: side ? 3 + 24 * i : 3, y: side ? 1080 - side * 11 : i * 2 ** -50,
+      width: side ? 208 : 48, pressure: 255, speed: 0, direction: 0,
+    }));
+    const view = { width: 64, height: side ? 2112 : 80, x: 24, y: side ? 1000 : 40, scale: 1 + side * Number.EPSILON };
+    const top = view.height - 40;
+    const band = { ...view, y: view.y - top, height: 40 };
+    const full = rasterizePaperProInk([ink], view);
+    const expected = full.subarray(top * view.width * 4);
+    expect(expected.some(c => c !== 255)).toBe(true);
+    expect(rasterizePaperProInk([ink], band)).toEqual(expected);
+    expect(paint([ink], view)).toEqual(full);
+    expect(paint([ink], band)).toEqual(expected);
+  }
 });

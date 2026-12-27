@@ -106,9 +106,13 @@ bun examples.ts "$work/build/librm_lines.dylib" --suite /tmp/ink-pairs
 
 ## Fuzzing and stroke endpoints
 
-The public benchmark also checks 27 generated pages against lossless Paper Pro captures on firmware 3.29.1.0. Eighteen seeded pages combine 1,944 strokes with changes of direction, pressure, speed, width, colour and drawing order. We used seeds 1–9 during development and tested seeds 20261227–20261235 after the fixes. Nine endpoint grids add 2,907 strokes. They cover subpixel segments, half-pixel ties, repeated points, reversals, closed paths and tile boundaries for each of the nine tools. Each grid contains 323 strokes. These are synthetic inputs, including pen settings that a person might never produce.
+The public benchmark also checks 31 generated pages against lossless Paper Pro captures on firmware 3.29.1.0. Eighteen seeded pages combine 1,944 strokes with changes of direction, pressure, speed, width, colour and drawing order. We used seeds 1–9 during development and tested seeds 20261227–20261235 after the fixes. Nine endpoint grids add 2,907 strokes. They cover subpixel segments, half-pixel ties, repeated points, reversals, closed paths and tile boundaries for each of the nine tools. Each grid contains 323 strokes. These are synthetic inputs, including pen settings that a person might never produce.
 
-We imported the generated files into blank portrait notebooks. We captured each page in forward and reverse order at 1×, with the page origin at (810, 0). Both passes had identical RGB values within (125, 150)–(1530, 1990). The [manifest](paper-pro/generated/manifest.json) records SHA-256 hashes of the serialized input and the uncompressed RGB bytes. The test regenerates the input and checks the reference and compiled worker independently against the tablet. It never regenerates a tablet image from a weft render.
+Four pages preserve reduced failures and controls. The [first](paper-pro/generated/boundaries-1.rm) has 23 strokes. It checks the first tip of a closed shader path, the final join of a highlighter, zero-width paintbrush and marker paths on a tile edge, and a scanline intersection where double rounding moves the edge by one pixel. The [second](paper-pro/generated/boundaries-2.rm) contains four marker paths where the fast WebGL pass discarded ink before retrying with higher precision.
+
+The [marker](paper-pro/generated/boundaries-3.rm) and [highlighter](paper-pro/generated/boundaries-4.rm) pages move the centreline towards a tile edge while the ink already extends across it. At the default thickness the tablet starts drawing on the other side when the centreline is less than 11 page units away for marker and 16 for highlighter. Testing only strokes centred on the edge missed this distinction.
+
+We imported the generated files into blank portrait notebooks. We captured each page in forward and reverse order at 1×, with the page origin at (810, 0). Both passes had identical RGB values within (125, 150)–(1530, 1990). The [manifest](paper-pro/generated/manifest.json) records SHA-256 hashes of the serialized input and the uncompressed RGB bytes. The test regenerates the first 27 inputs, reads the four saved inputs and checks the reference and compiled worker independently against the tablet. It never regenerates a tablet image from a weft render.
 
 The following checks exercise additional paths.
 
@@ -120,15 +124,40 @@ bun run bench:ink:gpu
 
 The fuzzer compares the TypeScript renderer with the compiled worker at seven scales. It also splits each view into two horizontal bands and checks their pixels against the same unsplit view. The command reports the first differing pixel and seed. Replay a single failure with `--seed N --pages 1`. CI runs fixed cases plus a new range of seeds based on the workflow run ID. Agreement between software paths can still hide a shared bug.
 
-The WebGL check requires Playwright Chromium (`bunx playwright install chromium`). It reads back the editor’s retained canvas, composites the ink over white and compares the result with the Paper Pro crops. This covers the 97 pages eligible for that path. Fouz’s anchored drawing uses the worker. This check excludes editor chrome, CSS scaling, gestures and the physical e-ink refresh.
+The WebGL check requires Playwright Chromium (`bunx playwright install chromium`). It reads back the editor’s retained canvas, composites the ink over white and compares the result with the Paper Pro crops. This covers the 101 pages eligible for that path. Fouz’s anchored drawing uses the worker. This check excludes editor chrome, CSS scaling, gestures and the physical e-ink refresh.
 
-The same command zooms in on a marker that crosses the second tile at 2×. It then keeps each generated scene loaded while changing the zoom six times. These 162 views compare every RGB channel in the viewport against the software renderer. They exercise the clipping that changes with zoom. Only the 1× captures in the generated suite come from the tablet.
+The same command zooms in on a marker that crosses the second tile at 2×. It then keeps each generated scene loaded while changing the zoom six times. These 186 views compare every RGB channel in the viewport against the software renderer. They exercise the clipping that changes with zoom. Only the 1× captures in the generated suite come from the tablet.
 
 The worker uses WebAssembly for most pens. It calls the TypeScript reference code for highlighters and shaders. Some samples use only those tools. Agreement on those samples checks how the worker combines strokes. The independent reference for the pixels is the tablet capture.
 
+### Look for new failures
+
+Run from the repository root. The first command needs only Bun and the installed dependencies. Add `--gpu` to exercise the editor in Playwright Chromium.
+
+```sh
+bun run bench:ink:explore --seed 4 --runs 1000 --out /tmp/ink.json
+bun run bench:ink:explore --gpu --seed 35 --runs 1000 --out /tmp/ink.json
+```
+
+The explorer mixes new drawings with edits to earlier ones. It varies pen samples, colour, order and zoom, and places points near viewport and tile edges. A Bun load hook counts both outcomes of `if` and ternary expressions in the TypeScript renderer. A drawing becomes a parent when an outcome occurs for the first time or reaches a new hit-count range (1, 2–3, 4–7, …). `covered` counts distinct outcomes. It says nothing about coverage of the compiled instructions or the tablet firmware.
+
+Use `--fresh` to draw every scene from scratch with the same checks. This gives rare point combinations more chances to occur. For example, `--fresh --seed 11026 --runs 1000` found a marker segment so short that adding a camera offset erased it. The worker showed the segment only when rendering part of the page. We now project each point relative to its tile and round the scaled tile bounds before adding the integer camera offset.
+
+The explorer compares the full reference image with the worker output, first in one pass and then in two bands. The sheet check also tests transparency. A highlighter uses maximum coverage within a single stroke, so tracing the same loop twice within that stroke must give the same pixels. This catches a missing join even when the worker shares the reference implementation.
+
+Chromium compares the retained canvas with a fresh software render after loading, panning one row, zooming, returning, removing and restoring the last stroke, and reversing the stroke order. Each state gets its own expected pixels. Anchored pencils take the worker path. `gpuScenes` counts the drawings that reached WebGL.
+
+On the first mismatch the command exits with an error. It removes strokes and points while preserving the failing check and reports the camera, pixel, channel and values. `--out` writes the reduced drawing only on failure. Without it, the drawing goes to stderr. Replay the file without coverage hooks, including WebGL when the saved failure used it.
+
+```sh
+bun run bench:ink:explore --replay /tmp/ink.json
+```
+
+A seed repeats a campaign on the same code. Changes to renderer branches can change which drawings survive, so keep the JSON for comparing revisions. Matching paths can share mistakes. Use the captured pages above or test fresh files on a tablet for independent evidence.
+
 ### Test fresh pages on a tablet
 
-Use a fresh directory for each set. This example generates nine pages. Replace the seed and page count in both commands to try a different range. Use `--endpoints` in both commands instead of the seed and page count for the boundary grids.
+Use a fresh directory for each set. This example generates nine pages. Replace the seed and page count in both commands to try a different range. Add `--mixed` to both Bun commands for a page of fresh short paths from the explorer. Each seed packs a new set of paths at whole-pixel offsets, skipping anchors, white ink and custom colours. The central row and column sample both sides of the tile boundary. Use `--endpoints` in both commands instead of the seed and page count for the boundary grids.
 
 ```sh
 bun run bench:ink:fuzz --seed 1 --pages 9 --export /tmp/ink-pages
@@ -143,4 +172,4 @@ bun run bench:ink:fuzz --seed 1 --pages 9 --captures /tmp/forward --repeat /tmp/
 
 ### Replaying the private archive
 
-With a local copy of the evidence archive, run `bun run bench:ink:archive /path/to/archive`. The command uses the current code and checks every stock repeat for 1,018 settled crops from 112 views of 27 inputs. Of those crops, 997 also exercise the compiled worker. The other 21 use the reference fallback. The archive’s remaining 195 crops require separate replay methods. No private files are needed for the public benchmark.
+With a local copy of the evidence archive, run `bun run bench:ink:archive /path/to/archive`. The command uses the current code and checks every stock repeat for 1,068 crops across 123 settled render passes with 29 inputs. Of those crops, 1,047 also exercise the compiled worker. The other 21 use the reference fallback. The archive’s remaining 145 crops need retained tiles from earlier frames or pen samples recorded before the tablet saved the page. No private files are needed for the public benchmark.

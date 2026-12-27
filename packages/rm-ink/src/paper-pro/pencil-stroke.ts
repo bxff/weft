@@ -1,6 +1,6 @@
 import { strokeCos, strokeSin } from "./stroke-angle";
 import type { NativeStroke } from "./rasterize";
-import { PaperProPen, type Line } from "@weft/rm-format";
+import type { Line } from "@weft/rm-format";
 import { nominalStrokeBounds } from "./stroke-bounds";
 import {
   multiplyAdd,
@@ -34,14 +34,7 @@ export function pencilStrokeSpans(
   const height = 1080;
   const originX = Math.round(camera.x);
   const originY = Math.round(camera.y);
-  // Pencil and Ballpoint share this fill. The scene culls their tiles using
-  // different nominal widths before it reads the recorded mesh widths.
-  const nominalWidth = line.tool === PaperProPen.PENCIL_2 ? 18 : 4;
-  const { left, top, right, bottom } = nominalStrokeBounds(
-    line,
-    camera,
-    nominalWidth,
-  );
+  const { left, top, right, bottom } = nominalStrokeBounds(line, camera);
   const firstX =
     originX + Math.floor((Math.max(0, left) - originX) / width) * width;
   const firstY =

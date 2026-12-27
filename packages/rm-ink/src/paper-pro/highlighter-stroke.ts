@@ -1,4 +1,5 @@
 import type { Line } from "@weft/rm-format";
+import { nominalStrokeBounds } from "./stroke-bounds";
 import { multiplyAdd } from "./pencil-fill";
 import type { PencilCamera } from "./pencil-stroke";
 import {
@@ -19,19 +20,16 @@ export function highlighterStrokeSpans(
   const height = 1080;
   const originX = Math.round(camera.x);
   const originY = Math.round(camera.y);
-  for (
-    let tileY = originY - Math.ceil(originY / height) * height;
-    tileY < camera.height;
-    tileY += height
-  ) {
-    for (
-      let tileX = originX - Math.ceil(originX / width) * width;
-      tileX < camera.width;
-      tileX += width
-    ) {
+  const bounds = nominalStrokeBounds(line, camera);
+  const firstX =
+    originX + Math.floor((Math.max(0, bounds.left) - originX) / width) * width;
+  const firstY =
+    originY + Math.floor((Math.max(0, bounds.top) - originY) / height) * height;
+  for (let tileY = firstY; tileY < Math.min(camera.height, bounds.bottom); tileY += height) {
+    for (let tileX = firstX; tileX < Math.min(camera.width, bounds.right); tileX += width) {
       const points = line.points.map((point) => ({
-        x: f32(point.x * camera.scale + camera.x - tileX),
-        y: f32(point.y * camera.scale + camera.y - tileY),
+        x: f32(point.x * camera.scale + (camera.x - tileX)),
+        y: f32(point.y * camera.scale + (camera.y - tileY)),
         radius: f32(
           multiplyAdd(f32(point.width * 0.25), f32(camera.scale), feather) *
             0.5,
@@ -81,6 +79,7 @@ export function highlighterStrokeSpans(
         ],
       ];
       let previous = points[0];
+      let firstSection: Section | undefined;
       let previousSection: Section | undefined;
       for (const point of points.slice(1)) {
         if (!previous) break;
@@ -93,9 +92,15 @@ export function highlighterStrokeSpans(
         const from = section(previous, nx, ny);
         const to = section(point, nx, ny);
         if (previousSection) quad(previousSection, from, true);
+        else firstSection = from;
         quad(from, to);
         previous = point;
         previousSection = to;
+      }
+      // Include the corner where the end meets the start in the same coverage mask.
+      if (firstSection && previousSection && previous &&
+          previous.x === points[0]!.x && previous.y === points[0]!.y) {
+        quad(previousSection, firstSection, true);
       }
       for (const [y, row] of rows) {
         const left = row.findIndex((alpha) => alpha > 0);

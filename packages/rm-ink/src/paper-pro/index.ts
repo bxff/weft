@@ -13,3 +13,4 @@ export { readViewerInkArgb, paperProMaskColor, viewerGlyphColor } from "./viewer
 export {PAPER_PRO_PERMUTATION} from './permutation'
 export {viewerInkColor} from './viewer-colors'
 export { strokeCos, strokeSin } from "./stroke-angle";
+export { paperProTileBounds } from "./stroke-bounds";

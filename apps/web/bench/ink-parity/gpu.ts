@@ -1,7 +1,7 @@
 // Render in an isolated browser without a server, credentials or tablet.
 import { strictEqual } from "node:assert";
 import { join } from "node:path";
-import { chromium } from "playwright";
+import { openInkBrowser } from "./browser";
 import type { NativeCamera } from "@weft/rm-ink/paper-pro";
 import { END_MARKER, Pen, PenColor, RmDocument } from "@weft/rm-format";
 import type { Render } from "./gpu-render";
@@ -11,35 +11,8 @@ import rows from "./paper-pro/captures.json";
 import cases from "./cases.json";
 
 const root = import.meta.dir;
-const built = await Bun.build({
-  entrypoints: [join(root, "gpu-render.ts")],
-  target: "browser",
-  plugins: [
-    {
-      name: "retained-ink",
-      setup(build) {
-        build.onResolve({ filter: /retained-ops\.wasm\?url&inline$/ }, ({ resolveDir }) => ({
-          path: join(resolveDir, "retained-ops.wasm"),
-        }));
-        build.onLoad({ filter: /retained-ops\.wasm$/ }, async ({ path }) => ({
-          contents:
-            'export default "data:application/wasm;base64,' +
-            Buffer.from(await Bun.file(path).bytes()).toString("base64") +
-            '"',
-          loader: "js",
-        }));
-      },
-    },
-  ],
-});
-if (!built.success) throw new AggregateError(built.logs);
-const browser = await chromium.launch({
-  channel: process.env.INK_CHROMIUM || "chromium",
-  args: ["--enable-unsafe-swiftshader"],
-});
+const { browser, page } = await openInkBrowser();
 try {
-  const page = await browser.newPage();
-  await page.addScriptTag({ content: await built.outputs[0].text() });
   async function zoom(name: string, input: Uint8Array, views: NativeCamera[]) {
     const data = Buffer.from(input).toString("base64");
     try {
@@ -65,12 +38,21 @@ try {
   await zoom("Marker at the second tile", marker.serialize(), [
     { width: 140, height: 140, scale: 2, rasterScale: 2, x: -740, y: -130 },
   ]);
-  const zooms = [1, 1.375, 1.4, 1.5, 2, 3.5].map((scale) => ({
-    width: 303, height: 217, scale, rasterScale: scale,
-    x: 151 + Math.round(580 * scale), y: 108 - Math.round(1080 * scale),
-  }));
-  for (const { name, input } of generatedCases()) await zoom(name, input, zooms);
-  console.log("WebGL matched the reference on the marker and 27 generated pages at six zooms.");
+  const focus: Record<string, [number, number]> = {
+    "boundaries-1": [610, 200],
+    "boundaries-2": [76, 845],
+    "boundaries-3": [-656, 1080],
+    "boundaries-4": [-650, 1080],
+  };
+  for (const { name, input } of generatedCases()) {
+    const [x, y] = focus[name] ?? [-580, 1080];
+    const views = [1, 1.375, 1.4, 1.5, 2, 3.5].map((scale) => ({
+      width: 303, height: 217, scale, rasterScale: scale,
+      x: 151 + Math.round(-x * scale), y: 108 - Math.round(y * scale),
+    }));
+    await zoom(name, input, views);
+  }
+  console.log("WebGL matched the reference on the marker and 31 generated pages at six zooms.");
 
   let mesh = 0,
     worker = 0;
@@ -112,7 +94,7 @@ try {
       [125, row.top, 1530, 1990],
     );
   }
-  strictEqual(mesh, 97);
+  strictEqual(mesh, 101);
   strictEqual(worker, 1);
   console.log(
     `${mesh} WebGL crops matched Paper Pro. ${worker} anchored page uses the worker and is checked by bench:ink.`,

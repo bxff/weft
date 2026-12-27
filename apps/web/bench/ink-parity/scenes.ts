@@ -1,0 +1,155 @@
+import { END_MARKER, PaperProPen, Pen, PenColor, type Point } from "@weft/rm-format";
+import type { NativeCamera, NativeStroke } from "@weft/rm-ink/paper-pro";
+
+export type Scene = { strokes: NativeStroke[]; camera: NativeCamera };
+const tools = [
+  PaperProPen.PENCIL_2,
+  PaperProPen.MECHANICAL_PENCIL_2,
+  PaperProPen.BALLPOINT_2,
+  Pen.MARKER_2,
+  Pen.FINELINER_2,
+  Pen.CALLIGRAPHY,
+  Pen.HIGHLIGHTER_2,
+  Pen.SHADER,
+  Pen.PAINTBRUSH_2,
+];
+
+// All edits are immutable. Previously interesting scenes remain usable as parents.
+export function explorer(seed: number) {
+  function random() {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+    return seed / 2 ** 32;
+  }
+  const int = (n: number) => Math.floor(random() * n);
+  const pick = <T>(values: readonly T[]) => values[int(values.length)]!;
+  const zoom = () => pick([0.5, 0.75, 45 / 52, 1, 1, 1.375, 1.5, 2, 3, 5, 0.4 + random() * 3]);
+  const phase = () => pick([0, 0.5, 0.5 - 2 ** -12, 0.5 + 2 ** -12, random()]);
+  const length = () => pick([0.25, 1, 4, 16, 32, 30 * random()]);
+  function sample(x: number, y: number): Point {
+    return {
+      x: Math.fround(x),
+      y: Math.fround(y),
+      width: pick([0, 1, 2, 4, 8, 32, 1 + int(224), 1 + int(96), 1 + int(96)]),
+      pressure: pick([0, 255, int(256)]),
+      speed: pick([0, int(80), int(600)]),
+      direction: int(256),
+    };
+  }
+
+  function stroke({ x, y, width, height, scale }: NativeCamera): NativeStroke {
+    const tool = pick(tools);
+    const color =
+      tool === Pen.HIGHLIGHTER_2
+        ? pick([PenColor.GRAY_OVERLAP, PenColor.YELLOW, PenColor.GREEN, PenColor.PINK])
+        : pick([PenColor.BLACK, PenColor.RED, PenColor.BLUE, PenColor.GRAY, PenColor.WHITE, PenColor.CYAN]);
+    const cx = width >> 1,
+      cy = height >> 1;
+    const a = sample(
+      (pick([0, cx, cx, cx, width]) - x + int(9) - 4 + phase()) / scale,
+      (pick([0, cy, cy, cy, height]) - y + int(9) - 4 + phase()) / scale,
+    );
+    const points = [a];
+    const n = 2 + int(5);
+    for (let i = 1; i < n; i++) {
+      const prev = points.at(-1)!;
+      const angle = pick([(int(8) * Math.PI) / 4, random() * 2 * Math.PI, Math.PI * 2 ** -int(16)]);
+      const d = length();
+      const next = sample(prev.x + Math.cos(angle) * d, prev.y + Math.sin(angle) * d);
+      points.push(i === 1 ? next : pick([next, next, next, a, prev, sample(prev.x, prev.y)]));
+    }
+    const line = {
+      kind: "line" as const,
+      points,
+      color,
+      tool,
+      startingLength: pick([0, Math.fround(random() * 64)]),
+      thicknessScale: pick([0.5, 1, 2]),
+      timestamp: END_MARKER,
+      moveId: null,
+    };
+    if ((tool === PaperProPen.PENCIL_2 || tool === PaperProPen.MECHANICAL_PENCIL_2) && int(4) === 0)
+      return { line: { ...line, grainOrigin: { dx: int(64) + phase(), dy: int(160) + phase() } } };
+    if (int(10) === 0) return { line: { ...line, color: PenColor.HIGHLIGHT }, argb: int(2 ** 32) };
+    return { line };
+  }
+
+  return (corpus: readonly Scene[]): Scene => {
+    if (!corpus.length || int(3) === 0) {
+      const scale = zoom();
+      const width = 97,
+        height = 81;
+      const camera = {
+        width,
+        height,
+        scale,
+        rasterScale: scale,
+        x: (width >> 1) - pick([0, 810, -810, int(1200) - 600, int(1000)]),
+        y: (height >> 1) - pick([1080, 0, int(2160), int(34000)]),
+      };
+      return { camera, strokes: Array.from({ length: 1 + int(3) }, () => stroke(camera)) };
+    }
+    const { strokes, camera } = pick(corpus);
+    const i = int(strokes.length);
+    const current = strokes[i]!;
+    const points = current.line.points.slice();
+    const j = int(points.length);
+    const p = points[j]!;
+    switch (int(7)) {
+      case 0:
+        return { camera, strokes: [...strokes, stroke(camera)] };
+      case 1:
+        if (strokes.length > 1) return { camera, strokes: [...strokes].reverse() };
+        points.reverse();
+        break;
+      case 2: {
+        const scale = zoom();
+        return {
+          strokes,
+          camera: {
+            ...camera,
+            scale,
+            rasterScale: scale,
+            x: Math.round(int(camera.width) - p.x * scale),
+            y: Math.round(int(camera.height) - p.y * scale),
+          },
+        };
+      }
+      case 3:
+        points[j] = sample(p.x, p.y);
+        break;
+      case 4:
+        points[j] = pick(points);
+        break;
+      case 5:
+        points.push(points[0]!);
+        break;
+      default:
+        points[j] = { ...p, x: Math.fround(p.x + pick([-1, 1]) * 2 ** (int(20) - 16)) };
+    }
+    const edited = strokes.slice();
+    edited[i] = { ...current, line: { ...current.line, points } };
+    return { camera, strokes: edited };
+  };
+}
+
+// Keep a valid drawing and shrink to a fixed point under single deletions.
+export async function shrink(scene: Scene, fails: (candidate: Scene) => Promise<boolean>) {
+  for (;;) {
+    const before = scene;
+    for (let i = scene.strokes.length - 1; i >= 0; i--) {
+      const next = { ...scene, strokes: scene.strokes.filter((_, j) => j !== i) };
+      if (next.strokes.length && (await fails(next))) scene = next;
+    }
+    for (let i = 0; i < scene.strokes.length; i++) {
+      for (let j = scene.strokes[i]!.line.points.length - 1; j >= 0; j--) {
+        const strokes = scene.strokes.slice(),
+          s = strokes[i]!;
+        if (s.line.points.length <= 2) break;
+        strokes[i] = { ...s, line: { ...s.line, points: s.line.points.filter((_, k) => k !== j) } };
+        const next = { ...scene, strokes };
+        if (await fails(next)) scene = next;
+      }
+    }
+    if (before === scene) return scene;
+  }
+}

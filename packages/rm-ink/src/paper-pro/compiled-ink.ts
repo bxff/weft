@@ -1,3 +1,4 @@
+import { paperProTileBounds } from './stroke-bounds'
 import { strokeCos, strokeSin } from './stroke-angle'
 import { PaperProPen, Pen, type Line } from '@weft/rm-format'
 import { PAPER_PRO_PERMUTATION } from './permutation'
@@ -85,34 +86,15 @@ function pack(line: Line) {
         points[i++] = p.direction
         points[i++] = p.width
         points[i++] = p.pressure
-        const radius = line.tool === Pen.MARKER_2 ? Math.abs(p.width) / 8 : 0
-        left = Math.min(left, p.x - radius)
-        right = Math.max(right, p.x + radius)
-        top = Math.min(top, p.y - radius)
-        bottom = Math.max(bottom, p.y + radius)
+        left = Math.min(left, p.x)
+        right = Math.max(right, p.x)
+        top = Math.min(top, p.y)
+        bottom = Math.max(bottom, p.y)
     }
     const extent = { left, right, top, bottom, pad: maxWidth / 8 + 1 }
-    const nominal =
-        line.tool === PaperProPen.PENCIL_2
-            ? 18
-            : line.tool === PaperProPen.MECHANICAL_PENCIL_2
-              ? 4
-              : line.tool === Pen.CALLIGRAPHY
-                ? 6
-                : line.tool === Pen.PAINTBRUSH_2
-                  ? 15
-                  : line.tool === PaperProPen.BALLPOINT_2
-                    ? 2
-                    : 3
-    const margin = Math.fround(Math.fround(line.thicknessScale) * nominal + 2) / 2
-    if (line.tool !== Pen.MARKER_2) {
-        right = left + Math.fround(right - left) + margin
-        bottom = top + Math.fround(bottom - top) + margin
-        left -= margin
-        top -= margin
-    }
-    const magnitude = Math.max(Math.abs(left), Math.abs(right), Math.abs(top), Math.abs(bottom), maxWidth)
-    return { points, left, right, top, bottom, magnitude, distance, valid, extent }
+    const box = paperProTileBounds(line, extent)
+    const magnitude = Math.max(Math.abs(box.left), Math.abs(box.right), Math.abs(box.top), Math.abs(box.bottom), maxWidth)
+    return { points, ...box, magnitude, distance, valid, extent }
 }
 
 // The returned view is valid until the next paint by this worker. The display
@@ -193,7 +175,6 @@ export function compiledInk(module: WebAssembly.Module) {
             const r = Math.trunc((red * multiply) / 255),
                 g = Math.trunc((green * multiply) / 255),
                 b = Math.trunc((blue * multiply) / 255)
-            const pad = line.tool === Pen.MARKER_2 ? 2 : 0
             w.paint(
                 start,
                 width,
@@ -207,10 +188,10 @@ export function compiledInk(module: WebAssembly.Module) {
                 line.startingLength,
                 r | (g << 8) | (b << 16) | 0xff000000,
                 Number(camera.rasterScale !== undefined),
-                Math.floor(left * scale + x) - pad,
-                Math.floor(top * scale + y) - pad,
-                Math.ceil(right * scale + x) + pad,
-                Math.ceil(bottom * scale + y) + pad,
+                Math.floor(left * scale) + x,
+                Math.floor(top * scale) + y,
+                Math.ceil(right * scale) + x,
+                Math.ceil(bottom * scale) + y,
                 Number(transparent),
                 alpha ? alphaStart : 0,
                 opacity,

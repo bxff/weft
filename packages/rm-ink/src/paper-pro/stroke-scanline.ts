@@ -6,6 +6,21 @@ export type Section = readonly [Vertex, Vertex];
 export type Triangle = readonly [Vertex, Vertex, Vertex];
 const f32 = Math.fround;
 
+// A one-ULP error in a scanline edge can include or exclude a whole pixel.
+export function edgeX(a: number, b: number, c: number): number {
+  const product = a * b;
+  const sum = product + c;
+  const rounded = f32(sum);
+  // The product of two floats is exact in a double. If the addition
+  // rounded onto a float32 midpoint, recover the lost bit with FastTwoSum.
+  const opposite = sum + (sum - rounded);
+  if (sum === rounded || f32(opposite) !== opposite) return rounded;
+  const error = Math.abs(product) >= Math.abs(c)
+    ? (product - sum) + c
+    : (c - sum) + product;
+  return (sum - rounded) * error > 0 ? opposite : rounded;
+}
+
 function sortClipVertices([a, b, c]: Triangle, axis: 0 | 1): Triangle {
   if (b[axis] < a[axis]) [a, b] = [b, a];
   if (a[axis] <= c[axis]) [b, c] = [c, b];
@@ -142,7 +157,7 @@ export function rasterizeTriangle(
     const right = longLeft ? short : long;
     const onEdge = (y: number, steps: number[]) => {
       const dy = f32(y + 0.5 - anchor[1]);
-      const result = [multiplyAdd(dy, steps[0]!, anchor[0])];
+      const result = [edgeX(dy, steps[0]!, anchor[0])];
       for (let i = 1; i < componentCount; i++) {
         result.push(multiplyAdd(dy, steps[i]!, anchor[i + 1]!));
       }
@@ -158,12 +173,10 @@ export function rasterizeTriangle(
         ? slope(leftAtSlope[i + 1]!, rightAtSlope[i + 1]!, span)
         : 0;
     }
-    const leftValues = onEdge(firstY, left);
-    let rightX = multiplyAdd(
-      f32(firstY + 0.5 - anchor[1]),
-      right[0]!,
-      anchor[0],
-    );
+    const leftValues = slopeY === firstY ? leftAtSlope : onEdge(firstY, left);
+    let rightX = slopeY === firstY
+      ? rightAtSlope[0]!
+      : edgeX(f32(firstY + 0.5 - anchor[1]), right[0]!, anchor[0]);
     // Visitors consume these values synchronously. Reset them at each row.
     const varyings = Array<number>(varyingCount);
     for (let y = firstY; y <= lastY; y++) {

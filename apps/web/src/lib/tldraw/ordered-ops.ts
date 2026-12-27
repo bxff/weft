@@ -1,6 +1,7 @@
 import { PaperProPen, Pen, PenColor } from '@weft/rm-format'
 import {
     PAPER_PRO_PERMUTATION,
+    paperProTileBounds,
     strokeCos,
     strokeSin,
     type NativeCamera,
@@ -166,6 +167,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
             for(int x=lo;x<px.x;x++)v+=d;
             if(brush==0u||brush==1u||brush==3u){
                 float t=v.z;
+                if(brush!=0u && v.w==0.)continue;
                 if(brush!=0u||v.w>2.){
                     float ratio=abs(v.y/v.w),u=(ratio-.5)*2.;
                     if(ratio>1.)t=0.;else if(ratio>=.5)t*=1.-u*u*(3.-2.*u);
@@ -239,22 +241,6 @@ export function orderedOps(gl: WebGL2RenderingContext) {
     let firstY = 0,
         lastY = 0,
         pad = 0
-    function sameRowBounds(v: NativeCamera, origin: number) {
-        if (origin === v.y) return true
-        // event_frame rounds the translated bounds before selecting native
-        // tiles. Even an integer shift can cross a rounding boundary. Compare
-        // the exact stored top and bottom at both origins, including cache hits.
-        const strokes = new Float64Array(w.memory.buffer, header, count * 8)
-        for (let i = 0; i < strokes.length; i += 8) {
-            const top = strokes[i + 1]! * v.scale
-            const bottom = strokes[i + 3]! * v.scale
-            if (Math.floor(top + origin) - origin !== Math.floor(top + v.y) - v.y ||
-                Math.ceil(bottom + origin) - origin !== Math.ceil(bottom + v.y) - v.y)
-                return false
-        }
-        return true
-    }
-
     function prepareRows(v: NativeCamera, bins: number, extra: number) {
         const frameHeight = v.height + extra * 2,
             total = bins * frameHeight,
@@ -361,17 +347,12 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                     b = -Infinity,
                     max = 0
                 const brush = retainedBrush(line.tool)
-                // These brushes translate before subtracting the native tile
-                // origin. Keep their exact camera-dependent rounding order.
-                if (brush === 1 || brush === 3 || brush === 5) reusable = false
-                const hl = brush === 5 || brush === 1
                 const ptr = cursor
                 for (const p of line.points) {
-                    const pad = hl ? Math.abs(p.width) / 8 : 0
-                    l = Math.min(l, p.x - pad)
-                    r = Math.max(r, p.x + pad)
-                    t = Math.min(t, p.y - pad)
-                    b = Math.max(b, p.y + pad)
+                    l = Math.min(l, p.x)
+                    r = Math.max(r, p.x)
+                    t = Math.min(t, p.y)
+                    b = Math.max(b, p.y)
                     max = Math.max(max, Math.abs(p.width))
                     const o = cursor / 8
                     f[o] = p.x
@@ -382,32 +363,9 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                     f[o + 5] = p.pressure
                     cursor += 48
                 }
-                if (!hl) {
-                    const m =
-                        Math.fround(
-                            Math.fround(line.thicknessScale) *
-                                (line.tool === Pen.CALLIGRAPHY
-                                    ? 6
-                                    : line.tool === PaperProPen.MECHANICAL_PENCIL_2
-                                      ? 4
-                                      : line.tool === PaperProPen.PENCIL_2
-                                        ? 18
-                                        : brush === 3
-                                          ? 15
-                                          : brush === 4
-                                            ? 2
-                                            : brush === 6
-                                              ? 10
-                                              : 3) +
-                                2,
-                        ) / 2
-                    r = l + Math.fround(r - l) + m
-                    b = t + Math.fround(b - t) + m
-                    l -= m
-                    t -= m
-                }
+                const box = paperProTileBounds(line, { left: l, top: t, right: r, bottom: b })
                 const pos = header + 64 * i
-                f.set([l, t, r, b, line.startingLength, max], pos / 8)
+                f.set([box.left, box.top, box.right, box.bottom, line.startingLength, max], pos / 8)
                 u.set([ptr, line.points.length, brush + (endsOnly ? 16 : 0), id], pos / 4 + 12)
             })
             return count > 0
@@ -477,11 +435,10 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                 previous.x === v.x && previous.width === v.width && previous.height === v.height &&
                 Math.abs(previous.y - v.y) <= pad
             const covered = vertical && v.y <= firstY && v.y - v.height >= lastY
-            const sameBounds = vertical && sameRowBounds(v, covered ? firstY : v.y + pad)
-            if (!covered || !sameBounds) {
+            if (!covered) {
                 // An interrupted capture may already have reused the command memory.
                 previous = undefined
-                if (!prepareRows(v, bins, sameBounds ? pad : 0)) {
+                if (!prepareRows(v, bins, vertical ? pad : 0)) {
                     // Don't keep retrying a speculative range that does not fit.
                     reusable = false
                     prepareRows(v, bins, 0)

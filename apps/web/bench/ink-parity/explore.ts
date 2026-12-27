@@ -1,0 +1,200 @@
+import { parseArgs } from "node:util";
+import { join } from "node:path";
+import { Pen } from "@weft/rm-format";
+import { instrument, record } from "./feedback";
+import { explorer, shrink, type Scene } from "./scenes";
+
+const { values } = parseArgs({
+  args: Bun.argv.slice(2),
+  options: {
+    gpu: { type: "boolean" },
+    fresh: { type: "boolean" },
+    seed: { type: "string", default: "1" },
+    runs: { type: "string", default: "1000" },
+    replay: { type: "string" },
+    out: { type: "string" },
+  },
+});
+const seed = Number(values.seed),
+  runs = Number(values.runs);
+if (
+  !values.seed ||
+  !Number.isSafeInteger(seed) ||
+  seed < 0 ||
+  seed >= 2 ** 32 ||
+  !Number.isSafeInteger(runs) ||
+  runs < 1
+)
+  throw Error("Expected an unsigned 32-bit seed and positive run count");
+
+const uint = (n: number, max: number) => Number.isInteger(n) && n >= 0 && n <= max;
+async function readCase(path: string) {
+  const scene: Scene & { gpu?: boolean; fresh?: boolean; seed?: number; iteration?: number } = await Bun.file(path).json();
+  const { camera: v, strokes } = scene;
+  if (
+    (scene.gpu !== undefined && typeof scene.gpu !== "boolean") ||
+    (scene.fresh !== undefined && typeof scene.fresh !== "boolean") ||
+    !v ||
+    ![v.x, v.y, v.width, v.height].every(Number.isSafeInteger) ||
+    v.width < 1 ||
+    v.height < 2 ||
+    v.width * v.height > 16777216 ||
+    !(v.scale > 0 && Number.isFinite(v.scale)) ||
+    !Array.isArray(strokes) ||
+    !strokes.length ||
+    strokes.some(
+      ({ line, argb }) =>
+        !line ||
+        line.kind !== "line" ||
+        !Number.isFinite(line.thicknessScale) ||
+        (argb !== undefined && !uint(argb, 0xffffffff)) ||
+        (line.grainOrigin !== undefined &&
+          ![line.grainOrigin.dx, line.grainOrigin.dy].every(Number.isFinite)) ||
+        !Number.isInteger(line.tool) ||
+        !Number.isInteger(line.color) ||
+        !Number.isFinite(line.startingLength) ||
+        !Array.isArray(line.points) ||
+        line.points.length < 2 ||
+        line.points.some(
+          (p) =>
+            !Number.isFinite(p.x) ||
+            !Number.isFinite(p.y) ||
+            !uint(p.width, 65535) ||
+            !uint(p.speed, 65535) ||
+            !uint(p.pressure, 255) ||
+            !uint(p.direction, 255),
+        ),
+    )
+  )
+    throw Error("Expected a camera and non-empty ink strokes");
+  return scene;
+}
+const replay = values.replay === undefined ? undefined : await readCase(values.replay);
+// Install before loading either implementation. Replay skips the transform.
+if (!replay) instrument();
+const { rasterizePaperProInk, supportsPaperProInk } = await import("@weft/rm-ink/paper-pro");
+if (replay?.strokes.some(({ line, argb }) => !supportsPaperProInk(line.tool, line.color, argb)))
+  throw Error("Unsupported replay stroke");
+const { compiledInk } = await import("@weft/rm-ink/paper-pro/compiled");
+const paint = compiledInk(
+  new WebAssembly.Module(
+    await Bun.file(join(import.meta.dir, "../../../../packages/rm-ink/native/ink.wasm")).arrayBuffer(),
+  ),
+);
+
+function check({ strokes, camera }: Scene) {
+  const { width, height } = camera;
+  const expected = rasterizePaperProInk(strokes, camera);
+  const middle = height >> 1;
+  if (expected.length !== width * height * 4) throw Error("Missing reference pixels");
+  function compare(mode: string, ref: Uint8ClampedArray, out: Uint8ClampedArray, top = 0) {
+    const offset = top * width * 4;
+    for (let i = 0; i < out.length; i++) {
+      if (out[i] !== ref[offset + i]) {
+        const pixel = (offset + i) >> 2;
+        return {
+          mode,
+          x: pixel % width,
+          y: Math.floor(pixel / width),
+          channel: i % 4,
+          actual: out[i],
+          expected: ref[offset + i],
+        };
+      }
+    }
+  }
+  for (const [mode, top, end] of [
+    ["worker", 0, height],
+    ["band", 0, middle],
+    ["band", middle, height],
+    ["sheet", 0, height],
+  ] as const) {
+    const out = paint(
+      strokes,
+      { ...camera, height: end - top, y: camera.y - top },
+      mode === "sheet" ? {} : undefined,
+    );
+    if (!out || out.length !== width * (end - top) * 4) throw Error("Missing worker pixels");
+    if (mode === "sheet") {
+      const pixels = new Uint32Array(expected.buffer, expected.byteOffset, width * height);
+      for (let i = 0; i < pixels.length; i++) if (pixels[i] === 0xffffffff) pixels[i] = 0;
+    }
+    const issue = compare(mode, expected, out, top);
+    if (issue) return issue;
+  }
+
+  // Inside ONE highlighter stroke the mask takes the maximum coverage.
+  // Tracing the same closed path twice must leave the mask unchanged.
+  for (const stroke of strokes) {
+    const { points, tool } = stroke.line;
+    if (tool !== Pen.HIGHLIGHTER_2 || points.length < 3) continue;
+    const a = points[0]!,
+      b = points.at(-1)!;
+    if (Math.hypot(a.x - b.x, a.y - b.y) * camera.scale < 1 / 64) continue;
+    const lap = (path: typeof points) =>
+      rasterizePaperProInk([{ ...stroke, line: { ...stroke.line, points: path } }], camera);
+    const issue = compare("lap", lap([...points, a]), lap([...points, ...points, a]));
+    if (issue) return issue;
+  }
+}
+
+const gpu = values.gpu || replay?.gpu ? await (await import("./browser")).openInkBrowser() : undefined;
+let gpuScenes = 0;
+async function inspect(scene: Scene) {
+  const issue = check(scene);
+  if (issue || !gpu || scene.strokes.some((s) => s.line.grainOrigin)) return issue;
+  gpuScenes++;
+  const result = await gpu.page.evaluate((s) => window.exploreInkProbe(s), scene);
+  if (result) return { mode: "WebGL", ...result };
+}
+
+async function run() {
+  const draw = explorer(seed),
+    corpus: Scene[] = [];
+  let covered = 0;
+  for (let i = 0; i < (replay ? 1 : runs); i++) {
+    const scene = replay ?? draw(corpus);
+    const failure = await inspect(scene);
+    if (failure) {
+      const same = (issue: typeof failure | undefined) =>
+        issue?.mode === failure.mode &&
+        (!("step" in failure) || ("step" in issue && issue.step === failure.step));
+      const small = replay ?? (await shrink(scene, async (candidate) => same(await inspect(candidate))));
+      const result = await inspect(small);
+      if (!same(result)) throw Error("Mismatch did not reproduce: " + JSON.stringify(failure));
+      const origin = replay
+        ? { seed: replay.seed, iteration: replay.iteration, fresh: replay.fresh }
+        : { seed, iteration: i + 1, fresh: values.fresh };
+      const data = JSON.stringify({ ...small, ...origin, gpu: failure.mode === "WebGL" });
+      console.error(
+        JSON.stringify({
+          ...origin,
+          replay: values.replay,
+          camera: small.camera,
+          ...result,
+          original: replay ? undefined : { camera: scene.camera, ...failure },
+        }),
+      );
+      if (values.out) {
+        await Bun.write(values.out, data + "\n");
+        console.error("Saved " + values.out);
+      } else console.error(data);
+      process.exitCode = 1;
+      return;
+    }
+    if (!replay) {
+      const result = record();
+      if (result.novel && !values.fresh) corpus.push(scene);
+      covered = result.covered;
+    }
+  }
+  if (gpu && !gpuScenes) throw Error("No WebGL-eligible scenes");
+  console.log(
+    replay ? "Replay matched" : JSON.stringify({ seed, runs, fresh: values.fresh, covered, parents: corpus.length, gpuScenes }),
+  );
+}
+try {
+  await run();
+} finally {
+  await gpu?.browser.close();
+}

@@ -24,25 +24,6 @@ function speedThreshold(rawSpeed: number): number {
   );
 }
 
-// Marker geometry only reaches a recorded point's radius. Skip tiles that
-// cannot contain any vertex; keep Paintbrush's separate native culling rule.
-function markerBounds(line: Line, camera: PencilCamera) {
-  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-  for (const point of line.points) {
-    const r = Math.abs(point.width) / 8;
-    left = Math.min(left, point.x - r);
-    top = Math.min(top, point.y - r);
-    right = Math.max(right, point.x + r);
-    bottom = Math.max(bottom, point.y + r);
-  }
-  return {
-    left: Math.floor(left * camera.scale + camera.x) - 2,
-    top: Math.floor(top * camera.scale + camera.y) - 2,
-    right: Math.ceil(right * camera.scale + camera.x) + 2,
-    bottom: Math.ceil(bottom * camera.scale + camera.y) + 2,
-  };
-}
-
 /** Paintbrush v2 uses the same grain and mesh as Marker v2, with different point inputs. */
 function paintbrushPoint(
   point: Point,
@@ -83,9 +64,7 @@ export function grainStrokeSpans(
   const lengthFrequency = f32(f32(0.02) / scale);
   const distanceFrequency = f32(1.5 / scale);
   const paintbrush = line.tool === Pen.PAINTBRUSH_2;
-  const bounds = paintbrush
-    ? nominalStrokeBounds(line, camera, 15)
-    : markerBounds(line, camera);
+  const bounds = nominalStrokeBounds(line, camera);
   const firstX =
     originX + Math.floor((Math.max(0, bounds.left) - originX) / width) * width;
   const firstY =
@@ -101,8 +80,8 @@ export function grainStrokeSpans(
       tileX += width
     ) {
       const points = line.points.map((point) => ({
-        x: f32(point.x * camera.scale + camera.x - tileX),
-        y: f32(point.y * camera.scale + camera.y - tileY),
+        x: f32(point.x * camera.scale + (camera.x - tileX)),
+        y: f32(point.y * camera.scale + (camera.y - tileY)),
         ...(paintbrush
           ? paintbrushPoint(point, scale)
           : {
@@ -126,6 +105,8 @@ export function grainStrokeSpans(
           number,
           number,
         ];
+        // A collapsed span on the first tile column can still reach the scanner.
+        if (halfWidth === 0) return;
         const ratio = Math.abs(f32(v / halfWidth));
         const coverage =
           ratio < 0.5

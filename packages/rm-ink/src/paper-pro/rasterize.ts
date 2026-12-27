@@ -96,10 +96,9 @@ function* layers(
         color: premultiplied,
       };
     } else if (brush === "fineliner") {
-      const nominalWidth = line.tool === Pen.CALLIGRAPHY ? 6 : 3;
       yield {
         kind: "source-over",
-        spans: finelinerStrokeSpans(line, camera, nominalWidth),
+        spans: finelinerStrokeSpans(line, camera),
         color: premultiplied,
       };
     } else if (brush === "mechanical-pencil") {

@@ -21,7 +21,6 @@ export function mechanicalPencilStrokeSpans(
   return solidStrokeSpans(
     line,
     camera,
-    2,
     (point) => {
       const pressure = f32(point.pressure / 255);
       const force =

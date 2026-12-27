@@ -1,31 +1,55 @@
-import type { Line } from "@weft/rm-format";
+import { PaperProPen, Pen, type Line } from "@weft/rm-format";
 import { multiplyAdd } from "./pencil-fill";
 
-/** Bounds used by the scene to decide which tiles receive the stroke mesh. */
+// The tablet selects tiles using the pen setting before it reads the
+// recorded sample widths. A wide nib alone cannot enter the next tile.
+const widths: Partial<Record<Pen, number>> = {
+  [PaperProPen.PENCIL_2]: 18,
+  [PaperProPen.MECHANICAL_PENCIL_2]: 4,
+  [PaperProPen.BALLPOINT_2]: 2,
+  [Pen.MARKER_2]: 20,
+  [Pen.HIGHLIGHTER_2]: 30,
+  [Pen.PAINTBRUSH_2]: 15,
+  [Pen.CALLIGRAPHY]: 6,
+  [Pen.SHADER]: 10,
+};
+
+function pointBounds(line: Line) {
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  for (const { x, y } of line.points) {
+    left = Math.min(left, x);
+    top = Math.min(top, y);
+    right = Math.max(right, x);
+    bottom = Math.max(bottom, y);
+  }
+  return { left, top, right, bottom };
+}
+
+/** Page-space bounds for tile selection. Packers can supply the centreline extent. */
+export function paperProTileBounds(line: Line, extent = pointBounds(line)) {
+  const { left, top, right, bottom } = extent;
+  const margin = multiplyAdd(Math.fround(line.thicknessScale), widths[line.tool] ?? 3, 2) * 0.5;
+  return {
+    left: left - margin,
+    top: top - margin,
+    right: left + Math.fround(right - left) + margin,
+    bottom: top + Math.fround(bottom - top) + margin,
+  };
+}
+
 export function nominalStrokeBounds(
   line: Line,
   camera: { scale: number; x: number; y: number },
-  toolWidth: number,
 ) {
-  const margin =
-    multiplyAdd(Math.fround(line.thicknessScale), toolWidth, 2) * 0.5;
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const point of line.points) {
-    minX = Math.min(minX, point.x);
-    minY = Math.min(minY, point.y);
-    maxX = Math.max(maxX, point.x);
-    maxY = Math.max(maxY, point.y);
-  }
-  const left = Math.floor((minX - margin) * camera.scale + camera.x);
-  const top = Math.floor((minY - margin) * camera.scale + camera.y);
-  const right = Math.ceil(
-    (minX + Math.fround(maxX - minX) + margin) * camera.scale + camera.x,
-  );
-  const bottom = Math.ceil(
-    (minY + Math.fround(maxY - minY) + margin) * camera.scale + camera.y,
-  );
-  return { left, top, right, bottom };
+  const box = paperProTileBounds(line);
+  // A worker strip changes the integer origin. Adding it before rounding
+  // can hide a fraction at a tile edge and drop an entire span of ink.
+  const x = Math.round(camera.x), y = Math.round(camera.y);
+  const dx = camera.x - x, dy = camera.y - y;
+  return {
+    left: Math.floor(box.left * camera.scale + dx) + x,
+    top: Math.floor(box.top * camera.scale + dy) + y,
+    right: Math.ceil(box.right * camera.scale + dx) + x,
+    bottom: Math.ceil(box.bottom * camera.scale + dy) + y,
+  };
 }

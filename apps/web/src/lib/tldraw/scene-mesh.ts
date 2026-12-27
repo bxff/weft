@@ -1,6 +1,6 @@
-import { strokeCos, strokeSin } from '@weft/rm-ink/paper-pro'
+import { paperProTileBounds, strokeCos, strokeSin } from '@weft/rm-ink/paper-pro'
 import { orderedOps, gpuGrain, exactDivision } from './ordered-ops'
-import { PaperProPen, Pen } from '@weft/rm-format'
+import { Pen } from '@weft/rm-format'
 import { type NativeStroke, type NativeCamera } from '@weft/rm-ink/paper-pro'
 
 const vert = `#version 300 es
@@ -133,11 +133,13 @@ void main(){
     float lx=longLeft?longX:shortX,rx=longLeft?shortX:longX;
     vec4 lv=longLeft?longV:shortV,rv=longLeft?shortV:longV;
     float dy=float(upper?last:first)+.5-anchor.y;
-    vec2 bounds=anchor.xx+vec2(lx,rx)*dy;
+    // The fast pass can discard before the coverage retry. Both passes
+    // need the same edge rounding at pixel centres.
+    vec2 bounds=m2(vec2(lx,rx),dy,anchor.xx);
     vec4 left=initial+lv*dy,right=initial+rv*dy;
     vec4 across=bounds.y==bounds.x?vec4(0):(right-left)/(bounds.y-bounds.x);
     dy=float(first)+.5-anchor.y;
-    bounds=anchor.xx+vec2(lx,rx)*dy;left=initial+lv*dy;
+    bounds=m2(vec2(lx,rx),dy,anchor.xx);left=initial+lv*dy;
     for(int y=first;y<int(xy.y);y++){bounds+=vec2(lx,rx);left+=lv;}
     int x0=max(0,int(bounds.x+.5));
     if(xy.x<float(x0)||xy.x>floor(bounds.y-.5))discard;
@@ -163,6 +165,7 @@ void main(){
     }
     float t=vary.z;
     if(brush==0||brush==1){
+        if(brush==1 && vary.w==0.)discard;
         float d=abs(vary.y)/vary.w;
         if(brush==1||vary.w>2.){
             float s=(d-.5)*2.;
@@ -270,7 +273,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
     gl.uniform1i(gl.getUniformLocation(program, 'palette'), 4)
     const directGrain = gl.getUniformLocation(program, 'directGrain')
     const tile = gl.getUniformLocation(program, 'tile')
-    type Bounds = { l: number; r: number; t: number; b: number; pad: number }
+    type Bounds = ReturnType<typeof paperProTileBounds>
     type Projection = { texture: WebGLTexture; key: string; used: number }
     type Chunk = {
         firstId: number
@@ -520,31 +523,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                 gl.activeTexture(gl.TEXTURE2)
                 const coords = new Float32Array(projectionRows * 1024)
                 const projection = newProjection(coords.length / 1024)
-                const bounds = lines.map(({ line }) => {
-                    let l = Infinity,
-                        r = -Infinity,
-                        t = Infinity,
-                        b = -Infinity
-                    const marker = line.tool === Pen.MARKER_2
-                    for (const p of line.points) {
-                        const w = marker ? p.width / 8 : 0
-                        l = Math.min(l, p.x - w)
-                        r = Math.max(r, p.x + w)
-                        t = Math.min(t, p.y - w)
-                        b = Math.max(b, p.y + w)
-                    }
-                    if (!marker) {
-                        const m =
-                            (Math.fround(line.thicknessScale) * (line.tool === PaperProPen.PENCIL_2 ? 18 : 4) +
-                                2) /
-                            2
-                        r = l + Math.fround(r - l) + m
-                        b = t + Math.fround(b - t) + m
-                        l -= m
-                        t -= m
-                    }
-                    return { l, r, t, b, pad: marker ? 2 : 0 }
-                })
+                const bounds = lines.map(({ line }) => paperProTileBounds(line))
                 chunks.push({
                     firstId,
                     ids: lines.map((s) => ids.get(s)!),
@@ -633,20 +612,13 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                             for (let si = 0; si < c.lines.length; si++) {
                                 const { line } = c.lines[si]!,
                                     e = c.bounds[si]!
-                                const startX =
-                                    Math.floor(
-                                        (Math.max(0, Math.floor(e.l * v.scale + v.x) - e.pad) - v.x) / 810,
-                                    ) * 810
-                                const startY =
-                                    Math.floor(
-                                        (Math.max(0, Math.floor(e.t * v.scale + v.y) - e.pad) - v.y) / 1080,
-                                    ) * 1080
+                                // A projection is cached by tile and scale, independent of the viewport.
                                 const include =
                                     plan.mesh[c.ids[si]!] === 1 &&
-                                    tx >= startX &&
-                                    ty >= startY &&
-                                    tx + v.x < Math.ceil(e.r * v.scale + v.x) + e.pad &&
-                                    ty + v.y < Math.ceil(e.b * v.scale + v.y) + e.pad
+                                    tx + 810 > e.left * v.scale &&
+                                    ty + 1080 > e.top * v.scale &&
+                                    tx < e.right * v.scale &&
+                                    ty < e.bottom * v.scale
 
                                 if (!include) {
                                     for (let end = i + line.points.length * 12; i < end; i += 12)
