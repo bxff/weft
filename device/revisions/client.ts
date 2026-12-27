@@ -3447,7 +3447,22 @@ export class Notebook {
         const shapes=page+'/overlay'
         const raw=base.serialize()
         if(before && !sameBytes(before,raw)) throw Error('Unsupported native page')
-        const originalPage=inkOnly && !photo ? raw : extendedPage(base, raw)
+        // A tldraw paste can have several placements of one file, along with
+        // other canvas edits. Keep their bytes in the same local revision.
+        const photos = new Map<string, { filename: string; bytes: Uint8Array }>()
+        if (typeof edit !== 'string') for (const op of edit) {
+            if (op.type !== 'insert-image') continue
+            // The single-photo API supplies its file separately. Only an
+            // editor journal can supply files with a batch of placements.
+            const bytes = photo ?? (author && op.file)
+            const prior = photos.get(op.assetUuid)
+            if (!bytes || (photo && (edit.length !== 1 || op.file)) || !validPlacement(op) ||
+                (prior ? prior.filename !== op.filename || prior.bytes !== bytes : !valid_image(op.filename, bytes))) {
+                throw Error('Invalid image placement')
+            }
+            photos.set(op.assetUuid, { filename: op.filename, bytes })
+        }
+        const originalPage=inkOnly && !photos.size ? raw : extendedPage(base, raw)
         // The first attempt owns this freshly parsed page. IndexedDB can retry
         // the allocation after another tab writes, so never reuse a mutated draft.
         let draft: { doc: RmDocument; overlay: OverlayDocument } | undefined = {
@@ -3457,7 +3472,6 @@ export class Notebook {
             authorUuid: string
             clockFloor: number
             changed: boolean
-            asset: string | undefined
             next: Uint8Array | undefined
             clock: number
             bytes: Uint8Array
@@ -3474,7 +3488,7 @@ export class Notebook {
                 const doc = draft?.doc ?? parseTextPage(originalPage, inkOnly)
                 let overlay = draft?.overlay ?? parseOverlay(prior)
                 draft = undefined
-                let next: Uint8Array | undefined, asset: string | undefined
+                let next: Uint8Array | undefined
                 let bindings: ApplyResult = {}
                 if (typeof edit === 'string') {
                     doc.reserveThrough(clockFloor)
@@ -3482,12 +3496,10 @@ export class Notebook {
                 } else {
                     for (const op of edit) {
                         if (op.type === 'insert-image') {
-                            if (edit.length !== 1 || !photo || !validPlacement(op) || !valid_image(op.filename, photo) ||
-                                (op.layer && !hasLayer(doc, op.layer)) ||
+                            if ((op.layer && !hasLayer(doc, op.layer)) ||
                                 doc.blocks.some(b => b.type === 'sceneImageInfo' && b.images.some(i => i.uuid === op.assetUuid))) {
                                 throw Error('Invalid image placement')
                             }
-                            asset = page + '/' + op.filename
                         }
                         if (op.type === 'edit-root-text') for (const run of op.inserts ?? []) {
                             if (run.text !== undefined) checkText(run.text)
@@ -3508,12 +3520,12 @@ export class Notebook {
                     if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
                     const changed=!sameBytes(originalPage,after)
                     if(!next&&!changed) throw noop
-                    return { authorUuid, clockFloor, changed, asset, next, clock: doc.maxClock(),
+                    return { authorUuid, clockFloor, changed, next, clock: doc.maxClock(),
                         bytes: after, doc: saved, overlay, encoded: next ?? prior, bindings }
                 }
             }
             let prepared: PreparedPage | undefined
-            if (author && inkOnly && edit.length && !photo && stream.store instanceof IdbStorage &&
+            if (author && inkOnly && edit.length && !photos.size && stream.store instanceof IdbStorage &&
                 originalPage.byteLength >= 512 * 1024 && typeof MessageChannel !== 'undefined') {
                 // Applying and re-reading a dense page can each cost a frame.
                 // Separate those steps before starting the write transaction.
@@ -3537,7 +3549,7 @@ export class Notebook {
                 const batch=new EditSet()
                 if(result.changed) batch.put(key,before,result.bytes)
                 if(result.next) batch.put(shapes,prior,result.next)
-                if(result.asset) batch.put(result.asset,undefined,photo)
+                for (const { filename, bytes } of photos.values()) batch.put(page + '/' + filename, undefined, bytes)
                 checked = result
                 return {batch,native:{[page]:result.clock},modified:Date.now()}
             }

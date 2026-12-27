@@ -7,6 +7,12 @@ Draw, type or edit layers in an open notebook. To add an image, paste or drop a 
 
 Try drawing a rectangle in the browser and opening it on your tablet. The tablet sees pen strokes. Weft keeps a [link between the rectangle and those strokes](/docs/sync#how-a-page-fits-together) so you can select and resize it in the browser.
 
+## Paste from tldraw
+
+Select objects in tldraw or tldraw Office and choose **Copy**. Click the Weft canvas and press **⌘V** on Mac or **Ctrl+V** on Windows or Linux. You can edit labels, move grouped objects together and drag boxes with their arrows still attached. **Copy as PNG** gives you a single picture.
+
+Weft can paste embedded PNG and JPEG images up to 20 MiB each. Use uncropped images at full opacity without links. If a selection includes an unsupported object or an image that needs a download, copy the other objects separately. Weft leaves the page unchanged.
+
 ## Find a page
 
 Choose the page number or name to jump to a page. Its menu lets you **Rename page** in Weft or **Create new page** after it.

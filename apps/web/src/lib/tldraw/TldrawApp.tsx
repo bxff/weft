@@ -192,7 +192,7 @@ const guestOverrides: TLUiOverrides = {
 // video/embeds won't sync. Gate the picker/paste/drop at the editor level.
 const ACCEPTED_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg']
 const NO_VIDEO: string[] = []
-import { canPaste, PAPER_PRO_SCREEN_WIDTH, StudioController, type DeviceTextConflict, type NotebookPage, type PageGeometry } from './controller'
+import { canCut, PAPER_PRO_SCREEN_WIDTH, StudioController, type DeviceTextConflict, type NotebookPage, type PageGeometry } from './controller'
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { pageWidthCamera, restorePageCamera } from './page-camera'
@@ -208,7 +208,20 @@ const editorOptions: Partial<TldrawOptions> = {
     actionShortcutsLocation: 'toolbar',
     maxPages: 1,
     onBeforeCopyToClipboard: ({ operation, content }) =>
-        operation === 'cut' && !canPaste(content) ? false : content,
+        operation === 'cut' && !canCut(content) ? false : content,
+    onBeforePasteFromClipboard: ({ editor, content }) => {
+        // The SDK prioritizes file flavors. A bitmap can also be a preview
+        // of the editable selection it already decoded from the same paste.
+        const drawing = content.sources?.find(source => source.type === 'tldraw')
+        if (drawing && content.type === 'files') return { type: 'tldraw', content: drawing.data, point: content.point }
+        // The SDK only supplies a reason string for a broken data-tldraw
+        // envelope. Leave generic HTML and file read errors alone.
+        if (content.sources?.some(source => source.type === 'error' &&
+            /^(found tldraw |failed to decompress version \d+ clipboard data)/.test(source.reason))) {
+            controllers.get(editor)?.unsupportedPaste()
+            return false
+        }
+    },
 }
 
 function sameRect(a: PageGeometry, b: PageGeometry): boolean {

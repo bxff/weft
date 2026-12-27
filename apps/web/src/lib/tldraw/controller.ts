@@ -19,6 +19,8 @@ import {
     isPageId,
     type IndexKey,
     type TLContent,
+    type TLTldrawExternalContent,
+    type TLAsset,
     type TLInstance,
     type TLAssetId,
     type TLImageShape,
@@ -88,6 +90,7 @@ import {
 } from './device-text-richtext'
 import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
 import { ImageLoads, imageDataUrl } from './image-load'
+import { clipboardDrawing, prepareClipboardImages, type ClipboardImage } from './clipboard'
 import {
     nativeTextFontSpecs,
     canvasMeasure,
@@ -164,14 +167,19 @@ function penStyle({ rmTool, rmPenColor, rmThicknessScale, rmBrush }: TLShape['me
     }
 }
 
-// Cut must never delete a selection that this editor cannot paste.
-export function canPaste({ assets, shapes }: TLContent) {
-    return !assets.length && shapes.every(shape => {
-        if (shape.meta.detached) return false
-        if (!shape.meta.rmBrush) return shape.type === 'group' || SYNCABLE.has(shape.type)
-        return shape.type === 'draw' && penStyle(shape.meta) && typeof shape.meta.rmPointData === 'string' &&
-            readRmPointData(shape.meta.rmPointData)
-    })
+function canPasteShape(shape: TLShape) {
+    if (shape.meta.detached || shape.meta.weftReadOnlyNative) return false
+    // A copied stroke has no local pointer-up to finish its gesture.
+    if ((shape.type === 'draw' || shape.type === 'highlight') && !shape.props.isComplete) return false
+    if (!shape.meta.rmBrush) return SYNCABLE.has(shape.type)
+    return shape.type === 'draw' && penStyle(shape.meta) && typeof shape.meta.rmPointData === 'string' &&
+        readRmPointData(shape.meta.rmPointData)
+}
+
+// Keep cut synchronous and conservative. Image admission requires decoding
+// the clipboard bytes and must never risk deleting the original selection.
+export function canCut({ assets, shapes }: TLContent) {
+    return !assets.length && shapes.every(canPasteShape)
 }
 
 function overlayShapeType({ kind, props }: OverlayShape): TLShape['type'] {
@@ -344,7 +352,7 @@ export class StudioController {
             this.remote(() => this.canvasHistory.receive(editor, before, received))
             this.refreshPage()
         }, notebook.committed)
-        // Default link paste fetches a preview. Only accept plain text and asset-free canvas shapes.
+        // Default link paste fetches a preview. Keep clipboard assets local.
         for (const kind of ['url', 'embed', 'svg-text', 'file-replace', 'excalidraw'] as const) {
             editor.registerExternalContentHandler(kind, null)
         }
@@ -368,14 +376,7 @@ export class StudioController {
             }
             return !this.disposed && notebook.current()
         }
-        editor.registerExternalContentHandler('tldraw', async input => {
-            if (!canPaste(input.content)) return
-            if (notebook.sharedEditor) {
-                const { safeGuestContent } = await import('../branches/shape-guard')
-                if (this.disposed || !input.content.shapes.every(shape => safeGuestContent(shape.props))) return
-            }
-            await defaultHandleExternalTldrawContent(editor, input)
-        })
+        editor.registerExternalContentHandler('tldraw', input => this.trackCommand(this.pasteDrawing(input)))
         // Pasted HTML can carry link marks or remote resources.
         if (notebook.sharedEditor) editor.registerExternalContentHandler('text', ({ text, point }) =>
             defaultHandleExternalTextContent(editor, { text, ...point && { point } }))
@@ -2023,6 +2024,13 @@ export class StudioController {
             await Promise.all([...missing].map(key => this.ensureFont(key)))
             if (this.disposed) return
         }
+        // Keep the group's overlay and a new image in the same write, even
+        // if a drag starts before the paste debounce has elapsed.
+        if (this.editor.inputs.getIsPointing() && [...this.pending].some(([id, edit]) =>
+            edit.kind === 'image' && typeof this.clipboardImage(this.editor.getShape(id)) === 'object')) {
+            this.schedule()
+            return
+        }
         const ops: LocalOp[] = []
 
         // Detach the batch before any journal await. New gestures always
@@ -2817,6 +2825,86 @@ export class StudioController {
         this.setHiddenShapes(masked)
     }
 
+    // A sibling placement may have been deleted before the first flush.
+    // Once the file commits, keep just a local source ID so Undo can copy
+    // that placement without trying to insert the same file again.
+    private readonly clipboardImages = new WeakMap<TLAsset, (ClipboardImage & { layer: LayerRef | null }) | TLShapeId>()
+
+    private clipboardImage(shape: TLShape | undefined) {
+        if (shape?.type !== 'image' || !shape.props.assetId) return
+        const asset = this.editor.getAsset(shape.props.assetId)
+        return asset && this.clipboardImages.get(asset)
+    }
+
+    unsupportedPaste() {
+        const { notebook } = this.opts
+        if (this.disposed || !notebook.current() || this.editor.getIsReadonly()) return
+        notebook.status({ error: 'Couldn’t paste this tldraw selection. Copy supported shapes and uncropped, embedded PNG or JPEG images up to 20 MiB.' })
+    }
+
+    private async pasteDrawing(input: TLTldrawExternalContent): Promise<void> {
+        const { notebook } = this.opts
+        const editor = this.editor
+        const current = () => !this.disposed && notebook.current() && !editor.getIsReadonly()
+        if (!current()) return
+        const layer = this.activeLayer
+        let images: ClipboardImage[] = []
+        try {
+            let content = clipboardDrawing(editor.store, input.content)
+            if (!content.shapes.every(shape => shape.type === 'image' || canPasteShape(shape))) {
+                throw Error('Unsupported shape')
+            }
+            if (notebook.sharedEditor) {
+                const { safeGuestContent } = await import('../branches/shape-guard')
+                if (!content.shapes.every(shape => safeGuestContent(shape.props))) return
+            }
+            if (content.assets.length || content.shapes.some(s => s.type === 'image')) {
+                if (content.assets.length > editor.options.maxFilesAtOnce) throw Error('Too many images')
+                const prepared = await prepareClipboardImages(content, EMPTY_PHOTO_SRC)
+                if (!current()) return
+                if (this.activeLayer !== layer || layer && !hasLayer(this.session.document, layer)) {
+                    notebook.status({ error: 'The destination layer changed. Select a layer and paste again.' })
+                    return
+                }
+                if (editor.getCurrentPageShapeIds().size + content.shapes.length > editor.options.maxShapesPerPage) {
+                    notebook.status({ error: 'This page has too many shapes. Try pasting on a new page.' })
+                    return
+                }
+                images = prepared.images
+                editor.createAssets(images.map(image => image.asset))
+                for (const image of images) {
+                    this.clipboardImages.set(editor.getAsset(image.asset.id)!, { ...image, layer })
+                }
+                content = prepared.content
+            }
+            if (!current()) return
+            const selected = new Set(editor.getSelectedShapeIds())
+            await defaultHandleExternalTldrawContent(editor, { ...input, content })
+            if (current() && !input.point) this.keepPasteOnPaper(selected)
+        } catch {
+            if (!current()) return
+            if (images.length) editor.deleteAssets(images.map(image => image.asset.id))
+            this.unsupportedPaste()
+        }
+    }
+
+    // tldraw preserves the source coordinates if any part overlaps the
+    // viewport. Weft's viewport also includes space outside the paper.
+    private keepPasteOnPaper(previous: ReadonlySet<TLShapeId>) {
+        const editor = this.editor
+        const roots = editor.getSelectedShapes()
+        if (roots.some(s => previous.has(s.id) || !isPageId(s.parentId))) return
+        const box = editor.getSelectionPageBounds()
+        if (!box) return
+        const page = this.getPageGeometry()
+        const center = editor.getViewportPageBounds().center
+        const room = Math.max(0, (page.w - box.w) / 2)
+        const x = box.minX < page.x || box.maxX > page.x + page.w
+            ? Math.max(-room, Math.min(room, center.x)) - box.center.x : 0
+        const y = box.minY < page.y ? Math.max(page.y + box.h / 2, center.y) - box.center.y : 0
+        if (x || y) editor.nudgeShapes(roots, { x, y })
+    }
+
     /** The image bytes and placement commit in one notebook revision. */
     private registerImageDrop(): void {
         type FilesContent = {
@@ -2899,11 +2987,15 @@ export class StudioController {
         const restore = this.erased.get(shapeId)?.placement
         const copy = shape.meta.weftCopyOf
         const origin = !live && !restore && typeof copy === 'string' && isShapeId(copy) ? copy : undefined
-        const erased = restore ?? (origin && this.erased.get(origin)?.placement)
-        const entry = live ?? (origin && entries.find(([, id]) => id === origin))
+        let erased = restore ?? (origin && this.erased.get(origin)?.placement)
+        let entry = live ?? (origin && entries.find(([, id]) => id === origin))
+        const pasted = !entry && !erased ? this.clipboardImage(shape) : undefined
+        if (typeof pasted === 'string') {
+            entry = entries.find(([, id]) => id === pasted)
+            erased = this.erased.get(pasted)?.placement
+        }
         const item = erased?.item ?? (entry && itemFromKey(entry[0]))
         const source = erased?.source ?? (entry && this.inkImageSources.get(entry[0]))
-        if (!item || source?.kind !== 'image') return null
         const props = shape.props
         const t = this.editor.getShapePageTransform(shape)
         const off = (live && this.inkShapeOff.get(live[0])) ?? shapeAnchor(shape)
@@ -2917,6 +3009,14 @@ export class StudioController {
             { x: shape.x, y: shape.y, rotation: shape.rotation,
                 m: [t.a, t.b, t.c, t.d, t.e - off.dx * RM_SCALE, t.f - off.dy * RM_SCALE] },
         )
+        if (typeof pasted === 'object') {
+            const { assetUuid, file, layer } = pasted
+            const vertices = corners.flatMap(({ x, y }, i) =>
+                [x, y, Number((i === 1 || i === 2) !== props.flipX), Number((i >= 2) !== props.flipY)])
+            return { type: 'insert-image', assetUuid, filename: pasted.asset.props.name, file, vertices,
+                ...(layer && { layer }) }
+        }
+        if (!item || source?.kind !== 'image') return null
         const vertices = imageVertices(source.vertices, corners, props, source.indices)
         if (live) return { type: 'move-image', item, vertices }
         return { type: restore ? 'restore-ink' : 'copy-ink', item, source: { ...source, vertices } }
@@ -2926,11 +3026,12 @@ export class StudioController {
      * One asset may have many placements. Never borrow a sibling's ID. */
     private rebindNative(replacements: ReadonlyMap<TLShapeId, NativeReplacement>): void {
         const copied: TLShapeId[] = []
+        let inserted: Map<string, Image> | undefined
         let needsRefresh = false
         for (const [id, op] of replacements) {
             const replacement = this.session.nativeTarget(op)
             const key = replacement && itemRefKey(replacement)
-            if ('source' in op) {
+            if ('source' in op || op.type === 'insert-image') {
                 this.erased.delete(id)
                 if (!key || this.inkShapes.has(key)) {
                     this.remote(() => this.editor.deleteShape(id))
@@ -2941,7 +3042,23 @@ export class StudioController {
                     this.inkShapeOff.set(key, shapeAnchor(shape))
                     if (shape.meta.weftCopyOf) copied.push(id)
                 }
-                if (op.source.kind === 'line') this.inkLineSources.set(key, op.source)
+                if (op.type === 'insert-image') {
+                    if (!inserted) {
+                        inserted = new Map()
+                        const doc = this.session.document
+                        const refs = new RefResolver(doc)
+                        for (const [itemId, image] of doc.tree().walk()) {
+                            if (image.kind !== 'image') continue
+                            const ref = refs.toRef(itemId)
+                            if (ref) inserted.set(itemRefKey(ref), image)
+                        }
+                    }
+                    const image = inserted.get(key)
+                    if (image) this.inkImageSources.set(key, image)
+                    // The placement may have been deleted during the write.
+                    const asset = this.editor.getAsset(AssetRecordType.createId(op.assetUuid))
+                    if (asset) this.clipboardImages.set(asset, id)
+                } else if (op.source.kind === 'line') this.inkLineSources.set(key, op.source)
                 else this.inkImageSources.set(key, op.source)
             } else {
                 const oldKey = itemRefKey(op.item)
@@ -3183,8 +3300,8 @@ export class StudioController {
         for (const [id, op] of replacements) {
             op.editorId = id
             moving.set(id, op)
-            changed ||= op.type === 'paste-ink' || op.type === 'copy-ink'
-            if (op.type === 'paste-ink' && op.layer) layer.set(id, op.layer)
+            changed ||= op.type === 'paste-ink' || op.type === 'copy-ink' || op.type === 'insert-image'
+            if ((op.type === 'paste-ink' || op.type === 'insert-image') && op.layer) layer.set(id, op.layer)
         }
         for (const item of transforms) if (item.editorId) moving.set(item.editorId as TLShapeId, item)
         for (const op of ops) {
