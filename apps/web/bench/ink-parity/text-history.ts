@@ -3,7 +3,7 @@ import {
   ANCHOR_TEXT_END, ANCHOR_TEXT_START, END_MARKER, Pen, PenColor, RmDocument, crdtId,
   crdtIdKey, createRootText, deleteText, encodeStyleExtra, insertFormatCode,
   insertText, linearizeRootText, lww, planFormatEdits, rootTextCharPositions, setParagraphStyle,
-  type TextParagraph,
+  RootTextOrderConflict, type TextParagraph,
 } from "@weft/rm-format";
 import { RM_SCALE } from "@weft/rm-ink/pure";
 import type { NativeStroke } from "@weft/rm-ink/paper-pro";
@@ -33,7 +33,7 @@ function points(x: number, y: number) {
   }));
 }
 
-function page(tool: Pen, range?: TextScene["range"]) {
+function page({ tool, range, peer }: TextScene, split: boolean) {
   const doc = RmDocument.empty(authorUuid);
   createRootText(doc);
   doc.appendLine({
@@ -41,15 +41,36 @@ function page(tool: Pen, range?: TextScene["range"]) {
     thicknessScale: 1, startingLength: 0, points: points(464, 0), timestamp: END_MARKER, moveId: null,
   }, { authorUuid });
   apply(doc, { op: "anchor", target: "end", x: -464, type: 2 }, false);
-  if (!range) return doc;
-  // Import a native range from a second writer. Unlike the editor's
-  // canonical pairs, a saved closing marker can name an absent clock.
-  const writer = doc.resolveAuthor("ffffffff-ffff-4fff-8fff-ffffffffffff");
-  const a = crdtId(1, 100), b = crdtId(1, 101);
+  if (!range && !peer) return doc;
+  // The same clocks can be saved as one word or as separate letters.
+  const word = peer?.word ?? (range?.missing ? "ABC" : "AB");
+  const first = range?.missing ? 50 : 100;
+  const letter = (i: number) => crdtId(1, first + i);
+  for (const [i, value] of (split ? Array.from(word) : [word]).entries()) {
+    doc.rootTextBlock!.textItems.push({
+      itemId: letter(i), leftId: i ? letter(i - 1) : END_MARKER, rightId: END_MARKER, deletedLength: 0, value,
+    });
+  }
+  const earlier = "00000000-0000-4000-8000-000000000001";
+  if (peer) {
+    doc.rootTextBlock!.textItems.push({
+      itemId: crdtId(doc.resolveAuthor(earlier), 399), leftId: letter(peer.at - 1),
+      rightId: peer.right === "next" ? letter(peer.at) : peer.right === "end" ? END_MARKER : crdtId(1, 200),
+      deletedLength: 0, value: "X",
+    });
+    return RmDocument.parse(doc.serialize());
+  }
+  if (!range) throw Error("Missing range");
+  // Either edge of a saved range can name a clock missing from this
+  // file. Keep the original two-letter terminal case replayable.
+  const empty = range.missing === "open-right";
+  const writer = doc.resolveAuthor(empty ? earlier : "ffffffff-ffff-4fff-8fff-ffffffffffff");
+  const a = letter(0), b = letter(1), c = letter(2);
+  const left = range.missing === "open-left" ? crdtId(1, 399 - range.gap) : a;
+  const right = range.missing === "close-right" ? crdtId(1, 400 - range.gap) : c;
   doc.rootTextBlock!.textItems.push(
-    { itemId: a, leftId: END_MARKER, rightId: END_MARKER, deletedLength: 0, value: "AB" },
-    { itemId: crdtId(writer, 399), leftId: a, rightId: b, deletedLength: 0, value: range.code },
-    { itemId: crdtId(writer, 400), leftId: crdtId(1, 400 - range.gap), rightId: END_MARKER,
+    { itemId: crdtId(writer, 399), leftId: left, rightId: empty ? crdtId(1, 399 - range.gap) : b, deletedLength: 0, value: range.code },
+    { itemId: crdtId(writer, 400), leftId: range.missing ? b : crdtId(1, 400 - range.gap), rightId: range.missing && !empty ? right : END_MARKER,
       deletedLength: 0, value: range.code + 1 },
   );
   return RmDocument.parse(doc.serialize());
@@ -296,18 +317,48 @@ function disagreement(expected: NativeStroke["line"] | undefined, actual: Native
   return { expected, actual };
 }
 
-export function inspectHistory({ history, scale, tool, range }: TextScene, check: Check) {
+// A reader can reject a deletion that would move another writer's text.
+// Check that it did so atomically and compare both encodings' decisions.
+function erase(doc: RmDocument, edit: Extract<Edit, { op: "erase" }>, peer: TextScene["peer"]) {
+  const before = peer && doc.serialize();
+  try {
+    apply(doc, edit, false);
+    return true;
+  } catch (error) {
+    if (!before || !(error instanceof RootTextOrderConflict)) throw error;
+    if (!same(before, doc.serialize())) throw Error("A declined deletion changed the page");
+    return false;
+  }
+}
+
+export function inspectHistory(scene: TextScene, check: Check, declined?: () => void) {
+  const { history, scale, peer, range } = scene;
   let step = -1;
   try {
-    const doc = page(tool, range);
+    const doc = page(scene, false);
     const live = view(doc, { authorUuid });
     live.refresh();
-    let saved = page(tool, range);
-    const plain = range ? ["A", "B"] : [];
-    let styles = spanMarks(linearizeRootText(doc.rootTextBlock!.text));
+    let saved = page(scene, true);
+    const plain = Array.from(peer?.word ?? (range ? range.missing ? "ABC" : "AB" : ""));
+    if (peer) {
+      // The tablet only splits a run when both origins locate the gap.
+      plain.splice(peer.right === "next" ? peer.at : plain.length, 0, "X");
+    }
+    const off = { bold: false, italic: false };
+    let styles = plain.map(() => off);
     if (range) {
-      const target = [{ bold: false, italic: false }, { bold: range.code === 1, italic: range.code === 3 }];
-      if (!same(styles, target)) return { mode: "imported range", step: -1 };
+      const on = { bold: range.code === 1, italic: range.code === 3 };
+      styles = range.missing === "open-left" ? [on, on, off]
+        : range.missing === "close-right" ? [off, on, on]
+        : range.missing === "open-right" ? [off, off, off] : [off, on];
+    }
+    for (const source of [doc, saved]) {
+      const text = source.rootTextBlock!.text, paragraphs = linearizeRootText(text);
+      const actual = content(paragraphs);
+      if (actual !== plain.join("")) return { mode: "imported order", step, expected: plain.join(""), actual };
+      if (!same(spanMarks(paragraphs), styles)) return { mode: "imported range", step };
+      const plan = planFormatEdits(text, styles);
+      if (!plan || plan.inserts.length || plan.deleteIds.length) return { mode: "spurious format edit", step: -1 };
     }
     for (const edit of history) {
       step++;
@@ -321,11 +372,14 @@ export function inspectHistory({ history, scale, tool, range }: TextScene, check
         keep.splice(at, 0, ...Array.from(edit.text, () => undefined));
       }
       if (edit.op === "erase") {
-        const at = index(edit.at, plain.length);
-        plain.splice(at, edit.count);
-        keep.splice(at, edit.count);
-      }
-      if (edit.op === "move") {
+        const accepted = erase(doc, edit, peer);
+        if (accepted !== erase(saved, edit, peer)) return { mode: "deletion agreement", step };
+        if (accepted) {
+          const at = index(edit.at, plain.length);
+          plain.splice(at, edit.count);
+          keep.splice(at, edit.count);
+        } else declined?.();
+      } else if (edit.op === "move") {
         const { x, y, accept } = edit.via ? live.replace(edit.via, edit.x, edit.y) : live.move(edit.x, edit.y);
         const preview = !edit.via && live.paint().line;
         accept();

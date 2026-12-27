@@ -10,6 +10,9 @@ import { BlockType, storedTextSequence, textActors, usesStoredTextOrder, type Ra
 
 export { RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict } from './root-text.js'
 
+/** The surviving IDs or their visible formatting would change after reopening. */
+export class RootTextOrderConflict extends RootTextIdentityConflict {}
+
 const ZERO = crdtId(0, 0)
 
 /** Rebuild the parsed-view sequence from the raw items after a mutation.
@@ -264,29 +267,90 @@ export function deleteText(doc: RmDocument, ids: CrdtId[]): void {
     if (!ids.length) return
     doc.assertWritable()
     checkTextIds(block, doc.authorTable())
-    const before = block.textItems
-    deleteTextFromBlock(block, ids)
-    if (block.storedTextOrder || before.length < 2) return saveColumn(doc, block)
-    // Only the last fragment keeps a run's right origin. Splitting an
-    // insertion can move its surviving text even with increasing clocks.
-    // Compare the full order, including tombstones, before saving.
-    const split = before.length < block.textItems.length
-    const roots = (items: TextItem[]) => items.filter(item => isEndMarker(item.leftId) && isEndMarker(item.rightId)).length
-    const prefix = split && roots(before) < roots(block.textItems)
-    const snapshot = prefix || usesStoredTextOrder(block.textItems, doc.authorTable())
-    if (snapshot || split || before.some(item => typeof item.value === 'number' && isEndMarker(item.rightId))) {
-        preserveOrder(doc, block, expandRootTextSequence(before, charsIn, doc.authorTable()).orderedIds(), snapshot)
+    // Tombstoning a whole row can split an implicit run just as deleting
+    // part of a string can. Stage the new rows until their order is safe.
+    const edit = { ...block, text: { ...block.text } }
+    deleteTextFromBlock(edit, ids)
+    if (!block.storedTextOrder && block.textItems.length > 1) {
+        const authors = doc.authorTable()
+        const prior = expandRootTextSequence(block.textItems, charsIn, authors)
+        const order = prior.orderedIds()
+        const roots = (items: TextItem[]) => items.filter(item => isEndMarker(item.leftId) && isEndMarker(item.rightId)).length
+        const prefix = block.textItems.length < edit.textItems.length && roots(block.textItems) < roots(edit.textItems)
+        if (preserveOrder(doc, edit, order, prefix || usesStoredTextOrder(edit.textItems, authors))) {
+            if (!edit.storedTextOrder) retireDisplacedEmptyRanges(edit, order)
+            // A requested formatting change can legitimately affect survivors.
+            for (const id of ids) {
+                const item = prior.getItem(id)
+                if (item && typeof item.value === 'number') prior.merge({ ...item, deletedLength: 1 })
+            }
+            checkSurvivors(prior, order, edit.text)
+        }
     }
+    block.textItems = edit.textItems
+    block.text.items = edit.text.items
+    if (edit.storedTextOrder) block.storedTextOrder = true
+    saveColumn(doc, block)
 }
 
-function preserveOrder(doc: RmDocument, block: RootTextBlock, order: CrdtId[], snapshot = false) {
+// If all clocks still increase, saving in physical order may fail to
+// force a snapshot. Equal-looking letters still have different anchors.
+function checkSurvivors(prior: CrdtSequence<string | number>, order: CrdtId[], edited: Text) {
+    const { expanded, ids } = rootTextView(edited)
+    function* visible(seq: CrdtSequence<string | number>, keys: CrdtId[]) {
+        const format = rootTextFormatState(seq, keys)
+        for (const id of keys) {
+            const row = seq.getItem(id)!
+            if (typeof row.value === 'number') format.advance(row)
+            else if (row.value && !expanded.getItem(id)?.deletedLength) {
+                yield { id, style: row.value === '\n' ? 0 : Number(format.bold) + 2 * Number(format.italic) }
+            }
+        }
+    }
+    const after = visible(expanded, ids)
+    for (const { id, style } of visible(prior, order)) {
+        const next = after.next()
+        if (next.done || !crdtIdEquals(id, next.value.id) || style !== next.value.style) {
+            throw new RootTextOrderConflict('Deleting this text would move or restyle other characters on the tablet')
+        }
+    }
+    if (!after.next().done) throw new RootTextOrderConflict('The deletion would change the remaining text')
+}
+
+function preserveOrder(doc: RmDocument, block: RootTextBlock, order: CrdtId[], snapshot = false): boolean {
     if (!snapshot) {
         const actual = block.text.items.orderedIds()
-        if (actual.length === order.length && order.every((id, i) => crdtIdEquals(id, actual[i]!))) return
+        if (actual.length === order.length && order.every((id, i) => crdtIdEquals(id, actual[i]!))) return false
     }
     saveTextInDisplayOrder(block, order)
     if (usesStoredTextOrder(block.textItems, doc.authorTable())) block.storedTextOrder = true
     reindex(block)
+    return true
+}
+
+// Deleting A from AB can move an empty pair after AB around B. If the
+// saved rows still have increasing clocks the tablet will replay the
+// original links. Retire only pairs that used to be adjacent and would
+// now style surviving text. Their clocks and origins stay in the file.
+function retireDisplacedEmptyRanges(block: RootTextBlock, before: CrdtId[]) {
+    const seq = block.text.items
+    const positions = new Map<string, number>()
+    let offset = 0
+    for (const id of seq.orderedIds()) {
+        const row = seq.getItem(id)!
+        if (row.deletedLength) continue
+        if (typeof row.value === 'number') positions.set(crdtIdKey(id), offset)
+        else if (row.value && row.value !== '\n') offset++
+    }
+    const empty: CrdtId[] = []
+    for (let i = 1; i < before.length; i++) {
+        const a = before[i - 1]!, b = before[i]!
+        const code = seq.get(a)
+        if ((code !== 1 && code !== 3) || a.part1 !== b.part1 || a.part2 + 1 !== b.part2 || seq.get(b) !== code + 1) continue
+        const start = positions.get(crdtIdKey(a)), end = positions.get(crdtIdKey(b))
+        if (start !== undefined && end !== undefined && start < end) empty.push(a, b)
+    }
+    if (empty.length) deleteTextFromBlock(block, empty)
 }
 
 function deleteTextFromBlock(block: RootTextBlock, ids: CrdtId[]): void {

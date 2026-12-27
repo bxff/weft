@@ -363,8 +363,8 @@ test('new layers and independent visible registers retain their native author an
     expect([...merged.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(2)
 })
 
-test('pen edits preserve formatting when a marker names a missing clock or a tombstone', () => {
-    for (const code of [1, 3]) for (const endpoint of ['missing left', 'missing right', 'deleted', 'end']) {
+test('formatting follows the Paper Pro reader across signed replay and checkpoint restore', () => {
+    for (const code of [1, 3]) for (const endpoint of ['missing left', 'missing right', 'deleted', 'end', 'future left', 'future right']) {
         const initial = RmDocument.empty(owner)
         createRootText(initial)
         const row = (clock: number, left: number, right: number, value: string | number | null, deletedLength = 0) => ({
@@ -374,23 +374,29 @@ test('pen edits preserve formatting when a marker names a missing clock or a tom
         // 990 is the second clock of the deleted run. It is still an anchor.
         if (endpoint === 'deleted') items.push(row(989, 0, 0, null, 2))
         items.push(row(1000, 0, 0, 'A'),
-            row(1010, endpoint === 'missing left' ? 990 : 0, 1000, code),
-            row(1011, 1000, endpoint === 'missing right' || endpoint === 'deleted' ? 990 : 0, code + 1))
+            row(1010, endpoint === 'missing left' ? 990 : endpoint === 'future left' ? 1100 : 0, 1000, code),
+            row(1011, 1000, endpoint === 'missing right' || endpoint === 'deleted' ? 990 : endpoint === 'future right' ? 1100 : 0, code + 1))
         const { base, local, head } = branches(initial)
-        const active = endpoint === 'deleted' || endpoint === 'end'
-        const expected = { bold: active && code === 1, italic: active && code === 3 }
-        const check = (doc: RmDocument) => {
+        // On Paper Pro 3.29.1.0 both references to the absent 990 kept A
+        // styled, just like the tombstone. Later absent clocks did not.
+        const check = (doc: RmDocument, stored: boolean) => {
+            // Replay emits a snapshot in display order. The same tablet
+            // kept a forward reference inactive in the chronological input
+            // and styled A in the resulting open, A, close snapshot.
+            expect(!!doc.rootTextBlock!.storedTextOrder).toBe(stored)
+            const active = stored || !endpoint.startsWith('future')
+            const expected = { bold: active && code === 1, italic: active && code === 3 }
             const text = doc.rootTextBlock!.text
             expect(linearizeRootText(text)[0]!.spans).toEqual([{ text: 'A', ...expected }])
             expect(planFormatEdits(text, [expected])).toEqual({ deleteIds: [], inserts: [] })
         }
-        check(local)
+        check(local, false)
         local.appendLine(line(20), { authorUuid: tablet })
         head.appendLine(line(40), { authorUuid: relay })
-        check(replay(base, [local]).page!)
+        check(replay(base, [local]).page!, true)
         const { page, checkpoint } = replay(base, [local, head], undefined, true)
-        check(page!)
-        check(RmDocument.parse(checkpoint!, { readOnly: true }))
+        check(page!, true)
+        check(RmDocument.parse(checkpoint!, { readOnly: true }), true)
     }
 })
 

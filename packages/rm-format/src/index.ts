@@ -107,6 +107,7 @@ export {
     planFormatEdits,
     RootTextAuthorConflict,
     RootTextIdentityConflict,
+    RootTextOrderConflict,
     RootTextWireConflict,
     diffCodePoints,
     type FormatPlan,

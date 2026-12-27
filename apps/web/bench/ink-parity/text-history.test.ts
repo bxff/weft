@@ -13,12 +13,14 @@ test("seeded edits cover native ranges, column changes, all tools and mutations 
   const next = textExplorer(12), repeat = textExplorer(12);
   const corpus: TextScene[] = [];
   const kinds = new Set<string>(), pens = new Set<number>();
-  let imported = 0;
-  for (let i = 0; i < 250; i++) {
+  const ranges = new Set<string>();
+  const links = new Set<string>();
+  for (let i = 0; i < 1024; i++) {
     const scene = next(corpus);
     expect(scene).toEqual(repeat(corpus));
     validateTextScene(scene);
-    if (scene.range) imported++;
+    if (scene.range) ranges.add((scene.range.missing ?? "terminal") + scene.range.code);
+    if (scene.peer) links.add(scene.peer.right);
     pens.add(scene.tool);
     for (const e of scene.history) {
       kinds.add(e.op);
@@ -27,8 +29,9 @@ test("seeded edits cover native ranges, column changes, all tools and mutations 
     Object.freeze(scene.history);
     corpus.push(Object.freeze(scene));
   }
-  expect(imported).toBeGreaterThan(0);
+  expect([...ranges].sort()).toEqual(["close-right", "open-left", "open-right", "terminal"].flatMap(r => [r + 1, r + 3]));
   expect(pens.size).toBe(tools.length);
+  expect([...links].sort()).toEqual(["absent", "end", "next"]);
   expect([...kinds].sort()).toEqual(["anchor", "column", "erase", "fit", "format", "move", "style", "transform", "type"]);
 });
 
@@ -61,6 +64,38 @@ test("a stored snapshot and one-character edits keep the same terminal style aft
     let frames = 0;
     expect(inspectHistory(scene, () => { frames++; return undefined })).toBeUndefined();
     expect(frames).toBe(2);
+  }
+});
+
+test("either edge of a saved range can outlive one of its neighbours", () => {
+  for (const missing of ["open-left", "open-right", "close-right"] as const) for (const code of [1, 3] as const) {
+    for (const gap of [1, 27, 299]) {
+      const scene: TextScene = {
+        tool: Pen.FINELINER_2, scale: 1, range: { code, gap, missing },
+        history: [{ op: "type", at: 1, text: "wi" }, { op: "erase", at: 1, count: 2 }],
+      };
+      validateTextScene(scene);
+      expect(inspectHistory(scene, () => undefined)).toBeUndefined();
+      scene.history = [{ op: "erase", at: 0, count: 1 }];
+      expect(inspectHistory(scene, () => undefined)).toBeUndefined();
+    }
+  }
+});
+
+test("splitting an imported word cannot move a peer's insertion during deletion", () => {
+  for (const right of ["end", "absent", "next"] as const) {
+    const scene: TextScene = {
+      tool: Pen.MARKER_2, scale: 1, peer: { word: "ABC", at: 1, right },
+      history: [
+        { op: "erase", at: 0, count: 1 }, { op: "anchor", target: 1, x: 25, type: 2 },
+        { op: "type", at: 0, text: "i" }, { op: "erase", at: 0, count: 1 },
+      ],
+    };
+    let declined = 0;
+    validateTextScene(scene);
+    expect(inspectHistory(scene, () => undefined, () => declined++)).toBeUndefined();
+    expect(declined).toBe(right === "next" ? 0 : 1);
+    expect(() => validateTextScene({ ...scene, peer: { ...scene.peer!, at: 3 } })).toThrow();
   }
 });
 
@@ -273,6 +308,11 @@ test("text CLI gets feedback from both editing and layout and replays without pr
     const scene = textExplorer(7)([]);
     await Bun.write(file, JSON.stringify(scene));
     expect(run("--replay", file)).toBe("Replay matched");
+    await Bun.write(file, JSON.stringify({
+      tool: Pen.MARKER_2, scale: 1, peer: { word: "ABC", at: 1, right: "end" },
+      history: [{ op: "erase", at: 0, count: 1 }],
+    }));
+    expect(run("--replay", file)).toContain("1 declined deletion");
     for (const bad of [{ fresh: "false" }, { gpu: 0 }, { seed: "broken" }, { iteration: -2 }]) {
       await Bun.write(file, JSON.stringify({ ...scene, ...bad }));
       const result = cli("--replay", file);

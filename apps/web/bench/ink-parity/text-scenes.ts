@@ -15,7 +15,8 @@ export type TextScene = {
   tool: number;
   scale: number;
   history: Edit[];
-  range?: { code: 1 | 3; gap: number };
+  range?: { code: 1 | 3; gap: number; missing?: "open-left" | "open-right" | "close-right" };
+  peer?: { word: string; at: number; right: "next" | "end" | "absent" };
 };
 
 export function textExplorer(seed: number) {
@@ -74,11 +75,22 @@ export function textExplorer(seed: number) {
           ],
         };
       }
+      if (!int(8)) {
+        const word = pick(["AB", "ABC", "letter", "pencil", "window"]);
+        return {
+          tool: pick(tools), scale: pick([1, 1.375, 2]),
+          peer: { word, at: 1 + int(word.length - 1), right: pick(["next", "end", "absent"]) },
+          history: [anchor(), { op: "erase", at: at(), count: 1 + int(3) }, type(), style(), column(), edit()],
+        };
+      }
       return {
         tool: pick(tools), scale: pick([1, 1, 0.75, 1.375, 2, 45 / 52]),
         history: [type(), anchor(), style(), column(), ...Array.from({ length: 2 + int(7) }, edit)],
         // Only earlier origins are editable. Future links are read-only codec controls.
-        ...(int(6) === 0 && { range: { code: pick([1, 3] as const), gap: pick([1, 2, 299, 1 + int(298)]) } }),
+        ...(int(6) === 0 && { range: {
+          code: pick([1, 3] as const), gap: pick([1, 2, 299, 1 + int(298)]),
+          ...(int(4) && { missing: pick(["open-left", "open-right", "close-right"] as const) }),
+        } }),
       };
     }
     const parent = pick(corpus);
@@ -119,7 +131,12 @@ export function validateTextScene(scene: TextScene) {
     }
   }
   if (!scene || !tools.includes(scene.tool) || !Number.isFinite(scene.scale) || !(scene.scale > 0 && scene.scale <= 5) ||
-    (scene.range !== undefined && (!scene.range || ![1, 3].includes(scene.range.code) || !uint(scene.range.gap, 299) || scene.range.gap < 1)) ||
+    (scene.peer !== undefined && (!scene.peer || scene.range !== undefined || typeof scene.peer.word !== "string" ||
+      !/^[a-zA-Z]{2,32}$/.test(scene.peer.word) || !uint(scene.peer.at, scene.peer.word.length - 1) || !scene.peer.at ||
+      !["next", "end", "absent"].includes(scene.peer.right))) ||
+    (scene.range !== undefined && (!scene.range || ![1, 3].includes(scene.range.code) ||
+      ![undefined, "open-left", "open-right", "close-right"].includes(scene.range.missing) ||
+      !uint(scene.range.gap, 299) || scene.range.gap < 1)) ||
     !Array.isArray(scene.history) || !scene.history.length || scene.history.length > 64 || !scene.history.every(valid))
     throw Error("Expected a valid text and ink history");
 }
@@ -130,6 +147,10 @@ export function reduceText(scene: TextScene, fails: (candidate: TextScene) => bo
     const before = scene;
     if (scene.range) {
       const { range, ...plain } = scene;
+      if (fails(plain)) scene = plain;
+    }
+    if (scene.peer) {
+      const { peer, ...plain } = scene;
       if (fails(plain)) scene = plain;
     }
     for (let i = scene.history.length - 1; i >= 0; i--) {

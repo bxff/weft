@@ -228,10 +228,10 @@ async function runText(replay?: TextScene & Origin & { profile?: string }) {
   console.debug = () => {}; // Skip the editor's per-frame timers in CLI output.
   const { inspectHistory } = await import("./text-history");
   const draw = textExplorer(seed), corpus: TextScene[] = [];
-  let covered = 0, textCovered = 0, editCovered = 0, frames = 0;
+  let covered = 0, textCovered = 0, editCovered = 0, frames = 0, declinedDeletes = 0;
   for (let i = 0; i < (replay ? 1 : runs); i++) {
     const scene = replay ?? draw(corpus);
-    const issue = inspectHistory(scene, check);
+    const issue = inspectHistory(scene, check, () => { declinedDeletes++ });
     if (issue) {
       const small = replay ?? reduceText(scene, c => inspectHistory(c, check)?.mode === issue.mode);
       const result = inspectHistory(small, check);
@@ -257,8 +257,11 @@ async function runText(replay?: TextScene & Origin & { profile?: string }) {
     }
   }
   if (!replay && (!textCovered || !editCovered)) throw Error("Missing text or edit coverage");
-  console.log(replay ? "Replay matched" : JSON.stringify({
-    seed, runs, frames, fresh: values.fresh, covered, textCovered, editCovered, parents: corpus.length, profile,
+  const result = declinedDeletes
+    ? `Replay matched with ${declinedDeletes} declined deletion${declinedDeletes === 1 ? "" : "s"}`
+    : "Replay matched";
+  console.log(replay ? result : JSON.stringify({
+    seed, runs, frames, declinedDeletes, fresh: values.fresh, covered, textCovered, editCovered, parents: corpus.length, profile,
   }));
 }
 
