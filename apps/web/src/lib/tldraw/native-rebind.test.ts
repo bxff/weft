@@ -1,6 +1,8 @@
 import { expect, test } from 'bun:test'
 import { Mat, TextShapeUtil, toRichText } from 'tldraw'
-import type { OverlayShape } from '@weft/sync-engine'
+import { itemRefKey, RefResolver, type OverlayShape } from '@weft/sync-engine'
+import { END_MARKER, Pen, PenColor, RmDocument, type Line } from '@weft/rm-format'
+import { RM_SCALE } from '@weft/rm-ink'
 import { StudioController } from './controller'
 
 test('a native label change updates the visible text once and replay preserves its derived index', () => {
@@ -102,4 +104,44 @@ test('a later layer or text save refreshes detached labels before preview', asyn
         expect(controller.detachedErasePending).toBe(false)
         expect(controller.saveFailure).toBeNull()
     }
+})
+
+test('only a sequence of saved translations can reuse a pending stroke bitmap', () => {
+    const authorUuid = '88d9ec19-979a-4d44-8056-bfd889d42f93'
+    const document = RmDocument.empty(authorUuid)
+    const first: Line = {
+        kind: 'line', tool: Pen.MARKER_2, color: PenColor.BLACK, thicknessScale: 1, startingLength: 0,
+        timestamp: END_MARKER, moveId: null,
+        points: [0, 10].map(x => ({ x, y: 0, speed: 60, width: 40, direction: 0, pressure: 120 })),
+    }
+    let block = document.appendLine(first, { authorUuid })
+    const target = () => new RefResolver(document).toRef(block.itemId)!
+    const key = itemRefKey(target())
+    const shape = { id: 'shape:ink', type: 'draw', parentId: 'page:sheet', opacity: 1,
+        x: 0, y: 0, props: { scale: 1, scaleX: 1, scaleY: 1 }, meta: {} }
+    const controller = Object.assign(Object.create(StudioController.prototype), {
+        session: { document, nativeTarget: target }, editor: { getCurrentPageShapesSorted: () => [shape] },
+        inkShapes: new Map([[key, shape.id]]), inkLineSources: new Map([[key, first]]),
+        nativePaintBounds: new WeakMap(), dragSources: new WeakMap(), inkImageSources: new Map(),
+        inkShapeOff: new Map(), nativeColors: () => new Map(), isLayerHidden: () => false,
+    })
+    function save(edit?: (next: Line) => void) {
+        const ref = target()
+        const translation = { x: 1 / 3, y: 0 }
+        const points = block.line!.points.map(p => ({ ...p, x: Math.fround(p.x + translation.x) }))
+        const next = { ...block.line!, points, moveId: block.itemId }
+        edit?.(next)
+        block = document.appendLine(next, { authorUuid })
+        controller.rebindTransformedInk([{ ref, translation, points }])
+        shape.x = points[0]!.x * RM_SCALE
+        const stroke = controller.paperProInkScene().strokes[0]
+        expect(stroke.line.points[0].x).toBeCloseTo(points[0]!.x, 6)
+        return stroke.source
+    }
+    expect(save()).toBe(first)
+    expect(save()).toBe(first)
+    expect(save(line => line.points[1]!.pressure++)).toBe(block.line)
+    expect(save(line => line.points[1]!.x++)).toBe(block.line)
+    expect(save(line => line.color = PenColor.RED)).toBe(block.line)
+    expect(save(line => line.startingLength++)).toBe(block.line)
 })

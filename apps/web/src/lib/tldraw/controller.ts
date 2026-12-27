@@ -255,12 +255,12 @@ export interface PageGeometry {
     templateSize?: [number, number]
 }
 
-function sameNativeLine(a: Line, b: Line): boolean {
+function sameNativeLine(a: Line, b: Line, dx = 0, dy = 0): boolean {
     return a.tool === b.tool && a.color === b.color && a.thicknessScale === b.thicknessScale &&
         a.points.length === b.points.length && a.points.every((point, i) => {
             const other = b.points[i]!
-            return Math.fround(point.x) === Math.fround(other.x) &&
-                Math.fround(point.y) === Math.fround(other.y) &&
+            return Math.fround(point.x + dx) === Math.fround(other.x) &&
+                Math.fround(point.y + dy) === Math.fround(other.y) &&
                 point.width === other.width && point.pressure === other.pressure &&
                 point.speed === other.speed && point.direction === other.direction
         })
@@ -1171,6 +1171,7 @@ export class StudioController {
 
     readonly initialCameraReady = atom('Notebook camera restored', false)
     onPaperProInkImported?: () => void
+    private readonly dragSources = new WeakMap<Line, Line>()
     private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number; placement?: { dx: number; dy: number; anchor: AnchorOffset; line: Line } }>()
     private paintColors?: {
         document: OfflineSession['document']
@@ -1266,7 +1267,7 @@ export class StudioController {
                 }
                 placed = origin.placement.line
             }
-            strokes.push({ line: placed, argb, source: line })
+            strokes.push({ line: placed, argb, source: this.dragSources.get(line) ?? line })
         }
         if (withTextPaint) {
             if (!textBelow) return
@@ -3096,10 +3097,10 @@ export class StudioController {
 
     /** Bind the exact allocation, even when a fork remapped the move's source. */
     private rebindTransformedInk(items: InkTransform[]): void {
-        const wanted = new Map<string, string>()
+        const wanted = new Map<string, InkTransform>()
         for (const item of items) {
             const target = this.session.nativeTarget(item)
-            if (target) wanted.set(itemRefKey(target), itemRefKey(item.ref))
+            if (target) wanted.set(itemRefKey(target), item)
         }
         const doc = this.session.document
         const resolver = new RefResolver(doc)
@@ -3108,10 +3109,19 @@ export class StudioController {
             const ref = resolver.toRef(block.itemId)
             if (!ref) continue
             const newKey = itemRefKey(ref)
-            const oldKey = wanted.get(newKey)
-            if (!oldKey) continue
+            const move = wanted.get(newKey)
+            if (!move) continue
+            const oldKey = itemRefKey(move.ref)
             const shapeId = this.inkShapes.get(oldKey)
             if (shapeId === undefined) continue
+            // An autosave can land between two drag frames. Only inherit the
+            // pending bitmap's identity if the saved samples are a pure move.
+            const prior = this.inkLineSources.get(oldKey)
+            const delta = move.translation
+            if (prior && delta && prior.startingLength === block.line.startingLength &&
+                sameNativeLine(prior, block.line, delta.x, delta.y)) {
+                this.dragSources.set(block.line, this.dragSources.get(prior) ?? prior)
+            }
             const off = this.inkShapeOff.get(oldKey)
             this.dropInkBinding(oldKey)
             this.inkShapes.set(newKey, shapeId)
