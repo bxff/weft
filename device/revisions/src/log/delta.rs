@@ -13,20 +13,40 @@ pub(super) enum File {
 }
 
 pub(super) const ASSET: &str = "weft/asset/3";
+
+// The log only knows about earlier saves. Within one new save, retain the
+// destination's chunk references, never a second copy of the plaintext.
+#[derive(Default, Clone)]
+pub(super) struct Assets {
+    pub objects: Objects,
+    pub known: BTreeMap<[u8; 32], Chunks>,
+}
+
+impl Assets {
+    pub fn store(&mut self, vault: &Vault, bytes: &[u8], digest: [u8; 32]) -> R<Chunks> {
+        if let Some(c) = self.known.get(&digest) {
+            if c.len == bytes.len() as u64 {
+                return Ok(c.clone());
+            }
+        }
+        let c = Chunks::store(vault, ASSET, bytes, digest, &mut self.objects)?;
+        self.known.insert(digest, c.clone());
+        Ok(c)
+    }
+}
+
 impl File {
-    fn capture(log: &Log, bytes: Vec<u8>, objects: &mut Objects) -> R<Self> {
+    fn capture(log: &Log, bytes: Vec<u8>, assets: &mut Assets) -> R<Self> {
         if bytes.len() < 32 << 10 {
             return Ok(Self::Inline(bytes));
         }
-        let digest = Sha256::digest(&bytes);
-        if let Some(old) = log.assets.get(digest.as_slice()) {
+        let digest = Sha256::digest(&bytes).into();
+        if let Some(old) = log.assets.get(&digest) {
             if old.len == bytes.len() as u64 {
                 return Ok(Self::External(old.clone()));
             }
         }
-        Ok(Self::External(Chunks::store(
-            &log.vault, ASSET, &bytes, objects,
-        )?))
+        Ok(Self::External(assets.store(&log.vault, &bytes, digest)?))
     }
     pub(super) fn retained<'a>(&'a self, log: &'a Log) -> Option<&'a [u8]> {
         match self {
@@ -97,7 +117,7 @@ impl Change {
         after: Option<Vec<u8>>,
         force: bool,
         held: Option<HeldInk>,
-        objects: &mut Objects,
+        assets: &mut Assets,
     ) -> R<Option<Self>> {
         let Some(next) = after else {
             return Ok(Some(Self::Remove));
@@ -139,7 +159,7 @@ impl Change {
                 if observe(None, old).is_some() {
                     Self::Opaque(
                         Some(Sha256::digest(old).into()),
-                        File::capture(log, next, objects)?,
+                        File::capture(log, next, assets)?,
                     )
                 } else {
                     Self::Converted(Sha256::digest(old).into(), full)
@@ -147,7 +167,7 @@ impl Change {
             } else {
                 Self::Opaque(
                     before.map(|data| Sha256::digest(data).into()),
-                    File::capture(log, next, objects)?,
+                    File::capture(log, next, assets)?,
                 )
             }
         } else if key.ends_with("/overlay") {
@@ -164,11 +184,11 @@ impl Change {
                     }
                     Self::Fields(update)
                 }
-                Err(_) if key != "directory" => Self::File(File::capture(log, next, objects)?),
+                Err(_) if key != "directory" => Self::File(File::capture(log, next, assets)?),
                 Err(e) => return Err(e),
             }
         } else {
-            Self::File(File::capture(log, next, objects)?)
+            Self::File(File::capture(log, next, assets)?)
         };
         Ok(Some(change))
     }
@@ -181,13 +201,14 @@ impl Change {
     pub fn refs(&self) -> &[String] {
         self.chunks().map_or(&[], |c| &c.ids)
     }
-    pub fn verify(
-        &self,
+    pub fn verify<'a>(
+        &'a self,
         log: &Log,
         name: &str,
         fetch: impl FnMut(&str) -> R<Vec<u8>>,
         pdf: Option<&mut Option<(Chunks, Vec<u8>)>>,
         proofs: &mut backups::Proofs,
+        checked: &mut BTreeSet<&'a Chunks>,
     ) -> R<Option<Vec<u8>>> {
         match self {
             Self::File(_)
@@ -220,16 +241,18 @@ impl Change {
             _ => (),
         }
         if let Some(c) = self.chunks() {
-            if !log.assets.get(&c.digest).is_some_and(|p| p == c) {
+            // Key-specific checks above must run even for a repeated asset.
+            // A different list of IDs for the same digest still needs verification.
+            if log.assets.get(&c.digest) != Some(c) && checked.insert(c) {
                 // An editor may have already verified this exact PDF to its
                 // final digest, piece by piece, in the same vault.
-                if name == "pdf" && c.checked_as_paper(pdf.as_deref()) {
+                if c.checked_as_paper(pdf.as_deref()) {
                     return Ok(None);
                 }
                 // A later save can reuse the same asset as ink, so inspect
                 // the first authenticated chunk regardless of the first key.
                 // Only collect native candidates and a requested PDF.
-                let mut opening = pdf.filter(|_| name == "pdf" && c.len <= 128 << 20);
+                let mut opening = pdf.filter(|_| c.len <= 128 << 20);
                 if let Some(out) = &mut opening {
                     **out = None;
                 }
@@ -271,15 +294,27 @@ impl Change {
         &self,
         source: &Log,
         destination: &Log,
-        objects: &mut Objects,
+        assets: &mut Assets,
+        transferred: &mut BTreeMap<Chunks, File>,
         mut fetch: impl FnMut(&str) -> R<Vec<u8>>,
     ) -> R<Self> {
-        let mut file = |f: &File, objects: &mut Objects| {
-            File::capture(destination, f.read(source, &mut fetch)?, objects)
+        let mut file = |f: &File| {
+            // Per source and include. Different ciphertext with the same
+            // plaintext digest must still be authenticated independently.
+            if let File::External(c) = f {
+                if let Some(existing) = transferred.get(c) {
+                    return Ok(existing.clone());
+                }
+            }
+            let result = File::capture(destination, f.read(source, &mut fetch)?, assets)?;
+            if let File::External(c) = f {
+                transferred.insert(c.clone(), result.clone());
+            }
+            Ok::<_, &'static str>(result)
         };
         Ok(match self {
-            Self::File(f) => Self::File(file(f, objects)?),
-            Self::Opaque(b, f @ File::External(_)) => Self::Opaque(*b, file(f, objects)?),
+            Self::File(f) => Self::File(file(f)?),
+            Self::Opaque(b, f @ File::External(_)) => Self::Opaque(*b, file(f)?),
             other => other.clone(),
         })
     }
@@ -1238,6 +1273,72 @@ fn archive_append_requires_the_signed_import_and_its_page_lifetime() -> R<()> {
             Err(RESTORED_PAGE)
         );
         assert!(update.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn older_separate_seals_of_one_file_must_both_authenticate() -> R<()> {
+    let vault = Vault::new(&[3; 16], &[4; 32])?;
+    let mut log = Log::new(vault);
+    let photo = vec![9; 40000];
+    let mut batch = Batch::default();
+    for name in ["first", "second"] {
+        batch.put(name.into(), None, Some(photo.clone()))?;
+    }
+    let seed = [2; 32];
+    let packet = log.prepare(WriteContext::new(&seed, 1, (0, 0), 1, 0), "edit", batch)?;
+    // Recreate an older writer's independent, randomly encrypted second
+    // copy. Object locations are covered by the envelope, not the origin.
+    let (header, mut body, _) = packet.save.open(&log.vault, &packet.objects)?;
+    let mut objects = packet.objects;
+    let separate = Chunks::store(
+        &log.vault,
+        ASSET,
+        &photo,
+        Sha256::digest(&photo).into(),
+        &mut objects,
+    )?;
+    let second = separate.ids[0].clone();
+    body.edits
+        .insert("second".into(), Change::File(File::External(separate)));
+    let mut old = packet.save;
+    old.objects = body.references();
+    let old = old.package(
+        &log.vault,
+        &seed,
+        0,
+        &header,
+        &wire::encode(&body)?,
+        objects,
+    )?;
+    assert_eq!(old.objects.len(), 2);
+    assert_eq!(old.objects.values().map(Vec::len).sum::<usize>(), 80_082);
+    let mut broken = old.objects.clone();
+    broken.get_mut(&second).unwrap()[17] ^= 1;
+    assert!(log.receive(&old.save, &broken).is_err());
+    assert!(log.have().is_empty());
+    assert!(log.reseal(&seed, 1, &old.save, &broken).is_err());
+    assert!(log.receive(&old.save, &old.objects)?);
+    assert!(log.receive(&old.save, &broken).is_err());
+    let updated = Vault::from_hex(
+        &log.scope(),
+        &format!("{}.{}{}", "04".repeat(32), log.tag(), "05".repeat(32)),
+    )?;
+    let mut fresh = Log::new(updated);
+    let next = fresh.reseal(&seed, 1, &old.save, &old.objects)?;
+    assert_eq!(next.objects.len(), 1);
+    assert_eq!(next.objects.values().map(Vec::len).sum::<usize>(), 40_057);
+    assert_eq!(next.save.commitment, old.save.commitment);
+    assert!(log.receive(&next.save, &next.objects).is_err());
+    assert!(fresh.receive(&next.save, &next.objects)?);
+    for key in ["first", "second"] {
+        assert_eq!(
+            fresh
+                .read("", key, |id| Ok(next.objects[id].clone()))?
+                .as_ref(),
+            Some(&photo)
+        );
     }
     Ok(())
 }

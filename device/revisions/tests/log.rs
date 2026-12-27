@@ -322,3 +322,54 @@ fn offline_v2_import_is_repeatable_on_independent_devices() {
     }
     assert_eq!(outputs[0], outputs[1]);
 }
+
+#[test]
+fn shared_ciphertext_is_verified_once_per_receive_and_never_across_vaults() {
+    let bytes = vec![17; 32 << 10];
+    let mut batch = Batch::default();
+    for key in ["api/a", "api/b", "api/c"] {
+        batch.put(key.into(), None, Some(bytes.clone())).unwrap();
+    }
+    batch
+        .put("api/tiny".into(), None, Some(vec![17; (32 << 10) - 1]))
+        .unwrap();
+    let ctx = log::WriteContext::new(&[4; 32], 1, (0, 0), 3, 0);
+    let source = new().prepare(ctx, "edit", batch.clone()).unwrap();
+    let other = Log::new(Vault::new(&[7; 16], &[2; 32]).unwrap())
+        .prepare(ctx, "edit", batch)
+        .unwrap();
+    assert_ne!(source.save.objects, other.save.objects);
+    assert_eq!(source.objects.len(), 1);
+    assert_eq!(other.objects.len(), 1);
+    let mut target = new();
+    let before = target.tag();
+    assert!(target.receive(&source.save, &other.objects).is_err());
+    assert_eq!(target.tag(), before);
+    for first in [true, false] {
+        let mut reads = 0;
+        assert_eq!(
+            target.receive_with(&source.save, |id| {
+                reads += 1;
+                Ok(source.objects[id].clone())
+            }),
+            Ok(first)
+        );
+        assert_eq!(reads, 1);
+        let mut broken = source.objects.clone();
+        broken.values_mut().next().unwrap()[100] ^= 1;
+        assert!(target.receive(&source.save, &broken).is_err());
+    }
+    let (snapshot, objects) = target.checkpoint(&[3; 32], 0).unwrap();
+    let mut restored = new();
+    restored.resume(&snapshot.id, &objects).unwrap();
+    for key in ["api/a", "api/b", "api/c"] {
+        assert_eq!(
+            restored
+                .read("", key, |id| Ok(source.objects[id].clone()))
+                .unwrap()
+                .as_ref(),
+            Some(&bytes)
+        );
+    }
+    assert_eq!(read(&restored, "api/tiny"), vec![17; (32 << 10) - 1]);
+}

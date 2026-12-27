@@ -90,7 +90,10 @@ pub struct Batch {
     // Resolutions have to be written even when choosing the value that the
     // publishing client already sees.
     force: BTreeSet<String>,
-    staged: Objects,
+    // Publications can name ciphertext already in the destination even
+    // when no new objects were staged. The key ID covers scope and key chain.
+    destination: Option<[u8; crate::KEY_ID]>,
+    staged: delta::Assets,
     observed_clock: Clock,
     // Kept only while preparing a signed projection.
     owner: Option<([u8; 32], [u8; 32])>,
@@ -107,6 +110,16 @@ pub struct Batch {
 }
 
 impl Batch {
+    fn check_destination(&self, vault: &Vault) -> R<()> {
+        if self
+            .destination
+            .is_some_and(|id| id != vault.keys.last().unwrap().id)
+        {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
             && self.captured_ink.is_empty()
@@ -524,6 +537,7 @@ impl Log {
         observed: &[Have],
         skip_empty: bool,
     ) -> R<Option<Package>> {
+        changes.check_destination(&self.vault)?;
         let WriteContext {
             seed,
             seq,
@@ -573,7 +587,7 @@ impl Log {
             self.follow_lines(&mut changes, observed)?;
         }
         let reading = self.reading_page(&changes, observed);
-        let mut objects = changes.staged;
+        let mut assets = changes.staged;
         let mut edits = changes.captured_ink;
         for (key, (before, after)) in changes.entries {
             if let Some(mut change) = Change::capture(
@@ -583,7 +597,7 @@ impl Log {
                 after,
                 changes.force.contains(&key),
                 changes.held_ink.get(&key).copied(),
-                &mut objects,
+                &mut assets,
             )? {
                 if let Change::Shapes(update) = &mut change {
                     if changes.migration.is_none() {
@@ -645,6 +659,21 @@ impl Log {
             inherited: changes.inherited,
             edits,
         };
+        // A concurrent receive can supply a newer local representation
+        // between include and prepare. Use it for every forwarded assignment
+        // and never publish a reference missing from this destination.
+        if changes.destination.is_some() {
+            for chunks in body.external_mut() {
+                let held = self
+                    .assets
+                    .get(&chunks.digest)
+                    .or_else(|| assets.known.get(&chunks.digest));
+                let held = held.filter(|c| c.len == chunks.len).ok_or(MISSING)?;
+                if chunks != held {
+                    chunks.ids.clone_from(&held.ids);
+                }
+            }
+        }
         let data = wire::encode(&body)?;
         let digest = body.digest(&data)?;
         let origin = match changes.owner {
@@ -664,6 +693,10 @@ impl Log {
             origin,
         };
         let refs = body.references();
+        let mut objects = assets.objects;
+        if changes.destination.is_some() {
+            objects.retain(|id, _| refs.binary_search(id).is_ok());
+        }
         check_size(&objects, objects.keys())?;
         Save::wrap(&self.vault, ctx, &head, &data, objects, refs).map(Some)
     }
@@ -677,19 +710,18 @@ impl Log {
     ) -> R<Package> {
         let (h, mut body, _) = save.open(&self.vault, objects)?;
         let mut replacement = save.clone();
-        let mut retained = Objects::new();
-        for edit in body
-            .edits
-            .values_mut()
-            .chain(body.inherited.iter_mut().flat_map(|c| c.edits.values_mut()))
-        {
-            if let Change::File(delta::File::External(c))
-            | Change::Opaque(_, delta::File::External(c)) = edit
-            {
+        let mut assets = delta::Assets::default();
+        let mut checked = BTreeSet::new();
+        for c in body.external_mut() {
+            // Earlier writers could seal equal files separately. Authenticate
+            // every distinct source before coalescing its new representation.
+            if checked.insert(c.clone()) {
                 let bytes = c.read(&self.vault, delta::ASSET, |id| {
                     objects.get(id).cloned().ok_or(MISSING)
                 })?;
-                *c = wire::Chunks::store(&self.vault, delta::ASSET, &bytes, &mut retained)?;
+                *c = assets.store(&self.vault, &bytes, c.digest)?;
+            } else {
+                *c = assets.known.get(&c.digest).ok_or(INVALID)?.clone();
             }
         }
         replacement.objects = body.references();
@@ -699,36 +731,37 @@ impl Log {
             generation,
             &h,
             &wire::encode(&body)?,
-            retained,
+            assets.objects,
         )
     }
 }
 
 impl Body {
+    fn external_mut(&mut self) -> impl Iterator<Item = &mut wire::Chunks> {
+        self.edits
+            .values_mut()
+            .chain(self.inherited.iter_mut().flat_map(|c| c.edits.values_mut()))
+            .filter_map(|edit| match edit {
+                Change::File(delta::File::External(c))
+                | Change::Opaque(_, delta::File::External(c)) => Some(c),
+                _ => None,
+            })
+    }
+
     // Ciphertext locations and the encryption generation may change. Bind
     // the signature to the length and digest of each logical asset instead.
     fn digest(&mut self, bytes: &[u8]) -> R<[u8; 32]> {
-        let refs = |b: &mut Body, f: &mut dyn FnMut(&mut Vec<String>)| {
-            for v in b
-                .edits
-                .values_mut()
-                .chain(b.inherited.iter_mut().flat_map(|c| c.edits.values_mut()))
-            {
-                if let Change::File(delta::File::External(c))
-                | Change::Opaque(_, delta::File::External(c)) = v
-                {
-                    f(&mut c.ids);
-                }
-            }
-        };
-        let mut saved = Vec::new();
-        refs(self, &mut |slot| saved.push(std::mem::take(slot)));
+        let saved: Vec<_> = self
+            .external_mut()
+            .map(|c| std::mem::take(&mut c.ids))
+            .collect();
         if saved.is_empty() {
             return Ok(Sha256::digest(bytes).into());
         }
         let encoded = wire::encode(self);
-        let mut iter = saved.into_iter();
-        refs(self, &mut |slot| *slot = iter.next().unwrap());
+        for (chunks, ids) in self.external_mut().zip(saved) {
+            chunks.ids = ids;
+        }
         Ok(Sha256::digest(encoded?).into())
     }
 
@@ -784,6 +817,7 @@ impl Log {
             Ok(bytes)
         };
         let (head, body, mut refs) = save.open_with(&self.vault, &mut load)?;
+        let mut checked = BTreeSet::new();
         if let Some(prior) = self.index.get(&save.writer, save.seq) {
             if prior.commitment != save.commitment || prior.signature != save.signature {
                 return Err(REUSE);
@@ -806,7 +840,7 @@ impl Log {
                     // A canceled cache write may retry this exact save. The
                     // cooperative reader already checked every ID, length and
                     // the file digest against this incoming representation.
-                    if !c.checked_as_paper(pdf.as_deref()) {
+                    if checked.insert(c) && !c.checked_as_paper(pdf.as_deref()) {
                         c.verify(&self.vault, delta::ASSET, &mut load)?;
                     }
                 }
@@ -874,6 +908,16 @@ impl Log {
         let mut removed = BTreeSet::new();
         let mut retained = BTreeMap::new();
         let mut backups = BTreeMap::new();
+        // The first key using these chunks may sort before "pdf". Retain
+        // the requested bytes on that first verified read, even for an alias.
+        let paper = pdf.as_ref().and_then(|_| {
+            body.edits.get("pdf").and_then(Change::chunks).or_else(|| {
+                body.inherited
+                    .iter()
+                    .rev()
+                    .find_map(|c| c.edits.get("pdf")?.chunks())
+            })
+        });
         let mut seen = BTreeSet::new();
         for (r, id, edits) in body
             .inherited
@@ -908,9 +952,15 @@ impl Log {
                 {
                     return Err(INVALID);
                 }
-                if let Some(bytes) =
-                    change.verify(self, name, &mut load, pdf.as_deref_mut(), &mut backups)?
-                {
+                if let Some(bytes) = change.verify(
+                    self,
+                    name,
+                    &mut load,
+                    pdf.as_deref_mut()
+                        .filter(|_| paper.is_some() && change.chunks() == paper),
+                    &mut backups,
+                    &mut checked,
+                )? {
                     retained.insert(change.chunks().ok_or(INVALID)?.digest, bytes.into());
                 }
                 if let Some(known) = self.paths.get(name).and_then(|m| m.get(r)) {

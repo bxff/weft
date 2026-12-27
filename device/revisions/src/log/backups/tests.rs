@@ -167,3 +167,23 @@ fn repeated_backups_and_out_of_order_arrival_require_the_complete_owner() -> R<(
     assert!(log.pending().contains(&key));
     Ok(())
 }
+
+#[test]
+fn sharing_an_object_does_not_give_another_name_the_backup_proof() -> R<()> {
+    let mut log = blank();
+    let (key, good) = envelope(&format!("{DOC}/{PAGE}.rm.clean"), EARLIER);
+    let (wrong, _) = envelope(&format!("{DOC}/{PAGE}.rm.bak-crosshatch"), EARLIER);
+    let mut base = notebook()?;
+    for name in ["api/alias", &key, &wrong] {
+        base.put(name.to_owned(), None, Some(good.clone()))?;
+    }
+    let packet = put(&mut log, 1, base)?;
+    assert_eq!(packet.objects.len(), 1);
+    assert_eq!(
+        log.local_backups().get(&key).map(String::as_str),
+        Some(PAGE)
+    );
+    assert!(!log.local_backups().contains_key(&wrong));
+    assert!(log.pending().contains(&wrong));
+    Ok(())
+}

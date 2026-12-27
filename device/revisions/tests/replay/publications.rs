@@ -280,3 +280,103 @@ fn late_style_from_previous_shape_lifetime_cannot_cross_tombstone() {
     assert_eq!(result["shapes"][0]["x"], 100);
     assert_eq!(result["shapes"][0]["opacity"], Value::Null);
 }
+
+#[test]
+fn a_branch_publication_reencrypts_repeated_photos_once_in_the_destination() {
+    let mut main = log();
+    let first = edit(&main, 1, 1, 10, "title", None, Some(b"first"));
+    accept(&mut main, &first);
+    let mut draft = Log::new(Vault::new(&[8; 16], &[3; 32]).unwrap());
+    let fork = draft
+        .prepare(
+            weft_revisions::log::WriteContext::new(&[2; 32], 1, (0, 0), 20, 0),
+            "branch",
+            main.fork("").unwrap(),
+        )
+        .unwrap();
+    accept(&mut draft, &fork);
+    draft.link(&main).unwrap();
+    let photo = vec![7; 42000];
+    let page = "10000000-1111-4111-8111-111111111111";
+    let mut images = Batch::default();
+    for name in ["a.png", "b.png"] {
+        images
+            .put(format!("{page}/{name}"), None, Some(photo.clone()))
+            .unwrap();
+    }
+    let source = draft
+        .prepare(
+            weft_revisions::log::WriteContext::new(&[2; 32], 2, (0, 0), 30, 0),
+            "edit",
+            images,
+        )
+        .unwrap();
+    accept(&mut draft, &source);
+    let mut batch = Batch::default();
+    let mut reads = 0;
+    main.include(&mut batch, &draft, "", false, |id| {
+        reads += 1;
+        Ok(source.objects[id].clone())
+    })
+    .unwrap();
+    assert_eq!(reads, 1);
+    batch
+        .put(format!("{page}/c.png"), None, Some(photo.clone()))
+        .unwrap();
+    // A publication can also reference objects already in this vault.
+    let mut prior = log();
+    accept(&mut prior, &first);
+    let stored = edit(&prior, 3, 1, 21, "api/photo", None, Some(&photo));
+    accept(&mut prior, &stored);
+    let mut reused = Batch::default();
+    prior
+        .include(&mut reused, &draft, "", false, |id| {
+            Ok(source.objects[id].clone())
+        })
+        .unwrap();
+    let ctx = weft_revisions::log::WriteContext::new(&[1; 32], 2, (0, 0), 40, 0);
+    for vault in [
+        Vault::new(&[6; 16], &[5; 32]).unwrap(),
+        Vault::new(&[7; 16], &[2; 32]).unwrap(),
+        Vault::from_hex(
+            &"06".repeat(16),
+            &format!("{}.{}{}", "02".repeat(32), "03".repeat(32), "04".repeat(32)),
+        )
+        .unwrap(),
+    ] {
+        let wrong = Log::new(vault);
+        for edit in [&batch, &reused] {
+            assert!(wrong.prepare(ctx, "merge", edit.clone()).is_err());
+            assert!(wrong
+                .include(&mut edit.clone(), &draft, "", false, |_| panic!(
+                    "read across vaults"
+                ))
+                .is_err());
+        }
+    }
+    // The same destination may receive an independently sealed copy
+    // between staging the publication and adding the direct alias.
+    let concurrent = prior.prepare(ctx, "merge", batch.clone()).unwrap();
+    assert!(concurrent.objects.is_empty());
+    assert_eq!(concurrent.save.objects, stored.save.objects);
+    // A stale view of the same vault cannot publish references that
+    // have never been received and are not in the staged package.
+    assert!(main.prepare(ctx, "merge", reused.clone()).is_err());
+    let existing = prior.prepare(ctx, "merge", reused).unwrap();
+    assert!(existing.objects.is_empty());
+    assert_eq!(existing.save.objects, stored.save.objects);
+    assert!(prior.receive(&existing.save, &stored.objects).unwrap());
+    let merged = main.prepare(ctx, "merge", batch).unwrap();
+    assert_eq!(merged.objects.len(), 1);
+    assert_ne!(source.save.objects, merged.save.objects);
+    accept(&mut main, &merged);
+    for name in ["a.png", "b.png", "c.png"] {
+        let key = format!("{page}/{name}");
+        assert_eq!(
+            main.read("", &key, |id| Ok(merged.objects[id].clone()))
+                .unwrap()
+                .as_ref(),
+            Some(&photo)
+        );
+    }
+}

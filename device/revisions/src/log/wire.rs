@@ -131,7 +131,7 @@ pub(super) fn expand(packed: &[u8]) -> R<Vec<u8>> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct Chunks {
     pub len: u64,
     pub digest: [u8; 32],
@@ -150,7 +150,13 @@ pub(super) enum Step {
 }
 
 impl Chunks {
-    pub fn store(vault: &Vault, kind: &str, bytes: &[u8], objects: &mut Objects) -> R<Self> {
+    pub fn store(
+        vault: &Vault,
+        kind: &str,
+        bytes: &[u8],
+        digest: [u8; 32],
+        objects: &mut Objects,
+    ) -> R<Self> {
         let mut ids = Vec::new();
         for chunk in bytes.chunks(PIECE) {
             let sealed = vault.encrypt(Kind::Data, chunk, kind)?;
@@ -160,7 +166,7 @@ impl Chunks {
         }
         Ok(Self {
             len: bytes.len() as u64,
-            digest: Sha256::digest(bytes).into(),
+            digest,
             ids,
         })
     }
@@ -309,7 +315,13 @@ pub(super) fn frame(
     let frame = if packed.len() <= PIECE {
         Frame::Inline(packed)
     } else {
-        Frame::Indirect(Chunks::store(vault, "weft/frame/3", &packed, objects)?)
+        Frame::Indirect(Chunks::store(
+            vault,
+            "weft/frame/3",
+            &packed,
+            Sha256::digest(&packed).into(),
+            objects,
+        )?)
     };
     vault.encrypt(Kind::Revision, &encode(&frame)?, binding)
 }
