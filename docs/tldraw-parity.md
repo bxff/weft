@@ -191,7 +191,7 @@ The first stock PDF had 3,721 native paths and 24,675 samples. All RGB operands 
 
 The stock PDF used one width per path, taken from its first sample. Starting a highlighter at its tapered tip reduced all eight highlights to 0.25 native units in the first PDF. Starting at full width restored the intended width on all eight strokes in the second PDF. The native file retains the taper. The highlighter row's foreground overlap with its own browser crop was 2.40% in the original run and 90.56% in the revised run. The second crop had no missing pixels beyond the two-pixel tolerance and 1,035 extra pixels, chiefly around the squared PDF ends. The runs used freshly drawn SDK taps, whose seeded radii vary. The two SDK crops differ at 2,299 pixels. Using the **same original browser crop** with both PDFs gives 2.40% and 89.21% overlap. In that comparison the revision has 198 missing and 1,067 extra pixels beyond tolerance. Its mean absolute RGB channel error across the highlighter row falls from 20.954 to 2.742. The rightmost cap crosses the crop boundary in both runs. A separate check of the same eight inputs and 360 synthetic cases found identical local screen-model pixels with either cap traversal.
 
-A stock PDF is a separate rendering path. In particular, a pressure-sensitive line can lose its variable width in the PDF. Poppler reported an unknown `GSa` graphics state in the stock preamble and still rendered the ink streams. The original bytes were kept. These measurements do not establish the appearance of these pages in a live notebook view or on an RM2.
+A stock PDF is a separate rendering path. In particular, a pressure-sensitive line can lose its variable width in the PDF. Poppler reported an unknown `GSa` graphics state in the stock preamble and still rendered the ink streams. The original bytes were kept. The screen comparison below tests the notebook view separately. No RM2 was available.
 
 ### Reproduce the physical PDF comparison
 
@@ -202,3 +202,27 @@ The source pages came from [shape-paint](../e2e/shape-paint.spec.ts) and [shape-
 The [checker](../apps/web/bench/tablet-paint.ts) compares each live line with its stock PDFium path, including its paint order, color, alpha, width, coordinates and page resources. All 16 highlighters select Darken with stroke alpha 225/255. The other paths select Normal at alpha 1. For pixels it uses the saved camera and the page-center origin with no fitted registration. Foreground here means red below 171. That threshold misses some colored strokes, so the checker also reports full RGB errors. A miss or extra beyond tolerance means there is no counterpart within two pixels on each axis. A shifted comparison is a negative control. The flat color and patterned samples use the central 30 × 30 pixels per swatch and one outline pixel on each non-pattern swatch. The highlighter row spans y=448 through 607.
 
 The checker grades historical files. Use the two Playwright specs to exercise the current editor and projector. The snapshots are deliberately independent of new builds. Keep the original failed brush export alongside the revised export.
+
+### Physical Paper Pro notebook screens
+
+The [seven screen captures](../fixtures/tldraw-paint/screen/) show the stock notebook app with the original synthetic pages open. The tablet was in landscape at 270° and default zoom. These are device framebuffer pixels. Reflected color, ghosting, refresh behavior, lighting and an RM2 display still need separate evidence.
+
+Run `bun --no-env-file apps/web/bench/tablet-screen.ts` with ImageMagick available. The [checker](../apps/web/bench/tablet-screen.ts) verifies each capture's [SHA-256](../fixtures/tldraw-paint/screen/sha256.json), then uses the existing archive, native page and SDK image hashes. It never contacts a tablet. The fixed camera places page origin at (1080, 12) in a 2154 × 1632 capture with one screen pixel per native unit. The first palette grid confirmed that registration. Every scene uses it without a fitting pass.
+
+The browser comparison samples the nearest screen pixel at each saved SDK pixel center. Foreground uses the same red-below-171 threshold as the PDF check. Overlap is intersection over union. RGB error averages the absolute channel differences across each full crop, including white margins. All seven matching pairs had **zero missing and zero extra foreground pixels** beyond two pixels in either axis. The displaced control samples 24 browser pixels right and 18 down.
+
+| Browser crop | Overlap | Weakest cell | RGB error | Displaced misses |
+| --- | ---: | ---: | ---: | ---: |
+| Palette and fills | 98.20% | RGB checks below | 2.673 | 55,847 |
+| 20 silhouettes | 98.61% | 97.62% | 0.957 | 45,269 |
+| 12 path cells | 94.01% | 90.88% | 0.627 | 19,370 |
+| 20 original tap and sweep pairs | 96.81% | 60.79% | 0.282 | 23,538 |
+| Silhouettes after resizing and flipping | 98.53% | 97.41% | 0.937 | 48,213 |
+| Paths after editing | 94.02% | 90.88% | 0.626 | 19,288 |
+| 20 revised tap and sweep pairs | 96.67% | 60.79% | 0.288 | 23,814 |
+
+- At the same page coordinates, all 65 unpatterned cell centers and all 65 left-edge midpoints had identical browser and tablet RGB bytes. This includes the underlying black paper visible through `none`. Across the central 30 × 30 pixels in each non-pattern cell the largest channel difference was 1 out of 255. The same patches in the patterned cells had 9,175 differing pixels out of 11,700. Mean absolute channel error was 9.618, peak error 150, and maximum difference between swatch channel means 1.113 rounded up. The red threshold alone misses some warm colors.
+- Each 25-pixel-wide tap strip had at least 18 sampled foreground pixels. In the middle of a sweep the maximum vertical foreground count differed by at most two browser pixels. For small solid strokes, the browser covered rows 177–180 and the screen sample covered rows 176–179. This one-row displacement explains the low overlap despite the same four-row thickness.
+- The highlighter row matched its own browser crop at 99.06% before the first-sample change and 98.90% afterwards. The corresponding stock PDF values were 2.40% and 90.56%. With the **original browser crop held fixed**, revised screen overlap was 95.22%, with 445 missing pixels around the large tap and no extras beyond tolerance. The runs used freshly drawn taps with different radii. The first PDF failure did not reproduce in the original notebook view.
+
+The second comparison renders the archived native lines with Weft's Paper Pro model, independently of the browser crops. It checks the same native rectangle on every screen, x from 192 to 1961 and y from 36 to 1487, excluding the toolbar, page counter and scrollbar. Of 17,990,280 pixels, 644 differed in RGB. The largest channel error was 8 and two pixels changed foreground classification. Displacing the model by one pixel produced at least 3,851 red-channel errors larger than 8 per screen. These are replay results for historical downloads. Use the browser tests to check the current writer.
