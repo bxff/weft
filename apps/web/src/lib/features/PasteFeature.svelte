@@ -149,7 +149,7 @@
             On your reMarkable, the diagram becomes pen strokes.
             Circle a step, erase a line or sketch a different path.
         </p>
-        <a class="wf-link" href="/docs/paste">What you can paste &rarr;</a>
+        <a class="wf-link" href="/docs/editing#paste-on-the-canvas">What you can paste &rarr;</a>
     </div>
 </section>
 

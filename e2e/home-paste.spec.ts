@@ -12,8 +12,9 @@ test('the homepage and the paste guide give the reader the same two lines to cop
     const source = 'flowchart LR\nIdea --> Draft --> Publish'
     expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(source)
     await feature.getByRole('link', { name: /What you can paste/ }).click()
-    await expect(page).toHaveURL(/\/docs\/paste$/)
-    await expect(page.getByRole('heading', { level: 1 })).toHaveText('Copy and paste')
+    await expect(page).toHaveURL(/\/docs\/editing#paste-on-the-canvas$/)
+    const section = page.getByRole('heading', { name: 'Paste on the canvas' })
+    await expect(section).toBeInViewport()
     expect(await page.locator('main pre code').first().innerText()).toBe(source)
 })
 

@@ -3,17 +3,28 @@ title: Editing and sync
 description: Check a save, understand overlapping edits and restore a page.
 ---
 
-Draw, type or edit layers in an open notebook. To add an image, paste or drop a PNG or JPEG up to 20 MiB.
+Draw, type or edit layers in an open notebook.
 
 Try drawing a rectangle in the browser and opening it on your tablet. The tablet sees pen strokes. Weft keeps a [link between the rectangle and those strokes](/docs/sync#how-a-page-fits-together) so you can select and resize it in the browser.
 
 ## Paste on the canvas
 
-Click the paper and press **⌘V** on Mac or **Ctrl+V** on Windows or Linux. While you’re typing, paste inserts text at the caret. See [Copy and paste](/docs/paste) for photos, files, text and a [Mermaid diagram you can try](/docs/paste#try-a-mermaid-diagram).
+Click the paper and press **⌘V** on Mac or **Ctrl+V** on Windows or Linux. While you’re typing, paste inserts text at the cursor. **Undo** removes the whole paste.
 
-### Paste from tldraw
+- <span id="paste-from-tldraw"></span>**tldraw and tldraw Office** keep shapes, labels, strokes and groups editable. Copy arrows with the boxes they connect. Use embedded PNG or JPEG images at full opacity, without crops or links. **Copy as PNG** gives you one picture.
+- **Excalidraw** supports basic shapes, labels, lines, arrows and freehand strokes. Styles can differ. Leave out frames and images.
+- **Text and links** stay editable, including numbers, JSON and supported formatting. Links don’t fetch previews. You can also paste one UTF-8 text, Markdown, JSON or Mermaid file up to 256 KiB.
+- **PNG and JPEG** become separate photos, up to 20 MiB each. Weft converts static, self-contained SVGs to PNG and tells you. If a file or drawing selection is unsupported, try copying the supported parts separately.
+- **Mermaid** flowcharts, sequence diagrams, state diagrams and mind maps become editable shapes. Paste a complete diagram or a Markdown block labeled `mermaid`. If conversion fails or the tools are unavailable offline, Weft keeps the source as text.
 
-Select the boxes and arrows together and choose **Copy** in tldraw or tldraw Office. In Weft, paste on the paper to keep the drawing editable. [See which objects and images you can copy](/docs/paste#copy-from-tldraw).
+Try copying both lines. After pasting, choose **Ungroup**, click the paper and drag **Draft**. Both arrows follow.
+
+```text
+flowchart LR
+Idea --> Draft --> Publish
+```
+
+To keep the code as text, use **⇧⌘V** or **Ctrl+Shift+V**. To place a paste at the pointer, turn on **Preferences → Paste at cursor**.
 
 ## Find a page
 
