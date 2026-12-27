@@ -3,7 +3,7 @@
     import { syncUpdate } from '../../../../../device/revisions/offline'
     import { Archive, ArrowLeft, Check, ChevronDown, Eye, GitBranch, History, Pencil, Plus, RefreshCw, Share2, X } from '@lucide/svelte'
     import type { Branches, BranchSummary, Review, Resolution, ShareKey } from '../../../../../device/revisions/branches'
-    import { shareUrl } from './link'
+    import { shareLinks } from './link'
     import BranchReview from './BranchReview.svelte'
 
     let { current, displayed, pages, index, paper, disabled, local, version, relay, perform, changed, templates }: {
@@ -37,7 +37,7 @@
     let loaded = $state(false)
     let mainPreviewAt = $state<number>()
     let mainPreviewPage = $state<number>()
-    let pageOnly = $state(false)
+    let scope = $state<'all' | 'page' | 'embed'>('all')
     const multiple = $derived(pages.length > 1)
     const archived = $derived(rows.filter(row => row.state !== 'active'))
     const active = $derived(rows.find(row => row.id === current?.id))
@@ -52,9 +52,10 @@
     let name = $state('')
     let field = $state<HTMLInputElement>()
     let review = $state.raw<Review>()
-    let link = $state.raw<{ access: Role; url: string }>()
+    let link = $state.raw<{ access: Role; url: string; embed?: string }>()
     let linkField = $state<HTMLInputElement>()
-    let copied = $state(false)
+    let embedField = $state<HTMLInputElement>()
+    let copied = $state<'url' | 'embed'>()
     let revoking = $state<Role>()
     const title = $derived(screen === 'create' ? 'Create branch' : screen === 'rename' ? 'Rename branch'
         : screen === 'archive' ? 'Archive branch?' : screen === 'activity' ? 'Recent activity'
@@ -63,11 +64,12 @@
 
     function show(next: Screen, row?: BranchSummary) {
         screen = next
-        pageOnly = false
+        scope = 'all'
         selected = row
         name = row?.name ?? ''
         error = ''
-        stale = copied = false
+        stale = false
+        copied = undefined
         link = revoking = undefined
         if (next !== 'review') review = undefined
         if (next === 'create' || next === 'rename') void tick().then(() => {
@@ -87,6 +89,8 @@
         if ((cause instanceof Error ? cause.message : cause) === 'Branch predates a restored page')
             return 'This branch and Main use different versions of a restored page. Your edits are saved. Start a new branch from Main.'
         if (sharing === 'image') return 'A linked photo is missing or can’t be displayed. Check the photos on this branch.'
+        if (sharing === 'embed') return 'Weft couldn’t print this page in full. Check its length, images and template before trying again.'
+        if (sharing === 'opacity') return 'Weft can’t embed pages with transparent shapes or groups. Choose another page or version.'
         if (sharing === 'shape') return 'A shape can’t be shared safely. Check for external links and unsupported formatting.'
         if ((cause as { paper?: boolean })?.paper) return active?.links.includes('edit')
             ? 'A guest edited an earlier page or PDF. Revoke the edit link in Share to keep those edits separate and continue.'
@@ -171,31 +175,32 @@
 
     function disclose(access: Role, create: boolean) {
         revoking = link = undefined
-        copied = false
-        const focus = { id: pages[index]!, number: index + 1, total: pages.length, only: access === 'view' && pageOnly }
+        copied = undefined
+        const embed = create && access === 'view' && scope === 'embed'
+        const focus = { id: pages[index]!, number: index + 1, total: pages.length, only: access === 'view' && scope !== 'all' }
         void execute(async branches => {
-            const invitation = create ? await branches.share(access, displayed, focus, directoryRevision)
+            const selection = embed ? { ...focus, print: (await import('../cover-render')).printNotebookPage } : focus
+            const invitation = create ? await branches.share(access, displayed, selection, directoryRevision)
                 : await branches.link(access, directoryRevision)
-            // A single-sheet preview already opens on its only sheet. Its
-            // original position belongs to the owner, never to the link.
-            const startPage = invitation.focus?.only || invitation.focus?.total === 1 ? undefined : invitation.focus?.id
-            link = { access, url: shareUrl({ ...invitation, startPage }, relay) }
+            link = { access, ...shareLinks(invitation, relay) }
             await tick()
-            linkField?.select()
+            const field = embedField ?? linkField
+            field?.select()
         })
     }
 
-    async function copy() {
-        if (!link) return
+    async function copy(kind: 'url' | 'embed') {
+        if (!link?.[kind]) return
         error = ''
         const invitation = link
         try {
-            await navigator.clipboard.writeText(invitation.url)
-            if (link === invitation) copied = true
+            await navigator.clipboard.writeText(link[kind])
+            if (link === invitation) copied = kind
         } catch {
             if (link !== invitation) return
-            linkField?.select()
-            error = 'Select and copy the link above.'
+            const field = kind === 'embed' ? embedField : linkField
+            field?.select()
+            error = kind === 'embed' ? 'Select and copy the embed code above.' : 'Select and copy the link above.'
         }
     }
 </script>
@@ -300,13 +305,22 @@
                     {:else if enabled}
                         <p>This older link includes future edits. Revoke it to share a fixed preview.</p>
                     {:else}
-                        {#if multiple}
+                        {#if multiple || !paper}
                             <fieldset class="scope" disabled={working || local}>
                                 <legend class="sr-only">Pages in the preview</legend>
-                                <label><input type="radio" bind:group={pageOnly} value={false} /> All pages</label>
-                                <label><input type="radio" bind:group={pageOnly} value={true} /> This page only</label>
+                                <label><input type="radio" bind:group={scope} value="all" /> {multiple ? 'All pages' : 'Page link'}</label>
+                                {#if multiple}
+                                    <label><input type="radio" bind:group={scope} value="page" /> This page only</label>
+                                {/if}
+                                {#if !paper}
+                                    <label><input type="radio" bind:group={scope} value="embed" /> Embed this page</label>
+                                {/if}
                             </fieldset>
-                            <p>{pageOnly ? 'Page ' + (index + 1) + ' only.' : 'Opens on page ' + (index + 1) + '.'}
+                        {/if}
+                        {#if scope === 'embed'}
+                            <p>Share a fixed picture of page {index + 1} only. The host and anyone who can read the code get the link and its key.</p>
+                        {:else if multiple}
+                            <p>{scope === 'page' ? 'Page ' + (index + 1) + ' only.' : 'Opens on page ' + (index + 1) + '.'}
                                 Later edits stay private.</p>
                         {:else}
                             <p>Share a preview of this version. Later edits stay private.</p>
@@ -322,13 +336,13 @@
                 <div class="actions">
                     {#if link?.access !== access}
                         <button class="wf-dialog-button" disabled={working || local} onclick={() => disclose(access, !enabled)}>
-                            {enabled ? 'Show' : 'Create'} {access} link
+                            {#if access === 'view' && !enabled && scope === 'embed'}Create embed{:else}{enabled ? 'Show' : 'Create'} {access} link{/if}
                         </button>
                     {:else}
                         <input class="wf-dialog-input" bind:this={linkField} readonly value={link.url}
                             aria-label={access === 'view' ? 'View link' : 'Edit link'} autocomplete="off"
                             spellcheck="false" onfocus={event => event.currentTarget.select()} />
-                        <button class="wf-dialog-button primary" disabled={working} onclick={copy}>{copied ? 'Copied' : 'Copy link'}</button>
+                        <button class="wf-dialog-button" class:primary={!link.embed} disabled={working} onclick={() => copy('url')}>{copied === 'url' ? 'Copied' : 'Copy link'}</button>
                     {/if}
                     {#if enabled}
                         {#if revoking === access}
@@ -343,6 +357,14 @@
                         {/if}
                     {/if}
                 </div>
+                {#if access === 'view' && link?.embed}
+                    <p class="fine">Paste this HTML between blank lines in Braid. The host and anyone with the code can view and save the page. Revoking the link won’t erase saved copies.</p>
+                    <div class="actions">
+                        <input class="wf-dialog-input" bind:this={embedField} readonly value={link.embed}
+                            aria-label="Embed code" autocomplete="off" spellcheck="false" onfocus={event => event.currentTarget.select()} />
+                        <button class="wf-dialog-button primary" disabled={working} onclick={() => copy('embed')}>{copied === 'embed' ? 'Copied' : 'Copy embed'}</button>
+                    </div>
+                {/if}
                 {#if access === 'edit' && enabled}
                     <div class="actions">
                         <button class="wf-link" disabled={working || local} onclick={() => compare('update')}>Update from Main</button>
@@ -357,8 +379,9 @@
         {/if}
         <details class="fine">
             <summary>More about public links</summary>
-            <p>Guests can save shared photos and their metadata. They can’t see page names or your private history.</p>
-            <p class="mt-2">Templates appear as images or blank paper if unavailable. Editors can draw and erase on existing pages,
+            <p>Ordinary links can include photos and their metadata. An embed contains only a picture of the page.
+                Guests can’t see page names or your private history.</p>
+            <p class="mt-2">Ordinary links show blank paper for unavailable templates. Editors can draw and erase on existing pages,
                 using up to 64 MiB of your storage. Open their branch to sync edits.</p>
             <p class="mt-2">Revoking a link stops future access. People can keep copies they already received.</p>
         </details>

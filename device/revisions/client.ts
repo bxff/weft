@@ -2721,7 +2721,7 @@ export class Notebook {
         const [share] = await Promise.all([verifyInvitation(relay,invitation,signal), init()])
         signal.throwIfAborted()
         const {token,role,stream:library,key}=share
-        if(expected && role!==expected) throw Error('This link has changed')
+        if(expected && role!==expected) throw Object.assign(Error('This link has changed'), {sharing:'role'})
         const info={relay:origin(relay),library,key}
         const store=role==='edit' && globalThis.indexedDB ? new BrowserStorage('weft-guest/'+library) : new MemoryStorage()
         const stream=new Stream(info,{store,token:async()=>token,signal,guest:role})

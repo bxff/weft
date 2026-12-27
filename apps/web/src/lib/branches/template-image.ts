@@ -1,4 +1,5 @@
 import { renderTemplateSvg } from '@weft/rm-ink/pure'
+import { notebookWidth } from '@weft/rm-ink/sheet'
 
 type Sheet = [string, 'png', string]
 
@@ -20,7 +21,7 @@ export async function validTemplateImage(kind: unknown, data: unknown) {
 
 // Send what the page renderer draws. A source file may carry a device ID,
 // custom name, unused DSL constants, SVG metadata or image comments.
-export async function templateImage(file: unknown): Promise<Sheet | undefined> {
+export async function templateImage(file: unknown, page?: { pro: boolean; w: number; h: number }): Promise<Sheet | undefined> {
     if (!Array.isArray(file) || typeof file[2] !== 'string' || file[2].length > 700_000) return
     let [, kind, data] = file
     try {
@@ -29,7 +30,14 @@ export async function templateImage(file: unknown): Promise<Sheet | undefined> {
                 Uint8Array.from(atob(data), c => c.charCodeAt(0))))
             if (!Array.isArray(template.items)) return
             const landscape = template.orientation === 'landscape'
-            const svg = renderTemplateSvg(template, landscape ? { width: 2160, height: 1620 } : { width: 1620, height: 2160 })
+            // Match TemplatePanel's centered writing area and repeat pitch.
+            // An ordinary share still uses a single Paper Pro screen.
+            const pro = page?.pro ?? true
+            const width = notebookWidth(pro, landscape)
+            const svg = renderTemplateSvg(template, {
+                width, height: notebookWidth(pro, !landscape),
+                ...(page && { viewportWidth: page.w, viewportX: (width - page.w) / 2, fillHeight: page.h }),
+            })
             if (svg.length > 512 << 10) return
             let binary = ''
             for (const byte of new TextEncoder().encode(svg)) binary += String.fromCharCode(byte)

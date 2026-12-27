@@ -16,6 +16,9 @@
     let editor = $state.raw<ReturnType<typeof SharedNotebook>>()
     let invitation: Invitation | undefined
     let relay = ''
+    // Keep the presentation fixed across hash changes after the router
+    // removes the query and fragment. The grant still decides access.
+    const embed = typeof location !== 'undefined' && new URLSearchParams(location.search).has('embed')
     let message = $state('')
     let retry = $state(false)
     let recovery = $state.raw<GuestRecovery>([])
@@ -33,13 +36,14 @@
         session = undefined
     }
 
-    function failed(reason: 'denied' | 'open' | 'invalid' | 'update', copies?: GuestRecovery) {
+    function failed(reason: 'denied' | 'open' | 'invalid' | 'update' | 'embed', copies?: GuestRecovery) {
         stop()
         if (reason === 'denied' && copies) recovery = copies
         retry = reason === 'open' || reason === 'update'
         if (!retry) invitation = undefined
         message = reason === 'denied' ? 'This link no longer gives access. Ask the owner for a new link.'
             : reason === 'update' ? syncUpdate
+            : reason === 'embed' ? 'This link isn’t a page embed. Ask the owner for the embed code.'
             : reason === 'invalid' ? 'This link is incomplete. Open the original link from the owner.'
             : 'Couldn’t open this notebook. Check your connection and try again.'
     }
@@ -57,17 +61,18 @@
         try {
             // The address bar has already been scrubbed. Fetch only app code
             // in parallel with verification. No notebook is opened on denial.
-            void loadNotebookEditor().catch(() => {})
+            if (!embed) void loadNotebookEditor().catch(() => {})
             const shell = import('$lib/branches/SharedNotebook.svelte')
             const access = import('../../../../../device/revisions/client')
             const [client, { default: Editor }] = await Promise.all([access, shell])
             current.signal.throwIfAborted()
-            const { book, share } = await client.Notebook.openInvitation(relay, request, current.signal)
+            const { book, share } = await client.Notebook.openInvitation(relay, request, current.signal, embed ? 'view' : undefined)
             if (active !== current) return book.close()
             session = { book, share, startPage: request.startPage, signal: current.signal, Editor }
         } catch (cause) {
             if (active !== current) return
-            const status = (cause as { status?: number })?.status
+            const { status, sharing } = cause as { status?: number; sharing?: string }
+            if (embed && sharing === 'role') return failed('embed')
             failed(status === 426 ? 'update' : status === 401 || status === 403 || status === 404 ? 'denied' : 'open')
         } finally { clearTimeout(timeout) }
     }
@@ -96,6 +101,7 @@
             if (!live || turn !== navigation) return
             invitation = parseInvitation(fragment)
             if (!invitation) return failed('invalid')
+            if (embed && invitation.startPage) return failed('embed')
             try { relay = publicRelay(fragment) } catch { return failed('invalid') }
             await open()
         }
@@ -121,7 +127,7 @@
 
 {#if session}
     {#key session}
-        <session.Editor bind:this={editor} book={session.book} share={session.share}
+        <session.Editor bind:this={editor} book={session.book} share={session.share} {embed}
             startPage={session.startPage} signal={session.signal} {failed} />
     {/key}
     {#if message}<p class="fixed top-16 left-3 z-[999] bg-gray-0 p-3" role="alert">{message}</p>{/if}

@@ -1,5 +1,5 @@
 import { origin } from '../../../../../device/revisions/relay-access'
-import type { ShareKey } from '../../../../../device/revisions/branches'
+import type { ShareKey, StoredLink } from '../../../../../device/revisions/branches'
 
 export type Invitation = Pick<ShareKey, 'stream' | 'token' | 'key'> & { startPage?: string }
 
@@ -14,6 +14,21 @@ export function shareUrl(invitation: Invitation, relay: string, app = location.o
     const fragment = version + stream + '.' + (startPage === undefined ? '' : startPage + '.') + token + '.' + key
     if (!parseInvitation(fragment)) throw Error('Invalid sharing link')
     return shell + '/share' + fragment
+}
+
+// Only the verified owner record knows how a preview was made. A v1 URL
+// alone could also open a whole book, a live view or an editing branch.
+export function shareLinks(link: StoredLink, relay: string, app = location.origin,
+    configured = import.meta.env.PUBLIC_CLOUD_URL || app) {
+    const { focus, stream, token, key } = link
+    const start = focus && !focus.only && focus.total > 1 ? { startPage: focus.id } : {}
+    const url = shareUrl({ stream, token, key, ...start }, relay, app, configured)
+    if (link.role !== 'view' || link.snapshot === undefined || !focus?.only || !focus.embed) return { url }
+    const frame = new URL(url)
+    frame.search = '?embed'
+    const src = frame.href.replaceAll('&', '&amp;').replaceAll('"', '&quot;')
+    const embed = `<iframe title="Weft page preview" src="${src}" width="100%" height="620" style="border:0" loading="lazy" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin"></iframe>`
+    return { url, embed }
 }
 
 export function parseInvitation(fragment: string): Invitation | undefined {

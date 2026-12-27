@@ -141,6 +141,30 @@ test('an empty prior catalogue means Main only, private draft metadata defaults 
     }
 })
 
+test('only a fixed single page can opt in to embedding and old owner records stay ordinary links', async () => {
+    const { branches, main, catalogue, adapter, grants } = fixture()
+    const old = { id: page, number: 1, total: 1, only: true }
+    const focus = { ...old, print: async () => text('printed') }
+    await expect(branches.share('view', main.version(), { ...focus, only: false })).rejects.toMatchObject({ status: 412 })
+    await expect(branches.share('edit', main.version(), focus)).rejects.toMatchObject({ status: 412 })
+    expect(grants.size).toBe(0)
+    const invitation = await branches.share('view', main.version(), focus)
+    expect(invitation.focus).toEqual({ ...old, embed: true })
+    const reopen = new Branches(adapter)
+    expect(await reopen.link('view')).toEqual(invitation)
+    const save = (value: unknown) => catalogue.commit(new Map([['preview/main', encode({
+        format: 1, link: { ...invitation, focus: value },
+    })]]))
+    await save({ ...old, embed: true, only: false })
+    await expect(reopen.directory()).rejects.toThrow('Invalid branch directory')
+    await save({ ...old, embed: 'true' })
+    await expect(reopen.directory()).rejects.toThrow('Invalid branch directory')
+    await save(old)
+    expect((await reopen.link('view')).focus).toEqual(old)
+    await save(undefined)
+    expect((await reopen.link('view')).focus).toBeUndefined()
+})
+
 test('create freezes a selected Main version and branch lifecycle never rewrites Main', async () => {
     const { branches, current, main, adapter } = fixture()
     const selected = main.version()

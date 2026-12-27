@@ -2,6 +2,9 @@ import type { Stream } from './stream'
 
 export type BranchKey = { stream: string; key: string }
 export type ShareFocus = { id: string; number: number; total: number; only: boolean }
+export type PagePrinter = (ink: Uint8Array, photo: (name: string) => Promise<Uint8Array | undefined>,
+    signal: AbortSignal, template?: unknown[]) => Promise<Uint8Array>
+export type ShareSelection = ShareFocus & { print?: PagePrinter }
 export type ShareKey = BranchKey & { role: 'view' | 'edit'; generation: 1; token: string }
 export type Frozen = { stream: Stream; version: string; pin: string; tag: string }
 export type Conflict = { id: string; key: string; path: string[]; label: string; main: string; branch: string }
@@ -56,7 +59,7 @@ export interface BranchLog {
     }>
     result(plan: BranchPlan, action: 'merge' | 'update', choices: Resolution[], page: string):
         Promise<Awaited<ReturnType<BranchLog['preview']>> | undefined>
-    project(source: Frozen, shared: Stream, previewVersion?: string, focus?: ShareFocus): Promise<void>
+    project(source: Frozen, shared: Stream, previewVersion?: string, focus?: ShareSelection): Promise<void>
     receive(shared: Stream, branch: Stream): Promise<void>
 }
 
@@ -64,7 +67,7 @@ type Action = 'merge' | 'update'
 type Role = ShareKey['role']
 // A timestamp is private directory metadata. Older view links have no
 // timestamp and continue receiving live updates until the owner revokes them.
-type StoredLink = ShareKey & { snapshot?: number; focus?: ShareFocus }
+export type StoredLink = ShareKey & { snapshot?: number; focus?: ShareFocus & { embed?: true } }
 type State = 'active' | 'archived' | 'merged'
 const events = ['created', 'renamed', 'archived', 'restored', 'updated', 'merged',
     'shared-view', 'shared-edit', 'revoked-view', 'revoked-edit', 'recovered'] as const
@@ -117,7 +120,8 @@ const timestamp = (value: unknown): value is number =>
 const focusOf = (focus: unknown): focus is ShareFocus => object(focus) &&
     scalar(focus.id, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i) &&
     typeof focus.number === 'number' && Number.isSafeInteger(focus.number) && focus.number > 0 &&
-    typeof focus.total === 'number' && Number.isSafeInteger(focus.total) && focus.total >= focus.number && typeof focus.only === 'boolean'
+    typeof focus.total === 'number' && Number.isSafeInteger(focus.total) && focus.total >= focus.number && typeof focus.only === 'boolean' &&
+    (focus.embed === undefined || focus.embed === true && focus.only)
 const isLink = (link: unknown): link is StoredLink => object(link) && address(link.stream) && secret(link.key) &&
     role(link.role) && link.generation === 1 && scalar(link.token, /^weft_share_[a-f0-9]{64}$/) &&
     (link.snapshot === undefined || link.role === 'view' && timestamp(link.snapshot)) &&
@@ -468,9 +472,11 @@ export class Branches {
         return summary(entry)
     }
 
-    async share(access: Role, version?: string, page?: ShareFocus, directoryRevision?: string) {
-        if (page !== undefined && (!focusOf(page) || page.only && access !== 'view')) throw stale()
+    async share(access: Role, version?: string, page?: ShareSelection, directoryRevision?: string) {
+        if (page !== undefined && (!focusOf(page) || page.only && access !== 'view' ||
+            page.print !== undefined && (!page.only || typeof page.print !== 'function'))) throw stale()
         const focus = page && { id: page.id, number: page.number, total: page.total, only: page.only }
+        const print = page?.print
         // Give a new editor their own private working branch. If publication
         // fails, the owner can fix the branch and retry without creating a second one.
         const created = access === 'edit' && !this.current ? await this.create(undefined, version, directoryRevision) : undefined
@@ -492,7 +498,7 @@ export class Branches {
         const link: StoredLink = {
             ...newKey(), role: access, generation: 1, token: 'weft_share_' + random(),
             ...(access === 'view' && { snapshot: Date.now() }),
-            ...(focus && { focus }),
+            ...(focus && { focus: print ? { ...focus, embed: true } : focus }),
         }
         const tokenHash = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(link.token))))
         const pending = random()
@@ -502,7 +508,8 @@ export class Branches {
             }))
             if (grant.stream !== link.stream || grant.role !== access || grant.generation !== 1) throw invalid()
             const target = await this.log.open(keyOf(link), true, 'fresh')
-            await this.log.project(source, target, access === 'view' ? version ?? source.version : undefined, focus)
+            await this.log.project(source, target, access === 'view' ? version ?? source.version : undefined,
+                focus && print ? { ...focus, print } : focus)
             if (stream !== this.log.current) throw stale()
             const sources = [source, frozen(target)]
             if (entry) {

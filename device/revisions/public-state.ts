@@ -1,6 +1,6 @@
 import { document_pages, guest_assets, guest_ink, new_catalogue, valid_asset_filename, valid_image } from '../target/revisions/weft_revisions.js'
 import { isPageOverlay } from '../../packages/sync-engine/src/types'
-import type { Frozen, ShareFocus } from './branches'
+import type { Frozen, ShareSelection } from './branches'
 import type { Stream } from './stream'
 
 const decoder = new TextDecoder('utf-8', { fatal: true })
@@ -12,7 +12,7 @@ const hash = (source: Frozen, key: string) => source.stream.fingerprint(source.v
 type Snapshot = Map<string, Uint8Array>
 type Sheet = { id: string; template?: { value: unknown }; redir?: { value: number } }
 
-function reject(reason: 'source' | 'ink' | 'edit' | 'image' | 'shape' | 'catalogue' | 'recovered'): never {
+function reject(reason: 'source' | 'ink' | 'edit' | 'image' | 'shape' | 'catalogue' | 'recovered' | 'embed' | 'opacity'): never {
     throw Object.assign(Error('Cannot share this notebook'), { sharing: reason })
 }
 
@@ -42,13 +42,10 @@ async function pdfBackground(output: Snapshot, source: Frozen, indexes: number[]
 
 type ReadTemplates = () => Promise<Uint8Array | undefined>
 
-async function templates(output: Snapshot, names: Set<string>, load?: ReadTemplates) {
+async function templates(output: Snapshot, names: Set<string>, filesByName?: Record<string, unknown>) {
     const selected = new Map<string, string>()
-    if (!names.size || !load) return selected
-    const bytes = await load()
-    if (!bytes || bytes.length > 4 << 20) return selected
+    if (!filesByName) return selected
     const { templateImage } = await import('../../apps/web/src/lib/branches/template-image')
-    const filesByName = decode(bytes)
     const sheets: Record<string, string[]> = {}
     let total = 0
     for (const name of names) {
@@ -67,7 +64,7 @@ async function templates(output: Snapshot, names: Set<string>, load?: ReadTempla
 }
 
 async function catalogue(source: Frozen, output: Snapshot, inspect = false, audience?: Frozen, load?: ReadTemplates,
-    focus?: ShareFocus) {
+    focus?: ShareSelection) {
     const bytes = await read(source, 'content')
     if (!bytes) reject('catalogue')
     const all = document_pages(bytes)
@@ -78,6 +75,7 @@ async function catalogue(source: Frozen, output: Snapshot, inspect = false, audi
     // published, with a PDF catalogue and no reference to the archive.
     const book = content.fileType === 'epub'
     const pdf = content.fileType === 'pdf' || book
+    if (pdf && focus?.print) reject('embed')
     if (book && inspect) reject('source')
     if (pdf && !focus?.only && book !== !!hash(source, 'epub')) reject('source')
     if (!pdf && (content.fileType && content.fileType !== 'notebook' || content.formatVersion !== 2 ||
@@ -114,7 +112,19 @@ async function catalogue(source: Frozen, output: Snapshot, inspect = false, audi
         const name = !pdf && sheets.get(id)?.template?.value
         return typeof name === 'string' && name ? name : 'Blank'
     })
-    const paper = await templates(output, new Set(names.filter(name => name !== 'Blank')), load)
+    const wanted = new Set(names.filter(name => name !== 'Blank'))
+    const filesByName = wanted.size ? await load?.() : undefined
+    const available = filesByName && filesByName.length <= 4 << 20 ? decode(filesByName) : undefined
+    if (focus?.print) {
+        // Only the local printer sees this file. Repeating templates need
+        // the measured page geometry before they can be rasterized.
+        const name = names[0]!
+        if (name === 'Blank') return { ids, sparse: false }
+        const template = available && Object.hasOwn(available, name) && available[name]
+        if (!Array.isArray(template)) reject('embed')
+        return { ids, sparse: false, template }
+    }
+    const paper = await templates(output, wanted, available)
     const pages = ids.map((id, i) => ({
         id, fileIndex: pdf && indexes[i]! >= 0 ? indexes[i] : undefined,
         template: paper.get(names[i]!) ?? 'Blank',
@@ -149,7 +159,8 @@ async function image(source: Frozen, page: string, name: string) {
     return bytes
 }
 
-async function page(source: Frozen, id: string, output?: Snapshot, sparse = false, privateMerge = false, preview = false) {
+async function page(source: Frozen, id: string, output?: Snapshot, sparse = false, privateMerge = false,
+    preview: boolean | 'embed' = false) {
     const raw = await read(source, id + '/ink')
     let ink: Uint8Array | undefined
     let recovered = false
@@ -168,6 +179,7 @@ async function page(source: Frozen, id: string, output?: Snapshot, sparse = fals
     const assets = new Set(ink ? guest_assets(ink) : [])
     const overlay = await read(source, id + '/overlay')
     if (overlay) {
+        let translucent = false
         try {
             if (overlay.length > 16 << 20) reject('shape')
             const value: unknown = decode(overlay)
@@ -179,9 +191,13 @@ async function page(source: Frozen, id: string, output?: Snapshot, sparse = fals
             if (view.shapes.length || !output) {
                 const { safeOverlay } = await import('../../apps/web/src/lib/branches/shape-guard')
                 if (!ink || !safeOverlay(view, ink)) reject('shape')
+                // Shape and group opacity lives in the browser overlay. The
+                // native ink alone could make an invisible label readable.
+                translucent = preview === 'embed' && view.shapes.some(s => s.opacity !== undefined && s.opacity !== 1)
                 output?.set(id + '/overlay', encode(view))
             }
         } catch { reject(recovered ? 'recovered' : 'shape') }
+        if (translucent) reject('opacity')
     }
     return assets
 }
@@ -189,13 +205,13 @@ async function page(source: Frozen, id: string, output?: Snapshot, sparse = fals
 /** Construct only a new visible notebook, never a filtered private history.
  * Read every resource from the same immutable source. */
 export async function publicState(source: Frozen, audience?: Frozen, load?: ReadTemplates, preview = false,
-    focus?: ShareFocus): Promise<Snapshot> {
-    if (focus?.only && !preview) reject('source')
+    focus?: ShareSelection): Promise<Snapshot> {
+    if (focus?.only && !preview || focus?.print && !focus.only) reject('source')
     if (audience && (!audience.stream.connection.shared || audience.stream.connection.guest)) reject('source')
     const output: Snapshot = new Map()
-    const { ids, sparse } = await catalogue(source, output, false, audience, load, focus)
+    const { ids, sparse, template } = await catalogue(source, output, false, audience, load, focus)
     for (const id of ids) {
-        const assets = await page(source, id, output, sparse, false, preview)
+        const assets = await page(source, id, output, sparse, false, focus?.print ? 'embed' : preview)
         if (sparse && !output.has('pdf') && !output.has(id + '/ink')) {
             // A PDF can omit its blank ink file. Its standalone notebook cannot.
             const { RmDocument } = await import('../../packages/rm-format/src/index')
@@ -216,7 +232,18 @@ export async function publicState(source: Frozen, audience?: Frozen, load?: Read
             }
         }
     }
-    return output
+    if (!focus?.print) return output
+    // The normal projection can include original photos (including EXIF),
+    // actor IDs and editable shapes. Keep it local. The fresh share receives
+    // only the painted pixels and a new, anonymous one-sheet catalogue.
+    const ink = output.get(focus.id + '/ink')
+    if (!ink) reject('ink')
+    try {
+        const pdf = await focus.print(ink, async name => output.get(focus.id + '/' + name), source.stream.signal, template)
+        const [, sheet] = decode(new_catalogue(encode({ name: 'Shared', parent: '', createdTime: 0,
+            pages: [{ id: crypto.randomUUID(), fileIndex: 0 }], pdfPages: 1, orientation: 'portrait' })))
+        return new Map([['content', encode({ ...sheet, weftEmbed: 1 })], ['pdf', pdf]])
+    } catch { reject('embed') }
 }
 
 type Verified = {

@@ -249,6 +249,92 @@ test('a blank inserted sheet can be published without reading or attaching the o
     expect(guest_assets(output.get(ink)!)).toHaveLength(0)
 })
 
+test('an embed prints only the chosen page and discards all source files and identities', async () => {
+    const doc = RmDocument.empty(authorUuid)
+    photo(doc)
+    const shape = label(stroke(doc).itemId.part2)
+    const values = source(doc).set(file, png).set(overlay, encode({ shapes: [shape] }))
+    const pages = [previous, page].map((id, i) => ({ id, idx: { value: i ? 'ab' : 'aa' }, template: { value: 'Blank' } }))
+    values.set('content', encode({ ...content, cPages: { pages } }))
+    values.set(previous + '/ink', encode(secret))
+    values.set('page-' + page + '/name', encode(secret))
+    const reads: string[] = []
+    const printed = encode('painted page')
+    const focus = { id: page, number: 2, total: 2, only: true }
+    const output = await publicState(frozen(values, reads), undefined, undefined, true, {
+        ...focus, async print(ink, read) {
+            expect(guest_assets(ink)).toEqual([asset + '.png'])
+            expect(await read(asset + '.png')).toEqual(png)
+            expect(await read('../' + previous + '/ink')).toBeUndefined()
+            return printed
+        },
+    })
+    expect(reads.sort()).toEqual(['content', ink, overlay, file].sort())
+    expect([...output.keys()].sort()).toEqual(['content', 'pdf'])
+    expect(output.get('pdf')).toEqual(printed)
+    const catalogue = output.get('content')!
+    expect(document_pages(catalogue)).toHaveLength(1)
+    expect(JSON.parse(text(catalogue))).toMatchObject({ fileType: 'pdf', weftEmbed: 1 })
+    for (const value of [page, previous, secret, authorUuid, asset, shape.shapeId])
+        expect(text(catalogue)).not.toContain(value)
+    const print = async () => { throw Error('No canvas') }
+    await expect(publicState(frozen(values), undefined, undefined, true, { ...focus, print })).rejects.toMatchObject({ sharing: 'embed' })
+    await expect(publicState(frozen(values), undefined, undefined, true, { ...focus, print, only: false })).rejects.toMatchObject({ sharing: 'source' })
+    await expect(publicState(frozen(values), undefined, undefined, false, { ...focus, print })).rejects.toMatchObject({ sharing: 'source' })
+})
+
+test('a stale selection, unavailable paper or missing photo stops embedding before printing', async () => {
+    const doc = RmDocument.empty(authorUuid)
+    photo(doc)
+    const values = source(doc)
+    let printed = false
+    const focus = { id: page, number: 1, total: 1, only: true, print: async () => {
+        printed = true
+        return encode('painted page')
+    } }
+    function paper(fileType: string, template: string) {
+        values.set('content', encode({ ...content, fileType, cPages: { pages: [
+            { id: page, idx: { value: 'aa' }, template: { value: template } },
+        ] } }))
+    }
+    paper('notebook', 'Blank')
+    await expect(publicState(frozen(values), undefined, undefined, true, { ...focus, id: previous }))
+        .rejects.toMatchObject({ sharing: 'catalogue' })
+    await expect(publicState(frozen(values), undefined, undefined, true, focus)).rejects.toMatchObject({ sharing: 'image' })
+    values.set(file, png)
+    for (const kind of ['notebook', 'pdf', 'epub']) {
+        paper(kind, kind === 'notebook' ? 'Missing template' : 'Blank')
+        await expect(publicState(frozen(values), undefined, undefined, true, focus)).rejects.toMatchObject({ sharing: 'embed' })
+    }
+    expect(printed).toBeFalse()
+})
+
+test('printing never reveals a transparent label or the children of a transparent group', async () => {
+    const doc = RmDocument.empty(authorUuid)
+    const shape = label(stroke(doc).itemId.part2)
+    const values = source(doc)
+    values.set('content', encode({ ...content, cPages: { pages: [
+        { id: page, idx: { value: 'aa' }, template: { value: 'Blank' } },
+    ] } }))
+    const focus = { id: page, number: 1, total: 1, only: true }
+    let prints = 0
+    const print = async () => { prints++; return encode('printed') }
+    for (const opacity of [0, 0.5]) {
+        const parent = { ...shape, kind: 'group', props: {}, shapeId: 'shape:group', rendered: [], opacity }
+        for (const shapes of [[{ ...shape, opacity }], [parent, { ...shape, parentId: parent.shapeId }]]) {
+            values.set(overlay, encode({ shapes }))
+            const normal = await publicState(frozen(values), undefined, undefined, true, focus)
+            expect(JSON.parse(text(normal.get(overlay)!))).toEqual({ shapes })
+            await expect(publicState(frozen(values), undefined, undefined, true, { ...focus, print }))
+                .rejects.toMatchObject({ sharing: 'opacity' })
+        }
+    }
+    expect(prints).toBe(0)
+    values.set(overlay, encode({ shapes: [{ ...shape, opacity: 1 }] }))
+    await publicState(frozen(values), undefined, undefined, true, { ...focus, print })
+    expect(prints).toBe(1)
+})
+
 test('an EPUB archive behind a PDF catalogue blocks publication before fetching paper', async () => {
     const reads: string[] = []
     const data = source().set('content', encode({

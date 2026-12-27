@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
-import { parseInvitation, shareUrl } from './link'
+import { marked } from 'marked'
+import { parseInvitation, shareLinks, shareUrl } from './link'
 import { verifyInvitation } from '../../../../../device/revisions/relay-access'
 
 const invitation = { token: 'weft_share_' + 'a'.repeat(64), stream: 'c'.repeat(32), key: 'b'.repeat(64) }
@@ -68,4 +69,37 @@ test('the opening page is an optional fragment on both kinds of host', () => {
         link.hash = ''
         expect(link.href).toBe(app + '/share')
     }
+})
+
+test('only an explicitly printed page offers embed code, with the ordinary view invitation', () => {
+    const view = { ...invitation, role: 'view' as const, generation: 1 as const, snapshot: 1234 }
+    const focus = { id: crypto.randomUUID(), number: 2, total: 3, only: true, embed: true as const }
+    for (const relay of [app, configured, 'https://self-host.example.invalid']) {
+        const { url, embed } = shareLinks({ ...view, focus }, relay, app, configured)
+        expect(url).toBe(shareUrl(invitation, relay, app, configured))
+        const src = new URL(/src="([^"]+)"/.exec(embed!)![1]!)
+        expect(src.origin).toBe(new URL(url).origin)
+        expect(src.pathname + src.search).toBe('/share?embed')
+        expect(parseInvitation(src.hash)).toEqual(invitation)
+        expect(src.hash).toBe(new URL(url).hash)
+        expect(embed).not.toContain(focus.id)
+        expect(embed).toContain('referrerpolicy="no-referrer"')
+        expect(embed).toContain('sandbox="allow-scripts allow-same-origin"')
+        // Exercise Markdown's raw HTML block rule with the local parser.
+        // No wiki account or network request is needed for this check.
+        expect(marked.parse('Notes\n\n' + embed + '\n\nMore')).toContain(embed!)
+        expect(marked.parse(url)).not.toContain('<iframe')
+    }
+    const page = { id: focus.id, number: 1, total: 1, only: true }
+    // Old live links, old snapshots, ordinary page previews, whole books and
+    // editor invitations must never become image embeds by inference.
+    for (const link of [
+        { ...invitation, role: 'view' as const, generation: 1 as const },
+        view, { ...view, focus: page }, { ...view, focus: { ...focus, only: false } },
+        { ...invitation, role: 'view' as const, generation: 1 as const, focus },
+        { ...view, role: 'edit' as const, focus },
+    ]) expect(shareLinks(link, configured, app, configured).embed).toBeUndefined()
+    const full = shareLinks({ ...view, focus: { id: focus.id, number: 2, total: 3, only: false } }, app, app, configured)
+    expect(full.embed).toBeUndefined()
+    expect(parseInvitation(new URL(full.url).hash)?.startPage).toBe(focus.id)
 })

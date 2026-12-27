@@ -16,15 +16,17 @@
     let props: {
         book: Notebook
         share: ShareKey
+        embed: boolean
         startPage?: string
         signal: AbortSignal
-        failed: (reason: 'denied' | 'open', copies?: GuestRecovery) => void
+        failed: (reason: 'denied' | 'open' | 'embed', copies?: GuestRecovery) => void
     } = $props()
 
     // The parent keys this component by session. A sync finishing after
     // revocation must observe this session's aborted signal after unmount.
-    const { book, share, startPage, signal, failed } = untrack(() => ({ ...props }))
+    const { book, share, embed, startPage, signal, failed } = untrack(() => ({ ...props }))
     const viewer = $derived(share.role === 'view')
+    let fitPage = $state(false)
     const pdf = new NotebookPdf()
     const tools: NonNullable<NotebookPage['tools']> = {}
     const edited = new Map<string, GuestEdit>()
@@ -70,6 +72,16 @@
     async function read(id?: string, tip = viewer && displayed || book.editorTip()) {
         const epoch = copiesEpoch
         const nav = await book.navigation(tip)
+        if (embed) {
+            // A query flag cannot turn a regular share into a page embed.
+            // Require the single, authenticated print and no other files.
+            const content = await book.read(tip, 'content')
+            if (signal.aborted) return
+            const keys = book.main.keys(tip)
+            if (!viewer || nav.pages.length !== 1 || book.main.log.count() !== 1 ||
+                keys.length !== 2 || !keys.includes('pdf') || !content ||
+                JSON.parse(new TextDecoder().decode(content)).weftEmbed !== 1) return failed('embed')
+        }
         const selected = id && nav.pages.includes(id) ? id : nav.pages[0]
         if (!selected) throw Error('No shared pages')
         const journal = await book.editorPage(selected, viewer ? tip : undefined)
@@ -80,6 +92,7 @@
         const view = await pageView(selected, journal, load, pdf, active, viewer,
             () => load('templates'))
         if (signal.aborted || blocked) return
+        if (embed && !view.paper) return failed('embed')
         view.assetFingerprint = name => book.fileFingerprint(version, selected + '/' + name)
         const draft = viewer ? undefined : book.localText(selected)
         // A link change or pagehide may clear copies before the local read
@@ -199,6 +212,7 @@
             // editor head. Replace their immutable preview directly.
             const target = viewer ? book.editorTip() : book.editorUpdate()
             if (target && target !== previous) {
+                if (embed) return failed('embed')
                 if (!viewer && editor?.idleNotebook()?.localRevision !== previous) return
                 busy = true
                 try {
@@ -212,7 +226,8 @@
                     return
                 } finally { busy = false }
             }
-            if (!signal.aborted && (viewer || editor?.idleNotebook()?.localRevision === displayed)) status = 'Synced.'
+            if (!signal.aborted && (viewer || editor?.idleNotebook()?.localRevision === displayed))
+                status = embed ? navigator.onLine ? '' : 'Offline.' : 'Synced.'
         } catch (cause) {
             if (signal.aborted) return
             const code = (cause as { status?: number })?.status
@@ -247,6 +262,27 @@
     })
 </script>
 
+{#if embed}
+    <main class="wf-notebook fixed inset-0 flex flex-col overflow-hidden rounded-lg border border-gray-3 bg-gray-0">
+        <header class="flex flex-wrap items-center gap-2 border-b border-gray-3 bg-gray-1 px-3 py-1 text-sm">
+            <Eye size={15} aria-hidden="true" /><span class="font-medium">Fixed preview</span>
+            <span aria-live="polite">{status}</span>
+            {#if ready}
+                <button class="wf-path-button ml-auto text-blue" onclick={() => fitPage = !fitPage}>
+                    {fitPage ? 'Fit width' : 'Fit page'}
+                </button>
+            {/if}
+        </header>
+        <div class="min-h-0 flex-1 overflow-auto">
+            {#if canvas?.paper}
+                <img src={canvas.paper.data} alt="Shared notebook page" class="w-full object-contain" class:h-full={fitPage}
+                    onload={() => canvas?.ready?.()} onerror={() => failed('open')} />
+            {:else}
+                <p class="p-4 text-center" role="status">Opening this page…</p>
+            {/if}
+        </div>
+    </main>
+{:else}
 <div class="wf-notebook fixed inset-0 bg-gray-0" style:--wf-dock-width={viewer ? '0px' : '48px'}>
     {#if blocked}
         <div class="fixed inset-0 z-[12000] grid place-items-center overflow-y-auto bg-gray-0 p-6">
@@ -300,3 +336,4 @@
         <p class="wf-editor-opening" role="status">Opening this page…</p>
     {/if}
 </div>
+{/if}
