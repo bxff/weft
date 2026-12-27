@@ -667,7 +667,7 @@ impl Log {
                 let held = self
                     .assets
                     .get(&chunks.digest)
-                    .or_else(|| assets.known.get(&chunks.digest));
+                    .or_else(|| assets.known.files.get(&chunks.digest));
                 let held = held.filter(|c| c.len == chunks.len).ok_or(MISSING)?;
                 if chunks != held {
                     chunks.ids.clone_from(&held.ids);
@@ -675,6 +675,9 @@ impl Log {
             }
         }
         let data = wire::encode(&body)?;
+        // A pending save may be uploaded by an older client after a key
+        // change. Apply its expansion limit only when authoring new saves.
+        wire::check_reseal_size(data.len(), body.external_mut().map(|c| c.len))?;
         let digest = body.digest(&data)?;
         let origin = match changes.owner {
             Some((key, _)) if kind == "project" => {
@@ -716,12 +719,10 @@ impl Log {
             // Earlier writers could seal equal files separately. Authenticate
             // every distinct source before coalescing its new representation.
             if checked.insert(c.clone()) {
-                let bytes = c.read(&self.vault, delta::ASSET, |id| {
-                    objects.get(id).cloned().ok_or(MISSING)
-                })?;
-                *c = assets.store(&self.vault, &bytes, c.digest)?;
+                let (bytes, prefixes) = c.read_for_reseal(&self.vault, objects)?;
+                *c = assets.store(&self.vault, &bytes, c.digest, &prefixes)?;
             } else {
-                *c = assets.known.get(&c.digest).ok_or(INVALID)?.clone();
+                *c = assets.known.files.get(&c.digest).ok_or(INVALID)?.clone();
             }
         }
         replacement.objects = body.references();

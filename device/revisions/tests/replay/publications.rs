@@ -144,8 +144,10 @@ fn interrupted_publication_must_be_retryable_in_same_edit_set() {
     accept(&mut draft, &fork);
     draft.link(&main).unwrap();
     let mut b = Batch::default();
-    b.put("pdf".into(), None, Some(vec![1u8; 41000])).unwrap();
-    b.put("epub".into(), None, Some(vec![2u8; 41000])).unwrap();
+    let mut bytes = vec![1u8; 4_200_000];
+    b.put("pdf".into(), None, Some(bytes.clone())).unwrap();
+    *bytes.last_mut().unwrap() = 2;
+    b.put("epub".into(), None, Some(bytes.clone())).unwrap();
     let source = draft
         .prepare(
             weft_revisions::log::WriteContext::new(&[2; 32], 2, (0, 0), 30, 0),
@@ -158,7 +160,8 @@ fn interrupted_publication_must_be_retryable_in_same_edit_set() {
     let mut served = 0;
     let err = main.include(&mut batch, &draft, "", false, |id| {
         served += 1;
-        if served == 2 {
+        // One complete file has already been staged when the next read fails.
+        if served == 3 {
             Err("offline")
         } else {
             Ok(source.objects[id].clone())
@@ -170,15 +173,33 @@ fn interrupted_publication_must_be_retryable_in_same_edit_set() {
         Ok(source.objects[id].clone())
     })
     .unwrap();
-    let result = main
-        .prepare(
-            weft_revisions::log::WriteContext::new(&[1; 32], 2, (0, 0), 40, 0),
-            "merge",
-            batch,
-        )
-        .unwrap();
-    assert_eq!(result.save.objects.len(), 2);
+    // An independently received copy of the EPUB can replace its staged
+    // placement. Only its tail is now unused. The PDF still needs the prefix.
+    let mut concurrent = main.clone();
+    let held = edit(&concurrent, 3, 1, 35, "api/held", None, Some(&bytes));
+    accept(&mut concurrent, &held);
+    *bytes.last_mut().unwrap() = 3;
+    batch.put("api/direct".into(), None, Some(bytes)).unwrap();
+    let ctx = weft_revisions::log::WriteContext::new(&[1; 32], 2, (0, 0), 40, 0);
+    let pruned = concurrent.prepare(ctx, "merge", batch.clone()).unwrap();
+    assert_eq!(pruned.objects.len(), 3);
+    assert_eq!(pruned.save.objects.len(), 5);
+    accept(&mut concurrent, &pruned);
+    assert_eq!(
+        concurrent.read_objects("", "epub").unwrap(),
+        concurrent.read_objects("", "api/held").unwrap()
+    );
+    let result = main.prepare(ctx, "merge", batch).unwrap();
+    assert_eq!(result.save.objects.len(), 4);
+    assert!(result
+        .objects
+        .keys()
+        .all(|id| !source.objects.contains_key(id)));
     assert_eq!(main.receive(&result.save, &result.objects), Ok(true));
+    let shared = main.read_objects("", "api/direct").unwrap();
+    for key in ["epub", "pdf"] {
+        assert_eq!(main.read_objects("", key).unwrap()[0], shared[0]);
+    }
 }
 
 #[test]
