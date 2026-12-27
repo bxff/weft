@@ -138,4 +138,10 @@ To try automatic reinstall after firmware updates, use a source build. Install B
 bun apps/cli/src/cli.ts setup --connect https://weft.page
 ```
 
-For an **existing encrypted tablet**, run `bun apps/cli/src/cli.ts setup` to keep its current profile. Add `--no-auto-reinstall` if you already have a separate firmware guard. You can set a custom save delay on either installation path with `--store-timeout 900` for 900 ms. The default is 500 ms.
+For an **existing encrypted tablet**, repeat your source setup command without `--connect` or `--profile`. To keep automatic reinstall off, run the following command.
+
+```sh
+bun apps/cli/src/cli.ts setup --no-auto-reinstall
+```
+
+Omit `--no-auto-reinstall` only if you want automatic repair and have no separate firmware guard. Keep `--companion PATH` if you supplied a local build. On reMarkable 1 or 2, add `--experimental-rm2`. Repeat any custom save delay, for example `--store-timeout 900` for 900 ms. The default is 500 ms.

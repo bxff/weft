@@ -34,7 +34,7 @@ Your devices exchange encrypted edits through the Weft server, called the relay.
 
 ![The browser and tablet sync through Weft. Paired sync adds a separate connection to reMarkable Cloud.](./figures/start.svg)
 
-Tap the ring beside the Library tools or hover over it. **Last synced** shows when the tablet last confirmed its files were up to date. **Last report** means it checked in without confirming a finished sync. A pending reMarkable copy is still waiting for paired sync. [Tablet only](/docs/library#free-sync) files stay on the tablet.
+Tap the ring beside the Library tools or hover over it. For multiple tablets, open the tablet count and expand the tablet you want to check. **Last synced** shows when the tablet last confirmed its files were up to date. **Last report** means it checked in without confirming a finished sync. A pending reMarkable copy is still waiting for paired sync. [Tablet only](/docs/library#free-sync) files stay on the tablet.
 
 We’ve tested Paper Pro. Support for reMarkable 1 and 2 is experimental. We haven’t tested Paper Pro Move or Paper Pure.
 
@@ -44,7 +44,9 @@ We’ve tested Paper Pro. Support for reMarkable 1 and 2 is experimental. We hav
 
 ### Can I still sync to reMarkable Cloud?
 
-Yes, with [experimental paired sync](/docs/paired-sync) on Paper Pro. You can keep Connect. The standard install pauses reMarkable Cloud. A [firmware update](/docs/firmware-updates) can restart it. To return to reMarkable Cloud alone, [uninstall Weft](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
+Yes, with [experimental paired sync](/docs/paired-sync) on Paper Pro. You can keep Connect. The standard install pauses reMarkable Cloud. A [firmware update](/docs/firmware-updates) can restart it.
+
+If you’ve only used the standard install, [uninstall Weft](/docs/tools#uninstall-and-reconnect) to return to reMarkable Cloud alone. Once you’ve set up paired sync, uninstall stays blocked to protect both libraries, even after you [switch to Weft alone](/docs/paired-sync#return-to-weft-alone).
 
 ### Who can read my notes?
 
@@ -66,7 +68,7 @@ For a missing tablet, [revoke its access](/settings#devices) and [change your li
 
 ### Can I keep writing after a firmware update?
 
-Yes. You can write locally while Weft is offline. [Check your sync settings first](/docs/firmware-updates). The update may have turned reMarkable Cloud back on.
+Yes. You can write locally while Weft is offline. If you want to avoid uploads to reMarkable Cloud, keep Wi-Fi off until you [check sync over USB](/docs/firmware-updates).
 
 ### What happens after 50 days?
 
