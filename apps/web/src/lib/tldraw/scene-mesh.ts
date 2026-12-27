@@ -190,6 +190,52 @@ void main(){
     discard;
 }`
 
+// The native scanner clips and retriangulates at every 810 x 1080 tile
+// before interpolation. Scissoring a mesh after interpolation can change
+// a grain decision by a full pixel. Tile origins move with the page, so
+// the same stroke IDs stay on the mesh throughout a pan.
+export function grainPlan(scene: NativeStroke[]) {
+    const mesh = new Uint8Array(scene.length + 1)
+    const strokes: NativeStroke[] = []
+    const bounds: { id: number; l: number; t: number; r: number; b: number }[] = []
+    for (const [i, stroke] of scene.entries()) {
+        if (!gpuGrain(stroke)) continue
+        let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity
+        for (const p of stroke.line.points) {
+            const radius = Math.abs(p.width) / 8
+            l = Math.min(l, p.x - radius)
+            t = Math.min(t, p.y - radius)
+            r = Math.max(r, p.x + radius)
+            b = Math.max(b, p.y + radius)
+        }
+        // The axes are tile edges at every scale. Avoid allocating these meshes.
+        if ((l <= 0 && r >= 0) || (t <= 0 && b >= 0)) continue
+        strokes.push(stroke)
+        bounds.push({ id: i + 1, l, t, r, b })
+    }
+    let scale: number | undefined
+    return {
+        scene, strokes, mesh,
+        update(next: number) {
+            if (next === scale) return false
+            let changed = scale === undefined
+            scale = next
+            for (const { id, l, t, r, b } of bounds) {
+                // Allow for the pencil's extra 0.375 px radius and float32 rounding.
+                const inside = Number(
+                    Math.floor((l * scale - 1) / 810) === Math.floor((r * scale + 1) / 810) &&
+                    Math.floor((t * scale - 1) / 1080) === Math.floor((b * scale + 1) / 1080),
+                )
+                if (mesh[id] !== inside) {
+                    mesh[id] = inside
+                    changed = true
+                }
+            }
+            return changed
+        },
+    }
+}
+
 export function meshSurface(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', {
         alpha: true,
@@ -287,6 +333,10 @@ export function meshSurface(canvas: HTMLCanvasElement) {
     let frame = 0
     let allocated = false
     let needsCompositing = true
+    let plan = grainPlan([])
+    function prepareRows(scale: number) {
+        if (plan.update(scale)) needsCompositing = ops.loadRows(plan.scene, plan.mesh)
+    }
     function newProjection(rows: number): Projection {
         const texture = gl!.createTexture()
         if (!texture || rows > maxSize) throw RangeError('Ink projection exceeds GPU capacity')
@@ -307,6 +357,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
     function clear() {
         chunks.forEach(release)
         chunks = []
+        plan = grainPlan([])
     }
     return {
         clear,
@@ -316,13 +367,15 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             gl.deleteProgram(program)
             gl.getExtension('WEBGL_lose_context')?.loseContext()
         },
-        load(scene: NativeStroke[]) {
+        load(scene: NativeStroke[], scale?: number) {
             measure(scene)
             const old = new Map(chunks.map((c) => [c.firstId, c]))
             chunks = []
             const ids = new Map(scene.map((s, i) => [s, i + 1]))
-            needsCompositing = ops.load(scene)
-            const strokes = scene.filter(gpuGrain)
+            ops.loadPalette(scene)
+            plan = grainPlan(scene)
+            if (scale !== undefined) prepareRows(scale)
+            const { strokes } = plan
             for (let base = 0; base < strokes.length; base += 48) {
                 const vertices: number[] = [],
                     indices: number[] = []
@@ -525,6 +578,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             )
                 throw RangeError('Ink exceeds retained scan range')
             frame++
+            prepareRows(v.scale)
             // With grain meshes alone, each surviving fragment replaces the last one.
             // Resolve its palette entry on the mesh and skip the viewport-wide pass.
             if (needsCompositing) ops.begin(v)
@@ -551,7 +605,8 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                             c.right * v.scale < l - 2 ||
                             c.left * v.scale > r + 2 ||
                             c.bottom * v.scale < t - 2 ||
-                            c.top * v.scale > b + 2
+                            c.top * v.scale > b + 2 ||
+                            !c.ids.some((id) => plan.mesh[id])
                         )
                             continue
                         gl.activeTexture(gl.TEXTURE2)
@@ -587,6 +642,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                                         (Math.max(0, Math.floor(e.t * v.scale + v.y) - e.pad) - v.y) / 1080,
                                     ) * 1080
                                 const include =
+                                    plan.mesh[c.ids[si]!] === 1 &&
                                     tx >= startX &&
                                     ty >= startY &&
                                     tx + v.x < Math.ceil(e.r * v.scale + v.x) + e.pad &&

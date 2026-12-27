@@ -30,10 +30,20 @@ type Writer = {
         transparent: number,
         storedAlpha: number,
         opacity: number,
+        anchorX: number,
+        anchorY: number,
     ): void
 }
 
-function brushFor(tool: Pen) {
+// All three paper frequencies must stay within the exact float32 integer range.
+function paperInRange({ width, height, x, y, scale }: NativeCamera, anchor?: NativeStroke['line']['grainOrigin']) {
+    const ox = x + (anchor?.dx ?? 0) * scale
+    const oy = y + (anchor?.dy ?? 0) * scale
+    return Math.max(Math.abs(ox) + width, Math.abs(oy) + height) * 7 < 2 ** 24
+}
+
+function brushFor({ tool, grainOrigin }: NativeStroke['line'], camera: NativeCamera) {
+    if (grainOrigin && !paperInRange(camera, grainOrigin)) return -1
     switch (tool) {
         case PaperProPen.MECHANICAL_PENCIL_2:
         case PaperProPen.PENCIL_2:
@@ -130,20 +140,13 @@ export function compiledInk(module: WebAssembly.Module) {
             scale <= 0
         )
             return
-        // The compiled periodic paper table applies only in the exact integer
-        // range of all three float32 noise frequencies.
         if (camera.rasterScale !== undefined && camera.rasterScale !== scale) return
-        if (
-            !Number.isInteger(x) ||
-            !Number.isInteger(y) ||
-            Math.max(Math.abs(x) + width, Math.abs(y) + height) * 7 >= 2 ** 24
-        )
-            return
+        if (!Number.isInteger(x) || !Number.isInteger(y) || !paperInRange(camera)) return
         let needsAlpha = false
         let largest = 0
         let mixed = false
         for (const { line, argb } of strokes) {
-            const brush = line.grainOrigin ? -1 : brushFor(line.tool)
+            const brush = brushFor(line, camera)
             needsAlpha ||= viewerInkColor(line.tool, line.color, argb)[3] !== 255
             if (brush < 0) {
                 mixed = true
@@ -169,7 +172,7 @@ export function compiledInk(module: WebAssembly.Module) {
         for (const stroke of strokes) {
             const { line, argb } = stroke
             if (line.points.length < 2) continue
-            const brush = line.grainOrigin ? -1 : brushFor(line.tool)
+            const brush = brushFor(line, camera)
             if (brush < 0) {
                 paintReferenceStroke(stroke, camera, pixels, alpha)
                 continue
@@ -211,6 +214,8 @@ export function compiledInk(module: WebAssembly.Module) {
                 Number(transparent),
                 alpha ? alphaStart : 0,
                 opacity,
+                (line.grainOrigin?.dx ?? 0) * scale,
+                (line.grainOrigin?.dy ?? 0) * scale,
             )
         }
         if (sheet && !transparent)

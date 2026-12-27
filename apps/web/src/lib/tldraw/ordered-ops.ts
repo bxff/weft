@@ -36,10 +36,6 @@ function retainedBrush(tool: Pen) {
 export function gpuGrain(s: NativeStroke) {
     const { line } = s
     if (![PaperProPen.MECHANICAL_PENCIL_2, Pen.MARKER_2, PaperProPen.PENCIL_2].includes(line.tool)) return false
-    // The mesh path clips at the viewport instead of interpolating the
-    // two triangles created when a stroke straddles the tile origin.
-    const side = Math.sign(line.points[0]?.x ?? 0)
-    if (line.points.some(p => side * p.x <= p.width / 8 + 1)) return false
     const pts = line.points
     if (pts.length < 2 || (pts[0]!.x === pts.at(-1)!.x && pts[0]!.y === pts.at(-1)!.y)) return false
     let lastX = 0,
@@ -332,13 +328,11 @@ export function orderedOps(gl: WebGL2RenderingContext) {
     }
 
     return {
-        load(strokes: NativeStroke[]) {
+        loadRows(strokes: NativeStroke[], mesh: Uint8Array) {
             previous = undefined
             reusable = true
-            if ((strokes.length + 1) * 2 > 256 * maxSize || strokes.length >= 0x1000000)
-                throw RangeError('Ink palette exceeds GPU capacity')
             const indices = strokes.flatMap((s, i) => {
-                const endsOnly = gpuGrain(s)
+                const endsOnly = mesh[i + 1] === 1
                 if (
                     endsOnly &&
                     (s.line.tool !== Pen.MARKER_2 ||
@@ -416,6 +410,11 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                 f.set([l, t, r, b, line.startingLength, max], pos / 8)
                 u.set([ptr, line.points.length, brush + (endsOnly ? 16 : 0), id], pos / 4 + 12)
             })
+            return count > 0
+        },
+        loadPalette(strokes: NativeStroke[]) {
+            if ((strokes.length + 1) * 2 > 256 * maxSize || strokes.length >= 0x1000000)
+                throw RangeError('Ink palette exceeds GPU capacity')
             const bytes = new Uint8Array(Math.ceil(((strokes.length + 1) * 2) / 256) * 1024)
             bytes.set([255, 255, 255, 255])
             strokes.forEach(({ line, argb }, i) => {
@@ -445,7 +444,6 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                 gl.UNSIGNED_BYTE,
                 bytes,
             )
-            return count > 0
         },
         begin(v: NativeCamera) {
             if (width !== v.width || h !== v.height) {
