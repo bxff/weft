@@ -157,3 +157,27 @@ test('finishing the opening view mid-read never drops a verified save or enables
     expect(f.batches).toHaveLength(6)
     expect(await f.reader.cache.pending()).toHaveLength(0)
 })
+
+test('a replay after notification reads past an older local snapshot', async () => {
+    using f = await fixture(1)
+    await f.reader.local()
+    const first = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const pair = f.store.getPair.bind(f.store)
+    let reads = 0
+    f.store.getPair = async (key, other) => {
+        const snapshot = await pair(key, other)
+        if (key.endsWith('/changed') && ++reads === 1) {
+            first.resolve()
+            await release.promise
+        }
+        return snapshot
+    }
+    const earlier = f.reader.local()
+    await first.promise
+    await f.reader.cache.receive(f.records)
+    const replay = f.reader.local(true)
+    release.resolve()
+    await Promise.all([earlier, replay])
+    expect(f.reader.log.tag()).toBe(f.writer.log.tag())
+    expect(reads).toBe(2)
+})

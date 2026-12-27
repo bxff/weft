@@ -8,6 +8,7 @@ declare global {
         localLog: LocalLog
         localDisk: BrowserStorage
         changes: string[]
+        sibling: boolean[]
         appendFixture(): Promise<{ seq: number; author: string; high: number; logical: number }>
     }
 }
@@ -34,7 +35,11 @@ async function setup(page: Page, account = 'fixture', draft = false) {
         const writer = 'e'.repeat(64)
         const disk = window.localDisk = new BrowserStorage('weft-encrypted/' + ${JSON.stringify(account)})
         window.changes = []
-        disk.watch(main, field => window.changes.push(field))
+        window.sibling = []
+        disk.watch(main, (field, sibling) => {
+            window.changes.push(field)
+            window.sibling.push(sibling)
+        })
         const local = window.localLog = new LocalLog(disk, ${draft} ? 'b'.repeat(32) : main, main, {seal:b=>b,open:b=>b})
         window.appendFixture = async () => (await local.append(at => {
             const { seq, authorUuid, previous } = at
@@ -116,6 +121,8 @@ test('only committed changes reach matching tabs and eviction needs no quota for
     expect(result).toEqual({ firstAttempt: false, released: true, duplicate: false, evicted: true,
         saved: [], receipts: 1, missing: null })
     await expect.poll(() => page.evaluate(() => window.changes)).toEqual(['content', 'size'])
+    expect(await page.evaluate(() => window.sibling)).toEqual([false, true])
+    expect(await peer.evaluate(() => window.sibling)).toEqual([true, false])
     expect(await other.evaluate(() => window.changes)).toEqual([])
 })
 
