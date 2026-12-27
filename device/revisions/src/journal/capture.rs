@@ -598,6 +598,7 @@ impl Journal {
                 return Err(invalid());
             }
         }
+        let mut signed_hash = self.log.enrollment_hashes(|id| self.disk.fetch(id));
         let mut best = None;
         let mut fallback = None;
         let mut catalogue = None;
@@ -623,7 +624,12 @@ impl Journal {
             let mut same_catalogue = true;
             let mut same_listing = true;
             for (key, hash) in &wanted {
-                let digest = self.read(id, key)?.as_deref().map(Vault::id);
+                let digest = if self.view(id).is_some() {
+                    self.read(id, key)?.as_deref().map(Vault::id)
+                } else {
+                    self.check_root()?;
+                    signed_hash(id, key).map_err(io::Error::other)?
+                };
                 if digest.as_ref() == Some(hash) {
                     if key == "content" {
                         catalogue.get_or_insert(id);
@@ -1203,4 +1209,108 @@ impl Journal {
         }
         Ok(())
     }
+}
+
+#[test]
+fn enrollment_reads_each_unchanged_source_and_photo_once_per_search() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let open = || Journal::open(home.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+    let mut log = open()?;
+    let photo = "00000000-0000-4000-8000-000000000001/image.png";
+    let inputs = || {
+        [
+            ("pdf", vec![9; 256 << 10]),
+            (photo, vec![8; 96 << 10]),
+            ("api/version", vec![0]),
+        ]
+    };
+    let mut initial = Batch::default();
+    for (k, v) in inputs() {
+        initial.put(k.to_owned(), None, Some(v)).unwrap();
+    }
+    let first = log.publish("edit", initial)?;
+    let (packet, objects) = log.package(&first)?;
+    let expected = (objects.len(), objects.values().map(Vec::len).sum::<usize>());
+    assert_eq!(expected, (2, 360_530));
+    let mut tip = first.clone();
+    for n in 1..12 {
+        let mut change = Batch::default();
+        change
+            .put("api/version".into(), Some(vec![n - 1]), Some(vec![n]))
+            .unwrap();
+        tip = log.publish("edit", change)?;
+    }
+    let find = |journal: &Journal| {
+        journal
+            .enrollment_point(
+                &first,
+                &tip,
+                inputs().into_iter().map(|(k, v)| Ok((k.into(), v))),
+            )
+            .map(|pin| pin.map(str::to_owned))
+    };
+    assert!(find(&log).is_err(), "unconfirmed tips cannot enroll");
+    log.confirm(&log.inventory())?;
+    drop(log);
+    let reopened = open()?;
+    for _ in 0..2 {
+        storage::FETCHES.set((0, 0));
+        assert_eq!(find(&reopened)?.as_ref(), Some(&first));
+        let (reads, bytes) = storage::FETCHES.get();
+        eprintln!("12-version enrollment read {reads} encrypted objects, {bytes} bytes");
+        assert_eq!((reads, bytes), expected);
+    }
+    for id in packet.objects {
+        let file = home.path().join(format!("object-{id}"));
+        let mut broken = objects[&id].clone();
+        broken[41] ^= 1;
+        fs::write(&file, broken)?;
+        assert!(find(&reopened).is_err());
+        fs::remove_file(&file)?;
+        assert!(find(&reopened).is_err());
+        fs::write(&file, &objects[&id])?;
+        assert_eq!(find(&reopened)?.as_ref(), Some(&first));
+    }
+    Ok(())
+}
+
+#[test]
+fn enrollment_selects_a_whole_signed_observation_when_external_files_change() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut log = Journal::open(home.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let file = |byte| vec![byte; 64 << 10];
+    let mut initial = Batch::default();
+    initial.put("api/a".into(), None, Some(file(1))).unwrap();
+    initial.put("api/b".into(), None, Some(file(2))).unwrap();
+    let first = log.publish("edit", initial)?;
+    let mut change = |key: &str, old, new| {
+        let mut batch = Batch::default();
+        batch
+            .put(key.into(), Some(file(old)), Some(file(new)))
+            .unwrap();
+        log.publish("edit", batch)
+    };
+    let middle = change("api/b", 2, 3)?;
+    let tip = change("api/a", 1, 4)?;
+    log.confirm(&log.inventory())?;
+    let find = |a, b| {
+        log.enrollment_point(
+            &first,
+            &tip,
+            [("api/a", a), ("api/b", b)]
+                .into_iter()
+                .map(|(key, byte)| Ok((key.to_owned(), file(byte)))),
+        )
+    };
+    assert_eq!(find(1, 2)?, Some(first.as_str()));
+    assert_eq!(find(1, 3)?, Some(middle.as_str()));
+    assert_eq!(find(4, 3)?, Some(tip.as_str()));
+    // A2 and B1 never coexisted. Search all three candidates, then keep
+    // the existing newest fallback and its actual B2 for reconciliation.
+    storage::FETCHES.set((0, 0));
+    let fallback = find(4, 2)?.unwrap();
+    assert_eq!(storage::FETCHES.get().0, 4);
+    assert_eq!(fallback, tip);
+    assert_eq!(log.read(fallback, "api/b")?, Some(file(3)));
+    Ok(())
 }

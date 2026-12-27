@@ -131,7 +131,7 @@ pub(super) fn expand(packed: &[u8]) -> R<Vec<u8>> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct Chunks {
     pub len: u64,
     pub digest: [u8; 32],
@@ -257,6 +257,51 @@ impl Chunks {
 }
 
 impl Log {
+    pub(super) fn asset_vault(&self, data: &Chunks) -> &Vault {
+        if data
+            .ids
+            .first()
+            .is_some_and(|id| self.inherited_assets.contains(id))
+        {
+            self.linked.as_ref().unwrap_or(&self.vault)
+        } else {
+            &self.vault
+        }
+    }
+
+    /// Compare many signed selections in one enrollment search. Only reuse a
+    /// verification for identical ciphertext, length and digest in this log.
+    /// A different seal of the same file still needs full authentication.
+    #[cfg(unix)]
+    pub(crate) fn enrollment_hashes<'a>(
+        &'a self,
+        mut fetch: impl FnMut(&str) -> R<Vec<u8>> + 'a,
+    ) -> impl FnMut(&str, &str) -> R<Option<String>> + 'a {
+        use delta::{Cached, File};
+        let mut verified = BTreeSet::new();
+        move |version, key| {
+            let selected = self.selected(version)?;
+            let digest = match self.view(key, selected.as_deref())? {
+                Cached::File(File::External(data)) | Cached::Opaque(File::External(data)) => {
+                    let digest = data.digest;
+                    if !verified.contains(&data) {
+                        data.verify(self.asset_vault(&data), delta::ASSET, &mut fetch)?;
+                        verified.insert(data);
+                    }
+                    hex::encode(digest)
+                }
+                // Native comparisons use exact bytes, including noncanonical
+                // page encodings. Cached::hash can normalize those bytes.
+                Cached::Page(page) => Vault::id(page.page()),
+                Cached::Original(bytes, _)
+                | Cached::File(File::Inline(bytes))
+                | Cached::Opaque(File::Inline(bytes)) => Vault::id(&bytes),
+                Cached::Absent => return Ok(None),
+            };
+            Ok(Some(digest))
+        }
+    }
+
     /// Deliver large files one authenticated piece at a time. The caller
     /// must only publish its temporary output after the final digest passes.
     pub fn read_into(
@@ -276,16 +321,7 @@ impl Log {
             Cached::File(file) | Cached::Opaque(file) => match file {
                 File::Inline(bytes) => emit(bytes)?,
                 File::External(data) => {
-                    let vault = if data
-                        .ids
-                        .first()
-                        .is_some_and(|id| self.inherited_assets.contains(id))
-                    {
-                        self.linked.as_ref().unwrap_or(&self.vault)
-                    } else {
-                        &self.vault
-                    };
-                    data.visit(vault, delta::ASSET, fetch, emit)?;
+                    data.visit(self.asset_vault(data), delta::ASSET, fetch, emit)?;
                 }
             },
         }
@@ -525,4 +561,55 @@ pub(super) fn frame_refs(vault: &Vault, binding: &str, sealed: &[u8]) -> R<Vec<S
         }
         _ => Err(INVALID),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn enrollment_authenticates_independent_seals_of_identical_files() -> R<()> {
+    let mut log = Log::new(Vault::new(&[4; 16], &[5; 32])?);
+    let bytes = vec![7; 64 << 10];
+    let write = |writer: u8, name: &str| -> R<Package> {
+        let mut batch = Batch::default();
+        batch.put(name.into(), None, Some(bytes.clone()))?;
+        log.prepare(
+            WriteContext::new(&[writer; 32], 1, (0, 0), 1, 0),
+            "edit",
+            batch,
+        )
+    };
+    // Two offline writers did not see one another's original.
+    let a = write(1, "api/a")?;
+    let b = write(2, "api/b")?;
+    assert_ne!(a.save.objects, b.save.objects);
+    log.receive(&a.save, &a.objects)?;
+    let first = log.pin();
+    log.receive(&b.save, &b.objects)?;
+    let mut reads = (0, 0);
+    let mut digest = log.enrollment_hashes(|id| {
+        if let Some(file) = a.objects.get(id) {
+            reads.0 += 1;
+            return Ok(file.clone());
+        }
+        let mut file = b.objects.get(id).ok_or(MISSING)?.clone();
+        reads.1 += 1;
+        if reads.1 == 1 {
+            file[41] ^= 1;
+        }
+        Ok(file)
+    });
+    assert_eq!(digest(&first, "api/b")?, None);
+    assert_eq!(digest(&first, "api/a")?, Some(Vault::id(&bytes)));
+    assert_eq!(digest("", "api/a")?, Some(Vault::id(&bytes)));
+    assert!(digest("", "api/b").is_err());
+    for _ in 0..12 {
+        assert_eq!(digest("", "api/b")?, Some(Vault::id(&bytes)));
+        assert_eq!(digest("", "api/a")?, Some(Vault::id(&bytes)));
+    }
+    drop(digest);
+    assert_eq!(
+        reads,
+        (1, 2),
+        "one successful read per seal plus one bad read"
+    );
+    Ok(())
 }

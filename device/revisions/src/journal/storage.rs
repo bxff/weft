@@ -96,6 +96,11 @@ impl Drop for DirectoryLock {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FETCHES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 pub(super) struct Disk {
     root: PathBuf,
     lock: Arc<DirectoryLock>,
@@ -369,7 +374,13 @@ impl Disk {
     }
 
     pub(super) fn fetch(&self, id: &str) -> Result<Vec<u8>, &'static str> {
-        self.object(id).map_err(|_| "Journal object unavailable")
+        let bytes = self.object(id).map_err(|_| "Journal object unavailable")?;
+        #[cfg(test)]
+        FETCHES.with(|reads| {
+            let (count, size) = reads.get();
+            reads.set((count + 1, size + bytes.len()));
+        });
+        Ok(bytes)
     }
 
     pub(super) fn stage(&self, id: &str, bytes: &[u8]) -> io::Result<()> {
