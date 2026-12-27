@@ -64,3 +64,73 @@ Additional saved synthetic controls were checked directly against three stock pa
 The saved tap controls include blank one-point and repeated-point Marker and Highlighter marks. Custom-color controls include Marker, Pencil, Shader and Highlighter. The Fineliner controls here use palette colors. There is no corresponding stock frame for every newly emitted color/tool combination or for the generated editor pages. The offline reader can test that an encoded color survives, without proving the display paints it correctly.
 
 The reMarkable 2 has a monochrome display. Its physical grayscale response, dithering and handling of custom colors were not measured. Paper dimensions cannot select a model reliably. A 1404 × 1872 page can also come from a Paper Pro.
+
+## Ink, color and fills
+
+The [projector](../apps/web/src/lib/tldraw/shape-projection.ts) uses the installed light theme. Color names remain editable in the overlay. The native page stores a tool, a width for each sample, a color selector and, for custom ink, tag 8 with an unsigned ARGB value. The tag carries the target sRGB values below. The table describes file contents. A physical panel may show fewer colors.
+
+| SDK color | Stroke | `solid` fill | `fill` | `lined-fill` | Pattern dashes | Note paper | Highlighter |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| black | #1d1d1d | #e8e8e8 | #1d1d1d | #363636 | #494949 | #FCE19C | #fddd00 |
+| grey | #9fa8b2 | #eceef0 | #9fa8b2 | #bbc1c9 | #bcc3c9 | #C0CAD3 | #cbe7f1 |
+| light-violet | #e085f4 | #f5eafa | #e085f4 | #e9abf7 | #e9acf8 | #DFB0F9 | #ff88ff |
+| violet | #ae3ec9 | #ecdcf2 | #ae3ec9 | #be68d4 | #bd63d3 | #DB91FD | #c77cff |
+| blue | #4465e9 | #dce1f8 | #4465e9 | #6580ec | #6681ee | #8AA3FF | #10acff |
+| light-blue | #4ba1f1 | #ddedfa | #4ba1f1 | #7abaf5 | #6fbbf8 | #9BC4FD | #00f4ff |
+| yellow | #f1ac4b | #f9f0e6 | #f1ac4b | #f5c27a | #fecb92 | #FED49A | #fddd00 |
+| orange | #e16919 | #f8e2d4 | #e16919 | #ea8643 | #f78438 | #FAA475 | #ffa500 |
+| green | #099268 | #d3e9e3 | #099268 | #0bad7c | #39a785 | #6FC896 | #00ffc8 |
+| light-green | #4cb05e | #dbf0e0 | #4cb05e | #7ec88c | #65cb78 | #98D08A | #65f641 |
+| light-red | #f87777 | #f4dadb | #f87777 | #f99a9a | #fe9e9e | #F7A5A1 | #ff7fa3 |
+| red | #e03131 | #f4dadb | #e03131 | #e75f5f | #e55959 | #FC8282 | #ff636e |
+| white | #FFFFFF | #f5f5f5 | #FFFFFF | #ffffff | #f9f9f9 | #FFFFFF | #ffffff |
+
+All 13 names occur in the schema. A particular shape or picker may expose fewer. The `none` role leaves underlying ink visible. The `semi` role uses the theme's opaque paper color `#fcfffe`. Pattern strokes sit on that paper. Note text uses the theme's note foreground for default black and the chosen label color otherwise. A link's native strokes show its color and decoration. Only the browser has the live link.
+
+| Case | Stored representation | Remaining differences |
+| --- | --- | --- |
+| Flat outlines, lines and glyphs | Fineliner 17 at four wire units per native pixel. Convert editor width by dividing by 144/226, round once to a wire integer and clamp to 1–65,535. Reserve a nominal width for the largest sample to avoid tile-edge clipping. | Caps, feathering, corners, tiny dots and quantization differ from SVG. The original pen helper for raw Marker ink retains its previous behavior. |
+| Draw with pen or mouse, scaled segments and flips | Decode both two- and three-component paths, including straight segments. Use the SDK's smoothed pressure, turning points and seeded tap size. Keep a pressure reversal in one selectable native stroke. | A sampled centerline with varying width approximates a filled pressure outline. The closed fill follows its own smoothed path. Zoomed-out simplifications are transient. |
+| Solid, paper and tinted interiors | Inset passes follow actual nib clearance. A finer pass covers narrow extensions. A freehand loop uses nonzero winding, so tracing a loop twice in the same direction still paints the center. | Stock pages have no editable filled vector primitive here. A partial erase can break a fill. Subpixel features, sharp tips and intersections can vary with zoom and phase. |
+| Pattern | Clip three staggered dashes per 8 × 8 local tile to the shape, scaled with its style. Each separated dash stays independently erasable. | The SDK uses a zoom- and pixel-density-dependent texture. A 40 × 24 rectangle at unit scale has one paper stroke and 45 dashes before its border. |
+| Highlighter | Highlighter 18, sized at 1.12 times 18, 24, 36 or 44 editor units before scale. Start at full width and trace the leading cap out and back within the same highlight, then taper the far end. A tap still makes a mark. | A native darkening stroke with alpha 225 approximates the browser's 0.82 background and 0.35 foreground passes on blank paper. Intervening ink, blends, P3 highlights and retracing can differ. |
+| Legacy and tablet edits | Keep the accepted tool and palette on open and on a pure reorder. An explicit content edit can use the new paint. An altered projection may detach. The comparison dialog uses the actual surviving and proposed native tools and colors. | Only a confirmed reattachment replaces surviving marks. CLI edits require a validated source, matching native lines and supported payloads. |
+| Object opacity | Retained as a separately merged browser property. Native pen alpha is a distinct field. | A half-transparent object cannot be simulated by making each of its overlapping passes half-transparent. Even a single retraced line can compound. Do not use browser opacity to redact material. |
+
+### Page limits and recovery
+
+Weft reserves room for both the editable sources and their native marks in case a later erase detaches them. Projection checks the 32,768-record editor capacity, including one slot for native text. The native merge reader has a separate 131,072-record budget and a 32 MiB page limit. The estimate includes retained tombstones, nested text and image records, packed point data and the records minted when moving a group or a patterned shape across its neighbors. After a failed save the check measures the provisional page, including pending writes. It reserves a full repaint, so a near-limit edit can be rejected even when partial reuse would save space. A restored placement can pass if replay on a copy proves it adds no records.Independent device edits and concurrent merges can change the page after this check.
+
+The freehand decoder checks up to 65,536 samples per segment and 262,144 per stroke before or during interpolation. The fill converter bounds its scan and intersection work. It stops at 8,192 broad rows or 65,536 fine rows and groups up to 128 native strokes per fill part. Extremely large, detailed or finely patterned shapes can reach a limit before the page itself is full. A rejected browser batch stays pending. Reduce the size, change the fill or undo the edit before exporting or leaving. The projector never substitutes a bitmap.
+
+### Reproducing the paint checks
+
+```sh
+bun test --timeout 180000 apps/web/src/lib/tldraw/{native-paint,native-fill,RmDrawShapeUtil}.test.ts packages/sync-engine/test/{paint-order,projection}.test.ts apps/cli/test/shapes.test.ts
+node node_modules/@playwright/test/cli.js test e2e/shape-paint.spec.ts e2e/mcp.spec.ts --workers=1
+node node_modules/@playwright/test/cli.js test e2e/editor-bindings.spec.ts -g 'shorten a suffix|rebuild a label between|a centered box label' --workers=1
+node node_modules/@playwright/test/cli.js test --config=playwright.delivery.config.ts -g 'a patterned target' --workers=1
+```
+
+Build the web app before running the browser tests. The delivery test requires a built `rmsyncd` binary and D-Bus tools. Point `WEFT_RMSYNCD` at a local binary if using a debug build. The harness pairs the actual companion with a disposable relay, empty local directory, private bus and substitute stock service. It checks the companion's installed page and index against the browser download, including after editing a flipped, rotated bound target from another profile. This tests the sync path through the companion and restart. A D-Bus signal cannot tell us what the stock app drew.
+
+### Editor, file and stock export results
+
+The mounted tests used Chromium at 1.25× zoom and device scale factor 1. Each download came from the File menu in a disposable encrypted notebook. A fresh browser profile reopened the relayed source. The color test used the actual style picker twice and a third profile checked the result. The comparisons use the original pixels at the measured camera. An intersection over union of 100% would mean the thresholded foreground matches, including position. It would not establish that all RGB values match.
+
+| Test | Result with the local Paper Pro model | Coverage boundary |
+| --- | --- | --- |
+| 13 colors × six fills on black | Maximum channel difference of 1 in flat interiors, 0 at the sampled edges and 1.31 in the mean of a pattern channel | The grid uses 40 × 40 shapes. Tile edges can differ. |
+| 20 borderless geometry silhouettes | Lowest intersection over union of 98.39% initially and 98.58% after editing | The second profile changed both dimensions, scale, rotation and both reflection flags. |
+| Nine arrowheads, a rectangle, a flipped arrow shape and a cubic line | Lowest intersection over union of 95.2% in 12 cells, both before and after editing. No foreground pixel missed by more than two pixels per axis in either direction. | The 61 samples per elbow measurement had at most 0.040 editor units of centerline error. |
+| Four sizes × four draw styles and the highlighter | Lowest intersection over union of 78.52% across the 20 pairs of taps and sweeps. Each tap covered at least 16 native model pixels. | Pen pressure, glyph rasterization and zoom still need their own comparisons. |
+
+A separate run of the offline 3.29.1-1831 stock file reader and writer resaved 27 generated downloads with 7,063 live lines, counting repeats. Another two downloads of the corrected brush page contained 166 live lines in total. Each file had one additional load, no additional merge and the same ordered live IDs, tools, samples and custom-color data. The large grids needed a higher instruction limit in the offline emulator. This check exercises the file codec without drawing the pages.
+
+**Physical Paper Pro.** Xochitl imported ten synthetic pages in one disposable notebook, followed by a one-page brush test after the change below. These went through the tablet's local stock web interface. The importer allocated its own document and page IDs. Each of the eleven installed page files matched the SHA-256 digest of its original browser download. This was a stock import, separate from the encrypted companion test above. No production library was paired with the test relay.
+
+The first stock PDF had 3,721 native paths and 24,675 samples. All RGB operands and point counts agreed with the source, in order. Applying the stock export transform gave a maximum absolute coordinate error below 0.00012 native units. The central flat-color samples and edge samples agreed across the palette. The largest pattern mean channel difference was 0.66. Foreground overlap with the browser was 97.67% and 97.99% for the two silhouette grids and 86.28% and 86.19% for the two path grids, rounded to two decimals.
+
+The stock PDF used one width per path, taken from its first sample. Starting a highlighter at its tapered tip reduced all eight highlights to 0.25 native units in the first PDF. Starting at full width restored the intended width on all eight strokes in the second PDF. The native file retains the taper. The highlighter row's foreground overlap with its own browser crop was 2.40% in the original run and 90.56% in the revised run. The second crop had no missing pixels beyond the two-pixel tolerance and 1,035 extra pixels, chiefly around the squared PDF ends. The runs used freshly drawn SDK taps, whose seeded radii vary. A separate check of the same eight inputs and 360 synthetic cases found identical local screen-model pixels with either cap traversal.
+
+A stock PDF is a separate rendering path. In particular, a pressure-sensitive line can lose its variable width in the PDF. Poppler reported an unknown `GSa` graphics state in the stock preamble and still rendered the ink streams. The original bytes were kept. These measurements do not establish the appearance of these pages in a live notebook view or on an RM2.

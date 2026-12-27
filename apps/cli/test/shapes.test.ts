@@ -5,6 +5,7 @@ import { applyOps } from '../../../packages/sync-engine/src/apply-ops'
 import type { OverlayDocument } from '../../../packages/sync-engine/src/types'
 import { edits, ops } from '../src/ink'
 import { scene } from '../src/scene'
+import { projectObject } from '../src/project'
 
 const authorUuid = crypto.randomUUID()
 function sheet() {
@@ -125,6 +126,32 @@ test('a changed native starting length prevents overwriting a shape projection',
     expect(() => write({ type: 'delete_shape', shapeId: view.shapes[0]!.shapeId })).toThrow()
 })
 
+test('only exact custom color payloads allow editing a projected shape', () => {
+    const { doc, write, read } = sheet()
+    const layer = read().layers[0]!.id
+    const view = write({ type: 'create_shape', kind: 'line', layer, x: 20, y: 30, points: path, color: 'orange' })
+    const shapeId = view.shapes[0]!.shapeId
+    const block = doc.blocks.find(b => b.type === 'sceneLineItem')!
+    const original = block.extraValueData
+    expect([...original]).toEqual([0x84, 1, 0x19, 0x69, 0xe1, 255])
+    expect(view.shapes[0]!.editable).toBe(true)
+    expect(view.strokes.every(s => !s.editable)).toBe(true)
+    for (const bytes of [[], [0x84, 1], [...original, 0], [0xa4, 1, ...original.slice(2)],
+        [0x84, 1, 0x19, 0x69, 0xe1, 254], [0x84, 1, 0x19, 0x68, 0xe1, 255]]) {
+        block.extraValueData = Uint8Array.from(bytes)
+        const saved = doc.serialize()
+        expect(read().shapes[0]!.editable).toBe(false)
+        expect(() => write({ type: 'update_shape', shapeId, color: 'red' })).toThrow()
+        expect(() => write({ type: 'delete_shape', shapeId })).toThrow()
+        expect(doc.serialize()).toEqual(saved)
+    }
+    block.extraValueData = original
+    block.line!.thicknessScale++
+    expect(read().shapes[0]!.editable).toBe(false)
+    block.line!.thicknessScale--
+    expect(write({ type: 'update_shape', shapeId, color: 'red' }).shapes[0]!.editable).toBe(true)
+})
+
 test('a stale projection cannot claim an unrelated live mark even on the same layer', () => {
     const { write, read, overlay } = sheet()
     const layer = read().layers[0]!.id
@@ -234,3 +261,32 @@ test('unsupported canvas commands cannot silently change a different object or p
     overlay.shapes[0]!.state = 'detached'
     expect(() => write({ op: 'remove', targets: [shapeId] })).toThrow('editable')
 })
+
+test('browser subpixel moves preserve CLI editing across both sides of a native rounding boundary', () => {
+    const { read, write, overlay, doc } = sheet()
+    const layer = read().layers[0]!.id
+    const view = write({ type: 'create_shape', layer, kind: 'line', color: 'orange', x: 0, y: 0, points: [[0, 0], [80, 80]] })
+    const first = view.strokes[0]!.id
+    for (const x of [0.001, 0.004]) {
+        const old = overlay.shapes[0]!
+        const projected = projectObject({ id: old.shapeId, type: 'line', x, y: 0, rotation: 0, props: old.props as object })
+        expect(projected.renderRevision).not.toBe(old.renderRevision)
+        const shape = { ...old, x, renderRevision: projected.renderRevision, version: { actor: authorUuid, ts: old.version.ts + 1 } }
+        applyOps(doc, overlay, [{ type: 'upsert-shape', shape, parts: projected.parts }], { authorUuid })
+        const updated = read()
+        expect(updated.strokes[0]!.id === first).toBe(x === 0.001)
+        expect(updated.strokes[0]!.line.points[0]!.x).toBe(Math.fround(x === 0.001 ? 0 : 0.01))
+        expect(updated.shapes[0]!.editable).toBe(true)
+    }
+})
+
+test('one or several dense patterns cannot strand detached marks beyond the editor capacity', () => {
+    const { read, write, doc } = sheet()
+    const layer = read().layers[0]!.id
+    const pattern = (edge: number) => ({ type: 'create_shape', layer, kind: 'geo', fill: 'pattern',
+        dash: 'solid', x: 0, y: 0, w: edge, h: edge })
+    const before = doc.serialize()
+    expect(() => write(pattern(1320))).toThrow(/Too many native marks/)
+    expect(() => write(pattern(960), pattern(960))).toThrow(/Too many native marks/)
+    expect(doc.serialize()).toEqual(before)
+}, 90000)

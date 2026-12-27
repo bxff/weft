@@ -156,6 +156,11 @@ export function getWidthFn(brush: RmBrush): WidthFn {
 
 const MARKER_FACTOR = 0.7 * RM_SCALE
 
+/** Flat Fineliner and Highlighter nibs paint one native pixel per four wire units. */
+export function tldrawWidthToRmWidth(displayWidth: number): number {
+    return Math.min(65535, Math.max(1, Math.round(displayWidth * 4 / RM_SCALE)))
+}
+
 /** Desired tldraw display width (px) -> v6 marker width units. */
 export function tldrawWidthToRmMarkerWidth(displayWidth: number): number {
     return Math.max(1, Math.round((displayWidth / MARKER_FACTOR) * 4))

@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useEditor, useValue, type TLShape } from 'tldraw'
-import { Pen, type PenColor } from '@weft/rm-format'
-import { getStyleFn, penColorRgb, penToBrush, tldrawColorToPenColor, type InkStroke } from '@weft/rm-ink'
+import { rasterizePaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
 import type { DetachedPreview, StudioController } from './controller'
 import { textFromNode } from './richtext-plain'
 
@@ -25,7 +24,7 @@ function name(shape: TLShape) {
 
 function previewBounds(preview: DetachedPreview) {
     let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
-    for (const strokes of [preview.before, preview.after]) for (const { points } of strokes) for (const p of points) {
+    for (const strokes of [preview.before, preview.after]) for (const { line } of strokes) for (const p of line.points) {
         const pad = p.width / 8
         left = Math.min(left, p.x - pad)
         top = Math.min(top, p.y - pad)
@@ -37,7 +36,7 @@ function previewBounds(preview: DetachedPreview) {
 
 function InkSample({ title, strokes, bounds }: {
     title: string
-    strokes: (InkStroke & { nativeColor?: PenColor })[]
+    strokes: NativeStroke[]
     bounds: ReturnType<typeof previewBounds>
 }) {
     const ref = useRef<HTMLCanvasElement>(null)
@@ -46,26 +45,15 @@ function InkSample({ title, strokes, bounds }: {
         const ctx = canvas?.getContext('2d')
         if (!canvas || !ctx) return
         const scale = Math.min((canvas.width - 44) / bounds.w, (canvas.height - 44) / bounds.h)
-        ctx.resetTransform()
-        ctx.clearRect(0, 0, canvas.width, canvas.height)
-        ctx.translate((canvas.width - bounds.w * scale) / 2, (canvas.height - bounds.h * scale) / 2)
-        ctx.scale(scale, scale)
-        ctx.translate(-bounds.x, -bounds.y)
-        ctx.lineJoin = ctx.lineCap = 'round'
-        for (const stroke of strokes) {
-            const brush = penToBrush(stroke.pen ?? Pen.MARKER_2)
-            const first = stroke.points[0]
-            if (!first || !brush) continue
-            const rgb = penColorRgb(stroke.nativeColor ?? tldrawColorToPenColor(stroke.color))
-            const style = getStyleFn(brush)(rgb, first.width / 4, first.pressure / 255, first.speed / 4)
-            ctx.globalAlpha = style.opacity
-            ctx.strokeStyle = style.color
-            ctx.lineWidth = Math.max(0.25, style.width)
-            ctx.beginPath()
-            ctx.moveTo(first.x, first.y)
-            for (const point of stroke.points) ctx.lineTo(point.x, point.y)
-            ctx.stroke()
-        }
+        const { width, height } = canvas
+        const pixels = rasterizePaperProInk(strokes, {
+            width, height, scale,
+            x: (width - bounds.w * scale) / 2 - bounds.x * scale,
+            y: (height - bounds.h * scale) / 2 - bounds.y * scale,
+        })
+        const image = ctx.createImageData(width, height)
+        image.data.set(pixels)
+        ctx.putImageData(image, 0, 0)
     }, [bounds, strokes])
     return <figure style={{ flex: '1 1 230px', margin: 0 }}>
         <figcaption style={{ marginBottom: 5 }}>{title}</figcaption>
@@ -130,9 +118,9 @@ export function DetachedActions({ controller }: { controller: StudioController }
                 show(undefined)
                 if (!saved) warn('This page changed. Review the current ink before trying again.')
             }
-        } catch {
+        } catch (error) {
             show(undefined)
-            warn('Couldn’t save this change.')
+            warn(error instanceof RangeError ? error.message : 'Couldn’t save this change.')
         } finally {
             setBusy(false)
         }

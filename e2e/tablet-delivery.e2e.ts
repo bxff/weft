@@ -10,11 +10,12 @@ import { ebook } from '../fixtures/epub'
 import { applyOps } from '../packages/sync-engine/src/apply-ops'
 import { place } from '../apps/web/src/lib/library-link'
 import { flowSeeds } from '../scripts/flow-seeds'
-import { type CrdtId, crdtId, Pen, PenColor, RmDocument, uuidToBytesLE, writeBlocks } from '../packages/rm-format/src/index'
+import { type CrdtId, crdtId, crdtIdKey, Pen, PenColor, RmDocument, uuidToBytesLE, writeBlocks } from '../packages/rm-format/src/index'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 import { notebookAppend } from './v3'
 import { saveThroughReader } from './page-resave'
+import { freshEditor, openEditor, syncEditor, type Debug, type ShapeId } from './projection'
 
 test.use({ serviceWorkers: 'block', trace: 'off', screenshot: 'off', video: 'off' })
 
@@ -22,13 +23,16 @@ const digest = (page: Buffer) => createHash('sha256').update(page).digest()
 const timeout = 30_000
 
 function pens(page: Buffer) {
-    const doc = RmDocument.parse(page)
+    const doc = RmDocument.parse(page, { strictFraming: true })
     const refs = new RefResolver(doc)
+    const colors = new Map(doc.blocks.flatMap(block => block.type === 'sceneLineItem'
+        ? [[crdtIdKey(block.itemId), Buffer.from(block.extraValueData).toString('hex')] as const] : []))
     return [...doc.tree().walk()].flatMap(([id, item]) => {
         if (item.kind !== 'line') return []
         const ref = refs.toRef(id)
         if (!ref) throw Error('Line without an author')
-        return [{ id: ref, color: item.color, tool: item.tool, width: item.thicknessScale, points: item.points }]
+        return [{ id: ref, color: item.color, tag: colors.get(crdtIdKey(id)), tool: item.tool,
+            width: item.thicknessScale, points: item.points }]
     })
 }
 
@@ -449,5 +453,91 @@ test('the tablet receives the original EPUB, the browser paper and ink addressed
         await cleanRestart(await start())
         expect(await drain(2)).toHaveLength(notices.length)
         check()
+    })
+})
+
+test('a patterned target and its bound arrow reach the companion before and after a fresh browser edit', async ({ page, browser, baseURL }) => {
+    test.setTimeout(200_000)
+    const key = await createLibrary(page)
+    const name = 'Native paint'
+    await createItem(page, name)
+    await openEditor(page, name)
+    const spot = place(new URL(page.url()).hash)
+    if (spot?.kind !== 'app' || !spot.page || !spot.scope) throw Error('Missing notebook page')
+    const relative = spot.id + '/' + spot.page + '.rm'
+    const committed = (p: Page) => p.waitForResponse(r => r.ok() && notebookAppend(r.request(), spot.scope!), { timeout })
+    const created = committed(page)
+    const ids = await page.evaluate(() => {
+        const { editor } = window as unknown as Debug
+        editor.createShape({ type: 'geo', x: -125, y: 114, rotation: 0.17,
+            props: { geo: 'arrow-left', w: 112, h: 72, color: 'orange', flipX: true, dash: 'solid', fill: 'pattern' } })
+        editor.createShape({ type: 'arrow', x: -15, y: 154,
+            props: { color: 'light-violet', dash: 'dashed', size: 'xl', arrowheadEnd: 'diamond',
+                bend: -36, start: { x: 0, y: 0 }, end: { x: 139, y: 57 } } })
+        const shapes = editor.getCurrentPageShapes()
+        const arrow = shapes.find(s => s.type === 'arrow')!
+        const geo = shapes.find(s => s.type === 'geo')!
+        editor.createBinding({ type: 'arrow', fromId: arrow.id, toId: geo.id,
+            props: { terminal: 'start', normalizedAnchor: { x: 1, y: 0.5 }, isExact: false, isPrecise: true, snap: 'none' } })
+        return { arrow: String(arrow.id), geo: String(geo.id) }
+    })
+    const first = await exported(page)
+    await created
+    await syncEditor(page)
+    const marks = pens(first)
+    expect(marks.length).toBeGreaterThan(100)
+    expect(marks.some(m => m.tag === '84011969e1ff')).toBe(true)
+    expect(marks.some(m => m.tag === '8401f485e0ff' && m.width > 2)).toBe(true)
+    expect(marks.every(m => m.color === PenColor.HIGHLIGHT && m.tool === Pen.FINELINER_2 && m.tag?.length === 12)).toBe(true)
+    await button(page, 'Close').click()
+    await withTablet(page, baseURL, relative, async ({ native, tree, start, drain, heard }) => {
+        const path = join(native, relative)
+        const health = await start()
+        await expect.poll(() => heard(spot.id + '.content'), { timeout }).toBe(true)
+        await delivered(health)
+        expect(readFileSync(path)).toEqual(first)
+        const initial = (await drain(1)).length
+        const index = (file: Buffer) => Buffer.concat([Buffer.from(relative + '\0\0 '), digest(file)])
+        writeFileSync(tree, index(first))
+        let changed = first
+        await freshEditor(browser, key, name, async other => {
+            expect(await exported(other)).toEqual(first)
+            const saved = committed(other)
+            await other.evaluate(({ arrow, geo }) => {
+                const { editor } = window as unknown as Debug
+                const target = editor.getShape(geo as ShapeId)
+                const [link] = editor.getBindingsFromShape(arrow as ShapeId, 'arrow')
+                if (target?.type !== 'geo' || target.props.color !== 'orange' || !target.props.flipX ||
+                    link?.toId !== target.id) throw Error('Target, style or binding lost')
+                editor.updateShape({ type: 'geo', id: target.id, x: -190, rotation: -0.15,
+                    props: { color: 'blue', w: 144, fill: 'solid' } })
+            }, ids)
+            changed = await exported(other)
+            await saved
+        })
+        await freshEditor(browser, key, name, async other => {
+            expect(await exported(other)).toEqual(changed)
+            const bound = await other.evaluate(({ arrow, geo }) => {
+                const { editor } = window as unknown as Debug
+                const target = editor.getShape(geo as ShapeId)
+                return target?.type === 'geo' && target.props.color === 'blue' && target.props.flipX &&
+                    target.props.w === 144 && editor.getBindingsFromShape(arrow as ShapeId, 'arrow')[0]?.toId === geo
+            }, ids)
+            expect(bound).toBe(true)
+        })
+        const next = pens(changed)
+        expect(next.some(m => m.tag === '8401e96544ff')).toBe(true)
+        expect(next.some(m => m.tag === '84011969e1ff')).toBe(false)
+        const arrowPoints = (items: typeof next) => items.filter(m => m.tag === '8401f485e0ff').map(m => m.points)
+        expect(arrowPoints(next).length).toBeGreaterThan(1)
+        expect(arrowPoints(next)).not.toEqual(arrowPoints(marks))
+        const latest = await start()
+        await expect.poll(() => digest(readFileSync(path)), { timeout }).toEqual(digest(changed))
+        await delivered(latest)
+        expect(readFileSync(tree)).toEqual(index(changed))
+        expect(await drain(2)).toHaveLength(initial + 1)
+        await cleanRestart(await start())
+        expect(await drain(3)).toHaveLength(initial + 1)
+        expect(readFileSync(path)).toEqual(changed)
     })
 })

@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { createShapeId, ZERO_INDEX_KEY, type Editor, type TLDrawShape, type SvgExportContext } from 'tldraw'
+import { createShapeId, DEFAULT_THEME, ZERO_INDEX_KEY, type Editor, type TLDrawShape, type SvgExportContext } from 'tldraw'
 import { Pen, PenColor, type Line } from '@weft/rm-format'
-import { lineToDrawShape } from '@weft/rm-ink'
+import { encodeRmPointData, lineToDrawShape } from '@weft/rm-ink'
 import { RmDrawShapeUtil } from './RmDrawShapeUtil'
 
 function sample(width = 52) {
@@ -39,4 +39,22 @@ test('moving an anchor reuses the local stroke, restyling or resizing it redraws
     expect(svg({ ...highlight, meta: { ...highlight.meta, rmArgb: 0xff2200ff } })).not.toBe(blue)
     expect(svg({ ...moved, props: { ...moved.props, scaleX: 1.5 } })).not.toBe(before)
     expect(svg(moved)).toBe(before)
+})
+
+test('fallback highlighter uses the varying width profile and applies custom alpha once', () => {
+    const util = new RmDrawShapeUtil({ getCurrentTheme: () => DEFAULT_THEME, getColorMode: () => 'light' } as Editor)
+    const base = sample(1)
+    const ink = { ...base, meta: {
+        ...base.meta, rmTool: Pen.HIGHLIGHTER_2, rmBrush: 'highlighter', rmColor: 'highlight',
+        rmPenColor: PenColor.HIGHLIGHT, rmArgb: 0x80000000,
+        rmPointData: encodeRmPointData([1, 124].map(width => ({ width, pressure: 128, speed: 20, direction: 0 }))),
+    } }
+    const svg = renderToStaticMarkup(util.toSvg(ink, {} as SvgExportContext))
+    expect(svg).toContain('weft-highlighter')
+    expect(svg).toContain('fill="rgb(0,0,0)"')
+    expect(svg).toContain('opacity:0.50196')
+    expect(svg).not.toContain('0.392')
+    const uniform = renderToStaticMarkup(util.toSvg({ ...ink, meta: { ...ink.meta, rmPointData: base.meta.rmPointData } }, {} as SvgExportContext))
+    expect(uniform).not.toEqual(svg)
+    expect(util.getGeometry(ink).bounds.w).toBeGreaterThan(util.getGeometry(base).bounds.w + 10)
 })

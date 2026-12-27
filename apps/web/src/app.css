@@ -1402,14 +1402,5 @@
     .wf-template-preview figcaption small { display: none; }
 }
 
-
-/* Colors with no faithful reMarkable mapping are hidden from the picker
-   (their theme values alias to the color the device actually renders —
-   see weftTheme in renderer-options.ts). */
-[data-testid='style.color.orange'],
-[data-testid='style.color.light-violet'] {
-    display: none;
-}
-
 /* Blend tablet highlighters across the SDK shape stacking contexts. */
 .tl-shape:has(.weft-highlighter) { mix-blend-mode: darken; }

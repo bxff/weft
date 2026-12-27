@@ -2,7 +2,7 @@ import { crc32, deflateRawSync } from 'node:zlib'
 
 // Build small ZIP fixtures independently of the browser and USB readers.
 export function zip(members: [string, Uint8Array | string][], failCrc = false) {
-    const local: Buffer[] = []
+    const local: Uint8Array[] = []
     const central: Buffer[] = []
     let offset = 0
     for (const [name, value] of members) {

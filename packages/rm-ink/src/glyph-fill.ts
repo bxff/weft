@@ -55,32 +55,116 @@ function forbiddenX([a, b]: Edge, y: number, r: number): Interval | undefined {
     return Number.isFinite(lo) ? [lo, hi] : undefined
 }
 
-function safeSpans(edges: Edge[], y: number, r: number): Interval[] {
-    const crossings: number[] = []
-    const forbidden: Interval[] = []
-    for (const e of edges) {
-        const [a, b] = e
-        if ((a.y > y) !== (b.y > y))
-            crossings.push(a.x + ((y - a.y) * (b.x - a.x)) / (b.y - a.y))
-        const blocked = forbiddenX(e, y, r)
-        if (blocked) forbidden.push(blocked)
+type FillRule = 'nonzero' | 'evenodd'
+const complexFill = () => RangeError('This fill is too complex for a native page. Reduce its size or simplify its outline.')
+
+/** Keep only the boundary of a nonzero fill for nib clearance. At a
+ * self-intersection a single edge can be partly internal. Split there,
+ * then test winding on both sides of each piece in its longer axis.
+ * Sweep the overlapping coordinate ranges rather than comparing every
+ * sample with every other sample of a long freehand contour. */
+function boundary(edges: Edge[]): Edge[] {
+    const out: Edge[] = []
+    let budget = 16_000_000
+    for (const u of ['x', 'y'] as const) {
+        const v = u === 'x' ? 'y' : 'x'
+        const low = ([a, b]: Edge) => Math.min(a[u], b[u])
+        const high = ([a, b]: Edge) => Math.max(a[u], b[u])
+        const sorted = edges.slice().sort((a, b) => low(a) - low(b))
+        const active = new Set<Edge>()
+        let cursor = 0
+        for (const edge of sorted) {
+            const [a, b] = edge
+            const du = b[u] - a[u], dv = b[v] - a[v]
+            if (u === 'x' ? Math.abs(du) < Math.abs(dv) : Math.abs(du) <= Math.abs(dv)) continue
+            while (cursor < sorted.length && low(sorted[cursor]!) <= high(edge)) active.add(sorted[cursor++]!)
+            const cuts = [0, 1]
+            const add = (t: number) => { if (t > EPS && t < 1 - EPS) cuts.push(t) }
+            const near: Edge[] = []
+            for (const other of active) {
+                if (--budget < 0) throw complexFill()
+                if (high(other) < low(edge)) { active.delete(other); continue }
+                if (low(other) > high(edge)) continue
+                near.push(other)
+                if (other === edge) continue
+                const [c, d] = other
+                const x = c[u] - a[u], y = c[v] - a[v], dx = d[u] - c[u], dy = d[v] - c[v]
+                const det = du * dy - dv * dx
+                if (Math.abs(det) <= EPS) {
+                    if (Math.abs(x * dv - y * du) <= EPS) {
+                        add(x / du)
+                        add((x + dx) / du)
+                    }
+                } else {
+                    const t = (x * dv - y * du) / det
+                    if (t >= -EPS && t <= 1 + EPS) add((x * dy - y * dx) / det)
+                }
+            }
+            cuts.sort((a, b) => a - b)
+            const at = (t: number) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t })
+            for (let i = 1; i < cuts.length; i++) {
+                const start = cuts[i - 1]!, end = cuts[i]!
+                if (end - start < EPS) continue
+                if ((budget -= near.length) < 0) throw complexFill()
+                const p = at((start + end) / 2)
+                let before = 0, change = 0
+                for (const [c, d] of near) {
+                    if ((c[u] > p[u]) === (d[u] > p[u])) continue
+                    const intercept = c[v] + (d[v] - c[v]) * ((p[u] - c[u]) / (d[u] - c[u]))
+                    const sign = Math.sign(d[u] - c[u])
+                    if (Math.abs(intercept - p[v]) <= EPS) change += sign
+                    else if (intercept < p[v]) before += sign
+                }
+                if ((!before) !== (!(before + change))) out.push([at(start), at(end)])
+            }
+        }
     }
-    crossings.sort((a, b) => a - b)
-    forbidden.sort((a, b) => a[0] - b[0])
+    return out
+}
+
+function subtract(runs: Interval[], masks: Interval[]): Interval[] {
+    if (!masks.length || !runs.length) return runs
+    masks.sort((a, b) => a[0] - b[0])
     const spans: Interval[] = []
-    for (let i = 0; i + 1 < crossings.length; i += 2) {
-        let at = crossings[i]!
-        const end = crossings[i + 1]!
-        for (const [lo, hi] of forbidden) {
-            if (hi < at) continue
-            if (lo > end) break
+    let i = 0
+    for (const [start, end] of runs) {
+        let at = start
+        while (i < masks.length) {
+            const [lo, hi] = masks[i]!
+            if (lo >= end) break
             if (lo - at > EPS) spans.push([at, lo])
             at = Math.max(at, hi)
             if (at >= end) break
+            i++
         }
         if (end - at > EPS) spans.push([at, end])
     }
     return spans
+}
+
+function safeSpans(edges: Edge[], y: number, r: number, rule: FillRule, limits = edges): Interval[] {
+    const crossings: Interval[] = []
+    const forbidden: Interval[] = []
+    for (const e of edges) {
+        const [a, b] = e
+        if ((a.y > y) !== (b.y > y)) {
+            const x = a.x + ((y - a.y) * (b.x - a.x)) / (b.y - a.y)
+            crossings.push([x, rule === 'evenodd' ? 1 : Math.sign(b.y - a.y)])
+        }
+    }
+    for (const e of limits) {
+        const blocked = forbiddenX(e, y, r)
+        if (blocked) forbidden.push(blocked)
+    }
+    crossings.sort((a, b) => a[0] - b[0])
+    const runs: Interval[] = []
+    let start = 0, winding = 0
+    for (const [x, change] of crossings) {
+        if (!winding) start = x
+        winding = rule === 'evenodd' ? 1 - winding : winding + change
+        if (!winding && x - start > EPS) runs.push([start, x])
+    }
+    return subtract(runs, forbidden)
 }
 
 function pointDistance2(p: Xy, a: Xy, b: Xy): number {
@@ -110,24 +194,40 @@ function safeJoin(a: Xy, b: Xy, edges: Edge[], r: number): boolean {
     return true
 }
 
-function fill(edges: Edge[], lo: number, hi: number, r: number): Xy[][] {
+type Row = { y: number; spans: Interval[] }
+
+function fill(edges: Edge[], lo: number, hi: number, r: number,
+    shape?: { rule: FillRule; limits: Edge[]; record?: Row[]; exclude?: (y: number) => Interval[] }): Xy[][] {
+    const coverEdges = !!shape
+    const limits = shape?.limits ?? edges
     const height = hi - lo - 2 * r
     if (height < -EPS) return []
-    const count = Math.min(256, Math.max(1, Math.ceil(height / (r * 1.55))))
-    const pitch = Math.max(0, height) / count
+    // Preserve glyph spacing. Shape infill overlaps enough to cover the native
+    // Fineliner's feather even when a page is viewed at less than 1:1.
+    const steps = Math.max(1, Math.ceil(height / (r * (coverEdges ? 1.2 : 1.55))))
+    const count = coverEdges ? steps + 1 : Math.min(256, steps)
+    if (coverEdges && (count > (shape.exclude ? 65536 : 8192) || count * Math.max(edges.length, limits.length) > (shape.exclude ? 128_000_000 : 16_000_000))) {
+        throw complexFill()
+    }
+    // A filled shape must reach a horizontal edge even with no outline.
+    // Stay just inside a tangent so the edge does not exclude the entire row.
+    const inset = coverEdges ? Math.min(0.005, Math.max(0, height) * 0.25) : 0
+    const pitch = Math.max(0, height - 2 * inset) / (coverEdges ? steps : count)
     // Never use a degenerate path; a short pass still draws a rounded dot.
     const out: Xy[][] = []
     let previous: { last: Xy; path: Xy[]; reverse: boolean; span: Interval }[] = []
     for (let row = 0; row < count; row++) {
-        const y = lo + r + (row + 0.5) * pitch
-        const spans = safeSpans(edges, y, r)
+        const y = lo + r + inset + (coverEdges ? row : row + 0.5) * pitch
+        let spans = safeSpans(edges, y, r, shape?.rule ?? 'evenodd', limits)
+        if (shape?.exclude) spans = subtract(spans, shape.exclude(y))
+        if (spans.length) shape?.record?.push({ y, spans })
         const used = new Set<Xy[]>()
         previous = spans.map(([x0, x1]) => {
             for (const p of previous) {
                 const end = p.reverse ? x1 : x0
                 const start = { x: end, y }
                 if (used.has(p.path) || Math.abs(p.last.x - end) > 4 * r) continue
-                if (!safeJoin(p.last, start, edges, r)) {
+                if (!safeJoin(p.last, start, limits, r)) {
                     // Where a straight turnaround would graze a curved edge,
                     // backtrack slightly down the completed pass before turning.
                     const low = Math.max(p.span[0], x0)
@@ -138,7 +238,7 @@ function fill(edges: Edge[], lo: number, hi: number, r: number): Xy[][] {
                     const a = { x, y: p.last.y }
                     const b = { x, y }
                     if (Math.abs(x - end) > 3 * r || Math.abs(x - p.last.x) > 3 * r ||
-                        !safeJoin(a, b, edges, r)) continue
+                        !safeJoin(a, b, limits, r)) continue
                     p.path.push(a, b)
                 }
                 const last = { x: p.reverse ? x0 : x1, y }
@@ -153,6 +253,49 @@ function fill(edges: Edge[], lo: number, hi: number, r: number): Xy[][] {
         })
     }
     return out
+}
+
+/** Scan-convert a shape in its own axes. Spans and turns are inset by
+ * the actual encoded nib radius. This also protects holes in the path. */
+export function insetContourFill(contours: Xy[][], radius: number, fine: number, rule: FillRule) {
+    const edges = edgesOf(contours)
+    let lo = Infinity, hi = -Infinity
+    for (const [p] of edges) {
+        lo = Math.min(lo, p.y)
+        hi = Math.max(hi, p.y)
+    }
+    const rows: Row[] = []
+    const limits = rule === 'nonzero' ? boundary(edges) : edges
+    const paths = fill(edges, lo, hi, radius, { rule, limits, record: rows })
+    // A rectangle already has one continuous pass to each edge. A finer
+    // scan here would add four isolated subpixel dots at its corners.
+    const rectangle = edges.length === 4 && edges.every(([a, b]) => a.x === b.x || a.y === b.y)
+    if (!paths.length || rectangle || !(fine < radius)) return { paths, details: [] }
+
+    // A narrow arm can be smaller than the broad nib or land entirely
+    // between two rows. Scan it with a fine nib, subtracting the footprint
+    // of nearby broad passes to avoid repainting the complete shape.
+    let start = 0
+    const reach = radius + fine
+    const exclude = (y: number) => {
+        while (start < rows.length && rows[start]!.y < y - reach) start++
+        const masks: Interval[] = []
+        for (let i = start; i < rows.length && rows[i]!.y <= y + reach; i++) {
+            const row = rows[i]!
+            const dx = Math.sqrt(Math.max(0, reach ** 2 - (y - row.y) ** 2))
+            for (const [a, b] of row.spans) masks.push([a - dx, b + dx])
+        }
+        return masks
+    }
+    return { paths, details: fill(edges, lo, hi, fine, { rule, limits, exclude }) }
+}
+
+/** Horizontal segments that can accommodate a round nib at a given y.
+ * Pattern placement and phase belong to the caller. */
+export function insetScanlines(contours: Xy[][], radius: number, rule: FillRule) {
+    const edges = edgesOf(contours)
+    const limits = rule === 'nonzero' ? boundary(edges) : edges
+    return (y: number) => safeSpans(edges, y, radius, rule, limits)
 }
 
 /** Paths and radii for ink contained within the letter's original contours. */

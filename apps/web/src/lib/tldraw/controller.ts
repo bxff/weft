@@ -33,6 +33,7 @@ import {
 } from 'tldraw'
 import {
     OfflineSession,
+    checkProjectionCapacity,
     hasLayer,
     itemRefKey,
     layerIdToRef,
@@ -50,11 +51,10 @@ import {
     decodeRmPointData,
     readRmPointData,
     penToBrush,
-    penColorName,
+    projectedLine,
     lineToDrawShape,
     mapToRmSpace,
     RM_SCALE,
-    type InkStroke,
 } from '@weft/rm-ink'
 import { TextHistory, pageText, requireTextLayout, PageTextError, RefResolver, type NativeReplacement, type NativePlacement } from '@weft/sync-engine'
 import {
@@ -234,8 +234,8 @@ export interface DetachedPreview {
     revision: string
     source: OverlayShape
     proposal: Extract<LocalOp, { type: 'upsert-shape' }>
-    before: (InkStroke & { nativeColor: PenColor })[]
-    after: InkStroke[]
+    before: NativeStroke[]
+    after: NativeStroke[]
 }
 
 export interface ControllerOptions {
@@ -577,7 +577,8 @@ export class StudioController {
         if (!source || !shape?.meta.detached) return
         if (!this.projectionReady(shape) && !await this.ensureShapeFonts(shape)) return
         if (source !== this.detachedSource(shapeId) || this.editor.getShape(shape.id) !== shape) return
-        const proposal = this.projectShape(shape)
+        // The SDK masks a detached source with zero opacity. Project its saved style.
+        const proposal = this.projectShape({ ...shape, opacity: source.opacity ?? 1 })
         if (!proposal || proposal === RETRY_TEXT_PROJECTION || proposal.type !== 'upsert-shape') return
         const before: DetachedPreview['before'] = []
         for (const part of source.rendered) for (const ref of part.items) {
@@ -585,14 +586,19 @@ export class StudioController {
             const line = this.inkLineSources.get(key)
             const id = this.inkShapes.get(key)
             // A local erase can still be waiting for the debounce or save.
-            if (!line || !id || !this.editor.getShape(id)) return
+            const live = id && this.editor.getShape(id)
+            if (!line || !live) return
+            const argb = typeof live.meta.rmArgb === 'number' ? live.meta.rmArgb : undefined
+            if (!supportsPaperProInk(line.tool, line.color, argb)) return
             const { dx, dy } = this.inkShapeOff.get(key) ?? NO_ANCHOR
             before.push({
-                pen: line.tool, color: penColorName(line.color), nativeColor: line.color,
-                points: dx || dy ? line.points.map(p => ({ ...p, x: p.x + dx, y: p.y + dy })) : line.points,
+                line: dx || dy ? { ...line, points: line.points.map(p => ({ ...p, x: p.x + dx, y: p.y + dy })) } : line,
+                ...(argb !== undefined && { argb }),
             })
         }
-        const after = proposal.parts.flatMap(part => part.strokes)
+        const after = proposal.parts.flatMap(part => part.strokes.map(stroke => ({
+            line: projectedLine(stroke), ...(stroke.argb !== undefined && { argb: stroke.argb }),
+        })))
         if (!before.length || !after.length) return
         return { revision: this.session.localRevision, source, proposal, before, after }
     }
@@ -601,6 +607,7 @@ export class StudioController {
         const { source, revision, proposal } = preview
         if (source !== this.detachedSource(source.shapeId) || revision !== this.session.localRevision) return false
         const op = { ...proposal, expectedDetached: structuredClone(source) }
+        checkProjectionCapacity(this.session.document, this.session.currentOverlay, [op])
         await this.trackCommand(this.applyLocal([op], () => this.reconcileToSessionState()))
         const saved = this.session.currentOverlay.shapes.find(shape => shape.shapeId === source.shapeId)
         return saved?.state === 'live' && isEqual(saved.version, proposal.shape.version)
@@ -2015,21 +2022,12 @@ export class StudioController {
         this.opts.notebook.status('saved')
     }
 
-    private async flushBatch(stageDraw: boolean): Promise<void> {
-        if (this.disposed) return
-        // A pending refresh can fire between pointer-up and the next frame.
-        if (this.pendingAnchorReflow && !stageDraw) this.editor.store._flushHistory()
-        const missing = this.missingProjectionFonts()
-        if (missing.size) {
-            await Promise.all([...missing].map(key => this.ensureFont(key)))
-            if (this.disposed) return
-        }
+    // Projection can reject a path or a whole page at its native limits.
+    // Plan the entire batch before consuming pending edits, native erases
+    // or ordering flags. A resize or Undo can correct the same batch.
+    private planShapeEdits(batch: ReadonlyMap<TLShapeId, ShapeEdit>) {
         const ops: LocalOp[] = []
-
-        // Detach the batch before any journal await. New gestures always
-        // enter a fresh queue. Deferred edits keep all their fields.
-        const batch = this.pending
-        this.pending = new Map()
+        const deferred = new Map<TLShapeId, ShapeEdit>()
         const overlay = new Map<TLShapeId, OverlayEdit>()
         const replacements = new Map<TLShapeId, NativeReplacement>()
         const inkMoves = new Map<TLShapeId, InkGesture>()
@@ -2043,13 +2041,13 @@ export class StudioController {
                     ops.push({ type: 'remove-shape', shapeId: id, version: edit.version })
                 }
             } else if (edit.kind === 'overlay') {
-                if (edit.projection === 'drawing') this.pending.set(id, edit)
+                if (edit.projection === 'drawing') deferred.set(id, edit)
                 else overlay.set(id, edit)
             } else if (this.editor.getShape(id)) {
                 // A move and its erase can share a save. Bake the restored
                 // pose into one replacement, just as for an ordinary move.
                 if (this.editor.inputs.getIsPointing()) {
-                    this.pending.set(id, edit)
+                    deferred.set(id, edit)
                     moving = true
                 } else if (edit.kind === 'restore') {
                     const erased = this.erased.get(id)
@@ -2060,12 +2058,11 @@ export class StudioController {
                     if (op) replacements.set(id, op)
                 }
             }
-            if (!this.pending.has(id) && this.orderedInk.delete(id) && edit.kind !== 'delete') ordered.add(id)
+            if (!deferred.has(id) && this.orderedInk.has(id) && edit.kind !== 'delete') ordered.add(id)
         }
-        if (moving) this.schedule() // pointer release may emit no store change
         const transforms = this.projectInkTransforms(ops, inkMoves, replacements)
         for (const id of this.projectionOrder(replacements)) ops.push(replacements.get(id)!)
-        const detachedErase = deleting && this.inkShapes.size > 0 && this.eraseNative(batch, ops)
+        const eraseAt = ops.length
         const projected: string[] = []
         let orders: Map<string, OverlayShape> | undefined
         for (const shapeId of this.projectionOrder(overlay)) {
@@ -2088,13 +2085,45 @@ export class StudioController {
                 ? this.projectShape(shape, orderVersion, opacity, version, edit.layer)
                 : RETRY_TEXT_PROJECTION
             if (op === RETRY_TEXT_PROJECTION) {
-                edit.projection = 'deferred'
-                this.pending.set(shapeId, edit)
+                deferred.set(shapeId, { ...edit, projection: 'deferred' })
             } else if (op) {
                 ops.push(op)
                 projected.push(shapeId)
             }
         }
+        const orderChanged = this.capturePaintOrder(ops, replacements, transforms, ordered)
+        if (ops.length) checkProjectionCapacity(this.session.document, this.session.currentOverlay, ops)
+        return { ops, deferred, overlay, replacements, transforms, projected, orderChanged, deleting, eraseAt, moving }
+    }
+
+    private async flushBatch(stageDraw: boolean): Promise<void> {
+        if (this.disposed) return
+        // A pending refresh can fire between pointer-up and the next frame.
+        if (this.pendingAnchorReflow && !stageDraw) this.editor.store._flushHistory()
+        const missing = this.missingProjectionFonts()
+        if (missing.size) {
+            await Promise.all([...missing].map(key => this.ensureFont(key)))
+            if (this.disposed) return
+        }
+        const batch = this.pending
+        let plan
+        try {
+            plan = this.planShapeEdits(batch)
+        } catch (error) {
+            const detail = error instanceof RangeError ? error.message : 'Simplify the last shape or undo the change.'
+            this.opts.notebook.status({ error: 'Edits are still unsaved. ' + detail })
+            throw error
+        }
+
+        // Detach the batch before any journal await. New gestures always
+        // enter a fresh queue. Deferred edits keep all their fields.
+        const { ops, overlay, replacements, transforms, projected, orderChanged } = plan
+        this.pending = plan.deferred
+        for (const id of batch.keys()) if (!this.pending.has(id)) this.orderedInk.delete(id)
+        if (plan.moving) this.schedule() // pointer release may emit no store change
+        const erases: LocalOp[] = []
+        const detachedErase = plan.deleting && this.inkShapes.size > 0 && this.eraseNative(batch, erases)
+        if (erases.length) ops.splice(plan.eraseAt, 0, ...erases)
         if (this.hasDeferredText) {
             if (this.retryTimer) clearTimeout(this.retryTimer)
             this.retryTimer = setTimeout(() => void this.schedule(), 2000)
@@ -2102,7 +2131,6 @@ export class StudioController {
             if (text) await this.opts.notebook.pendingText?.(text)
         }
 
-        const orderChanged = this.capturePaintOrder(ops, replacements, transforms, ordered)
         if (ops.length && !this.disposed) {
             await this.applyLocal(ops, () => {
                 if (this.disposed) return
@@ -2874,6 +2902,7 @@ export class StudioController {
                 }
                 this.insertingPhotos.add(filename)
                 try {
+                    checkProjectionCapacity(this.session.document, this.session.currentOverlay, [placement])
                     await this.session.insertJournalImage(placement, bytes)
                     if (ownerIsCurrent()) {
                         this.renderInkItems(this.ownedItemKeys(), filename)

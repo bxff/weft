@@ -1,10 +1,11 @@
 import { Schema } from 'effect'
 import { encode } from 'fast-png'
 import type { Notebook } from '../../../device/revisions/client'
-import { crdtIdKey, PenColor, type SceneItem } from '../../../packages/rm-format/src/index'
+import { crdtIdKey, type SceneItem, type SceneLineItemBlock } from '../../../packages/rm-format/src/index'
 import { rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk } from '../../../packages/rm-ink/src/paper-pro'
 import { notebookPaper, notebookWidth } from '../../../packages/rm-ink/src/sheet'
 import { RM_SCALE } from '../../../packages/rm-ink/src/pen'
+import { knownLineEncoding } from '../../../packages/sync-engine/src/apply-ops'
 import { layerKey, RefResolver } from '../../../packages/sync-engine/src/refs'
 import { itemRefKey } from '../../../packages/sync-engine/src/types'
 import { matchesProjection, shapeDetails } from './shapes'
@@ -93,6 +94,7 @@ export function scene(page: Page) {
     const lines = new Map(doc.blocks.flatMap(b => b.type === 'sceneLineItem'
         ? [[crdtIdKey(b.itemId), b] as const] : []))
     const layers = [], strokes = []
+    const byRef = new Map<string, SceneLineItemBlock>()
     const projections = new Map<string, { strokeIds: string[]; bounds: Bounds | null }>()
     const warnings = new Set<string>()
     let omitted = 0, inkBounds: Bounds | null = null, paintBounds: Bounds | null = null, images: Bounds | null = null
@@ -133,12 +135,8 @@ export function scene(page: Page) {
             // Moving appends a v2 line. Floating samples and opaque extensions
             // cannot safely be converted. Keep them inspectable and protected.
             const supported = supportsPaperProInk(line.tool, line.color, argb)
-            // Only tag 8 (two-byte tag plus uint32) is understood. Never
-            // treat trailing data or a projected object as custom native ink.
-            const custom = line.color === PenColor.HIGHLIGHT && argb !== undefined &&
-                block?.extraValueData.length === 6 && shapeId === undefined
             const writable = layer.editable && layer.visible && !!ref && !linked.has(id) && supported &&
-                block?.version.current === 2 && !block.extraData.length && (!block.extraValueData.length || custom)
+                !!block && knownLineEncoding(block)
             const editable = writable && shapeId === undefined
             if (!writable && shapeId !== undefined) protectedIds.add(shapeId)
             let bounds: Bounds | null = null
@@ -156,6 +154,7 @@ export function scene(page: Page) {
                 if (!supported) omit('Unsupported pens or colors omitted.')
             }
             if (shapeId !== undefined) {
+                if (ref && block) byRef.set(id, block)
                 const projection = projections.get(shapeId) ?? { strokeIds: [], bounds: null }
                 projection.strokeIds.push(id)
                 projection.bounds = union(projection.bounds, bounds)
@@ -168,7 +167,6 @@ export function scene(page: Page) {
     const byId = new Map(strokes.map(stroke => [stroke.id, stroke.layer]))
     const layerRefs = new Map(layers.map(layer => [layer.id, layer.ref]))
     const order = new Map(strokes.map((stroke, i) => [stroke.id, i]))
-    const byRef = new Map(strokes.flatMap(s => s.ref && s.shapeId ? [[itemRefKey(s.ref), s.line] as const] : []))
     const shapes = overlay.shapes.map(record => {
         const { shapeId, kind, state, x, y, rotation, coordinateSpace, rendered } = record
         const { strokeIds, bounds } = projections.get(shapeId) ?? { strokeIds: [], bounds: null }
@@ -201,7 +199,7 @@ export function scene(page: Page) {
     if (source && source.fileIndex !== null) omit(source.docType === 'pdf' ? 'PDF background omitted.' : 'EPUB background omitted.')
     if (template && template !== 'Blank') omit('Paper template omitted.')
     if (doc.blocks.some(b => b.type === 'raw')) omit('Unrecognized native blocks omitted.')
-    return { layers, strokes, shapes, overlay, ambiguous, geometry: geometry(page, inkBounds, images, paintBounds),
+    return { doc, layers, strokes, shapes, overlay, ambiguous, geometry: geometry(page, inkBounds, images, paintBounds),
         omitted, warnings: [...warnings], complete: omitted === 0 }
 }
 

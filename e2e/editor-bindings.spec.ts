@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { flowSeeds } from '../scripts/flow-seeds'
-import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
+import { crdtIdKey, Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { itemRefKey } from '../packages/sync-engine/src/types'
 import { addText, button, canvas, createItem, createLibrary, openNotebook, test } from './notebook'
@@ -303,10 +303,12 @@ async function labelEditor(page: Page, origin: string, name: string, options: {
     const snapshot = async () => {
         const bytes = await downloadPage(page)
         const doc = RmDocument.parse(bytes), refs = new RefResolver(doc), tree = doc.tree()
+        const tags = new Map(doc.blocks.flatMap(block => block.type === 'sceneLineItem'
+            ? [[crdtIdKey(block.itemId), Buffer.from(block.extraValueData).toString('hex')] as const] : []))
         const layers = doc.layers().map(({ nodeId, label, visible }) => ({
             id: refs.toLayerRef(nodeId), label, visible,
             lines: [...tree.walk(tree.get(nodeId)!)].flatMap(([id, mark]) => mark.kind === 'line'
-                ? [{ key: itemRefKey(refs.toRef(id)!), points: mark.points,
+                ? [{ key: itemRefKey(refs.toRef(id)!), points: mark.points, tag: tags.get(crdtIdKey(id)),
                     tool: mark.tool, color: mark.color, thickness: mark.thicknessScale, start: mark.startingLength }] : []),
         }))
         const hash = createHash('sha256').update(bytes).digest('hex')
@@ -337,6 +339,9 @@ test('shorten a suffix, review a hole, re-attach once and then keep a later eras
     await createItem(page, 'Label')
     await open()
     await addText(page, 'PLANS')
+    await text.click()
+    await page.getByTestId('style.color.orange').click()
+    await page.getByTestId('style.size.l').click()
     const { partial: full } = await erase(await snapshot(), 'erase-glyphs', 4)
     await expect(text).toHaveText('PLAN', { timeout: 15_000 })
     await expect(actions).toHaveCount(0)
@@ -349,6 +354,21 @@ test('shorten a suffix, review a hole, re-attach once and then keep a later eras
     const preview = page.getByRole('dialog', { name: 'Re-attach preview' })
     await expect(preview.getByLabel('Current ink')).toBeVisible()
     await expect(preview.getByLabel('Replacement')).toBeVisible()
+    const original = full.layers[0]!.lines
+    expect(original.length).toBeGreaterThan(1)
+    expect(original.every(s => s.tool === Pen.FINELINER_2 && s.color === PenColor.HIGHLIGHT
+        && s.tag === '84011969e1ff')).toBe(true)
+    const orange = (name: string) => preview.getByLabel(name).evaluate((node: HTMLCanvasElement) => {
+        const data = node.getContext('2d')!.getImageData(0, 0, node.width, node.height).data
+        let count = 0
+        for (let i = 0; i < data.length; i += 4) {
+            if (Math.abs(data[i]! - 225) <= 2 && Math.abs(data[i + 1]! - 105) <= 2 && Math.abs(data[i + 2]! - 25) <= 2) count++
+        }
+        return count
+    })
+    await expect.poll(() => orange('Current ink')).toBeGreaterThan(100)
+    await expect.poll(() => orange('Replacement')).toBeGreaterThan(100)
+    expect(await orange('Replacement')).toBeGreaterThan(await orange('Current ink'))
     await button(page, 'Cancel').click()
     await expect(preview).toHaveCount(0)
     expect(await snapshot()).toEqual(partial)
@@ -357,7 +377,14 @@ test('shorten a suffix, review a hole, re-attach once and then keep a later eras
     await expect(actions).toHaveCount(0)
     await expect(text).toHaveText('PLAN')
     const rebuilt = await snapshot()
-    expect(rebuilt.layers[0]!.lines.map(mark => mark.points)).toEqual(full.layers[0]!.lines.map(mark => mark.points))
+    const ink = ({ key: _key, ...line }: typeof original[number]) => line
+    expect(rebuilt.layers[0]!.lines.map(ink)).toEqual(original.map(ink))
+    const originals = new Set(original.map(s => s.key))
+    expect(rebuilt.layers[0]!.lines.some(s => originals.has(s.key))).toBe(false)
+    await close()
+    await open()
+    await expect(text).toHaveText('PLAN')
+    expect(await snapshot()).toEqual(rebuilt)
 
     const { partial: survivors } = await erase(rebuilt, 'pierce-label')
     await expect(actions).toContainText('PLAN', { timeout: 15_000 })

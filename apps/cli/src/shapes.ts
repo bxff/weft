@@ -8,7 +8,7 @@ import {
 import { canonicalRichText, textFromNode } from '../../web/src/lib/tldraw/richtext-plain'
 import { RM_SCALE } from '../../../packages/rm-ink/src/pen'
 import { itemRefKey, type OverlayShape } from '../../../packages/sync-engine/src/types'
-import type { Line } from '../../../packages/rm-format/src/index'
+import type { SceneLineItemBlock } from '../../../packages/rm-format/src/index'
 import { hashStrokes, matchesProjectedStroke, type LocalOp } from '../../../packages/sync-engine/src/apply-ops'
 import { checkText } from '../../../packages/sync-engine/src/page-text'
 import { InputError } from './planner'
@@ -173,7 +173,7 @@ export function shapeDetails(shape: OverlayShape) {
 // A live ref can be stale if the tablet reused an item ID. Verify the
 // stored part hashes against the projection, then compare actual native
 // samples after the writer's two-decimal, float32 coordinate conversion.
-export function matchesProjection(shape: OverlayShape, lineAt: (key: string) => Line | undefined) {
+export function matchesProjection(shape: OverlayShape, lineAt: (key: string) => SceneLineItemBlock | undefined) {
     if (shape.kind === 'group' || shape.parentId) return false
     const { parts, renderRevision } = projectObject({ id: shape.shapeId,
         type: shape.kind === 'draw-native' ? 'draw' : shape.kind, props: shape.props as Props,
@@ -184,8 +184,8 @@ export function matchesProjection(shape: OverlayShape, lineAt: (key: string) => 
             return partKey === part.partKey && (sourceLength ?? 1) === (part.sourceLength ?? 1) &&
                 hashStrokes(strokes) === part.contentHash &&
                 strokes.length === part.items.length && strokes.every((stroke, j) => {
-                    const line = lineAt(itemRefKey(part.items[j]!))
-                    return line && matchesProjectedStroke(line, stroke)
+                    const stored = lineAt(itemRefKey(part.items[j]!))
+                    return stored?.line && matchesProjectedStroke(stored.line, stroke, undefined, stored.extraValueData)
                 })
         })
 }
@@ -214,7 +214,10 @@ export function shapeEdit(op: Edit, prior: OverlayShape | undefined, budget: { p
     if (sameProps && samePose) throw new InputError('Supply a change to the shape.')
     let projection
     try { projection = projectObject({ id: shapeId, type: kind, props, x, y, rotation }) }
-    catch { throw new InputError('Could not draw the complete shape using the bundled fonts. Try another font or use the browser.') }
+    catch (error) {
+        if (error instanceof RangeError) throw new InputError(error.message)
+        throw new InputError('Could not draw the complete shape using the bundled fonts. Try another font or use the browser.')
+    }
     const { parts, renderRevision } = projection
     for (const part of parts) for (const stroke of part.strokes) {
         if (stroke.points.some(p => !validPosition(p.x) || !validPosition(p.y)))

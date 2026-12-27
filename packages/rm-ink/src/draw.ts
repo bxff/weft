@@ -1,14 +1,8 @@
-/**
- * Freehand (draw shape) projection: tldraw draw shape -> RM marker stroke
- * with per-point widths via the marker inverse formula.
- *
- * Mirrors tldraw's DrawShapeUtil freehand options exactly so what we write
- * to the tablet is what tldraw renders.
- */
+/** Freehand centerlines shared by the public Marker helper and the page projector. */
 
-import type { TLDrawShape } from 'tldraw'
-import type { Point } from '@weft/rm-format'
-import { tldrawRadiusToRmMarkerWidth, RM_SCALE } from './pen'
+import { rng, type TLDrawShape, type TLHighlightShape } from 'tldraw'
+import { Pen, type Point } from '@weft/rm-format'
+import { tldrawRadiusToRmMarkerWidth, tldrawWidthToRmWidth, RM_SCALE } from './pen'
 import { directionByte, speedU16, type InkStroke, type Xy } from './points'
 import { drawShapeRawPoints, freehandStrokePoints, type StrokeOptions } from './tldraw-internal'
 
@@ -77,6 +71,7 @@ const DRAW_POINT_DENSITY = 3
 interface DensePoint {
     point: Xy
     radius: number
+    pressure: number
 }
 
 /** One quadratic bezier (p0 -> p1, control c) flattened to <= maxGap spacing,
@@ -86,8 +81,8 @@ function flattenQuadWithRadius(
     p0: Xy,
     c: Xy,
     p1: Xy,
-    r0: number,
-    r1: number,
+    a: DensePoint,
+    b: DensePoint,
     maxGap: number,
     out: DensePoint[],
 ): void {
@@ -97,6 +92,7 @@ function flattenQuadWithRadius(
             Math.hypot(p1.x - c.x, p1.y - c.y)) /
         2
     const steps = Math.max(1, Math.ceil(approxLen / maxGap))
+    if (!Number.isFinite(steps) || steps + out.length > 262144) throw RangeError('Freehand stroke is too long for a native page. Simplify the path.')
     for (let k = 1; k <= steps; k++) {
         const t = k / steps
         const u = 1 - t
@@ -105,7 +101,8 @@ function flattenQuadWithRadius(
                 x: u * u * p0.x + 2 * u * t * c.x + t * t * p1.x,
                 y: u * u * p0.y + 2 * u * t * c.y + t * t * p1.y,
             },
-            radius: r0 + (r1 - r0) * t,
+            radius: a.radius + (b.radius - a.radius) * t,
+            pressure: a.pressure + (b.pressure - a.pressure) * t,
         })
     }
 }
@@ -115,22 +112,67 @@ function flattenQuadWithRadius(
  *  are the stroke points and whose anchors are their midpoints. Radius is
  *  interpolated so the taper stays smooth. Fewer than 3 points: nothing to
  *  round, pass through. */
-function densifyCenterline(pts: DensePoint[], maxGap: number): DensePoint[] {
+function densifyCenterline(pts: DensePoint[], maxGap: number, closed = false): DensePoint[] {
     const n = pts.length
     if (n < 3) return pts
-    const mid = (a: Xy, b: Xy): Xy => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 })
-    const out: DensePoint[] = [{ point: pts[0]!.point, radius: pts[0]!.radius }]
-    let anchor = pts[0]!.point
-    let anchorR = pts[0]!.radius
-    for (let i = 1; i < n - 1; i++) {
-        const nextAnchor = mid(pts[i]!.point, pts[i + 1]!.point)
-        const nextR = (pts[i]!.radius + pts[i + 1]!.radius) / 2
-        flattenQuadWithRadius(anchor, pts[i]!.point, nextAnchor, anchorR, nextR, maxGap, out)
-        anchor = nextAnchor
-        anchorR = nextR
+    const mid = (a: DensePoint, b: DensePoint): DensePoint => ({
+        point: { x: (a.point.x + b.point.x) / 2, y: (a.point.y + b.point.y) / 2 },
+        radius: (a.radius + b.radius) / 2,
+        pressure: (a.pressure + b.pressure) / 2,
+    })
+    let anchor = closed ? mid(pts[0]!, pts[1]!) : pts[0]!
+    const out = [anchor]
+    for (let i = 1; i <= (closed ? n : n - 1); i++) {
+        const control = pts[i % n]!
+        const next = !closed && i === n - 1 ? control : mid(control, pts[(i + 1) % n]!)
+        flattenQuadWithRadius(anchor.point, control.point, next.point, anchor, next, maxGap, out)
+        anchor = next
     }
-    flattenQuadWithRadius(anchor, pts[n - 1]!.point, pts[n - 1]!.point, anchorR, pts[n - 1]!.radius, maxGap, out)
     return out
+}
+
+/** svgInk caps each partition at a sharp turn. The point at a very
+ * acute reversal is the original input location, which can be much farther
+ * away than the streamlined sample. Keep one native line through those
+ * partitions so the whole pressure mark stays selectable. */
+function pressureCenterline(pts: ReturnType<typeof freehandStrokePoints>) {
+    if (pts.length < 3) return pts
+    const out: DensePoint[] = []
+    let start = 0, first: DensePoint = pts[0]!
+    function finish(end: number, last: DensePoint) {
+        let lo = start + 1, hi = end
+        const close = (p: DensePoint, q: DensePoint) =>
+            Math.hypot(p.point.x - q.point.x, p.point.y - q.point.y) < (p.radius + q.radius) / 4
+        while (lo < hi && close(pts[lo]!, first)) lo++
+        while (hi > lo && close(pts[hi - 1]!, last)) hi--
+        const partition = densifyCenterline([first, ...pts.slice(lo, hi), last], DRAW_POINT_DENSITY)
+        if (out.length + partition.length > 262144) throw RangeError('Freehand stroke is too long for a native page. Simplify the path.')
+        for (let j = start ? 1 : 0; j < partition.length; j++) out.push(partition[j]!)
+        start = end
+        first = last
+    }
+    for (let i = 1; i < pts.length - 1; i++) {
+        const a = pts[i - 1]!, b = pts[i]!, c = pts[i + 1]!
+        const dx = b.point.x - a.point.x, dy = b.point.y - a.point.y
+        const ux = c.point.x - b.point.x, uy = c.point.y - b.point.y
+        const l = dx * dx + dy * dy, m = ux * ux + uy * uy
+        const cos = (dx * ux + dy * uy) / Math.sqrt(l * m)
+        if (cos < -0.8) finish(i, { ...b, point: b.input })
+        else if (cos <= 0.7 && l + m < 1.5 * ((a.radius + b.radius + c.radius) / 3) ** 2) finish(i, b)
+    }
+    finish(pts.length - 1, pts.at(-1)!)
+    return out
+}
+
+function rawInput(shape: TLDrawShape | TLHighlightShape) {
+    try {
+        const raw = drawShapeRawPoints(shape)
+        if (raw.length > 262144) throw RangeError('Freehand stroke is too long for a native page')
+        if (raw.length && raw.every(p => Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z))) return raw
+    } catch (err) {
+        if (err instanceof RangeError) throw err
+        // Reject malformed point encodings before the SDK's freehand pass.
+    }
 }
 
 /**
@@ -146,15 +188,8 @@ export function drawShapeToInk(
      *  for an un-nested, un-rotated shape at page root). */
     toRm: (p: Xy) => Xy = (p) => ({ x: (shape.x + p.x) / RM_SCALE, y: (shape.y + p.y) / RM_SCALE }),
 ): InkStroke | null {
-    let raw: { x: number; y: number; z: number }[]
-    try {
-        raw = drawShapeRawPoints(shape)
-    } catch {
-        return null
-    }
-    if (raw.length === 0 || raw.some(({ x, y, z }) =>
-        !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z),
-    )) return null
+    const raw = rawInput(shape)
+    if (!raw) return null
 
     const props = shape.props
     const scale = props.scale ?? 1
@@ -166,7 +201,7 @@ export function drawShapeToInk(
     // Resample the sparse streamlined skeleton into a dense smooth centerline
     // (matches what tldraw renders on screen) so fast strokes are not corners.
     const dense = densifyCenterline(
-        strokePoints.map((sp) => ({ point: sp.point, radius: sp.radius })),
+        strokePoints,
         DRAW_POINT_DENSITY,
     )
 
@@ -194,4 +229,81 @@ export function drawShapeToInk(
         })
     }
     return { points, color: rmColor }
+}
+
+/** Highlighter sections have flat ends. Approximate the SDK's round caps
+ * with a changing nib width in the same stroke, including for taps. */
+function roundHighlighter(points: DensePoint[], radius: number): DensePoint[] {
+    const cap = (p: DensePoint, other?: DensePoint) => {
+        const angle = other ? Math.atan2(p.point.y - other.point.y, p.point.x - other.point.x) : 0
+        const n = Math.max(6, Math.min(48, Math.ceil(Math.sqrt(radius) * 2)))
+        return Array.from({ length: n }, (_, i) => {
+            const a = (i + 1) * Math.PI / (2 * n)
+            const distance = Math.sin(a) * radius
+            return {
+                point: { x: p.point.x + Math.cos(angle) * distance, y: p.point.y + Math.sin(angle) * distance },
+                pressure: p.pressure, radius: Math.cos(a) * radius,
+            }
+        })
+    }
+    const first = points[0]!, last = points.at(-1)!
+    // Xochitl's PDF exporter uses the first width for the entire path.
+    // Start at the full nib, paint the leading cap out and back, then
+    // carry on. The tablet takes maximum coverage within one highlight.
+    const leading = points.length > 1 ? cap(first, points[1]) : cap(first).map(p => ({
+        ...p, point: { x: first.point.x * 2 - p.point.x, y: p.point.y },
+    }))
+    return [first, ...leading, ...leading.slice(0, -1).reverse(), ...points, ...cap(last, points.at(-2))]
+}
+
+/** Project the SDK's completed drawing, keeping its fill contour separate.
+ * A pressure stroke has open round ends even if the area it encloses is filled. */
+export function projectFreehand(shape: TLDrawShape | TLHighlightShape, toRm: (p: Xy) => Xy) {
+    const raw = rawInput(shape)
+    if (!raw) return
+    const { size, isPen, segments, isComplete, scale = 1, color = 'black' } = shape.props
+    const last = isComplete || segments.at(-1)?.type === 'straight'
+    const highlight = shape.type === 'highlight'
+    const dash = highlight ? 'solid' : shape.props.dash
+    let width = (highlight ? { s: 18, m: 24, l: 36, xl: 44 }[size] * 1.12 : (STROKE_SIZES[size] ?? 3.5) + 1) * scale
+    if (!isPen && raw.length === 1 && (highlight || dash === 'draw')) width += rng(shape.id)() * (width / 6)
+    const options: StrokeOptions = highlight ? {
+        size: 1 + width, thinning: 0, streamline: 0.5, smoothing: 0.5,
+        simulatePressure: false, easing: easeOutSine, last,
+    } : freehandOptions(dash, isPen, last, width)
+    const samples = freehandStrokePoints(raw, options)
+    if (!samples.length) return
+    const closed = !highlight && shape.props.isClosed && shape.props.fill !== 'none' && samples.length > 2
+    const loop = closed ? densifyCenterline(samples, DRAW_POINT_DENSITY, true) : []
+    let dense = dash === 'draw' ? pressureCenterline(samples) : closed ? loop : densifyCenterline(samples, DRAW_POINT_DENSITY)
+    const first = dense[0]!
+    const tap = dense.every(p => Math.hypot(p.point.x - first.point.x, p.point.y - first.point.y) < 0.01)
+    if (tap) dense = [first]
+    if (highlight) {
+        // A one-point highlight uses a stroked 0.1-radius circle.
+        const radius = width / 2 + (tap ? 0.1 : 0)
+        dense = roundHighlighter(dense.map(p => ({ ...p, radius })), radius)
+    } else if (tap) {
+        // The native renderer ignores singletons and repeated coordinates.
+        // Keep a subpixel segment distinct after the 0.01-unit wire rounding.
+        // The non-pressure SDK dot strokes a circle of radius 0.5.
+        const radius = dash !== 'draw' && samples.length < 2 ? width / 2 + 0.5 : first.radius
+        dense = [-0.01, 0.01].map(dx => ({ ...first, radius, point: { x: first.point.x + dx, y: first.point.y } }))
+    }
+    const points = dense.map(p => toRm(p.point))
+    const ink: InkStroke = {
+        color, pen: highlight ? Pen.HIGHLIGHTER_2 : Pen.FINELINER_2,
+        points: points.map(({ x, y }, i) => {
+            const prev = points[i - 1] ?? points[i]!
+            const next = points[i + 1] ?? points[i]!
+            const p = dense[i]!
+            return {
+                x, y, width: tldrawWidthToRmWidth(p.radius * 2),
+                pressure: Math.max(0, Math.min(255, Math.round(p.pressure * 255))),
+                speed: speedU16(Math.hypot(x - prev.x, y - prev.y)),
+                direction: directionByte(Math.atan2(prev.y - next.y, prev.x - next.x)),
+            }
+        }),
+    }
+    return { ink, width, tap, contour: loop.map(p => p.point) }
 }

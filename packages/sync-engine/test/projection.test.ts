@@ -1,10 +1,12 @@
 import { describe, expect, spyOn, test } from 'bun:test'
-import { crdtId, RmDocument, type CrdtId } from '@weft/rm-format'
+import { crdtId, createRootText, RmDocument, type CrdtId } from '@weft/rm-format'
 import { RESERVED_CLOCK_FLOOR } from '../../rm-format/src/crdt-id'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 import { applyOps, hashStrokes, sameEditInputs, type LocalOp } from '../src/apply-ops'
+import { checkProjectionCapacity, EDITOR_SHAPE_LIMIT } from '../src/projection-capacity'
 import { RefResolver } from '../src/refs'
 import { mergeBrowserOrder } from '../src/ops'
+import { OfflineSession } from '../src/offline-session'
 import type { OverlayDocument } from '../src/types'
 import { isPageOverlay } from '../src/types'
 
@@ -64,6 +66,13 @@ test('a projected prefix is reusable only for the same emitted sample values', (
     if (op.type !== 'upsert-shape') throw Error('Expected projection')
     const strokes = op.parts[0]!.strokes
     const original = hashStrokes(strokes)
+    expect(original).toBe('2:5489679')
+    for (const argb of [-1, 3.5, NaN, Infinity, 2 ** 32]) {
+        const bad = structuredClone(op)
+        bad.parts[0]!.strokes[0]!.argb = argb
+        expect(() => produce([bad])).toThrow('unsigned 32-bit')
+        expect(() => hashStrokes(bad.parts[0]!.strokes)).toThrow('unsigned 32-bit')
+    }
     for (const field of ['speed', 'direction', 'pressure', 'width', 'x', 'y'] as const) {
         const altered = structuredClone(strokes)
         altered[0]!.points[0]![field] += field === 'x' ? 0.01 : 1
@@ -497,4 +506,61 @@ test.each([false, true])('fresh shape batches match serial allocation (reserved 
     }
     expect(candidateOverlay).toEqual(controlOverlay)
     expect(candidate.serialize()).toEqual(control.serialize())
+})
+
+test('page capacity includes hidden owners, copied ink and retained history before a projection can be submitted', () => {
+    const op = shapeOp('shape:box') as Extract<LocalOp, { type: 'upsert-shape' }>
+    const part = op.parts[0]!, stroke = part.strokes[0]!
+    const dense = (n: number) => ({ ...op, parts: [{ ...part, strokes: Array(n).fill(stroke) }] })
+    const { doc, overlay } = produce([op])
+    const source = doc.blocks.find(b => b.type === 'sceneLineItem')!.line!
+    const item = overlay.shapes[0]!.rendered[0]!.items[0]!
+    const almost = dense(EDITOR_SHAPE_LIMIT - 2)
+    expect(() => checkProjectionCapacity(doc, overlay, [almost])).not.toThrow()
+    for (const type of ['paste-ink', 'copy-ink', 'restore-ink'] as const) {
+        const extra: LocalOp = type === 'paste-ink' ? { type, source } : { type, source, item }
+        expect(() => checkProjectionCapacity(doc, overlay, [almost, extra])).toThrow(/native marks/)
+    }
+    const add: LocalOp = { type: 'paste-ink', source }
+    expect(() => checkProjectionCapacity(doc, overlay, Array(EDITOR_SHAPE_LIMIT - 2).fill(add))).toThrow(/native marks/)
+    const heavy = { ...stroke, points: Array(250_000).fill(stroke.points[0]!) }
+    expect(() => checkProjectionCapacity(doc, overlay, [{ ...op,
+        parts: [{ ...part, strokes: Array(10).fill(heavy) }],
+    }])).toThrow(/page size/)
+    const root = base()
+    createRootText(root)
+    root.rootTextBlock!.textItems.length = 120_000
+    expect(() => checkProjectionCapacity(root, { shapes: [] }, [dense(12_000)])).toThrow(/history/)
+    // Each type-2 tree node consumes four records in the merge reader.
+    const tombstone = { ...doc.blocks.find(b => b.type === 'sceneLineItem')!, deletedLength: 1, line: null }
+    const count = doc.blocks.length + doc.blocks.filter(b => b.type === 'treeNode').length * 3
+    for (let i = count; i < 131_070; ++i) doc.blocks.push(tombstone)
+    expect(() => checkProjectionCapacity(doc, overlay, [dense(3)])).toThrow(/history/)
+    expect(() => checkProjectionCapacity(doc, overlay, [{
+        type: 'remove-shape', shapeId: op.shape.shapeId, version: { actor: AUTHOR, ts: 1300 },
+    }])).not.toThrow()
+})
+
+test('a provisional page after a failed journal write includes pending bytes in the next projection budget', async () => {
+    const input = base().serialize()
+    const doc = RmDocument.parse(input)
+    expect(doc.sourceByteLength).toBe(input.byteLength)
+    const session = new OfflineSession({
+        revision: 'before', authorUuid: AUTHOR, doc, overlay: { shapes: [] },
+        commit: async () => { throw Error('temporary write failure') },
+    }, () => {})
+    await expect(session.apply([shapeOp('shape:dense', 4, 100)])).rejects.toThrow('temporary write failure')
+    const view = session.document
+    expect(view.sourceByteLength).toBeUndefined()
+    const bytes = view.serialize()
+    expect(bytes.byteLength).toBeGreaterThan(input.byteLength + 20_000)
+    const next = shapeOp('shape:another')
+    if (next.type !== 'upsert-shape') throw Error('Expected projection')
+    const stroke = next.parts[0]!.strokes[0]!
+    const length = Math.floor(((32 << 20) - input.byteLength - 10 * 192 - 256) / (10 * 14))
+    next.parts[0]!.strokes = Array(10).fill({ ...stroke, points: Array(length) })
+    expect(() => checkProjectionCapacity(doc, { shapes: [] }, [next])).not.toThrow()
+    for (const current of [view, RmDocument.parse(bytes)]) {
+        expect(() => checkProjectionCapacity(current, session.currentOverlay, [next])).toThrow(/page size/)
+    }
 })

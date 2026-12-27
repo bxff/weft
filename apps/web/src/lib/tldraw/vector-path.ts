@@ -47,7 +47,7 @@ export function splitDashRun(points: Xy[], width: number, on: number, off: numbe
             const paint = phase < on
             const remaining = (paint ? on : period) - phase
             const step = Math.min(remaining, length - cursor)
-            if (cursor + step === cursor || result.length >= 65536) throw Error('Stroke has too many dashes')
+            if (cursor + step === cursor || result.length >= 65536) throw RangeError('Stroke has too many dashes. Shorten the path or choose a solid stroke.')
             if (paint) {
                 if (!line.length) line.push(at(cursor))
                 line.push(at(cursor + step))
