@@ -65,8 +65,8 @@ test('the light editor palette and all six fill roles survive download, reload a
     }
     await test.info().attach('Palette on black', { body: JSON.stringify(cells), contentType: 'application/json' })
     for (const cell of cells) {
-        expect(cell.peak, cell.name + ' interior').toBeLessThanOrEqual(4)
-        expect(cell.outline, cell.name + ' outline').toBeLessThanOrEqual(4)
+        expect(cell.peak, cell.name + ' interior').toBeLessThanOrEqual(1)
+        expect(cell.outline, cell.name + ' outline').toBe(0)
         expect(cell.values[0]).toBe('1d1d1d')
         expect(cell.values[1]).toBe('fcfffe')
         expect(Math.max(...cell.pattern.map(Math.abs)), cell.name + ' tile mean').toBeLessThan(16)
@@ -304,5 +304,141 @@ test('every mounted geometry keeps its borderless interior through a rotated res
             })
         })
         expect(await compare(other)).not.toEqual(before)
+    })
+})
+
+test('thirteen colors reach note paper, strokes, text, labels and layered highlighters through a native download', async ({ page, browser }) => {
+    test.setTimeout(240_000)
+    const key = await createLibrary(page)
+    await createItem(page, 'Pigments')
+    await openEditor(page, 'Pigments')
+    // Record real input so both point streams have the installed SDK's encoding.
+    for (const [i, tool] of ['d', 'Shift+d'].entries()) {
+        await page.keyboard.press(tool!)
+        const { x, y } = await page.evaluate(i => {
+            const { editor } = window as unknown as Debug
+            const { x, y } = editor.pageToScreen({ x: -100, y: 132 + i * 88 })
+            return { x, y }
+        }, i)
+        await page.mouse.move(x, y)
+        await page.mouse.down()
+        await page.mouse.move(x + 30, y, { steps: 8 })
+        await page.mouse.up()
+    }
+    await page.keyboard.press('v')
+    const columns = await page.evaluate(() => {
+        const { editor } = window as unknown as Debug
+        const draw = editor.getCurrentPageShapes().find(s => s.type === 'draw')
+        const marker = editor.getCurrentPageShapes().find(s => s.type === 'highlight')
+        if (draw?.type !== 'draw' || marker?.type !== 'highlight') throw Error('Missing freehand inputs')
+        const theme = editor.getCurrentTheme().colors.light
+        type Color = typeof draw.props.color
+        const inks = (Object.keys(theme) as (keyof typeof theme)[]).filter(key =>
+            typeof theme[key] === 'object' && 'solid' in theme[key]) as Color[]
+        const richText = { type: 'doc' as const, content: [
+            { type: 'paragraph', content: [{ type: 'text', text: 'H' }] },
+        ] }
+        const handles = Object.values(editor.getShapeUtil('line').getDefaultProps().points)
+        const points = Object.fromEntries(handles.map((p, i) => [p.id, { ...p, x: 24 * i, y: 0 }]))
+        editor.run(() => {
+            editor.deleteShapes([draw.id, marker.id])
+            for (const [col, color] of inks.entries()) {
+                const x = -282 + 47 * col
+                // White ink on a blank page would pass even if the shape disappeared.
+                if (color === 'white') editor.createShape({ type: 'geo', x: x - 22, y: 72, props: {
+                    geo: 'rectangle', w: 44, h: 320, fill: 'fill', color: 'black', dash: 'none',
+                } })
+                editor.createShape({ type: 'note', x: x - 20, y: 79, props: { scale: 0.2, color } })
+                editor.createShape({ type: 'line', x: x - 12, y: 149, props: {
+                    color, size: 'xl', dash: 'solid', spline: 'line', points,
+                } })
+                editor.createShape({ type: 'arrow', x: x - 12, y: 191, props: {
+                    color, size: 'xl', dash: 'solid', start: { x: 0, y: 0 }, end: { x: 25, y: 0 },
+                    arrowheadStart: 'none', arrowheadEnd: 'none',
+                } })
+                editor.createShape({ type: 'draw', x: x - 12, y: 233, props: {
+                    ...draw.props, color, size: 'xl', dash: 'solid', isComplete: true,
+                } })
+                editor.createShape({ type: 'text', x: x - 21, y: 260, props: {
+                    color, richText, font: 'sans', size: 'l', textAlign: 'middle', autoSize: false, w: 42,
+                } })
+                editor.createShape({ type: 'geo', x: x - 20, y: 312, props: {
+                    color: 'black', labelColor: color, richText, size: 'l', font: 'sans',
+                    geo: 'rectangle', w: 40, h: 70, fill: 'none', dash: 'none',
+                } })
+                for (const y of [419, 469]) {
+                    if (y === 469) editor.createShape({ type: 'geo', x: x - 21, y: y - 22, props: {
+                        geo: 'rectangle', w: 42, h: 44, fill: 'fill', color: 'black', dash: 'none',
+                    } })
+                    editor.createShape({ type: 'highlight', x: x - 12, y, props: {
+                        ...marker.props, color, size: 's', isComplete: true,
+                    } })
+                }
+            }
+            editor.selectNone()
+        })
+        return inks.map(name => ({
+            name, ink: theme[name].solid, paper: theme[name].noteFill, highlight: theme[name].highlightSrgb,
+        }))
+    })
+    expect(columns).toHaveLength(13)
+    const strokes = await download(page)
+    const { sdk, native, offset, z } = await comparePaint(page, strokes, { left: -312, top: 60, w: 624, h: 448 })
+    const p3 = await page.locator('.tl-shape[data-shape-type=highlight] path[stroke]').evaluateAll(paths =>
+        paths.some(p => p.getAttribute('stroke')?.includes('display-p3')))
+    const colors = columns.map(({ name, ink, paper, highlight }, col) => {
+        const x = -282 + col * 47
+        const patches = [99, 149, 191, 233, 419, 469].map(y => {
+            const at = offset(x, y)
+            const sample = (p: typeof native | typeof sdk) => Buffer.from(p.subarray(at, at + 3)).toString('hex')
+            let peak = 0
+            for (let dx = -5; dx <= 5; dx++) for (let dy = -2; dy <= 2; dy++) {
+                const i = offset(x + dx, y + dy)
+                for (let c = i; c < i + 3; c++) peak = Math.max(peak, Math.abs(sdk[c]! - native[c]!))
+            }
+            return { editor: sample(sdk), projected: sample(native), peak }
+        })
+        const glyphs = [280, 347].map(y => {
+            let editor = 0, projected = 0, both = 0
+            const rgb = Number.parseInt(ink.slice(1), 16)
+            for (let v = -22; v <= 22; v += 1 / z) for (let u = -20; u <= 20; u += 1 / z) {
+                const i = offset(x + u, y + v)
+                const matches = (p: typeof native | typeof sdk) => (p[i]! << 16 | p[i + 1]! << 8 | p[i + 2]!) === rgb
+                if (matches(sdk)) editor++
+                if (matches(native)) projected++
+                if (matches(sdk) && matches(native)) both++
+            }
+            return { editor, projected, both }
+        })
+        return { name, ink, paper, highlight, patches, glyphs, p3 }
+    })
+    await test.info().attach('Ink colors by tool', { body: JSON.stringify(colors), contentType: 'application/json' })
+    for (const cell of colors) {
+        for (const [i, patch] of cell.patches.slice(0, 4).entries()) {
+            const expected = (i ? cell.ink : cell.paper).slice(1).toLowerCase()
+            expect(patch.editor, cell.name + '/' + i).toBe(expected)
+            expect(patch.peak, cell.name + '/' + i).toBeLessThanOrEqual(1)
+        }
+        for (const glyph of cell.glyphs) {
+            expect(glyph.both, cell.name).toBeGreaterThan(8)
+            expect(Math.max(glyph.editor, glyph.projected)).toBeLessThan(900)
+        }
+        const marker = Number.parseInt('e1' + cell.highlight.slice(1), 16)
+        expect(strokes.filter(s => s.line.tool === Pen.HIGHLIGHTER_2 && s.argb === marker).length).toBeGreaterThanOrEqual(2)
+        // Check the exact native darken result over both known backgrounds.
+        // The SDK's upper pass can brighten existing ink and P3 screens use
+        // a different set of highlight colors. Report both gaps independently.
+        for (const [i, ground] of [255, 29].entries()) {
+            const channels = Buffer.from(cell.highlight.slice(1), 'hex')
+            const expected = channels.map(c => Math.min(ground, Math.floor(c * 225 / 255) + Math.floor(ground * 30 / 255)))
+            expect(cell.patches[4 + i]!.projected).toBe(Buffer.from(expected).toString('hex'))
+        }
+        expect(cell.patches[4]!.peak).toBeLessThanOrEqual(p3 ? 21 : 1)
+        expect(cell.patches[5]!.peak).toBeLessThanOrEqual(80)
+    }
+    await syncEditor(page)
+    await button(page, 'Close').click()
+    await freshEditor(browser, key, 'Pigments', async other => {
+        expect(await download(other)).toEqual(strokes)
     })
 })

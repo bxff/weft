@@ -44,9 +44,41 @@ function* pattern(contours: Xy[][], scale: number, radius: number, rule: 'nonzer
     }
 }
 
+/** Blending a feathered edge over the same opaque color can truncate it
+ * by one level. A four-unit Fineliner on a page-grid line has its feather
+ * between pixel centers at native scale. Re-space only the interior of a
+ * rectangular sweep. Keep the subpixel edge tangencies and at least half
+ * a nib of overlap at smaller scales. This remains one editable stroke. */
+function rectangularPasses(path: Xy[], axis: 'x' | 'y') {
+    const start = path[0]![axis], end = path.at(-1)![axis]
+    const sign = Math.sign(end - start)
+    const a = Math.floor(sign * start)
+    // Page coordinates serialize at hundredth precision. Do not add a
+    // duplicate row when the last tangent rounds onto an interior pass.
+    const b = Math.round(sign * end * 100) / 100
+    const steps = Math.ceil((b - a) / 2)
+    if (steps < 2 || steps >= 8192) return path
+    // Keep the pitch uniform. An extra short pass in the middle would
+    // overlap both neighbors' feathers when zoomed out.
+    const points = path.slice(0, 2)
+    for (let i = 1; i <= steps; i++) {
+        // Paint the end tangent before its neighboring grid pass. That
+        // last opaque pass covers the tangent's inward feather, too.
+        const k = Number.isInteger(b) ? i : i === steps ? steps - 1 : i === steps - 1 ? steps : i
+        const at = k === steps ? end : sign * (a + 2 * k)
+        const reverse = i % 2
+        points.push({ ...path[reverse]!, [axis]: at }, { ...path[1 - reverse]!, [axis]: at })
+    }
+    return points
+}
+
+export function fillWidth(extent: number) {
+    return tldrawWidthToRmWidth(Math.min(2.5, extent / 3))
+}
+
 export function shapeFill(
     contours: Xy[][], fill: string, color: string, scale: number, toRm: (p: Xy) => Xy,
-    rule: 'nonzero' | 'evenodd' = 'evenodd',
+    rule: 'nonzero' | 'evenodd' = 'evenodd', gridAxis?: 'x' | 'y',
 ): GlyphPart[] {
     if (fill === 'none' || !contours.length) return []
     let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity
@@ -62,7 +94,7 @@ export function shapeFill(
     const patterned = fill === 'pattern'
     const argb = fillColor(color, fill)
     const parts: GlyphPart[] = []
-    const add = (paths: Iterable<Xy[]>, width: number, paint: number) => {
+    const add = (paths: Iterable<Xy[]>, width: number, paint: number, align?: 'x' | 'y') => {
         const ink = flatInk(color, paint)
         // A separate native stroke for every separated dash. Share provenance
         // within a small batch so a large patterned shape stays manageable.
@@ -73,19 +105,23 @@ export function shapeFill(
                 strokes = []
                 parts.push({ partKey: 'fill:' + parts.length, strokes })
             }
-            strokes.push({ ...ink, points: polylineToPoints(path.map(toRm), { width }) })
+            const points = path.map(toRm)
+            strokes.push({ ...ink, points: polylineToPoints(align ? rectangularPasses(points, align) : points, { width }) })
         }
     }
     // Use a narrow pen along the contour even on a borderless shape.
     // Small arrowheads and narrow shapes may need a smaller second try.
     // Keep solid areas opaque when the SDK's style scale is very small.
     // Scale the tile separately. The native pen feather is screen-relative.
-    let width = tldrawWidthToRmWidth(Math.min(2.5, extent / 3))
+    let width = fillWidth(extent)
     while (true) {
         const fine = Math.min(width, 2)
         const { paths, details } = insetContourFill(contours, width * RM_SCALE / 8, fine * RM_SCALE / 8, rule)
         if (paths.length || width === 1) {
-            add(paths, width, patterned ? paperColor : argb)
+            const rectangle = width === 16 && gridAxis && contours.length === 1 && paths.length === 1 &&
+                contours[0]!.length === 5 && contours[0]!.every(p =>
+                    (p.x === left || p.x === right) && (p.y === top || p.y === bottom))
+            add(paths, width, patterned ? paperColor : argb, rectangle ? gridAxis : undefined)
             add(details, fine, patterned ? paperColor : argb)
             break
         }
