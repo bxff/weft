@@ -130,6 +130,8 @@ jobs:
         run: npm run test:package --workspace @bxff/weft
       - run: bun test --timeout 180000 apps/cli
       - run: bun test tools/weft-tablet/notebook.test.ts
+      - name: Verify the tablet benchmark archive and its image attachments
+        run: python3 apps/web/bench/ink-parity/test_tablet.py
 
   native:
     env:
