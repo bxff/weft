@@ -1,4 +1,4 @@
-import { asciiEditClick, asciiEditDecorations, asciiEditVerticalMove, projectAsciiEditor } from './device-text-ascii-edit'
+import { asciiEditClick, asciiEditDecorations, asciiEditVerticalMove, caretLine, projectAsciiEditor } from './device-text-ascii-edit'
 import type { Node } from '@tiptap/pm/model'
 import { Plugin, TextSelection } from '@tiptap/pm/state'
 import { DecorationSet, type EditorView } from '@tiptap/pm/view'
@@ -58,7 +58,7 @@ export function liveInkLayout(element: unknown): Plugin<DecorationSet> {
                 addLine(line.xs[left - line.from]!, y, line.xs[right - line.from]!, y)
             }
         }
-        const caret = projection.lines.findLast(line => line.from <= selection.head && selection.head <= line.to)
+        const caret = caretLine(projection.lines, selection)
         if (caret) {
             const x = caret.xs[selection.head - caret.from]!
             addLine(x, caret.baseline - caret.em * 0.8, x, caret.baseline + 3, true)

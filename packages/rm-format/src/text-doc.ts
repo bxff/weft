@@ -151,8 +151,7 @@ export function expandRootTextSequence<T extends CrdtSequenceItem<string | numbe
 }
 
 /** Native formatting ranges use consecutive clocks from the same author.
- * Tombstones resolve origins. Ignore unpaired or unresolved endpoints during
- * painting while retaining their original records for editing and merging. */
+ * Tombstones resolve origins. Retain all wire records for editing and merging. */
 export function rootTextFormatState(seq: CrdtSequence<string | number>, order: CrdtId[]) {
     const pending = new Set<CrdtSequenceItem<string | number>>()
     const valid = new Set<CrdtSequenceItem<string | number>>()
@@ -161,7 +160,15 @@ export function rootTextFormatState(seq: CrdtSequence<string | number>, order: C
         const code = item.value
         if (typeof code !== 'number' || item.deletedLength) continue
         const { leftId, rightId } = item.formatOrigins ?? item
-        if ((!isEndMarker(leftId) && !seq.has(leftId)) || (!isEndMarker(rightId) && !seq.has(rightId))) continue
+        if (!isEndMarker(rightId) && !seq.has(rightId)) continue
+        if (!isEndMarker(leftId) && !seq.has(leftId)) {
+            // A closing marker at the end of the column may name an
+            // earlier clock that's no longer present. Test the original
+            // right origin even when an edit saved the rows in display order.
+            const closesTail = (code === 2 || code === 4) &&
+                isEndMarker(rightId) && leftId.part2 < id.part2 && crdtIdEquals(id, order.at(-1)!)
+            if (!closesTail) continue
+        }
         if (code === 1 || code === 3) {
             pending.add(item)
         } else if ((code === 2 || code === 4) && id.part2 > 0) {

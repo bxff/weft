@@ -127,6 +127,8 @@ jobs:
           bun run bench:ink:fuzz --seed "$seed" --pages 16
           bun run bench:ink:explore --seed "$seed" --runs 500
           bun run bench:ink:explore --fresh --seed "$seed" --runs 500
+          bun run bench:ink:explore --text --seed "$seed" --runs 128
+          bun run bench:ink:explore --text --fresh --seed "$seed" --runs 128
       - run: bun run check
         working-directory: apps/web
         env:

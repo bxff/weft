@@ -1,7 +1,7 @@
-import { RM_SCALE } from '@weft/rm-ink'
+import { RM_SCALE } from '@weft/rm-ink/pure'
 import type { DeviceTextShape } from './DeviceTextShapeUtil'
 import { checkboxBounds, notesPaintLines } from './device-text-svg'
-import { MARKER_BASELINE_DROP_INK } from './text-metrics'
+import { columnWidthInk, MARKER_BASELINE_DROP_INK } from './text-metrics'
 import { nativeFontProfile, PROFILE_SANS, PROFILE_SERIF, usesNativeFontFaces, type NativeNotesRaster } from './native-font-profile'
 
 type Glyph = { ch: string; font: string; em: number; x: number; y: number; marker: boolean }
@@ -18,6 +18,14 @@ export function notesRasterSetup() {
     return usesNativeFontFaces ? nativeFontProfile?.notesRaster : undefined
 }
 
+export function notesTextOrigin(shape: DeviceTextShape) {
+    // The native origin is a double. A scale round trip can move a glyph
+    // onto a different outline phase. Use the original axis until it moves.
+    const axis = (position: number, native: unknown) =>
+        typeof native === 'number' && position === native * RM_SCALE ? native : position / RM_SCALE
+    return { x: axis(shape.x, shape.meta.weftTextX), y: axis(shape.y, shape.meta.weftTextY) }
+}
+
 function face(serif: boolean, weight: number, italic: boolean): string {
     if (serif) return 'serif' + (weight === 700 ? '-bold' : '') + (italic ? '-italic' : '')
     if (weight === 700) return italic ? 'bold-italic' : 'bold'
@@ -28,7 +36,7 @@ function face(serif: boolean, weight: number, italic: boolean): string {
 export function prepareNotesTextPaint(shape: DeviceTextShape, raster: NativeNotesRaster): NotesTextPaint | undefined {
     if (shape.rotation !== 0 || shape.opacity !== 1) return
     const generation = typeof shape.meta.layoutGen === 'number' ? shape.meta.layoutGen : 0
-    const lines = notesPaintLines(shape.props.richText, shape.props.w / RM_SCALE, generation)
+    const lines = notesPaintLines(shape.props.richText, columnWidthInk(shape.props.w), generation)
     const glyphs: Glyph[] = []
     const browserGlyphs: NotesTextPaint['browserGlyphs'] = []
     const boxes: NotesTextPaint['boxes'] = []
@@ -62,7 +70,7 @@ export function prepareNotesTextPaint(shape: DeviceTextShape, raster: NativeNote
             boxes.push({ x: line.checkbox.x, y: top, size })
         }
     }
-    return { textOrigin: { x: shape.x / RM_SCALE, y: shape.y / RM_SCALE }, glyphs, browserGlyphs, boxes, raster }
+    return { textOrigin: notesTextOrigin(shape), glyphs, browserGlyphs, boxes, raster }
 }
 
 function sameEntries<T extends object>(a: readonly T[], b: readonly T[]) {

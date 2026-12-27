@@ -257,6 +257,37 @@ describe('inline format codes (bold/italic)', () => {
         )
     }
 
+    test('a terminal format pair can outlive the left clock of its closer', () => {
+        // Synthetic reduction of native range controls. The closer names
+        // another author's earlier, absent clock. It has no right neighbour.
+        const zero = crdtId(0, 0)
+        const plain = { bold: false, italic: false }
+        for (const code of [1, 3]) for (const left of [15, 16, 299, 300, 301, 302]) for (const reversed of [true, false]) {
+            // With the opposite author priority a disconnected closer sorts
+            // before its opener. Never promote it to a terminal marker.
+            const initial = RmDocument.empty(reversed ? WEB : TABLET)
+            createRootText(initial)
+            const writer = initial.resolveAuthor(reversed ? TABLET : WEB)
+            initial.rootTextBlock!.textItems.push(
+                { itemId: crdtId(1, 14), leftId: zero, rightId: zero, value: 'AB', deletedLength: 0 },
+                { itemId: crdtId(writer, 300), leftId: crdtId(1, 14), rightId: crdtId(1, 15), value: code, deletedLength: 0 },
+                { itemId: crdtId(writer, 301), leftId: crdtId(1, left), rightId: zero, value: code + 1, deletedLength: 0 },
+            )
+            const active = left === 15 || (!reversed && left < 301)
+            const marked = { bold: code === 1, italic: code === 3 }
+            const doc = roundtrip(initial)
+            const expected = active ? [{ text: 'A', ...plain }, { text: 'B', ...marked }] : [{ text: 'AB', ...plain }]
+            expect(spansOf(doc)).toEqual([expected])
+            expect(planFormatEdits(doc.rootTextBlock!.text, [plain, active ? marked : plain]))
+                .toEqual({ deleteIds: [], inserts: [] })
+            expect(doc.serialize()).toEqual(initial.serialize())
+            const id = insertText(doc, crdtId(1, 14), 'X', { authorUuid: WEB })
+            const edited = roundtrip(doc)
+            deleteText(edited, [id])
+            expect(spansOf(roundtrip(edited))).toEqual([expected])
+        }
+    })
+
     function applyPlan(doc: RmDocument, target: { bold: boolean; italic: boolean }[]) {
         const plan = planFormatEdits(doc.tree().rootText!, target)!
         expect(plan).not.toBeNull()

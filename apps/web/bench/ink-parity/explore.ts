@@ -1,13 +1,14 @@
 import { parseArgs } from "node:util";
 import { join } from "node:path";
-import { Pen } from "@weft/rm-format";
 import { instrument, record } from "./feedback";
-import { explorer, shrink, type Scene } from "./scenes";
+import type { Scene } from "./scenes";
+import type { TextScene } from "./text-scenes";
 
 const { values } = parseArgs({
   args: Bun.argv.slice(2),
   options: {
     gpu: { type: "boolean" },
+    text: { type: "boolean" },
     fresh: { type: "boolean" },
     seed: { type: "string", default: "1" },
     runs: { type: "string", default: "1000" },
@@ -28,12 +29,10 @@ if (
   throw Error("Expected an unsigned 32-bit seed and positive run count");
 
 const uint = (n: number, max: number) => Number.isInteger(n) && n >= 0 && n <= max;
-async function readCase(path: string) {
-  const scene: Scene & { gpu?: boolean; fresh?: boolean; seed?: number; iteration?: number } = await Bun.file(path).json();
+type Origin = { fresh?: boolean; seed?: number; iteration?: number };
+function readCase(scene: Scene & Origin & { gpu?: boolean }) {
   const { camera: v, strokes } = scene;
   if (
-    (scene.gpu !== undefined && typeof scene.gpu !== "boolean") ||
-    (scene.fresh !== undefined && typeof scene.fresh !== "boolean") ||
     !v ||
     ![v.x, v.y, v.width, v.height].every(Number.isSafeInteger) ||
     v.width < 1 ||
@@ -69,9 +68,23 @@ async function readCase(path: string) {
     throw Error("Expected a camera and non-empty ink strokes");
   return scene;
 }
-const replay = values.replay === undefined ? undefined : await readCase(values.replay);
+const input = values.replay === undefined ? undefined : await Bun.file(values.replay).json();
+if (values.replay !== undefined && (!input || typeof input !== "object" ||
+    (input.gpu !== undefined && typeof input.gpu !== "boolean") ||
+    (input.fresh !== undefined && typeof input.fresh !== "boolean") ||
+    (input.seed !== undefined && !uint(input.seed, 0xffffffff)) ||
+    (input.iteration !== undefined && (!Number.isSafeInteger(input.iteration) || input.iteration < 1))))
+  throw Error("Invalid replay metadata");
+const textMode = !!(values.text || input?.history);
+if (input?.profile !== undefined && (!textMode || typeof input.profile !== "string" || !/^[0-9a-f]{64}$/.test(input.profile)))
+  throw Error("Invalid replay profile");
+if (textMode && (values.gpu || input?.gpu))
+  throw Error("The text explorer checks the reference and worker. Use --gpu separately.");
+const replay = values.replay === undefined || textMode ? undefined : readCase(input);
 // Install before loading either implementation. Replay skips the transform.
-if (!replay) instrument();
+if (values.replay === undefined) instrument(textMode);
+const { Pen } = await import("@weft/rm-format");
+const { explorer, shrink } = await import("./scenes");
 const { rasterizePaperProInk, supportsPaperProInk } = await import("@weft/rm-ink/paper-pro");
 if (replay?.strokes.some(({ line, argb }) => !supportsPaperProInk(line.tool, line.color, argb)))
   throw Error("Unsupported replay stroke");
@@ -193,8 +206,69 @@ async function run() {
     replay ? "Replay matched" : JSON.stringify({ seed, runs, fresh: values.fresh, covered, parents: corpus.length, gpuScenes }),
   );
 }
+async function runText(replay?: TextScene & Origin & { profile?: string }) {
+  const { reduceText, textExplorer, validateTextScene } = await import("./text-scenes");
+  if (values.replay !== undefined) validateTextScene(replay!);
+  // A private font profile stays outside the checkout and applies to this process only.
+  const path = process.env.WEFT_INK_FONT_PROFILE;
+  let profile: string | undefined;
+  if (path) {
+    const contents = await Bun.file(path).text();
+    const data = JSON.parse(contents);
+    if (!data?.advances || !data.staticAdvances || !data.kerning) throw Error("Invalid font profile");
+    profile = new Bun.CryptoHasher("sha256").update(contents).digest("hex");
+    Bun.plugin({
+      name: "local-font-profile",
+      setup(build) {
+        build.onLoad({ filter: /\/native-font-profile\.generated\.json$/ }, () => ({ exports: { default: data }, loader: "object" }));
+      },
+    });
+  }
+  if (replay && profile !== replay.profile) throw Error("Replay needs the same WEFT_INK_FONT_PROFILE setting");
+  console.debug = () => {}; // Skip the editor's per-frame timers in CLI output.
+  const { inspectHistory } = await import("./text-history");
+  const draw = textExplorer(seed), corpus: TextScene[] = [];
+  let covered = 0, textCovered = 0, editCovered = 0, frames = 0;
+  for (let i = 0; i < (replay ? 1 : runs); i++) {
+    const scene = replay ?? draw(corpus);
+    const issue = inspectHistory(scene, check);
+    if (issue) {
+      const small = replay ?? reduceText(scene, c => inspectHistory(c, check)?.mode === issue.mode);
+      const result = inspectHistory(small, check);
+      if (result?.mode !== issue.mode) throw Error("Text mismatch did not reproduce");
+      const origin = replay ? { seed: replay.seed, iteration: replay.iteration, fresh: replay.fresh }
+        : { seed, iteration: i + 1, fresh: values.fresh };
+      console.error(JSON.stringify({ ...origin, ...result, original: replay ? undefined : issue }));
+      const data = JSON.stringify({ ...small, ...origin, profile });
+      if (values.out) {
+        await Bun.write(values.out, data + "\n");
+        console.error("Saved " + values.out);
+      } else console.error(data);
+      process.exitCode = 1;
+      return;
+    }
+    frames += scene.history.length;
+    if (!replay) {
+      const result = record();
+      covered = result.covered;
+      textCovered = result.textCovered;
+      editCovered = result.editCovered;
+      if (result.novel && !values.fresh) corpus.push(scene);
+    }
+  }
+  if (!replay && (!textCovered || !editCovered)) throw Error("Missing text or edit coverage");
+  console.log(replay ? "Replay matched" : JSON.stringify({
+    seed, runs, frames, fresh: values.fresh, covered, textCovered, editCovered, parents: corpus.length, profile,
+  }));
+}
+
 try {
-  await run();
+  if (textMode) {
+    await runText(input);
+    // The editor SDK installs a long-lived timer even without a browser.
+    process.exit(process.exitCode ?? 0);
+  }
+  else await run();
 } finally {
   await gpu?.browser.close();
 }

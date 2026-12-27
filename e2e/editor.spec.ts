@@ -1,7 +1,7 @@
 import { directoryId, notebookAppend } from './v3'
 import { expect, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
-import { Pen, PenColor, RmDocument, createRootText, insertText } from '../packages/rm-format/src/index'
+import { ANCHOR_TEXT_END, END_MARKER, Pen, PenColor, RmDocument, createRootText, insertText, lww } from '../packages/rm-format/src/index'
 import { RM_SCALE } from '../packages/rm-ink/src/pen'
 import { colorPagesPdf } from './pdf-fixture'
 import { ebook } from '../fixtures/epub'
@@ -286,6 +286,47 @@ test('draw on imported text, then edit the same column after the ink renumbers i
     await expect(peer.locator('[data-shape-type=device-text]')).toHaveText('Sketch notes')
     await expect(peer.locator('[data-shape-type=draw]')).toHaveCount(1)
     await peer.close()
+})
+
+test('an exact-fit word and the ink beside the next paragraph reflow together', async ({ page }) => {
+    await createLibrary(page)
+    const authorUuid = 'ffffffff-ffff-4fff-bfff-ffffffffffff'
+    const doc = RmDocument.empty(authorUuid)
+    createRootText(doc, { width: 118.4375 })
+    insertText(doc, null, 'Testing\nZ', { authorUuid })
+    const layer = doc.blocks.find(b => b.type === 'treeNode' && b.nodeId.part2 === 11)
+    if (layer?.type !== 'treeNode') throw Error('Missing ink layer')
+    const stamp = doc.nextId(authorUuid)
+    layer.anchorId = lww(stamp, ANCHOR_TEXT_END)
+    layer.anchorType = lww(stamp, 2)
+    layer.anchorOriginX = lww(stamp, -468)
+    layer.anchorThreshold = lww(stamp, 0)
+    doc.appendLine({
+        kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK, thicknessScale: 1, startingLength: 0,
+        timestamp: END_MARKER, moveId: null,
+        points: [30, 80].map(x => ({ x, y: 0, speed: 60, direction: 0, width: 12, pressure: 120 })),
+    }, { authorUuid })
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Wrap.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
+    })
+    await openNotebook(page, 'Wrap')
+    const column = page.locator('[data-shape-type=device-text]')
+    const z = column.locator('text').filter({ hasText: /^Z$/ })
+    const ink = page.locator('.tl-shape[data-shape-type=draw]')
+    const inkY = () => ink.evaluate(el => new DOMMatrixReadOnly(getComputedStyle(el).transform).f)
+    await expect(z).toHaveAttribute('y', '103.140625')
+    const start = await inkY()
+    await page.getByTestId('tools.device-text').click()
+    await expect(column.locator('.ProseMirror')).toBeFocused()
+    await page.keyboard.press('ArrowUp')
+    await page.keyboard.press('Home')
+    await page.keyboard.insertText('W')
+    await publish(page, () => page.keyboard.press('Escape'))
+    await expect(z).toHaveAttribute('y', '148.6875')
+    await expect.poll(inkY).toBeGreaterThan(start)
+    await publish(page, () => replay(page, 'Undo'))
+    await expect(z).toHaveAttribute('y', '103.140625')
+    await expect.poll(inkY).toBe(start)
 })
 
 test('Undo in the typed column edits just the local characters', async ({ page, browser }) => {

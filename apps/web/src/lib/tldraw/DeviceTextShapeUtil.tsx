@@ -26,7 +26,7 @@ import { RM_SCALE } from '@weft/rm-ink'
 import { canProjectSimpleEditor } from './device-text-ascii-edit'
 import { DEVICE_TEXT_INK, ensureDeviceTextStyles } from './device-text-style'
 import { buildSvgLines, DeviceTextSvgContent, svgContentBounds } from './device-text-svg'
-import { BODY_FAMILY, BODY_PX } from './text-metrics'
+import { BODY_FAMILY, BODY_PX, columnWidthInk } from './text-metrics'
 import { useInteracting } from './use-interacting'
 
 export interface DeviceTextLine {
@@ -168,7 +168,7 @@ export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
         const interacting = useInteracting()
         /* eslint-enable react-hooks/rules-of-hooks */
         const h = Math.max(shape.props.h, 24)
-        const widthInk = shape.props.w / RM_SCALE
+        const widthInk = columnWidthInk(shape.props.w)
         const layoutGen = typeof shape.meta.layoutGen === 'number' ? shape.meta.layoutGen : 0
         const savedInk = !isEditing || canProjectSimpleEditor(shape.props.richText) ? (
             <SVGContainer
@@ -249,7 +249,7 @@ export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
     ): { x: number; y: number; w: number; h: number } | null {
         if (this.editor.getEditingShapeId() === shape.id) return null
         const PAD = 8 // ink; a little air so glyphs don't touch the line
-        const b = svgContentBounds(buildSvgLines(shape.props.richText, shape.props.w / RM_SCALE))
+        const b = svgContentBounds(buildSvgLines(shape.props.richText, columnWidthInk(shape.props.w)))
         if (!b) return { x: 0, y: 0, w: shape.props.w, h: Math.max(shape.props.h, 24) }
         return {
             x: (b.x0 - PAD) * RM_SCALE,

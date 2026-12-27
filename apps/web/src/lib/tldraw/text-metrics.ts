@@ -123,7 +123,7 @@ export function nativeBulletGlyph(depth: number): string {
 /** A plain paragraph with native style extra 3 is rendered as a bullet at that depth.
  * Depth k places its text at 52 + 48k and its marker at 24 + 48k. */
 export function indentMetrics(level: number): StyleMetrics {
-    const k = Math.max(1, level)
+    const k = Math.max(0, level)
     return {
         ...BODY,
         indentInk: 52 + 48 * k,
@@ -135,7 +135,7 @@ export function metricsFor(style: number, sizeCode?: number, indentLevel?: numbe
     if (sizeCode === 1) return HEADING
     if (sizeCode === 2) return BOLD_PARA
     if (sizeCode === 3) return SIZE3
-    if (indentLevel && indentLevel >= 1 && (style === 0 || style === 1)) {
+    if (indentLevel !== undefined && indentLevel >= 0 && (style === 0 || style === 1)) {
         return indentMetrics(indentLevel)
     }
     switch (style) {
@@ -192,6 +192,12 @@ export function canvasMeasure(): MeasureFn {
 }
 
 export const INK_PER_PX = 1 / RM_SCALE
+
+export function columnWidthInk(editorWidth: number): number {
+    // Native columns store a float32. Undoing the editor scale in double
+    // precision can put an exact fit just under its original wrap boundary.
+    return Math.fround(editorWidth / RM_SCALE)
+}
 
 export interface SpanStyle {
     bold?: boolean
@@ -371,58 +377,72 @@ export function graphemePaintSpans(spans: readonly TextSpan[]): readonly TextSpa
     return out
 }
 
-/** Measure the same styled segments the SVG paints. Prefix positions keep
- * the greedy wrapping pass linear, even for a long line with no breaks. */
+/** Keep the width of the current line and of the word since the last
+ * break. Subtracting two paragraph-wide sums can make a word that just
+ * fits on one line overflow on the next. Each glyph is measured once. */
 function wrapParagraph(
     spans: readonly TextParagraph['spans'][number][],
     m: StyleMetrics,
     availInk: number,
     measure?: MeasureFn,
 ): { lineStarts: number[]; lineWidthsInk: number[] } {
-    const text = spans.map((s) => s.text).join('')
-    const cumulative = new Float64Array(text.length + 1)
-    const leadingKern = nativeFontProfile ? new Float64Array(text.length) : undefined
-    let at = 0
+    const canWrap = typeof Intl.Segmenter === 'function' || spans.every(s => /^[ -~]*$/.test(s.text))
+    const lineStarts = [0]
+    const lineWidthsInk: number[] = []
+    let start = 0, at = 0
+    let pen = 0, visible = 0
+    let candidate = 0, candidateWidth = 0, word = 0
     for (const span of graphemePaintSpans(spans)) {
         const kerning = nativeFontProfile?.kerning[spanFontKey(m, span)]
         let previous = ''
         for (const char of paintUnits(span.text)) {
+            const index = at
+            at += char.length
             const kern = pairKernInk(kerning, previous, char, m.emInk)
-            const next = at + char.length
-            if (leadingKern) leadingKern[at] = kern
-            cumulative[next] = cumulative[at]! + kern + glyphAdvanceInk(char, m, span, measure)
-            at = next
+            const advance = glyphAdvanceInk(char, m, span, measure)
             previous = char
+            let next = pen + kern + advance
+            // Without a grapheme segmenter, leave a non-ASCII paragraph intact.
+            if (!canWrap) {
+                pen = visible = next
+                continue
+            }
+            if (char === ' ') {
+                pen = next
+                candidate = at
+                candidateWidth = visible // trailing spaces do not count toward the line width
+                word = 0
+                continue
+            }
+            if (candidate > start) {
+                // A new line cannot kern against the preceding space or hyphen.
+                const wordEnd = (index === candidate ? 0 : word + kern) + advance
+                if (next > availInk) {
+                    lineWidthsInk.push(candidateWidth)
+                    lineStarts.push(candidate)
+                    start = candidate
+                    visible = word
+                    next = wordEnd
+                }
+                word = wordEnd
+            }
+            // Even on its own line the word may need a break inside it.
+            // Always let the first grapheme through, however wide it is.
+            if (index > start && next > availInk) {
+                lineWidthsInk.push(visible)
+                lineStarts.push(index)
+                start = index
+                next = advance
+            }
+            pen = visible = next
+            if (char === '-') {
+                candidate = at
+                candidateWidth = visible
+                word = 0
+            }
         }
     }
-    // The first glyph on a new line doesn't kern against the previous line.
-    const width = (start: number, end: number) =>
-        start < end ? cumulative[end]! - cumulative[start]! - (leadingKern?.[start] ?? 0) : 0
-    const lineStarts = [0]
-    const lineWidthsInk: number[] = []
-    let start = 0
-    let candidate = 0
-    let candidateEnd = 0
-    let lastNonSpace = 0
-    for (const { index, segment } of wrapUnits(text)) {
-        const end = index + segment.length
-        if (segment === ' ') {
-            candidate = end
-            candidateEnd = lastNonSpace
-            continue // trailing spaces neither force wrapping nor count in width
-        }
-        while (index > start && width(start, end) > availInk) {
-            const keepWord = candidate > start
-            const breakAt = keepWord ? candidate : index
-            lineWidthsInk.push(width(start, keepWord ? candidateEnd : index))
-            lineStarts.push(breakAt)
-            start = breakAt
-            candidate = start
-        }
-        lastNonSpace = end
-        if (segment === '-') candidate = candidateEnd = end
-    }
-    lineWidthsInk.push(width(start, lastNonSpace))
+    lineWidthsInk.push(visible)
     return { lineStarts, lineWidthsInk }
 }
 

@@ -81,22 +81,31 @@ export function projectAsciiEditor(doc: Node, width: number, generation: number)
     return { lines }
 }
 
-function lineFor(lines: readonly CaretLine[], pos: number): CaretLine | undefined {
-    return lines.findLast(line => line.from <= pos && pos <= line.to)
+// The end of a soft-wrapped row and the start of the next share one
+// document position. Keep the visual side on the immutable selection so
+// typing still inserts at that position. A new selection resets the bias.
+const upstream = new WeakSet<EditorState['selection']>()
+
+export function caretLine(lines: readonly CaretLine[], selection: EditorState['selection']) {
+    const contains = (line: CaretLine) => line.from <= selection.head && selection.head <= line.to
+    return upstream.has(selection) ? lines.find(contains) : lines.findLast(contains)
 }
 
-function nearestX(line: CaretLine, x: number): number {
+function nearestSelection(state: EditorState, line: CaretLine, x: number, extend = false) {
     let hit = 0
     for (let i = 1; i < line.xs.length; i++) {
         if (Math.abs(line.xs[i]! - x) < Math.abs(line.xs[hit]! - x)) hit = i
     }
-    return line.from + hit
+    const pos = line.from + hit
+    const selection = TextSelection.create(state.doc, extend ? state.selection.anchor : pos, pos)
+    if (pos === line.to) upstream.add(selection)
+    return selection
 }
 
 export function asciiEditDecorations(state: EditorState, projection: AsciiEditorProjection): DecorationSet {
     const { selection } = state
     const pieces: { x: number; y: number; width: number; height: number }[] = []
-    const caret = selection.empty && lineFor(projection.lines, selection.head)
+    const caret = selection.empty && caretLine(projection.lines, selection)
     if (caret) {
         const x = caret.xs[selection.head - caret.from]!
         pieces.push({ x, y: caret.top, width: 1, height: caret.em })
@@ -139,8 +148,8 @@ export function asciiEditClick(view: EditorView, projection: AsciiEditorProjecti
     const scale = width / rect.width
     const y = (event.clientY - rect.top) * scale
     const line = projection.lines.findLast(line => line.top <= y) ?? projection.lines[0]!
-    const pos = nearestX(line, (event.clientX - rect.left) * scale)
-    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, pos)))
+    const selection = nearestSelection(view.state, line, (event.clientX - rect.left) * scale)
+    view.dispatch(view.state.tr.setSelection(selection))
     return true
 }
 
@@ -149,14 +158,13 @@ export function asciiEditVerticalMove(view: EditorView, projection: AsciiEditorP
     if (event.ctrlKey || event.altKey || event.metaKey || event.isComposing || view.composing) return false
     const { selection } = view.state
     if (!selection.empty && !event.shiftKey) return false
-    const line = lineFor(projection.lines, selection.head)
+    const line = caretLine(projection.lines, selection)
     if (!line) return false
     const index = projection.lines.indexOf(line)
     const next = projection.lines[index + (event.key === 'ArrowUp' ? -1 : 1)]
     if (!next) return false
     const x = line.xs[selection.head - line.from]!
-    const pos = nearestX(next, x)
-    const anchor = event.shiftKey ? selection.anchor : pos
-    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, anchor, pos)).scrollIntoView())
+    const target = nearestSelection(view.state, next, x, event.shiftKey)
+    view.dispatch(view.state.tr.setSelection(target).scrollIntoView())
     return true
 }

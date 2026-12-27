@@ -11,7 +11,7 @@
  * scoped overrides below pin the column to the top-left instead.
  */
 
-import { RM_SCALE } from '@weft/rm-ink'
+import { RM_SCALE } from '@weft/rm-ink/pure'
 import { DEVICE_TEXT_LEFT_MARGIN_INK, metricsFor, nativeBulletGlyph } from './text-metrics'
 
 const S = RM_SCALE

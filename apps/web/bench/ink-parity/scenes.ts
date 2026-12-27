@@ -2,7 +2,7 @@ import { END_MARKER, PaperProPen, Pen, PenColor, type Point } from "@weft/rm-for
 import type { NativeCamera, NativeStroke } from "@weft/rm-ink/paper-pro";
 
 export type Scene = { strokes: NativeStroke[]; camera: NativeCamera };
-const tools = [
+export const tools = [
   PaperProPen.PENCIL_2,
   PaperProPen.MECHANICAL_PENCIL_2,
   PaperProPen.BALLPOINT_2,
@@ -15,13 +15,18 @@ const tools = [
 ];
 
 // All edits are immutable. Previously interesting scenes remain usable as parents.
-export function explorer(seed: number) {
+export function choices(seed: number) {
   function random() {
     seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
     return seed / 2 ** 32;
   }
   const int = (n: number) => Math.floor(random() * n);
   const pick = <T>(values: readonly T[]) => values[int(values.length)]!;
+  return { random, int, pick };
+}
+
+export function explorer(seed: number) {
+  const { random, int, pick } = choices(seed);
   const zoom = () => pick([0.5, 0.75, 45 / 52, 1, 1, 1.375, 1.5, 2, 3, 5, 0.4 + random() * 3]);
   const phase = () => pick([0, 0.5, 0.5 - 2 ** -12, 0.5 + 2 ** -12, random()]);
   const length = () => pick([0.25, 1, 4, 16, 32, 30 * random()]);

@@ -122,8 +122,8 @@ test('only a sequence of saved translations can reuse a pending stroke bitmap', 
     const controller = Object.assign(Object.create(StudioController.prototype), {
         session: { document, nativeTarget: target }, editor: { getCurrentPageShapesSorted: () => [shape] },
         inkShapes: new Map([[key, shape.id]]), inkLineSources: new Map([[key, first]]),
-        nativePaintBounds: new WeakMap(), dragSources: new WeakMap(), inkImageSources: new Map(),
-        inkShapeOff: new Map(), nativeColors: () => new Map(), isLayerHidden: () => false,
+        nativePlacements: new WeakMap(), dragSources: new WeakMap(), inkImageSources: new Map(),
+        inkShapeOff: new Map([[key, { dx: 0, dy: 0, x: 0, y: 0 }]]), nativeColors: () => new Map(), isLayerHidden: () => false,
     })
     function save(edit?: (next: Line) => void) {
         const ref = target()
@@ -132,10 +132,10 @@ test('only a sequence of saved translations can reuse a pending stroke bitmap', 
         const next = { ...block.line!, points, moveId: block.itemId }
         edit?.(next)
         block = document.appendLine(next, { authorUuid })
-        controller.rebindTransformedInk([{ ref, translation, points }])
         shape.x = points[0]!.x * RM_SCALE
+        controller.rebindTransformedInk([{ ref, translation, points }], new Map([[shape.id, controller.inkBinding(shape)]]))
         const stroke = controller.paperProInkScene().strokes[0]
-        expect(stroke.line.points[0].x).toBeCloseTo(points[0]!.x, 6)
+        expect(stroke.line.points[0].x).toBe(points[0]!.x)
         return stroke.source
     }
     expect(save()).toBe(first)

@@ -130,6 +130,8 @@ const EMPTY_PHOTO_SRC = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABC
 type AnchorOffset = { dx: number; dy: number }
 const NO_ANCHOR: AnchorOffset = { dx: 0, dy: 0 }
 
+type InkBinding = AnchorOffset & { x?: number; y?: number }
+
 function shapeAnchor(shape: TLShape): AnchorOffset {
     const { weftAnchorX, weftAnchorY } = shape.meta
     return {
@@ -299,7 +301,7 @@ export class StudioController {
     private projectedShapeIds = new Set<string>()
     /** Anchor offset (ink units) each rendered ink shape was placed with —
      *  renderInkItems shifts the shape by the DELTA when the text reflows. */
-    private inkShapeOff = new Map<string, { dx: number; dy: number }>()
+    private inkShapeOff = new Map<string, InkBinding>()
     private disposed = false
     private flushing: Promise<void> | null = null
     private sceneRebuildPending = false
@@ -1172,7 +1174,7 @@ export class StudioController {
     readonly initialCameraReady = atom('Notebook camera restored', false)
     onPaperProInkImported?: () => void
     private readonly dragSources = new WeakMap<Line, Line>()
-    private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number; placement?: { dx: number; dy: number; anchor: AnchorOffset; line: Line } }>()
+    private readonly nativePlacements = new WeakMap<Line, { dx: number; dy: number; anchor: AnchorOffset; line: Line }>()
     private paintColors?: {
         document: OfflineSession['document']
         values: Map<string, number | undefined>
@@ -1203,6 +1205,27 @@ export class StudioController {
 
     hasBlankInkPage(): boolean {
         return this.opts.notebook.journal.source?.fileIndex == null
+    }
+
+    // Keep the SDK origin of a settled stroke separate from its native anchor.
+    // Preserve page coordinates if the user later ungroups the stroke.
+    private inkBinding(shape: TLShape, offset = shapeAnchor(shape)): InkBinding {
+        if (shape.type !== 'draw') return offset
+        const { x, y } = isPageId(shape.parentId) ? shape
+            : this.editor.getShapePageTransform(shape).applyToPoint({ x: 0, y: 0 })
+        return { dx: offset.dx, dy: offset.dy, x, y }
+    }
+
+    // Undo can restore a line without a transform. Capture every submitted
+    // placement before awaiting the journal, including those restores.
+    private submittedInk(...batches: ReadonlyMap<TLShapeId, unknown>[]) {
+        const origins = new Map<TLShapeId, InkBinding>()
+        for (const batch of batches) for (const id of batch.keys()) {
+            if (origins.has(id)) continue
+            const shape = this.editor.getShape(id)
+            if (shape?.type === 'draw') origins.set(id, this.inkBinding(shape))
+        }
+        return origins
     }
 
     /** Original native records for an ordered ink layer beneath ordinary shapes. */
@@ -1246,26 +1269,27 @@ export class StudioController {
             const argb = colors.get(key)
             if (!supportsPaperProInk(line.tool, line.color, argb)) return
             firstInk ??= shape.id
-            let origin = this.nativePaintBounds.get(line)
-            if (!origin) {
-                origin = { x: Infinity, y: Infinity }
-                for (const p of line.points) {
-                    origin.x = Math.min(origin.x, p.x)
-                    origin.y = Math.min(origin.y, p.y)
-                }
-                this.nativePaintBounds.set(line, origin)
-            }
-            const { x, y } = origin
-            const dx = (shape.x - x * RM_SCALE) / RM_SCALE
-            const dy = (shape.y - y * RM_SCALE) / RM_SCALE
-            let placed = line
+            const origin = this.inkShapeOff.get(key)
+            if (origin?.x === undefined || origin.y === undefined) return
+            // Scaling the absolute position back into ink units can move a
+            // sample across a pixel boundary, even after a text-only edit.
             const anchor = shapeAnchor(shape)
-            if (dx || dy || anchor.dx || anchor.dy) {
-                if (origin.placement?.dx !== dx || origin.placement.dy !== dy ||
-                    origin.placement.anchor.dx !== anchor.dx || origin.placement.anchor.dy !== anchor.dy) {
-                    origin.placement = { dx, dy, anchor, line: placeNativeLine(line, dx, dy, anchor) }
+            const dx = (shape.x - origin.x) / RM_SCALE
+            const dy = (shape.y - origin.y) / RM_SCALE
+            let placement = this.nativePlacements.get(line)
+            let placed = line
+            if (placement || dx || dy || anchor.dx || anchor.dy) {
+                if (placement?.dx !== dx || placement.dy !== dy ||
+                    placement.anchor.dx !== anchor.dx || placement.anchor.dy !== anchor.dy) {
+                    // The journal narrows translated samples before adding the
+                    // text offset. Preview that same drawing while it saves.
+                    const moved = dx || dy ? { ...line, points: line.points.map(p => ({
+                        ...p, x: Math.fround(p.x + dx), y: Math.fround(p.y + dy),
+                    })) } : line
+                    placement = { dx, dy, anchor, line: placeNativeLine(moved, anchor.dx, anchor.dy) }
+                    this.nativePlacements.set(line, placement)
                 }
-                placed = origin.placement.line
+                placed = placement.line
             }
             strokes.push({ line: placed, argb, source: this.dragSources.get(line) ?? line })
         }
@@ -1542,7 +1566,7 @@ export class StudioController {
             for (const { shape, key, offset, line, image } of records) {
                 if (created.has(shape.id)) {
                     this.inkShapes.set(key, shape.id)
-                    this.inkShapeOff.set(key, offset)
+                    this.inkShapeOff.set(key, line ? this.inkBinding(this.editor.getShape(shape.id)!, offset) : offset)
                     if (line) this.inkLineSources.set(key, line)
                     if (image) this.inkImageSources.set(key, image)
                 } else if (this.previewPhotos) throw Error('Incomplete ink preview')
@@ -1560,7 +1584,7 @@ export class StudioController {
             for (const { key, offset, change } of moves) {
                 const shape = this.editor.getShape(change.id)
                 if (shape && shape.meta.weftAnchorX === offset.dx && shape.meta.weftAnchorY === offset.dy) {
-                    this.inkShapeOff.set(key, offset)
+                    this.inkShapeOff.set(key, this.inkBinding(shape, offset))
                 }
             }
         }
@@ -2064,6 +2088,7 @@ export class StudioController {
         }
         if (moving) this.schedule() // pointer release may emit no store change
         const transforms = this.projectInkTransforms(ops, inkMoves, replacements)
+        const submittedInk = this.submittedInk(inkMoves, replacements)
         for (const id of this.projectionOrder(replacements)) ops.push(replacements.get(id)!)
         const detachedErase = deleting && this.inkShapes.size > 0 && this.eraseNative(batch, ops)
         const projected: string[] = []
@@ -2109,8 +2134,8 @@ export class StudioController {
                 // The session now owns this batch, including on a failed
                 // commit. A preview during planning cannot consume the flag.
                 if (detachedErase) this.detachedErasePending = true
-                if (transforms.length) this.rebindTransformedInk(transforms)
-                if (replacements.size) this.rebindNative(replacements)
+                if (transforms.length) this.rebindTransformedInk(transforms, submittedInk)
+                if (replacements.size) this.rebindNative(replacements, submittedInk)
                 for (const id of projected) this.projectedShapeIds.add(id)
                 const accepted = this.session.currentOverlay
                 const wonByPeer = ops.some(op => {
@@ -2134,6 +2159,9 @@ export class StudioController {
                 if (orderChanged || this.browserOrderNeedsRefresh) {
                     this.remote(() => this.applyBrowserOrder())
                 }
+                // Rebinding changes the stored samples without touching the
+                // editor record, so the SDK's change listener will not fire.
+                if (transforms.length || replacements.size) this.onPaperProInkImported?.()
             })
         }
         if (!this.disposed && !this.pending.size && !this.session.pendingCount) await this.opts.notebook.pendingText?.('')
@@ -2310,7 +2338,7 @@ export class StudioController {
                 richText,
                 lines,
             },
-            meta: { weft: true, layoutGen: this.layoutGen },
+            meta: { weft: true, layoutGen: this.layoutGen, weftTextX: text.posX, weftTextY: text.posY },
         }
         this.remote(() => {
             if (existing) this.editor.updateShape(record as never)
@@ -2925,8 +2953,12 @@ export class StudioController {
 
     /** Keep the exact replacement bound to its editor ID and Undo history.
      * One asset may have many placements. Never borrow a sibling's ID. */
-    private rebindNative(replacements: ReadonlyMap<TLShapeId, NativeReplacement>): void {
+    private rebindNative(
+        replacements: ReadonlyMap<TLShapeId, NativeReplacement>,
+        submitted: ReadonlyMap<TLShapeId, InkBinding>,
+    ): void {
         const copied: TLShapeId[] = []
+        const placed = new Set<string>()
         let needsRefresh = false
         for (const [id, op] of replacements) {
             const replacement = this.session.nativeTarget(op)
@@ -2939,10 +2971,10 @@ export class StudioController {
                 }
                 const shape = this.editor.getShape(id)
                 if (shape) {
-                    this.inkShapeOff.set(key, shapeAnchor(shape))
+                    this.inkShapeOff.set(key, submitted.get(id) ?? this.inkBinding(shape))
                     if (shape.meta.weftCopyOf) copied.push(id)
                 }
-                if (op.source.kind === 'line') this.inkLineSources.set(key, op.source)
+                if (op.source.kind === 'line') placed.add(key)
                 else this.inkImageSources.set(key, op.source)
             } else {
                 const oldKey = itemRefKey(op.item)
@@ -2960,6 +2992,20 @@ export class StudioController {
                 if (line) this.inkLineSources.set(key, line)
             }
             this.inkShapes.set(key, id)
+        }
+        // Bind the accepted samples, which can differ from the clipboard's
+        // double coordinates. Newly appended blocks are usually at the end.
+        if (placed.size) {
+            const doc = this.session.document
+            const resolver = new RefResolver(doc)
+            for (let i = doc.blocks.length - 1; i >= 0 && placed.size; i--) {
+                const block = doc.blocks[i]!
+                if (block.type !== 'sceneLineItem' || block.deletedLength || !block.line) continue
+                const ref = resolver.toRef(block.itemId)
+                const key = ref && itemRefKey(ref)
+                if (key && placed.delete(key)) this.inkLineSources.set(key, block.line)
+            }
+            if (placed.size) needsRefresh = true
         }
         // The pasted marks now have native IDs. Clear their source links
         // together so tldraw runs its selection and layout effects once.
@@ -3096,7 +3142,7 @@ export class StudioController {
     }
 
     /** Bind the exact allocation, even when a fork remapped the move's source. */
-    private rebindTransformedInk(items: InkTransform[]): void {
+    private rebindTransformedInk(items: InkTransform[], submitted: ReadonlyMap<TLShapeId, InkBinding>): void {
         const wanted = new Map<string, InkTransform>()
         for (const item of items) {
             const target = this.session.nativeTarget(item)
@@ -3121,8 +3167,14 @@ export class StudioController {
             if (prior && delta && prior.startingLength === block.line.startingLength &&
                 sameNativeLine(prior, block.line, delta.x, delta.y)) {
                 this.dragSources.set(block.line, this.dragSources.get(prior) ?? prior)
+                // The worker already has this placement. A later drag or
+                // changed anchor still needs a new set of samples.
+                const sent = this.nativePlacements.get(prior)
+                if (sent?.dx === delta.x && sent.dy === delta.y) {
+                    this.nativePlacements.set(block.line, { ...sent, dx: 0, dy: 0 })
+                }
             }
-            const off = this.inkShapeOff.get(oldKey)
+            const off = submitted.get(shapeId) ?? this.inkShapeOff.get(oldKey)
             this.dropInkBinding(oldKey)
             this.inkShapes.set(newKey, shapeId)
             this.inkLineSources.set(newKey, block.line)

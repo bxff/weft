@@ -1,0 +1,159 @@
+import { expect, test } from 'bun:test'
+import { getSchema } from '@tiptap/core'
+import { EditorState, TextSelection, type Transaction } from '@tiptap/pm/state'
+import type { EditorView } from '@tiptap/pm/view'
+import { asciiEditClick, asciiEditVerticalMove, caretLine } from '../../src/lib/tldraw/device-text-ascii-edit'
+import { richTextConfig } from '../../src/lib/tldraw/device-text-extensions'
+import { notesTextOrigin } from '../../src/lib/tldraw/native-notes-text'
+import { RM_SCALE } from '@weft/rm-ink/pure'
+import {
+    ANCHOR_TEXT_END, END_MARKER, Pen, PenColor, RmDocument, createRootText,
+    crdtId, deleteText, insertText, lww, type Line,
+} from '@weft/rm-format'
+import { placeNativeLine, rasterizePaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
+import { view } from './text-view'
+
+const author = { authorUuid: '88d9ec19-979a-4d44-8056-bfd889d42f93' }
+
+test('both sides of a soft wrap share the same insertion position', () => {
+    const schema = getSchema(richTextConfig.extensions)
+    const doc = schema.node('doc', null, [schema.node('paragraph', null, [schema.text('WW')])])
+    const lines = [0, 1].map(i => ({
+        from: i + 1, to: i + 2, top: i * 46, bottom: (i + 1) * 46,
+        baseline: i * 46 + 34, em: 32, xs: [4, 34],
+    }))
+    let state = EditorState.create({ doc })
+    const editor = {
+        get state() { return state },
+        dom: { getBoundingClientRect: () => ({ width: 64, left: 0, top: 0 }) },
+        dispatch: (tr: Transaction) => { state = state.apply(tr) },
+    } as unknown as EditorView
+    for (const [x, y, row] of [[58, 10, 0], [2, 56, 1]] as const) {
+        expect(asciiEditClick(editor, { lines }, { clientX: x, clientY: y } as MouseEvent, 64)).toBe(true)
+        expect(caretLine(lines, state.selection)).toBe(lines[row])
+        expect(state.selection.head).toBe(2)
+        expect(state.tr.insertText('i').doc.textContent).toBe('WiW')
+    }
+    state = state.apply(state.tr.setSelection(TextSelection.create(doc, 3)))
+    expect(asciiEditVerticalMove(editor, { lines }, { key: 'ArrowUp' } as KeyboardEvent)).toBe(true)
+    expect(state.selection.head).toBe(2)
+    expect(caretLine(lines, state.selection)).toBe(lines[0])
+    expect(asciiEditVerticalMove(editor, { lines }, { key: 'ArrowDown', shiftKey: true } as KeyboardEvent)).toBe(true)
+    expect([state.selection.anchor, state.selection.head]).toEqual([2, 3])
+    expect(caretLine(lines, state.selection)).toBe(lines[1])
+})
+
+function anchored(tool: Pen, width: number, x: number, y: number, dx: number, dy: number) {
+    const doc = RmDocument.empty(author.authorUuid)
+    createRootText(doc)
+    insertText(doc, null, 'alpha\n', author)
+    const group = doc.blocks.find(b => b.type === 'treeNode' && b.nodeId.part2 === 11)
+    if (group?.type !== 'treeNode') throw Error('Missing layer')
+    const ts = crdtId(1, 1000)
+    group.anchorId = lww(ts, ANCHOR_TEXT_END)
+    group.anchorType = lww(ts, 2)
+    group.anchorOriginX = lww(ts, -464)
+    group.anchorThreshold = lww(ts, 35.7)
+    doc.appendLine({
+        kind: 'line', tool, color: PenColor.BLACK, thicknessScale: 1, startingLength: 0,
+        timestamp: END_MARKER, moveId: null,
+        points: [0, 1].map(i => ({ x: x + dx * i, y: y + dy * i, speed: 60, direction: 0, width, pressure: 120 })),
+    }, author)
+    return RmDocument.parse(doc.serialize())
+}
+
+function expected(doc: RmDocument, dy: number) {
+    const line = Array.from(doc.tree().walk(), ([, item]) => item).find((item): item is Line => item.kind === 'line')!
+    return placeNativeLine(line, -464, dy)
+}
+
+function pixels(stroke: NativeStroke, y: number) {
+    return rasterizePaperProInk([stroke], { width: 40, height: 40, x: 10, y, scale: 1 })
+}
+
+test('the glyph worker keeps both native coordinates until the editor moves an axis', () => {
+    const doc = anchored(Pen.FINELINER_2, 8, 464, 0, 10, 0)
+    const text = doc.rootTextBlock!.text
+    text.posX = -125
+    text.posY = 125 + 1 / 3
+    const live = view(RmDocument.parse(doc.serialize()), author)
+    live.refresh()
+    const shape = live.column()
+    expect(notesTextOrigin(shape)).toEqual({ x: text.posX, y: text.posY })
+    expect(notesTextOrigin({ ...shape, x: 26 * RM_SCALE })).toEqual({ x: 26, y: text.posY })
+})
+
+test('an insert/delete cycle leaves anchored ink identical to a fresh import', () => {
+    const doc = anchored(Pen.CALLIGRAPHY, 40, 464.59375, -276.59375, 5, 5)
+    const live = view(doc, author)
+    const before = live.refresh()
+    const first = insertText(doc, null, '\n'.repeat(15), author)
+    expect(live.refresh().line.points[0]!.y).toBe(-9 + 15 * 69.546875)
+    deleteText(doc, Array.from({ length: 15 }, (_, i) => crdtId(first.part1, first.part2 + i)))
+    const after = live.refresh()
+    const reopened = view(RmDocument.parse(doc.serialize()), author).refresh()
+    expect(pixels(after, 19)).toEqual(pixels(before, 19))
+    expect(after.line).toEqual(reopened.line)
+    expect(after.line).toEqual(expected(doc, 267.59375))
+})
+
+test('a saved fractional drag uses the exact wire samples through later reflow', () => {
+    const doc = anchored(Pen.FINELINER_2, 8, 464 - 1 / 3, 0, 10, 0)
+    const live = view(doc, author)
+    live.refresh()
+    const { accept } = live.move(1 / 3)
+    accept()
+    expect(live.paint().line).toEqual(expected(doc, 267.59375))
+    insertText(doc, null, '\n', author)
+    const after = live.refresh()
+    const reopened = view(RmDocument.parse(doc.serialize()), author).refresh()
+    expect(pixels(after, -327)).toEqual(pixels(reopened, -327))
+    expect(after.line).toEqual(expected(doc, 337.140625))
+})
+
+test('accepting a drag keeps the exact paint already sent to the worker', () => {
+    for (const withText of [true, false]) {
+        const doc = anchored(Pen.PENCIL_2, 24, 464, 0, 10, 0)
+        if (!withText) {
+            for (const group of doc.blocks) if (group.type === 'treeNode') {
+                group.anchorId = group.anchorType = group.anchorThreshold = group.anchorOriginX = null
+            }
+        }
+        const live = view(doc, author)
+        live.refresh()
+        for (const delta of [1 / 3, 56 / RM_SCALE]) {
+            const { accept } = live.move(delta)
+            const preview = live.paint().line
+            accept()
+            const saved = live.paint().line
+            const reopened = view(RmDocument.parse(doc.serialize()), author).refresh().line
+            expect(preview.points).toEqual(reopened.points)
+            expect(preview.grainOrigin).toEqual(reopened.grainOrigin)
+            expect(saved).toBe(preview)
+        }
+    }
+})
+
+test('a drag while Undo is restoring a line survives the journal acknowledgement', () => {
+    const doc = anchored(Pen.FINELINER_2, 8, 464, 0, 10, 0)
+    const live = view(doc, author)
+    live.refresh()
+    const { accept } = live.replace('restore-ink', 0, 0)
+    live.drag(2)
+    accept()
+    expect(live.paint().line.points[0]!.x).toBe(2)
+})
+
+test('a new drag during save preserves the unsaved delta and the native pencil grain origin', () => {
+    const doc = anchored(Pen.PENCIL_2, 24, 464, 0, 10, 0)
+    const live = view(doc, author)
+    expect(live.refresh().line).toEqual(expected(doc, 267.59375))
+    const { accept } = live.move(1 / 3)
+    live.drag(2)
+    accept()
+    const saved = expected(doc, 267.59375)
+    const moved = live.paint().line
+    expect(moved.grainOrigin).toEqual({ dx: -464, dy: 267.59375 })
+    expect(moved.points).toEqual(saved.points.map(p => ({ ...p, x: p.x + 2 })))
+    expect(live.paint().line).toBe(moved)
+})

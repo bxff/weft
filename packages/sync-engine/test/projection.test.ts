@@ -76,6 +76,28 @@ test('a projected prefix is reusable only for the same emitted sample values', (
     expect(hashStrokes(subpixel)).not.toBe(original)
 })
 
+test('projected and transformed samples have their wire coordinates before reopening', () => {
+    const op = shapeOp('fractional', 1, 1)
+    if (op.type !== 'upsert-shape') throw Error('Expected projection')
+    const points = op.parts[0]!.strokes[0]!.points
+    Object.assign(points[0]!, { x: 464.341, y: -7.413 })
+    const { doc, overlay } = produce([op])
+    function check() {
+        const line = (page: RmDocument) => {
+            const b = page.blocks.find(b => b.type === 'sceneLineItem' && !b.deletedLength)
+            if (b?.type !== 'sceneLineItem' || !b.line) throw Error('Missing stroke')
+            return { id: b.itemId, points: b.line.points }
+        }
+        const live = line(doc)
+        expect(live.points).toEqual(line(RmDocument.parse(doc.serialize())).points)
+        return new RefResolver(doc).toRef(live.id)!
+    }
+    const ref = check()
+    const rotated = points.map(p => ({ ...p, x: -p.y, y: p.x }))
+    applyOps(doc, overlay, [{ type: 'transform-ink', items: [{ ref, points: rotated }] }], { authorUuid: AUTHOR })
+    expect(check()).not.toEqual(ref)
+})
+
 test('portable references reject duplicate author slots and the sequence boundary, including legacy system ink', () => {
     const doc = base()
     const system = '00000000-0000-0000-0000-000000000000'

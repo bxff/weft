@@ -256,6 +256,15 @@ export function applyOps(
     return applyLocalOps(doc, overlay, ops, opts)
 }
 
+// Clipboard and Undo records already contain native samples. Keep all their
+// precision, narrowing only the coordinates that the file stores as floats.
+function nativeCopy(source: Line): Line {
+    const points = source.points.some(p => p.x !== Math.fround(p.x) || p.y !== Math.fround(p.y))
+        ? source.points.map(p => ({ ...p, x: Math.fround(p.x), y: Math.fround(p.y) }))
+        : source.points
+    return { ...source, points, moveId: null }
+}
+
 function writeInkColor(block: SceneLineItemBlock, argb?: number) {
     if (argb === undefined) return
     const data = new DataStream()
@@ -608,21 +617,16 @@ function applyLocalOps(
                 // -build O(n^2) hot path). Remember each part's stroke count
                 // so we can slice the minted blocks back per part.
                 const freshParts = op.parts.filter((p) => !reused.has(p.partKey))
-                // 2dp coords at the MINT: the float64 repr of projected
-                // points carries ~17 digits of noise per axis (~100B/point on
-                // the wire). 0.01 ink units is ~3µm on device. hashStrokes
-                // uses exactly the same rounding before the float32 store.
-                // Rounding is safe ONLY here, where the rounded value becomes
-                // the item's canonical origin everywhere (2dp survives the
-                // float32 store round-trip bit-exactly).
+                // Projected points use hundredths of an ink unit. Store
+                // the same float32 values that a reopened page will paint.
                 const flatStrokes = freshParts
                     .flatMap((p) => p.strokes)
                     .map((s) => ({
                         ...s,
                         points: s.points.map((pt) => ({
                             ...pt,
-                            x: Math.round(pt.x * 100) / 100,
-                            y: Math.round(pt.y * 100) / 100,
+                            x: stored(pt.x),
+                            y: stored(pt.y),
                         })),
                     }))
                 const lines = flatStrokes.map((stroke): Line => ({
@@ -768,7 +772,7 @@ function applyLocalOps(
                             if (!layer) throw Error('document has no layer group to append into')
                             parentId = fallback = layer
                         }
-                        const line = append({ ...mark.source, moveId: null }, parentId)
+                        const line = append(nativeCopy(mark.source), parentId)
                         writeInkColor(line, mark.argb)
                         bind(mark, line)
                         const next = ops[i + 1]
@@ -815,7 +819,7 @@ function applyLocalOps(
                     const extra = block.type === 'sceneImageItem' && source.kind === 'image'
                         ? withImageMoveOrigin(block.extraValueData, null) : undefined
                     const owner = { authorUuid: opts.authorUuid, parentId: block.parentId }
-                    const restored = source.kind === 'line' ? doc.appendLine({ ...source, moveId: null }, owner)
+                    const restored = source.kind === 'line' ? doc.appendLine(nativeCopy(source), owner)
                         : doc.appendImage(source, owner)
                     if (restored.type === 'sceneLineItem') writeInkColor(restored, op.argb)
                     else if (block.type === 'sceneImageItem' && extra) keepImageFields(restored, block, extra)
@@ -923,8 +927,8 @@ function applyLocalOps(
                                 }))
                                 : it.points.map((point) => ({
                                     ...point,
-                                    x: Math.round(point.x * 100) / 100,
-                                    y: Math.round(point.y * 100) / 100,
+                                    x: stored(point.x),
+                                    y: stored(point.y),
                                 }))
                             const line = { ...block.line, points, moveId: block.line.moveId ?? id }
                             const moved = append(line, block.parentId)
@@ -977,10 +981,13 @@ function applyLocalOps(
     return result
 }
 
+function stored(n: number) {
+    return Math.fround(Math.round(n * 100) / 100)
+}
+
 // Compare the native representation after coordinate rounding and v2 sample
 // packing. A matching part hash alone cannot establish ownership or exactness.
 export function matchesProjectedStroke(line: Line, stroke: InkStroke, pen = Pen.MARKER_2) {
-    const stored = (n: number) => Math.fround(Math.round(n * 100) / 100)
     return line.tool === (stroke.pen ?? pen) && line.thicknessScale === 2 && line.startingLength === 0 &&
         line.color === tldrawColorToPenColor(stroke.color) && line.points.length === stroke.points.length &&
         stroke.points.every((p, k) => {
@@ -1000,7 +1007,7 @@ export function hashStrokes(strokes: InkStroke[], pen: Pen = Pen.MARKER_2): stri
     let hash = 0x811c9dc5
     const mix = (n: number) => { hash = Math.imul(hash ^ n, 0x01000193) }
     const coord = (n: number) => {
-        f32[0] = Math.round(n * 100) / 100
+        f32[0] = stored(n)
         mix(bits[0]!)
     }
     mix(strokes.length)

@@ -1,0 +1,368 @@
+import { isDeepStrictEqual as same } from "node:util";
+import {
+  ANCHOR_TEXT_END, ANCHOR_TEXT_START, END_MARKER, Pen, PenColor, RmDocument, crdtId,
+  crdtIdKey, createRootText, deleteText, encodeStyleExtra, insertFormatCode,
+  insertText, linearizeRootText, lww, planFormatEdits, rootTextCharPositions, setParagraphStyle,
+  type TextParagraph,
+} from "@weft/rm-format";
+import { RM_SCALE } from "@weft/rm-ink/pure";
+import type { NativeStroke } from "@weft/rm-ink/paper-pro";
+import { RefResolver } from "@weft/sync-engine";
+import { applyOps } from "../../../../packages/sync-engine/src/apply-ops";
+import { buildSvgLines } from "../../src/lib/tldraw/device-text-svg";
+import { notesRasterSetup, notesTextOrigin, prepareNotesTextPaint } from "../../src/lib/tldraw/native-notes-text";
+import {
+  canvasMeasure, columnWidthInk, layoutText, metricsFor, PARA_STRIDE_INK,
+  DEVICE_TEXT_LEFT_MARGIN_INK, DEVICE_TEXT_RIGHT_MARGIN_INK,
+} from "../../src/lib/tldraw/text-metrics";
+import { strokesFor } from "./strokes";
+import { checkCarets, view } from "./text-view";
+import type { Edit, TextScene } from "./text-scenes";
+import type { Scene } from "./scenes";
+
+const authorUuid = "38471522-7735-4acc-807c-faaef91e3b19";
+const measure = canvasMeasure();
+const index = (n: number, length: number) =>
+  Math.max(0, Math.min(length - 1, n < 0 ? length + n : n));
+const missing = crdtId(1, 12345678);
+
+function points(x: number, y: number) {
+  return [0, 5, 10].map((d) => ({
+    x: Math.fround(x + d), y: Math.fround(y + (d === 5 ? 5 : 0)),
+    speed: 60, pressure: 120, direction: 0, width: 40,
+  }));
+}
+
+function page(tool: Pen, range?: TextScene["range"]) {
+  const doc = RmDocument.empty(authorUuid);
+  createRootText(doc);
+  doc.appendLine({
+    kind: "line", tool, color: tool === Pen.HIGHLIGHTER_2 ? PenColor.YELLOW : PenColor.BLACK,
+    thicknessScale: 1, startingLength: 0, points: points(464, 0), timestamp: END_MARKER, moveId: null,
+  }, { authorUuid });
+  apply(doc, { op: "anchor", target: "end", x: -464, type: 2 }, false);
+  if (!range) return doc;
+  // Import a native range from a second writer. Unlike the editor's
+  // canonical pairs, a saved closing marker can name an absent clock.
+  const writer = doc.resolveAuthor("ffffffff-ffff-4fff-8fff-ffffffffffff");
+  const a = crdtId(1, 100), b = crdtId(1, 101);
+  doc.rootTextBlock!.textItems.push(
+    { itemId: a, leftId: END_MARKER, rightId: END_MARKER, deletedLength: 0, value: "AB" },
+    { itemId: crdtId(writer, 399), leftId: a, rightId: b, deletedLength: 0, value: range.code },
+    { itemId: crdtId(writer, 400), leftId: crdtId(1, 400 - range.gap), rightId: END_MARKER,
+      deletedLength: 0, value: range.code + 1 },
+  );
+  return RmDocument.parse(doc.serialize());
+}
+
+function content(paras: TextParagraph[]) {
+  return paras.map(p => p.spans.map(s => s.text).join("")).join("\n");
+}
+
+function spanMarks(paras: TextParagraph[]) {
+  return paras.flatMap(p => p.spans.flatMap(s => Array.from(s.text, () => ({ bold: s.bold, italic: s.italic }))));
+}
+
+function apply(doc: RmDocument, e: Edit, split: boolean) {
+  const text = doc.rootTextBlock!.text;
+  const live = (tails = false) =>
+    rootTextCharPositions(text, { includeSurrogateTails: tails }).filter(c => !c.deleted);
+  switch (e.op) {
+    case "type": {
+      const chars = live();
+      const at = index(e.at, chars.length + 1);
+      let after = chars[at - 1]?.id ?? null;
+      // One paste vs typing each scalar separately. Their native IDs may differ.
+      for (const part of split ? Array.from(e.text) : [e.text])
+        after = insertText(doc, after, part, { authorUuid });
+      break;
+    }
+    case "erase": {
+      const chars = live();
+      const at = index(e.at, chars.length);
+      deleteText(doc, chars.slice(at, at + e.count).map(c => c.id));
+      break;
+    }
+    case "format": {
+      const marks = spanMarks(linearizeRootText(text));
+      const at = index(e.at, marks.length);
+      marks.fill({ bold: !!(e.marks & 1), italic: !!(e.marks & 2) }, at, at + e.count);
+      const plan = planFormatEdits(text, marks)!;
+      deleteText(doc, plan.deleteIds);
+      for (const { afterId, codes } of plan.inserts) {
+        let id = afterId;
+        for (const code of codes) id = insertFormatCode(doc, id, code, { authorUuid });
+      }
+      return marks;
+    }
+    case "style": {
+      const ps = linearizeRootText(text);
+      setParagraphStyle(doc, ps[index(e.at, ps.length)]?.startId ?? END_MARKER, e.style, {
+        authorUuid, extra: encodeStyleExtra({ size: e.size }), indent: e.indent,
+      });
+      break;
+    }
+    case "column":
+      text.posX = e.x;
+      text.posY = e.y;
+      text.width = Math.fround(e.width);
+      break;
+    case "fit": {
+      const ps = linearizeRootText(text);
+      const p = ps[index(e.at, ps.length)];
+      if (!p) break;
+      const m = metricsFor(p.style, p.sizeCode, p.indentLevel);
+      const left = m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK;
+      const width = layoutText([p], Infinity, measure).paras[0]!.lineWidthsInk[0]!;
+      text.width = Math.fround(Math.max(1, width + left + DEVICE_TEXT_RIGHT_MARGIN_INK + e.delta));
+      break;
+    }
+    case "anchor": {
+      const group = doc.blocks.find(b => b.type === "treeNode" && b.nodeId.part2 === 11);
+      if (group?.type !== "treeNode") throw Error("Missing ink layer");
+      const chars = live(true);
+      const target = typeof e.target === "number" ? chars[index(e.target, chars.length)]?.id ?? missing
+        : e.target === "start" ? ANCHOR_TEXT_START : e.target === "end" ? ANCHOR_TEXT_END : missing;
+      const stamp = doc.nextId(authorUuid);
+      group.anchorId = lww(stamp, target);
+      group.anchorType = lww(stamp, e.type);
+      group.anchorThreshold = lww(stamp, 35.75);
+      group.anchorOriginX = lww(stamp, Math.fround(e.x));
+      break;
+    }
+    case "transform":
+    case "move": {
+      const block = doc.blocks.find(b => b.type === "sceneLineItem" && !b.deletedLength);
+      if (block?.type !== "sceneLineItem" || !block.line) throw Error("Missing native line");
+      if (e.op === "transform") {
+        // Rotation and resizing arrive from the editor as new samples in
+        // the group's coordinate system. Exercise that journal path too.
+        const { x, y } = block.line.points[0]!;
+        const c = Math.cos(e.angle), s = Math.sin(e.angle);
+        const points = block.line.points.map(p => {
+          const u = (p.x - x) * e.sx, v = (p.y - y) * e.sy;
+          return { ...p, x: x + u * c - v * s, y: y + u * s + v * c };
+        });
+        const ref = new RefResolver(doc).toRef(block.itemId)!;
+        applyOps(doc, { shapes: [] }, [{ type: "transform-ink", items: [{ ref, points }] }], { authorUuid });
+        break;
+      }
+      // The worker caches packed points by line identity, just like the editor.
+      block.line = { ...block.line, points: block.line.points.map(p => ({
+        ...p, x: Math.fround(p.x + e.x), y: Math.fround(p.y + e.y),
+      })) };
+      break;
+    }
+  }
+}
+
+// Look up the requested attachment in the actual painted runs, independently
+// of the paragraph indices and wrap search in computeAnchorOffsets.
+function paintedY(doc: RmDocument, lines: ReturnType<typeof buildSvgLines>) {
+  const text = doc.rootTextBlock!.text;
+  const a = doc.anchoredGroups()[0]!;
+  const chars = rootTextCharPositions(text, { includeSurrogateTails: true });
+  const key = crdtIdKey(a.anchorId);
+  const last = lines.at(-1);
+  const start = key === crdtIdKey(ANCHOR_TEXT_START);
+  const end = key === crdtIdKey(ANCHOR_TEXT_END);
+  if ((start || end) && a.anchorType === 2 && !chars.some(c => !c.deleted) &&
+      (!lines.length || linearizeRootText(text)[0]?.style === 2))
+    return metricsFor(2).baselineInk;
+  if (start) return lines.find(l => l.source.paragraph === 1)?.top ?? (lines[0]?.y ?? 0) + PARA_STRIDE_INK;
+  if (end && a.anchorType === 2) {
+    // A trailing LF occupies the preceding line. Its implicit blank row has no character.
+    const final = chars.findLast(c => !c.deleted);
+    if (final) return (final.offset === -1 ? lines.at(-2) : last)!.y;
+  }
+  const c = chars.find(c => crdtIdKey(c.id) === key);
+  if (c) {
+    if (c.offset === -1) return lines.find(l => l.source.paragraph === c.paragraphIndex)!.top;
+    return lines.findLast(l => l.source.paragraph === c.paragraphIndex && l.source.from <= c.offset)!.y;
+  }
+  return last?.top ?? 0;
+}
+
+type Check = (s: Scene) => { mode: string } | undefined;
+
+function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, live: ReturnType<typeof view>) {
+  const text = doc.rootTextBlock!.text;
+  const paragraphs = linearizeRootText(text);
+  const reopened = saved.rootTextBlock!.text;
+  const visible = (ps: TextParagraph[]) => ps.map(({ startId, ...p }) => p);
+  const actual = visible(paragraphs), expected = visible(linearizeRootText(reopened));
+  for (let i = 0; i < Math.max(actual.length, expected.length); i++)
+    if (!same(actual[i], expected[i]))
+      return { mode: "styled history", paragraph: i, expected: expected[i], actual: actual[i] };
+  if (text.width !== reopened.width || text.posX !== reopened.posX || text.posY !== reopened.posY)
+    return { mode: "column history" };
+
+  const layout = layoutText(paragraphs, text.width, measure);
+  const edited = live.refresh();
+  const shape = live.column();
+  const width = columnWidthInk(shape.props.w);
+  const origin = notesTextOrigin(shape);
+  if (origin.x !== text.posX || origin.y !== text.posY)
+    return { mode: "glyph origin", expected: [text.posX, text.posY], actual: [origin.x, origin.y] };
+  const lines = paragraphs.length ? buildSvgLines(shape.props.richText, width) : [];
+  if (shape.x !== text.posX * RM_SCALE || shape.y !== text.posY * RM_SCALE ||
+      shape.props.h !== Math.max(24, layout.bottomInk * RM_SCALE)) return { mode: "column bounds" };
+  let row = 0;
+  for (const [i, p] of layout.paras.entries()) {
+    const source = paragraphs[i]!;
+    const str = content([source]);
+    // Both consumers call layoutText. Drop the first visual line to test
+    // whether the remaining lines depend on an invisible prefix.
+    const cut = p.lineStarts[1];
+    if (cut !== undefined) {
+      let skip = cut;
+      const spans = source.spans.flatMap(span => {
+        const text = span.text.slice(skip);
+        skip = Math.max(0, skip - span.text.length);
+        return text ? [{ ...span, text }] : [];
+      });
+      const tail = layoutText([{ ...source, spans }], text.width, measure).paras[0]!;
+      const expected = p.lineStarts.slice(1).map(start => start - cut);
+      if (!same(tail.lineStarts, expected))
+        return { mode: "prefix wrap", paragraph: i, cut, expected, actual: tail.lineStarts };
+      if (!same(tail.lineWidthsInk, p.lineWidthsInk.slice(1)))
+        return { mode: "prefix width", paragraph: i, cut, expected: p.lineWidthsInk.slice(1), actual: tail.lineWidthsInk };
+    }
+    const m = metricsFor(source.style, source.sizeCode, source.indentLevel);
+    const x = m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK;
+    for (const [j, from] of p.lineStarts.entries()) {
+      const line = lines[row++];
+      const y = p.firstBaselineInk + j * p.lineStrideInk;
+      const to = p.lineStarts[j + 1] ?? str.length;
+      if (!line || line.source.paragraph !== i || line.source.from !== from || line.source.to !== to)
+        return { mode: "wrap", row, width, expected: [i, from, to], actual: line?.source };
+      if (line.runs.map(r => r.text).join("") !== str.slice(from, to)) return { mode: "glyphs", row };
+      if (line.y !== y || line.top !== y - p.baselineOffsetInk || line.bottom !== line.top + p.lineStrideInk ||
+        line.emInk !== m.emInk || line.endX !== x + p.lineWidthsInk[j]!)
+        return { mode: "line box", row, width, expected: [x + p.lineWidthsInk[j]!, y], actual: [line.endX, line.y] };
+    }
+  }
+  if (row !== lines.length || (row && layout.bottomInk !== lines.at(-1)!.bottom)) return { mode: "height" };
+  const raster = notesRasterSetup();
+  if (raster && row) {
+    const caret = checkCarets(shape, width, lines.map(l => l.y));
+    if (caret) return caret;
+    const paint = prepareNotesTextPaint(shape, raster);
+    if (paint) {
+      const glyphs = [...paint.glyphs.filter(g => !g.marker), ...paint.browserGlyphs].filter(g => "ch" in g);
+      const expected = lines.flatMap(l => l.runs.flatMap(r => {
+        const chars = r.xs.length === 1 ? [r.text] : Array.from(r.text);
+        return r.xs.map((x, i) => [chars[i], x, l.y, l.emInk]);
+      }));
+      const positions = glyphs.map(g => [g.ch, g.x, g.y, g.em]);
+      // The worker separates native glyphs and browser fallbacks.
+      if (!same(expected.sort(), positions.sort())) return { mode: "native glyphs" };
+    }
+  }
+
+  const strokes = strokesFor(doc);
+  const s = strokes[0]?.line;
+  const [a] = doc.anchoredGroups();
+  const raw = doc.blocks.find(b => b.type === "sceneLineItem" && !b.deletedLength);
+  const line = raw?.type === "sceneLineItem" ? raw.line : undefined;
+  if (!s || !line || !a || strokes.length !== 1) return { mode: "missing stroke" };
+  if (!samePaint(s, edited.line)) return { mode: "editor placement", ...disagreement(s, edited.line) };
+  const cold = strokesFor(saved)[0]?.line;
+  if (!samePaint(cold, s))
+    return { mode: "placed history", ...disagreement(cold, s) };
+  const dx = a.originX ?? text.posX, dy = text.posY + paintedY(doc, lines);
+  for (const [i, p] of line.points.entries()) {
+    const q = s.points[i]!;
+    if (p.x + dx !== q.x || p.y + dy !== q.y)
+      return { mode: "attachment", expected: [p.x + dx, p.y + dy], actual: [q.x, q.y] };
+  }
+  const pencil = s.tool === 13 || s.tool === 14;
+  if (!same(s.grainOrigin, pencil && (dx || dy) ? { dx, dy } : undefined)) return { mode: "grain" };
+  const p = s.points[0]!;
+  const camera = { scale, rasterScale: scale, width: 61, height: 53,
+    x: 21 - Math.round(p.x * scale), y: 18 - Math.round(p.y * scale) };
+  return check({ strokes, camera });
+}
+
+// A copy intentionally has a different timestamp and move ID.
+function samePaint(a: NativeStroke["line"] | undefined, b: NativeStroke["line"]) {
+  return a && a.tool === b.tool && a.color === b.color && a.thicknessScale === b.thicknessScale &&
+    a.startingLength === b.startingLength && same(a.grainOrigin, b.grainOrigin) && same(a.points, b.points);
+}
+
+function disagreement(expected: NativeStroke["line"] | undefined, actual: NativeStroke["line"]) {
+  const i = actual.points.findIndex((point, j) => !same(point, expected?.points[j]));
+  if (i >= 0) return { point: i, expected: expected?.points[i], actual: actual.points[i] };
+  return { expected, actual };
+}
+
+export function inspectHistory({ history, scale, tool, range }: TextScene, check: Check) {
+  let step = -1;
+  try {
+    const doc = page(tool, range);
+    const live = view(doc, { authorUuid });
+    live.refresh();
+    let saved = page(tool, range);
+    const plain = range ? ["A", "B"] : [];
+    let styles = spanMarks(linearizeRootText(doc.rootTextBlock!.text));
+    if (range) {
+      const target = [{ bold: false, italic: false }, { bold: range.code === 1, italic: range.code === 3 }];
+      if (!same(styles, target)) return { mode: "imported range", step: -1 };
+    }
+    for (const edit of history) {
+      step++;
+      // Either history can lose the same formatting. Track the old characters
+      // independently, leaving the style inherited by new input unspecified.
+      let i = 0;
+      const keep = plain.map(ch => ch === "\n" ? undefined : styles[i++]);
+      if (edit.op === "type") {
+        const at = index(edit.at, plain.length + 1);
+        plain.splice(at, 0, ...edit.text);
+        keep.splice(at, 0, ...Array.from(edit.text, () => undefined));
+      }
+      if (edit.op === "erase") {
+        const at = index(edit.at, plain.length);
+        plain.splice(at, edit.count);
+        keep.splice(at, edit.count);
+      }
+      if (edit.op === "move") {
+        const { x, y, accept } = edit.via ? live.replace(edit.via, edit.x, edit.y) : live.move(edit.x, edit.y);
+        const preview = !edit.via && live.paint().line;
+        accept();
+        // A later projection can silently repair an out-of-date binding.
+        if (!live.boundToSavedLine()) return { mode: edit.via ?? "saved drag", step, reason: "wrong native line" };
+        const accepted = live.paint().line, committed = strokesFor(doc)[0]?.line;
+        if (!samePaint(committed, accepted)) return { mode: edit.via ?? "saved drag", step, ...disagreement(committed, accepted) };
+        if (preview && !samePaint(accepted, preview)) return { mode: "drag preview", step, ...disagreement(accepted, preview) };
+        apply(saved, { op: "move", x, y }, true);
+      } else {
+        const marks = apply(doc, edit, false);
+        apply(saved, edit, true);
+        if (marks && !same(marks, spanMarks(linearizeRootText(doc.rootTextBlock!.text)))) return { mode: "marks", step };
+      }
+      saved = RmDocument.parse(saved.serialize());
+      const ps = linearizeRootText(doc.rootTextBlock!.text);
+      if (content(ps) !== plain.join("")) return { mode: "edit", step, expected: plain.join(""), actual: content(ps) };
+      if (edit.op === "style" && ps.length) {
+        const p = ps[index(edit.at, ps.length)]!;
+        const actual = [p.style, p.sizeCode ?? 0, p.indentLevel ?? null];
+        const expected = [edit.style, edit.size, edit.indent];
+        if (!same(actual, expected)) return { mode: "paragraph style", step, expected, actual };
+      }
+      styles = spanMarks(ps);
+      if (edit.op !== "format") {
+        let k = 0;
+        for (const [j, ch] of plain.entries()) {
+          if (ch === "\n") continue;
+          const actual = styles[k++];
+          if (keep[j] && !same(keep[j], actual)) return { mode: "surviving style", step, at: j, expected: keep[j], actual };
+        }
+      }
+      const failure = frame(doc, saved, scale, check, live);
+      if (failure) return { ...failure, step };
+    }
+  } catch (error) {
+    // Keep thrown failures replayable without reducing one error into another.
+    return { mode: "exception " + String(error), step };
+  }
+}
