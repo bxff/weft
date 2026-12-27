@@ -192,7 +192,8 @@ const guestOverrides: TLUiOverrides = {
 // video/embeds won't sync. Gate the picker/paste/drop at the editor level.
 const ACCEPTED_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg']
 const NO_VIDEO: string[] = []
-import { canPaste, PAPER_PRO_SCREEN_WIDTH, StudioController, type DeviceTextConflict, type NotebookPage, type PageGeometry } from './controller'
+import { canCut, PAPER_PRO_SCREEN_WIDTH, StudioController, type DeviceTextConflict, type NotebookPage, type PageGeometry } from './controller'
+import { nativePaste } from './canvas-paste'
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { pageWidthCamera, restorePageCamera } from './page-camera'
@@ -208,7 +209,33 @@ const editorOptions: Partial<TldrawOptions> = {
     actionShortcutsLocation: 'toolbar',
     maxPages: 1,
     onBeforeCopyToClipboard: ({ operation, content }) =>
-        operation === 'cut' && !canPaste(content) ? false : content,
+        operation === 'cut' && !canCut(content) ? false : content,
+    onClipboardPasteRaw: info => {
+        if (info.source !== 'native-event' || !info.clipboardData) return
+        const input = nativePaste(info.clipboardData)
+        if (!input) return
+        void controllers.get(info.editor)?.paste({ ...input, ...info.point && { point: info.point } })
+        return false
+    },
+    onBeforePasteFromClipboard: ({ editor, content }) => {
+        // The SDK prioritizes file flavors. A bitmap can also be a preview
+        // of the editable selection it already decoded from the same paste.
+        const drawing = content.sources?.find(source => source.type === 'tldraw')
+        if (drawing && content.type === 'files') return { type: 'tldraw', content: drawing.data, point: content.point }
+        // The SDK only supplies a reason string for a broken data-tldraw
+        // envelope. Leave generic HTML and file read errors alone.
+        if (content.sources?.some(source => source.type === 'error' &&
+            /^(found tldraw |failed to decompress version \d+ clipboard data)/.test(source.reason))) {
+            controllers.get(editor)?.unsupportedPaste()
+            return false
+        }
+        if (content.type === 'tldraw' || content.type === 'file-replace') return
+        const excalidraw = content.sources?.find(source => source.type === 'excalidraw')
+        void controllers.get(editor)?.paste(excalidraw
+            ? { type: 'excalidraw', content: excalidraw.data, ...content.point && { point: content.point } }
+            : content)
+        return false
+    },
 }
 
 function sameRect(a: PageGeometry, b: PageGeometry): boolean {
@@ -361,6 +388,11 @@ function WeftKeyboardShortcutsDialog(props: TLUiKeyboardShortcutsDialogProps) {
 function weftMainMenu(controller: StudioController, pageId: string, target?: HTMLElement, templates?: boolean) {
     return function WeftMainMenu() {
         const editor = useEditor()
+        const { addToast } = useToasts()
+        useLayoutEffect(() => {
+            controller.pasteNotice = title => addToast({ title })
+            return () => { controller.pasteNotice = undefined }
+        }, [addToast])
         const [, setLayersOpen] = useNotebookPanel('layers')
         const [, setTemplatesOpen] = useNotebookPanel('template')
         if (!target) return null

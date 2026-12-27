@@ -53,6 +53,9 @@ export class NativeImageUtil extends ImageShapeUtil {
     }
 
     override onBeforeDuplicate(source: TLImageShape, copy: TLImageShape) {
-        return { ...copy, meta: { ...copy.meta, weftCopyOf: source.meta.weftCopyOf ?? source.id } }
+        // A paste starts a new local identity. Duplicates made before its
+        // first save must follow that identity, never the foreign shape ID.
+        const origin = source.meta.weftCopyOf === true ? copy.id : source.meta.weftCopyOf ?? source.id
+        return { ...copy, meta: { ...copy.meta, weftCopyOf: origin } }
     }
 }

@@ -95,7 +95,7 @@ export class OfflineSession {
     }
 
     private validate(op: LocalOp) {
-        if (op.type === 'insert-image') throw Error('An image requires its file')
+        if (op.type === 'insert-image' && !op.file?.byteLength) throw Error('An image requires its file')
         if (op.type === 'edit-root-text') {
             requireTextLayout(this.base.doc)
             if (op.create && !this.base.doc.rootTextBlock) assertNoOpaqueRootText(this.base.doc)

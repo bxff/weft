@@ -121,9 +121,11 @@ export type LocalOp =
       }
     | { type: 'create-layer'; label: string }
     | { type: 'set-layer-visible'; layer: LayerRef; visible: boolean }
-    | {
+    | (CanvasPlacement & {
           /** The notebook commits the image and its placement together. */
           type: 'insert-image'
+          /** Only for a mixed canvas edit. Bytes stay local until the journal saves the file. */
+          file?: Uint8Array
           /** Canonical uuid string naming the asset. */
           assetUuid: string
           /** e.g. `${assetUuid}.png` — must exist in the page asset dir. */
@@ -132,7 +134,7 @@ export type LocalOp =
           vertices: number[]
           /** Target layer; omitted = the document's default (first) layer. */
           layer?: LayerRef
-      }
+      })
     | (CanvasPlacement & {
           /** Move/resize an embedded image: tombstone + re-append with new
            *  placement — the device-native move pattern (xochitl does the
@@ -158,7 +160,7 @@ export type LocalOp =
 
 export type ImageMoveOp = Extract<LocalOp, { type: 'move-image' }>
 export type NativePlacement = Extract<LocalOp, { type: 'restore-ink' | 'copy-ink' }>
-export type NativeReplacement = ImageMoveOp | NativePlacement | Extract<LocalOp, { type: 'paste-ink' | 'set-ink-index' }>
+export type NativeReplacement = ImageMoveOp | NativePlacement | Extract<LocalOp, { type: 'paste-ink' | 'set-ink-index' | 'insert-image' }>
 
 export interface ApplyOptions {
     authorUuid: string
@@ -728,7 +730,7 @@ function applyLocalOps(
                     })
                 }
                 const placement = registered ? first : crdtId(first.part1, first.part2 + 1)
-                items.added(doc.appendImage(
+                const block = doc.appendImage(
                     {
                         kind: 'image',
                         uuid: lww(placement, uuidToBytesLE(op.assetUuid)),
@@ -738,7 +740,9 @@ function applyLocalOps(
                         filename: op.filename,
                     },
                     { authorUuid: opts.authorUuid, ...(parentId && { parentId }) },
-                ))
+                )
+                if (op.editorId) bind(op, block)
+                else items.added(block)
                 break
             }
             case 'paste-ink': {

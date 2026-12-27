@@ -289,6 +289,51 @@ for (const kind of ['updateText', 'saveText', 'column', 'photo']) test(kind + ' 
     expect(auditOverlay(doc, overlay)).toEqual([])
 })
 
+test('a canvas paste saves images, shared placements and their bindings in one revision', async () => {
+    const profile = newNotebookKey(relay), book = await notebook(profile), page = crypto.randomUUID()
+    const root = await book.stage(profile.library, 'new', blankNotebook(crypto.randomUUID(), 'Diagram', '', page))
+    await book.publish(root)
+    const journal = await book.editorPage(page)
+    const file = await Bun.file('fixtures/test-photo.png').bytes()
+    const image = (editorId: string, x: number, assetUuid = crypto.randomUUID()) => ({
+        type: 'insert-image' as const, editorId, assetUuid, filename: assetUuid + '.png', file,
+        vertices: [x, 0, 0, 0, x + 58, 0, 1, 0, x + 58, 96, 1, 1, x, 96, 0, 1],
+    })
+    const first = image('shape:first', 10), second = image('shape:second', 110, first.assetUuid)
+    const third = image('shape:third', 210)
+    const group = {
+        type: 'upsert-shape' as const, parts: [],
+        shape: { ...canvasLabel('shape:group').shape, kind: 'group' as const, props: {} },
+        inkChildren: [{ shapeId: first.editorId, index: 'a1' }, { shapeId: second.editorId, index: 'a2' }],
+    }
+    const arrow = { ...canvasLabel('shape:arrow', 'arrow'), inkTargets: [{ shapeId: second.editorId }] }
+    const { file: _, ...missing } = third
+    for (const invalid of [missing, { ...third, file: file.slice(0, 20) },
+        { ...second, file: new Uint8Array([1]) }, { ...third, filename: first.filename }]) {
+        await expect(journal.commit(root, [first, arrow, invalid])).rejects.toThrow('Invalid image placement')
+        expect(book.editorTip()).toBe(root)
+        expect(await book.pending()).toEqual([])
+    }
+    // Only the editor journal accepts embedded files.
+    await expect(book.saveOps(root, page, [first])).rejects.toThrow('Invalid image placement')
+    const saved = await journal.commit(root, [first, second, third, group, arrow])
+    expect(await book.pending()).toEqual([saved.revision])
+    const ids = [first, second, third].map(op => saved.nativeIds!.get(op)!)
+    expect(new Set(ids.map(itemRefKey)).size).toBe(3)
+    await expect(journal.commit(saved.revision, [first])).rejects.toThrow('Invalid image placement')
+    await book.publish(saved.revision)
+    const peer = await notebook(profile, new MemoryStorage(), 'online')
+    const tip = peer.editorTip(), { doc, overlay } = await peer.page(tip, page)
+    for (const { filename } of [first, third]) expect(await peer.read(tip, page + '/' + filename)).toEqual(file)
+    const photos = [...doc.tree().walk()].flatMap(([, item]) => item.kind === 'image' ? [item] : [])
+    expect(photos.map(p => p.filename)).toEqual([first.filename, second.filename, third.filename])
+    expect(photos.map(p => p.vertices)).toEqual([first.vertices, second.vertices, third.vertices])
+    expect(overlay.shapes.find(s => s.kind === 'group')?.inkChildren).toEqual(
+        group.inkChildren.map((child, i) => ({ ...child, item: ids[i]! })))
+    expect(overlay.shapes.find(s => s.kind === 'arrow')?.inkTargets).toEqual([{ shapeId: second.editorId, item: ids[1]! }])
+    expect(auditOverlay(doc, overlay)).toEqual([])
+})
+
 // This fixture has no paragraph styles or width edits. Adding an ink
 // writer can reorder the native author table. Compare the complete compact
 // text block after mapping the item IDs back to the slots it started with.

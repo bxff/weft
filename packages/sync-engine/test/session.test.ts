@@ -42,6 +42,7 @@ function open() {
             if (fail) throw Error('Storage full')
             if (parent !== this.revision) throw Error('Stale revision')
             if (photo) photos.push(photo)
+            for (const op of ops) if (op.type === 'insert-image' && op.file) photos.push(op.file)
             this.revision = String(Number(parent) + 1)
             this.doc = RmDocument.parse(doc.serialize())
             this.overlay = overlay
@@ -259,6 +260,31 @@ test('photo bytes and placement commit together, then a moved photo keeps its re
     await session.apply([{ type: 'remove-ink', items: [bound] }])
     expect(live()).toHaveLength(0)
     expect(session.pendingCount).toBe(0)
+})
+
+test('retrying a failed mixed paste keeps the file, ink and a subsequent image move together', async () => {
+    const { session, journal, photos, fail } = open()
+    const placement = {
+        type: 'insert-image' as const, editorId: 'shape:photo', assetUuid: authorUuid, filename: authorUuid + '.png',
+        vertices: [0, 0, 0, 0, 50, 0, 1, 0, 50, 50, 1, 1, 0, 50, 0, 1], file: Uint8Array.of(1, 2, 3),
+    }
+    fail(true)
+    await expect(session.apply([placement, stroke(1)])).rejects.toThrow('Storage full')
+    expect(session.pendingCount).toBe(2)
+    expect(journal.revision).toBe('0')
+    expect(photos).toEqual([])
+    const item = session.nativeTarget(placement)!
+    const move = { type: 'move-image' as const, item, vertices: placement.vertices.map((v, i) => i % 4 ? v : v + 20) }
+    fail(false)
+    await session.apply([move])
+    expect(session.pendingCount).toBe(0)
+    expect(journal.revision).toBe('1')
+    expect(photos).toEqual([placement.file])
+    expect(journal.overlay.shapes.map(shape => shape.shapeId)).toEqual(['shape:line'])
+    const live = [...journal.doc.tree().walk()].flatMap(([id, image]) => image.kind === 'image'
+        ? [{ vertices: image.vertices, item: new RefResolver(journal.doc).toRef(id) }] : [])
+    expect(live).toEqual([{ vertices: move.vertices, item: session.nativeTarget(move) }])
+    expect(live[0]!.item).not.toEqual(item)
 })
 
 test('a failed tablet stroke move can be moved again or erased before retry', async () => {
