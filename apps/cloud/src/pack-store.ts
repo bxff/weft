@@ -266,16 +266,24 @@ export type PackContext = {
 
 // The caller acquires the owner's account lock and revalidates its credential
 // inside ctx.transaction. Grant reservations own separate generations.
-export async function authority(tx: SQL, ctx: PackContext, stream: string, generation: number, write = false) {
+export async function authority(tx: SQL, ctx: PackContext, stream: string, generation: number,
+  access: "read" | "inventory" | "write" = "read") {
+  const write = access === "write";
   if (ctx.via === "share" && ctx.allowedStream !== stream) fail(403, "Access denied");
   if (write && ctx.via !== "share") {
     await tx`INSERT INTO pack_streams(user_id,stream) VALUES(${ctx.user},${stream}) ON CONFLICT DO NOTHING`;
   }
-  const [row] = await tx`SELECT shared,shared_closed,shared_snapshot,share_generation,revision FROM pack_streams
+  // Advertise the optional check only where an upload could be redundant.
+  // An empty stream needs no extra round trip before its first attachment.
+  const objects = access === "inventory" && ctx.via !== "share" ? tx`EXISTS(
+    SELECT 1 FROM pack_objects WHERE user_id=${ctx.user} AND stream=${stream})` : tx`false`;
+  const [row] = await tx`SELECT shared,shared_closed,shared_snapshot,share_generation,revision,
+    ${objects} AS objects FROM pack_streams
     WHERE user_id=${ctx.user} AND stream=${stream}`;
   if (ctx.via === "share" && (!row?.shared || row.shared_closed || Number(row.share_generation) !== generation) ||
       write && (row?.shared_closed || row?.shared_snapshot && Number(row.revision) > 0)) fail(403, "Access denied");
-  return { generation: row?.shared ? Number(row.share_generation) : generation, revision: Number(row?.revision ?? 0) };
+  return { generation: row?.shared ? Number(row.share_generation) : generation,
+    revision: Number(row?.revision ?? 0), shared: !!row?.shared, objects: !!row?.objects && !row.shared };
 }
 
 async function publish(tx: SQL, user: string, stream: string, charge: Charge, growth: number,
@@ -516,7 +524,7 @@ export async function commitStreams(tx: SQL, ctx: PackContext, admit: Charge, ge
     return;
   }
   for (const { stream, entry } of writes) {
-    const state = await authority(tx, ctx, stream, generation, true);
+    const state = await authority(tx, ctx, stream, generation, "write");
     const result = await commit(tx, ctx, admit, stream, state, [entry], false);
     if (!result.inserted) fail(409, "Save identifier already used");
   }
@@ -553,6 +561,22 @@ export async function stage(tx: SQL, user: string, stream: string, generation: n
   await admit(charge, stream, true);
   await tx`INSERT INTO pack_objects(user_id,stream,id,generation,bytes,expires_at)
     VALUES(${user},${stream},${id},${generation},${Buffer.from(data)},statement_timestamp()+interval '24 hours')`;
+}
+
+// A hint for a bounded set of exact ciphertext IDs. Do not create a
+// stream, renew an expiry, charge space or pin anything here. The append
+// transaction still checks every reference and promotes any staging rows.
+export async function present(tx: SQL, user: string, stream: string, generation: number, ids: string[]) {
+  const matches = await tx`SELECT o.id,sha256(o.bytes)=decode(o.id,'hex') AS ok
+    FROM jsonb_array_elements_text(${ids}::jsonb) WITH ORDINALITY r(id,ord)
+    JOIN pack_objects o ON o.user_id=${user} AND o.stream=${stream} AND o.id=r.id
+    WHERE o.generation=${generation}
+      AND (o.expires_at IS NULL OR o.expires_at>statement_timestamp()+interval '1 hour')
+    ORDER BY r.ord`;
+  return matches.map((row: { id: string; ok: boolean }) => {
+    intact(row.ok);
+    return row.id;
+  });
 }
 
 export async function getObject(tx: SQL, user: string, stream: string, id: string): Promise<Buffer> {

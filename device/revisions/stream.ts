@@ -280,6 +280,7 @@ export class Stream {
     get repairCount() { return this.repairs }
     private requestedCheck: string | undefined
     policy = false
+    private checkObjects = false
 
     constructor(private readonly key: StreamKey, readonly connection: Connection, private readonly source?: Stream) {
         this.scope = key.library
@@ -374,6 +375,7 @@ export class Stream {
             throw Object.assign(Error('Refresh library access before syncing'), { status: 409 })
         this.generation_ = view.generation
         this.policy = response.headers.get('x-weft-window') === '1'
+        this.checkObjects = !this.connection.guest && response.headers.get('x-weft-object-check') === '1'
         return view
     }
 
@@ -857,17 +859,62 @@ export class Stream {
         } finally { original.close() }
     }
 
+    // The hint is scoped to this request. A stage can expire or another
+    // device can rotate keys before append, which still owns the decision.
+    private async present(ids: string[], signal?: AbortSignal) {
+        const generation = this.generation
+        let response: Response
+        try {
+            response = await this.request(this.path + 'present', post({ generation, ids }, signal))
+        } catch (error) {
+            const status = (error as { status?: number }).status
+            if (status !== 404 && status !== 405) throw error
+            // A rolling deployment can still route to an older server.
+            this.checkObjects = false
+            return new Set<string>()
+        }
+        if (!response.body) throw Error('Invalid encrypted object response')
+        let received = 0
+        const bounded = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+            transform(chunk, controller) {
+                received += chunk.byteLength
+                if (received > 1024) throw Error('Invalid encrypted object response')
+                controller.enqueue(chunk)
+            },
+        }))
+        const reply = await json<{ generation: number; present: string[] }>(new Response(bounded))
+        if (reply?.generation !== generation || Object.keys(reply).length !== 2 ||
+            !Array.isArray(reply.present) || reply.present.length > ids.length ||
+            new Set(reply.present).size !== reply.present.length || reply.present.some(id => !ids.includes(id)))
+            throw Error('Invalid encrypted object response')
+        return new Set(reply.present)
+    }
+
     // Staging a referenced file cannot publish an edit by itself.
     async stage(sealed: Pick<Sealed, 'objects'>, signal?: AbortSignal) {
         const entries = Array.from(sealed.objects ?? [])
-        await parallel(entries, async ([id, value]) => {
-            const response = await this.request(this.path + 'objects/' + id, {
-                method: 'PUT', body: new Uint8Array(value), signal: signal ?? null,
-                headers: { 'content-type': 'application/octet-stream' },
+        for (let at = 0; at < entries.length;) {
+            const group = this.checkObjects ? entries.slice(at, at + 8) : entries.slice(at)
+            at += group.length
+            // Keep a single small edit on the existing one-request path.
+            const held = this.checkObjects && (entries.length > 1 || group[0]![1].byteLength >= 128 << 10)
+                ? await this.present(group.map(([id]) => id), signal) : undefined
+            await parallel(group, async ([id, value]) => {
+                signal?.throwIfAborted()
+                const body = new Uint8Array(value)
+                if (held?.has(id)) {
+                    // A server hit must not mask corrupt local ciphertext.
+                    if (await attachmentId(body.buffer) !== id) throw Error('Incorrect local attachment')
+                    return
+                }
+                const response = await this.request(this.path + 'objects/' + id, {
+                    method: 'PUT', body, signal: signal ?? null,
+                    headers: { 'content-type': 'application/octet-stream' },
+                })
+                await response.body?.cancel()
+                this.connection.replayProgress?.transferred?.()
             })
-            await response.body?.cancel()
-            this.connection.replayProgress?.transferred?.()
-        })
+        }
     }
 
     async send(rows: Save[], signal?: AbortSignal) {
