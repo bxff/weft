@@ -18,6 +18,7 @@
     "@tiptap/extension-italic": "^3.12.1",
     "@tiptap/pm": "3.26.1",
     "@tiptap/starter-kit": "^3.12.1",
+    "@tldraw/mermaid": "5.7.0",
     "@weft/rm-format": "workspace:*",
     "@weft/rm-ink": "workspace:*",
     "@weft/sync-engine": "workspace:*",

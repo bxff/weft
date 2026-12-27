@@ -1,4 +1,8 @@
-import { AssetRecordType, isPageId, type Editor, type TLAssetId, type TLContent, type TLImageAsset } from 'tldraw'
+import { RM_SCALE } from '@weft/rm-ink'
+import {
+    AssetRecordType, createShapeId, FileHelpers, getIndices, isPageId,
+    type Editor, type TLAssetId, type TLContent, type TLImageAsset, type TLImageShape,
+} from 'tldraw'
 
 /** The SDK pastes inside editor.run, where a bad record can crash the
  * editor. Migrate with the editor's own schema, then check the records and
@@ -59,9 +63,8 @@ export type ClipboardImage = {
 
 const maxBytes = 20 * 1024 * 1024
 
-async function readImage({ props }: TLImageAsset): Promise<ClipboardImage> {
-    const { src, mimeType } = props
-    if (!src || (mimeType !== 'image/jpeg' && mimeType !== 'image/png') || props.isAnimated) {
+async function readImage({ src, mimeType, isAnimated }: Pick<TLImageAsset['props'], 'src' | 'mimeType' | 'isAnimated'>): Promise<ClipboardImage> {
+    if (!src || (mimeType !== 'image/jpeg' && mimeType !== 'image/png') || isAnimated) {
         throw Error('Unsupported image')
     }
     const prefix = `data:${mimeType};base64,`
@@ -97,7 +100,7 @@ export async function prepareClipboardImages(content: TLContent, missingPhoto: s
     const images = new Map<TLAssetId, ClipboardImage>()
     for (const asset of content.assets) {
         if (asset.typeName !== 'asset' || asset.type !== 'image' || !ids.delete(asset.id)) throw Error('Unsupported asset')
-        images.set(asset.id, await readImage(asset))
+        images.set(asset.id, await readImage(asset.props))
     }
     const shapes = content.shapes.map(shape => {
         if (shape.type !== 'image') return shape
@@ -107,12 +110,49 @@ export async function prepareClipboardImages(content: TLContent, missingPhoto: s
             (shape.meta.rmBrush && image.asset.props.src === missingPhoto)) {
             throw Error('Unsupported image placement')
         }
-        return {
-            ...shape, props: { ...shape.props, assetId: image.asset.id },
-            meta: { rmBrush: 'rm-image', weftNativeImageUuid: image.assetUuid, weftCopyOf: true },
-        }
+        return imagePlacement(shape, image)
     })
     // The default asset uploader would strip the data URL. These assets
     // already have local bytes and will be saved with the canvas edits.
     return { content: { ...content, shapes, assets: [] }, images: [...images.values()] }
+}
+
+function imagePlacement(shape: TLImageShape, image: ClipboardImage): TLImageShape {
+    return {
+        ...shape, props: { ...shape.props, assetId: image.asset.id },
+        meta: { rmBrush: 'rm-image', weftNativeImageUuid: image.assetUuid, weftCopyOf: true },
+    }
+}
+
+/** Use the same natural size as the photo picker. Wrap a batch onto
+ * additional rows so every photo is visible and can be selected. */
+export async function prepareClipboardFiles(editor: Editor, files: Blob[], paperWidth: number) {
+    if (!files.length || files.length > editor.options.maxFilesAtOnce ||
+        files.some(f => f.size > maxBytes || !['image/png', 'image/jpeg'].includes(f.type))) {
+        throw Error('Unsupported clipboard files')
+    }
+    const images: ClipboardImage[] = []
+    const shapes: TLImageShape[] = []
+    const index = getIndices(files.length)
+    const parentId = editor.getCurrentPageId()
+    let x = 0, y = 0, row = 0
+    for (const file of files) {
+        const src = await FileHelpers.blobToDataUrl(file)
+        const image = await readImage({ src, mimeType: file.type, isAnimated: false })
+        const { w, h } = image.asset.props
+        const scale = Math.min(1, 900 / Math.max(w, h)) * RM_SCALE
+        if (x && x + w * scale > paperWidth) { y += row + 16; x = 0; row = 0 }
+        const props = editor.getShapeUtil<TLImageShape>('image').getDefaultProps()
+        shapes.push(imagePlacement({
+            typeName: 'shape', type: 'image', parentId, id: createShapeId(), index: index[shapes.length]!,
+            x, y, rotation: 0, isLocked: false, opacity: 1, meta: {}, props: { ...props, w: w * scale, h: h * scale },
+        }, image))
+        images.push(image)
+        row = Math.max(row, h * scale)
+        x += w * scale + 16
+    }
+    const content: TLContent = {
+        shapes, rootShapeIds: shapes.map(shape => shape.id), assets: [], bindings: [], schema: editor.store.schema.serialize(),
+    }
+    return { content, images }
 }

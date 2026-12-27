@@ -90,7 +90,8 @@ import {
 } from './device-text-richtext'
 import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
 import { ImageLoads, imageDataUrl } from './image-load'
-import { clipboardDrawing, prepareClipboardImages, type ClipboardImage } from './clipboard'
+import { clipboardDrawing, prepareClipboardFiles, prepareClipboardImages, type ClipboardImage } from './clipboard'
+import { prepareCanvasPaste, type CanvasPaste } from './canvas-paste'
 import {
     nativeTextFontSpecs,
     canvasMeasure,
@@ -376,7 +377,10 @@ export class StudioController {
             }
             return !this.disposed && notebook.current()
         }
-        editor.registerExternalContentHandler('tldraw', input => this.trackCommand(this.pasteDrawing(input)))
+        editor.registerExternalContentHandler('tldraw', input => this.paste(input))
+        // The SDK sends iframe snippets straight to this handler, bypassing
+        // the clipboard transformation hook. Only keep the visible URL.
+        editor.registerExternalContentHandler('embed', input => this.paste(input))
         // Pasted HTML can carry link marks or remote resources.
         if (notebook.sharedEditor) editor.registerExternalContentHandler('text', ({ text, point }) =>
             defaultHandleExternalTextContent(editor, { text, ...point && { point } }))
@@ -2842,49 +2846,81 @@ export class StudioController {
         notebook.status({ error: 'Couldn’t paste this tldraw selection. Copy supported shapes and uncropped, embedded PNG or JPEG images up to 20 MiB.' })
     }
 
-    private async pasteDrawing(input: TLTldrawExternalContent): Promise<void> {
+    pasteNotice: ((title: string) => void) | undefined
+
+    paste(input: CanvasPaste | TLTldrawExternalContent) {
+        return this.trackCommand(this.pasteContent(input))
+    }
+
+    private async pasteContent(input: CanvasPaste | TLTldrawExternalContent): Promise<void> {
         const { notebook } = this.opts
         const editor = this.editor
         const current = () => !this.disposed && notebook.current() && !editor.getIsReadonly()
-        if (!current()) return
+        if (!current() || notebook.preview) return
         const layer = this.activeLayer
+        const ready = () => {
+            if (!current()) return false
+            if (this.activeLayer === layer && (!layer || hasLayer(this.session.document, layer))) return true
+            notebook.status({ error: 'The destination layer changed. Select a layer and paste again.' })
+            return false
+        }
+        const point = input.point ?? (input.type === 'tldraw' ? undefined : editor.getViewportPageBounds().center)
         let images: ClipboardImage[] = []
         try {
-            let content = clipboardDrawing(editor.store, input.content)
-            if (!content.shapes.every(shape => shape.type === 'image' || canPasteShape(shape))) {
-                throw Error('Unsupported shape')
-            }
-            if (notebook.sharedEditor) {
-                const { safeGuestContent } = await import('../branches/shape-guard')
-                if (!content.shapes.every(shape => safeGuestContent(shape.props))) return
-            }
-            if (content.assets.length || content.shapes.some(s => s.type === 'image')) {
-                if (content.assets.length > editor.options.maxFilesAtOnce) throw Error('Too many images')
-                const prepared = await prepareClipboardImages(content, EMPTY_PHOTO_SRC)
-                if (!current()) return
-                if (this.activeLayer !== layer || layer && !hasLayer(this.session.document, layer)) {
-                    notebook.status({ error: 'The destination layer changed. Select a layer and paste again.' })
-                    return
+            const prepared = input.type === 'tldraw' ? { type: 'diagram' as const, content: input.content }
+                : await prepareCanvasPaste(editor, input, !!notebook.sharedEditor)
+            if (!ready()) return
+            const selected = new Set(editor.getSelectedShapeIds())
+            if (prepared.type === 'text') {
+                editor.markHistoryStoppingPoint('paste')
+                await defaultHandleExternalTextContent(editor, { ...prepared, ...point && { point } })
+            } else {
+                let content: TLContent
+                if (prepared.type === 'photos') {
+                    const batch = await prepareClipboardFiles(editor, prepared.files, this.getPageGeometry().w)
+                    content = batch.content
+                    images = batch.images
+                } else {
+                    content = clipboardDrawing(editor.store, prepared.content)
+                    if (!content.shapes.every(shape => shape.type === 'image' || canPasteShape(shape))) {
+                        throw Error('Unsupported shape')
+                    }
+                    if (notebook.sharedEditor) {
+                        const { safeGuestContent } = await import('../branches/shape-guard')
+                        if (!content.shapes.every(shape => safeGuestContent(shape.props))) throw Error('Unsafe content')
+                    }
+                    if (content.assets.length || content.shapes.some(s => s.type === 'image')) {
+                        if (content.assets.length > editor.options.maxFilesAtOnce) throw Error('Too many images')
+                        const batch = await prepareClipboardImages(content, EMPTY_PHOTO_SRC)
+                        content = batch.content
+                        images = batch.images
+                    }
                 }
+                if (!ready()) return
                 if (editor.getCurrentPageShapeIds().size + content.shapes.length > editor.options.maxShapesPerPage) {
                     notebook.status({ error: 'This page has too many shapes. Try pasting on a new page.' })
                     return
                 }
-                images = prepared.images
-                editor.createAssets(images.map(image => image.asset))
-                for (const image of images) {
-                    this.clipboardImages.set(editor.getAsset(image.asset.id)!, { ...image, layer })
+                if (images.length) {
+                    editor.createAssets(images.map(image => image.asset))
+                    for (const image of images) {
+                        this.clipboardImages.set(editor.getAsset(image.asset.id)!, { ...image, layer })
+                    }
                 }
-                content = prepared.content
+                await defaultHandleExternalTldrawContent(editor, { content, ...point && { point } })
             }
             if (!current()) return
-            const selected = new Set(editor.getSelectedShapeIds())
-            await defaultHandleExternalTldrawContent(editor, { ...input, content })
-            if (current() && !input.point) this.keepPasteOnPaper(selected)
+            if (!input.point) this.keepPasteOnPaper(selected)
+            if ('notice' in prepared && prepared.notice) this.pasteNotice?.(prepared.notice)
         } catch {
             if (!current()) return
             if (images.length) editor.deleteAssets(images.map(image => image.asset.id))
-            this.unsupportedPaste()
+            if (input.type === 'tldraw') this.unsupportedPaste()
+            else notebook.status({ error: input.type === 'files'
+                ? 'Couldn’t paste these files. Use PNG or JPEG up to 20 MiB, a static SVG, or a small text file.'
+                : input.type === 'excalidraw'
+                ? 'Couldn’t paste this Excalidraw selection. Try copying simpler shapes or copy as PNG.'
+                : 'Couldn’t paste this content. Try pasting as plain text.' })
         }
     }
 

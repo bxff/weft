@@ -503,6 +503,62 @@ test('draw, undo, redo and download the current native page', async ({ page }) =
     await expect(stroke).toHaveCount(3)
 })
 
+test('one sparse eraser move crosses projected native strokes but skips the hidden layer', async ({ page }, info) => {
+    await createLibrary(page)
+    const authorUuid = crypto.randomUUID()
+    const doc = RmDocument.empty(authorUuid)
+    doc.createLayer('Hidden', { authorUuid })
+    for (const [i, layer] of doc.layers().entries()) {
+        for (const y of i ? [610] : [520, 700]) {
+            doc.appendLine({
+                kind: 'line', tool: Pen.FINELINER_2, color: i ? PenColor.RED : PenColor.BLUE,
+                thicknessScale: 1, startingLength: 0, timestamp: { part1: 0, part2: 0 }, moveId: null,
+                points: [-120, 0, 120].map(x => ({ x, y, speed: 1, direction: 2, width: 24, pressure: 128 })),
+            }, { authorUuid, parentId: layer.nodeId })
+        }
+    }
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Swipe.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
+    })
+    await openNotebook(page, 'Swipe')
+    const marks = page.locator('.tl-shape[data-shape-type=draw]')
+    await expect(marks).toHaveCount(3)
+    await page.getByTestId('layers-toggle').click()
+    await publish(page, () => page.getByTestId('layer-eye-Hidden').click())
+    await page.keyboard.press('Escape')
+    await expect(marks).toHaveCount(2)
+    const [top, bottom] = await marks.evaluateAll(nodes => nodes.map(node => {
+        const box = node.getBoundingClientRect()
+        return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+    }).sort((a, b) => a.y - b.y))
+    expect(bottom!.y - top!.y).toBeGreaterThan(30)
+    const check = async (name: string, expected: number[]) => {
+        const bytes = await downloadPage(page)
+        await info.attach(name + '.rm', { body: bytes, contentType: 'application/octet-stream' })
+        const colors = [...RmDocument.parse(bytes).tree().walk()].flatMap(([, item]) =>
+            item.kind === 'line' ? [item.color] : [])
+        expect(colors.sort()).toEqual([...expected].sort())
+    }
+    const all = [PenColor.BLUE, PenColor.BLUE, PenColor.RED]
+    await check('before', all)
+    await page.keyboard.press('e')
+    await page.mouse.move(top!.x, top!.y - 68)
+    await page.mouse.down()
+    await page.mouse.move(top!.x, top!.y - 44)
+    // One input sample, with neither endpoint near a stroke.
+    await publish(page, async () => {
+        await page.mouse.move(top!.x, bottom!.y + 44, { steps: 1 })
+        await page.mouse.up()
+    })
+    await expect(marks).toHaveCount(0)
+    await check('erased', [PenColor.RED])
+    await publish(page, () => page.keyboard.press('ControlOrMeta+z'))
+    await expect(marks).toHaveCount(2)
+    await page.reload()
+    await expect(marks).toHaveCount(2)
+    await check('restored', all)
+})
+
 test('hidden layer survives erasing, Select All and Delete across reopen', async ({ page }) => {
     await createLibrary(page)
     const authorUuid = crypto.randomUUID()
