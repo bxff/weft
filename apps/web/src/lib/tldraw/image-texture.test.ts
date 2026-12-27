@@ -120,6 +120,7 @@ test('native display marks reject local unlock, erase and crop while remote reco
         return () => { delete handlers[key] }
     }
     const controller = Object.assign(Object.create(StudioController.prototype), { editor: { sideEffects: {
+        registerBeforeCreateHandler: register('create'),
         registerBeforeChangeHandler: register('change'), registerBeforeDeleteHandler: register('remove'),
     } } })
     const release = controller.guardNativeMarks()
@@ -131,6 +132,20 @@ test('native display marks reject local unlock, erase and crop while remote reco
     expect(handlers.remove!(locked, 'remote')).toBeUndefined()
     const image = { type: 'image', meta: { rmBrush: 'rm-image' }, props: { crop: null } }
     expect(handlers.change!(image, { ...image, x: 5, props: { crop: {} } }, 'user')).toBe(image)
+    for (const mark of [image, { type: 'draw', meta: { rmBrush: 'highlighter', rmArgb: 0x40112233 } },
+        { type: 'device-text', meta: {} }, { type: 'pdf-highlight', meta: {} }]) {
+        const full = { ...mark, opacity: 1 }
+        const faded = { ...full, opacity: 0 }
+        expect(handlers.create!(faded, 'user')).toEqual(full)
+        expect(handlers.change!(full, faded, 'user')).toBe(full)
+        expect(handlers.change!(full, { ...faded, x: 20 }, 'user')).toEqual({ ...full, x: 20 })
+        expect(handlers.change!(full, faded, 'remote')).toBe(faded)
+    }
+    const editable = { type: 'draw', meta: { weft: true }, opacity: 0.5 }
+    const detached = { ...editable, meta: { ...editable.meta, detached: true }, opacity: 0 }
+    expect(handlers.create!(editable, 'user')).toBe(editable)
+    expect(handlers.change!(editable, detached, 'remote')).toBe(detached)
+    expect(handlers.create!(detached, 'user')).toBe(detached)
     release()
     expect(handlers).toEqual({})
 })

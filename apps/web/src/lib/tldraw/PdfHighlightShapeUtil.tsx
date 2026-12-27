@@ -34,7 +34,7 @@ export function pdfHighlightRecord(
     }
     const [r, g, b, a] = viewerGlyphColor(glyph.color, argb)
     return {
-        id, parentId, type: 'pdf-highlight' as const, isLocked: true,
+        id, parentId, type: 'pdf-highlight' as const, isLocked: true, opacity: 1,
         x: (x + off.dx) * RM_SCALE, y: (y + off.dy) * RM_SCALE,
         meta: { weftReadOnlyNative: true, weftAnchorX: off.dx, weftAnchorY: off.dy },
         props: {

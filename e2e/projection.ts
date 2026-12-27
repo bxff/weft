@@ -35,13 +35,17 @@ export async function syncEditor(page: Page) {
     await expect(page.getByRole('alert')).toHaveCount(0)
 }
 
-export async function openEditor(page: Page, name: string) {
-    await openNotebook(page, name)
+export async function debugEditor(page: Page) {
     if (!await page.evaluate(() => 'editor' in window)) {
         await page.keyboard.press('ControlOrMeta+k')
         await page.getByText('Toggle debug mode', { exact: true }).click()
     }
     await page.waitForFunction(() => 'editor' in window)
+}
+
+export async function openEditor(page: Page, name: string) {
+    await openNotebook(page, name)
+    await debugEditor(page)
     await page.evaluate(() => {
         const editor = (window as unknown as Debug).editor
         const v = editor.getViewportScreenBounds()
@@ -50,6 +54,10 @@ export async function openEditor(page: Page, name: string) {
 }
 
 export async function download(page: Page) {
+    return (await downloadProjection(page)).strokes
+}
+
+export async function downloadProjection(page: Page) {
     await page.getByTestId('main-menu.button').click()
     await page.getByRole('menuitem', { name: 'File', exact: true }).hover()
     const downloading = page.waitForEvent('download')
@@ -66,7 +74,7 @@ export async function download(page: Page) {
     const strokes = read(bytes)
     // Only generated pages go through the optional, external stock file reader.
     if (process.env.WEFT_TEST_PAGE_READER) expect(read(saveThroughReader(bytes))).toEqual(strokes)
-    return strokes
+    return { bytes, strokes }
 }
 
 /** An untouched Chromium crop and a raster of the separately downloaded page

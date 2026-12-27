@@ -85,6 +85,39 @@ test('a projected prefix is reusable only for the same emitted sample values', (
     expect(hashStrokes(subpixel)).not.toBe(original)
 })
 
+test('independent opacity writers never tint or replace a multi-part native projection', () => {
+    const id = 'shape:ink'
+    const original = shapeOp(id, 2, 2)
+    const moved = shapeOp(id, 2, 2, 10)
+    if (original.type !== 'upsert-shape' || moved.type !== 'upsert-shape') throw Error('Expected projections')
+    for (const op of [original, moved]) {
+        for (const part of op.parts) for (const stroke of part.strokes) stroke.argb = 0x8012ab45
+    }
+    const edit = (opacity: number, ts: number, actor = 'b'): LocalOp =>
+        ({ type: 'set-opacity', shapeId: id, opacity, version: { ts, actor } })
+    const faint = edit(0.25, 1005)
+    const hidden = edit(0, 1005, 'c')
+    for (const order of [[faint, moved, hidden], [moved, hidden, faint], [hidden, faint, moved]]) {
+        const { doc, overlay } = produce([original, ...order])
+        const source = overlay.shapes[0]!
+        expect(source).toMatchObject({
+            version: moved.shape.version, opacity: 0, opacityVersion: { ts: 1005, actor: 'c' },
+        })
+        const bytes = doc.serialize()
+        const reloaded = RmDocument.parse(bytes, { strictFraming: true })
+        const lines = reloaded.blocks.flatMap(block => block.type === 'sceneLineItem' && !block.deletedLength
+            ? [Array.from(block.extraValueData)] : [])
+        expect(lines).toEqual(Array(4).fill([0x84, 1, 0x45, 0xab, 0x12, 0x80]))
+        for (const [i, value] of [NaN, Infinity, -0.001, 1.001, 1, 0.613, 0.25, 0].entries()) {
+            const version = 1011 + i
+            applyOps(reloaded, overlay, [edit(value, version)], { authorUuid: AUTHOR })
+            expect(overlay.shapes[0]!.opacity).toBe(value >= 0 && value <= 1 ? value : 0)
+            expect(overlay.shapes[0]!.rendered).toEqual(source.rendered)
+            expect(reloaded.serialize()).toEqual(bytes)
+        }
+    }
+})
+
 test('portable references reject duplicate author slots and the sequence boundary, including legacy system ink', () => {
     const doc = base()
     const system = '00000000-0000-0000-0000-000000000000'

@@ -4,7 +4,7 @@ import { PaperProInk } from './PaperProInk'
 import { DeviceTextDraft } from './DeviceTextDraft'
 import { DetachedActions } from './DetachedActions'
 
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
 import { createPortal } from 'react-dom'
 import { Eye, EyeOff } from 'lucide-react'
@@ -80,6 +80,7 @@ import {
     TldrawUiButtonIcon,
     TldrawUiButtonLabel,
     TldrawUiDropdownMenuContent,
+    TldrawUiDropdownMenuItem,
     TldrawUiDropdownMenuRoot,
     TldrawUiDropdownMenuTrigger,
     TldrawUiMenuContextProvider,
@@ -88,12 +89,15 @@ import {
     TldrawUiMenuToolItem,
     TldrawUiMenuSubmenu,
     TldrawUiToolbarButton,
+    TldrawUiTranslationProvider,
     TrapezoidToolbarItem,
     ViewSubmenu,
     TriangleToolbarItem,
     XBoxToolbarItem,
     useActions,
+    useCurrentTranslation,
     useEditor,
+    useTranslation,
     useReadonly,
     useToasts,
     useValue,
@@ -329,11 +333,21 @@ function WeftCommandPaletteViewGroup() {
 }
 
 function WeftCommandPalette(props: TLUiCommandPaletteProps) {
+    // Keep the SDK's localized search term. The palette exposes the
+    // selection and next-shape opacity even without the panel slider.
+    const { locale } = useCurrentTranslation()
+    const msg = useTranslation()
+    const opacity = msg('style-panel.opacity')
+    const styles = useMemo(() => ({
+        [locale]: { 'style-panel.opacity': opacity + ' (browser only)' },
+    }), [locale, opacity])
     return (
         <DefaultCommandPalette {...props}>
             <CommandPaletteSelectionGroup />
             <CommandPaletteArrangeGroup />
-            <CommandPaletteStylesGroup />
+            <TldrawUiTranslationProvider locale={locale} overrides={styles}>
+                <CommandPaletteStylesGroup />
+            </TldrawUiTranslationProvider>
             <CommandPaletteEditGroup />
             <WeftCommandPaletteViewGroup />
             <CommandPaletteExportGroup />
@@ -354,6 +368,27 @@ function WeftKeyboardShortcutsDialog(props: TLUiKeyboardShortcutsDialogProps) {
             </TldrawUiMenuGroup>
         </DefaultKeyboardShortcutsDialog>
     )
+}
+
+function NativeDownload({ download }: { download: () => void }) {
+    const editor = useEditor()
+    const notice = useId()
+    // Subscribe only while the File submenu is mounted, including shapes in
+    // groups and on hidden layers. Detached sources are hidden by Weft.
+    const faded = useValue('browser opacity', () => editor.getCurrentPageShapes().some(shape =>
+        shape.opacity < 1 && !shape.meta.detached && !shape.meta.rmBrush &&
+        shape.type !== 'device-text' && shape.type !== 'pdf-highlight'), [editor])
+    return <>
+        <TldrawUiDropdownMenuItem>
+            <TldrawUiButton type="menu" data-testid="main-menu.export-rm" onClick={download}
+                aria-describedby={faded ? notice : undefined}>
+                <TldrawUiButtonLabel>Download .rm (reMarkable)</TldrawUiButtonLabel>
+            </TldrawUiButton>
+        </TldrawUiDropdownMenuItem>
+        {faded && <div id={notice} role="note" style={{ padding: '4px 10px 8px', maxWidth: 232, whiteSpace: 'normal', lineHeight: 1.4 }}>
+            Shape and group opacity only affect the browser. The tablet and .rm file keep the original ink and photos, even at 0%.
+        </div>}
+    </>
 }
 
 /** The default main menu plus a "Download .rm" item: the native reMarkable v6
@@ -385,16 +420,10 @@ function weftMainMenu(controller: StudioController, pageId: string, target?: HTM
                     <TldrawUiMenuContextProvider type="menu" sourceId="main-menu">
                         <TldrawUiMenuGroup id="weft-document">
                             <TldrawUiMenuSubmenu id="weft-file" label="File">
-                                <TldrawUiMenuItem
-                                    id="export-rm"
-                                    label="Download .rm (reMarkable)"
-                                    icon="share-1"
-                                    readonlyOk
-                                    onSelect={async () => {
-                                        const bytes = await controller.exportRmBytes()
-                                        if (bytes) downloadBytes(bytes, `${pageId}.rm`, 'application/octet-stream')
-                                    }}
-                                />
+                                <NativeDownload download={async () => {
+                                    const bytes = await controller.exportRmBytes()
+                                    if (bytes) downloadBytes(bytes, `${pageId}.rm`, 'application/octet-stream')
+                                }} />
                             </TldrawUiMenuSubmenu>
                             {notebookActions}
                         </TldrawUiMenuGroup>

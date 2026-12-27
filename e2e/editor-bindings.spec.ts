@@ -349,6 +349,13 @@ test('shorten a suffix, review a hole, re-attach once and then keep a later eras
     const { partial } = await erase(full, 'pierce-label')
     await expect(actions).toContainText('PLAN', { timeout: 15_000 })
     await expect(text).toHaveCount(0)
+    // The hidden SDK source is a detachment mask, not an opacity edit.
+    await page.getByTestId('main-menu.button').click()
+    await page.getByRole('menuitem', { name: 'File', exact: true }).hover()
+    await expect(page.getByText('Download .rm (reMarkable)')).toBeVisible()
+    await expect(page.getByRole('note').filter({ hasText: 'even at 0%' })).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    await page.keyboard.press('Escape')
     expect(partial.layers[0]!.lines.length).toBe(full.layers[0]!.lines.length - 1)
     await button(page, 'Re-attach').click()
     const preview = page.getByRole('dialog', { name: 'Re-attach preview' })

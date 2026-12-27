@@ -20,6 +20,7 @@ test('a native PDF text range paints its stored rectangles together in one locke
     const record = pdfHighlightRecord(id, glyph, 0xff112233, off, page)!
     expect(record.parentId).toBe(page)
     expect(record.isLocked).toBe(true)
+    expect(record.opacity).toBe(1)
     expect(record.meta.weftReadOnlyNative).toBe(true)
     expect(record.x).toBe(-9 * RM_SCALE)
     expect(record.y).toBe(30 * RM_SCALE)
@@ -32,7 +33,7 @@ test('a native PDF text range paints its stored rectangles together in one locke
     })
     expect(weftRendererOptions.shapeUtils).toContain(PdfHighlightShapeUtil)
     const util = new PdfHighlightShapeUtil({} as Editor)
-    const shape: PdfHighlightShape = { ...record, typeName: 'shape', index: ZERO_INDEX_KEY, opacity: 1, rotation: 0 }
+    const shape: PdfHighlightShape = { ...record, typeName: 'shape', index: ZERO_INDEX_KEY, rotation: 0 }
     expect(util.getGeometry(shape).ignoreHit()).toBe(true)
     expect(util.canBind()).toBe(false)
     expect(util.canTabTo()).toBe(false)
