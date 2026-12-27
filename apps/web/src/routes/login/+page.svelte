@@ -3,12 +3,12 @@
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     import { clerkEnabled, selfHostLogin } from '$lib/auth'
-    import { connection } from '$lib/settings'
+    import { apiBase } from '$lib/settings'
 
     // Self-host door (shared password). On a hosted build (Clerk configured)
     // there is no password login: redirect to the landing page. Don't call
     // signIn() here; its redirect target is this page, so Clerk would loop.
-    const server = connection().cloudUrl
+    const server = apiBase()
     let password = $state('')
     let busy = $state(false)
     let error = $state<string | null>(null)
@@ -20,7 +20,7 @@
     async function submit(e: Event) {
         e.preventDefault()
         // A reset in another tab must never send this password to a different server.
-        if (connection().cloudUrl !== server) return location.reload()
+        if (apiBase() !== server) return location.reload()
         busy = true
         error = null
         try {

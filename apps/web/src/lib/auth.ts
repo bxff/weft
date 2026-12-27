@@ -5,7 +5,7 @@
  *    cached HS256 session JWT sent as the bearer.
  */
 import { clearBrowserAccess } from './trusted-browser'
-import { clerkPublishableKey, connection, watchRelayChange } from './settings'
+import { apiBase, clerkPublishableKey, watchRelayChange } from './settings'
 
 const LEGACY_SELFHOST_JWT_KEY = 'weft-selfhost-jwt'
 const selfHostSessionKey = (relay: string) => `weft-selfhost-jwt/${encodeURIComponent(relay)}`
@@ -25,8 +25,6 @@ export interface ClerkLike {
         primaryEmailAddress?: { emailAddress: string } | null
     } | null
     openSignIn(): void
-    mountPricingTable?(target: HTMLDivElement, props?: { newSubscriptionRedirectUrl?: string }): void
-    unmountPricingTable?(target: HTMLDivElement): void
     /** Hosted-portal sign-in (redirects to Clerk's Account Portal, has Google
      *  SSO, then back). Works without bundled UI components. */
     redirectToSignIn?(opts?: { signInForceRedirectUrl?: string; signUpForceRedirectUrl?: string }): Promise<unknown> | void
@@ -48,12 +46,12 @@ export function clerkEnabled(): boolean {
 
 /** Cached self-host session JWT (from /api/login), or null when signed out. */
 function selfHostJwt(): string | null {
-    return localStorage.getItem(selfHostSessionKey(connection().cloudUrl))
+    return localStorage.getItem(selfHostSessionKey(apiBase()))
 }
 
 /** Exchange the shared server password for a session JWT and cache it. */
 export async function selfHostLogin(password: string): Promise<void> {
-    const relay = connection().cloudUrl
+    const relay = apiBase()
     const provider = clerkPublishableKey()
     const key = selfHostSessionKey(relay)
     pendingSelfHostLogin?.abort()
@@ -75,7 +73,7 @@ export async function selfHostLogin(password: string): Promise<void> {
         if (r.status === 401) throw new Error('Incorrect password')
         if (!r.ok) throw new Error(`Login failed (${r.status})`)
         const { token } = (await r.json()) as { token: string }
-        if (signal.aborted || connection().cloudUrl !== relay || clerkPublishableKey() !== provider) {
+        if (signal.aborted || apiBase() !== relay || clerkPublishableKey() !== provider) {
             throw new Error('The account or relay changed during sign-in')
         }
         localStorage.setItem(key, token)
@@ -147,7 +145,7 @@ interface ClerkSignInIntent {
 }
 
 function rememberClerkSignIn(clerk: ClerkLike): void {
-    const key = clerkAccountKey(connection().cloudUrl, clerkPublishableKey())
+    const key = clerkAccountKey(apiBase(), clerkPublishableKey())
     const intent: ClerkSignInIntent = {
         selection: localStorage.getItem(key),
         owner: clerk.user?.id ?? null,
@@ -196,7 +194,7 @@ function validClerkClaims(value?: string): { sub?: unknown } | null {
 
 function storedClerkToken(): CachedClerkToken | null {
     const config = clerkPublishableKey()
-    const relay = connection().cloudUrl
+    const relay = apiBase()
     let token = cachedToken
     if (!token) {
         try {
@@ -235,7 +233,7 @@ function clearCachedToken(): void {
 
 async function refreshClerkToken(): Promise<string | null> {
     const publishableKey = clerkPublishableKey()
-    const relay = connection().cloudUrl
+    const relay = apiBase()
     const key = clerkAccountKey(relay, publishableKey)
     const selectedBefore = localStorage.getItem(key)
     const generation = clerkSignOutGeneration
@@ -247,7 +245,7 @@ async function refreshClerkToken(): Promise<string | null> {
     const session = clerk?.session
     const value = (await session?.getToken()) ?? null
     const owner = clerk?.user?.id
-    if (publishableKey !== clerkPublishableKey() || connection().cloudUrl !== relay ||
+    if (publishableKey !== clerkPublishableKey() || apiBase() !== relay ||
         (previousOwner !== undefined && previousOwner !== owner) ||
         clerk?.session?.id !== session?.id || generation !== clerkSignOutGeneration) return null
     if (value) {
@@ -296,11 +294,11 @@ export async function getAuthToken(): Promise<string | null> {
  * even if an async token request races a tab/account change. The relay still
  * verifies the signed identity, issuer and authorized origin. */
 export async function hostedAccountRequest() {
-    const relay = connection().cloudUrl
+    const relay = apiBase()
     const key = clerkPublishableKey()
     const owner = localPreferenceOwner()
     if (!key || !owner?.startsWith('clerk:')) return null
-    const stillCurrent = () => connection().cloudUrl === relay &&
+    const stillCurrent = () => apiBase() === relay &&
         clerkPublishableKey() === key && localPreferenceOwner() === owner
     const token = await getAuthToken()
     if (!token || !stillCurrent() || tokenClaims(token)?.sub !== owner.slice(6)) return null
@@ -310,7 +308,7 @@ export async function hostedAccountRequest() {
 /** Scope local preferences without refreshing credentials or storing them. */
 function localPreferenceOwner(): string | null {
     if (clerkEnabled()) {
-        const key = clerkAccountKey(connection().cloudUrl, clerkPublishableKey())
+        const key = clerkAccountKey(apiBase(), clerkPublishableKey())
         const selection = localStorage.getItem(key)
         const clerk = activeClerk()
         const id = clerk ? clerk.user?.id : validClerkClaims(selectedClerkToken()?.value)?.sub
@@ -346,7 +344,7 @@ export function offlineLibraryScope(): GuardedPageScope | null {
         const claims = tokenClaims(selfHostJwt() ?? '')
         return claims?.sub === 'self' && typeof claims.exp === 'number' ? pageScope('self-hosted') : null
     }
-    const account = localStorage.getItem(clerkAccountKey(connection().cloudUrl, provider))
+    const account = localStorage.getItem(clerkAccountKey(apiBase(), provider))
     const subject = clerkSelectionSubject(account)
     const clerk = activeClerk()
     const saved = storedClerkToken()
@@ -355,7 +353,7 @@ export function offlineLibraryScope(): GuardedPageScope | null {
 }
 
 function pageScope(owner: string): GuardedPageScope | null {
-    const relay = connection().cloudUrl
+    const relay = apiBase()
     const provider = clerkPublishableKey()
     const account = provider ? localStorage.getItem(clerkAccountKey(relay, provider)) : null
     if (provider && (!account || `clerk:${clerkSelectionSubject(account)}` !== owner)) return null
@@ -466,10 +464,10 @@ export async function signOut(): Promise<void> {
     const scope = guardedPageScope() ?? offlineLibraryScope()
     const drop = scope && typeof indexedDB !== 'undefined' ? clearBrowserAccess(scope.key) : undefined
     pendingSelfHostLogin?.abort()
-    const selfHostSession = selfHostSessionKey(connection().cloudUrl)
+    const selfHostSession = selfHostSessionKey(apiBase())
     clerkSignOutGeneration++
     if (clerkEnabled()) {
-        const key = clerkAccountKey(connection().cloudUrl, clerkPublishableKey())
+        const key = clerkAccountKey(apiBase(), clerkPublishableKey())
         forgetClerkSignIn(key)
         const owner = activeClerk()?.user?.id
         if (selectedClerkToken() || owner && clerkSelectionSubject(localStorage.getItem(key)) === owner ||

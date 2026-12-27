@@ -1,39 +1,26 @@
-/**
- * Connection settings. The app always talks to a cloud server. Which one is
- * chosen by precedence: a self-host override (localStorage) > the build-time
- * PUBLIC_CLOUD_URL > same origin. There is no tablet-as-server / local
- * mode — the tablet is a sync agent that mirrors its notebooks up to a server.
- */
 const URL_KEY = 'weft-server-url'
 export const relayChanged = 'weft-relay-changed'
 
-export interface Connection {
-    /** Always cloud (kept for call-site compatibility). */
-    mode: 'cloud'
-    cloudUrl: string
+function relayOverride(): string {
+    return (localStorage.getItem(URL_KEY) ?? '').trim()
 }
 
-export function connection(): Connection {
-    const stored = (localStorage.getItem(URL_KEY) ?? '').trim()
-    const url = (stored || import.meta.env.PUBLIC_CLOUD_URL || window.location.origin).trim().replace(/\/$/, '')
-    return { mode: 'cloud', cloudUrl: url }
+/** The tablet syncs through a relay. Read the override on each call so
+ * a change in another tab takes precedence over the build's default. */
+export function apiBase(): string {
+    return (relayOverride() || import.meta.env.PUBLIC_CLOUD_URL || window.location.origin).trim().replace(/\/$/, '')
 }
 
 /** True when pointed at a self-hosted server (a stored override is set). */
 export function isSelfHosted(): boolean {
-    return (localStorage.getItem(URL_KEY) ?? '').trim().length > 0
-}
-
-/** True for the managed frontend using its configured relay. */
-export function isManagedHosted(): boolean {
-    return !isSelfHosted() && window.location.origin === import.meta.env.PUBLIC_WEFT_PAGES_ORIGIN
+    return relayOverride().length > 0
 }
 
 /** Set '' to fall back to the configured relay or same origin. Callers reload after. */
 export function setCloudUrl(url: string): void {
-    const before = connection().cloudUrl
+    const before = apiBase()
     localStorage.setItem(URL_KEY, url.trim())
-    if (connection().cloudUrl !== before) window.dispatchEvent(new Event(relayChanged))
+    if (apiBase() !== before) window.dispatchEvent(new Event(relayChanged))
 }
 
 export function watchRelayChange(onChange: () => void, signal: AbortSignal): void {
@@ -46,11 +33,6 @@ export function watchRelayChange(onChange: () => void, signal: AbortSignal): voi
 export function clerkPublishableKey(): string {
     // runtime override lets one build exercise the Clerk-enabled path without rebuilding
     return localStorage.getItem('weft-clerk-pk') ?? import.meta.env.PUBLIC_CLERK_PUBLISHABLE_KEY ?? ''
-}
-
-/** Prefix for direct /api/... URLs (thumbnails, templates, PDF file). */
-export function apiBase(): string {
-    return connection().cloudUrl
 }
 
 /** Docs are native SvelteKit routes at /docs (same origin). */
