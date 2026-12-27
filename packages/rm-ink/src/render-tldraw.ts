@@ -104,6 +104,7 @@ export function lineToDrawShape(
     return {
         id: shapeId,
         type: 'draw',
+        opacity: 1,
         x: minX,
         y: minY,
         props: {

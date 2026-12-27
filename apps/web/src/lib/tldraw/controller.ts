@@ -1622,6 +1622,7 @@ export class StudioController {
         return {
             id,
             type: 'image',
+            opacity: 1,
             ...position,
             isLocked: !!frame.mesh,
             props: { assetId, w, h, ...frame.texture },
@@ -2326,6 +2327,7 @@ export class StudioController {
         const record = {
             id,
             type: 'device-text' as const,
+            opacity: 1,
             // the column origin is posX exactly; the device's left text pad
             // applies to PLAIN paragraphs only (list/checkbox indents are
             // absolute from posX) and lives in the stylesheet, not here
@@ -2704,17 +2706,28 @@ export class StudioController {
      * only. A newer page may still replace or erase them remotely. */
     private guardNativeMarks(): () => void {
         const effects = this.editor.sideEffects
+        // Original tablet marks have no outer style in the journal. Keep
+        // their own paint alpha even when a copy carries a drawing preference.
+        const original = (shape: TLShape) => shape.meta.rmBrush || shape.type === 'device-text' || shape.type === 'pdf-highlight'
+        const create = effects.registerBeforeCreateHandler('shape', (shape, source) =>
+            source === 'user' && original(shape) && shape.opacity !== 1 ? { ...shape, opacity: 1 } : shape)
         const change = effects.registerBeforeChangeHandler('shape', (before, after, source) => {
             if (source !== 'user') return after
             if (before.meta.weftReadOnlyNative === true) return before
             // Reject the entire crop gesture, including its position shift.
             if (before.meta.rmBrush === 'rm-image' && after.type === 'image' && after.props.crop) return before
+            if (original(before) && before.opacity !== after.opacity) {
+                // A mixed gesture may still move, reorder or resize the mark.
+                const restored = { ...after, opacity: before.opacity }
+                return isEqual(before, restored) ? before : restored
+            }
             return after
         })
         const remove = effects.registerBeforeDeleteHandler('shape', (shape, source) => {
             if (source === 'user' && shape.meta.weftReadOnlyNative === true) return false
         })
         return () => {
+            create()
             change()
             remove()
         }

@@ -722,10 +722,9 @@
     }
 }
 
-/* RM ink is fully opaque — the reMarkable has no partial-opacity ink, so
-   tldraw's opacity slider is a lie on this platform (a 50%-opacity shape
-   looks faded in the browser but syncs to solid ink on the tablet). Hide it
-   so the style panel only offers what the device can actually express. */
+/* Object opacity is a browser style. Native highlighter and photo alpha
+   belong to the original mark. Keep the unlabeled slider out of the panel
+   and identify the browser-only control in the command palette. */
 [data-testid='style.opacity'] {
     display: none !important;
 }

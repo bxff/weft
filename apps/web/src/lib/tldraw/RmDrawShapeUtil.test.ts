@@ -13,9 +13,10 @@ function sample(width = 52) {
         points: [50, 100].map(x => ({ x, y: x - 20, speed: 2, direction: 0, width, pressure: 140 })),
     }
     const record = lineToDrawShape(id, line)!
+    expect(record.opacity).toBe(1)
     return {
         ...record, id, type: 'draw', typeName: 'shape', props: { ...record.props, scaleX: 1, scaleY: 1 },
-        meta: record.meta!, index: ZERO_INDEX_KEY, opacity: 1, rotation: 0,
+        meta: record.meta!, index: ZERO_INDEX_KEY, rotation: 0,
     } as TLDrawShape
 }
 
