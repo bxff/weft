@@ -130,7 +130,7 @@ export function checkDuplicate(shape: typeof createShape.Type, prior: OverlaySha
 const validators = Object.fromEntries(Object.entries(utils).map(([kind, util]) => [kind, T.object<{}>(util.props)]))
 // Validate existing browser data before handing it to a projector. Unresolved
 // bindings, styled spans and legacy transforms require the full editor.
-export function shapeDetails(shape: OverlayShape) {
+export function shapeDetails(shape: Pick<OverlayShape, 'shapeId' | 'kind' | 'x' | 'y' | 'opacity' | 'parentId' | 'props'>) {
     if (shape.kind === 'group' || shape.parentId) return
     const kind = shape.kind === 'draw-native' ? 'draw' : shape.kind
     const p = shape.props
@@ -190,25 +190,22 @@ export function matchesProjection(shape: OverlayShape, lineAt: (key: string) => 
         })
 }
 
-export function shapeEdit(op: Edit, prior: OverlayShape | undefined, budget: { points: number }, seed?: string): ShapeOp {
+function prepareShape(op: Edit, prior: OverlayShape | undefined, budget: { points: number }, seed?: string) {
     if (prior?.kind === 'group' || prior?.parentId) throw new InputError('Edit grouped objects in the browser.')
+    if (op.type === 'delete_shape') return { shapeId: op.shapeId }
     // tldraw seeds clouds and sketch outlines from the ID. The CLI runs
     // preview and apply in separate processes, so bind creation to the save.
     const shapeId = op.type === 'create_shape'
         ? createShapeId(seed && createHash('sha256').update(seed).update(JSON.stringify(op)).digest('hex').slice(0, 32))
         : op.shapeId
-    const ts = Math.max(Date.now(), (prior?.version.ts ?? 0) + 1)
-    if (!Number.isSafeInteger(ts)) throw new InputError('Invalid browser version.')
-    const version = { ts, actor: crypto.randomUUID() }
-    if (op.type === 'delete_shape') return { type: 'remove-shape', shapeId, version }
     const kind = op.type === 'create_shape' ? op.kind : prior!.kind === 'draw-native' ? 'draw' : prior!.kind
     const x = op.x !== undefined ? scale(op.x) : prior!.x
     const y = op.y !== undefined ? scale(op.y) : prior!.y
     const rotation = op.rotation ?? prior?.rotation ?? 0
     const props = propsFor(op, kind, prior)
     const shape = { shapeId, props, kind: kind === 'draw' ? 'draw-native' as const : kind,
-        x, y, rotation, coordinateSpace: 'page' as const, version }
-    if (!shapeDetails({ ...shape, state: 'live', rendered: [], renderRevision: '' })) throw new InputError('Unsupported shape geometry or style.')
+        x, y, rotation, coordinateSpace: 'page' as const }
+    if (!shapeDetails(shape)) throw new InputError('Unsupported shape geometry or style.')
     const sameProps = prior && isEqual(prior.props, props)
     const samePose = prior && x === prior.x && y === prior.y && rotation === prior.rotation
     if (sameProps && samePose) throw new InputError('Supply a change to the shape.')
@@ -223,7 +220,23 @@ export function shapeEdit(op: Edit, prior: OverlayShape | undefined, budget: { p
         if (budget.points < 0) throw new InputError('Too many projected samples. Split or simplify the shapes.')
     }
     if (!parts.length) throw new InputError('Shape has no visible change.')
-    return { type: 'upsert-shape', exactProjection: true, parts, shape: { ...shape, renderRevision,
-        propsVersion: sameProps ? prior.propsVersion ?? prior.version : version,
-        poseVersion: samePose ? prior.poseVersion ?? prior.version : version } }
+    return { shapeId, parts, shape, renderRevision,
+        propsVersion: sameProps ? prior.propsVersion ?? prior.version : undefined,
+        poseVersion: samePose ? prior.poseVersion ?? prior.version : undefined }
+}
+
+// Canceled creations still have to project within the shared sample budget.
+// The prospective ID seeds the sketch and checks for collisions only.
+export function validateCreation(op: typeof createShape.Type, budget: { points: number }, seed?: string) {
+    return prepareShape(op, undefined, budget, seed).shapeId
+}
+
+export function shapeEdit(op: Edit, prior: OverlayShape | undefined, budget: { points: number }, seed?: string): ShapeOp {
+    const { shapeId, parts, shape, renderRevision, propsVersion, poseVersion } = prepareShape(op, prior, budget, seed)
+    const ts = Math.max(Date.now(), (prior?.version.ts ?? 0) + 1)
+    if (!Number.isSafeInteger(ts)) throw new InputError('Invalid browser version.')
+    const version = { ts, actor: crypto.randomUUID() }
+    if (!shape) return { type: 'remove-shape', shapeId, version }
+    return { type: 'upsert-shape', exactProjection: true, parts, shape: { ...shape, version, renderRevision,
+        propsVersion: propsVersion ?? version, poseVersion: poseVersion ?? version } }
 }

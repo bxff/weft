@@ -1,4 +1,4 @@
-import { canvasOps, expandCanvas } from './canvas-ops'
+import { canvasOps, expandCanvas, shapeIdInUse } from './canvas-ops'
 import { Schema as S } from 'effect'
 import { itemRefKey } from '../../../packages/sync-engine/src/types'
 import type { applyOps, ApplyResult } from '../../../packages/sync-engine/src/apply-ops'
@@ -6,7 +6,7 @@ import { checkText } from '../../../packages/sync-engine/src/page-text'
 import { RefResolver } from '../../../packages/sync-engine/src/refs'
 import type { Notebook } from '../../../device/revisions/client'
 import { drawingBudget, compileDrawing, draw, InputError, raw } from './planner'
-import { createShape, updateShape, deleteShape, shapeEdit } from './shapes'
+import { createShape, updateShape, deleteShape, shapeEdit, validateCreation } from './shapes'
 import type { scene } from './scene'
 
 const id = S.String.check(S.isBetweenLength(1, 80))
@@ -37,7 +37,9 @@ export function edits(view: Scene, operations: typeof ops.Type, seed?: string): 
     const projectionBudget = { points: 150000 }
     const touchedShapes = new Set<string>()
     let added = false
-    for (const op of expandCanvas<typeof operation.Type>(view, operations)) {
+    const { output, canceled } = expandCanvas<typeof operation.Type>(view, operations)
+    let skipped = 0
+    for (const op of output) {
         if (op.type === 'add_layer') {
             if (added) throw new InputError('Add at most one layer per batch.')
             checkText(op.name)
@@ -65,11 +67,17 @@ export function edits(view: Scene, operations: typeof ops.Type, seed?: string): 
             if (!layer) throw new InputError('Choose a visible editable layer or add a layer first and use "$new".')
             modified.add(op.layer)
             if (op.type === 'create_shape') {
-                const edit = shapeEdit(op, undefined, projectionBudget, seed && seed + ':' + result.length)
-                if (edit.type !== 'upsert-shape') throw new InputError('Invalid shape.')
-                if (view.overlay.tombstones?.[edit.shape.shapeId] || view.shapes.some(s => s.shapeId === edit.shape.shapeId))
+                // A multi-stroke draw consumes one ordinal per stroke. Canceled
+                // siblings still occupy their original ordinal in the sketch seed.
+                const key = seed && seed + ':' + (result.length + skipped)
+                const edit = canceled.has(op) ? undefined : shapeEdit(op, undefined, projectionBudget, key)
+                if (edit && edit.type !== 'upsert-shape') throw new InputError('Invalid shape.')
+                const id = edit?.shape.shapeId ?? validateCreation(op, projectionBudget, key)
+                if (shapeIdInUse(view, id) || touchedShapes.has(id))
                     throw new InputError('Shape ID already in use. Read the page again.')
-                result.push({ ...edit, ...layer })
+                touchedShapes.add(id)
+                if (edit) result.push({ ...edit, ...layer })
+                else skipped++
             } else for (const stroke of compileDrawing(op, budget)) {
                 result.push({ type: 'paste-ink', ...layer, ...stroke })
             }

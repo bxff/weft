@@ -21,14 +21,7 @@ const runtime = process.env.WEFT_TEST_CLI ? 'node' : process.execPath
 const childEnv = { PATH: process.env.PATH! }
 const cli = process.env.WEFT_TEST_CLI ?? join(import.meta.dir, '../src/cli.ts')
 
-test('encrypted native ink and text survive MCP preview, save, history and a fresh SDK open', async () => {
-    await init({ module_or_path: await Bun.file(new URL('../../../device/target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
-    await using db = await testDatabase()
-    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
-    const url = 'http://127.0.0.1:' + relay.port
-    const account = await relay.store.mintApiKey('u', 'mcp')
-    const root = mkdtempSync(join(tmpdir(), 'weft-mcp-'))
-    const file = join(root, 'key')
+function stdio(url: string, file: string, account: { key: string }) {
     const env = { ...childEnv, WEFT_RELAY: url, WEFT_API_KEY_FILE: file }
     async function tool(name: string, args: Record<string, unknown>, config: Record<string, string> = env, write = false) {
         const proc = Bun.spawn([runtime, cli, 'tool', ...(write ? ['--write'] : []), name], {
@@ -84,6 +77,139 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         }
         return { names, call }
     }
+    return { env, tool, clients, connect }
+}
+
+test('private canvas cancellation checks the reviewed revision without publishing ink or history', async () => {
+    await init({ module_or_path: await Bun.file(new URL('../../../device/target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const account = await relay.store.mintApiKey('u', 'mcp')
+    const root = mkdtempSync(join(tmpdir(), 'weft-canvas-'))
+    const file = join(root, 'key')
+    const { env, tool, clients, connect } = stdio(url, file, account)
+    const library = await Library.create(url, async () => account.key, new MemoryStorage())
+    try {
+        const document = await library.createItem('notebook', 'Canvas')
+        writeFileSync(file, library.apiKey(account.key), { mode: 0o600 })
+        const { call } = await connect(true, document)
+        const peer = await connect(false)
+        const { items, revision } = await call('list_pages', { document })
+        const target = { document, page: items[0].page }
+        const address = { ...target, revision }
+        const viewport = { x: 0, y: 0, width: 280, height: 180, scale: 1 }
+        const page = await peer.call('read_page', target)
+        const history = await peer.call('page_history', target)
+        const blank = await peer.call('render_ink', { ...target, viewport })
+        const layer = page.layers[0].id
+        const card = { op: 'add', kind: 'box', layer, id: 'a', at: { x: 10, y: 24 }, w: 180, h: 80, text: 'Draft' }
+        const folded = [card, { op: 'rename', target: 'a', text: 'Final' },
+            { op: 'place', subject: 'a', at: { x: 30, y: 20 }, color: 'blue' },
+            { op: 'resize', target: 'a', w: 200, h: 100 }]
+        const cancel = { op: 'remove', targets: [{ created: 'last' }] }
+        const plan = { ...address, ops: [...folded, cancel] }
+        const receipt = { revision, created: [], moved: {}, shapes: [], removedShapes: [] }
+        const usage = async () => (await db.sql`SELECT sum(n)::int AS entries,
+            sum(octet_length(evidence)+octet_length(metadata)+octet_length(bodies))::int AS bytes,
+            (SELECT count(*)::int FROM pack_writers) AS writers,
+            (SELECT count(*)::int FROM pack_objects) AS objects,
+            (SELECT coalesce(sum(octet_length(bytes)), 0)::int FROM pack_objects) AS object_bytes FROM pack_runs`)[0]
+        const before = await usage()
+        const first = await call('preview_ops', { ...plan, viewport })
+        const second = await call('preview_ops', { ...plan, viewport })
+        expect(first).toMatchObject({ revision, created: 0, moved: 0, shapes: [], removedShapes: [], png: blank.png })
+        expect(second.png).toBe(first.png)
+        const accept = (previewId: string, stale = false) => call('apply_preview', { ...address, previewId }, stale)
+        await accept(first.previewId, true)
+        expect(await accept(second.previewId)).toEqual(receipt)
+        await accept(second.previewId, true)
+        expect(await call('apply_ops', plan)).toEqual(receipt)
+        expect((await tool('preview_ops', { ...plan, viewport })).png).toBe(blank.png)
+        expect(await tool('apply_ops', plan, env, true)).toEqual(receipt)
+        await call('apply_ops', { ...address, ops: [{ ...card, opacity: 0 }, cancel] }, true)
+        await call('apply_ops', { ...address, ops: [card, cancel, card] }, true)
+        await call('apply_ops', { ...plan, document: crypto.randomUUID() }, true)
+        expect(await peer.call('read_page', target)).toEqual(page)
+        expect(await peer.call('page_history', target)).toEqual(history)
+        const afterCancel = await usage()
+        expect(afterCancel).toEqual(before)
+
+        // Split the same work at the publication boundary. The first accepted
+        // shape is observable and its deletion must stay in the page history.
+        const stale = await call('preview_ops', { ...plan, viewport })
+        const add = await call('apply_ops', { ...address, ops: folded })
+        expect(add.shapes).toHaveLength(1)
+        const [shapeId] = add.shapes
+        const visible = await peer.call('read_page', target)
+        expect(visible.shapes.items[0].x).toBeCloseTo(30)
+        expect(visible.shapes.items).toMatchObject([{ shapeId, y: 20, fields: { text: 'Final', color: 'blue', w: 200, h: 100 } }])
+        const afterAdd = await usage()
+        expect(afterAdd.entries).toBeGreaterThan(before.entries)
+        // The SDK must also check an empty batch against the exact parent
+        // after pulling a peer's edit, even if there is nothing to append.
+        const { book, tip } = await library.open(document)
+        try {
+            expect(tip).toBe(add.revision)
+            await expect(book.updateInk(revision, target.page, [])).rejects.toMatchObject({ status: 409 })
+            expect((await book.updateInk(tip, target.page, [])).revision).toBe(tip)
+            expect(await book.pending()).toEqual([])
+        } finally { book.close() }
+        expect((await accept(stale.previewId, true)).error).toContain('Revision changed')
+        for (const operation of ['apply_ops', 'preview_ops'])
+            expect((await call(operation, plan, true)).error).toContain('Revision changed')
+        expect(await usage()).toEqual(afterAdd)
+        const remove = await call('apply_ops', { ...target, revision: add.revision, ops: [{ op: 'remove', targets: [shapeId] }] })
+        expect(remove.removedShapes).toEqual([shapeId])
+        expect((await peer.call('read_page', target)).shapes.total).toBe(0)
+        expect((await peer.call('page_history', target)).items.slice(0, 2)).toEqual([{ id: remove.revision }, { id: add.revision }])
+        expect((await peer.call('read_page', { ...target, source: add.revision })).shapes).toEqual(visible.shapes)
+        const afterRemove = await usage()
+        expect(afterRemove.entries).toBeGreaterThan(afterAdd.entries)
+        expect(visible.strokes.items).toHaveLength(visible.strokes.total)
+        if (process.env.WEFT_CANVAS_STATS) console.info('canvas publication measurements', { before, afterCancel, afterAdd, afterRemove,
+            strokes: visible.strokes.total, samples: visible.strokes.items.reduce((n: number, s: { samples: number }) => n + s.samples, 0) })
+
+        const draw = { type: 'draw', layer, brush: 'fineliner', pressure: 1, thicknessScale: 1, color: 'black',
+            strokes: [{ points: [[5, 5], [30, 30]] }, { points: [[5, 10], [50, 50]] }] }
+        const mixed = { ...target, revision: remove.revision, ops: [card, cancel, draw,
+            { ...card, id: 'b', kind: 'shape', geo: 'cloud', dash: 'draw' }] }
+        await call('apply_ops', { ...mixed, ops: [draw, { ...card, layer: 'missing' }, cancel] }, true)
+        const preview = await call('preview_ops', { ...mixed, viewport })
+        expect(preview.shapes).toHaveLength(1)
+        expect(preview.created).toBe(2)
+        const independent = await peer.call('preview_ops', { ...mixed, viewport })
+        expect(independent.png).toBe(preview.png)
+        expect(independent.shapes).toEqual(preview.shapes)
+        const result = await call('apply_preview', { ...target, revision: remove.revision, previewId: preview.previewId })
+        expect(result.shapes).toEqual(preview.shapes)
+        expect(result.created).toHaveLength(2)
+        expect((await peer.call('render_ink', { ...target, viewport })).png).toBe(preview.png)
+        await call('apply_ops', mixed, true)
+        const reviewed = { ...target, revision: result.revision }
+        const noChange = await call('preview_ops', { ...plan, ...reviewed, viewport })
+        const current = await usage()
+        await relay.store.revoke('u', 'apikey', account.id)
+        await call('apply_preview', { ...reviewed, previewId: noChange.previewId }, true)
+        await call('apply_ops', { ...plan, ...reviewed }, true)
+        expect(await usage()).toEqual(current)
+    } finally {
+        await Promise.all(clients.map(c => c.close()))
+        library.close()
+        await relay.stop()
+        rmSync(root, { recursive: true, force: true })
+    }
+}, 180000)
+
+test('encrypted native ink and text survive MCP preview, save, history and a fresh SDK open', async () => {
+    await init({ module_or_path: await Bun.file(new URL('../../../device/target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const account = await relay.store.mintApiKey('u', 'mcp')
+    const root = mkdtempSync(join(tmpdir(), 'weft-mcp-'))
+    const file = join(root, 'key')
+    const { env, tool, clients, connect } = stdio(url, file, account)
     const token = async () => account.key
     const library = await Library.create(url, token, new MemoryStorage())
     try {
