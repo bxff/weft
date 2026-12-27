@@ -3,7 +3,7 @@
 use super::*;
 use serde_json::json;
 
-const SECOND: &str = "50000000-1111-4222-a333-444444444444";
+pub(super) const SECOND: &str = "50000000-1111-4222-a333-444444444444";
 const THIRD: &str = "60000000-1111-4222-a333-444444444444";
 const NOTE: &str = "40000000-1111-4222-a333-444444444444";
 const NEXT: &str = "70000000-1111-4222-a333-444444444444";
@@ -56,7 +56,7 @@ impl Document {
                 "pageCount":n, "pages":sheets.iter().map(|p|p.id).collect::<Vec<_>>(),
                 "redirectionPageMap":sheets.iter().map(|p|p.paper).collect::<Vec<_>>(),
                 "coverPageNumber":n-1});
-            source_pdf(n)
+            source_pdf(n, 600)
         });
         Self {
             content: content.to_string().into_bytes(),
@@ -65,8 +65,8 @@ impl Document {
         }
     }
 
-    pub fn write(&mut self, ink: &[u8]) {
-        self.sheets.iter_mut().find(|p| p.id == PAGE).unwrap().ink = ink.to_vec();
+    pub fn write(&mut self, page: &str, ink: &[u8]) {
+        self.sheets.iter_mut().find(|p| p.id == page).unwrap().ink = ink.to_vec();
     }
 
     pub fn upgrade(&mut self, layout: u64, ink: &[u8]) {
@@ -219,7 +219,7 @@ impl Document {
 }
 
 // A small, self-contained PDF with a different page width at each index.
-fn source_pdf(n: usize) -> Vec<u8> {
+pub(super) fn source_pdf(n: usize, width: usize) -> Vec<u8> {
     let kids = (3..3 + n)
         .map(|id| format!("{id} 0 R "))
         .collect::<String>();
@@ -227,7 +227,7 @@ fn source_pdf(n: usize) -> Vec<u8> {
         "/Type /Catalog /Pages 2 0 R".to_owned(),
         format!("/Type /Pages /Count {n} /Kids [{kids}]"),
     ];
-    for w in 600..600 + n {
+    for w in width..width + n {
         objects.push(format!(
             "/Type /Page /Parent 2 0 R /MediaBox [0 0 {w} 800] /Resources <<>>"
         ));
