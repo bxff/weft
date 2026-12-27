@@ -74,6 +74,20 @@ At 2×, a marker crossed a tile boundary and the browser drew a black pixel wher
 
 To regenerate all three renders, follow the [build instructions](https://github.com/bxff/weft/tree/main/apps/web/bench/ink-parity#rebuild-the-other-renders) and run `bun run bench:ink --rebuild /path/to/librm_lines.dylib`. If you have a Paper Pro, you can also [check your own captures](https://github.com/bxff/weft/tree/main/apps/web/bench/ink-parity#check-your-own-tablet-captures) against the published references.
 
+## Handwriting that follows text
+
+A stroke beside a word can move when you edit the text above it. The page stores the pen samples relative to an anchor, such as a character or the end of the text. If a word wraps onto another line, weft has to find the new position of the anchor before drawing the stroke.
+
+We test this by editing two copies of a page. For example, we paste a word into one copy and type it a character at a time into the other, then save and reopen the second copy. The letters may have different IDs, but the lines should break in the same places and the ink should land on the same pixels.
+
+```sh
+bun run bench:ink:explore --text --seed 7 --runs 128
+```
+
+Run this from the repository root after installing the dependencies above. The fuzzer generates 128 sequences of edits. After each edit it checks the text layout and compares the ink drawn by weft’s reference renderer and browser worker. If a check fails, it removes edits and characters to isolate the problem. The [benchmark instructions](https://github.com/bxff/weft/tree/main/apps/web/bench/ink-parity#fuzz-typed-text-and-anchored-ink) explain how to replay a failure and how to try six independent edits in all 720 orders.
+
+The editor and the code that positions handwriting use the same line breaker. That once hid a bug. After [erasing one line of text](/blog/one-line-too-many), the pencil stroke moved up two lines and still lined up with the text. We now check that removing the first line of a paragraph leaves the same line breaks and widths in the rest of the paragraph.
+
 ## How we made the comparison
 
 We checked these versions on **27 December 2026**. The reference was a reMarkable Paper Pro running firmware **3.29.1.0**. Within each row, all renderers use the same file, viewport and white background. The tablet capture comes from the display buffer before the e-ink screen refreshes.

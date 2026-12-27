@@ -183,8 +183,8 @@ for (const width of [320, 790, 791, 1440]) {
 }
 
 for (const { width, javaScriptEnabled, paths } of [
-    { width: 320, javaScriptEnabled: false, paths: ['/docs', '/privacy', '/terms', '/blog', '/blog/fuzzing-weft-against-xochitl'] },
-    { width: 1440, javaScriptEnabled: true, paths: ['/', '/docs', '/privacy', '/blog', '/blog/how-weft-talks-to-xochitl'] },
+    { width: 320, javaScriptEnabled: false, paths: ['/docs', '/privacy', '/terms', '/blog', '/blog/fuzzing-weft-against-xochitl', '/blog/one-line-too-many'] },
+    { width: 1440, javaScriptEnabled: true, paths: ['/', '/docs', '/privacy', '/blog', '/blog/how-weft-talks-to-xochitl', '/blog/one-line-too-many'] },
 ]) {
     test(`the X logo links to Weft at ${width}px`, async ({ browser, baseURL }) => {
         const page = await browser.newPage({ baseURL, javaScriptEnabled, viewport: { width, height: 800 },

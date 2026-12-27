@@ -155,6 +155,45 @@ bun run bench:ink:explore --replay /tmp/ink.json
 
 A seed repeats a campaign on the same code. Changes to renderer branches can change which drawings survive, so keep the JSON for comparing revisions. Matching paths can share mistakes. Use the captured pages above or test fresh files on a tablet for independent evidence.
 
+### Fuzz typed text and anchored ink
+
+A stroke can follow a character as a paragraph wraps. To test that placement, keep the pen samples fixed and edit the text around them.
+
+```sh
+bun run bench:ink:explore --text --seed 7 --runs 128 --out /tmp/reflow.json
+bun run bench:ink:explore --text --fresh --seed 7 --runs 128
+```
+
+Each [history](text-scenes.ts) starts with a synthetic v6 page, one stroke and a text column. The generator types, erases, changes marks and paragraph styles, moves and resizes the column and changes what the stroke follows. It also moves, rotates, scales and replaces ink. Some histories measure a run of text, set the column to fit it exactly or miss by 1/64 of an ink unit, and keep typing. Others start with formatting marks from a second author. Anchors can follow the start or end of the text, a newline, a character, the second half of a UTF-16 pair or an absent ID. Erasing the target leaves its deleted record in the file.
+
+[After each operation](text-history.ts), we compare a live page with a copy edited one Unicode scalar at a time and reopened from the file. The two copies can allocate different IDs. We check the visible text against a plain string, track the marks on surviving characters, and check paragraph styles against the requested edits. Removing the first visual line must leave the same breaks and widths in the rest of that paragraph.
+
+The [editor check](text-view.ts) uses the production controller with a one-stroke store. It checks the lines painted by the SVG renderer, the column bounds, anchor offsets, pencil grain, drag preview and saved samples. The worker and reference then render the ink in a small viewport around the stroke. The public run uses weft’s open font metrics and a fallback advance for unmeasured characters. It compares text positions and ink pixels. It does not rasterise the tablet’s fonts.
+
+`frames` counts edits. `textCovered` and `editCovered` count observed branch outcomes in the editor and in the file and operation code. Both are included in `covered`. A failure reports the original history’s iteration and the zero-based step in the reduced history. Step `-1` is the imported page before any edits. The reducer removes edits and Unicode scalars while keeping the same kind of failure. If the run writes a file, replay it without the probes.
+
+```sh
+bun run bench:ink:explore --replay /tmp/reflow.json
+```
+
+Replay detects a text history automatically. Keep `--gpu` for separate ink-only runs. If you have an authorised local font profile, set `WEFT_INK_FONT_PROFILE` to the path of the generated JSON before running the text explorer. It loads in memory. A private replay records the profile’s SHA-256 digest and requires an identical profile. Keep the profile and font files outside the checkout.
+
+#### Change the order of independent edits
+
+Start with `AB`, a newline and `Z`. Anchor a stroke to B. Insert `Testing ` at the start, erase B, make Z bold and italic, change the first paragraph’s style, move and resize the column, and move the stroke. B stays third from the end until erased. Z stays last. That choice of targets lets us change the order without changing the intended result.
+
+```sh
+WEFT_INK_ALL_ORDERS=1 bun test apps/web/bench/ink-parity/text-history.test.ts -t 'independent edits'
+```
+
+This runs all 720 orders for each of nine pens. Within each set we compare the final samples, grain origin, viewport and ink pixels. We check both edit histories at every step and rasterise only the final frame. The ordinary unit test fixes the insertion and deletion first and tries all 24 orders of the other four edits.
+
+#### Limits of the comparison
+
+- The editor and the anchor resolver both call [the line breaker](../../src/lib/tldraw/text-metrics.ts). The redraw and reopen checks can agree on a shared error. For a worked example, see [One line too many](../../src/lib/docs/content/posts/one-line-too-many.md).
+- [Notebook covers](../../src/lib/cover-render.ts) also use the column layout and anchor resolver. The text explorer uses one anchored layer. It does not check nested anchor precedence, thumbnail resampling, browser font substitution, composition input or the tablet’s camera. The [CLI preview](../../../cli/src/scene.ts) reports omissions for native text and anchored groups.
+- The public ink captures above do not certify new text histories. To check a case on hardware, keep the exact input file, record the firmware, zoom and orientation, and compare two settled captures of the same region. Verify the returned page before attributing a mismatch to the renderer.
+
 ### Test fresh pages on a tablet
 
 Use a fresh directory for each set. This example generates nine pages. Replace the seed and page count in both commands to try a different range. Add `--mixed` to both Bun commands for a page of fresh short paths from the explorer. Each seed packs a new set of paths at whole-pixel offsets, skipping anchors, white ink and custom colours. The central row and column sample both sides of the tile boundary. Use `--endpoints` in both commands instead of the seed and page count for the boundary grids.
