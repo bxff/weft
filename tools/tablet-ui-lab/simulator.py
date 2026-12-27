@@ -77,7 +77,20 @@ class Reader:
     def revoke(self):
         # Even lock -> unlock or A -> B -> A with identical values is a new session.
         self.session = object()
+        self._pending = None
         self._panel = None
+
+    def observe(self, offer):
+        """The owner invalidates old input before any asynchronous delivery."""
+        self.revoke()
+        self._pending = (offer, self.clock() + 60)
+        return self.session
+
+    def consume(self, ticket):
+        if ticket is not self.session:
+            return None
+        snapshot, self._pending = self._pending, None
+        return snapshot
 
     def turn(self):
         self.page = (self.page + 1) % len(self._sections)
@@ -208,11 +221,12 @@ class Bridge:
         self.state = state
         self.single = asyncio.Lock()
 
-    async def observe(self, offer, data, grant, timeout=3):
-        """Only this optional task waits. Coalesce changes while the child runs."""
-        self.reader.revoke()
-        session = self.reader.session
-        expires = self.reader.clock() + 60
+    async def activate(self, session, data, grant, timeout=3):
+        """A delayed task must never turn an old offer into a fresh session."""
+        snapshot = self.reader.consume(session)
+        if snapshot is None:
+            return "superseded"
+        offer, expires = snapshot
         if not isinstance(offer, Offer) or offer.unlocked is not True:
             return "unavailable"
         if offer.build not in (A, B) or offer.protocol != "sim-reader/1":
@@ -275,7 +289,8 @@ async def demo(state):
     bridge = Bridge(reader, state)
     for build in (A, replace(A, ui_build="unknown"), B, A):
         offer = Offer(build, "sim-reader/1", SUPPORTED, True)
-        result = await bridge.observe(offer, data, MEETING)
+        ticket = reader.observe(offer)
+        result = await bridge.activate(ticket, data, MEETING)
         if reader.panel:
             reader.tap(reader.panel, "Actions")
             print(
