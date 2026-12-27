@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { DataStream, END_MARKER, PaperProPen, Pen, PenColor, TagType } from "@weft/rm-format";
 import { placeNativeLine, rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk, type NativeStroke } from "../src/paper-pro";
 
@@ -41,6 +41,40 @@ test("pencil grain follows the text anchor without changing the stored points", 
   const pageOnly = { ...line, points: placed.points };
   expect(digest([{ line: placed }], view)).not.toBe(digest([{ line: pageOnly }], view));
   expect(line).toEqual(original);
+});
+
+test("compiled pencils keep fractional grain anchors across tiles and worker bands", async () => {
+  const { compiledInk } = await import("../src/paper-pro/compiled-ink");
+  const paint = compiledInk(new WebAssembly.Module(await Bun.file(new URL("../native/ink.wasm", import.meta.url)).arrayBuffer()));
+  const fallback = spyOn(await import("../src/paper-pro/rasterize"), "paintReferenceStroke");
+  try {
+    for (const scale of [0.75, 45 / 52, 1, 2, 5, 8]) {
+      const view = { ...camera, x: 80 - 810, y: 64 - 1080, scale, rasterScale: scale };
+      // The geometry straddles both seams. A move need not move the text anchor.
+      const strokes = [PaperProPen.PENCIL_2, PaperProPen.MECHANICAL_PENCIL_2].map((tool, i) => {
+        const { line } = stroke(tool, i ? PenColor.RED : PenColor.BLUE, !!i);
+        const anchor = i ? { dx: 324.375, dy: -147.625 } : { dx: -464, dy: 684.875 };
+        return { line: placeNativeLine(line, 810 / scale, 1080 / scale - 34, anchor) };
+      });
+      const expected = rasterizePaperProInk(strokes, view);
+      expect(expected.some(byte => byte !== 255)).toBe(true);
+      expect(paint(strokes, view)).toEqual(expected);
+      for (const [start, end] of [[0, 61], [61, view.height]] as const) {
+        const band = { ...view, y: view.y - start, height: end - start };
+        expect(paint(strokes, band)).toEqual(expected.subarray(start * view.width * 4, end * view.width * 4));
+      }
+      const rgb = new Uint32Array(expected.buffer);
+      for (let i = 0; i < rgb.length; i++) if (rgb[i] === 0xffffffff) rgb[i] = 0;
+      expect(paint(strokes, view, {})).toEqual(expected);
+    }
+    expect(fallback).not.toHaveBeenCalled();
+    const far = stroke(PaperProPen.PENCIL_2);
+    far.line.grainOrigin = { dx: 2 ** 32, dy: 0 };
+    expect(paint([far], camera)).toEqual(rasterizePaperProInk([far], camera));
+    expect(fallback).toHaveBeenCalledTimes(1);
+  } finally {
+    fallback.mockRestore();
+  }
 });
 
 const pens = [

@@ -108,6 +108,10 @@ The fuzzer compares the TypeScript renderer with the compiled worker at seven sc
 
 The WebGL check requires Playwright Chromium (`bunx playwright install chromium`). It reads back the editor’s retained canvas, composites the ink over white and compares the result with the Paper Pro crops. This covers the 97 pages eligible for that path. Fouz’s anchored drawing uses the worker. This check excludes editor chrome, CSS scaling, gestures and the physical e-ink refresh.
 
+The same command zooms in on a marker that crosses the second tile at 2×. It then keeps each generated scene loaded while changing the zoom six times. These 162 views compare every RGB channel in the viewport against the software renderer. They exercise the clipping that changes with zoom. Only the 1× captures in the generated suite come from the tablet.
+
+The worker uses WebAssembly for most pens. It calls the TypeScript reference code for highlighters and shaders. Some samples use only those tools. Agreement on those samples checks how the worker combines strokes. The independent reference for the pixels is the tablet capture.
+
 ### Test fresh pages on a tablet
 
 Use a fresh directory for each set. This example generates nine pages. Replace the seed and page count in both commands to try a different range. Use `--endpoints` in both commands instead of the seed and page count for the boundary grids.

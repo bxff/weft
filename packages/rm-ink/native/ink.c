@@ -47,6 +47,10 @@ typedef struct {
     float forceLow, forceHigh, radius;
     uint8_t *alpha;
     unsigned opacity;
+#ifndef WEFT_ROW_COMMANDS
+    float paperX, paperY;
+    int fractional;
+#endif
 } View;
 static uint8_t perm[512], paper[256 * 256];
 
@@ -62,12 +66,13 @@ API uintptr_t permutation(void) {
 static inline unsigned lattice(int x, int y) {
     return (perm[perm[y & 255] + (x & 255)] * 65025u) >> 16;
 }
+static inline unsigned paper_noise(unsigned coarse, unsigned medium, unsigned fine) {
+    return (7 * (2 * coarse / 6 + 3 * medium / 6 + fine / 6)) >> 3;
+}
 API void prepare_paper(void) {
     for (int y = 0; y < 256; y++)
         for (int x = 0; x < 256; x++)
-            paper[y * 256 + x] =
-                (7 * (2 * lattice(x, y) / 6 + 3 * lattice(3 * x, 3 * y) / 6 + lattice(7 * x, 7 * y) / 6)) >>
-                3;
+            paper[y * 256 + x] = paper_noise(lattice(x, y), lattice(3 * x, 3 * y), lattice(7 * x, 7 * y));
 }
 static inline unsigned noise(float x, float y) {
     int i = (int)x - (x < 0), j = (int)y - (y < 0);
@@ -106,8 +111,11 @@ static inline __attribute__((always_inline)) void pixel(View *view, int x, int y
                 threshold *= madd(-t * t, madd(-t, 2, 3), 1);
             }
         }
-        int paperx = px - view->ox, papery = py - view->oy;
-        int base = paper[(papery & 255) * 256 + (paperx & 255)];
+        float paperX = x - view->paperX, paperY = y - view->paperY;
+        unsigned base = view->fractional
+                            ? paper_noise(noise(paperX, paperY), noise(3 * paperX, 3 * paperY),
+                                          noise(7 * paperX, 7 * paperY))
+                            : paper[((int)paperY & 255) * 256 + ((int)paperX & 255)];
         if (base > threshold)
             return;
         if (base + 31 <= threshold || base + (noise(v.u, v.v) >> 3) <= threshold) {
@@ -589,15 +597,27 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
 }
 API void paint(uint32_t *pixels, int w, int h, int ox, int oy, double scale, int brush, const Point *points,
                int count, double length, uint32_t color, int precise, int left, int top, int right,
-               int bottom, int transparent, uint8_t *alpha, unsigned opacity) {
+               int bottom, int transparent, uint8_t *alpha, unsigned opacity
+#ifndef WEFT_ROW_COMMANDS
+               , double anchorX, double anchorY
+#endif
+               ) {
     View v = {pixels, color, w, h, 0, 0, ox, oy, scale, brush, transparent};
     v.alpha = alpha;
     v.opacity = opacity;
     int firstX = ox + (int)__builtin_floor((MAX(0, left) - (double)ox) / TW) * TW;
     int firstY = oy + (int)__builtin_floor((MAX(0, top) - (double)oy) / TH) * TH;
     for (v.ty = firstY; v.ty < MIN(h, bottom); v.ty += TH)
-        for (v.tx = firstX; v.tx < MIN(w, right); v.tx += TW)
+        for (v.tx = firstX; v.tx < MIN(w, right); v.tx += TW) {
+#ifndef WEFT_ROW_COMMANDS
+            // Only the paper follows the anchor. Round once in tile coordinates,
+            // independently of the worker band or screen origin.
+            v.paperX = (float)(ox - v.tx + anchorX);
+            v.paperY = (float)(oy - v.ty + anchorY);
+            v.fractional = v.paperX != FLOOR(v.paperX) || v.paperY != FLOOR(v.paperY);
+#endif
             mesh(&v, points, count, length, precise && solid(brush));
+        }
 }
 
 API void present(uint32_t *pixels, int count, int tinted, uint32_t rgb) {

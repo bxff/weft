@@ -1,6 +1,6 @@
 import { meshSurface } from "../../src/lib/tldraw/scene-mesh";
 import { RmDocument } from "@weft/rm-format";
-import type { NativeCamera } from "@weft/rm-ink/paper-pro";
+import { rasterizePaperProInk, type NativeCamera } from "@weft/rm-ink/paper-pro";
 import { strokesFor } from "./strokes";
 
 const surface = document.createElement("canvas");
@@ -12,7 +12,6 @@ const bytes = (s: string) => Uint8Array.from(atob(s), (x) => x.charCodeAt(0));
 const render: Render = async (input, png, view, [left, top, right, bottom]) => {
   const strokes = strokesFor(RmDocument.parse(bytes(input)));
   if (strokes.some((s) => s.line.grainOrigin)) return "worker";
-  const { width, height } = view;
   const image = await createImageBitmap(new Blob([bytes(png)], { type: "image/png" }), {
     colorSpaceConversion: "none",
   });
@@ -23,8 +22,14 @@ const render: Render = async (input, png, view, [left, top, right, bottom]) => {
   image.close();
   const stock = context.getImageData(0, 0, canvas.width, canvas.height).data;
   mesh.load(strokes);
-  surface.width = width;
-  surface.height = height;
+  compare(view, stock, [left, top, right, bottom], "tablet");
+  return "mesh";
+};
+
+function compare(view: NativeCamera, expected: Uint8ClampedArray, [left, top, right, bottom]: number[], source: string) {
+  const { width, height } = view;
+  if (surface.width !== width) surface.width = width;
+  if (surface.height !== height) surface.height = height;
   mesh.paint(view);
   const pixels = new Uint8Array(width * height * 4);
   gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
@@ -37,16 +42,28 @@ const render: Render = async (input, png, view, [left, top, right, bottom]) => {
       const paper = 255 - pixels[i + 3];
       for (let k = 0; k < 3; k++) {
         const actual = Math.min(255, pixels[i + k] + paper);
-        if (actual !== stock[j + k])
-          throw Error(`(${x}, ${y}) channel ${k}: WebGL ${actual}, tablet ${stock[j + k]}`);
+        if (actual !== expected[j + k])
+          throw Error(`${view.scale}× (${x}, ${y}) channel ${k}: WebGL ${actual}, ${source} ${expected[j + k]}`);
       }
     }
   }
-  return "mesh";
-};
+}
+
+// Retain a single loaded scene while the zoom changes, as the editor does.
+function zoom(input: string, views: NativeCamera[]) {
+  const strokes = strokesFor(RmDocument.parse(bytes(input)));
+  if (!strokes.length || strokes.some((s) => s.line.grainOrigin)) throw Error("Expected retained ink");
+  mesh.load(strokes);
+  for (const view of views) {
+    const expected = rasterizePaperProInk(strokes, view);
+    compare(view, expected, [0, 0, view.width, view.height], "reference");
+  }
+}
 declare global {
   interface Window {
     renderInkProbe: Render;
+    zoomInkProbe: typeof zoom;
   }
 }
 window.renderInkProbe = render;
+window.zoomInkProbe = zoom;

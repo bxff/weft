@@ -49,10 +49,10 @@
         </table>
     </div>
     <div class="copy">
-        <h2 id="ink-heading">100% ink parity</h2>
+        <h2 id="ink-heading">A pixel-by-pixel ink test</h2>
         <p>
-            At 1× zoom, weft matched the reMarkable Paper Pro pixel for pixel
-            on all 14 pages in our public ink benchmark.
+            We compared 14 pages at 1× zoom. Every pixel in the measured areas
+            matched the reMarkable Paper Pro.
         </p>
         <p>
             We ran the same files through two open-source tools, the librm_lines
