@@ -1421,7 +1421,7 @@ export class Library {
         // A scratch download cannot contain this browser's queued edits.
         const mayTransfer = () => active() && !session.trash.has(document)
         const canDownload = async () => {
-            if (slot.local && (await LocalLog.pendingStreams(store)).includes(book.library)) return false
+            if (slot.local && await LocalLog.hasPending(store, book.library)) return false
             return mayTransfer()
         }
         // A scratch reader verifies the same sheet as a locally opened book.
@@ -1429,7 +1429,7 @@ export class Library {
         const offer = async (tag: string, limit: PreviewAllowance, sent: () => void) => {
             const current = candidate
             if (!current?.input || !current.image || current.tag !== tag || !mayTransfer() || limit.requests <= 0 ||
-                (await LocalLog.pendingStreams(store)).includes(book.library) || !mayTransfer()) return
+                await LocalLog.hasPending(store, book.library) || !mayTransfer()) return
             const vault = Vault.from_hex(book.library, book.key)
             let data: Uint8Array | undefined
             try { data = paperPacket(vault, current) } finally { vault.free() }

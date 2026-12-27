@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { expect, test } from '@playwright/test'
 import ts from 'typescript'
 
-test('large backing buffers do not inflate persisted IndexedDB views', async ({ page }) => {
+test.beforeEach(async ({ page }) => {
     await page.goto('/api/health')
     const source = readFileSync(new URL('../packages/sync-engine/src/storage.ts', import.meta.url), 'utf8')
     const bundle = ts.transpileModule(source, {
@@ -10,7 +10,27 @@ test('large backing buffers do not inflate persisted IndexedDB views', async ({ 
     }).outputText
     await page.addScriptTag({ type: 'module', content: bundle + '\nObject.assign(window, { IdbStorage })' })
     await page.waitForFunction(() => 'IdbStorage' in window)
+})
 
+test('checking for pending edits bounds the notebook prefix without listing keys', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+        const { IdbStorage } = window as unknown as { IdbStorage: typeof import('../packages/sync-engine/src/storage').IdbStorage }
+        const disk = new IdbStorage('weft-encrypted/pending')
+        const base = 'v3/send/' + 'f'.repeat(32), prefix = base + '/'
+        disk.keys = async () => { throw Error('Enumerated the outbox') }
+        for (const other of [base, base + '0', base + '0/', base + '.mine']) await disk.set(other, Uint8Array.of(1))
+        const none = await disk.hasPrefix(prefix)
+        await disk.set(prefix, Uint8Array.of(255))
+        const damaged = await disk.hasPrefix(prefix)
+        await disk.delete(prefix)
+        const rows = Array.from({ length: 512 }, (_, i) => [prefix + i, Uint8Array.of(1)] as const)
+        await disk.update([], () => ({ result: undefined, writes: rows }))
+        return [none, damaged, await disk.hasPrefix(prefix)]
+    })
+    expect(result).toEqual([false, true, true])
+})
+
+test('large backing buffers do not inflate persisted IndexedDB views', async ({ page }) => {
     const result = await page.evaluate(async () => {
         const { IdbStorage } = window as unknown as { IdbStorage: typeof import('../packages/sync-engine/src/storage').IdbStorage }
         const buffer = new Uint8Array(64 * 1024 * 1024)

@@ -74,6 +74,11 @@ export function notifyBrowser(store: KeyValueStorage, field: BrowserField) {
     }
 }
 
+function outboxPrefix(stream: string) {
+    if (typeof stream !== 'string' || !scope.test(stream)) throw Error('Invalid log scope')
+    return queue + stream + '/'
+}
+
 function location({ writer, seq }: Receipt) {
     if (!digest.test(writer) || !counter(seq) || !seq) throw Error('Invalid save ID')
     return writer + '/' + String(seq).padStart(16, '0')
@@ -120,11 +125,11 @@ export class LocalLog {
     constructor(private readonly store: KeyValueStorage, private readonly stream: string,
         lineage: string | undefined, private readonly wrapper: Wrapper, private readonly owner?: string) {
         this.lineage = lineage ?? stream
-        if (!scope.test(stream) || !scope.test(this.lineage)) throw Error('Invalid log scope')
+        this.outbox = outboxPrefix(stream)
+        if (!scope.test(this.lineage)) throw Error('Invalid log scope')
         if (owner !== undefined && (!digest.test(owner) || this.lineage === stream)) throw Error('Invalid branch owner')
         this.root = 'v3/' + stream + '/'
         this.authorKey = 'v3/native/' + this.lineage
-        this.outbox = queue + stream + '/'
         this.epoch = this.root + 'changed'
     }
 
@@ -325,6 +330,13 @@ export class LocalLog {
             writes.push([this.objectKey(id), bytes])
         }
         return [...needed].map(id => this.objectKey(id))
+    }
+
+    // Even a damaged marker can represent an unsent edit. Only its key
+    // matters here, and a preview needs just one stream.
+    static async hasPending(store: KeyValueStorage, stream: string) {
+        const prefix = outboxPrefix(stream)
+        return store instanceof IdbStorage ? store.hasPrefix(prefix) : (await store.keys(prefix)).length > 0
     }
 
     static async pendingStreams(store: KeyValueStorage) {
