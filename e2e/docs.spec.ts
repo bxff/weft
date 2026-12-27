@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 
 for (const width of [320, 1440]) {
-    test(`the reader can find the Rust SDK and blog at ${width}px`, async ({ page }) => {
+    test(`the reader can find the Rust SDK, blog and Mac preview at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 800 })
         await page.goto('/docs')
         const docs = page.getByRole('navigation', { name: 'Documentation' })
@@ -9,7 +9,7 @@ for (const width of [320, 1440]) {
         await expect(docs.getByRole('heading')).toHaveText(['Users', 'Developers'])
         const groups = docs.locator('section')
         await expect(groups.first().getByRole('link')).toHaveText([
-            'Getting started', 'Library and PDFs', 'Editing and sync', 'Paired sync', 'Connect an agent',
+            'Getting started', 'Library and PDFs', 'Editing and sync', 'Weft on a Mac', 'Paired sync', 'Connect an agent',
         ])
         await expect(groups.first().getByRole('link', { name: 'Connect an agent' })).toHaveAttribute('href', '/docs/mcp')
         await expect(groups.last().getByRole('link', { name: 'MCP reference' })).toHaveAttribute('href', '/docs/mcp-reference')
@@ -40,6 +40,12 @@ for (const width of [320, 1440]) {
         await expect(page).toHaveURL(/\/blog$/)
         await header.getByRole('link', { name: 'Docs' }).click()
         await expect(page).toHaveTitle('Getting started · weft')
+
+        if (width === 320) await page.locator('.wf-docs-nav-trigger').press('Enter')
+        await groups.first().getByRole('link', { name: 'Weft on a Mac' }).press('Enter')
+        await expect(page).toHaveURL(/\/docs\/mac$/)
+        await expect(page.getByRole('heading', { name: 'Send a drawing to your tablet' })).toBeVisible()
+        await expect(page.locator('main')).toContainText('Settings → Cloud → Check sync')
     })
 }
 
