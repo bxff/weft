@@ -192,10 +192,17 @@ const flags = (() => {
 if (flags.help && (command === 'setup' || command === 'doctor' || command === 'uninstall')) {
     const connection = '[--host USER@HOST] [--password X] [--dry-run]'
     if (command === 'setup') {
-        console.log('Usage: weft setup [--connect SITE | --profile FILE] [--release TAG --no-auto-reinstall | --companion PATH]')
-        console.log('                 [--store-timeout ms] [--experimental-rm2] ' + connection)
-        console.log('       weft setup --paired-profile FILE [--release TAG] | weft setup --weft-only')
-        console.log('For an existing tablet, omit --connect and keep the installed profile.')
+        console.log('Usage: weft setup --release TAG --no-auto-reinstall [options]')
+        console.log('       weft setup --companion PATH [--no-auto-reinstall] [options]')
+        console.log('       weft setup --paired-profile FILE --release TAG')
+        console.log('       weft setup --weft-only')
+        console.log('The npm package does not include the tablet companion. For paired setup, use --release.')
+        console.log('When installing from a built checkout, you can omit both --release and --companion.')
+        console.log('--weft-only switches back to the companion already on the tablet.')
+        console.log('For a new or reset tablet, add --connect SITE or --profile FILE.')
+        console.log('To reinstall, keep your release or companion options. Omit --connect to reuse the profile.')
+        console.log('Setup options  [--store-timeout ms] [--experimental-rm2]')
+        console.log('Connection     ' + connection)
         console.log('Back up your tablet before setup. See https://weft.page/install')
     } else {
         console.log(`Usage: weft ${command} ${connection}`)
@@ -1223,8 +1230,8 @@ switch (command) {
         uninstall()
         break
     default:
-        console.log('usage: weft <setup [--connect SITE | --profile tablet.json] [--companion PATH | --release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2]|doctor|uninstall> --host root@10.11.99.1 [--password X] [--dry-run]')
-        console.log('       weft setup --paired-profile PROFILE | weft setup --weft-only')
+        console.log('usage: weft <setup|doctor|uninstall> [options]')
+        console.log('       weft setup --help  Show tablet release and local build options')
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         console.log(`       ${restoreUsage} (import a stock USB backup)`)
         console.log(`       ${captureUsage} (check a held archive locally)`)

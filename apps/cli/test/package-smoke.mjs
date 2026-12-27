@@ -36,6 +36,11 @@ try {
         assert.ok(help.includes(subcommand))
     }
     assert.doesNotMatch(help, /restore-notebook|restore-duplicate/)
+    assert.match(help, /weft setup --help/)
+    const setupHelp = run(bin, ['setup', '--help'], consumer)
+    assert.match(setupHelp, /weft setup --release TAG --no-auto-reinstall/)
+    assert.match(setupHelp, /weft setup --companion PATH/)
+    assert.match(setupHelp, /weft setup --paired-profile FILE --release TAG/)
     assert.match(run(bin, ['mcp', '--help'], consumer), /Read-only by default/)
     const tools = JSON.parse(run(bin, ['tool', '--write'], consumer))
     assert.ok(tools.some(t => t.name === 'apply_ops' && t.inputSchema.properties.ops))
