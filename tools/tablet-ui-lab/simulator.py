@@ -70,7 +70,7 @@ class Reader:
         self.document_revision = document_revision
         self._sections = tuple(sections)
         self.clock = clock
-        self.page = 0
+        self.navigate(0)
         self.ink = []
         self.revoke()
 
@@ -93,9 +93,19 @@ class Reader:
         return snapshot
 
     def turn(self):
-        self.page = (self.page + 1) % len(self._sections)
+        self.navigate((self.page + 1) % self.page_count)
+
+    @property
+    def page_count(self):
+        return len(self._sections)
+
+    def navigate(self, index):
+        require(0 <= index < self.page_count, "page outside book")
+        self.view = object()  # Even a turn away and back invalidates a queued command.
+        self.page = index
 
     def draw(self, stroke):
+        self.view = object()  # An outstanding jump must not interrupt fresh ink.
         self.ink.append((self.page, stroke))
 
     @property
@@ -129,7 +139,7 @@ class Reader:
     def tap(self, panel, label):
         if panel is None or panel is not self.panel or label not in panel.labels:
             return False
-        self.page = self._sections.index(label)
+        self.navigate(self._sections.index(label))
         return True
 
 
@@ -137,7 +147,7 @@ class LaunchCancelled(Exception):
     """Reservation was made but no child has been authorized yet."""
 
 
-def run_host(data, timeout, inactive):
+def run_host(data, timeout, inactive, command=None):
     """One private request. Read at most 257 bytes, including any trailing frame."""
     deadline = time.monotonic() + timeout
     with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryFile(dir=scratch) as source:
@@ -149,7 +159,7 @@ def run_host(data, timeout, inactive):
         if time.monotonic() >= deadline:
             raise TimeoutError
         with subprocess.Popen(
-            HOST,
+            HOST if command is None else command,
             cwd=scratch,
             env={},
             stdin=source,
@@ -179,32 +189,42 @@ def run_host(data, timeout, inactive):
     return json.loads(reply.decode("utf-8"))
 
 
-def attempt(state, build, grant, data, timeout, inactive):
+def marker_path(state, build, digest):
+    profile = hashlib.sha256(json.dumps(astuple(build)).encode()).hexdigest()
+    return state / f"{profile}-{digest}"
+
+
+def guarded(state, build, digest, invoke):
     # A pre-existing marker, even empty or from an interrupted run, denies launch.
     # The directory belongs to this experiment, never to the stock reader.
-    profile = hashlib.sha256(json.dumps(astuple(build)).encode()).hexdigest()
-    marker = state / f"{profile}-{grant.package_sha256}"
+    marker = marker_path(state, build, digest)
     try:
         with marker.open("xb") as pending:
             os.fsync(pending.fileno())
     except FileExistsError:
-        return "quarantined"
+        return "quarantined", None
     directory = os.open(state, os.O_RDONLY)
     try:
         os.fsync(directory)
     finally:
         os.close(directory)
-    status = "ready"
     try:
-        require(run_host(data, timeout, inactive) == list(grant.labels), "unapproved reply")
+        result = "ready", invoke()
     except LaunchCancelled as skipped:
-        status = str(skipped)
+        result = str(skipped), None
     except (TimeoutError, subprocess.TimeoutExpired):
-        return "host timeout"
+        return "host timeout", None
     except (OSError, ValueError, RecursionError):
-        return "host failure"
+        return "host failure", None
     marker.unlink()
-    return status
+    return result
+
+
+def attempt(state, build, grant, data, timeout, inactive):
+    def verify():
+        require(run_host(data, timeout, inactive) == list(grant.labels), "unapproved reply")
+
+    return guarded(state, build, grant.package_sha256, verify)[0]
 
 
 def valid_capabilities(names):
@@ -213,6 +233,23 @@ def valid_capabilities(names):
         and len(names) <= 16
         and all(isinstance(name, str) and 0 < len(name) <= 64 for name in names)
     )
+
+
+async def supervise(reader, session, operation, *args):
+    job = asyncio.create_task(asyncio.to_thread(operation, *args))
+    try:
+        return await asyncio.shield(job)
+    except asyncio.CancelledError:
+        if session is reader.session:
+            reader.revoke()
+        # Even repeated cancellation must not release the slot before cleanup.
+        cleanup = asyncio.gather(job, return_exceptions=True)
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                continue
+        raise
 
 
 class Bridge:
@@ -259,22 +296,18 @@ class Bridge:
         async with self.single:
             if reason := inactive():
                 return reason
-            operation = asyncio.create_task(
-                asyncio.to_thread(attempt, self.state, offer.build, grant, data, timeout, inactive)
-            )
             try:
-                status = await asyncio.shield(operation)
-            except asyncio.CancelledError:
-                if session is self.reader.session:
-                    self.reader.revoke()
-                # Even repeated cancellation must not release the lock early.
-                cleanup = asyncio.gather(operation, return_exceptions=True)
-                while not cleanup.done():
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        continue
-                raise
+                status = await supervise(
+                    self.reader,
+                    session,
+                    attempt,
+                    self.state,
+                    offer.build,
+                    grant,
+                    data,
+                    timeout,
+                    inactive,
+                )
             except OSError:
                 return "state unavailable"
             if status != "ready":

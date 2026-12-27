@@ -1,8 +1,33 @@
 # Tablet UI extensions that can disappear safely
 
-**Decision, 27 December 2026.** Start with section tabs compiled into a new, ordinary PDF. A second option is a live panel in a reader we control, such as a companion on the computer. Keep live controls in the stock tablet UI **unavailable** until the owner of that UI offers a revocable surface. No tablet build is qualified here.
+**Decision, 27 December 2026.** Build a developer platform around optional, isolated controls. A reader we control can offer this contract today. A live stock toolbar on reMarkable remains blocked by the absence of a documented, independently revocable UI surface. No tablet build is qualified. Linked PDFs are a separate document feature.
 
 An update can preserve the extension, remove just the extension, or take down the editor with it. Only the first two outcomes are acceptable. We cannot promise the first on every future release. Keep [automatic updates](https://support.remarkable.com/s/article/Here-s-how-reMarkable-rolls-out-software-updates) on, even if no compatible extension is available. Never put an extension on the path to boot, unlock, input, saving, sync or the next update.
+
+## A developer API for actual controls
+
+The user installs **Pin and return** and **Review by fives**. The first developer supplies [a bookmark function](../tools/tablet-ui-lab/bookmark.wat), the second [a navigation function](../tools/tablet-ui-lab/review.wat). The [reader window](../tools/tablet-ui-lab/window.py) owns the toolbar, page model, pen and input. Turn pages or write even when every add-on is absent. This window runs on a computer. No stock tablet code runs in the lab.
+
+The [owner](../tools/tablet-ui-lab/controls.py) holds an approval for the exact module SHA-256, book revision and ordered pairs of label and allowed effect. These hard-coded receipts stand in for an independently reviewed catalog and local opt-in. The guest cannot change them. On each fresh owner offer the host checks the fictional device profile, unlock state, 60-second lease, protocol and capabilities. Each module needs `position` and every effect on its buttons. Decline an unsupported module before mounting it. Only a tap on a current button can launch a guest.
+
+`sim-buttons/1` has one export. All arguments and the result are signed 32-bit integers.
+
+```text
+press(buttonIndex, currentPage, pageCount, privatePin) -> number
+```
+
+- The button index starts at zero. Pages start at one. The private pin starts at zero and belongs to one module for one reader session. No title, page bytes, notebook ID, system clock or input stream crosses the boundary.
+- A **pin** button can return only the current page. A **jump** button can return zero to do nothing or a valid page in this book. The owner checks the reply and performs the action. It can reject a number outside the book. It cannot establish that a valid page best matches the user's intent.
+- The [disposable worker](../tools/tablet-ui-lab/guest.py) compiles at most 4 KiB of WebAssembly per press with [Wasmtime](https://docs.wasmtime.dev/security.html). No imports or WASI. One instance, zero guest memories or tables, 10,000 units of fuel including initialization. The parent additionally bounds time and output. Compilation is outside fuel accounting. A runtime or compiler defect and host resource exhaustion remain risks. A production worker would still need OS isolation and resource control.
+- Dispatch one request at a time **per module**. Ink, page turns, new permissions, lock, expiration and version changes invalidate pending navigation. A failed module loses its controls and stays quarantined for that digest and build. The second module can still run. The [tests](../tools/tablet-ui-lab/test_controls.py) exercise real traps, infinite loops, wrong signatures, imports, invalid replies, worker loss, interruption and rollback. During a deliberate stall the owner took 36 strokes and turns and the other module navigated successfully.
+
+To try a developer change, copy the lab directory, change both step sizes in `review.wat` from 5 to 3, and run the window. The modified extension disappears because its receipt no longer matches. Review the new module and capabilities, calculate its SHA-256 locally, then update the **test** receipt and labels in `controls.py`. The same code can now run on both fictional builds. A real publisher could never issue their own approval this way.
+
+### The missing tablet interface
+
+The boundary Weft can reuse is the one between a service and its client. Xochitl already knows how to talk to a sync service. We found no equivalent documented request for a third-party control, focus or window. Even [Quill](https://github.com/MaximeRivest/quill/blob/main/README.md), an independent display host, stops Xochitl and owns raw input. A loader or single shared QML shim inside the stock process would put its startup, parsing and rendering back in the failure path. One shim would concentrate maintenance and risk.
+
+For a real tablet, require an existing host-owned slot that disappears on peer loss and cannot obscure unlock or intercept the pen. Without it, ship the runtime only inside a UI we own. A package manager can list compatible modules and disable them independently, but cannot supply that slot. Keep automatic updates on and leave the tablet unchanged when this prerequisite is missing.
 
 ## Start with what the tablet already does
 
@@ -45,14 +70,14 @@ for term in ("remarkable-os<", "remarkable-os<3.30", "qt-resource-rebuilder"):
 
 The cost varies. An [AppLoad packaging change](https://github.com/vellum-dev/vellum/commit/1ee6adeb1742923cdaca1cc1a5b8f02377e6ea0d) kept version 0.6.0 and extended its ceiling from 3.29 to 3.30. A [separate update for 3.29](https://github.com/vellum-dev/vellum/commit/bdc58606116af86887aa2fa18ac274312ff90b3e) touched 41 recipes, including a new BetterTOC release with a new lower and upper bound. [Puzzles](https://github.com/vellum-dev/vellum/commit/be2d2ffbbaef43045d5f5af16e368d0c619a24f6) acquired a ceiling at the **patch build** 3.28.0.172 despite using a launcher. A shared adapter can reduce the number of extension updates, but its own failure must be contained.
 
-## A small contract with two renderers
+## A separate data-only option for document navigation
 
 The [example package](../tools/tablet-ui-lab/meeting.json) requests **Agenda, Notes, Decisions, Actions**. `weft.tabs/1` accepts up to 4 KiB of UTF-8 JSON, one title, two to four unique labels, one prompt per tab and paper chosen from `lines`, `dots` and `tasks`. [The decoder](../tools/tablet-ui-lab/tabs.py) rejects unknown fields, duplicate keys, missing versions and text outside a short ASCII subset. There are no plugins to execute, arbitrary drawing commands, file references, network requests or action URLs.
 
 1. **Workbook, usable off-device now.** [The compiler](../tools/tablet-ui-lab/workbook.py) creates a new PDF with a fixed layout. A tab is a link rectangle pointing directly at a page in that file. A checklist is a printed writing guide. Only the reader handles input and saves handwriting. No daemon, cloud account, tablet version check or companion connection is needed to read the result. Installing a revised design means creating a new copy. Never silently replace existing ink. Removing a package cannot revoke copies already exported.
 2. **Live tabs, simulation only.** [The synthetic reader](../tools/tablet-ui-lab/simulator.py) owns a single optional panel. A separate, fixed Python child turns the manifest into a list of labels and exits. It never receives the notebook, stroke stream, current page or page order. The owner resolves each label to one section within the open book, highlights the current one if permitted and accepts a jump only from its current panel. No arbitrary path, global shortcut or background callback is possible in this language. A real owner should issue opaque section handles bound to a document revision. The lab accepts exact labels only within a single immutable revision.
 
-For a second primitive, a companion could show a bounded status value such as an outstanding review count from its own local data. The owner would format a number and timestamp, expire stale data and offer a single user-initiated action to open a review list **on the companion**. That would require a different capability and consent. A stock battery icon, global floating toolbar, pen remap or split view needs a corresponding vendor surface. A PDF or an off-device button cannot provide it.
+A companion could show a bounded status value such as an outstanding review count from its own local data. The owner would format a number and timestamp, expire stale data and offer a single user-initiated action to open a review list **on the companion**. That would require a different capability and consent. A stock battery icon, global floating toolbar, pen remap or split view needs a corresponding vendor surface. A PDF or an off-device button cannot provide it.
 
 ## KOReader as a compatibility test
 
@@ -108,11 +133,11 @@ The prerequisite for any **live stock** feature is a contract owned by the vendo
 - Keep the public extension schema independent of firmware. For an officially versioned surface qualify one adapter per supported contract. Until compatibility is documented, require an exact, authenticated product/image/UI/adapter tuple plus a behavior probe from the **owner**, even if the version string matches. A version range is a catalog hint. Unknown, expired or revoked evidence keeps that path off. Never discover compatibility by trying candidate patches on a user's tablet.
 - Keep opt-in separate from distribution. Preview the exact content, capability change and target document. Pin publisher, digest and schema in a signed, expiring release index with monotonic revocation state. Verify before staging, activate atomically, reject downgrades of trust data and re-check the **current** policy after a firmware rollback. Deny conflicting claims on one slot. If offline past expiry, lose only live integration. Keep a local disable control independent of the host.
 - Require authenticated, nonblocking, bounded messages, a fresh session per unlock, document or permission change, and owner-enforced expiry even after supervisor death. Use a dedicated unprivileged worker with OS-enforced CPU, memory, disk and process quotas, no device nodes, live files, bus, credentials or network, and cleanup on parent death. Keep a bounded failure log without document data. Persist only extension-private state. An unreadable or future state format must never silently grant access. Recovery of a quarantined release needs a separately reviewed replacement or explicit requalification.
-- The lab models the owner and bridge together in Python. Only the decoder is a real child process. Temporary directories, isolated interpreter flags and a clean environment **do not sandbox arbitrary code**. The demonstration assumes trusted local program files, a private scratch directory, cooperative OS scheduling and delivery of lifecycle events. No signing service, guest runtime, OS sandbox, compositor, durable installation or hardware protocol is implemented.
+- The lab models the owner and bridge together in Python. The tab decoder and the WebAssembly worker run in separate child processes. Temporary directories, isolated interpreter flags and a clean environment **do not sandbox arbitrary code**. The demonstration assumes trusted local program files, a private scratch directory, cooperative OS scheduling and delivery of lifecycle events. There is no signing service, OS sandbox, compositor, durable installation or hardware protocol.
 
 ## Reproduce without a tablet
 
-From the repository root on macOS or Linux, use Python 3.12. The simulator alone uses the standard library. PDF generation and verification use an isolated environment.
+From the repository root on macOS or Linux, use Python 3.12. The simulator alone uses the standard library. The extension runtime and PDF checks use an isolated environment. The optional window needs Python with Tk support.
 
 ```sh
 lab=tools/tablet-ui-lab
@@ -121,11 +146,14 @@ python3 -B "$lab/simulator.py"
 python3 -m venv "$out/env"
 "$out/env/bin/python" -m pip install -r "$lab/requirements.txt"
 "$out/env/bin/python" -B -m unittest discover -v -s "$lab"
+"$out/env/bin/python" -B "$lab/controls.py"
 "$out/env/bin/python" -B "$lab/workbook.py" "$lab/meeting.json" "$out/meeting.pdf"
 echo "$out/meeting.pdf"
 ```
 
-The demo selects Actions on A, drops all tabs on an unknown build, then selects Actions on B and A again. The book's page order differs from the tab order. Stock page turns and all four simulated strokes continue. In a PDF viewer tap **Actions**, then **Notes**, then **Agenda**. The current tab stays dark and the other three link to their own pages.
+For a clickable example run `"$out/env/bin/python" -B "$lab/window.py"` in the same shell. Draw a mark, choose **Pin here**, **Forward five** and **Return**. Choose **Unknown** and keep writing. Choose **Build B** to requalify the controls. The pin resets on a new session. Select a known build again after the 60-second lease expires. Closing the window discards its entire temporary state, including quarantine and ink.
+
+The separate tab demo selects Actions on A, drops all tabs on an unknown build, then selects Actions on B and A again. The book's page order differs from the tab order. Stock page turns and all four simulated strokes continue. In a PDF viewer tap **Actions**, then **Notes**, then **Agenda**. The current tab stays dark and the other three link to their own pages.
 
 [Process tests](../tools/tablet-ui-lab/test_simulator.py) drive drift, stale offers, cancellation, permission loss, malformed output, crashes, rollback and interrupted reservation. A child signals readiness and stalls while the reader accepts 40 strokes and turns. [Workbook tests](../tools/tablet-ui-lab/test_workbook.py) independently parse every link and rectangle across two-, three- and four-tab books, check for unwanted actions and protect an existing output. These results cover only the simulator and generated files.
 
