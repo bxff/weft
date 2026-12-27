@@ -1,11 +1,11 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { Mat } from 'tldraw'
+import { FileHelpers, Mat, type Editor, type SvgExportContext, type TLImageShape } from 'tldraw'
 import { imageCorners } from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink'
 import { StudioController } from './controller'
-import { ImageMeshPreview } from './NativeImageUtil'
+import { ImageMeshPreview, NativeImageUtil } from './NativeImageUtil'
 import { imageFrame, imageTexture, imageVertices } from './image-texture'
 
 const full = [0, 0, 0, 0, 20, 0, 1, 0, 20, 10, 1, 1, 0, 10, 0, 1]
@@ -20,6 +20,36 @@ test('crop coordinates follow the displayed photo through either flip on older W
         expect(v.slice(10, 12)).toEqual([flipX ? 0 : 1, flipY ? 0.25 : 0.75])
         expect(imageTexture(v)).toEqual(texture)
         expect(imageVertices(v, moved, imageTexture(v)!)).toEqual(v)
+    }
+})
+
+test('mesh export inlines original bytes and keeps transient display references out of the SVG', async () => {
+    const mesh = imageFrame({ vertices: full.slice(0, 12), indices: [0, 1, 2] })!.mesh!
+    const shape = { props: { w: 80, h: 40, assetId: 'asset:photo' }, meta: { weftImageMesh: mesh } } as unknown as TLImageShape
+    const editor = { getAsset: () => ({ type: 'image', props: { src: 'asset:weft/temporary' } }) } as unknown as Editor
+    const util = new NativeImageUtil(editor)
+    const url = URL.createObjectURL(new Blob([Uint8Array.of(1, 2, 3)], { type: 'image/png' }))
+    // Substitute Bun's Blob URL reader for the SDK's window.fetch and FileReader.
+    const read = spyOn(FileHelpers, 'urlToDataUrl').mockImplementation(async source => {
+        expect(source).toBe(url)
+        const blob = await (await fetch(source)).blob()
+        return 'data:' + blob.type + ';base64,' + Buffer.from(await blob.arrayBuffer()).toString('base64')
+    })
+    try {
+        const render = (result: string | null) => util.toSvg(shape, {
+            resolveAssetUrl: async (id: string, width: number) => {
+                expect([id, width]).toEqual(['asset:photo', 80])
+                return result
+            },
+        } as unknown as SvgExportContext)
+        const svg = renderToStaticMarkup(await render(url))
+        expect(svg).toContain('data:image/png;base64,AQID')
+        expect(svg).not.toContain('asset:weft/')
+        expect(svg).not.toContain('blob:')
+        expect(await render(null)).toBeNull()
+    } finally {
+        URL.revokeObjectURL(url)
+        read.mockRestore()
     }
 })
 

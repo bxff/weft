@@ -1245,6 +1245,7 @@ test('a list and an image survive reopening on another device', async ({ page, b
     await expect(page.locator('[data-shape-type=device-text]')).toContainText('Child')
     await replay(page, 'Redo')
     await expect(image).toHaveCount(1)
+    await expect.poll(() => image.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(72)
     await image.click()
     await page.keyboard.press('Shift+h')
     await button(page, 'Close').click()
@@ -1261,6 +1262,8 @@ test('a list and an image survive reopening on another device', async ({ page, b
     await unlock(other, key)
     await openNotebook(other, 'Field notes')
     await expect(other.locator('[data-shape-type=image]')).toHaveCount(3)
+    await expect.poll(() => other.locator('[data-shape-type=image] img').evaluateAll(imgs =>
+        imgs.map(img => (img as HTMLImageElement).naturalWidth))).toEqual([72, 72, 72])
     const copies = [...RmDocument.parse(await downloadPage(other)).tree().walk()]
         .flatMap(([, item]) => item.kind === 'image' ? [item.vertices] : [])
     expect(copies.map(v => v.filter((_, i) => i % 4 === 2))).toEqual(Array(3).fill([1, 0, 0, 1]))

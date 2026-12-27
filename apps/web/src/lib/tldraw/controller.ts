@@ -10,6 +10,7 @@ import {
     createShapeId,
     defaultHandleExternalTldrawContent,
     defaultHandleExternalTextContent,
+    inlineBase64AssetStore,
     isShapeId,
     isEqual,
     Mat,
@@ -23,6 +24,7 @@ import {
     type TLAsset,
     type TLInstance,
     type TLAssetId,
+    type TLAssetStore,
     type TLImageShape,
     type TLShapePartial,
     type Editor,
@@ -89,7 +91,7 @@ import {
     type RichLine,
 } from './device-text-richtext'
 import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
-import { ImageLoads, imageDataUrl } from './image-load'
+import { ImageLoads, PENDING_PHOTO, imageObjectUrl, nativeSource, preparePhoto, type LocalPhoto } from './image-load'
 import { clipboardDrawing, prepareClipboardFiles, prepareClipboardImages, type ClipboardImage } from './clipboard'
 import { prepareCanvasPaste, type CanvasPaste } from './canvas-paste'
 import {
@@ -130,6 +132,7 @@ function paintItem(item: SceneItem): item is Line | Image | GlyphRange {
         item.kind === 'glyphRange' && item.rectangles.some(drawableRect)
 }
 
+// Reject the transparent placeholder copied by clients before asset tokens.
 const EMPTY_PHOTO_SRC = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
 type AnchorOffset = { dx: number; dy: number }
 const NO_ANCHOR: AnchorOffset = { dx: 0, dy: 0 }
@@ -336,6 +339,7 @@ export class StudioController {
         if (this.disposed || !this.opts.notebook.current()) return false
         this.editor = editor
         const { notebook } = this.opts
+        this.stopPhotoPlacements = this.watchPhotoPlacements()
         if (!notebook.preview) notebook.journal.doc.assertWritable()
         const photos = notebook.photos
         if (photos) {
@@ -447,10 +451,12 @@ export class StudioController {
                 if (this.textMark && (Object.keys(changes.added).length || Object.keys(changes.removed).length ||
                     Object.keys(changes.updated).some(id => id !== 'shape:device-text'))) this.textMark = undefined
                 for (const record of Object.values(changes.added)) {
+                    if (record.typeName === 'asset') { this.restorePhoto(record.id); continue }
                     this.noteChange(record as TLShape)
                     if (record.typeName === 'binding' && record.type === 'arrow') this.queueArrow(record.fromId)
                 }
                 for (const [before, after] of Object.values(changes.updated)) {
+                    if (after.typeName === 'asset') { this.restorePhoto(after.id); continue }
                     let preservedPose = false
                     if (before.typeName === 'shape' && after.typeName === 'shape' && before.parentId !== after.parentId &&
                         (after.type === 'group' || after.type === 'frame' || after.meta.rmBrush && sameNativeShapeGeometry(before, after))) {
@@ -635,7 +641,9 @@ export class StudioController {
         this.completedDrawUnsub?.()
         this.completedDrawUnsub = undefined
         this.stopPhotos?.()
+        this.stopPhotoPlacements?.()
         this.nativeImages.clear()
+        this.retryPhotos.clear()
         this.onMetaChanged = null
         this.onLayersChanged = null
         if (this.debounce) clearTimeout(this.debounce)
@@ -1360,7 +1368,7 @@ export class StudioController {
     private readonly insertingPhotos = new Set<string>()
 
     private renderInkItems(
-        excluded: Set<string>, localPhoto?: string, grouped?: ReturnType<typeof canvasGroups>['ink'], initial?: InitialInk,
+        excluded: Set<string>, localPhoto?: LocalPhoto, grouped?: ReturnType<typeof canvasGroups>['ink'], initial?: InitialInk,
     ): void {
         const _t = performance.now()
         const doc = this.session.document
@@ -1477,14 +1485,14 @@ export class StudioController {
             }
             // A rebase may refresh the page before the local commit returns.
             // Leave this one placement for its own user-sourced Undo step.
-            if (localPhoto ? item.kind !== 'image' || item.filename !== localPhoto :
+            if (localPhoto ? item.kind !== 'image' || item.filename !== localPhoto.filename :
                 item.kind === 'image' && item.filename && this.insertingPhotos.has(item.filename)) continue
             const native = 'native-' + ref.authorUuid + '-' + ref.clock
             let id = grouped?.get(key)?.id ?? createShapeId(native)
             for (let i = 1; reserved.has(id) || this.editor.getShape(id); i++) id = createShapeId(native + '-' + i)
             reserved.add(id)
             const record = item.kind === 'glyphRange' ? pdfHighlightRecord(id, item, rmArgb ?? undefined, off, page)
-                : item.kind === 'image' ? this.imageRecord(id, item, off) : lineToDrawShape(id, item)
+                : item.kind === 'image' ? this.imageRecord(id, item, off, localPhoto) : lineToDrawShape(id, item)
             if (!record && this.previewPhotos) throw Error('Incomplete mark preview')
             if (!record) continue
             if (record.type === 'draw') {
@@ -1603,6 +1611,7 @@ export class StudioController {
         id: TLShapeId,
         item: Image,
         anchorOff?: { dx: number; dy: number },
+        localPhoto?: LocalPhoto,
     ): TLShapePartial<TLImageShape> | null {
         if (!item.filename) return null
         const filename = item.filename
@@ -1613,7 +1622,7 @@ export class StudioController {
         const { w, h, ...position } = geometry
         const assetId = this.createNativeImageAsset(filename, w, h)
         // Admission is synchronous. Do not fetch assets for rejected shapes.
-        const load = () => { if (!this.disposed) return this.loadNativeImage(assetId, filename) }
+        const load = () => { if (!this.disposed) return this.loadNativeImage(assetId, filename, false, localPhoto) }
         if (this.previewPhotos) this.previewPhotos.push(load)
         else queueMicrotask(load)
         return {
@@ -1630,7 +1639,6 @@ export class StudioController {
 
     private createNativeImageAsset(filename: string, w: number, h: number): TLAssetId {
         const mime = /\.jpe?g$/i.test(filename) ? 'image/jpeg' : 'image/png'
-        // tldraw accepts a data URL. Replace the placeholder once the journal decrypts the asset.
         const assetId = AssetRecordType.createId()
         this.editor.createAssets([
             {
@@ -1638,10 +1646,7 @@ export class StudioController {
                 typeName: 'asset',
                 type: 'image',
                 props: {
-                    // 1x1 transparent PNG: an empty src renders tldraw's
-                    // BLACK broken-image box for the whole fetch (owner:
-                    // "images are black for a LONG time"); blank beats black
-                    src: EMPTY_PHOTO_SRC,
+                    src: PENDING_PHOTO,
                     w,
                     h,
                     name: filename,
@@ -1658,6 +1663,85 @@ export class StudioController {
     private readonly nativeImages = new ImageLoads<TLAssetId>()
     private readonly failedImages = atom('Missing native photos', new Set<TLAssetId>())
     private stopPhotos?: () => void
+    private stopPhotoPlacements?: () => void
+    private readonly photoPlacements = new Map<TLAssetId, number>()
+
+    // The SDK keeps assets after the last shape disappears for Undo. Track
+    // references from changed shapes only, including remote source changes.
+    private watchPhotoPlacements() {
+        const effects = this.editor.sideEffects
+        const uses = this.photoPlacements
+        const release = (id: TLAssetId) => {
+            this.nativeImages.forget(id)
+            this.imageFailed(id, false)
+        }
+        const add = (shape: TLShape, source: 'user' | 'remote') => {
+            if (shape.type !== 'image' || !shape.props.assetId) return
+            const id = shape.props.assetId
+            const count = uses.get(id) ?? 0
+            uses.set(id, count + 1)
+            // Undo can restore just the shape. Let the transaction finish
+            // before reading the asset or updating its display token.
+            if (!count && source === 'user') queueMicrotask(() => this.restorePhoto(id))
+        }
+        const remove = (shape: TLShape) => {
+            if (shape.type !== 'image' || !shape.props.assetId) return
+            const id = shape.props.assetId
+            const count = uses.get(id) ?? 0
+            if (count > 1) uses.set(id, count - 1)
+            else {
+                uses.delete(id)
+                // Another placement can take over in the same transaction.
+                queueMicrotask(() => { if (!this.disposed && !uses.has(id)) release(id) })
+            }
+        }
+        const created = effects.registerAfterCreateHandler('shape', add)
+        const changed = effects.registerAfterChangeHandler('shape', (before, after, source) => {
+            if (before.type !== 'image' && after.type !== 'image') return
+            if (before.type === 'image' && after.type === 'image' && before.props.assetId === after.props.assetId) return
+            remove(before)
+            add(after, source)
+        })
+        const removed = effects.registerAfterDeleteHandler('shape', remove)
+        const deleted = effects.registerAfterDeleteHandler('asset', ({ id }) => release(id))
+        return () => {
+            created()
+            changed()
+            removed()
+            deleted()
+            uses.clear()
+        }
+    }
+
+    readonly assets: TLAssetStore = {
+        ...inlineBase64AssetStore,
+        resolve: asset => {
+            if (asset.type !== 'image' || !nativeSource(asset.props.src)) return asset.props.src
+            return this.disposed || !this.opts.notebook.current() ? null
+                : this.nativeImages.resolve(asset.id, asset.props.name, asset.props.src)
+        },
+    }
+
+    // Undo can restore a placeholder or an expired local reference. Check
+    // the current record since the SDK batches the user's store changes.
+    private restorePhoto(id: TLAssetId) {
+        if (this.disposed || !this.photoPlacements.has(id)) return
+        const asset = this.editor.getAsset(id)
+        if (asset?.type === 'image' && nativeSource(asset.props.src)) {
+            const { name, src } = asset.props
+            // A failed first display can precede its own asset-added event.
+            if (!this.insertingPhotos.has(name) && !this.nativeImages.tracks(id, name, src)) {
+                const pending = this.clipboardImages.get(asset)
+                const draft = typeof pending === 'object' ? pending.draft : this.retryPhotos.get(id)
+                if (draft && draft.token === src)
+                    this.nativeImages.stage(id, name, src, draft.blob, draft.fingerprint)
+                else this.loadNativeImage(id, name)
+            }
+        } else {
+            this.nativeImages.forget(id)
+            this.imageFailed(id, false)
+        }
+    }
 
     private imageFailed(id: TLAssetId, failed: boolean): void {
         const before = this.failedImages.get()
@@ -1675,9 +1759,9 @@ export class StudioController {
         if (!this.disposed) this.nativeImages.online((id, file) => this.loadNativeImage(id, file, true))
     }
 
-    private loadNativeImage(id: TLAssetId, filename: string, refresh = false) {
+    private loadNativeImage(id: TLAssetId, filename: string, refresh = false, local?: LocalPhoto) {
         const notebook = this.opts.notebook
-        if (!notebook.current()) return
+        if (this.disposed || !notebook.current()) return
         const asset = this.editor.getAsset(id)
         if (asset?.type !== 'image' || asset.props.name !== filename) {
             this.nativeImages.forget(id)
@@ -1689,28 +1773,32 @@ export class StudioController {
             this.imageFailed(id, true)
             return
         }
+        // A refresh cannot resolve a file that still belongs to a pending
+        // edit. In particular, a failed save has provisional bindings.
+        const pending = this.clipboardImages.get(asset)
+        if (typeof pending === 'object' || this.retryPhotos.has(id)) return
         return this.nativeImages.load(id, filename, refresh, {
-            displayed: asset.props.src === EMPTY_PHOTO_SRC ? undefined : asset.props.src ?? undefined,
+            displayed: asset.props.src === PENDING_PHOTO ? undefined : asset.props.src ?? undefined,
             fingerprint: () => notebook.assetFingerprint?.(filename),
-            read: async signal => {
-                const url = await imageDataUrl(() => notebook.asset(filename, signal), filename, signal)
-                if (notebook.requireFullPreview) {
-                    signal.throwIfAborted()
-                    const photo = new Image()
-                    photo.src = url
-                    await photo.decode()
-                }
-                return url
-            },
-            display: url => {
-                if (this.disposed || !notebook.current()) return
+            read: (signal, hash) => imageObjectUrl(() => notebook.asset(filename, signal),
+                filename, signal, !!notebook.requireFullPreview, hash, local),
+            display: token => {
+                if (this.disposed || !notebook.current()) return false
                 const live = this.editor.getAsset(id)
-                const src = url ?? EMPTY_PHOTO_SRC
-                if (live?.type === 'image' && live.props.name === filename && live.props.src !== src) {
-                    // Loading a photo is local display work, including on a read-only preview.
+                if (live?.type !== 'image' || live.props.name !== filename) return false
+                const src = token ?? PENDING_PHOTO
+                if (live.props.src !== src) {
+                    // Updating only the display token must keep the source
+                    // used to restore a sibling deleted before the first save.
+                    const source = this.clipboardImages.get(live)
                     this.remote(() => this.editor.store.put([{ ...live, props: { ...live.props, src } }]))
+                    if (source) {
+                        const updated = this.editor.getAsset(id)
+                        if (updated) this.clipboardImages.set(updated, source)
+                    }
                 }
-                if (url) this.imageFailed(id, false)
+                if (token) this.imageFailed(id, false)
+                return true
             },
             failed: () => {
                 if (this.disposed || !notebook.current()) return
@@ -1889,6 +1977,10 @@ export class StudioController {
     // failed before a later shape, layer or text command retried it.
     private finishLocalSave(failure: symbol | null): void {
         if (this.disposed) return
+        if (!this.session.pendingCount) for (const [id, draft] of this.retryPhotos) {
+            this.retryPhotos.delete(id)
+            if (this.photoPlacements.has(id)) this.loadNativeImage(id, draft.filename, true)
+        }
         this.refreshDetachedErase()
         if (this.saveFailure !== failure) return
         this.saveFailure = null
@@ -2833,6 +2925,7 @@ export class StudioController {
     // Once the file commits, keep just a local source ID so Undo can copy
     // that placement without trying to insert the same file again.
     private readonly clipboardImages = new WeakMap<TLAsset, (ClipboardImage & { layer: LayerRef | null }) | TLShapeId>()
+    private readonly retryPhotos = new Map<TLAssetId, ClipboardImage['draft'] & { filename: string }>()
 
     private clipboardImage(shape: TLShape | undefined) {
         if (shape?.type !== 'image' || !shape.props.assetId) return
@@ -2902,6 +2995,9 @@ export class StudioController {
                     return
                 }
                 if (images.length) {
+                    for (const { asset, draft } of images) {
+                        this.nativeImages.stage(asset.id, asset.props.name, draft.token, draft.blob, draft.fingerprint)
+                    }
                     editor.createAssets(images.map(image => image.asset))
                     for (const image of images) {
                         this.clipboardImages.set(editor.getAsset(image.asset.id)!, { ...image, layer })
@@ -2913,6 +3009,7 @@ export class StudioController {
             if (!input.point) this.keepPasteOnPaper(selected)
             if ('notice' in prepared && prepared.notice) this.pasteNotice?.(prepared.notice)
         } catch {
+            for (const { asset } of images) this.nativeImages.forget(asset.id)
             if (!current()) return
             if (images.length) editor.deleteAssets(images.map(image => image.asset.id))
             if (input.type === 'tldraw') this.unsupportedPaste()
@@ -2975,11 +3072,7 @@ export class StudioController {
                 const filename = `${assetUuid}.${ext}`
                 if (file.size > 20 * 1024 * 1024) throw Error('Photo exceeds 20 MiB')
                 checkTarget()
-                const buffer = await file.arrayBuffer()
-                const bytes = new Uint8Array(buffer)
-                const bitmap = await createImageBitmap(file)
-                const { width, height } = bitmap
-                bitmap.close()
+                const { photo, width, height } = await preparePhoto(file, filename)
                 checkTarget()
 
                 // Natural pixels as ink units, capped to a sane page footprint.
@@ -2997,9 +3090,9 @@ export class StudioController {
                 }
                 this.insertingPhotos.add(filename)
                 try {
-                    await this.session.insertJournalImage(placement, bytes)
+                    await this.session.insertJournalImage(placement, photo.bytes)
                     if (ownerIsCurrent()) {
-                        this.renderInkItems(this.ownedItemKeys(), filename)
+                        this.renderInkItems(this.ownedItemKeys(), photo)
                         if (this.hasHiddenLayers) this.applyLayerVisibility()
                     }
                 } finally {
@@ -3093,7 +3186,14 @@ export class StudioController {
                     if (image) this.inkImageSources.set(key, image)
                     // The placement may have been deleted during the write.
                     const asset = this.editor.getAsset(AssetRecordType.createId(op.assetUuid))
-                    if (asset) this.clipboardImages.set(asset, id)
+                    if (asset) {
+                        const prior = this.clipboardImages.get(asset)
+                        this.clipboardImages.set(asset, id)
+                        // onApplied runs before the displayed revision advances,
+                        // even on success. Check the fingerprint in finishLocalSave.
+                        if (typeof prior === 'object')
+                            this.retryPhotos.set(asset.id, { ...prior.draft, filename: op.filename })
+                    }
                 } else if (op.source.kind === 'line') this.inkLineSources.set(key, op.source)
                 else this.inkImageSources.set(key, op.source)
             } else {

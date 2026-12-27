@@ -87,7 +87,7 @@ test('a later layer or text save refreshes detached labels before preview', asyn
         }
         let refreshed = 0
         const controller = Object.assign(Object.create(StudioController.prototype), {
-            session, pendingCommands: new Set(), opts: { notebook: {} }, detachedErasePending: true,
+            session, pendingCommands: new Set(), retryPhotos: new Map(), opts: { notebook: {} }, detachedErasePending: true,
             saveFailure: via === 'preview' ? null : Symbol(),
             editor: { store: { _flushHistory() {} }, getShape: () => row },
             applyLayerVisibility() {},

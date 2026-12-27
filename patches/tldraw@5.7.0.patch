@@ -93,27 +93,87 @@ index aaa1705e9e3ef19232014da69fddbce64023132c..bc6cf3fe04c63d3b40680749e75d001d
  			}
  		}
 diff --git a/dist-cjs/lib/ui/hooks/useClipboardEvents.js b/dist-cjs/lib/ui/hooks/useClipboardEvents.js
-index c884d55c451d5ff88873d6bfbed4d1446db6a53f..0b55065e55db121d0bf84bd89c26469d1768019f 100644
+index c884d55c451d5ff88873d6bfbed4d1446db6a53f..59c42b52f49462c538626a006d28e0d486cf0b75 100644
 --- a/dist-cjs/lib/ui/hooks/useClipboardEvents.js
 +++ b/dist-cjs/lib/ui/hooks/useClipboardEvents.js
-@@ -436,4 +436 @@
+@@ -432,6 +432,19 @@ async function handleNativeOrMenuCopy(editor, context = { operation: "copy", sou
+-  const nav = editor.getContainerWindow().navigator;
+-  let content = await editor.resolveAssetsInContent(
+-    editor.getContentFromCurrentPage(editor.getSelectedShapeIds())
+-  );
 -  if (!content) {
 -    nav?.clipboard?.writeText?.("");
++  const win = editor.getContainerWindow();
++  const clipboard = win.navigator?.clipboard;
++  const input = editor.getContentFromCurrentPage(editor.getSelectedShapeIds());
++  if (!input || !clipboard) return false;
++  const payload = clipboardPayload(editor, context, input);
++  const Item = win.ClipboardItem;
++  // Start a local image copy in the user gesture, before asynchronous inlining.
++  // Cuts still require the complete, approved selection before any write.
++  if (context.operation === "copy" && Item && clipboard.write &&
++    input.assets.some((asset) => asset.type === "image" && asset.props.src?.startsWith("asset:"))) {
++    const part = async (type) => {
++      const data = await payload;
++      if (!data || editor.isDisposed) throw Error("Copy cancelled");
++      return data.items[type];
++    };
++    const html = part("text/html");
++    const text = part("text/plain");
++    const write = async () => clipboard.write([new Item({ "text/html": html, "text/plain": text })]);
++    await Promise.all([write(), html, text]);
+@@ -439,0 +453,11 @@ async function handleNativeOrMenuCopy(editor, context = { operation: "copy", sou
++  const data = await payload;
++  if (!data || editor.isDisposed) return false;
++  if (Item && clipboard.write) await clipboard.write([new Item(data.items)]);
++  else if (clipboard.writeText) await clipboard.writeText(data.html);
++  else return false;
++  return true;
++}
++
++async function clipboardPayload(editor, context, input) {
++  let content = await editor.resolveAssetsInContent(input);
++  if (!content) return null;
+@@ -442 +466 @@ async function handleNativeOrMenuCopy(editor, context = { operation: "copy", sou
+-    if (result === false) return false;
++    if (result === false) return null;
+@@ -457,4 +481 @@ async function handleNativeOrMenuCopy(editor, context = { operation: "copy", sou
+-  const stringifiedClipboard = JSON.stringify(clipboardData);
+-  if (typeof nav === "undefined") {
 -    return true;
 -  }
-+  if (!content) return false;
-@@ -459 +456 @@
--    return true;
-+    return false;
-@@ -474 +471 @@
++  const html = `<div data-tldraw>${JSON.stringify(clipboardData)}</div>`;
+@@ -465,7 +486,6 @@ async function handleNativeOrMenuCopy(editor, context = { operation: "copy", sou
+-  if (nav.clipboard?.write) {
+-    const htmlBlob = new Blob([`<div data-tldraw>${stringifiedClipboard}</div>`], {
+-      type: "text/html"
+-    });
+-    let textContent = textItems.join(" ");
+-    if (textContent === "") {
+-      textContent = " ";
++  return {
++    html,
++    items: {
++      "text/html": new Blob([html], { type: "text/html" }),
++      // Chrome on Android requires nonempty plain text.
++      "text/plain": new Blob([textItems.join(" ") || " "], { type: "text/plain" })
+@@ -473,12 +493 @@ async function handleNativeOrMenuCopy(editor, context = { operation: "copy", sou
+-    const CBI = editor.getContainerWindow().ClipboardItem;
 -    nav.clipboard.write([
-+    await nav.clipboard.write([
-@@ -482,2 +479,2 @@
+-      new CBI({
+-        "text/html": htmlBlob,
+-        // What is this second blob used for?
+-        "text/plain": new Blob([textContent], { type: "text/plain" })
+-      })
+-    ]);
+-  } else if (nav.clipboard?.writeText) {
 -    nav.clipboard.writeText(`<div data-tldraw>${stringifiedClipboard}</div>`);
 -  }
-+    await nav.clipboard.writeText(`<div data-tldraw>${stringifiedClipboard}</div>`);
-+  } else return false;
-@@ -487,2 +484,7 @@
+-  return true;
++  };
+@@ -485,0 +495 @@ async function handleNativeOrMenuCopy(editor, context = { operation: "copy", sou
++
+@@ -487,2 +497,7 @@ async function copyOrCutSelection(editor, operation, source) {
 -  const didCopy = await handleNativeOrMenuCopy(editor, { operation, source });
 -  if (didCopy && operation === "cut") {
 +  const selected = () => Array.from(editor.getShapeAndDescendantIds(editor.getSelectedShapeIds()), id => editor.getShape(id));
@@ -124,27 +184,87 @@ index c884d55c451d5ff88873d6bfbed4d1446db6a53f..0b55065e55db121d0bf84bd89c26469d
 +    const current = selected();
 +    if (current.length !== cutting.length || cutting.some((shape, i) => shape !== current[i])) return true;
 diff --git a/dist-esm/lib/ui/hooks/useClipboardEvents.mjs b/dist-esm/lib/ui/hooks/useClipboardEvents.mjs
-index 12268cb265bd7eea30910072115ec19f9cec614a..33621bebf6f54941661fd34ffac4862b3afaee41 100644
+index 12268cb265bd7eea30910072115ec19f9cec614a..3bfd15531a2fbb1dd5140e664d002adbc53b473e 100644
 --- a/dist-esm/lib/ui/hooks/useClipboardEvents.mjs
 +++ b/dist-esm/lib/ui/hooks/useClipboardEvents.mjs
-@@ -407,4 +407 @@
+@@ -403,6 +403,19 @@ async function handleNativeOrMenuCopy(editor, context = { operation: "copy", sou
+-  const nav = editor.getContainerWindow().navigator;
+-  let content = await editor.resolveAssetsInContent(
+-    editor.getContentFromCurrentPage(editor.getSelectedShapeIds())
+-  );
 -  if (!content) {
 -    nav?.clipboard?.writeText?.("");
++  const win = editor.getContainerWindow();
++  const clipboard = win.navigator?.clipboard;
++  const input = editor.getContentFromCurrentPage(editor.getSelectedShapeIds());
++  if (!input || !clipboard) return false;
++  const payload = clipboardPayload(editor, context, input);
++  const Item = win.ClipboardItem;
++  // Start a local image copy in the user gesture, before asynchronous inlining.
++  // Cuts still require the complete, approved selection before any write.
++  if (context.operation === "copy" && Item && clipboard.write &&
++    input.assets.some((asset) => asset.type === "image" && asset.props.src?.startsWith("asset:"))) {
++    const part = async (type) => {
++      const data = await payload;
++      if (!data || editor.isDisposed) throw Error("Copy cancelled");
++      return data.items[type];
++    };
++    const html = part("text/html");
++    const text = part("text/plain");
++    const write = async () => clipboard.write([new Item({ "text/html": html, "text/plain": text })]);
++    await Promise.all([write(), html, text]);
+@@ -410,0 +424,11 @@ async function handleNativeOrMenuCopy(editor, context = { operation: "copy", sou
++  const data = await payload;
++  if (!data || editor.isDisposed) return false;
++  if (Item && clipboard.write) await clipboard.write([new Item(data.items)]);
++  else if (clipboard.writeText) await clipboard.writeText(data.html);
++  else return false;
++  return true;
++}
++
++async function clipboardPayload(editor, context, input) {
++  let content = await editor.resolveAssetsInContent(input);
++  if (!content) return null;
+@@ -413 +437 @@ async function handleNativeOrMenuCopy(editor, context = { operation: "copy", sou
+-    if (result === false) return false;
++    if (result === false) return null;
+@@ -428,4 +452 @@ async function handleNativeOrMenuCopy(editor, context = { operation: "copy", sou
+-  const stringifiedClipboard = JSON.stringify(clipboardData);
+-  if (typeof nav === "undefined") {
 -    return true;
 -  }
-+  if (!content) return false;
-@@ -430 +427 @@
--    return true;
-+    return false;
-@@ -445 +442 @@
++  const html = `<div data-tldraw>${JSON.stringify(clipboardData)}</div>`;
+@@ -436,7 +457,6 @@ async function handleNativeOrMenuCopy(editor, context = { operation: "copy", sou
+-  if (nav.clipboard?.write) {
+-    const htmlBlob = new Blob([`<div data-tldraw>${stringifiedClipboard}</div>`], {
+-      type: "text/html"
+-    });
+-    let textContent = textItems.join(" ");
+-    if (textContent === "") {
+-      textContent = " ";
++  return {
++    html,
++    items: {
++      "text/html": new Blob([html], { type: "text/html" }),
++      // Chrome on Android requires nonempty plain text.
++      "text/plain": new Blob([textItems.join(" ") || " "], { type: "text/plain" })
+@@ -444,12 +464 @@ async function handleNativeOrMenuCopy(editor, context = { operation: "copy", sou
+-    const CBI = editor.getContainerWindow().ClipboardItem;
 -    nav.clipboard.write([
-+    await nav.clipboard.write([
-@@ -453,2 +450,2 @@
+-      new CBI({
+-        "text/html": htmlBlob,
+-        // What is this second blob used for?
+-        "text/plain": new Blob([textContent], { type: "text/plain" })
+-      })
+-    ]);
+-  } else if (nav.clipboard?.writeText) {
 -    nav.clipboard.writeText(`<div data-tldraw>${stringifiedClipboard}</div>`);
 -  }
-+    await nav.clipboard.writeText(`<div data-tldraw>${stringifiedClipboard}</div>`);
-+  } else return false;
-@@ -458,2 +455,7 @@
+-  return true;
++  };
+@@ -456,0 +466 @@ async function handleNativeOrMenuCopy(editor, context = { operation: "copy", sou
++
+@@ -458,2 +468,7 @@ async function copyOrCutSelection(editor, operation, source) {
 -  const didCopy = await handleNativeOrMenuCopy(editor, { operation, source });
 -  if (didCopy && operation === "cut") {
 +  const selected = () => Array.from(editor.getShapeAndDescendantIds(editor.getSelectedShapeIds()), id => editor.getShape(id));
@@ -155,28 +275,97 @@ index 12268cb265bd7eea30910072115ec19f9cec614a..33621bebf6f54941661fd34ffac4862b
 +    const current = selected();
 +    if (current.length !== cutting.length || cutting.some((shape, i) => shape !== current[i])) return true;
 diff --git a/src/lib/ui/hooks/useClipboardEvents.ts b/src/lib/ui/hooks/useClipboardEvents.ts
-index d8894508f3dfcc77a7a62306ca9ee0033dc45dab..dfc1ed79d6c268ab23f1bdbfa12de6c88c4e5669 100644
+index d8894508f3dfcc77a7a62306ca9ee0033dc45dab..8cb69a9956dec63cfad2c1c9e6f6e9ba87656b75 100644
 --- a/src/lib/ui/hooks/useClipboardEvents.ts
 +++ b/src/lib/ui/hooks/useClipboardEvents.ts
-@@ -675,5 +675 @@
+@@ -4,0 +5 @@ import {
++	TLContent,
+@@ -671,6 +672,19 @@ export async function handleNativeOrMenuCopy(
+-	const nav = editor.getContainerWindow().navigator
+-	let content = await editor.resolveAssetsInContent(
+-		editor.getContentFromCurrentPage(editor.getSelectedShapeIds())
+-	)
 -	if (!content) {
 -		nav?.clipboard?.writeText?.('')
++	const win = editor.getContainerWindow()
++	const clipboard = win.navigator?.clipboard
++	const input = editor.getContentFromCurrentPage(editor.getSelectedShapeIds())
++	if (!input || !clipboard) return false
++	const payload = clipboardPayload(editor, context, input)
++	const Item = win.ClipboardItem
++	// Start a local image copy in the user gesture, before asynchronous inlining.
++	// Cuts still require the complete, approved selection before any write.
++	if (context.operation === 'copy' && Item && clipboard.write &&
++		input.assets.some((asset) => asset.type === 'image' && asset.props.src?.startsWith('asset:'))) {
++		const part = async (type: 'text/html' | 'text/plain') => {
++			const data = await payload
++			if (!data || editor.isDisposed) throw Error('Copy cancelled')
++			return data.items[type]
++		}
++		const html = part('text/html')
++		const text = part('text/plain')
++		const write = async () => clipboard.write([new Item({ 'text/html': html, 'text/plain': text })])
++		await Promise.all([write(), html, text])
+@@ -678,0 +693,7 @@ export async function handleNativeOrMenuCopy(
++	const data = await payload
++	if (!data || editor.isDisposed) return false
++	if (Item && clipboard.write) await clipboard.write([new Item(data.items)])
++	else if (clipboard.writeText) await clipboard.writeText(data.html)
++	else return false
++	return true
++}
+@@ -679,0 +701,3 @@ export async function handleNativeOrMenuCopy(
++async function clipboardPayload(editor: Editor, context: TLClipboardWriteInfo, input: TLContent) {
++	let content = await editor.resolveAssetsInContent(input)
++	if (!content) return null
+@@ -682 +706 @@ export async function handleNativeOrMenuCopy(
+-		if (result === false) return false
++		if (result === false) return null
+@@ -700,7 +724 @@ export async function handleNativeOrMenuCopy(
+-	const stringifiedClipboard = JSON.stringify(clipboardData)
+-
+-	if (typeof nav === 'undefined') {
 -		return true
 -	}
 -
-+	if (!content) return false
-@@ -703 +699 @@
--		return true
-+		return false
-@@ -729 +725 @@
+-	// Extract the text from the clipboard
++	const html = `<div data-tldraw>${JSON.stringify(clipboardData)}</div>`
+@@ -713,13 +731,6 @@ export async function handleNativeOrMenuCopy(
+-
+-	if (nav.clipboard?.write) {
+-		const htmlBlob = new Blob([`<div data-tldraw>${stringifiedClipboard}</div>`], {
+-			type: 'text/html',
+-		})
+-
+-		let textContent = textItems.join(' ')
+-
+-		// This is a bug in chrome android where it won't paste content if
+-		// the text/plain content is "" so we need to always add an empty
+-		// space 🤬
+-		if (textContent === '') {
+-			textContent = ' '
++	return {
++		html,
++		items: {
++			'text/html': new Blob([html], { type: 'text/html' }),
++			// Chrome on Android requires nonempty plain text.
++			'text/plain': new Blob([textItems.join(' ') || ' '], { type: 'text/plain' })
+@@ -727,13 +738 @@ export async function handleNativeOrMenuCopy(
+-
+-		const CBI = editor.getContainerWindow().ClipboardItem
 -		nav.clipboard.write([
-+		await nav.clipboard.write([
-@@ -737,2 +733,2 @@
+-			new CBI({
+-				'text/html': htmlBlob,
+-				// What is this second blob used for?
+-				'text/plain': new Blob([textContent], { type: 'text/plain' }),
+-			}),
+-		])
+-	} else if (nav.clipboard?.writeText) {
 -		nav.clipboard.writeText(`<div data-tldraw>${stringifiedClipboard}</div>`)
 -	}
-+		await nav.clipboard.writeText(`<div data-tldraw>${stringifiedClipboard}</div>`)
-+	} else return false
-@@ -747,2 +743,7 @@
+-	return true
++	} as const
+@@ -747,2 +746,7 @@ async function copyOrCutSelection(
 -	const didCopy = await handleNativeOrMenuCopy(editor, { operation, source })
 -	if (didCopy && operation === 'cut') {
 +	const selected = () => Array.from(editor.getShapeAndDescendantIds(editor.getSelectedShapeIds()), id => editor.getShape(id))

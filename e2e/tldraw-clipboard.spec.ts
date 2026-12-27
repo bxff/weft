@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { expect, type Page } from '@playwright/test'
-import { button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
-import { directoryId, notebookAppend } from './v3'
+import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
+import { directoryId, notebookAppend, tabletFixture } from './v3'
 
 const png = readFileSync('fixtures/test-photo.png').toString('base64')
 const browserDrawing = readFileSync('fixtures/tldraw-browser.html', 'utf8')
@@ -34,6 +34,31 @@ async function enableDebug(page: Page) {
     await page.waitForFunction(() => 'editor' in window)
 }
 
+// Saved images use short-lived object URLs. Compare all the displayed
+// bytes and media types, including across a reload or a second browser.
+async function checkImages(page: Page, originals: string[]) {
+    await expect.poll(() => shape(page, 'image').locator('img').evaluateAll(async (images, urls) => {
+        if (images.length !== urls.length) return false
+        const remaining = [...urls]
+        for (const image of images as HTMLImageElement[]) {
+            if (image.naturalWidth !== 58 || image.naturalHeight !== 96 ||
+                !/^(blob:|data:image\/)/.test(image.src)) return false
+            const response = await fetch(image.src).catch(() => null)
+            if (!response?.ok) return false
+            const blob = await response.blob()
+            const data = new Uint8Array(await blob.arrayBuffer())
+            const expected = remaining.findIndex(url => {
+                if (!url.startsWith('data:' + blob.type + ';base64,')) return false
+                const raw = atob(url.slice(url.indexOf(',') + 1))
+                return raw.length === data.length && data.every((b, i) => b === raw.charCodeAt(i))
+            })
+            if (expected < 0) return false
+            remaining.splice(expected, 1)
+        }
+        return !remaining.length
+    }, originals)).toBe(true)
+}
+
 async function checkDrawing(page: Page, photo: boolean) {
     await expect(page.locator('.tl-shape')).toHaveCount(photo ? 8 : 7)
     const boxes = shape(page, 'geo')
@@ -45,11 +70,7 @@ async function checkDrawing(page: Page, photo: boolean) {
     const paper = (await page.getByTestId('editor-page-border').boundingBox())!
     const target = (await boxes.filter({ hasText: 'Target' }).boundingBox())!
     expect(target.x + target.width).toBeLessThanOrEqual(paper.x + paper.width)
-    if (photo) {
-        const image = shape(page, 'image').locator('img')
-        await expect.poll(() => image.evaluate((img: HTMLImageElement, url) =>
-            img.naturalWidth === 58 && img.naturalHeight === 96 && img.src === url, 'data:image/png;base64,' + png)).toBe(true)
-    }
+    if (photo) await checkImages(page, ['data:image/png;base64,' + png])
 }
 
 async function drag(page: Page, type: string, dx: number, dy: number) {
@@ -208,8 +229,9 @@ async function checkImageBindings(page: Page) {
     expect(restored).toContainEqual({ grouped: false, flip: [false, true], angle: expect.closeTo(0, 4), arrows: 1 })
 }
 
-test('undo restores a shared image deleted before the first save, even after reopening', async ({ page }) => {
-    await openDiagram(page)
+test('undo restores a shared image deleted before the first save, even after a peer refresh and reopening', async ({ page, browser }) => {
+    test.setTimeout(120_000)
+    const key = await openDiagram(page)
     await enableDebug(page)
     const directory = directoryId(page)
     const saved = () => page.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok())
@@ -229,13 +251,107 @@ test('undo restores a shared image deleted before the first save, even after reo
     await Promise.all([saved(), paste(page, nestedDrawing)])
     await expect(page.locator('.tl-shape')).toHaveCount(10)
     await expect(shape(page, 'image')).toHaveCount(1)
+    // A remote edit reconciles the surviving placement without adding
+    // an entry to the local Undo stack.
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, key)
+        await openNotebook(peer, 'Diagram')
+        await addText(peer, 'Caption')
+        await expect(peer.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    } finally { await peer.close() }
+    await page.bringToFront()
+    await expect(shape(page, 'text').filter({ hasText: 'Caption' })).toBeVisible()
+    const original = 'data:image/png;base64,' + png
+    await checkImages(page, [original])
     await Promise.all([saved(), page.keyboard.press('ControlOrMeta+z')])
-    await expect(page.locator('.tl-shape')).toHaveCount(11)
+    await expect(page.locator('.tl-shape')).toHaveCount(12)
     await button(page, 'Close').click()
     await openNotebook(page, 'Diagram')
-    await expect(shape(page, 'image')).toHaveCount(2)
-    await expect(page.locator('.tl-shape')).toHaveCount(11)
+    await checkImages(page, [original, original])
+    await expect(page.locator('.tl-shape')).toHaveCount(12)
     await checkImageBindings(page)
+})
+
+test('redoing a saved PNG paste and duplicating in one batch persists both placements', async ({ page }) => {
+    await openDiagram(page)
+    await enableDebug(page)
+    const directory = directoryId(page)
+    const saved = () => page.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok())
+    await Promise.all([saved(), page.evaluate(raw => {
+        const items = new DataTransfer()
+        items.items.add(new File([Uint8Array.from(atob(raw), c => c.charCodeAt(0))], 'photo.png', { type: 'image/png' }))
+        document.querySelector('.tl-canvas')!.dispatchEvent(new ClipboardEvent('paste', {
+            clipboardData: items, bubbles: true, cancelable: true,
+        }))
+    }, png)])
+    const original = 'data:image/png;base64,' + png
+    await checkImages(page, [original])
+    await Promise.all([saved(), page.keyboard.press('ControlOrMeta+z')])
+    await expect(shape(page, 'image')).toHaveCount(0)
+    // Keep both commands in one turn, before the editor projects the Redo.
+    await Promise.all([saved(), page.evaluate(() => {
+        const editor = (window as unknown as { editor: Editor }).editor
+        editor.redo()
+        const photo = editor.getCurrentPageShapes().find(s => s.type === 'image')!
+        editor.duplicateShapes([photo.id], { x: 96, y: 0 })
+    })])
+    await checkImages(page, [original, original])
+    await page.reload()
+    await checkImages(page, [original, original])
+})
+
+test('an embedded photo survives a failed Keep as ink and a later layer save', async ({ page, baseURL }) => {
+    test.setTimeout(120_000)
+    await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    await page.goto('/library')
+    await createItem(page, 'Diagram')
+    await openNotebook(page, 'Diagram')
+    const directory = directoryId(page)
+    const saved = () => page.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok())
+    await Promise.all([saved(), addText(page, 'PLAN')])
+    await button(page, 'Close').click()
+    await expect(button(page, 'Diagram')).toBeVisible()
+    await tablet('pierce-label')
+    await openNotebook(page, 'Diagram')
+    await button(page, 'Sync').click()
+    await expect(button(page, 'Sync')).toBeEnabled()
+    const release = button(page, 'Keep as ink')
+    await expect(release).toBeVisible()
+    await canvas(page).click()
+    const restore = await page.evaluateHandle(directory => {
+        const put = IDBObjectStore.prototype.put
+        IDBObjectStore.prototype.put = function (value, key) {
+            if (typeof key === 'string' && /^v3\/[a-f0-9]{32}\/writer$/.test(key) && key.split('/')[1] !== directory)
+                throw new DOMException('Full', 'QuotaExceededError')
+            return put.call(this, value, key)
+        }
+        return () => { IDBObjectStore.prototype.put = put }
+    }, directory)
+    const original = ['data:image/png;base64,' + png]
+    const image = shape(page, 'image').locator('img')
+    let draft: string | null
+    try {
+        await paste(page, officeDrawing)
+        await expect(page.getByText('Couldn’t save edits.', { exact: true })).toBeVisible()
+        await checkImages(page, original)
+        draft = await image.getAttribute('src')
+        expect(draft).toMatch(/^blob:/)
+        // This second failed commit still reconciles the provisional page.
+        await release.click()
+        await expect(release).toHaveCount(0)
+        expect(await image.evaluateAll(nodes => nodes.map(n => n.getAttribute('src')))).toEqual([draft])
+        await checkImages(page, original)
+    } finally { await restore.evaluate(done => done()) }
+    await page.getByTestId('layers-toggle').click()
+    await Promise.all([saved(), page.getByTestId('layer-add').click()])
+    await checkImages(page, original)
+    expect(await image.getAttribute('src')).toBe(draft)
+    await page.reload()
+    await checkImages(page, original)
+    await expect(release).toHaveCount(0)
 })
 
 test('two pastes with the same source IDs keep independent PNG and JPEG assets', async ({ page }) => {
@@ -259,9 +375,7 @@ test('two pastes with the same source IDs keep independent PNG and JPEG assets',
     await page.reload()
     await expect(shape(page, 'arrow')).toHaveCount(2)
     await expect(shape(page, 'group')).toHaveCount(2)
-    await expect.poll(() => shape(page, 'image').locator('img').evaluateAll((images, urls) =>
-        images.length === 2 && urls.every(url => images.some(img => (img as HTMLImageElement).src === url)),
-        [original, jpeg])).toBe(true)
+    await checkImages(page, [original, jpeg])
 })
 
 test('a remote image rejects the whole selection without loading it or falling back to a bitmap', async ({ page }) => {

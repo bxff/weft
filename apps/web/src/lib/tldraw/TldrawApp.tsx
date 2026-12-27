@@ -10,6 +10,7 @@ import { createPortal } from 'react-dom'
 import { Eye, EyeOff } from 'lucide-react'
 import { env } from '$env/dynamic/public'
 import { editorAssets } from './editor-assets'
+import { photoActions, unresolvedPhoto } from './image-actions'
 import { ProjectionFontLoader } from './projection-fonts'
 import {
     AccessibilityMenu,
@@ -160,7 +161,8 @@ const uiOverrides: TLUiOverrides = {
         }
         return tools
     },
-    actions(editor, actions) {
+    actions(editor, actions, helpers) {
+        photoActions(editor, actions, helpers)
         // embeds can never exist on e-ink.
         delete actions['insert-embed']
         delete actions['image-replace']
@@ -208,8 +210,10 @@ const editorOptions: Partial<TldrawOptions> = {
     ...weftRendererOptions.options,
     actionShortcutsLocation: 'toolbar',
     maxPages: 1,
-    onBeforeCopyToClipboard: ({ operation, content }) =>
-        operation === 'cut' && !canCut(content) ? false : content,
+    onBeforeCopyToClipboard: ({ editor, operation, content }) => {
+        if (editor.isDisposed || operation === 'cut' && !canCut(content)) return false
+        return unresolvedPhoto(content) ? false : content
+    },
     onClipboardPasteRaw: info => {
         if (info.source !== 'native-event' || !info.clipboardData) return
         const input = nativePaste(info.clipboardData)
@@ -839,6 +843,7 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
                     {...weftRendererOptions}
                     getShapeVisibility={getShapeVisibility}
                     options={editorOptions}
+                    assets={controller.assets}
                     assetUrls={editorAssets}
                     onMount={setEditor}
                     hideUi={preview}
