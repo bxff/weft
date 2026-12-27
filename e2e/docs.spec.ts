@@ -9,8 +9,9 @@ for (const width of [320, 1440]) {
         await expect(docs.getByRole('heading')).toHaveText(['Users', 'Developers'])
         const groups = docs.locator('section')
         await expect(groups.first().getByRole('link')).toHaveText([
-            'Getting started', 'Library and PDFs', 'Editing and sync', 'Paired sync', 'Connect an agent',
+            'Getting started', 'Library and PDFs', 'Editing and sync', 'Copy and paste', 'Paired sync', 'Connect an agent',
         ])
+        await expect(groups.first().getByRole('link', { name: 'Copy and paste' })).toHaveAttribute('href', '/docs/paste')
         await expect(groups.first().getByRole('link', { name: 'Connect an agent' })).toHaveAttribute('href', '/docs/mcp')
         await expect(groups.last().getByRole('link', { name: 'MCP reference' })).toHaveAttribute('href', '/docs/mcp-reference')
         await expect(groups.last().getByRole('link', { name: 'HTTP API' })).toHaveAttribute('href', '/docs/api')
@@ -44,7 +45,7 @@ for (const width of [320, 1440]) {
 }
 
 test('the prerendered articles resolve every docs and blog link without JavaScript', async ({ browser, baseURL }) => {
-    const page = await browser.newPage({ baseURL, javaScriptEnabled: false, viewport: { width: 320, height: 800 } })
+    const page = await browser.newPage({ baseURL: baseURL!, javaScriptEnabled: false, viewport: { width: 320, height: 800 } })
     try {
         const routes = new Set(['/docs', '/blog'])
         const links = new Map<string, Set<string>>()

@@ -5,6 +5,18 @@ test.beforeEach(home)
 
 test.use({ serviceWorkers: 'block' })
 
+test('the homepage and the paste guide give the reader the same two lines to copy', async ({ page }) => {
+    await page.goto('/#paste')
+    const feature = page.getByRole('region', { name: 'Paste and edit diagrams' })
+    await feature.locator('code').click()
+    const source = 'flowchart LR\nIdea --> Draft --> Publish'
+    expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(source)
+    await feature.getByRole('link', { name: /What you can paste/ }).click()
+    await expect(page).toHaveURL(/\/docs\/paste$/)
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('Copy and paste')
+    expect(await page.locator('main pre code').first().innerText()).toBe(source)
+})
+
 test('the paste example keeps both arrows attached during a drag and keyboard edits', async ({ page }) => {
     await page.emulateMedia({ reducedMotion: 'reduce' })
     await page.goto('/#paste')
@@ -12,10 +24,6 @@ test('the paste example keeps both arrows attached during a drag and keyboard ed
     const draft = feature.getByRole('button', { name: 'Move Draft' })
     const replay = feature.getByRole('button', { name: 'Paste example' })
     const hint = feature.getByText('Drag “Draft”')
-    await expect(feature.getByRole('link')).toHaveAttribute('href', '/docs/editing#paste-from-tldraw')
-    const code = feature.locator('code')
-    await code.click()
-    expect(await page.evaluate(() => window.getSelection()?.toString())).toBe('flowchart LR\nIdea --> Draft --> Publish')
     await expect(hint).toBeVisible()
     const initial = (await draft.boundingBox())!
     const x = initial.x + initial.width / 2
