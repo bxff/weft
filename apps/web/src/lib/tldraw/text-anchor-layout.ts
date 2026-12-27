@@ -8,6 +8,7 @@
  */
 
 import {
+    ParagraphStyle,
     ANCHOR_TEXT_END,
     ANCHOR_TEXT_START,
     crdtIdEquals,
@@ -17,6 +18,7 @@ import {
     type RmDocument,
 } from '@weft/rm-format'
 import {
+    metricsFor,
     canvasMeasure,
     layoutText,
     PARA_STRIDE_INK,
@@ -83,7 +85,11 @@ export function computeAnchorOffsets(
     let lastIndex = chars.length - 1
     while (lastIndex >= 0 && chars[lastIndex]!.deleted) lastIndex--
     const last = chars[lastIndex]
-    let baselineEndY = endY
+    // A new empty notebook has an implicit heading even when the file
+    // has no paragraph records. Both type-2 sentinels sit on its baseline.
+    const emptyHeading = !last && (!paragraphs.length || paragraphs[0]?.style === ParagraphStyle.HEADING)
+    const headingBaseline = metricsFor(ParagraphStyle.HEADING).baselineInk
+    let baselineEndY = emptyHeading ? headingBaseline : endY
     if (last) {
         const pIdx = last.paragraphIndex - (last.offset === -1 ? 1 : 0)
         const para = paras[pIdx]
@@ -99,7 +105,7 @@ export function computeAnchorOffsets(
         let dy: number
         let dx: number
         if (crdtIdEquals(g.anchorId, ANCHOR_TEXT_START)) {
-            dy = posY + startY
+            dy = posY + (emptyHeading && g.anchorType === 2 ? headingBaseline : startY)
             dx = g.originX ?? posX
         } else if (crdtIdEquals(g.anchorId, ANCHOR_TEXT_END)) {
             dy = posY + (g.anchorType === 2 ? baselineEndY : endY)

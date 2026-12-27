@@ -1,3 +1,4 @@
+import type { NativeStroke } from "./rasterize";
 import { PaperProPen, type Line } from "@weft/rm-format";
 import { nominalStrokeBounds } from "./stroke-bounds";
 import {
@@ -6,7 +7,12 @@ import {
   pencilWritesPixel,
   type PencilVaryings,
 } from "./pencil-fill";
-import type { RasterSpan } from "./stroke-scanline";
+import {
+  clipTileTriangle,
+  rasterizeTriangle,
+  type RasterSpan,
+  type Vertex as ScanVertex,
+} from "./stroke-scanline";
 
 export interface PencilCamera {
   width: number;
@@ -164,83 +170,20 @@ function paintTriangle(
   visit: (x: number, y: number, varying: PencilVaryings) => void,
   camera: PencilCamera,
 ) {
-  const sorted = [a, b, c].sort((p, q) => p.position[1] - q.position[1]);
-  const [top, mid, end] = sorted as [Vertex, Vertex, Vertex];
-  if (top.position[1] === end.position[1]) return;
-
-  const slope = (p: number, q: number, distance: number) =>
-    f32(f32(q - p) / distance);
-  const size = f32(end.position[1] - top.position[1]);
-  const longX = slope(top.position[0], end.position[0], size);
-  const long = top.varying.map((v, k) => slope(v, end.varying[k]!, size));
-
-  function half(start: Vertex, finish: Vertex, upper: boolean) {
-    const dy = f32(finish.position[1] - start.position[1]);
-    if (dy <= 0) return;
-    const firstY = Math.max(0, Math.floor(f32(start.position[1] + 0.5)));
-    const lastY = Math.min(
-      camera.height - 1,
-      Math.floor(f32(finish.position[1] - 0.5)),
-    );
-    if (firstY > lastY) return;
-    const shortX = slope(start.position[0], finish.position[0], dy);
-    const short = start.varying.map((v, k) => slope(v, finish.varying[k]!, dy));
-    const anchor = upper ? top : end;
-    function onEdge(y: number, dx: number, changes: number[]) {
-      const offset = f32(y + 0.5 - anchor.position[1]);
-      return {
-        x: multiplyAdd(offset, dx, anchor.position[0]),
-        values: anchor.varying.map((v, k) =>
-          multiplyAdd(offset, changes[k]!, v),
-        ),
-      };
-    }
-
-    // Quill computes the horizontal gradients at the scanline next to
-    // the middle vertex and reuses them throughout this half.
-    const slopeRow = upper ? lastY : firstY;
-    const longAtSlope = onEdge(slopeRow, longX, long);
-    const shortAtSlope = onEdge(slopeRow, shortX, short);
-    const longIsLeft = upper ? longX <= shortX : longX >= shortX;
-    const leftAtSlope = longIsLeft ? longAtSlope : shortAtSlope;
-    const rightAtSlope = longIsLeft ? shortAtSlope : longAtSlope;
-    const span = f32(rightAtSlope.x - leftAtSlope.x);
-    const across = leftAtSlope.values.map((v, k) =>
-      span === 0 ? 0 : slope(v, rightAtSlope.values[k]!, span),
-    );
-    const leftDelta = longIsLeft ? longX : shortX;
-    const rightDelta = longIsLeft ? shortX : longX;
-    const varyingDeltas = longIsLeft ? long : short;
-    const initialLeft = onEdge(firstY, leftDelta, varyingDeltas);
-    let left = initialLeft.x;
-    let right = onEdge(firstY, rightDelta, longIsLeft ? short : long).x;
-    const leftValues = initialLeft.values;
-    for (let y = firstY; y <= lastY; y++) {
-      const firstX = Math.max(0, Math.trunc(f32(left + 0.5)));
-      const lastX = Math.min(camera.width - 1, Math.floor(f32(right - 0.5)));
-      if (firstX <= lastX) {
-        const offset = f32(firstX + 0.5 - left);
-        const values = leftValues.map((v, k) =>
-          multiplyAdd(offset, across[k]!, v),
-        );
-        for (let x = firstX; x <= lastX; x++) {
-          visit(x, y, values as unknown as PencilVaryings);
-          for (let k = 0; k < 4; k++) values[k] = f32(values[k]! + across[k]!);
-        }
-      }
-      left = f32(left + leftDelta);
-      right = f32(right + rightDelta);
-      for (let k = 0; k < 4; k++)
-        leftValues[k] = f32(leftValues[k]! + varyingDeltas[k]!);
-    }
+  const vertex = ({ position: [x, y], varying }: Vertex): ScanVertex =>
+    [x, y, ...varying];
+  const { width, height } = camera;
+  // Clip position and all four grain inputs together at the tile boundary.
+  const triangles = clipTileTriangle([vertex(a), vertex(b), vertex(c)], width, height);
+  for (const triangle of triangles) {
+    rasterizeTriangle(triangle, width, height, (x, y, values) => {
+      visit(x, y, values as PencilVaryings);
+    }, Math.trunc);
   }
-
-  half(top, mid, true);
-  half(mid, end, false);
 }
 
 function pencilTileSpans(
-  line: Line,
+  line: NativeStroke["line"],
   camera: PencilCamera,
   table: Uint8Array,
   feather = 0.75,
@@ -248,8 +191,10 @@ function pencilTileSpans(
   clip?: { left: number; top: number; right: number; bottom: number },
 ): RasterSpan[] {
   const filled = new Set<number>();
-  const originX = f32(camera.x);
-  const originY = f32(camera.y);
+  // Geometry and clipping use page coordinates, while the paper texture
+  // moves with the text anchor. Preserve the fractional baseline here.
+  const originX = f32(camera.x + (line.grainOrigin?.dx ?? 0) * camera.scale);
+  const originY = f32(camera.y + (line.grainOrigin?.dy ?? 0) * camera.scale);
   const visit = (x: number, y: number, varying: PencilVaryings) => {
     // A tile can straddle the viewport or a worker band. Keep its mesh and
     // interpolation origin intact while shading only visible destinations.

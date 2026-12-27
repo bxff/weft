@@ -1,7 +1,7 @@
 /** Shared layout for typed text, its hit boxes, and anchored ink. */
 
 import type { TextParagraph } from '@weft/rm-format'
-import { RM_SCALE } from '@weft/rm-ink'
+import { RM_SCALE } from '@weft/rm-ink/pure'
 import { OPEN_FONT_ADVANCES } from './noto-font-advances'
 import { nativeFontProfile, PROFILE_SANS, PROFILE_SERIF, usesNativeFontFaces } from './native-font-profile'
 

@@ -220,6 +220,11 @@ export function rasterizeQuad(
   height: number,
   visit: (x: number, y: number, varyings: readonly number[]) => void,
 ) {
-  for (const triangle of quadTriangles(from, to, join))
-    rasterizeTriangle(triangle, width, height, visit);
+  for (const triangle of quadTriangles(from, to, join)) {
+    // The first pixel column belongs to this tile. Interpolate only after
+    // clipping, then truncate the right endpoint just as for Fineliner.
+    for (const clipped of clipTileTriangle(triangle, width, height)) {
+      rasterizeTriangle(clipped, width, height, visit, Math.trunc);
+    }
+  }
 }

@@ -21,7 +21,23 @@ export type NativeCamera = {
 
 export type NativeRasterRegion = { left: number; top: number; right: number; bottom: number };
 
-export type NativeStroke = { line: Line; argb?: number };
+// Placement is a paint property. The .rm point stream stays anchor-local.
+export type NativeStroke = {
+  line: Line & { grainOrigin?: { dx: number; dy: number } };
+  argb?: number;
+};
+
+export function placeNativeLine(
+  line: Line, dx: number, dy: number, anchor = { dx, dy },
+): NativeStroke["line"] {
+  const anchored = (anchor.dx || anchor.dy) && brushForTool[line.tool] === "pencil";
+  if (!dx && !dy && !anchored) return line;
+  return {
+    ...line,
+    ...(anchored ? { grainOrigin: anchor } : {}),
+    points: line.points.map(p => ({ ...p, x: p.x + dx, y: p.y + dy })),
+  };
+}
 
 type NativeBrush = "pencil" | "fineliner" | "mechanical-pencil" | "shader" | "grain" | "highlighter";
 

@@ -196,7 +196,7 @@ static inline __attribute__((always_inline)) void half(View *view, Vertex start,
     for (int y = first; y <= last; y++) {
         if ((unsigned)y < TH && (unsigned)(y + view->ty) < (unsigned)view->h) {
             int x0 = MAX(0, (int)(l.x + 0.5f));
-            int x1 = solid(brush) ? (int)(rx - 0.5f) : (int)FLOOR(rx - 0.5f);
+            int x1 = (int)(rx - 0.5f);
             x1 = MIN(TW - 1, x1);
             x1 = MIN(x1, view->w - 1 - view->tx);
             Vertex v = at(l, across, x0 + 0.5f - l.x);
@@ -264,15 +264,15 @@ static Vertex intersect(Vertex a, Vertex b, int axis, float bound) {
                 madd(t, b.y - a.y, a.y),
                 madd(t, b.u - a.u, a.u),
                 madd(t, b.v - a.v, a.v),
-                0,
-                0};
+                madd(t, b.t - a.t, a.t),
+                madd(t, b.h - a.h, a.h)};
     if (axis)
         v.y = bound;
     else
         v.x = bound;
     return v;
 }
-// Solid meshes use the stock clipper's diagonal and blending order at tile edges.
+// Stroke meshes use the stock clipper's diagonal and blending order at tile edges.
 static void clip(View *view, Vertex a, Vertex b, Vertex c, int stage) {
     if (stage == 4) {
         triangle(view, a, b, c);
@@ -322,7 +322,11 @@ static inline void emit(View *v, Vertex a, Vertex b, Vertex c) {
     int l=MAX(0,-v->tx)-2,t=MAX(0,-v->ty)-2,r=MIN(TW,v->w-v->tx)+2,end=MIN(TH,v->h-v->ty)+2;
     if((a.x<l&&b.x<l&&c.x<l)||(a.x>r&&b.x>r&&c.x>r)||(a.y<t&&b.y<t&&c.y<t)||(a.y>end&&b.y>end&&c.y>end))return;
 #endif
-    if (solid(v->brush) && !(inside(a) && inside(b) && inside(c)))
+    if (
+#ifdef WEFT_ROW_COMMANDS
+        v->brush != SHADER &&
+#endif
+        !(inside(a) && inside(b) && inside(c)))
         clip(v, a, b, c, 0);
     else
         triangle(v, a, b, c);
@@ -333,7 +337,9 @@ static void quad(View *v, Section a, Section b, int join) {
     if (join && v->brush == SHADER) {
         const float ax=a.r.x-a.l.x, ay=a.r.y-a.l.y, bx=b.r.x-b.l.x, by=b.r.y-b.l.y;
         if (madd(ax,bx,ay*by)<0) { Vertex tmp=b.l; b.l=b.r; b.r=tmp; br=b.r; }
-        join=0;
+        emit(v, a.l, b.l, b.r);
+        emit(v, b.r, b.l, a.r);
+        return;
     }
 #endif
     if (join && madd(b.l.x - a.l.x, b.r.x - a.r.x, (b.l.y - a.l.y) * (b.r.y - a.r.y)) < 0) {
@@ -390,7 +396,7 @@ static void cap(View *v, Sample s, Section e, int start) {
     float a = heading(s, curr.l);
     int count = MIN(30, (int)__builtin_ceil((float)(s.r * PI) / PI));
 #ifdef WEFT_ROW_COMMANDS
-    if(v->brush==SHADER)count=MIN(30,(int)__builtin_ceil((s.r*PI)/PI));
+    if(v->brush==SHADER)count=MIN(30,(int)__builtin_ceil((float)(s.r*PI)/PI));
 #endif
     if (!count)
         return;
@@ -438,11 +444,7 @@ static void join(View *v, Sample s, Section before, Section after) {
     for (int i = 0; i < count; i++) {
         a += step;
         Section next = {radial(s, a, 1, before.l), radial(s, a, -1, before.r)};
-#ifdef WEFT_ROW_COMMANDS
-        quad(v, before, next, v->brush!=SHADER);
-#else
         quad(v, before, next, 1);
-#endif
         before = next;
     }
 }

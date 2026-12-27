@@ -142,7 +142,7 @@ export function compiledInk(module: WebAssembly.Module) {
         let largest = 0
         let mixed = false
         for (const { line, argb } of strokes) {
-            const brush = brushFor(line.tool)
+            const brush = line.grainOrigin ? -1 : brushFor(line.tool)
             needsAlpha ||= viewerInkColor(line.tool, line.color, argb)[3] !== 255
             if (brush < 0) {
                 mixed = true
@@ -168,7 +168,7 @@ export function compiledInk(module: WebAssembly.Module) {
         for (const stroke of strokes) {
             const { line, argb } = stroke
             if (line.points.length < 2) continue
-            const brush = brushFor(line.tool)
+            const brush = line.grainOrigin ? -1 : brushFor(line.tool)
             if (brush < 0) {
                 paintReferenceStroke(stroke, camera, pixels, alpha)
                 continue

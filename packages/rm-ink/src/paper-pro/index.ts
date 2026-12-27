@@ -1,5 +1,6 @@
 export {
   rasterizePaperProInk,
+  placeNativeLine,
   progressivePaperProInk,
   retainPaperProInk,
   hasPaperProGrain,

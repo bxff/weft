@@ -195,11 +195,18 @@ test.each([false, true])('long blank END survives tombstones and formatting (mix
     expect(round.serialize()).toEqual(bytes)
 })
 
-test('type-2 END without explicit source positions retains its fallback', () => {
+test('type-2 END on an implicit empty heading uses its baseline', () => {
     const doc = sentinelDocument(ANCHOR_TEXT_END, 1, '')
-    expect(computeAnchorOffsets(doc, measure).get('0:11')).toEqual({ dx: -464, dy: 234 })
+    expect(computeAnchorOffsets(doc, measure).get('0:11')).toEqual({ dx: -464, dy: 297.1875 })
     doc.blocks.splice(doc.blocks.findIndex((block) => block.type === 'rootText'), 1)
     expect(computeAnchorOffsets(doc, measure).size).toBe(0)
+})
+
+test('empty heading places type-2 START and END on its baseline', () => {
+    for (const id of [ANCHOR_TEXT_START, ANCHOR_TEXT_END]) {
+        const doc = sentinelDocument(id, 2, '')
+        expect(computeAnchorOffsets(doc, measure).get('0:11')?.dy).toBe(297.1875)
+    }
 })
 
 test('single-paragraph START retains its existing fallback', () => {

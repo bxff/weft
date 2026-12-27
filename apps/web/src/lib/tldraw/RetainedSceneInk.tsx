@@ -167,7 +167,7 @@ export function RetainedSceneInk({
             if (!active || fallingBack) return
             const scene = blank.current || controller.hasBlankInkPage() ? controller.paperProInkScene() : undefined
             const next = scene?.strokes ?? []
-            if (scene?.foreground || next.some(({ line }) => !retainedPens.has(line.tool))) {
+            if (scene?.foreground || next.some(({ line }) => line.grainOrigin || !retainedPens.has(line.tool))) {
                 fallback()
                 return
             }

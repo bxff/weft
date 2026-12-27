@@ -1,5 +1,5 @@
 import { crdtIdKey, linearizeRootText, type Group, type Image as Photo, type Line, type RmDocument, type SceneItem } from '@weft/rm-format'
-import { progressivePaperProInk, readViewerInkArgb, supportsPaperProInk, viewerGlyphColor,
+import { placeNativeLine, progressivePaperProInk, readViewerInkArgb, supportsPaperProInk, viewerGlyphColor,
     type NativeStroke } from '@weft/rm-ink/paper-pro'
 import { getStyleFn, penColorRgb, penToBrush } from '@weft/rm-ink/pure'
 import { requireTextLayout } from '@weft/sync-engine'
@@ -177,7 +177,7 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
         }
         for (const { item, dx, dy, argb } of items) {
             if (item.kind === 'line' && supportsPaperProInk(item.tool, item.color, argb)) {
-                const line = dx || dy ? { ...item, points: item.points.map(p => ({ ...p, x: p.x + dx, y: p.y + dy })) } : item
+                const line = placeNativeLine(item, dx, dy)
                 strokes.push({ line, ...argb !== undefined && { argb } })
                 continue
             }
