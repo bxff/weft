@@ -218,7 +218,7 @@
         <p class="my-4">
             A firmware update can pause Weft or restart reMarkable Cloud sync. Check the tablet’s sync settings
             before editing. Connect over USB and run <code class="wf-icode">{weftCli} doctor</code>
-            to check the companion.
+            to check the companion. <a class="wf-link" href="/docs/firmware-updates">Read the results and reconnect Weft</a>.
         </p>
     </main>
 

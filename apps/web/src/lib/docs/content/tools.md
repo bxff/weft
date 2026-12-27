@@ -95,7 +95,7 @@ bunx @bxff/weft@0.1.16 setup --connect https://weft.page --release tablet-v0.3.1
 
 Open the private link on this computer, unlock Library and choose **Connect tablet**. If your browser blocks the connection, save the tablet profile and replace `--connect https://weft.page` with `--profile ~/Downloads/tablet.json`.
 
-Standard setup requires `--no-auto-reinstall` for verified releases. It checks the saved installation receipt and rejects older versions or a changed build of the same version. After a firmware update, run `bunx @bxff/weft@0.1.16 doctor` over USB and reinstall if needed.
+Standard setup requires `--no-auto-reinstall` for verified releases. It checks the saved installation receipt and rejects older versions or a changed build of the same version. After a firmware update, [check sync over USB](/docs/firmware-updates) and reinstall if needed.
 
 ## Update an encrypted tablet
 

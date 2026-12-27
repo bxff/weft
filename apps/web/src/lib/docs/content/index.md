@@ -44,7 +44,7 @@ We’ve tested Paper Pro. Support for reMarkable 1 and 2 is experimental. We hav
 
 ### Can I still sync to reMarkable Cloud?
 
-Yes, with [experimental paired sync](/docs/paired-sync) on Paper Pro. You can keep Connect. The standard install pauses reMarkable Cloud until you enable paired sync or [uninstall Weft](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
+Yes, with [experimental paired sync](/docs/paired-sync) on Paper Pro. You can keep Connect. The standard install pauses reMarkable Cloud. A [firmware update](/docs/firmware-updates) can restart it. To return to reMarkable Cloud alone, [uninstall Weft](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
 
 ### Who can read my notes?
 
@@ -66,7 +66,7 @@ For a missing tablet, [revoke its access](/settings#devices) and [change your li
 
 ### Can I keep writing after a firmware update?
 
-Yes. An update can pause sync while you keep writing. [Check sync after an update](/install#firmware-updates).
+Yes. You can write locally while Weft is offline. [Check your sync settings first](/docs/firmware-updates). The update may have turned reMarkable Cloud back on.
 
 ### What happens after 50 days?
 

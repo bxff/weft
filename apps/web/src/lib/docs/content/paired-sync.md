@@ -43,4 +43,4 @@ bun apps/cli/src/cli.ts setup --weft-only
 
 Both tablet copies and any files in reMarkable Cloud stay where they are. To resume, run `bun apps/cli/src/cli.ts setup --paired-profile paired.json` with the original profile.
 
-A firmware update can pause paired sync or restart reMarkable’s service. [Check your sync settings](/install#firmware-updates) after an update.
+A firmware update can pause paired sync or restart reMarkable’s service. [Check your sync settings](/docs/firmware-updates) after an update.
