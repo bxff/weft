@@ -5,6 +5,7 @@ import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view'
 import { RM_SCALE } from '@weft/rm-ink'
 import type { TLRichText } from 'tldraw'
 import { prepareEditorSvgLines } from './device-text-svg'
+import { caretXs } from './text-metrics'
 import { nativeFontProfile } from './native-font-profile'
 
 const blockTypes = new Set(['doc', 'paragraph', 'heading', 'bulletList', 'orderedList', 'listItem'])
@@ -59,13 +60,7 @@ export function projectAsciiEditor(doc: Node, width: number, generation: number)
         if (!source) return
         const paragraph = paragraphs[source.paragraph]
         if (!paragraph || source.to > paragraph.length) return
-        const right = Math.max(line.endX, width - 4)
-        const xs = [
-            ...line.runs.flatMap(run => run.xs.length === 1 && run.text.length > 1
-                ? Array<number>(run.text.length).fill(run.xs[0]!)
-                : run.xs),
-            source.penEnd,
-        ]
+        const xs = caretXs(line.runs, source.penEnd, width, source.to < paragraph.length)
         if (xs.length !== source.to - source.from + 1) return
         lines.push({
             from: paragraph.start + source.from,
@@ -74,7 +69,7 @@ export function projectAsciiEditor(doc: Node, width: number, generation: number)
             bottom: line.bottom + 4,
             baseline: line.y,
             em: line.emInk,
-            xs: xs.map(x => Math.min(x, right)),
+            xs,
         })
     }
     if (!lines.length || paragraphs.length !== shaped.at(-1)!.source!.paragraph + 1) return

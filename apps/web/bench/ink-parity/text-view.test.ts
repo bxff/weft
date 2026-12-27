@@ -12,6 +12,7 @@ import {
 } from '@weft/rm-format'
 import { placeNativeLine, rasterizePaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
 import { view } from './text-view'
+import { addInkGroup } from '../../../../fixtures/text-group'
 
 const author = { authorUuid: '88d9ec19-979a-4d44-8056-bfd889d42f93' }
 
@@ -47,8 +48,7 @@ function anchored(tool: Pen, width: number, x: number, y: number, dx: number, dy
     const doc = RmDocument.empty(author.authorUuid)
     createRootText(doc)
     insertText(doc, null, 'alpha\n', author)
-    const group = doc.blocks.find(b => b.type === 'treeNode' && b.nodeId.part2 === 11)
-    if (group?.type !== 'treeNode') throw Error('Missing layer')
+    const group = addInkGroup(doc, author.authorUuid)
     const ts = crdtId(1, 1000)
     group.anchorId = lww(ts, ANCHOR_TEXT_END)
     group.anchorType = lww(ts, 2)
@@ -58,7 +58,7 @@ function anchored(tool: Pen, width: number, x: number, y: number, dx: number, dy
         kind: 'line', tool, color: PenColor.BLACK, thicknessScale: 1, startingLength: 0,
         timestamp: END_MARKER, moveId: null,
         points: [0, 1].map(i => ({ x: x + dx * i, y: y + dy * i, speed: 60, direction: 0, width, pressure: 120 })),
-    }, author)
+    }, { ...author, parentId: group.nodeId })
     return RmDocument.parse(doc.serialize())
 }
 

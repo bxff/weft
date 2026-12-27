@@ -12,6 +12,8 @@ import {
 import type { LocalOp } from '@weft/sync-engine'
 import { applyOps } from '../../../../../packages/sync-engine/src/apply-ops'
 import { StudioController } from './controller'
+import { displayParagraphs } from './text-anchor-layout'
+import { buildSvgLines } from './device-text-svg'
 import { paragraphsToRichText, richTextToLines, type RichLine } from './device-text-richtext'
 import { textFromNode } from './richtext-plain'
 
@@ -24,7 +26,7 @@ const doc = (...content: object[]) => ({ type: 'doc', content })
 const authorUuid = 'aaaaaaaa-0000-4000-a000-000000000001'
 function convert(page: RmDocument, change: Partial<RichLine>) {
     const text = page.rootTextBlock!.text
-    const lines = richTextToLines(paragraphsToRichText(linearizeRootText(text)))
+    const lines = richTextToLines(paragraphsToRichText(displayParagraphs(text)))
     Object.assign(lines[0]!, change)
     const controller = Object.create(StudioController.prototype)
     const ops: LocalOp[] = []
@@ -32,6 +34,35 @@ function convert(page: RmDocument, change: Partial<RichLine>) {
     applyOps(page, { shapes: [] }, ops, { authorUuid })
     return ops
 }
+
+test('an empty column uses its stored first style before and after the first keystroke', () => {
+    const rows = (doc: RmDocument) => buildSvgLines(paragraphsToRichText(displayParagraphs(doc.rootTextBlock!.text)), 936)
+    for (const [style, baseline, x, marker] of [
+        [2, 63.1875, 4, undefined], [3, 37.296875, 4, undefined],
+        [4, 33.59375, 52, '•'], [6, 33.59375, 52, undefined], [10, 33.59375, 52, '1.'],
+    ] as const) {
+        const doc = RmDocument.empty(authorUuid)
+        createRootText(doc)
+        setParagraphStyle(doc, END_MARKER, style, { authorUuid })
+        const bytes = doc.serialize()
+        expect(doc.rootTextBlock!.textItems).toHaveLength(0)
+        const empty = rows(doc)[0]!
+        expect([empty.y, empty.source.penEnd, empty.marker?.text, !!empty.checkbox]).toEqual([baseline, x, marker, style === 6])
+        expect(convert(doc, {})).toEqual([])
+        expect(doc.serialize()).toEqual(bytes)
+        insertText(doc, null, 'A', { authorUuid })
+        const filled = rows(RmDocument.parse(doc.serialize()))[0]!
+        expect([filled.y, filled.runs[0]!.xs[0], filled.marker?.text]).toEqual([baseline, x, marker])
+    }
+})
+
+test('a style change can be committed before the first character', () => {
+    const doc = RmDocument.empty(authorUuid)
+    createRootText(doc)
+    expect(convert(doc, { kind: 'ordered' })).toHaveLength(1)
+    expect(displayParagraphs(RmDocument.parse(doc.serialize()).rootTextBlock!.text)[0]!.style).toBe(10)
+    expect(doc.rootTextBlock!.textItems).toHaveLength(0)
+})
 
 test('a depth masks a checkbox until an explicit list or heading conversion clears it', () => {
     for (const indent of [0, 2]) {

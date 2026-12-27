@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { Pen } from "@weft/rm-format";
+import { compressLegacySegments } from "tldraw";
 import { rasterizePaperProInk } from "@weft/rm-ink/paper-pro";
 import { StudioController } from "../../src/lib/tldraw/controller";
 import { inspectHistory } from "./text-history";
@@ -115,11 +116,11 @@ test("a resized, rotated stroke follows the same baseline before and after reope
     base.push(a!.y);
     return undefined;
   })).toBeUndefined();
-  expect(base).toEqual([297.1875, 337.140625, 337.140625]);
+  expect(base).toEqual([267.59375, 337.140625, 337.140625]);
 });
 
 test("paste, duplicate and undo retain native precision before a refresh and after reflow", () => {
-  for (const via of ["paste-ink", "copy-ink", "restore-ink"] as const) {
+  for (const via of ["paste-ink", "duplicate", "copy-ink", "restore-ink"] as const) {
     const scene: TextScene = {
       tool: Pen.PENCIL_2, scale: 1.375,
       history: [
@@ -134,9 +135,92 @@ test("paste, duplicate and undo retain native precision before a refresh and aft
       points.push([x, y]);
       return undefined;
     })).toBeUndefined();
-    const x = Math.fround(464 + 1 / 3) - 464;
-    expect(points).toEqual([[0, 267.59375], [x, 268.78125], [x, 338.328125]]);
+    // Clipboard and SDK duplicates use page positions. The explicit
+    // journal copy and undo round the group's local coordinate on save.
+    const paste = via === "paste-ink" || via === "duplicate";
+    const x = paste ? Math.fround(1 / 3) : Math.fround(464 + 1 / 3) - 464;
+    expect(points).toEqual([[0, 267.59375], [x, 268.78125], [x, paste ? 268.78125 : 338.328125]]);
   }
+});
+
+test("a pasted stroke keeps the page position at the instant it leaves its text group", () => {
+  const paste = { op: "move", x: 0, y: 2, via: "paste-ink" } as const;
+  const reflow = { op: "type", at: -1, text: "\nZ" } as const;
+  for (const first of [true, false]) {
+    const scene: TextScene = {
+      tool: Pen.FINELINER_2, scale: 1,
+      history: [
+        { op: "type", at: 0, text: "A" },
+        ...(first ? [paste, reflow] : [reflow, paste]),
+        { op: "column", x: 100, y: 125, width: 936 },
+        { op: "anchor", target: "start", type: 1, x: 10 },
+      ],
+    };
+    const ys: number[] = [];
+    expect(inspectHistory(scene, ({ strokes }) => {
+      ys.push(strokes[0]!.line.points[0]!.y);
+      return undefined;
+    })).toBeUndefined();
+    expect(ys).toEqual(first
+      ? [267.59375, 269.59375, 269.59375, 269.59375, 269.59375]
+      : [267.59375, 337.140625, 339.140625, 339.140625, 339.140625]);
+  }
+});
+
+test("the history check catches a clipboard that only carries compressed draw segments", () => {
+  const scene: TextScene = { tool: Pen.MECHANICAL_PENCIL_2, scale: 1, history: [
+    { op: "type", at: 0, text: "abc\nxyz" },
+    { op: "move", via: "paste-ink", x: 1 / 3, y: 1.1875 },
+  ] };
+  const projection = StudioController.prototype;
+  const original = projection.withInkPositions;
+  const copy = spyOn(projection, "withInkPositions");
+  const run = () => inspectHistory(scene, () => undefined);
+  try {
+    copy.mockImplementation(c => c);
+    const problem = run();
+    expect(problem).toMatchObject({ mode: "placed history", point: 1, step: 1 });
+    for (const override of [
+      { check: "" }, { xy: [0] }, { xy: [0, 0, 0, null, 0, 0] },
+      { xy: [0, 337.140625, 19, 342.140625, 10, 337.140625] }, { x: -32 }, { y: 130 },
+    ]) {
+      copy.mockImplementation(function (this: StudioController, c) {
+        const content = original.call(this, c);
+        const meta = content.shapes[0]!.meta;
+        meta.weftPositions = { ...meta.weftPositions as object, ...override };
+        return content;
+      });
+      expect(run()).toEqual(problem);
+    }
+    // Editing a point before or after copying invalidates the precision
+    // data even if the shape still has the same number of samples.
+    const segments = compressLegacySegments([{
+      type: "free", points: [0, 5, 10].map(x => ({ x, y: x === 5 ? 13 : 0, z: 0.5 })),
+    }]);
+    for (const before of [true, false]) {
+      copy.mockImplementation(function (this: StudioController, c) {
+        const source = c.shapes[0]!;
+        if (source.type !== "draw") throw Error("missing source stroke");
+        const edited = { ...source, props: { ...source.props, segments } };
+        if (before) return original.call(this, { ...c, shapes: [edited] });
+        const copied = original.call(this, c);
+        return { ...copied, shapes: [{ ...edited, meta: copied.shapes[0]!.meta }] };
+      });
+      expect(run()).toMatchObject({ mode: "placed history", point: 1, step: 1 });
+    }
+  } finally {
+    copy.mockRestore();
+  }
+  let last: Scene | undefined;
+  expect(inspectHistory(scene, frame => { last = frame; return undefined })).toBeUndefined();
+  const { strokes, camera } = last!;
+  const expected = [0, 5, 10].map(d => ({
+    x: Math.fround(d + 1 / 3), y: 338.328125 + (d === 5 ? 5 : 0), speed: 60, pressure: 120, direction: 0, width: 40,
+  }));
+  const stroke = strokes[0]!;
+  expect(stroke.line.points).toEqual(expected);
+  const reference = { ...stroke, line: { ...stroke.line, points: expected } };
+  expect(rasterizePaperProInk(strokes, camera)).toEqual(rasterizePaperProInk([reference], camera));
 });
 
 test("baseline follows wrapping, a trailing newline and tombstones at every step", () => {
@@ -221,7 +305,7 @@ const allOrders = process.env.WEFT_INK_ALL_ORDERS === "1";
 const columns = [
   { width: 155, scale: 1.375, style: 1, size: 0, indent: 0, via: undefined },
   { width: 226.875, scale: 1, style: 1, size: 1, indent: null, via: "copy-ink" },
-  { width: 710, scale: 45 / 52, style: 3, size: 2, indent: null, via: "paste-ink" },
+  { width: 710, scale: 45 / 52, style: 3, size: 2, indent: null, via: "copy-ink" },
   { width: 118.4375, scale: 2, style: 2, size: 3, indent: 1, via: "restore-ink" },
 ] as const;
 for (const [i, tool] of tools.entries()) {

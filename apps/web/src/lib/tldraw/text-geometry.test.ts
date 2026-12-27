@@ -1,8 +1,10 @@
 import { expect, test } from 'bun:test'
+import { addInkGroup } from '../../../../../fixtures/text-group'
 import {
     RmDocument,
     createRootText,
     crdtId,
+    crdtIdKey,
     insertText,
     lww,
     rootTextCharPositions,
@@ -10,7 +12,7 @@ import {
 import { paragraphsToRichText } from './device-text-richtext'
 import { buildSvgLines } from './device-text-svg'
 import { computeAnchorOffsets } from './text-anchor-layout'
-import { INK_PER_PX, layoutText, metricsFor, penPositions, type LayoutParagraph } from './text-metrics'
+import { INK_PER_PX, caretXs, layoutText, metricsFor, penPositions, type LayoutParagraph } from './text-metrics'
 
 const span = (text: string, bold = false, italic = false) => ({
     text,
@@ -20,6 +22,20 @@ const span = (text: string, bold = false, italic = false) => ({
 const para = (text: string, style = 1): LayoutParagraph => ({
     style,
     spans: [span(text)],
+})
+
+test('empty lines of spaces, trailing spaces and the last tab have different caret stops', () => {
+    // Sampled pen positions from the Paper Pro, before the 23-unit right edge.
+    const spaces = [4, 11.546875, 19.09375, 26.640625]
+    expect(caretXs([{ ...span('    '), xs: spaces }], 34.1875, 31)).toEqual([...spaces, 34.1875])
+    expect(caretXs([{ ...span('    '), xs: spaces }], 34.1875, 31, true)).toEqual([...spaces, 27])
+    const first = { ...span('A'), xs: [4] }
+    const tail = { ...span('  ', true), xs: [24.125, 31.671875] }
+    expect(caretXs([first, tail], 39.21875, 31)).toEqual([4, 24.125, 27, 27])
+    const tab = { ...span('A\t'), xs: [4, 24.765625] }
+    expect(caretXs([tab], 52, 31)).toEqual([4, 24.765625, 27])
+    expect(caretXs([tab], 52, 9)).toEqual([4, 24.765625, 24.765625])
+    expect(caretXs([{ ...span('\t\t'), xs: [4, 52] }], 100, 88)).toEqual([4, 52, 84])
 })
 const svg = (ps: LayoutParagraph[], width: number) =>
     buildSvgLines(paragraphsToRichText(ps.map((p) => ({ ...p, startId: crdtId(0, 0) }))), width)
@@ -181,15 +197,14 @@ test.each([
         createRootText(doc, { posX: -419, posY: 271.25, width })
         insertText(doc, null, text, { authorUuid: author })
         const lastChar = rootTextCharPositions(doc.rootTextBlock!.text).at(-1)!
-        const group = doc.blocks.find((b) => b.type === 'treeNode' && b.nodeId.part2 === 11)
-        if (group?.type !== 'treeNode') throw new Error('missing layer')
+        const group = addInkGroup(doc, author)
         const ts = crdtId(1, 1000)
         group.anchorId = lww(ts, lastChar.id)
         group.anchorType = lww(ts, 2)
         group.anchorOriginX = lww(ts, -419)
         group.anchorThreshold = lww(ts, 0)
         const restored = RmDocument.parse(doc.serialize())
-        const offset = computeAnchorOffsets(restored).get('0:11')
+        const offset = computeAnchorOffsets(restored).get(crdtIdKey(group.nodeId))
         expect(layoutText([para(text)], width).paras[0]!.lineStarts).toEqual([...starts])
         expect(offset).toEqual({ dx: -419, dy: 395.9375 })
         expect(rootTextCharPositions(restored.rootTextBlock!.text).at(-1)?.offset).toBe(4)

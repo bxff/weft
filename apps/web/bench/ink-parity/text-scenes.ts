@@ -10,7 +10,7 @@ export type Edit =
   | { op: "fit"; at: number; delta: number }
   | { op: "anchor"; target: number | "start" | "end" | "missing"; type: 1 | 2; x: number }
   | { op: "transform"; angle: number; sx: number; sy: number }
-  | { op: "move"; x: number; y: number; via?: "paste-ink" | "copy-ink" | "restore-ink" };
+  | { op: "move"; x: number; y: number; via?: "paste-ink" | "duplicate" | "copy-ink" | "restore-ink" };
 export type TextScene = {
   tool: number;
   scale: number;
@@ -49,7 +49,7 @@ export function textExplorer(seed: number) {
       case 1: return { op: "format", at: at(), count: 1 + int(12), marks: int(4) };
       case 2: return {
         op: "move", x: pick([0, -464, 1 / 3, int(96) + 0.5]), y: int(250) - 125,
-        via: pick([undefined, undefined, undefined, "paste-ink", "copy-ink", "restore-ink"] as const),
+        via: pick([undefined, undefined, undefined, "paste-ink", "duplicate", "copy-ink", "restore-ink"] as const),
       };
       case 3: return style();
       case 4: return anchor();
@@ -125,7 +125,7 @@ export function validateTextScene(scene: TextScene) {
       case "anchor": return (Number.isSafeInteger(e.target) || e.target === "start" || e.target === "end" || e.target === "missing") &&
         (e.type === 1 || e.type === 2) && pos(e.x);
       case "move": return pos(e.x) && pos(e.y) &&
-        (e.via === undefined || ["paste-ink", "copy-ink", "restore-ink"].includes(e.via));
+        (e.via === undefined || ["paste-ink", "duplicate", "copy-ink", "restore-ink"].includes(e.via));
       case "transform": return pos(e.angle) && [e.sx, e.sy].every(s => Math.abs(s) >= 0.5 && Math.abs(s) <= 1.25 && Number.isFinite(s));
       default: return false;
     }

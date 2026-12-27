@@ -1,4 +1,4 @@
-import { crdtIdKey, linearizeRootText, type Group, type Image as Photo, type Line, type RmDocument, type SceneItem } from '@weft/rm-format'
+import { crdtIdKey, type Group, type Image as Photo, type Line, type RmDocument, type SceneItem } from '@weft/rm-format'
 import { placeNativeLine, progressivePaperProInk, readViewerInkArgb, supportsPaperProInk, viewerGlyphColor,
     type NativeStroke } from '@weft/rm-ink/paper-pro'
 import { getStyleFn, penColorRgb, penToBrush } from '@weft/rm-ink/pure'
@@ -10,7 +10,7 @@ import { PDF_INK_PER_PT, notebookPaper, notebookWidth } from '@weft/rm-ink/sheet
 import { paragraphsToRichText } from './tldraw/device-text-richtext'
 import { buildSvgLines, checkboxBounds } from './tldraw/device-text-svg'
 import { MARKER_BASELINE_DROP_INK, nativeTextFontSpecs } from './tldraw/text-metrics'
-import { computeAnchorOffsets } from './tldraw/text-anchor-layout'
+import { computeAnchorOffsets, displayParagraphs } from './tldraw/text-anchor-layout'
 
 type Context = CanvasRenderingContext2D
 
@@ -19,7 +19,7 @@ type Context = CanvasRenderingContext2D
 async function textLayout(doc: RmDocument) {
     const text = requireTextLayout(doc, true)
     if (!text) return
-    const paragraphs = linearizeRootText(text)
+    const paragraphs = displayParagraphs(text)
     await Promise.all([...nativeTextFontSpecs(paragraphs)].map(font => document.fonts.load(font).catch(() => {})))
     const lines = buildSvgLines(paragraphsToRichText(paragraphs), text.width)
     return (ctx: Context) => {

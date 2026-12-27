@@ -15,6 +15,7 @@ import {
     Mat,
     T,
     getIndexBelow,
+    getHashForObject,
     getIndicesBetween,
     isPageId,
     type IndexKey,
@@ -95,7 +96,7 @@ import {
     metricsFor,
     DEVICE_TEXT_LEFT_MARGIN_INK,
 } from './text-metrics'
-import { computeAnchorOffsets } from './text-anchor-layout'
+import { computeAnchorOffsets, displayParagraphs } from './text-anchor-layout'
 import { PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT, LEGACY_NOTEBOOK_HEIGHT, LEGACY_NOTEBOOK_WIDTH,
     PDF_INK_PER_PT, notebookPaper, notebookWidth } from '@weft/rm-ink/sheet'
 import { drawableRect, pdfHighlightRecord, type PdfHighlightShape } from './PdfHighlightShapeUtil'
@@ -105,7 +106,7 @@ import { canvasGroups, displayStack, validIndex } from './canvas-order'
 import { extractPlainText, projectionKeys, projectionRevision, RETRY_TEXT_PROJECTION, ShapeInkProjector } from './shape-projection'
 import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts'
 import { atom, getPointsFromDrawSegments, react } from 'tldraw'
-import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
+import { bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
 
 type InitialInk = [CrdtId, SceneItem][]
 
@@ -130,7 +131,7 @@ const EMPTY_PHOTO_SRC = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABC
 type AnchorOffset = { dx: number; dy: number }
 const NO_ANCHOR: AnchorOffset = { dx: 0, dy: 0 }
 
-type InkBinding = AnchorOffset & { x?: number; y?: number }
+type InkBinding = AnchorOffset & { x?: number; y?: number; path?: string | undefined }
 
 function shapeAnchor(shape: TLShape): AnchorOffset {
     const { weftAnchorX, weftAnchorY } = shape.meta
@@ -138,6 +139,42 @@ function shapeAnchor(shape: TLShape): AnchorOffset {
         dx: typeof weftAnchorX === 'number' ? weftAnchorX : 0,
         dy: typeof weftAnchorY === 'number' ? weftAnchorY : 0,
     }
+}
+
+// A draw segment stores float16 deltas. Carry the uncompressed positions
+// only while a selection is on the clipboard, in page space so the paste
+// doesn't depend on the original notebook's text or author table.
+function plainStroke(shape: TLShape): shape is TLDrawShape {
+    return shape.type === 'draw' && shape.rotation === 0 &&
+        shape.props.scaleX === 1 && shape.props.scaleY === 1 && shape.props.scale === 1 &&
+        shape.props.segments.length === 1 && shape.props.segments[0]!.type === 'free'
+}
+
+function isTranslation(xf: Mat) {
+    return xf.a === 1 && xf.d === 1 && xf.b === 0 && xf.c === 0
+}
+
+function copyPositions(shape: TLDrawShape, xf: Mat, line: Line, binding: InkBinding) {
+    if (!isTranslation(xf) || binding.x === undefined || binding.y === undefined ||
+        binding.path !== shape.props.segments[0]!.path) return
+    const { dx, dy } = shapeAnchor(shape)
+    const tx = (xf.e - binding.x) / RM_SCALE
+    const ty = (xf.f - binding.y) / RM_SCALE
+    const xy = line.points.flatMap(p => [Math.fround(p.x + tx) + dx, Math.fround(p.y + ty) + dy])
+    // Detect stale samples if another editor changes the selection. The
+    // segment is already in props, so don't send its full path twice.
+    const check = getHashForObject([shape.props.segments[0]!.path, xf.e, xf.f, xy])
+    return { x: xf.e, y: xf.f, xy, check }
+}
+
+function readPositions(shape: TLDrawShape, count: number) {
+    const data = shape.meta.weftPositions
+    if (!data || typeof data !== 'object' || Array.isArray(data) ||
+        typeof data.x !== 'number' || typeof data.y !== 'number' ||
+        !Number.isFinite(data.x) || !Number.isFinite(data.y) || !Array.isArray(data.xy) ||
+        data.xy.length !== 2 * count || !data.xy.every(v => typeof v === 'number' && Number.isFinite(Math.fround(v))) ||
+        data.check !== getHashForObject([shape.props.segments[0]!.path, data.x, data.y, data.xy])) return
+    return { x: data.x, y: data.y, xy: data.xy as number[] }
 }
 
 // One gesture can update content, opacity and paint order together. Retain
@@ -293,7 +330,11 @@ export class StudioController {
     private readonly orderedInk = new Set<TLShapeId>()
     private browserOrderNeedsRefresh = false
     private detachedErasePending = false
-    private erased = new Map<TLShapeId, { placement: NativePlacement; interrupted?: Gesture | undefined }>()
+    private erased = new Map<TLShapeId, {
+        placement: NativePlacement
+        interrupted?: Gesture | undefined
+        binding?: InkBinding | undefined
+    }>()
     private issuedShapeVersions = new Map<string, number>()
     /** Shapes this session flushed into the overlay. The reconcile delete rule
      *  removes a shape absent from the overlay only if it ever round-tripped
@@ -728,7 +769,7 @@ export class StudioController {
                 const text = this.session.visibleText
                 let bottom = -Infinity
                 if (text) {
-                    const paragraphs = linearizeRootText(text)
+                    const paragraphs = displayParagraphs(text)
                     const layout = layoutText(paragraphs, text.width, canvasMeasure())
                     bottom = text.posY + layout.bottomInk
                 }
@@ -818,7 +859,7 @@ export class StudioController {
     private async settleDeviceFonts(): Promise<void> {
         const text = this.session?.visibleText
         if (!text || typeof document === 'undefined' || !document.fonts) return
-        const specs = [...nativeTextFontSpecs(linearizeRootText(text))]
+        const specs = [...nativeTextFontSpecs(displayParagraphs(text))]
             .filter(spec => !this.settlingDeviceFonts.has(spec) && !document.fonts.check(spec))
         if (!specs.length) return
         for (const spec of specs) this.settlingDeviceFonts.add(spec)
@@ -1213,7 +1254,24 @@ export class StudioController {
         if (shape.type !== 'draw') return offset
         const { x, y } = isPageId(shape.parentId) ? shape
             : this.editor.getShapePageTransform(shape).applyToPoint({ x: 0, y: 0 })
-        return { dx: offset.dx, dy: offset.dy, x, y }
+        // A reference to the original immutable path is enough to detect
+        // shape edits between native projection and clipboard preparation.
+        return { dx: offset.dx, dy: offset.dy, x, y, path: plainStroke(shape) ? shape.props.segments[0]!.path : undefined }
+    }
+
+    withInkPositions(content: TLContent): TLContent {
+        if (!content.shapes.some(plainStroke)) return content
+        const keys = new Map<TLShapeId, string>()
+        for (const [key, id] of this.inkShapes) keys.set(id, key)
+        const shapes = content.shapes.map(shape => {
+            const key = keys.get(shape.id)
+            if (!key || !plainStroke(shape)) return shape
+            const line = this.inkLineSources.get(key)
+            const binding = this.inkShapeOff.get(key)
+            const positions = line && binding && copyPositions(shape, this.editor.getShapePageTransform(shape), line, binding)
+            return positions ? { ...shape, meta: { ...shape.meta, weftPositions: positions } } : shape
+        })
+        return { ...content, shapes }
     }
 
     // Undo can restore a line without a transform. Capture every submitted
@@ -2205,6 +2263,7 @@ export class StudioController {
             detached ||= this.detachedInk.has(shape)
             this.erased.set(shape, {
                 placement: { type: 'restore-ink', source, item, argb: this.nativeColors(doc).get(key) },
+                binding: this.inkShapeOff.get(key),
                 interrupted: edit.interrupted,
             })
             this.dropInkBinding(key)
@@ -2291,7 +2350,7 @@ export class StudioController {
             if (existing) this.remote(() => this.editor.deleteShapes([id]))
             return
         }
-        const paragraphs = linearizeRootText(text)
+        const paragraphs = displayParagraphs(text)
         const richText = paragraphsToRichText(paragraphs)
         const measure = canvasMeasure()
         const layout = layoutText(paragraphs, text.width, measure)
@@ -2537,9 +2596,7 @@ export class StudioController {
         stage: (edit: Extract<LocalOp, { type: 'edit-root-text' }>) => void,
     ) {
         if (!after) throw new Error('Missing native text')
-        const paras = linearizeRootText(after)
-        // TipTap displays one empty paragraph for a native column with no items.
-        if (!paras.length && lines.length === 1 && !lines[0]!.text) return
+        const paras = displayParagraphs(after)
         if (paras.length !== lines.length) throw new PageTextError(422, 'Weft couldn’t save this paragraph layout.')
         const anchors: string[] = [crdtIdKey(END_MARKER)]
         for (const c of rootTextCharPositions(after)) {
@@ -3010,6 +3067,7 @@ export class StudioController {
                 if (!shape?.meta.weftCopyOf) continue
                 const meta = { ...shape.meta }
                 delete meta.weftCopyOf
+                delete meta.weftPositions
                 updates.push({ ...shape, meta })
             }
             if (updates.length) this.editor.store.put(updates)
@@ -3098,6 +3156,28 @@ export class StudioController {
             const rm = meta.rmPointData ? decodeRmPointData(meta.rmPointData) : []
             const orig = block?.line?.points ?? (restore?.source.kind === 'line' ? restore.source.points : rm)
             if (!orig.length) continue
+            let positions: { x: number; y: number; xy: number[] } | undefined
+            if (!key && plainStroke(shape) && isTranslation(xf) && rel.length === orig.length) {
+                if (restore?.source.kind === 'line') {
+                    const binding = this.erased.get(shapeId)?.binding
+                    if (binding?.x !== undefined && binding.y !== undefined && binding.path === shape.props.segments[0]!.path) {
+                        positions = { x: binding.x, y: binding.y, xy: restore.source.points.flatMap(p => [p.x, p.y]) }
+                    }
+                } else if (shape.meta.weftCopyOf) {
+                    positions = readPositions(shape, rel.length)
+                    // Duplicate doesn't go through the browser clipboard.
+                    const from = shape.meta.weftCopyOf
+                    const src = typeof from === 'string' && isShapeId(from) && this.editor.getShape(from)
+                    const sourceKey = src && keyByShape.get(src.id)
+                    if (!positions && src && plainStroke(src) && sourceKey &&
+                        src.props.segments[0]!.path === shape.props.segments[0]!.path) {
+                        const line = this.inkLineSources.get(sourceKey)
+                        const binding = this.inkShapeOff.get(sourceKey)
+                        if (line?.points.length === rel.length && binding)
+                            positions = copyPositions(src, this.editor.getShapePageTransform(src), line, binding)
+                    }
+                }
+            }
             const points: Point[] = rel.map((v, i) => {
                 const abs = xf.applyToPoint(v)
                 const base = orig[Math.min(i, orig.length - 1)]!
@@ -3112,8 +3192,8 @@ export class StudioController {
                               width: Math.max(1, Math.round(src.width * wScale)),
                           }
                         : { width: Math.max(1, Math.round(base.width * wScale)) }),
-                    x: abs.x / RM_SCALE - (off?.dx ?? 0),
-                    y: abs.y / RM_SCALE - (off?.dy ?? 0),
+                    x: positions ? positions.xy[2 * i]! + (xf.e - positions.x) / RM_SCALE : abs.x / RM_SCALE - (off?.dx ?? 0),
+                    y: positions ? positions.xy[2 * i + 1]! + (xf.f - positions.y) / RM_SCALE : abs.y / RM_SCALE - (off?.dy ?? 0),
                 }
             })
             if (key && ref) {

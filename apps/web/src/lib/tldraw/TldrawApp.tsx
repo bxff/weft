@@ -207,8 +207,8 @@ const editorOptions: Partial<TldrawOptions> = {
     ...weftRendererOptions.options,
     actionShortcutsLocation: 'toolbar',
     maxPages: 1,
-    onBeforeCopyToClipboard: ({ operation, content }) =>
-        operation === 'cut' && !canPaste(content) ? false : content,
+    onBeforeCopyToClipboard: ({ editor, operation, content }) =>
+        operation === 'cut' && !canPaste(content) ? false : controllers.get(editor)?.withInkPositions(content) ?? content,
 }
 
 function sameRect(a: PageGeometry, b: PageGeometry): boolean {

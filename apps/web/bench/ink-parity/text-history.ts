@@ -2,19 +2,20 @@ import { isDeepStrictEqual as same } from "node:util";
 import { LineBreaker } from "linebreak";
 import {
   ANCHOR_TEXT_END, ANCHOR_TEXT_START, END_MARKER, Pen, PenColor, RmDocument, crdtId,
-  crdtIdKey, createRootText, deleteText, encodeStyleExtra, insertFormatCode,
+  crdtIdKey, createRootText, deleteText, encodeStyleExtra, insertFormatCode, parseStyleExtra,
   insertText, linearizeRootText, lww, planFormatEdits, rootTextCharPositions, setParagraphStyle,
-  RootTextOrderConflict, type TextParagraph,
+  RootTextOrderConflict, type Text, type TextParagraph,
 } from "@weft/rm-format";
 import { RM_SCALE } from "@weft/rm-ink/pure";
 import type { NativeStroke } from "@weft/rm-ink/paper-pro";
 import { RefResolver } from "@weft/sync-engine";
 import { applyOps } from "../../../../packages/sync-engine/src/apply-ops";
+import { addInkGroup } from "../../../../fixtures/text-group";
 import { buildSvgLines } from "../../src/lib/tldraw/device-text-svg";
 import { notesRasterSetup, notesTextOrigin, prepareNotesTextPaint } from "../../src/lib/tldraw/native-notes-text";
 import { nativeFontProfile } from "../../src/lib/tldraw/native-font-profile";
 import {
-  canvasMeasure, columnWidthInk, layoutText, metricsFor, PARA_STRIDE_INK,
+  canvasMeasure, columnWidthInk, layoutText, metricsFor,
   DEVICE_TEXT_LEFT_MARGIN_INK, DEVICE_TEXT_RIGHT_MARGIN_INK,
 } from "../../src/lib/tldraw/text-metrics";
 import { strokesFor } from "./strokes";
@@ -38,10 +39,11 @@ function points(x: number, y: number) {
 function page({ tool, range, peer }: TextScene, split: boolean) {
   const doc = RmDocument.empty(authorUuid);
   createRootText(doc);
+  const group = addInkGroup(doc, authorUuid);
   doc.appendLine({
     kind: "line", tool, color: tool === Pen.HIGHLIGHTER_2 ? PenColor.YELLOW : PenColor.BLACK,
     thicknessScale: 1, startingLength: 0, points: points(464, 0), timestamp: END_MARKER, moveId: null,
-  }, { authorUuid });
+  }, { authorUuid, parentId: group.nodeId });
   apply(doc, { op: "anchor", target: "end", x: -464, type: 2 }, false);
   if (!range && !peer) return doc;
   // The same clocks can be saved as one word or as separate letters.
@@ -141,8 +143,12 @@ function apply(doc: RmDocument, e: Edit, split: boolean) {
       break;
     }
     case "anchor": {
-      const group = doc.blocks.find(b => b.type === "treeNode" && b.nodeId.part2 === 11);
-      if (group?.type !== "treeNode") throw Error("Missing ink layer");
+      const layer = crdtIdKey(doc.defaultLayerId()!);
+      const child = doc.blocks.find(b => b.type === "sceneGroupItem" && crdtIdKey(b.parentId) === layer);
+      if (child?.type !== "sceneGroupItem" || !child.nodeId) throw Error("Missing layer child");
+      const id = crdtIdKey(child.nodeId);
+      const group = doc.blocks.find(b => b.type === "treeNode" && crdtIdKey(b.nodeId) === id);
+      if (group?.type !== "treeNode") throw Error("Missing ink group");
       const chars = live(true);
       const target = typeof e.target === "number" ? chars[index(e.target, chars.length)]?.id ?? missing
         : e.target === "start" ? ANCHOR_TEXT_START : e.target === "end" ? ANCHOR_TEXT_END : missing;
@@ -171,7 +177,13 @@ function apply(doc: RmDocument, e: Edit, split: boolean) {
         break;
       }
       // The worker caches packed points by line identity, just like the editor.
-      block.line = { ...block.line, points: block.line.points.map(p => ({
+      const detach = e.via === "paste-ink" || e.via === "duplicate";
+      const points = detach ? strokesFor(doc)[0]!.line.points : block.line.points;
+      if (detach && crdtIdKey(block.parentId) !== crdtIdKey(doc.defaultLayerId()!)) {
+        block.leftId = doc.appendFrontier(doc.defaultLayerId()!);
+        block.parentId = doc.defaultLayerId()!;
+      }
+      block.line = { ...block.line, points: points.map(p => ({
         ...p, x: Math.fround(p.x + e.x), y: Math.fround(p.y + e.y),
       })) };
       break;
@@ -179,31 +191,42 @@ function apply(doc: RmDocument, e: Edit, split: boolean) {
   }
 }
 
-// Look up the requested attachment in the actual painted runs, independently
-// of the paragraph indices and wrap search in computeAnchorOffsets.
-function paintedY(doc: RmDocument, lines: ReturnType<typeof buildSvgLines>) {
+// Count visible UTF-16 clocks and look them up in the actual painted
+// runs. Ignore the paragraph indices and binary search used by the renderer.
+function paintedOrigin(doc: RmDocument, lines: ReturnType<typeof buildSvgLines>) {
   const text = doc.rootTextBlock!.text;
   const a = doc.anchoredGroups()[0]!;
   const chars = rootTextCharPositions(text, { includeSurrogateTails: true });
   const key = crdtIdKey(a.anchorId);
-  const last = lines.at(-1);
-  const start = key === crdtIdKey(ANCHOR_TEXT_START);
-  const end = key === crdtIdKey(ANCHOR_TEXT_END);
-  if ((start || end) && a.anchorType === 2 && !chars.some(c => !c.deleted) &&
-      (!lines.length || linearizeRootText(text)[0]?.style === 2))
-    return metricsFor(2).baselineInk;
-  if (start) return lines.find(l => l.source.paragraph === 1)?.top ?? (lines[0]?.y ?? 0) + PARA_STRIDE_INK;
-  if (end && a.anchorType === 2) {
-    // A trailing LF occupies the preceding line. Its implicit blank row has no character.
-    const final = chars.findLast(c => !c.deleted);
-    if (final) return (final.offset === -1 ? lines.at(-2) : last)!.y;
+  const target = key === crdtIdKey(ANCHOR_TEXT_START) ? 0 : key === crdtIdKey(ANCHOR_TEXT_END) ? chars.length
+    : chars.findIndex(c => crdtIdKey(c.id) === key);
+  if (target < 0) return { dx: 0, dy: 0 };
+  const origin = (x: number, y: number) =>
+    ({ dx: a.anchorType === 1 ? text.posX + x : a.originX!, dy: text.posY + y });
+  const visible = chars.filter(c => !c.deleted).length;
+  let at = Math.min(Math.max(0, visible - 1), chars.slice(0, target).filter(c => !c.deleted).length);
+  for (const [i, line] of lines.entries()) {
+    const last = lines[i + 1]?.source.paragraph !== line.source.paragraph;
+    const length = line.source.to - line.source.from;
+    if (at < length || (last && at === length)) {
+      // A cluster has one SVG x. An interior clock snaps forward to the
+      // next valid caret, including at the end of this row.
+      const xs = new Map<number, number>();
+      let row = "";
+      for (const r of line.runs) {
+        for (const [j, x] of r.xs.entries()) xs.set(row.length + j, x);
+        row += r.text;
+      }
+      xs.set(length, line.source.penEnd);
+      while (at < length && !xs.has(at)) at++;
+      const trim = row.endsWith("\t") ? row.length - 1 : row.replace(/ +$/, "").length;
+      let x = xs.get(at)!;
+      if ((!last || trim) && at > trim) x = Math.min(x, Math.max(xs.get(trim)!, text.width - DEVICE_TEXT_RIGHT_MARGIN_INK));
+      return origin(x, line.y);
+    }
+    at -= length + Number(last);
   }
-  const c = chars.find(c => crdtIdKey(c.id) === key);
-  if (c) {
-    if (c.offset === -1) return lines.find(l => l.source.paragraph === c.paragraphIndex)!.top;
-    return lines.findLast(l => l.source.paragraph === c.paragraphIndex && l.source.from <= c.offset)!.y;
-  }
-  return last?.top ?? 0;
+  throw Error("Anchor outside painted text");
 }
 
 type Check = (s: Scene) => { mode: string } | undefined;
@@ -216,12 +239,23 @@ function sameBreaks(text: string, cut: number) {
   return same(before, Array.from(new LineBreaker(text.slice(cut)), b => b.position));
 }
 
+// A root without any character clocks can still carry a heading or list.
+// Read the stored properties independently of the editor's projection.
+function expectedParagraphs(text: Text) {
+  const ps = linearizeRootText(text);
+  if (!ps.length) {
+    const style = text.styles.get(crdtIdKey(END_MARKER)), attrs = parseStyleExtra(style?.extra);
+    ps.push({ startId: END_MARKER, style: style?.value ?? 1, sizeCode: attrs.get(2), indentLevel: attrs.get(3), spans: [] });
+  }
+  return ps;
+}
+
 function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, live: ReturnType<typeof view>) {
   const text = doc.rootTextBlock!.text;
-  const paragraphs = linearizeRootText(text);
+  const paragraphs = expectedParagraphs(text);
   const reopened = saved.rootTextBlock!.text;
   const visible = (ps: TextParagraph[]) => ps.map(({ startId, ...p }) => p);
-  const actual = visible(paragraphs), expected = visible(linearizeRootText(reopened));
+  const actual = visible(paragraphs), expected = visible(expectedParagraphs(reopened));
   for (let i = 0; i < Math.max(actual.length, expected.length); i++)
     if (!same(actual[i], expected[i]))
       return { mode: "styled history", paragraph: i, expected: expected[i], actual: actual[i] };
@@ -235,7 +269,7 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
   const origin = notesTextOrigin(shape);
   if (origin.x !== text.posX || origin.y !== text.posY)
     return { mode: "glyph origin", expected: [text.posX, text.posY], actual: [origin.x, origin.y] };
-  const lines = paragraphs.length ? buildSvgLines(shape.props.richText, width) : [];
+  const lines = buildSvgLines(shape.props.richText, width);
   if (shape.x !== text.posX * RM_SCALE || shape.y !== text.posY * RM_SCALE ||
       shape.props.h !== Math.max(24, layout.bottomInk * RM_SCALE)) return { mode: "column bounds" };
   let row = 0;
@@ -272,6 +306,10 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
       const to = p.lineStarts[j + 1] ?? str.length;
       if (!line || line.source.paragraph !== i || line.source.from !== from || line.source.to !== to)
         return { mode: "wrap", row, width, expected: [i, from, to], actual: line?.source };
+      if (!!line.marker !== (!j && !!m.marker) || !!line.checkbox !== (!j && !!m.checkbox) ||
+        (line.checkbox && line.checkbox.checked !== m.checkbox?.checked) ||
+        (line.marker && m.marker?.glyph !== "#" && line.marker.text !== m.marker?.glyph))
+        return { mode: "list marker", row, marker: line.marker, checkbox: line.checkbox };
       if (line.runs.map(r => r.text).join("") !== str.slice(from, to).replace(/\u00ad$/, "-"))
         return { mode: "glyphs", row };
       if (line.y !== y || line.top !== y - p.baselineOffsetInk || line.bottom !== line.top + p.lineStrideInk ||
@@ -307,7 +345,8 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
   const cold = strokesFor(saved)[0]?.line;
   if (!samePaint(cold, s))
     return { mode: "placed history", ...disagreement(cold, s) };
-  const dx = a.originX ?? text.posX, dy = text.posY + paintedY(doc, lines);
+  const attached = raw?.type === "sceneLineItem" && crdtIdKey(raw.parentId) === crdtIdKey(a.nodeId);
+  const { dx, dy } = attached ? paintedOrigin(doc, lines) : { dx: 0, dy: 0 };
   for (const [i, p] of line.points.entries()) {
     const q = s.points[i]!;
     if (p.x + dx !== q.x || p.y + dy !== q.y)
@@ -404,16 +443,16 @@ export function inspectHistory(scene: TextScene, check: Check, declined?: () => 
         const accepted = live.paint().line, committed = strokesFor(doc)[0]?.line;
         if (!samePaint(committed, accepted)) return { mode: edit.via ?? "saved drag", step, ...disagreement(committed, accepted) };
         if (preview && !samePaint(accepted, preview)) return { mode: "drag preview", step, ...disagreement(accepted, preview) };
-        apply(saved, { op: "move", x, y }, true);
+        apply(saved, { ...edit, x, y }, true);
       } else {
         const marks = apply(doc, edit, false);
         apply(saved, edit, true);
         if (marks && !same(marks, spanMarks(linearizeRootText(doc.rootTextBlock!.text)))) return { mode: "marks", step };
       }
       saved = RmDocument.parse(saved.serialize());
-      const ps = linearizeRootText(doc.rootTextBlock!.text);
+      const ps = expectedParagraphs(doc.rootTextBlock!.text);
       if (content(ps) !== plain.join("")) return { mode: "edit", step, expected: plain.join(""), actual: content(ps) };
-      if (edit.op === "style" && ps.length) {
+      if (edit.op === "style") {
         const p = ps[index(edit.at, ps.length)]!;
         const actual = [p.style, p.sizeCode ?? 0, p.indentLevel ?? null];
         const expected = [edit.style, edit.size, edit.indent];

@@ -28,8 +28,8 @@ import {
     DEVICE_TEXT_LEFT_MARGIN_INK,
     MARKER_BASELINE_DROP_INK,
     MARKER_RIGHT_GAP_INK,
-    glyphAdvanceInk,
-    graphemePaintSpans,
+    type GlyphRun,
+    positionedRows,
     layoutText,
     type LayoutParagraph,
     metricsFor,
@@ -38,14 +38,6 @@ import {
 import { richTextToLines, styleForNodeKind, type RichLine } from './device-text-richtext'
 import { DEVICE_TEXT_INK } from './device-text-style'
 import { nativeFontProfile } from './native-font-profile'
-
-interface SvgRun {
-    /** One x per single-unit glyph, or one x for an entire shaped cluster. */
-    xs: number[]
-    text: string
-    bold: boolean
-    italic: boolean
-}
 
 interface SvgLine {
     /** alphabetic baseline, ink units from the text top (exact, unrounded). */
@@ -59,7 +51,7 @@ interface SvgLine {
     emInk: number
     weight: number
     family: string
-    runs: SvgRun[]
+    runs: GlyphRun[]
     source: { paragraph: number; from: number; to: number; penEnd: number }
     /** strike line from x0 to x1 at the device offset, if checked. */
     strike?: { x0: number; x1: number }
@@ -142,59 +134,15 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
     const layout = layoutText(paragraphs, widthInk, measure)
     const out: SvgLine[] = []
     const counters = { l1: 0, l2: 0 }
-    lines.forEach((line, i) => {
+    lines.forEach((_, i) => {
         const para = layout.paras[i]
         if (!para) return
         const { style, sizeCode, indentLevel, spans } = paragraphs[i]!
         const m = metricsFor(style, sizeCode, indentLevel)
         const xStart = m.indentInk > 0 ? m.indentInk : DEVICE_TEXT_LEFT_MARGIN_INK
-        const full = line.text
         const marker = markerText(style, counters, m.marker?.glyph)
-        const paintSpans = graphemePaintSpans(spans)
-        para.lineStarts.forEach((start, li) => {
-            const end =
-                li + 1 < para.lineStarts.length ? para.lineStarts[li + 1]! : full.length
+        for (const { i: li, from, to, penEnd, runs } of positionedRows(spans, m, para.lineStarts, measure)) {
             const y = para.firstBaselineInk + li * para.lineStrideInk
-            // slice segments to this wrapped line, laying pens continuously
-            const runs: SvgRun[] = []
-            let pen = xStart
-            let pos = 0
-            for (const seg of paintSpans) {
-                const s0 = pos
-                const s1 = pos + seg.text.length
-                pos = s1
-                const a = Math.max(start, s0)
-                const b = Math.min(end, s1)
-                if (b <= a) continue
-                const text = seg.text.slice(a - s0, b - s0)
-                const span = { bold: seg.bold, italic: seg.italic }
-                const pp = penPositions(text, m, span, measure, pen - xStart)
-                // The discretionary dash has its own advance. Shaping a
-                // literal '-' here would kern it with the preceding letter.
-                if (b === end && text.endsWith('\u00ad')) {
-                    pp.units[pp.units.length - 1] = '-'
-                    pp.end += glyphAdvanceInk('-', m, span, measure)
-                }
-                let plain: SvgRun | undefined
-                pp.units.forEach((unit, j) => {
-                    const x = pen + pp.xs[j]!
-                    // An SVG position inside a cluster (including surrogate
-                    // pairs) can break shaping or position following glyphs
-                    // incorrectly. Give the cluster a separate text chunk.
-                    if (unit.length > 1) {
-                        runs.push({ ...span, text: unit, xs: [x] })
-                        plain = undefined
-                    } else {
-                        if (!plain) {
-                            plain = { ...span, text: '', xs: [] }
-                            runs.push(plain)
-                        }
-                        plain.text += unit
-                        plain.xs.push(x)
-                    }
-                })
-                pen += pp.end
-            }
             const lastGlyphEnd = xStart + para.lineWidthsInk[li]!
             const sl: SvgLine = {
                 y,
@@ -206,7 +154,7 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
                 weight: m.css.fontWeight ?? 400,
                 family: m.css.fontFamily,
                 runs,
-                source: { paragraph: i, from: start, to: end, penEnd: pen },
+                source: { paragraph: i, from, to, penEnd },
             }
             if (li === 0) {
                 if (m.checkbox) sl.checkbox = { x: m.checkbox.xInk, checked: m.checkbox.checked }
@@ -238,7 +186,7 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
                 sl.strike = { x0: xStart, x1: lastGlyphEnd }
             }
             out.push(sl)
-        })
+        }
     })
     return out
 }

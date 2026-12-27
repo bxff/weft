@@ -387,6 +387,85 @@ export function graphemePaintSpans(spans: readonly TextSpan[]): readonly TextSpa
     return out
 }
 
+/** One X per UTF-16 unit, except a shaped cluster has a single SVG origin. */
+export interface GlyphRun extends TextSpan { xs: number[] }
+
+/** Walk the formatted spans and the chosen breaks in lockstep. The editor,
+ * anchored handwriting and SVG must use the same kerning and tab stops. */
+export function* positionedRows(
+    spans: readonly TextSpan[], m: StyleMetrics, starts: readonly number[], measure?: MeasureFn,
+) {
+    const paint = graphemePaintSpans(spans)
+    const length = paint.reduce((n, s) => n + s.text.length, 0)
+    const left = m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK
+    let part = 0, base = 0
+    for (const [i, from] of starts.entries()) {
+        const to = starts[i + 1] ?? length
+        let pen = left
+        const runs: GlyphRun[] = []
+        for (let at = from; at < to;) {
+            const s = paint[part]!
+            const end = Math.min(base + s.text.length, to)
+            const text = s.text.slice(at - base, end - base)
+            const span = { bold: s.bold, italic: s.italic }
+            const pp = penPositions(text, m, span, measure, pen - left)
+            // A discretionary dash has its own advance. A literal '-' here
+            // would kern against the preceding letter.
+            if (end === to && text.endsWith('\u00ad')) {
+                pp.units[pp.units.length - 1] = '-'
+                pp.end += glyphAdvanceInk('-', m, span, measure)
+            }
+            let plain: GlyphRun | undefined
+            pp.units.forEach((unit, j) => {
+                const x = pen + pp.xs[j]!
+                // A second SVG position within a cluster can split it.
+                if (unit.length > 1) {
+                    runs.push({ ...span, text: unit, xs: [x] })
+                    plain = undefined
+                } else {
+                    if (!plain) {
+                        plain = { ...span, text: '', xs: [] }
+                        runs.push(plain)
+                    }
+                    plain.text += unit
+                    plain.xs.push(x)
+                }
+            })
+            pen += pp.end
+            at = end
+            if (end === base + s.text.length) {
+                part++
+                base = end
+            }
+        }
+        yield { i, from, to, runs, penEnd: pen }
+    }
+}
+
+/** An interior UTF-16 clock uses the next grapheme boundary. A paragraph
+ * made only of spaces retains their advances. On a soft wrap or after text
+ * the last tab or the final run of spaces stops at the right margin. */
+export function caretXs(runs: readonly GlyphRun[], penEnd: number, width: number, softWrap = false): number[] {
+    const xs = [penEnd]
+    let trailing = 0
+    for (let i = runs.length - 1; i >= 0; i--) {
+        const { text, xs: positions } = runs[i]!
+        if (positions.length === 1 && text.length > 1) {
+            for (let j = 1; j < text.length; j++) xs.push(xs.at(-1)!)
+        }
+        for (let j = positions.length - 1; j >= 0; j--) {
+            if (xs.length === trailing + 1 && text[j] === ' ') trailing++
+            xs.push(positions[j]!)
+        }
+    }
+    if (runs.at(-1)?.text.endsWith('\t')) trailing = 1
+    if (trailing && (softWrap || trailing < xs.length - 1)) {
+        const right = Math.max(xs[trailing]!, width - DEVICE_TEXT_RIGHT_MARGIN_INK)
+        for (let i = 0; i < trailing; i++) xs[i] = Math.min(xs[i]!, right)
+    }
+    return xs.reverse()
+}
+
 /** Keep the width of the current line and of the word since the last
  * break. Subtracting two paragraph-wide sums can make a word that just
  * fits on one line overflow on the next. Each glyph is measured once. */

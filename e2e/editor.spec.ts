@@ -1,11 +1,12 @@
 import { directoryId, notebookAppend } from './v3'
 import { expect, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
-import { ANCHOR_TEXT_END, END_MARKER, Pen, PenColor, RmDocument, createRootText, insertText, lww } from '../packages/rm-format/src/index'
+import { ANCHOR_TEXT_END, END_MARKER, Pen, PenColor, RmDocument, createRootText, insertText, linearizeRootText, lww } from '../packages/rm-format/src/index'
 import { RM_SCALE } from '../packages/rm-ink/src/pen'
 import { colorPagesPdf } from './pdf-fixture'
 import { ebook } from '../fixtures/epub'
 import { zip } from '../fixtures/archive'
+import { addInkGroup } from '../fixtures/text-group'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
 // WebKit can route requests through the worker before Playwright's
@@ -294,18 +295,17 @@ test('an exact-fit word and the ink beside the next paragraph reflow together', 
     const doc = RmDocument.empty(authorUuid)
     createRootText(doc, { width: 118.4375 })
     insertText(doc, null, 'Testing\nZ', { authorUuid })
-    const layer = doc.blocks.find(b => b.type === 'treeNode' && b.nodeId.part2 === 11)
-    if (layer?.type !== 'treeNode') throw Error('Missing ink layer')
+    const group = addInkGroup(doc, authorUuid)
     const stamp = doc.nextId(authorUuid)
-    layer.anchorId = lww(stamp, ANCHOR_TEXT_END)
-    layer.anchorType = lww(stamp, 2)
-    layer.anchorOriginX = lww(stamp, -468)
-    layer.anchorThreshold = lww(stamp, 0)
+    group.anchorId = lww(stamp, ANCHOR_TEXT_END)
+    group.anchorType = lww(stamp, 2)
+    group.anchorOriginX = lww(stamp, -468)
+    group.anchorThreshold = lww(stamp, 0)
     doc.appendLine({
         kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK, thicknessScale: 1, startingLength: 0,
         timestamp: END_MARKER, moveId: null,
         points: [30, 80].map(x => ({ x, y: 0, speed: 60, direction: 0, width: 12, pressure: 120 })),
-    }, { authorUuid })
+    }, { authorUuid, parentId: group.nodeId })
     await page.getByLabel('Import files').setInputFiles({
         name: 'Wrap.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
     })
@@ -327,6 +327,59 @@ test('an exact-fit word and the ink beside the next paragraph reflow together', 
     await publish(page, () => replay(page, 'Undo'))
     await expect(z).toHaveAttribute('y', '103.140625')
     await expect.poll(inkY).toBe(start)
+})
+
+test('successive terminal Enters move END ink without editing the stroke', async ({ page }) => {
+    await createLibrary(page)
+    const authorUuid = '706e24fa-dfe7-4276-bb74-8990d7d948bd'
+    const doc = RmDocument.empty(authorUuid)
+    createRootText(doc)
+    insertText(doc, null, 'ALPHA', { authorUuid })
+    const group = addInkGroup(doc, authorUuid)
+    const stamp = doc.nextId(authorUuid)
+    group.anchorId = lww(stamp, ANCHOR_TEXT_END)
+    group.anchorType = lww(stamp, 2)
+    group.anchorOriginX = lww(stamp, -464)
+    group.anchorThreshold = lww(stamp, 35.74803161621094)
+    const points = [40, 52].map(x => ({ x, y: x, speed: 60, direction: 0, width: 8, pressure: 120 }))
+    doc.appendLine({
+        kind: 'line', tool: Pen.FINELINER_1, color: PenColor.BLACK, thicknessScale: 1, startingLength: 0,
+        timestamp: END_MARKER, moveId: null, points,
+    }, { authorUuid, parentId: group.nodeId })
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Terminal.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
+    })
+    await openNotebook(page, 'Terminal')
+    const column = page.locator('[data-shape-type=device-text]')
+    const ink = page.locator('.tl-shape[data-shape-type=draw]')
+    const inkY = () => ink.evaluate(el => new DOMMatrixReadOnly(getComputedStyle(el).transform).f)
+    await expect(column.locator('text').first()).toHaveAttribute('y', '33.59375')
+    const start = await inkY()
+    // Synthetic export on Paper Pro 3.29.1.0, in 1/64 ink units. The first
+    // newline is the last character on the original row.
+    const baselines = [267.59375, 267.59375, 337.140625, 406.6875, 476.234375]
+    let previous = 0
+    for (const count of [1, 2, 3, 4, 3, 2, 1, 0]) {
+        await page.getByTestId('tools.device-text').click()
+        await expect(column.locator('.ProseMirror')).toBeFocused()
+        await page.keyboard.press('Control+End')
+        await publish(page, async () => {
+            await page.keyboard.press(count > previous ? 'Enter' : 'Backspace')
+            await page.keyboard.press('Escape')
+        })
+        previous = count
+        // The browser serializes a CSS matrix to a limited number of digits.
+        await expect.poll(async () => Math.round((await inkY() - start) / RM_SCALE * 64))
+            .toBe((baselines[count]! - baselines[0]!) * 64)
+        const saved = RmDocument.parse(await downloadPage(page))
+        const text = linearizeRootText(saved.rootTextBlock!.text)
+        expect(text.map(p => p.spans.map(s => s.text).join('')).join('\n')).toBe('ALPHA' + '\n'.repeat(count))
+        const anchors = saved.anchoredGroups()
+        expect(anchors).toMatchObject([{ anchorType: 2, anchorId: ANCHOR_TEXT_END, originX: -464 }])
+        expect(saved.blocks.filter(b => b.type === 'sceneLineItem')).toMatchObject([{
+            parentId: anchors[0]!.nodeId, deletedLength: 0, line: { points },
+        }])
+    }
 })
 
 test('Undo in the typed column edits just the local characters', async ({ page, browser }) => {
@@ -807,12 +860,19 @@ test('copy native strokes between notebooks, undo, redo and reopen in paint orde
         await openNotebook(page, notebook)
         await expect(ink).toHaveCount(colors.length)
         const scene = RmDocument.parse(await downloadPage(page)).tree()
-        expect([...scene.walk()].flatMap(([, line]) => line.kind === 'line' ? [line.color] : [])).toEqual(colors)
+        const lines = [...scene.walk()].flatMap(([, line]) => line.kind === 'line' ? [line] : [])
+        expect(lines.map(line => line.color)).toEqual(colors)
+        for (const line of lines) {
+            const { x, y } = line.points[0]!
+            expect(line.points.map(p => [p.x, p.y])).toEqual(
+                Array.from({ length: 8 }, (_, i) => [Math.fround(x + 12 * i), y]),
+            )
+        }
         await button(page, 'Close').click()
     }
 })
 
-test('duplicate grouped ink in the original paint order', async ({ page }) => {
+for (const grouped of [false, true]) test(`duplicate ${grouped ? 'grouped' : 'loose'} ink in the original paint order`, async ({ page }) => {
     await createLibrary(page)
     const authorUuid = crypto.randomUUID(), doc = RmDocument.empty(authorUuid)
     const colors = [PenColor.BLUE, PenColor.RED]
@@ -830,14 +890,25 @@ test('duplicate grouped ink in the original paint order', async ({ page }) => {
     const ink = page.locator('.tl-shape[data-shape-type=draw]')
     await expect(ink).toHaveCount(2)
     await page.keyboard.press('ControlOrMeta+a')
-    await page.keyboard.press('ControlOrMeta+g')
-    await expect(page.locator('[data-shape-type=group]')).toHaveCount(1)
+    if (grouped) {
+        await page.keyboard.press('ControlOrMeta+g')
+        await expect(page.locator('[data-shape-type=group]')).toHaveCount(1)
+    }
     await page.keyboard.press('ControlOrMeta+d')
     await expect(ink).toHaveCount(4)
     await button(page, 'Close').click()
     await openNotebook(page, 'Overlap')
     const scene = RmDocument.parse(await downloadPage(page)).tree()
-    expect([...scene.walk()].flatMap(([, line]) => line.kind === 'line' ? [line.color] : [])).toEqual([...colors, ...colors])
+    const lines = [...scene.walk()].flatMap(([, line]) => line.kind === 'line' ? [line] : [])
+    // The SDK places each duplicate after its source sibling. A group
+    // has a single sibling slot, so its children stay together.
+    expect(lines.map(line => line.color)).toEqual(grouped ? [...colors, ...colors] : colors.flatMap(c => [c, c]))
+    for (const line of lines) {
+        const { x, y } = line.points[0]!
+        const slope = line.color === PenColor.RED ? 12 : -12
+        expect(line.points.map(p => [p.x, p.y])).toEqual(Array.from({ length: 10 },
+            (_, i) => [Math.fround(x + 13 * i), Math.fround(y + slope * i)]))
+    }
 })
 
 for (const kind of ['notebook', 'PDF', 'EPUB']) test('Duplicate keeps an editable ' + kind + ' with read-only original history', async ({ page, context }) => {
