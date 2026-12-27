@@ -10,7 +10,7 @@ const generated = root + 'src/wasm.generated.ts'
 const rust = '../../device/revisions/src/'
 const sources = [
     'build-wasm.mjs', 'Cargo.toml', 'Cargo.lock', 'native.rs', rust + 'order.rs', rust + 'codec.rs',
-    ...['page', 'roots', 'style', 'legacy', 'tilt'].map(name => rust + 'codec/' + name + '.rs'),
+    ...['abi', 'page', 'roots', 'style', 'legacy', 'tilt'].map(name => rust + 'codec/' + name + '.rs'),
 ]
 
 function moduleText(wasm) {

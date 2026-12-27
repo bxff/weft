@@ -25,15 +25,7 @@ try {
     add('dist/tldraw-license.md')
     for (const font of ['ShantellSans.ttf', 'WeftOverlaySans.woff', 'WeftOverlayMono.woff', 'WeftOverlaySerif.woff',
         'ibm-plex.txt', 'shantell-sans.txt']) add('dist/fonts/' + font)
-    // Opening a previous account can publish every book before MCP applies
-    // the document filter. Retire that path only for this read-only build.
-    // Bun needs the entire object because the SDK uses import.meta.env?.KEY.
-    execFileSync('bun', ['--no-env-file', 'build', 'src/mcp.ts', '--target=node', '--minify', '--external=pdfjs-dist',
-        // This stdio server has no browser profile. tldraw's preference channel
-        // otherwise owns a MessagePort that keeps Node alive after disconnect.
-        '--define', 'BroadcastChannel=undefined',
-        '--define', 'localStorage=undefined', '--define', 'sessionStorage=undefined',
-        '--define', 'import.meta.env={"WEFT_LEGACY_IMPORT":"0"}', '--outfile=' + join(stage, 'dist/mcp.js')], { cwd: cli })
+    execFileSync('bun', ['--no-env-file', 'build.ts', join(stage, 'dist')], { cwd: cli })
     files.push('dist/mcp.js')
     // Node 22.2 needs an explicit module type for the bundled .js entry.
     writeFileSync(join(stage, 'dist/package.json'), '{"private":true,"type":"module"}\n')

@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { EMPTY, transfer } from '../src/codec'
 import { AUTHOR, nativePage } from './column-fixtures'
 import { createRootText, crdtId, deleteText, insertFormatCode, insertText, linearizeRootText, RmDocument, RootTextWireConflict } from '../src/index'
 
@@ -75,4 +76,29 @@ test('interior U+FEFF and a source UTF-8 signature survive edits outside the run
     expect(displayed(next)).toBe('AB\uFEFFCDx\uFEFFy')
     expect(next.rootTextBlock!.textItems[0]!.valueWire!.bytes).toEqual(wire)
     expect(RmDocument.parse(next.serialize()).serialize()).toEqual(next.serialize())
+})
+
+test('a long split run retains the later selections when WASM memory grows', () => {
+    const prefix = 'x'.repeat(2048)
+    const doc = RmDocument.parse(nativePage(prefix + '!Z'))
+    const root = doc.rootTextBlock!
+    const row = root.textItems[0]!
+    const cut = row.itemId.part2 + prefix.length
+    doc.blocks.push({ ...root, textItems: [
+        { ...row, value: prefix },
+        { ...row, itemId: crdtId(1, cut), leftId: crdtId(1, cut - 1), value: null, deletedLength: 1 },
+        { ...row, itemId: crdtId(1, cut + 1), leftId: crdtId(1, cut), value: 'Z' },
+    ] })
+    // Force growth when the winning run is checked for its UTF-8 signature.
+    // Otherwise the allocator can often reuse the existing scratch space.
+    Object.defineProperty(row, 'valueWire', { get() {
+        transfer(EMPTY, [0], api => {
+            api.memory.grow(1)
+            return api.varuint()
+        })
+        return undefined
+    } })
+    const items = doc.rootTextBlock!.textItems
+    expect(items.map(item => item.deletedLength)).toEqual([0, 1, 0])
+    expect(items.map(item => item.value)).toEqual([prefix, null, 'Z'])
 })

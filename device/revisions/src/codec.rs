@@ -135,6 +135,9 @@ pub fn write_var(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
+#[cfg(target_arch = "wasm32")]
+#[path = "codec/abi.rs"]
+mod abi;
 #[path = "codec/page.rs"]
 mod page;
 pub use page::tablet_text_compatible;

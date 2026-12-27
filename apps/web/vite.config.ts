@@ -1,6 +1,11 @@
 import { sveltekit } from '@sveltejs/kit/vite'
 import tailwindcss from '@tailwindcss/vite'
-import { defineConfig } from 'vite'
+import { fileURLToPath } from 'node:url'
+import { defineConfig, normalizePath } from 'vite'
+
+const workspace = (file: string) => normalizePath(fileURLToPath(new URL('../../' + file, import.meta.url)))
+const codec = workspace('packages/rm-format/src/codec.ts')
+const revisions = workspace('device/target/revisions/weft_revisions.js')
 
 // No dev proxy: the app talks to a cloud server by absolute URL
 // (PUBLIC_CLOUD_URL or the localStorage override). The tablet is a sync agent,
@@ -11,6 +16,16 @@ export default defineConfig({
     // wasm-bindgen loads this asset relative to its generated module.
     server: { fs: { allow: ['../../device/target/revisions/weft_revisions_bg.wasm'] } },
     plugins: [tailwindcss(), sveltekit(), {
+        // Owner and guest editors initialize revisions before reading a
+        // page. Keep the standalone package's base64 module out of this
+        // client graph. SSR, SDK consumers and standalone workers keep it.
+        name: 'weft-page-codec',
+        apply: 'build',
+        enforce: 'pre',
+        resolveId(source, importer, options) {
+            if (!options.ssr && importer === codec && source === './standalone-codec.js') return revisions
+        },
+    }, {
         // These URLs must postdate the /_app/404.html rollout. During that
         // rollout some regions still cached the old HTML fallback as JS.
         name: 'weft-pages-chunks',

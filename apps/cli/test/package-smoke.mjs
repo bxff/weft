@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -26,26 +26,36 @@ try {
         join(scratch, archives[0]),
     ], consumer)
     const bin = join(consumer, 'node_modules/.bin/weft')
-    const help = run(bin, ['--help'], consumer)
-    assert.match(help, /usage: weft <setup\b/)
-    for (const subcommand of ['doctor', 'uninstall', 'backup', 'restore', 'verify-native-capture']) {
-        assert.ok(help.includes(subcommand))
+    // The verifier shares the packaged engine. Setup and recovery must
+    // still work offline even when that engine cannot be loaded.
+    const wasm = join(consumer, 'node_modules/@bxff/weft/dist/weft_revisions_bg.wasm')
+    renameSync(wasm, wasm + '.away')
+    try {
+        const help = run(bin, ['--help'], consumer)
+        assert.match(help, /usage: weft <setup\b/)
+        for (const subcommand of ['doctor', 'uninstall', 'backup', 'restore', 'verify-native-capture']) {
+            assert.ok(help.includes(subcommand))
+        }
+        assert.doesNotMatch(help, /restore-notebook|restore-duplicate/)
+        assert.match(run(bin, ['mcp', '--help'], consumer), /Read-only by default/)
+        const tools = JSON.parse(run(bin, ['tool', '--write'], consumer))
+        assert.ok(tools.some(t => t.name === 'apply_ops' && t.inputSchema.properties.ops))
+        const brushes = JSON.parse(run(bin, ['tool', 'get_brushes'], consumer))
+        assert.deepEqual(brushes, JSON.parse(readFileSync(join(source, '../web/static/mcp/brushes.json'), 'utf8')))
+        assert.throws(
+            () => run(bin, ['backup'], consumer),
+            error => error.status === 1 && /^Usage: weft backup --output NEW_FOLDER/m.test(error.stderr),
+            'packed backup should load its implementation and ZIP dependency',
+        )
+        assert.match(run(bin, ['restore', '--help'], consumer), /weft restore --input BACKUP_FOLDER/)
+    } finally {
+        renameSync(wasm + '.away', wasm)
     }
-    assert.doesNotMatch(help, /restore-notebook|restore-duplicate/)
-    assert.match(run(bin, ['mcp', '--help'], consumer), /Read-only by default/)
-    const tools = JSON.parse(run(bin, ['tool', '--write'], consumer))
-    assert.ok(tools.some(t => t.name === 'apply_ops' && t.inputSchema.properties.ops))
     execFileSync('bun', ['--no-env-file', 'test', 'test/mcp.test.ts'], {
         cwd: source, env: { ...process.env, WEFT_TEST_CLI: realpathSync(bin) }, timeout: 120_000,
     })
     const packed = readFileSync(join(consumer, 'node_modules/@bxff/weft/dist/cli.js'), 'utf8')
     assert.doesNotMatch(packed, /WEFT_RESTORE_API_KEY|api\/recovery\/(notebook|duplicate)/)
-    assert.throws(
-        () => run(join(consumer, 'node_modules/.bin/weft'), ['backup'], consumer),
-        error => error.status === 1 && /^Usage: weft backup --output NEW_FOLDER/m.test(error.stderr),
-        'packed backup should load its implementation and ZIP dependency',
-    )
-    assert.match(run(bin, ['restore', '--help'], consumer), /weft restore --input BACKUP_FOLDER/)
     const token = 'che_' + 'a'.repeat(64)
     const secret = 'b'.repeat(64)
     writeFileSync(join(consumer, 'tablet.json'), JSON.stringify({
@@ -86,6 +96,13 @@ try {
     writeFileSync(join(archive, 'incoming.rm'), 'changed')
     assert.throws(() => run(bin, ['verify-native-capture', archive], consumer),
         error => error.status === 1 && !error.stdout && /Archive hash mismatch: incoming.rm/.test(error.stderr))
+    const truncated = Buffer.concat([Buffer.from(native), Buffer.of(1)])
+    const damaged = JSON.parse(manifest)
+    damaged.incoming.page.sha256 = sha256(truncated)
+    writeFileSync(join(archive, 'incoming.rm'), truncated)
+    writeFileSync(join(archive, 'capture.json'), JSON.stringify(damaged))
+    assert.throws(() => run(bin, ['verify-native-capture', archive], consumer),
+        error => error.status === 1 && !error.stdout && /Incomplete native block header/.test(error.stderr))
     if (process.argv[2]) copyFileSync(join(scratch, archives[0]), process.argv[2])
     console.log(`CLI smoke passed: ${archives[0]}`)
 } finally {

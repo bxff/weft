@@ -1,4 +1,4 @@
-import binary from './wasm.generated.js'
+import { page_codec } from './standalone-codec.js'
 import { type CrdtId, crdtId } from './crdt-id.js'
 
 interface Native {
@@ -40,13 +40,7 @@ interface Native {
 let instance: Native | undefined
 
 function native(): Native {
-    if (!instance) {
-        const bytes = atob(binary)
-        const code = new Uint8Array(bytes.length)
-        for (let i = 0; i < code.length; i++) code[i] = bytes.charCodeAt(i)
-        instance = new WebAssembly.Instance(new WebAssembly.Module(code)).exports as unknown as Native
-    }
-    return instance
+    return instance ??= page_codec() as unknown as Native
 }
 
 export const EMPTY = new Uint8Array(0)

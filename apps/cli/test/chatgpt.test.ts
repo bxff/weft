@@ -12,6 +12,7 @@ import { testDatabase } from '../../cloud/test/postgres'
 import { init, Library, MemoryStorage } from '../../../device/revisions/client'
 import { previousDirectory } from '../../../device/revisions/previous-directory.fixture'
 import { create_api_key, Vault } from '../../../device/target/revisions/weft_revisions.js'
+import standalone from '../../../packages/rm-format/src/wasm.generated'
 import { edits, ops } from '../src/ink'
 import { scene } from '../src/scene'
 
@@ -42,6 +43,10 @@ test('the extracted ChatGPT plugin reads one notebook over stdio and refuses bro
             'dist/fonts/WeftOverlaySerif.woff', 'dist/fonts/ibm-plex.txt', 'dist/fonts/shantell-sans.txt',
         ].sort())
         execFileSync('unzip', ['-q', zip, '-d', root])
+        for (const bundle of [join(cli, 'dist/cli.js'), join(cli, 'dist/mcp.js'), join(root, 'dist/mcp.js')]) {
+            const bytes = readFileSync(bundle)
+            expect(bytes.includes(standalone.slice(0, 128))).toBeFalse()
+        }
         const load = (file: string) => JSON.parse(readFileSync(join(root, file), 'utf8'))
         expect(load('plugin.json').name).toBe('weft')
         expect(load('dist/package.json').type).toBe('module')
