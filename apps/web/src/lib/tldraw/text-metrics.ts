@@ -2,6 +2,7 @@
 
 import type { TextParagraph } from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink/pure'
+import { LineBreaker } from 'linebreak'
 import { OPEN_FONT_ADVANCES } from './noto-font-advances'
 import { nativeFontProfile, PROFILE_SANS, PROFILE_SERIF, usesNativeFontFaces } from './native-font-profile'
 
@@ -120,7 +121,7 @@ export function nativeBulletGlyph(depth: number): string {
     return depth === 1 ? '◦' : depth === 2 ? '-' : '•'
 }
 
-/** A plain paragraph with native style extra 3 is rendered as a bullet at that depth.
+/** Native style property 3 overrides the legacy style, including checkboxes.
  * Depth k places its text at 52 + 48k and its marker at 24 + 48k. */
 export function indentMetrics(level: number): StyleMetrics {
     const k = Math.max(0, level)
@@ -135,7 +136,7 @@ export function metricsFor(style: number, sizeCode?: number, indentLevel?: numbe
     if (sizeCode === 1) return HEADING
     if (sizeCode === 2) return BOLD_PARA
     if (sizeCode === 3) return SIZE3
-    if (indentLevel !== undefined && indentLevel >= 0 && (style === 0 || style === 1)) {
+    if (indentLevel !== undefined && indentLevel >= 0) {
         return indentMetrics(indentLevel)
     }
     switch (style) {
@@ -246,6 +247,8 @@ export function glyphAdvanceInk(
     span?: SpanStyle,
     measure?: MeasureFn,
 ): number {
+    if (ch === '\u00ad' || ch === '\u200b') return 0
+    if (ch === '\u00a0') ch = ' '
     const italic = span?.italic
     const bold = span?.bold
     const font = spanFontKey(m, span)
@@ -280,7 +283,7 @@ function pairKernInk(
     next: string,
     emInk: number,
 ): number {
-    const pair = previous && table?.[previous + next]
+    const pair = previous && table?.[(previous === '\u00a0' ? ' ' : previous) + (next === '\u00a0' ? ' ' : next)]
     return pair ? Math.round(pair * emInk * 64 / 1000) / 64 : 0
 }
 
@@ -291,6 +294,7 @@ export function penPositions(
     m: StyleMetrics,
     span?: SpanStyle,
     measure?: MeasureFn,
+    lineOffset = 0,
 ): { xs: number[]; units: string[]; end: number } {
     const xs: number[] = []
     const units: string[] = []
@@ -301,10 +305,14 @@ export function penPositions(
         units.push(ch)
         pen += pairKernInk(kerning, previous, ch, m.emInk)
         xs.push(pen)
-        pen += glyphAdvanceInk(ch, m, span, measure)
+        pen += ch === '\t' ? tabAdvance(lineOffset + pen) : glyphAdvanceInk(ch, m, span, measure)
         previous = ch
     }
     return { xs, units, end: pen }
+}
+
+function tabAdvance(pen: number): number {
+    return 48 - pen % 48
 }
 
 export interface ParagraphLayout {
@@ -319,6 +327,8 @@ export interface ParagraphLayout {
     lineStarts: number[]
     /** Painted advance of each line, excluding trailing ASCII spaces. */
     lineWidthsInk: number[]
+    /** First offset that inherits word-only wrapping from a previous line. */
+    wordsOnlyFrom?: number
     style: number
 }
 
@@ -385,21 +395,51 @@ function wrapParagraph(
     m: StyleMetrics,
     availInk: number,
     measure?: MeasureFn,
-): { lineStarts: number[]; lineWidthsInk: number[] } {
-    const canWrap = typeof Intl.Segmenter === 'function' || spans.every(s => /^[ -~]*$/.test(s.text))
+): Pick<ParagraphLayout, 'lineStarts' | 'lineWidthsInk' | 'wordsOnlyFrom'> {
+    const text = spans.map(s => s.text).join('')
+    const canWrap = typeof Intl.Segmenter === 'function' || /^[ -~]*$/.test(text)
+    // Ordinary words need only the space check. Elsewhere take Unicode
+    // line opportunities only at the ends of complete graphemes.
+    const breaks = canWrap && /[^a-zA-Z0-9 ]/.test(text)
+        ? new Set(Array.from(new LineBreaker(text), b => b.position)) : undefined
     const lineStarts = [0]
     const lineWidthsInk: number[] = []
     let start = 0, at = 0
     let pen = 0, visible = 0
     let candidate = 0, candidateWidth = 0, word = 0
+    // On Paper Pro a row which still overflows after wrapping at a
+    // grapheme leaves the rest of this paragraph in word-wrap mode.
+    let wordsOnlyFrom: number | undefined
+    let candidateOverflows = false, tabStop = false, breakAfterTab = false
+    function finish(end: number, width: number, overflows: boolean) {
+        if (overflows) wordsOnlyFrom ??= end
+        lineWidthsInk.push(width)
+        lineStarts.push(end)
+        start = end
+        tabStop = false
+    }
     for (const span of graphemePaintSpans(spans)) {
         const kerning = nativeFontProfile?.kerning[spanFontKey(m, span)]
+        const spanEnd = at + span.text.length
         let previous = ''
         for (const char of paintUnits(span.text)) {
             const index = at
             at += char.length
+            // A tab commits the whitespace before it. When a tab passes
+            // the right edge it stays on that row, even between two tabs.
+            if (canWrap && (breakAfterTab || (char === '\t' && text[index - 1] === ' ' && pen > availInk && visible > 0))) {
+                finish(index, visible, visible > availInk)
+                pen = visible = word = 0
+                previous = ''
+                breakAfterTab = false
+            }
             const kern = pairKernInk(kerning, previous, char, m.emInk)
-            const advance = glyphAdvanceInk(char, m, span, measure)
+            const advance = char === '\t' ? tabAdvance(pen) : glyphAdvanceInk(char, m, span, measure)
+            // A discretionary hyphen costs space only at the end of a row.
+            const dash = char === '\u00ad' ? glyphAdvanceInk('-', m, span, measure) : 0
+            // Qt shapes the word before it tests the break. The last
+            // letter can kern against the following letter across the cut.
+            const trailing = kerning && at < spanEnd ? pairKernInk(kerning, char, text[at]!, m.emInk) : 0
             previous = char
             let next = pen + kern + advance
             // Without a grapheme segmenter, leave a non-ASCII paragraph intact.
@@ -407,20 +447,23 @@ function wrapParagraph(
                 pen = visible = next
                 continue
             }
-            if (char === ' ') {
+            if (char === ' ' || char === '\t') {
                 pen = next
                 candidate = at
-                candidateWidth = visible // trailing spaces do not count toward the line width
+                candidateWidth = visible
+                candidateOverflows = visible + kern > availInk
+                if (char === '\t') {
+                    tabStop = true
+                    breakAfterTab = index > start && pen > availInk
+                }
                 word = 0
                 continue
             }
-            if (candidate > start) {
+            if (candidate > start && (candidateWidth > 0 || tabStop)) {
                 // A new line cannot kern against the preceding space or hyphen.
                 const wordEnd = (index === candidate ? 0 : word + kern) + advance
-                if (next > availInk) {
-                    lineWidthsInk.push(candidateWidth)
-                    lineStarts.push(candidate)
-                    start = candidate
+                if (next + trailing + dash > availInk) {
+                    finish(candidate, candidateWidth, candidateOverflows)
                     visible = word
                     next = wordEnd
                 }
@@ -428,22 +471,23 @@ function wrapParagraph(
             }
             // Even on its own line the word may need a break inside it.
             // Always let the first grapheme through, however wide it is.
-            if (index > start && next > availInk) {
-                lineWidthsInk.push(visible)
-                lineStarts.push(index)
-                start = index
+            if (wordsOnlyFrom === undefined && char !== '\u200b' && index > start &&
+                next + trailing + dash > availInk && (visible || pen + kern > availInk)) {
+                finish(index, visible, visible + kern > availInk)
                 next = advance
             }
             pen = visible = next
-            if (char === '-') {
+            tabStop = false
+            if (dash || breaks?.has(at)) {
                 candidate = at
-                candidateWidth = visible
+                candidateWidth = visible + dash
+                candidateOverflows = visible + trailing > availInk
                 word = 0
             }
         }
     }
-    lineWidthsInk.push(visible)
-    return { lineStarts, lineWidthsInk }
+    lineWidthsInk.push(canWrap && text.endsWith('\u00ad') ? candidateWidth : visible)
+    return { lineStarts, lineWidthsInk, wordsOnlyFrom }
 }
 
 export type LayoutParagraph = Omit<TextParagraph, 'startId'>

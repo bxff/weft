@@ -1,4 +1,5 @@
 import { isDeepStrictEqual as same } from "node:util";
+import { LineBreaker } from "linebreak";
 import {
   ANCHOR_TEXT_END, ANCHOR_TEXT_START, END_MARKER, Pen, PenColor, RmDocument, crdtId,
   crdtIdKey, createRootText, deleteText, encodeStyleExtra, insertFormatCode,
@@ -11,6 +12,7 @@ import { RefResolver } from "@weft/sync-engine";
 import { applyOps } from "../../../../packages/sync-engine/src/apply-ops";
 import { buildSvgLines } from "../../src/lib/tldraw/device-text-svg";
 import { notesRasterSetup, notesTextOrigin, prepareNotesTextPaint } from "../../src/lib/tldraw/native-notes-text";
+import { nativeFontProfile } from "../../src/lib/tldraw/native-font-profile";
 import {
   canvasMeasure, columnWidthInk, layoutText, metricsFor, PARA_STRIDE_INK,
   DEVICE_TEXT_LEFT_MARGIN_INK, DEVICE_TEXT_RIGHT_MARGIN_INK,
@@ -206,6 +208,14 @@ function paintedY(doc: RmDocument, lines: ReturnType<typeof buildSvgLines>) {
 
 type Check = (s: Scene) => { mode: string } | undefined;
 
+// A hyphen in the middle of a word can change to an initial hyphen
+// after removal. Compare the suffix only when it retains the same breaks.
+function sameBreaks(text: string, cut: number) {
+  if (/^[a-zA-Z0-9 ]+$/.test(text)) return true;
+  const before = Array.from(new LineBreaker(text), b => b.position - cut).filter(n => n > 0);
+  return same(before, Array.from(new LineBreaker(text.slice(cut)), b => b.position));
+}
+
 function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, live: ReturnType<typeof view>) {
   const text = doc.rootTextBlock!.text;
   const paragraphs = linearizeRootText(text);
@@ -232,10 +242,12 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
   for (const [i, p] of layout.paras.entries()) {
     const source = paragraphs[i]!;
     const str = content([source]);
-    // Both consumers call layoutText. Drop the first visual line to test
-    // whether the remaining lines depend on an invisible prefix.
+    const m = metricsFor(source.style, source.sizeCode, source.indentLevel);
+    const x = m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK;
+    // The stock reader switches to word wrapping after an oversized
+    // first row. Only a fitting row leaves the same incoming wrap mode.
     const cut = p.lineStarts[1];
-    if (cut !== undefined) {
+    if (cut !== undefined && p.wordsOnlyFrom !== cut && sameBreaks(str, cut)) {
       let skip = cut;
       const spans = source.spans.flatMap(span => {
         const text = span.text.slice(skip);
@@ -248,16 +260,20 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
         return { mode: "prefix wrap", paragraph: i, cut, expected, actual: tail.lineStarts };
       if (!same(tail.lineWidthsInk, p.lineWidthsInk.slice(1)))
         return { mode: "prefix width", paragraph: i, cut, expected: p.lineWidthsInk.slice(1), actual: tail.lineWidthsInk };
+    } else if (cut !== undefined && !nativeFontProfile && /^[A-Za-z0-9 ]+$/.test(str)) {
+      // In the unkerned public profile this overflow is unambiguous.
+      for (const start of p.lineStarts.slice(2)) {
+        if (str[start - 1] !== " ") return { mode: "oversized word split", paragraph: i, start };
+      }
     }
-    const m = metricsFor(source.style, source.sizeCode, source.indentLevel);
-    const x = m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK;
     for (const [j, from] of p.lineStarts.entries()) {
       const line = lines[row++];
       const y = p.firstBaselineInk + j * p.lineStrideInk;
       const to = p.lineStarts[j + 1] ?? str.length;
       if (!line || line.source.paragraph !== i || line.source.from !== from || line.source.to !== to)
         return { mode: "wrap", row, width, expected: [i, from, to], actual: line?.source };
-      if (line.runs.map(r => r.text).join("") !== str.slice(from, to)) return { mode: "glyphs", row };
+      if (line.runs.map(r => r.text).join("") !== str.slice(from, to).replace(/\u00ad$/, "-"))
+        return { mode: "glyphs", row };
       if (line.y !== y || line.top !== y - p.baselineOffsetInk || line.bottom !== line.top + p.lineStrideInk ||
         line.emInk !== m.emInk || line.endX !== x + p.lineWidthsInk[j]!)
         return { mode: "line box", row, width, expected: [x + p.lineWidthsInk[j]!, y], actual: [line.endX, line.y] };

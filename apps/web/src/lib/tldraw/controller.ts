@@ -66,6 +66,7 @@ import {
     RootTextWireConflict,
     rootTextCharPositions,
     paragraphStyleShadows,
+    encodeStyleExtra,
     END_MARKER,
     Pen,
     PenColor,
@@ -82,7 +83,6 @@ import {
     paragraphsToRichText,
     richTextToLines,
     styleForNodeKind,
-    isNativeIndentedPlain,
     listDepthForParagraph,
     type RichLine,
 } from './device-text-richtext'
@@ -2557,30 +2557,24 @@ export class StudioController {
         const styles: NonNullable<Extract<LocalOp, { type: 'edit-root-text' }>['styles']> = []
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i]!
-            const old = line.deviceStyle ?? paras[i]!.style
             const prior = paras[i]!
             const priorKind = nodeKindForParagraph(prior)
             const bullet = line.kind === 'bullet' || line.kind === 'bullet2'
             const priorDepth = listDepthForParagraph(prior, priorKind)
             const sameStyle = priorKind === line.kind && (!bullet || priorDepth === line.listDepth)
-            const nativeList = (priorKind === 'bullet' || priorKind === 'bullet2') &&
-                isNativeIndentedPlain(prior.style, prior.indentLevel)
+            if (sameStyle && !shadowsByPara.has(i)) continue
             const deeperBullet = bullet && (line.listDepth ?? 0) >= 2
-            const write = (sameStyle && nativeList) || deeperBullet
-                ? { value: nativeList ? prior.style : 1 }
-                : styleForNodeKind(line.kind, old)
+            // A tombstoned opener can still supply the device's style.
+            // Match the live paragraph there, including any masked style.
+            const write = sameStyle
+                ? { value: prior.style, extra: encodeStyleExtra({ size: prior.sizeCode }) }
+                : deeperBullet ? { value: 1, extra: undefined } : styleForNodeKind(line.kind, null)
             const extra = write.extra ? [...write.extra] : undefined
-            // Numbered lists ignore a carried bullet depth, but leaving it on
-            // an explicitly unlisted paragraph would turn it back into a bullet.
-            const unlisting = line.kind === 'paragraph' && priorDepth !== undefined &&
-                prior.indentLevel !== undefined
-            const indent = bullet && !sameStyle
-                ? deeperBullet ? line.listDepth : null
-                : unlisting ? null : undefined
-            // Omit an unspecified indent so a local JSON draft keeps it
-            // unspecified. A null fourth slot deliberately clears indentation.
+            // Even an explicit zero overrides numbered lists, legacy
+            // headings and checkboxes. Remove it when changing kind.
+            const indent = sameStyle ? prior.indentLevel ?? null : deeperBullet ? line.listDepth! : null
             const styleEdit = (key: string): (typeof styles)[number] =>
-                indent === undefined ? [key, write.value, extra] : [key, write.value, extra, indent]
+                [key, write.value, extra, indent]
             if (!sameStyle) styles.push(styleEdit(anchors[i]!))
             // Reconcile this paragraph's shadow anchors. Fires independent of
             // the kind-diff above, since the device can disagree with our

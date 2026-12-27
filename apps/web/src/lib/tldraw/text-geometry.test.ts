@@ -10,7 +10,7 @@ import {
 import { paragraphsToRichText } from './device-text-richtext'
 import { buildSvgLines } from './device-text-svg'
 import { computeAnchorOffsets } from './text-anchor-layout'
-import { INK_PER_PX, layoutText, type LayoutParagraph } from './text-metrics'
+import { INK_PER_PX, layoutText, metricsFor, penPositions, type LayoutParagraph } from './text-metrics'
 
 const span = (text: string, bold = false, italic = false) => ({
     text,
@@ -29,6 +29,26 @@ const svg = (ps: LayoutParagraph[], width: number) =>
 function expectInk(actual: number, expected: number) {
     expect(Math.abs(actual - expected)).toBeLessThan(1 / 128)
 }
+
+test('leading tabs, repeated stops and discretionary hyphens keep source offsets', () => {
+    const starts = (s: string, width: number) => svg([para(s)], width).map(l => l.source.from)
+    expect(starts('\tB\tC', 76)).toEqual([0, 1, 3])
+    expect(starts('A\t\tB', 52)).toEqual([0, 2, 3])
+    expect(starts('A\t\tB', 76)).toEqual([0, 3])
+    const rows = svg([para('A\u00adB-XY')], 76)
+    expect(rows.map(l => l.source.from)).toEqual([0, 4])
+    expect(rows[0]!.runs[0]!.xs[1]).toBe(rows[0]!.runs[0]!.xs[2])
+    const broken = svg([para('A\u00adB-XY')], 52)[0]!
+    expect(broken.runs[0]!.text).toBe('A-')
+    expect(broken.source.penEnd).toBe(broken.endX)
+    expect(starts('A\u200bB', 31)).toEqual([0, 2])
+})
+
+test('numbering continues through sublists, resets after prose and goes beyond z', () => {
+    const labels = (styles: number[]) => svg(styles.map(s => para('A', s)), 936).map(l => l.marker?.text)
+    expect(labels([10, 11, 11, 10, 11, 1, 10, 11])).toEqual(['1.', 'a.', 'b.', '2.', 'a.', undefined, '1.', 'a.'])
+    expect(labels(Array(28).fill(11)).slice(-3)).toEqual(['z.', 'aa.', 'ab.'])
+})
 
 test('absolute glyph origins and end of line stay stable across a long mixed-style run', () => {
     const p = {
@@ -101,6 +121,30 @@ test('exact mixed-style wraps respect heading sizes, list indents, and absolute 
     expect(lines[7]!.checkbox?.checked).toBe(true)
     expect(lines[7]!.strike).toEqual({ x0: 52, x1: 60.25 })
     expectInk(layout.bottomInk, 684.828125)
+})
+
+test('a row wider than the column switches only this paragraph to word wrapping', () => {
+    // Paper Pro 3.29.1.0, 9-unit column. One free unit cannot fit even A.
+    const ps = [para('ABCD EFGH IJKL'), para('ABCD')]
+    const { paras } = layoutText(ps, 9)
+    expect(paras.map(p => p.lineStarts)).toEqual([[0, 1, 5, 10], [0, 1]])
+    const edge = penPositions('A', metricsFor(1)).end + 8
+    expect(layoutText([para('AAA')], edge).paras[0]!.lineStarts).toEqual([0, 1, 2])
+    expect(layoutText([para('AAA')], edge - 1 / 64).paras[0]!.lineStarts).toEqual([0, 1])
+    expect(layoutText([para('A\u00a0BC DE')], 9).paras[0]!.lineStarts).toEqual([0, 1, 5])
+    expect(layoutText([para('日AB CD')], 9).paras[0]!.lineStarts).toEqual([0, 1, 4])
+    expect(layoutText([para('A -D E')], 9).paras[0]!.lineStarts).toEqual([0, 2, 5])
+})
+
+test('tabs use 48-unit stops from the start of the line, even across a change of face', () => {
+    const mixed = { style: 1, spans: [span('A'), span('\tB', true), span('\tC')] }
+    const [row] = svg([mixed], 400)
+    expect(row!.runs[1]!.xs[1]).toBe(52)
+    expect(row!.runs[2]!.xs[1]).toBe(100)
+    expect(row!.endX).toBe(100 + penPositions('C', metricsFor(1)).end)
+    expect(layoutText([mixed], 49).paras[0]!.lineStarts).toEqual([0, 2, 4])
+    expect(layoutText([mixed], 108).paras[0]!.lineStarts).toEqual([0, 4])
+    expect(svg([{ ...mixed, style: 4 }], 400)[0]!.runs[1]!.xs[1]).toBe(100)
 })
 
 test('styled wrap changes at the measured edge and avoids splitting Unicode fallback', () => {

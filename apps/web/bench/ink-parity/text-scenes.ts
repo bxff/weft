@@ -24,7 +24,7 @@ export function textExplorer(seed: number) {
   const token = () => pick([
     "A", "We", "office", "AV", "water", "window", "1.", "notebook", "ooo", "Type", "W".repeat(9),
     " ", "  ", "-", "a-b", "!", "é", "e\u0301", "🐈", "👩‍💻", "日", "\n", "\n\n",
-    "\t", "a\u00a0b", "は\u3099", "office\u00adline", "العربية",
+    "\t", "\t\t", "a\u00a0b", "は\u3099", "office\u00adline", "\u00ad", "a\u200bb", "العربية",
   ]);
   const at = () => pick([0, 1, -1, -2, int(22)]);
   const type = (): Edit => ({

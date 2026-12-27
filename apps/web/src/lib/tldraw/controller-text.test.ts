@@ -5,7 +5,14 @@
  */
 
 import { expect, test } from 'bun:test'
+import {
+    RmDocument, createRootText, insertText, deleteText, setParagraphStyle, END_MARKER,
+    encodeStyleExtra, parseStyleExtra, linearizeRootText, crdtIdKey,
+} from '@weft/rm-format'
+import type { LocalOp } from '@weft/sync-engine'
+import { applyOps } from '../../../../../packages/sync-engine/src/apply-ops'
 import { StudioController } from './controller'
+import { paragraphsToRichText, richTextToLines, type RichLine } from './device-text-richtext'
 import { textFromNode } from './richtext-plain'
 
 const p = (text?: string) => ({
@@ -13,6 +20,58 @@ const p = (text?: string) => ({
     ...(text ? { content: [{ type: 'text', text }] } : {}),
 })
 const doc = (...content: object[]) => ({ type: 'doc', content })
+
+const authorUuid = 'aaaaaaaa-0000-4000-a000-000000000001'
+function convert(page: RmDocument, change: Partial<RichLine>) {
+    const text = page.rootTextBlock!.text
+    const lines = richTextToLines(paragraphsToRichText(linearizeRootText(text)))
+    Object.assign(lines[0]!, change)
+    const controller = Object.create(StudioController.prototype)
+    const ops: LocalOp[] = []
+    controller.stageDeviceFormatting(text, lines, (op: LocalOp) => ops.push(op))
+    applyOps(page, { shapes: [] }, ops, { authorUuid })
+    return ops
+}
+
+test('a depth masks a checkbox until an explicit list or heading conversion clears it', () => {
+    for (const indent of [0, 2]) {
+        const page = RmDocument.empty(authorUuid)
+        createRootText(page, { width: 936 })
+        insertText(page, null, 'A', { authorUuid })
+        setParagraphStyle(page, END_MARKER, 7, { authorUuid, indent })
+        expect(convert(page, {})).toEqual([])
+        const para = () => linearizeRootText(RmDocument.parse(page.serialize()).tree().rootText!)[0]!
+        expect(para()).toMatchObject({ style: 7, indentLevel: indent })
+        convert(page, { kind: 'ordered' })
+        expect(para().style).toBe(10)
+        expect(para().indentLevel).toBeUndefined()
+        convert(page, { kind: 'bullet2', listDepth: 3 })
+        expect(para()).toMatchObject({ style: 1, indentLevel: 3 })
+        convert(page, { kind: 'heading2' })
+        expect(para().sizeCode).toBe(3)
+        expect(para().indentLevel).toBeUndefined()
+        convert(page, { kind: 'paragraph' })
+        expect(para().style).toBe(1)
+        expect(para().sizeCode).toBeUndefined()
+    }
+})
+
+test('a dead opener follows the live bullet depth and loses it on unlisting', () => {
+    const page = RmDocument.empty(authorUuid)
+    createRootText(page, { width: 936 })
+    const id = insertText(page, null, 'AB', { authorUuid })
+    setParagraphStyle(page, END_MARKER, 10, { authorUuid, indent: 2 })
+    setParagraphStyle(page, id, 1, { authorUuid, extra: encodeStyleExtra({ size: 3 }), indent: 0 })
+    deleteText(page, [id])
+    const shadow = () => RmDocument.parse(page.serialize()).tree().rootText!.styles.get(crdtIdKey(id))!
+    convert(page, {})
+    expect(shadow().value).toBe(10)
+    expect(parseStyleExtra(shadow().extra)).toEqual(new Map([[3, 2]]))
+    expect(convert(page, {})).toEqual([])
+    convert(page, { kind: 'paragraph' })
+    expect(shadow().value).toBe(1)
+    expect(parseStyleExtra(shadow().extra).size).toBe(0)
+})
 
 test('only a mounted guest editor exposes its unresolved device text for local copying', () => {
     const notebook = { sharedEditor: true, preview: false, current: () => true }

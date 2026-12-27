@@ -292,7 +292,8 @@ test('older browsers without Segmenter keep a Unicode paragraph intact', () => {
     try {
         Object.defineProperty(Intl, 'Segmenter', { configurable: true, value: undefined })
         expect(layoutText([para('🙂e\u0301🙂')], 10, measure).paras[0]!.lineStarts).toEqual([0])
-        expect(layoutText([para('abc')], 10, measure).paras[0]!.lineStarts).toEqual([0, 1, 2])
+        // A forced first grapheme leaves whole-word wrapping enabled.
+        expect(layoutText([para('abc')], 10, measure).paras[0]!.lineStarts).toEqual([0, 1])
     } finally {
         Object.defineProperty(Intl, 'Segmenter', descriptor)
     }

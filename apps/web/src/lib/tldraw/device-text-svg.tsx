@@ -28,13 +28,14 @@ import {
     DEVICE_TEXT_LEFT_MARGIN_INK,
     MARKER_BASELINE_DROP_INK,
     MARKER_RIGHT_GAP_INK,
+    glyphAdvanceInk,
     graphemePaintSpans,
     layoutText,
     type LayoutParagraph,
     metricsFor,
     penPositions,
 } from './text-metrics'
-import { isNativeIndentedPlain, richTextToLines, styleForNodeKind, type RichLine } from './device-text-richtext'
+import { richTextToLines, styleForNodeKind, type RichLine } from './device-text-richtext'
 import { DEVICE_TEXT_INK } from './device-text-style'
 import { nativeFontProfile } from './native-font-profile'
 
@@ -86,8 +87,7 @@ const STRIKE_WIDTH_INK = 1.59375
 
 /** Resolve the effective style code (paragraph kinds carry it in deviceStyle). */
 function effectiveStyle(line: RichLine): number {
-    if (line.deviceStyle !== null && (line.kind === 'paragraph' ||
-        (line.kind === 'bullet2' && isNativeIndentedPlain(line.deviceStyle, line.indentLevel)))) {
+    if (line.deviceStyle !== null && line.kind === 'paragraph') {
         return line.deviceStyle
     }
     return styleForNodeKind(line.kind, line.deviceStyle).value
@@ -105,7 +105,7 @@ function toParagraph(line: RichLine): LayoutParagraph {
     return {
         style: effectiveStyle(line),
         sizeCode: effectiveSizeCode(line),
-        indentLevel: line.indentLevel,
+        indentLevel: line.kind === 'bullet' || line.kind === 'bullet2' ? line.listDepth : undefined,
         spans: line.segments,
     }
 }
@@ -115,6 +115,7 @@ function markerText(
     counters: { l1: number; l2: number },
     markerGlyph?: string,
 ): string | undefined {
+    if (style !== 10 && style !== 11) counters.l1 = counters.l2 = 0
     if (markerGlyph && style !== 10 && style !== 11) return markerGlyph
     if (style === 4) return '•'
     if (style === 5) return '◦'
@@ -125,7 +126,11 @@ function markerText(
     }
     if (style === 11) {
         counters.l2 += 1
-        return `${String.fromCharCode(96 + Math.min(counters.l2, 26))}.`
+        let label = '.'
+        for (let n = counters.l2; n > 0; n = Math.floor((n - 1) / 26)) {
+            label = String.fromCharCode(97 + (n - 1) % 26) + label
+        }
+        return label
     }
     return undefined
 }
@@ -163,7 +168,13 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
                 if (b <= a) continue
                 const text = seg.text.slice(a - s0, b - s0)
                 const span = { bold: seg.bold, italic: seg.italic }
-                const pp = penPositions(text, m, span, measure)
+                const pp = penPositions(text, m, span, measure, pen - xStart)
+                // The discretionary dash has its own advance. Shaping a
+                // literal '-' here would kern it with the preceding letter.
+                if (b === end && text.endsWith('\u00ad')) {
+                    pp.units[pp.units.length - 1] = '-'
+                    pp.end += glyphAdvanceInk('-', m, span, measure)
+                }
                 let plain: SvgRun | undefined
                 pp.units.forEach((unit, j) => {
                     const x = pen + pp.xs[j]!
