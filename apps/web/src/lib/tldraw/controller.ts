@@ -86,6 +86,7 @@ import {
     listDepthForParagraph,
     type RichLine,
 } from './device-text-richtext'
+import { arrowRevision } from './vector-path'
 import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
 import { ImageLoads, imageDataUrl } from './image-load'
 import {
@@ -3391,5 +3392,5 @@ function hashOf(shape: TLShape, editor: Editor): string {
     // following on the tablet)
     const t = editor.getShapePageTransform(shape)
     const saved = shape.type === 'arrow' ? arrowRecordProps(editor, shape) : shape.props
-    return projectionRevision(shape.type, t, saved)
+    return projectionRevision(shape.type, t, saved, shape.type === 'arrow' ? arrowRevision(editor, shape) : undefined)
 }

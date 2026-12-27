@@ -40,13 +40,15 @@ function recurse(p0: Xy, cp1: Xy, cp2: Xy, p3: Xy, flatnessSq: number, out: Xy[]
     const dx = p3.x - p0.x
     const dy = p3.y - p0.y
     const lenSq = dx * dx + dy * dy
-    if (lenSq < 0.001) {
-        out.push(p0)
-        return
+    // Distance to the finite chord catches collinear reversals and loops
+    // with identical endpoints. Both occur in a cubic line after resizing.
+    const distance = (p: Xy) => {
+        const x = p.x - p0.x, y = p.y - p0.y
+        const t = lenSq ? Math.max(0, Math.min(1, (x * dx + y * dy) / lenSq)) : 0
+        return Math.hypot(x - t * dx, y - t * dy)
     }
-    const d1 = Math.abs((cp1.x - p0.x) * dy - (cp1.y - p0.y) * dx)
-    const d2 = Math.abs((cp2.x - p0.x) * dy - (cp2.y - p0.y) * dx)
-    if (((d1 + d2) * (d1 + d2)) / lenSq <= flatnessSq) {
+    const error = distance(cp1) + distance(cp2)
+    if (error * error <= flatnessSq) {
         out.push(p0)
         return
     }
