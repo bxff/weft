@@ -826,3 +826,92 @@ test('the sync notice counts retained original files separately from competing s
         } finally { a.close(); b.close() }
     } finally { await cloud.stop(); cloud.store.close() }
 }, 30_000)
+
+test('late signed batches survive lost replies and an offline peer keeps its pinned fork', async () => {
+    await using db = await testDatabase()
+    const cloud = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const profile = newNotebookKey('http://127.0.0.1:' + cloud.port), branch = newNotebookKey(profile.relay)
+    const { key } = await cloud.store.mintApiKey('user', 'compact')
+    const token = async () => key
+    const disk = new MemoryStorage(), remote = new MemoryStorage()
+    const open = () => new Stream(profile, { store: disk, token })
+    const sender = open()
+    let offline = false
+    const peerToken = async () => {
+        if (offline) throw Error('offline')
+        return key
+    }
+    const peer = new Stream(profile, { store: remote, token: peerToken })
+    const write = async (stream: Stream, name: string, n: number) => {
+        const make = await stream.edits(new Map([[name, encode(n)]]))
+        await stream.append(() => ({ batch: make() }))
+    }
+    try {
+        await sender.pull()
+        for (let i = 1; i <= 32; i++) await write(sender, 'api/count', i)
+        const edits = (await sender.cache.pending()).sort((a, b) => a.seq - b.seq)
+        expect(edits.map(e => e.seq)).toEqual(Array.from({ length: 32 }, (_, i) => i + 1))
+        await sender.send(edits.slice(0, 8))
+        await peer.pull()
+        const base = peer.pin(peer.version())
+        offline = true
+        const draft = new Stream(branch, { store: remote, token: peerToken, lineage: peer, generation: peer.generation })
+        try {
+            await draft.append(() => ({ batch: peer.log.fork(peer.version()) }), 'branch')
+            draft.log.link(peer.log)
+            await write(draft, 'api/draft', 42)
+            await write(peer, 'api/peer', 99)
+        } finally { draft.close() }
+
+        // 9, 17 and 25 arrive late. Accept 25 but lose its HTTP receipt.
+        await sender.send(edits.slice(8).filter(e => e.seq % 8 !== 1))
+        for (const seq of [9, 17]) await sender.send([edits[seq - 1]!])
+        const request = sender.request.bind(sender)
+        sender.request = async (path, init) => {
+            const result = await request(path, init)
+            if (path.endsWith('/append')) {
+                await result.body?.cancel()
+                throw Error('lost append reply')
+            }
+            return result
+        }
+        await expect(sender.sync()).rejects.toThrow('lost append reply')
+        expect(await sender.cache.pending()).toHaveLength(32)
+        sender.close()
+        const retry = open()
+        try {
+            await retry.sync()
+            expect(await retry.cache.pending()).toEqual([])
+            expect(await retry.read(retry.version(), 'api/count')).toEqual(encode(32))
+        } finally { retry.close() }
+        const packs = await db.sql`SELECT n FROM pack_runs WHERE stream=${profile.library} AND prior=0`
+        expect([...packs]).toEqual([{ n: 32 }])
+
+        offline = false
+        await peer.sync()
+        expect(await peer.read(peer.version(), 'api/count')).toEqual(encode(32))
+        expect(await peer.read(peer.version(), 'api/peer')).toEqual(encode(99))
+        expect(await peer.read(peer.log.remember(base), 'api/count')).toEqual(encode(8))
+        offline = true
+        const reopened = new Stream(branch, { store: remote, token: peerToken, lineage: peer, generation: peer.generation })
+        try {
+            await reopened.local()
+            reopened.log.link(peer.log)
+            expect(await reopened.read(reopened.version(), 'api/count')).toEqual(encode(8))
+            expect(await reopened.read(reopened.version(), 'api/draft')).toEqual(encode(42))
+            expect(await reopened.cache.pending()).toHaveLength(2)
+        } finally { reopened.close() }
+        const fresh = new Stream(profile, { store: new MemoryStorage(), token })
+        try {
+            await fresh.pull()
+            expect(fresh.log.tag()).toBe(peer.log.tag())
+            expect(await fresh.read(fresh.log.remember(base), 'api/count')).toEqual(encode(8))
+            expect(await fresh.read(fresh.version(), 'api/peer')).toEqual(encode(99))
+        } finally { fresh.close() }
+    } finally {
+        sender.close()
+        peer.close()
+        await cloud.stop()
+        cloud.store.close()
+    }
+}, 30_000)

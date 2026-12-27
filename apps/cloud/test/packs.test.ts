@@ -7,6 +7,7 @@ import {
   notifyChanges, type PackContext, pruneStaged, streamProof,
 } from "../src/packs";
 import { bytes, decrypt, digest, hex, identity, manifest, reseal, type Save, save, sorted, tag } from "./pack-fixture";
+import { length as saveLength, prepare } from "../src/pack-codec";
 import { testDatabase } from "./postgres";
 
 const a = identity(), b = identity();
@@ -460,6 +461,120 @@ function proofOf(nonce: string, saves: Save[], objects: Buffer[]) {
   }
   return digest(Buffer.concat(chunks));
 }
+
+for (const order of ["first", "last"]) test(`late gap fills compact signed saves with holes at the ${order} slot`, async () => {
+  const image = randomBytes(256), held = await put(image);
+  const prefix = Array.from({ length: 128 }, (_, i) => save(a, stream, i + 1, 0, [held]));
+  const offset = order === "first" ? 0 : 7;
+  const late = prefix.filter((_, i) => i % 8 === offset);
+  if (order === "last") late.reverse();
+  const ahead = save(a, stream, 131);
+  await append([...prefix.filter((_, i) => i % 8 !== offset), ahead]);
+  const checkpoint = manifest(b, stream, await put(randomBytes(128)), [held]);
+  await json("checkpoints", checkpoint);
+  // Count emitted save slots, including the new save in each late write.
+  // A transaction may emit several rows. This measures rewrite work, not WAL.
+  const emitted = async (seq: number) => {
+    const [row] = await sql`SELECT sum(n)::int AS slots FROM pack_runs
+      WHERE user_id='alice' AND stream=${stream} AND writer=${a.writer} AND prior=0
+        AND xmin = (SELECT xmin FROM pack_runs WHERE user_id='alice' AND stream=${stream}
+          AND writer=${a.writer} AND prior=0 AND first_seq<=${seq} AND first_seq+n>${seq})`;
+    return row.slots as number;
+  };
+  let slots = 0;
+  for (const save of late.slice(0, -1)) {
+    await append([save]);
+    slots += await emitted(save.seq);
+  }
+  const last = late.at(-1)!;
+
+  const stats = async () => {
+    const [row] = await sql`SELECT count(*)::int AS packs, sum(n)::int AS saves,
+      sum(pg_column_size(p))::int AS row_bytes,
+      sum(octet_length(evidence)+octet_length(metadata)+octet_length(bodies))::int AS payload,
+      sum(cardinality(head_offsets) + cardinality(body_offsets))::int AS offsets
+      FROM pack_runs p WHERE user_id='alice' AND stream=${stream} AND writer=${a.writer}
+        AND prior=0 AND first_seq<=128`;
+    return row;
+  };
+  const before = await stats(), partial = await json("inventory"), paid = await charge();
+  // A quota refusal after the rewrite must roll back the whole transaction.
+  await sql`UPDATE accounts SET quota=bytes WHERE user_id='alice'`;
+  await append([last], 507);
+  expect(await stats()).toEqual(before);
+  expect(await json("inventory")).toEqual(partial);
+  expect(await charge()).toBe(paid);
+  await sql`UPDATE accounts SET quota=bytes+1000000 WHERE user_id='alice'`;
+
+  await append([last]);
+  const complete = await json("inventory"), chargeOnce = await charge();
+  const packed = await stats();
+  slots += await emitted(last.seq);
+  console.info("128 late-filled signed saves", { order, ...packed, slots, chargeOnce });
+  expect(chargeOnce - paid).toBe(saveLength(prepare(stream, [last])[0]!));
+  expect(slots).toBeLessThanOrEqual(128 * 2);
+  expect(complete.tag).toBe(tag(stream, [...prefix, ahead]));
+  expect(complete.have).toEqual([want(a.writer, [1, 128], [131, 131])]);
+  expect(complete.checkpoints).toContain(checkpoint.id);
+  expect((await read([a.writer])).saves).toEqual([...prefix, ahead]);
+  // Lose the successful reply and retry from the last known partial view.
+  const written = () => sql`SELECT first_seq, xmin::text AS written FROM pack_runs
+    WHERE user_id='alice' AND stream=${stream} AND writer=${a.writer} AND prior=0 ORDER BY first_seq`;
+  const confirmed = await written();
+  await append(late);
+  expect(await written()).toEqual(confirmed);
+  expect(await stats()).toEqual(packed);
+  expect(await charge()).toBe(chargeOnce);
+  expect(await json("inventory")).toEqual(complete);
+  expect(await object(held)).toEqual(image);
+  const [pins] = await sql`SELECT active_refs::int saves,checkpoint_refs::int checkpoints
+    FROM pack_objects WHERE user_id='alice' AND stream=${stream} AND id=${held}`;
+  expect(pins).toEqual({ saves: 128, checkpoints: 1 });
+  const range = [want(a.writer, [7, 10], [62, 65], [120, 131])];
+  const wanted = [...prefix.slice(6, 10), ...prefix.slice(61, 65), ...prefix.slice(119), ahead];
+  expect((await json("read", { want: range })).saves).toEqual(wanted);
+  const headers = (await json("read", { want: range, headers: true })).saves;
+  expect(headers.map((s: Save) => s.signature)).toEqual(wanted.map(s => s.signature));
+  expect(packed).toMatchObject({ packs: 1, saves: 128, offsets: 258 });
+}, 30_000);
+
+test("ordered appends double a short tail only at aligned boundaries", async () => {
+  const boundaries = new Map([
+    [8, [8]], [9, [8, 1]], [15, [8, 7]], [16, [16]], [24, [16, 8]], [31, [16, 8, 7]], [32, [32]],
+  ]);
+  for (let seq = 1; seq <= 32; seq++) {
+    await append([save(a, stream, seq)]);
+    if (boundaries.has(seq)) {
+      const rows = await sql`SELECT n FROM pack_runs WHERE user_id='alice' AND stream=${stream}
+        AND writer=${a.writer} AND prior=0 ORDER BY first_seq`;
+      expect(rows.map((r: { n: number }) => r.n)).toEqual(boundaries.get(seq));
+    }
+  }
+}, 30_000);
+
+test("closing a partial block repacks only its active generation and keeps original recovery bytes", async () => {
+  const oldBytes = randomBytes(300), newBytes = randomBytes(301);
+  const old = save(a, stream, 2, 0, [await put(oldBytes)]);
+  const legacy = save(a, stream, 33);
+  await append([old, legacy]);
+  await sql`UPDATE accounts SET generation=1 WHERE user_id='alice'`;
+  const replacement = reseal(b, stream, old, 1, [await put(newBytes)]);
+  await json("replace", { saves: [replacement] });
+  const retained = () => sql`SELECT first_seq, prior, xmin::text AS written, evidence, metadata, bodies
+    FROM pack_runs WHERE user_id='alice' AND stream=${stream} AND generation=0 ORDER BY first_seq`;
+  const exact = await retained();
+  expect(exact).toHaveLength(2);
+  const prefix = Array.from({ length: 16 }, (_, i) => i === 1 ? replacement : save(a, stream, i + 1, 1));
+  await append(prefix.slice(2));
+  await append([prefix[0]!]);
+  expect(await retained()).toEqual(exact);
+  expect(await sql`SELECT n FROM pack_runs WHERE user_id='alice' AND stream=${stream}
+    AND prior=0 AND generation=1`).toEqual([{ n: 16 }]);
+  expect((await read([a.writer])).saves).toEqual([...prefix, legacy]);
+  expect(await object(digest(oldBytes))).toEqual(oldBytes);
+  expect(await object(digest(newBytes))).toEqual(newBytes);
+  expect((await exported()).get("prior/0.json")).toEqual([old]);
+});
 
 test("owner replacement and simultaneous append retain original evidence, recovery bytes and proof", async () => {
   const previous = randomBytes(255), current = randomBytes(512), resource = randomBytes(333);

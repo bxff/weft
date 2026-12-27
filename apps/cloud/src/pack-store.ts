@@ -376,17 +376,23 @@ function runs(user_id: string, stream: string, prior: number, saves: Entry[]) {
   return rows;
 }
 
-// Merge a short tail on each pen lift, doubling its span only at aligned
-// boundaries. Rewriting a 256 KiB pack for every single save floods the WAL.
-// Filling the last gap in a 500-slot block compacts the whole block once.
+// Always merge a short tail. For a late fill, consider aligned spans whose
+// last slot already arrived. Subtract those still missing a save, so we
+// don't keep rewriting smaller spans on the way to closing a larger one.
+// Coverage includes this append's additions under the writer lock.
 async function unpackNeighbors(tx: SQL, user: string, stream: string, updates: Entry[], replace: boolean) {
   const rows = await tx`WITH targets AS MATERIALIZED (
     SELECT t.writer,t.base,t.edits::int8multirange AS edits,
       CASE WHEN ${replace} THEN '{}'::int8multirange
            WHEN w.coverage @> int8range(t.base+1,t.base+501)
              THEN int8multirange(int8range(t.base+1,t.base+501))
-           ELSE t.adjacent::int8multirange END AS neighbors
-    FROM jsonb_to_recordset(${windows(updates)}::jsonb) AS t(writer text,base bigint,edits text,adjacent text)
+           ELSE t.adjacent::int8multirange + (
+             SELECT coalesce(range_agg(span), '{}'::int8multirange)
+                  - coalesce(range_agg(span) FILTER (WHERE NOT w.coverage @> span), '{}'::int8multirange)
+             FROM unnest(t.parents) candidate(span) WHERE w.coverage @> (upper(span)-1)
+           ) END AS neighbors
+    FROM jsonb_to_recordset(${windows(updates)}::jsonb)
+      AS t(writer text,base bigint,edits text,adjacent text,parents int8range[])
     JOIN pack_writers w ON w.user_id=${user} AND w.stream=${stream} AND w.writer=t.writer
   )
   SELECT t.writer,p.first_seq,p.bytes,t.edits && p.span AS overlap
