@@ -226,3 +226,21 @@ The browser comparison samples the nearest screen pixel at each saved SDK pixel 
 - The highlighter row matched its own browser crop at 99.06% before the first-sample change and 98.90% afterwards. The corresponding stock PDF values were 2.40% and 90.56%. With the **original browser crop held fixed**, revised screen overlap was 95.22%, with 445 missing pixels around the large tap and no extras beyond tolerance. The runs used freshly drawn taps with different radii. The first PDF failure did not reproduce in the original notebook view.
 
 The second comparison renders the archived native lines with Weft's Paper Pro model, independently of the browser crops. It checks the same native rectangle on every screen, x from 192 to 1961 and y from 36 to 1487, excluding the toolbar, page counter and scrollbar. Of 17,990,280 pixels, 644 differed in RGB. The largest channel error was 8 and two pixels changed foreground classification. Displacing the model by one pixel produced at least 3,851 red-channel errors larger than 8 per screen. These are replay results for historical downloads. Use the browser tests to check the current writer.
+
+### Native grid and cross-tool color checks
+
+A Fineliner feather crossing a previously painted area can truncate a channel by one level, even when both passes use the same opaque color. For horizontal and vertical rectangles, checks, X boxes and notes with a four-unit nib, the converter keeps the exact outer tangencies and spaces the inner passes on native grid lines. It draws the last tangent before its interior neighbor when the tangent is fractional. This keeps one editable stroke, preserves the color field and avoids a thin stripe near the far edge. The outline, pattern geometry, oblique and hand-drawn paths, narrow nibs and glyph contours keep their original placement. A sweep that would exceed the row limit retains the general spacing. The browser reads existing projections as stored. CLI ownership checks can reproduce the previous fill and still require matching parts, item identities, native samples and color bytes.
+
+The modeled page test covers 13 colors × 4 opaque fill styles × 4 quarter turns × 5 zooms on a gray backing. At scale 1, every pixel in the interior patches has the exact SDK RGB. The maximum absolute channel difference at 0.41, 0.637, 0.796 and 1.25 is one. A separate check covers the band up to 3.25 units from the outside on 36 blue rectangles, including short and fractional end passes. Neither test measures the reflected display.
+
+| Fresh browser capture vs downloaded page in the native model | Chromium | Firefox | WebKit |
+| --- | ---: | ---: | ---: |
+| Peak absolute RGB channel error inside flat palette patches | 1 | 1 | 1 |
+| Peak at 65 left outline midpoints | 0 | 0 | 0 |
+| Notes, peak inside the sampled center | 1 | 1 | 1 |
+| Lines, arrow shafts and freehand, peak inside sampled centers | 0 | 0 | 0 |
+| Fewest exact matching pixels per standalone H / geometry label H, across all colors | 132 / 35 | 134 / 36 | 120 / 22 |
+| Highlights over white, peak | 1 | 1 | 21 |
+| Highlights over dark ink, peak | 79 | 79 | 80 |
+
+The cross-tool scene uses 13 columns, white marks over a dark control, real pen-tool input streams, two text roles and two highlighter backgrounds. It checks a fresh profile after syncing each scene. Chromium and Firefox selected the SDK's sRGB highlights. WebKit rendered its Display P3 strokes. The native custom-color field carries sRGB. Even on an sRGB screen, a stock highlighter cannot brighten black like the SDK's separate upper layer. The test checks the native blend independently for both backgrounds. See [browser coverage](../e2e/shape-paint.spec.ts), [native samples](../apps/web/src/lib/tldraw/native-paint.test.ts) and [older CLI pages](../apps/cli/test/shapes.test.ts).

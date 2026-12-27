@@ -12,7 +12,7 @@ import type { ProjectionFontLoader, ProjectionFamily, ProjectionFontKey } from '
 import { textFromNode, canonicalRichText } from './richtext-plain'
 import { measureRichProjection, richProjection } from './richtext-projection'
 import { flatInk, highlightColor, inlineHighlight, paintLabel, strokeColor } from './native-paint'
-import { shapeFill } from './shape-fill'
+import { fillWidth, shapeFill } from './shape-fill'
 import { clipGeoLabel, maskConvex, maskLabel } from './label-mask'
 import { arrowRuns, geometryRuns, splitDashRun, type PathRun } from './vector-path'
 
@@ -26,7 +26,7 @@ export class ShapeInkProjector {
         private readonly transform: Mat,
         private readonly geometry: () => Geometry2d,
         private readonly source: { editor: Editor; fonts: ProjectionFontLoader }
-            | { editor?: undefined; label: (shape: TLShape, text: string) => { parts: GlyphPart[]; box?: { x: number; y: number; w: number; h: number } } },
+            | { editor?: undefined; legacyFill?: boolean; label: (shape: TLShape, text: string) => { parts: GlyphPart[]; box?: { x: number; y: number; w: number; h: number } } },
     ) {}
 
     project(shape: TLShape): GlyphPart[] | null | typeof RETRY_TEXT_PROJECTION {
@@ -88,7 +88,8 @@ export class ShapeInkProjector {
                 for (const head of closed) rendered = maskConvex(rendered, head.points.map(toRm))
                 const parts = shape.type === 'note' || (shape.type === 'geo' && fill !== 'none')
                     ? shapeFill(geometryRuns(geometry, dash, width, shape.id, true).map(run => run.points),
-                        shape.type === 'note' ? 'note' : fill, color, scale, toRm)
+                        shape.type === 'note' ? 'note' : fill, color, scale, toRm, 'evenodd',
+                        !this.source.editor && this.source.legacyFill ? undefined : fillGridAxis(shape.type, this.transform, shape.props))
                     : closed.flatMap(head => shapeFill([head.points], fill, color, scale, toRm))
                         .map((part, i) => ({ ...part, partKey: 'fill:' + i }))
                 const label = extractPlainText(shape.props as { richText?: unknown; text?: string })
@@ -291,7 +292,20 @@ const PROJECTION_VERSION: Record<string, number> = {
     highlight: 4,
 }
 
-export function projectionRevision(type: TLShape['type'], t: Mat, saved: object, route?: unknown): string {
+// Local horizontal passes become vertical after an odd number of
+// quarter-turns. Never change the path of an oblique or hand-drawn fill.
+function fillGridAxis(type: TLShape['type'], t: Mat, props: object) {
+    if (type !== 'note') {
+        if (type !== 'geo' || !('fill' in props) || props.fill === 'none' || !('dash' in props) || props.dash === 'draw') return
+        if (!('geo' in props) || (props.geo !== 'rectangle' && props.geo !== 'check-box' && props.geo !== 'x-box')) return
+        const { w, h, growY } = props as TLShape<'geo'>['props']
+        if (fillWidth(Math.min(w, h + growY)) !== 16) return
+    } else if (fillWidth(200 * (props as TLShape<'note'>['props']).scale) !== 16) return
+    if (Math.abs(t.b) < 1e-12 && Math.abs(t.c) < 1e-12) return 'y'
+    if (Math.abs(t.a) < 1e-12 && Math.abs(t.d) < 1e-12) return 'x'
+}
+
+export function projectionRevision(type: TLShape['type'], t: Mat, saved: object, route?: unknown, legacyFill = false): string {
     // Ignore equivalent TipTap default attrs so hydration does not reproject glyphs.
     const props = saved as { richText?: unknown }
     const p =
@@ -299,9 +313,8 @@ export function projectionRevision(type: TLShape['type'], t: Mat, saved: object,
             ? { ...props, richText: canonicalRichText(props.richText) }
             : saved
     const json = JSON.stringify({
-        // A blank shape's contour did not change. Preserve CLI eligibility
-        // for those existing objects while upgrading actual label layouts.
-        v: (type === 'geo' || type === 'note' || type === 'arrow') &&
+        // Keep previous revision keys for unaffected fills and labels.
+        v: !legacyFill && fillGridAxis(type, t, saved) ? 10 : (type === 'geo' || type === 'note' || type === 'arrow') &&
             !hasLabelContent(props.richText) ? 8 : PROJECTION_VERSION[type] ?? 1,
         p, route,
         // Position rounds on the native grid, after transforming each

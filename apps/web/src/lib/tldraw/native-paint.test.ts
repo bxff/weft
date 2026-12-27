@@ -278,3 +278,64 @@ test('the visible winding boundary has no seam on an interior loop but protects 
         }
     }
 })
+
+test('the native page grid preserves all opaque palette interiors through quarter turns and fractional placement', () => {
+    const props = GeoShapeUtil.prototype.getDefaultProps()
+    const roles = ['semi', 'solid', 'fill', 'lined-fill'] as const
+    const size = 88
+    const center = 44
+    let patches = 0
+    for (const color of DefaultColorStyle.values) for (const fill of roles) for (let turn = 0; turn < 4; turn++) {
+        const w = 34.25, h = 33.375
+        const rotation = turn * Math.PI / 2
+        const delta = Mat.Rotate(rotation).applyToPoint({ x: w / 2, y: h / 2 })
+        const x = (center + 0.32) * RM_SCALE - delta.x, y = (center - 0.19) * RM_SCALE - delta.y
+        const projection = project({ ...origin, x, y, rotation, type: 'geo', props: {
+            ...props, color, geo: 'rectangle', w, h, fill, dash: 'none',
+        } })
+        const strokes = saved(projection.parts)
+        expect(strokes).toHaveLength(1)
+        const expected = hex(fill === 'semi' ? palette.solid
+            : getColorValue(palette, color, fill === 'solid' ? 'semi' : fill === 'fill' ? 'fill' : 'linedFill'))
+        const channels = [expected >>> 16 & 255, expected >>> 8 & 255, expected & 255]
+        const samples = strokes[0]!.line.points
+        const axis = turn % 2 ? 'x' : 'y'
+        const levels = samples.filter((_, i) => i % 2 === 0).map(p => p[axis]).sort((a, b) => a - b)
+        expect(levels.slice(1, -1).every(Number.isInteger)).toBe(true)
+        expect(levels.every((v, i) => !i || Math.abs(v - levels[i - 1]!) <= 2.01)).toBe(true)
+        for (const scale of [0.41, 0.637, 0.796, 1, 1.25]) {
+            const offset = center * (1 - scale)
+            const pixels = rasterizePaperProInk(strokes,
+                { width: size, height: size, x: offset, y: offset, scale }, new Uint8ClampedArray(size * size * 4).fill(128))
+            let peak = 0
+            const radius = Math.floor(20 * scale)
+            for (let j = center - radius; j < center + radius; j++) for (let i = center - radius; i < center + radius; i++) {
+                const index = (i + size * j) * 4
+                for (let c = 0; c < 3; c++) peak = Math.max(peak, Math.abs(pixels[index + c]! - channels[c]!))
+            }
+            expect(peak, [color, fill, turn, scale].join('/')).toBeLessThanOrEqual(scale === 1 ? 0 : 1)
+            patches++
+        }
+    }
+    expect(patches).toBe(1040)
+}, 90000)
+
+test('a fractional tangent cannot tint the opposite edge of its own pass', () => {
+    for (const x of [5.3, 5.8]) for (const y of [5.3, 5.6, 5.99])
+    for (const h of [12, 13.4, 44]) for (const dash of ['solid', 'none']) {
+        const w = 45
+        const props = { ...GeoShapeUtil.prototype.getDefaultProps(), geo: 'rectangle', dash, color: 'blue',
+            fill: 'solid', size: 'm', w: w * RM_SCALE, h: h * RM_SCALE }
+        const strokes = saved(project({ ...origin, x: x * RM_SCALE, y: y * RM_SCALE, type: 'geo', props }).parts)
+        const image = rasterizePaperProInk(strokes, { width: 64, height: 64, x: 0, y: 0, scale: 1 })
+        const distinct = new Set<number>()
+        // A medium border reaches 2.75 native units plus its 0.375 feather.
+        for (let i = 0; i < 64; i++) for (let j = 0; j < 64; j++) {
+            const u = i + 0.5 - x, v = j + 0.5 - y
+            if (Math.min(u, w - u, v, h - v) < 3.25) continue
+            const at = (64 * j + i) * 4
+            distinct.add(image[at]! << 16 | image[at + 1]! << 8 | image[at + 2]!)
+        }
+        expect([...distinct]).toEqual([0xdce1f8])
+    }
+})

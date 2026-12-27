@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test'
 import { Schema } from 'effect'
+import { Mat } from 'tldraw'
+import { projectionRevision } from '../../web/src/lib/tldraw/shape-projection'
 import { RmDocument } from '../../../packages/rm-format/src/index'
 import { applyOps } from '../../../packages/sync-engine/src/apply-ops'
 import type { OverlayDocument } from '../../../packages/sync-engine/src/types'
@@ -359,3 +361,30 @@ test('one or several dense patterns cannot strand detached marks beyond the edit
     expect(() => write(pattern(960), pattern(960))).toThrow(/Too many native marks/)
     expect(doc.serialize()).toEqual(before)
 }, 90000)
+
+test('pre-grid rectangular fills require exact old samples and stay editable across a fresh read', () => {
+    for (const [w, h] of [[8, 80], [11, 70], [85, 8], [85, 80]] as const) {
+        const { read, write, overlay, doc } = sheet()
+        const layer = read().layers[0]!.id
+        write({ type: 'create_shape', kind: 'geo', geo: 'rectangle', fill: 'fill', dash: 'solid', color: 'blue',
+            layer, w, h, x: 0, y: 0 })
+        const old = overlay.shapes[0]!
+        const { shapeId, x, y, rotation } = old
+        const props = old.props as object
+        const legacy = projectionRevision('geo', Mat.Translate(x, y), props, undefined, true)
+        const changed = w === 85 && h === 80
+        expect(old.renderRevision !== legacy).toBe(changed)
+        const projected = projectObject({ type: 'geo', id: shapeId, props, x, y, rotation }, legacy)
+        expect(projected.renderRevision).toBe(legacy)
+        const shape = { ...old, renderRevision: legacy, version: { actor: authorUuid, ts: old.version.ts + 1 } }
+        applyOps(doc, overlay, [{ type: 'upsert-shape', shape, parts: projected.parts }], { authorUuid })
+        expect(read().shapes[0]!.editable).toBe(true)
+        const current = overlay.shapes[0]!
+        current.renderRevision = changed ? old.renderRevision : 'broken'
+        expect(read().shapes[0]!.editable).toBe(false)
+        current.renderRevision = legacy
+        const edit = write({ type: 'update_shape', shapeId, color: 'red' })
+        expect(edit.shapes[0]!.editable).toBe(true)
+        expect(write({ type: 'delete_shape', shapeId }).strokes).toHaveLength(0)
+    }
+})

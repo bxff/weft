@@ -129,20 +129,26 @@ export function createHeadlessProjector(readFont: (family: ProjectionFamily) => 
             return font
         },
     }
-    return (object: ProjectableObject): Projection => {
+    return (object: ProjectableObject, verifyRevision?: string): Projection => {
         // The caller has validated the id and canonical props with the tldraw schema.
         const shape = {
             ...object, typeName: 'shape', id: object.id as TLShapeId, parentId: 'page:root' as TLPageId,
             index: ZERO_INDEX_KEY, isLocked: false, opacity: 1, meta: {},
         } as TLShape
         const transform = Mat.Translate(shape.x, shape.y).rotate(shape.rotation)
+        // During read-only ownership checks reproduce the accepted fill,
+        // including pre-grid pages. Edits always project with current ink.
+        let renderRevision = projectionRevision(shape.type, transform, shape.props)
+        const legacyFill = verifyRevision !== undefined && verifyRevision !== renderRevision &&
+            verifyRevision === projectionRevision(shape.type, transform, shape.props, undefined, true)
+        if (legacyFill) renderRevision = verifyRevision
         let geometry: Geometry2d | undefined
         let label: ReturnType<typeof plainLabel> | undefined
         const projector = new ShapeInkProjector(transform, () => geometry ??= bodyGeometry(shape), {
-            label: (s, text) => label ??= plainLabel(s, text, fonts.get(projectionFamily(s)), transform),
+            legacyFill, label: (s, text) => label ??= plainLabel(s, text, fonts.get(projectionFamily(s)), transform),
         })
         const parts = projector.project(shape)
         if (!Array.isArray(parts)) throw Error('Cannot project this shape as native ink')
-        return { parts, renderRevision: projectionRevision(shape.type, transform, shape.props) }
+        return { parts, renderRevision }
     }
 }

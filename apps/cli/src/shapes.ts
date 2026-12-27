@@ -177,7 +177,7 @@ export function matchesProjection(shape: OverlayShape, lineAt: (key: string) => 
     if (shape.kind === 'group' || shape.parentId) return false
     const { parts, renderRevision } = projectObject({ id: shape.shapeId,
         type: shape.kind === 'draw-native' ? 'draw' : shape.kind, props: shape.props as Props,
-        x: shape.x, y: shape.y, rotation: shape.rotation })
+        x: shape.x, y: shape.y, rotation: shape.rotation }, shape.renderRevision)
     return renderRevision === shape.renderRevision && parts.length === shape.rendered.length &&
         parts.every(({ partKey, strokes, sourceLength }, i) => {
             const part = shape.rendered[i]!
