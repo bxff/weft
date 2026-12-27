@@ -166,6 +166,7 @@ const flags = (() => {
         return parseArgs({
             args: commandArgs,
             options: {
+                help: { type: 'boolean', short: 'h' },
                 host: { type: 'string' },
                 password: { type: 'string' },
                 cloud: { type: 'string' },
@@ -187,6 +188,23 @@ const flags = (() => {
         process.exit(1)
     }
 })()
+
+if (flags.help && (command === 'setup' || command === 'doctor' || command === 'uninstall')) {
+    const connection = '[--host USER@HOST] [--password X] [--dry-run]'
+    if (command === 'setup') {
+        console.log('Usage: weft setup [--connect SITE | --profile FILE] [--release TAG --no-auto-reinstall | --companion PATH]')
+        console.log('                 [--store-timeout ms] [--experimental-rm2] ' + connection)
+        console.log('       weft setup --paired-profile FILE [--release TAG] | weft setup --weft-only')
+        console.log('For an existing tablet, omit --connect and keep the installed profile.')
+        console.log('Back up your tablet before setup. See https://weft.page/install')
+    } else {
+        console.log(`Usage: weft ${command} ${connection}`)
+        console.log(command === 'doctor'
+            ? 'Check the tablet connection, sync service and offline history.'
+            : 'Return sync to reMarkable and keep the Weft profile and local history on the tablet.')
+    }
+    await exitAfterOutput()
+}
 
 const HOST = flags.host ?? 'root@10.11.99.1'
 const PASSWORD = flags.password ?? process.env.RM_SSH_PASS

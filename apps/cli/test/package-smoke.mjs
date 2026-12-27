@@ -26,6 +26,10 @@ try {
         join(scratch, archives[0]),
     ], consumer)
     const bin = join(consumer, 'node_modules/.bin/weft')
+    const readme = readFileSync(join(consumer, 'node_modules/@bxff/weft/README.md'), 'utf8')
+    assert.match(readme, /weft tool get_brushes/)
+    const brushes = JSON.parse(run(bin, ['tool', 'get_brushes'], consumer))
+    assert.ok(brushes.brushes.some(item => item.brush === 'fineliner'))
     const help = run(bin, ['--help'], consumer)
     assert.match(help, /usage: weft <setup\b/)
     for (const subcommand of ['doctor', 'uninstall', 'backup', 'restore', 'verify-native-capture']) {
