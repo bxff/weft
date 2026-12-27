@@ -89,3 +89,40 @@ The documentation gallery compares selected drawings using [explicit viewports](
 ```sh
 bun examples.ts "$work/build/librm_lines.dylib" --suite /tmp/ink-pairs
 ```
+
+## Fuzzing and stroke endpoints
+
+The public benchmark also checks 27 generated pages against lossless Paper Pro captures on firmware 3.29.1.0. Eighteen seeded pages combine 1,944 strokes with changes of direction, pressure, speed, width, colour and drawing order. We used seeds 1–9 during development and tested seeds 20261227–20261235 after the fixes. Nine endpoint grids add 2,907 strokes. They cover subpixel segments, half-pixel ties, repeated points, reversals, closed paths and tile boundaries for each of the nine tools. Each grid contains 323 strokes. These are synthetic inputs, including pen settings that a person might never produce.
+
+We imported the generated files into blank portrait notebooks. We captured each page in forward and reverse order at 1×, with the page origin at (810, 0). Both passes had identical RGB values within (125, 150)–(1530, 1990). The [manifest](paper-pro/generated/manifest.json) records SHA-256 hashes of the serialized input and the uncompressed RGB bytes. The test regenerates the input and checks the reference and compiled worker independently against the tablet. It never regenerates a tablet image from a weft render.
+
+The following checks exercise additional paths.
+
+```sh
+bun run bench:ink:fuzz --seed 1 --pages 509
+bun run bench:ink:fuzz --endpoints
+bun run bench:ink:gpu
+```
+
+The fuzzer compares the TypeScript renderer with the compiled worker at seven scales. It also splits each view into two horizontal bands and checks their pixels against the same unsplit view. The command reports the first differing pixel and seed. Replay a single failure with `--seed N --pages 1`. CI runs fixed cases plus a new range of seeds based on the workflow run ID. Agreement between software paths can still hide a shared bug.
+
+The WebGL check requires Playwright Chromium (`bunx playwright install chromium`). It reads back the editor’s retained canvas, composites the ink over white and compares the result with the Paper Pro crops. This covers the 97 pages eligible for that path. Fouz’s anchored drawing uses the worker. This check excludes editor chrome, CSS scaling, gestures and the physical e-ink refresh.
+
+### Test fresh pages on a tablet
+
+Use a fresh directory for each set. This example generates nine pages. Replace the seed and page count in both commands to try a different range. Use `--endpoints` in both commands instead of the seed and page count for the boundary grids.
+
+```sh
+bun run bench:ink:fuzz --seed 1 --pages 9 --export /tmp/ink-pages
+python3 apps/web/bench/ink-parity/tablet.py --generated /tmp/ink-pages /tmp/checks.rmdoc
+```
+
+Import the notebook on a Paper Pro. Save two independent sets of settled, full-resolution display buffer captures, named `001.png`, `002.png` and so on in notebook order. Capture the second set going backwards. Keep the page number in each filename.
+
+```sh
+bun run bench:ink:fuzz --seed 1 --pages 9 --captures /tmp/forward --repeat /tmp/backward
+```
+
+### Replaying the private archive
+
+With a local copy of the evidence archive, run `bun run bench:ink:archive /path/to/archive`. The command uses the current code and checks every stock repeat for 1,018 settled crops from 112 views of 27 inputs. Of those crops, 997 also exercise the compiled worker. The other 21 use the reference fallback. The archive’s remaining 195 crops require separate replay methods. No private files are needed for the public benchmark.

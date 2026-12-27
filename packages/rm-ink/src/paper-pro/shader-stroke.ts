@@ -1,3 +1,4 @@
+import { strokeCos, strokeSin } from "./stroke-angle";
 import type { RasterSpan } from "./stroke-scanline";
 import { nominalStrokeBounds } from "./stroke-bounds";
 import type { Line } from "@weft/rm-format";
@@ -96,7 +97,7 @@ function angle(point: Position, center: Position): number {
 }
 
 function radial(sample: Sample, heading: number, side = 1): Position {
-  return across(sample, [f32(Math.cos(heading)), f32(Math.sin(heading))], side);
+  return across(sample, [strokeCos(heading), strokeSin(heading)], side);
 }
 
 function tileStart(pixel: number, origin: number, size: number): number {
@@ -191,6 +192,9 @@ function shaderTileSpans(
   }
 
   let previous: Sample | undefined;
+  let firstSection: Section | undefined;
+  let first: Sample | undefined;
+  let startCoverage = 0;
   let lastSection: Section | undefined;
   for (const point of line.points) {
     coverage = shade(point.speed, point.pressure);
@@ -213,12 +217,26 @@ function shaderTileSpans(
       const to = section(current, normal);
       quad(from, to);
       if (lastSection) join(previous, lastSection, from);
-      else cap(previous, from, true);
+      else {
+        first = previous;
+        startCoverage = coverage;
+        firstSection = from;
+      }
       lastSection = to;
     }
     previous = current;
   }
-  if (previous && lastSection) cap(previous, lastSection, false);
+  if (previous && lastSection && first && firstSection) {
+    if (first.position[0] === previous.position[0] && first.position[1] === previous.position[1]) {
+      join(previous, lastSection, firstSection);
+    } else {
+      const endCoverage = coverage;
+      coverage = startCoverage;
+      cap(first, firstSection, true);
+      coverage = endCoverage;
+      cap(previous, lastSection, false);
+    }
+  }
 
   const spans: RasterSpan[] = [];
   for (const [y, row] of rows) {

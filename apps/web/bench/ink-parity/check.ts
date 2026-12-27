@@ -11,6 +11,7 @@ import { rasterizePaperProInk } from "@weft/rm-ink/paper-pro";
 import { compiledInk } from "@weft/rm-ink/paper-pro/compiled";
 import { swatches } from "./palette";
 import published from "./swatches.json";
+import { generatedCases, generatedBounds, generatedCamera, digest } from "./generated";
 import { fixtures } from "./upstream";
 import { strokesFor } from "./strokes";
 import capturesByFile from "./paper-pro/captures.json";
@@ -60,7 +61,7 @@ function compare(
   output: ArrayLike<number>,
   stride: number,
   channels: number,
-  [x, y, right, bottom]: number[],
+  [x, y, right, bottom]: readonly number[],
   detail = [0, 0, reference.width, reference.height],
 ) {
   if (
@@ -92,6 +93,19 @@ function compare(
 // Use its measured origin and the fitted page width for each capture.
 const wasm = new WebAssembly.Module(await Bun.file(join(root, "../../../../packages/rm-ink/native/ink.wasm")).arrayBuffer());
 const paint = compiledInk(wasm);
+for (const { name, input, hash, path } of generatedCases()) {
+  const stock = await loadRGB(path);
+  strictEqual(digest(stock.data), hash, name + ": tablet capture changed");
+  const strokes = strokesFor(RmDocument.parse(input));
+  const ref = rasterizePaperProInk(strokes, generatedCamera);
+  const worker = paint(strokes, generatedCamera);
+  if (!worker) throw Error(name + ": compiled renderer unavailable");
+  for (const [backend, pixels] of [["reference", ref], ["worker", worker]] as const) {
+    const { changed } = compare(stock, pixels, generatedCamera.width, 4, generatedBounds);
+    strictEqual(changed, 0, name + ": " + backend + " differs from Paper Pro by " + changed + " pixels");
+  }
+}
+console.log("Paper Pro: 18 seeded pages and 9 endpoint grids matched (reference + worker)");
 const suite = new Map(capturesByFile.map(row => [row.file, row]));
 strictEqual(suite.size, 57);
 let mismatched = 0;
@@ -174,6 +188,9 @@ for (const { input, bounds, sample, homeCrop, differences } of cases) {
     strictEqual(delta.changed, 0, `${sample}: ${delta.changed} pixels differ from the published capture`);
   }
   const { changed, ink } = compare(tablet, rgba, camera.width, 4, bounds);
+  const worker = paint(strokes, camera);
+  if (!worker) throw Error(sample + ": compiled renderer unavailable");
+  strictEqual(compare(tablet, worker, camera.width, 4, bounds).changed, 0, sample + ": worker differs from Paper Pro");
   if (!changed) exact.weft++;
   const area = tablet.width * tablet.height;
   console.log(`${input}: ${changed} / ${area} pixels differ (${ink} ink pixels)`);

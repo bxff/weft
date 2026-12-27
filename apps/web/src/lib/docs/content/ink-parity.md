@@ -64,9 +64,11 @@ bun install --frozen-lockfile
 bun run bench:ink
 ```
 
-The first check renders the 14 pages with the [ink renderer](https://github.com/bxff/weft/tree/main/packages/rm-ink/src/paper-pro) we use in the browser. It compares the result and the saved librm_lines and rmc images with the Paper Pro captures. Each page counts once, even when the tables show several details from it. A match means every RGB value in the captured area agrees at 1×. Zooming in here enlarges the saved images.
+The comparison renders the 14 pages with the [ink renderer](https://github.com/bxff/weft/tree/main/packages/rm-ink/src/paper-pro) we use in the browser. It compares the result and the saved librm_lines and rmc images with the Paper Pro captures. Each page counts once, even when the tables show several details from it. A match means every RGB value in the captured area agrees at 1×. Zooming in here enlarges the saved images.
 
-The second check reads and writes all 105 `.rm` files from librm_lines and verifies that every byte survives. Of those, 57 contain visible ink we can test on a blank sheet. We compare both the reference renderer and the browser worker’s renderer with two matching captures of each region. Pages with text, images or no visible strokes are outside this ink test.
+The benchmark also reads and writes all 105 `.rm` files from librm_lines and verifies that every byte survives. Of those, 57 contain visible ink we can test on a blank sheet. We compare both the reference renderer and the browser worker’s renderer with two matching captures of each region. Pages with text, images or no visible strokes are outside this ink test.
+
+We also [generate strokes](https://github.com/bxff/weft/tree/main/apps/web/bench/ink-parity#fuzzing-and-stroke-endpoints) that are hard to draw by hand. For example, a pen can turn exactly 180° or stop half a pixel from a tile boundary. We captured 27 pages of these tests twice on a Paper Pro. The benchmark checks both weft renderers against the saved pixels.
 
 To regenerate all three renders, follow the [build instructions](https://github.com/bxff/weft/tree/main/apps/web/bench/ink-parity#rebuild-the-other-renders) and run `bun run bench:ink --rebuild /path/to/librm_lines.dylib`. If you have a Paper Pro, you can also [check your own captures](https://github.com/bxff/weft/tree/main/apps/web/bench/ink-parity#check-your-own-tablet-captures) against the published references.
 

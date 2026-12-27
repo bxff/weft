@@ -186,7 +186,7 @@ static inline __attribute__((always_inline)) void half(View *view, Vertex start,
     if (first > last || last + view->ty < 0 || first + view->ty >= view->h)
         return;
     Vertex shortEdge = grad(start, end, end.y - start.y);
-    int longLeft = upper ? along.x <= shortEdge.x : along.x >= shortEdge.x;
+    int longLeft = upper ? along.x < shortEdge.x : along.x >= shortEdge.x;
     Vertex left = longLeft ? along : shortEdge, right = longLeft ? shortEdge : along;
     float dy = (upper ? last : first) + 0.5f - anchor.y;
     Vertex l = at(anchor, left, dy), r = at(anchor, right, dy);
@@ -455,6 +455,9 @@ static inline float map(double p, double scale, int offset, int precise) {
     return (float)(sum + ((leading - (sum - extra) + (offset - extra)) + p * (scale - (float)scale)));
 }
 static void mesh(View *v, const Point *points, int count, double length0, int precise) {
+#ifdef WEFT_ROW_COMMANDS
+    unsigned firstOpacity = 0;
+#endif
     Sample first = {0}, prev = {0};
     Section firstEdge = {0}, prevEdge = {0};
     int active = 0;
@@ -532,7 +535,8 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
         }
         else {
             firstEdge = from;
-            if (!endsOnly&&!solid(v->brush)&&v->brush!=HIGHLIGHT)
+            firstOpacity = v->opacity;
+            if (!endsOnly && v->brush == PENCIL)
                 cap(v, prev, from, 1);
         }
         double dw=(p->width-points[i-1].width)/8.;
@@ -543,7 +547,7 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
             join(v, prev, prevEdge, from);
         else {
             firstEdge = from;
-            if (!solid(v->brush))
+            if (v->brush == PENCIL)
                 cap(v, prev, from, 1);
         }
         quad(v, from, to, 0);
@@ -560,10 +564,17 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
     if (active) {
 #endif
 #ifdef WEFT_ROW_COMMANDS
-        if(v->brush==SHADER){cap(v,prev,prevEdge,0);return;}
+        if (v->brush == SHADER && (first.x != prev.x || first.y != prev.y)) {
+            unsigned endOpacity = v->opacity;
+            v->opacity = firstOpacity;
+            cap(v, first, firstEdge, 1);
+            v->opacity = endOpacity;
+        }
 #endif
-        if (!grain(v->brush) && first.x == prev.x && first.y == prev.y) {
-            if (v->brush == PENCIL) {
+        int closed = first.x == prev.x && first.y == prev.y;
+        if (grain(v->brush) && !closed) cap(v, first, firstEdge, 1);
+        if (closed) {
+            if (v->brush == PENCIL || grain(v->brush)) {
                 Vertex l = prevEdge.l, r = prevEdge.r;
                 l.x = firstEdge.l.x;
                 l.y = firstEdge.l.y;

@@ -15,12 +15,17 @@ def record(value):
     return {"timestamp": "1:1", "value": value}
 
 
-def package(target):
-    examples = json.loads((ROOT / "examples.json").read_text())
-    first = list(dict.fromkeys(TESTS / row["file"] for row in examples))
-    files = first + sorted(set(TESTS.rglob("*.rm")) - set(first))
-    if len(set(files)) != 105 or len(files) != 105:
-        raise ValueError("Expected 105 distinct files")
+def package(target, generated=None):
+    if generated is None:
+        examples = json.loads((ROOT / "examples.json").read_text())
+        first = list(dict.fromkeys(TESTS / row["file"] for row in examples))
+        files = first + sorted(set(TESTS.rglob("*.rm")) - set(first))
+        if len(set(files)) != 105 or len(files) != 105:
+            raise ValueError("Expected 105 distinct files")
+    else:
+        files = sorted(generated.glob("*.rm"))
+        if not 1 <= len(files) <= 650 or any(not p.stem.isdecimal() for p in files):
+            raise ValueError("Expected 1 to 650 generated .rm files")
     doc = str(uuid4())
     now = str(int(time.time() * 1000))
     metadata = {"lastOpenedPage": 0, "new": True, "parent": "", "pinned": False, "source": "",
@@ -32,7 +37,7 @@ def package(target):
             page = str(uuid4())
             pages.append({"id": page, "idx": record(chr(98 + i // 26) + chr(97 + i % 26)), "template": record("Blank")})
             archive.write(path, f"{doc}/{page}.rm")
-            print(i + 1, path.relative_to(TESTS), sep="\t")
+            print(i + 1, path.relative_to(generated or TESTS), sep="\t")
         content = {
             "fileType": "notebook", "formatVersion": 2, "orientation": "portrait",
             "pageCount": len(pages), "pageTags": [], "tags": [], "sizeInBytes": "0",
@@ -75,6 +80,8 @@ def verify(order, first, second):
 if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "--verify":
         verify(*map(Path, sys.argv[2:]))
+    elif len(sys.argv) == 4 and sys.argv[1] == "--generated":
+        package(Path(sys.argv[3]), Path(sys.argv[2]))
     elif len(sys.argv) == 2:
         package(Path(sys.argv[1]))
     else:

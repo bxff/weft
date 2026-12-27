@@ -1,4 +1,5 @@
-import { orderedOps, gpuGrain } from './ordered-ops'
+import { strokeCos, strokeSin } from '@weft/rm-ink/paper-pro'
+import { orderedOps, gpuGrain, exactDivision } from './ordered-ops'
 import { PaperProPen, Pen } from '@weft/rm-format'
 import { type NativeStroke, type NativeCamera } from '@weft/rm-ink/paper-pro'
 
@@ -74,23 +75,7 @@ int noise(vec2 p){
     int lower=int(texelFetch(grainGrid,(ij+ivec2(0,1))&ivec2(255),0).g)*(255-w.x)+int(texelFetch(grainGrid,(ij+ivec2(1,1))&ivec2(255),0).g)*w.x;
     return (upper*(255-w.y)+lower*w.y)>>16;
 }
-// Correct a hardware float quotient using the exact low word of its mantissa remainder.
-float exactDiv(float a,float b){
-    float q=a/b;
-    if(q==0.||isinf(q)||isnan(q))return q;
-    uint A=floatBitsToUint(a),B=floatBitsToUint(b),Q=floatBitsToUint(q);
-    uint x=(A&0x7fffffu)|0x800000u,y=(B&0x7fffffu)|0x800000u,m=(Q&0x7fffffu)|0x800000u;
-    int adj=int(x<y),e=int((A>>23)&255u)-int((B>>23)&255u)+127-adj;
-    if(e<1||e>254)return q;
-    int shift=int((Q>>23)&255u)-e;
-    if(shift>0)m<<=1;else if(shift<0)m>>=1;
-    int rem=int((x<<uint(23+adj))-m*y),den=int(y);
-    int delta=rem/den;m=uint(int(m)+delta);rem-=delta*den;
-    if(rem<0){m--;rem+=den;}
-    if(2*rem>den||(2*rem==den&&(m&1u)!=0u))m++;
-    if(m>=0x1000000u){m>>=1;e++;}
-    return uintBitsToFloat(((A^B)&0x80000000u)|(uint(e)<<23)|(m&0x7fffffu));
-}
+${exactDivision}
 // Recover the product's low bits from its integer significands. The rounded
 // product differs by at most half an ulp, so the low 32 bits determine the error.
 float exactMad(float a,float b,float c){
@@ -144,7 +129,7 @@ void main(){
     if(pass==0){
     float longX=(c.x-a.x)/(c.y-a.y),shortX=(end.x-start.x)/(end.y-start.y);
     vec4 longV=(vc-va)/(c.y-a.y), shortV=(upper?vb-va:vc-vb)/(end.y-start.y);
-    bool longLeft=upper?longX<=shortX:longX>=shortX;
+    bool longLeft=upper?longX<shortX:longX>=shortX;
     float lx=longLeft?longX:shortX,rx=longLeft?shortX:longX;
     vec4 lv=longLeft?longV:shortV,rv=longLeft?shortV:longV;
     float dy=float(upper?last:first)+.5-anchor.y;
@@ -161,7 +146,7 @@ void main(){
     }else{
     float longX=exactDiv(c.x-a.x,c.y-a.y),shortX=exactDiv(end.x-start.x,end.y-start.y);
     vec4 longV=d4(vc-va,c.y-a.y), shortV=d4(upper?vb-va:vc-vb,end.y-start.y);
-    bool longLeft=upper?longX<=shortX:longX>=shortX;
+    bool longLeft=upper?longX<shortX:longX>=shortX;
     float lx=longLeft?longX:shortX,rx=longLeft?shortX:longX;
     vec4 lv=longLeft?longV:shortV,rv=longLeft?shortV:longV;
     float dy=float(upper?last:first)+.5-anchor.y;
@@ -684,10 +669,10 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                                     let dst = (c.capBase + (si * 2 + end) * 15) * 4
                                     for (let k = 0; k < 15; k++) {
                                         if (k < pairs) {
-                                            c.coords[dst] = radius * f(Math.cos(near)) + x
-                                            c.coords[dst + 1] = radius * f(Math.sin(near)) + y
-                                            c.coords[dst + 2] = radius * f(Math.cos(far)) + x
-                                            c.coords[dst + 3] = radius * f(Math.sin(far)) + y
+                                            c.coords[dst] = radius * strokeCos(near) + x
+                                            c.coords[dst + 1] = radius * strokeSin(near) + y
+                                            c.coords[dst + 2] = radius * strokeCos(far) + x
+                                            c.coords[dst + 3] = radius * strokeSin(far) + y
                                             near = f(near + step)
                                             far = f(far - step)
                                         } else {

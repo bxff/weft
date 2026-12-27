@@ -135,7 +135,9 @@ export function rasterizeTriangle(
     if (firstY > lastY) return;
     const anchor = upper ? top : bottom;
     const short = gradient(start, end);
-    const longLeft = upper ? long[0]! <= short[0]! : long[0]! >= short[0]!;
+    // A cap can fold onto itself. At equal slopes, the short edge
+    // supplies the upper half’s interpolated distance and pressure.
+    const longLeft = upper ? long[0]! < short[0]! : long[0]! >= short[0]!;
     const left = longLeft ? long : short;
     const right = longLeft ? short : long;
     const onEdge = (y: number, steps: number[]) => {

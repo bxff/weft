@@ -8,6 +8,9 @@
   ],
   "scripts": {
     "dev": "bun run --cwd apps/web dev",
+    "bench:ink:archive": "bun apps/web/bench/ink-parity/archive.ts",
+    "bench:ink:fuzz": "bun apps/web/bench/ink-parity/fuzz.ts",
+    "bench:ink:gpu": "bun apps/web/bench/ink-parity/gpu.ts",
     "bench:ink": "bun apps/web/bench/ink-parity/check.ts",
     "check": "tsc -b",
     "test": "bun test --timeout 180000 packages apps/cli apps/cloud apps/web",

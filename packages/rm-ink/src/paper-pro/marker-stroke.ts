@@ -1,3 +1,4 @@
+import { strokeCos, strokeSin } from "./stroke-angle";
 import { Pen, type Line, type Point } from "@weft/rm-format";
 import { multiplyAdd, pencilValueNoise } from "./pencil-fill";
 import type { PencilCamera } from "./pencil-stroke";
@@ -183,8 +184,8 @@ export function grainStrokeSpans(
         let far = f32(f32(direction + f32(Math.PI)) - step);
         for (let i = 0; i < pairs; i++) {
           const next: Section = [
-            vertex(point, f32(Math.cos(near)), f32(Math.sin(near)), 1),
-            vertex(point, f32(Math.cos(far)), f32(Math.sin(far)), -1),
+            vertex(point, strokeCos(near), strokeSin(near), 1),
+            vertex(point, strokeCos(far), strokeSin(far), -1),
           ];
           quad(current, next);
           current = next;
@@ -197,10 +198,39 @@ export function grainStrokeSpans(
           Math.atan2(f32(vertex[1] - point.y), f32(vertex[0] - point.x)),
         );
       }
+      function join(previous: Point, before: Section, from: Section) {
+        const start = heading(previous, before[0]);
+        let turn = f32(heading(previous, from[0]) - start);
+        if (turn < -Math.PI) turn = f32(turn + f32(2 * Math.PI));
+        else if (turn > Math.PI) turn = f32(turn - f32(2 * Math.PI));
+        if (Math.abs(turn) < Math.PI / 10) {
+          quad(from, before, true);
+        } else {
+          const count = Math.min(
+            30,
+            Math.ceil(Math.abs(f32(turn * previous.radius)) / Math.PI),
+          );
+          const step = f32(turn / count);
+          let angle = f32(start + step);
+          for (let i = 0; i < count; i++) {
+            const next = section(
+              previous,
+              -strokeCos(angle),
+              -strokeSin(angle),
+            );
+            quad(before, next, true);
+            before = next;
+            angle = f32(angle + step);
+          }
+        }
+      }
       let previous = points[0];
       if (!previous) continue;
       previous.length = f32(f32(line.startingLength) * scale);
       let previousSection: Section | undefined;
+      let firstSection: Section | undefined;
+      const last = points[points.length - 1]!;
+      const closed = previous.x === last.x && previous.y === last.y;
       for (const point of points.slice(1)) {
         const dx = f32(point.x - previous.x);
         const dy = f32(point.y - previous.y);
@@ -212,38 +242,23 @@ export function grainStrokeSpans(
         const from = section(previous, nx, ny);
         const to = section(point, nx, ny);
         if (!previousSection) {
-          roundCap(previous, from, true);
+          firstSection = from;
+          if (!closed) roundCap(previous, from, true);
         } else {
-          const start = heading(previous, previousSection[0]);
-          let turn = f32(heading(previous, from[0]) - start);
-          if (turn < -Math.PI) turn = f32(turn + f32(2 * Math.PI));
-          else if (turn > Math.PI) turn = f32(turn - f32(2 * Math.PI));
-          if (Math.abs(turn) < Math.PI / 10) {
-            quad(from, previousSection, true);
-          } else {
-            const count = Math.min(
-              30,
-              Math.ceil(Math.abs(f32(turn * previous.radius)) / Math.PI),
-            );
-            const step = f32(turn / count);
-            let angle = f32(start + step);
-            for (let i = 0; i < count; i++) {
-              const next = section(
-                previous,
-                -f32(Math.cos(angle)),
-                -f32(Math.sin(angle)),
-              );
-              quad(previousSection, next, true);
-              previousSection = next;
-              angle = f32(angle + step);
-            }
-          }
+          join(previous, previousSection, from);
         }
         quad(from, to);
         previous = point;
         previousSection = to;
       }
-      if (previousSection) roundCap(previous, previousSection, false);
+      if (previousSection && firstSection) {
+        // The closing join keeps the final length and pressure on both edges.
+        if (closed) join(previous, previousSection, [
+          [firstSection[0][0], firstSection[0][1], ...previousSection[0].slice(2)],
+          [firstSection[1][0], firstSection[1][1], ...previousSection[1].slice(2)],
+        ]);
+        else roundCap(previous, previousSection, false);
+      }
       for (const [y, row] of rows) {
         const left = row.indexOf(255);
         const right = row.lastIndexOf(255);

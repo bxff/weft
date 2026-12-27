@@ -1,3 +1,4 @@
+import { strokeCos, strokeSin } from "./stroke-angle";
 import type { Line, Point } from "@weft/rm-format";
 import { multiplyAdd } from "./pencil-fill";
 import type { PencilCamera } from "./pencil-stroke";
@@ -83,8 +84,8 @@ function visitSolidTriangles(
     sign: number,
     side: number,
   ): Vertex => [
-    multiplyAdd(f32(Math.cos(angle)), sample.radius * side, sample.x),
-    multiplyAdd(f32(Math.sin(angle)), sample.radius * side, sample.y),
+    multiplyAdd(strokeCos(angle), sample.radius * side, sample.x),
+    multiplyAdd(strokeSin(angle), sample.radius * side, sample.y),
     primary(sample),
     sample.radius * sign,
   ];
@@ -122,7 +123,7 @@ function visitSolidTriangles(
     const angle = heading(sample, before[0]);
     let turn = f32(heading(sample, after[0]) - angle);
     if (turn < -Math.PI) turn = f32(turn + 2 * pi);
-    if (turn > Math.PI) turn = f32(turn - 2 * pi);
+    else if (turn > Math.PI) turn = f32(turn - 2 * pi);
     if (Math.abs(turn) < Math.PI / 10) {
       quad(after, before, true);
       return;

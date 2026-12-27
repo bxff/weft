@@ -1,3 +1,4 @@
+import { strokeCos, strokeSin } from "./stroke-angle";
 import type { NativeStroke } from "./rasterize";
 import { PaperProPen, type Line } from "@weft/rm-format";
 import { nominalStrokeBounds } from "./stroke-bounds";
@@ -156,8 +157,8 @@ function radial(
   const radius = sample.radius * side;
   return {
     position: [
-      multiplyAdd(radius, f32(Math.cos(angle)), sample.position[0]),
-      multiplyAdd(radius, f32(Math.sin(angle)), sample.position[1]),
+      multiplyAdd(radius, strokeCos(angle), sample.position[0]),
+      multiplyAdd(radius, strokeSin(angle), sample.position[1]),
     ],
     varying,
   };
@@ -256,7 +257,7 @@ function pencilTileSpans(
     let angle = heading(before[0]);
     let turn = f32(heading(after[0]) - angle);
     if (turn < -Math.PI) turn = f32(turn + f32(2 * Math.PI));
-    if (turn > Math.PI) turn = f32(turn - f32(2 * Math.PI));
+    else if (turn > Math.PI) turn = f32(turn - f32(2 * Math.PI));
     if (Math.abs(turn) < f32(Math.PI / 10)) {
       quad(after, before, true);
       return;

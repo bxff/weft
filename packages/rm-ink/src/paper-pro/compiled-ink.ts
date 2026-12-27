@@ -1,3 +1,4 @@
+import { strokeCos, strokeSin } from './stroke-angle'
 import { PaperProPen, Pen, type Line } from '@weft/rm-format'
 import { PAPER_PRO_PERMUTATION } from './permutation'
 import { viewerInkColor } from './viewer-colors'
@@ -107,7 +108,7 @@ function pack(line: Line) {
 // The returned view is valid until the next paint by this worker. The display
 // writer consumes it synchronously before reusing the WebAssembly memory.
 export function compiledInk(module: WebAssembly.Module) {
-    const w = new WebAssembly.Instance(module, { env: { atan2: Math.atan2, cos: Math.cos, sin: Math.sin } })
+    const w = new WebAssembly.Instance(module, { env: { atan2: Math.atan2, cos: strokeCos, sin: strokeSin } })
         .exports as unknown as Writer
     new Uint8Array(w.memory.buffer, w.permutation(), 512).set(PAPER_PRO_PERMUTATION)
     w.prepare_paper()
