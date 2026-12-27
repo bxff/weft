@@ -29,7 +29,9 @@ If the firmware removed Weft’s startup files, close your notebooks before rein
 
 ### Paired sync on Paper Pro
 
-Keep both libraries and your original `paired.json`. If paired sync is still installed and the stock service is masked and inactive, follow the [paired update steps](/docs/tools#update-an-encrypted-tablet). These switch to Weft alone before updating the companion.
+Keep both libraries and your original `paired.json`. Don’t run `weft uninstall`. If the update removed the startup file that identifies a paired setup, uninstall can restart reMarkable’s regular sync service.
+
+If paired sync is still installed and the stock service is masked and inactive, follow the [paired update steps](/docs/tools#update-an-encrypted-tablet). These switch to Weft alone before updating the companion.
 
 **Stop if reMarkable’s regular service is running or the switch fails.** You may see “Paired sync is not installed” or “The stock system service must be masked and inactive.” The update may have removed the files that keep the libraries separate.
 

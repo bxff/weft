@@ -46,7 +46,7 @@ We’ve tested Paper Pro. Support for reMarkable 1 and 2 is experimental. We hav
 
 Yes, with [experimental paired sync](/docs/paired-sync) on Paper Pro. You can keep Connect. The standard install pauses reMarkable Cloud. A [firmware update](/docs/firmware-updates) can restart it.
 
-If you’ve only used the standard install, [uninstall Weft](/docs/tools#uninstall-and-reconnect) to return to reMarkable Cloud alone. Once you’ve set up paired sync, uninstall stays blocked to protect both libraries, even after you [switch to Weft alone](/docs/paired-sync#return-to-weft-alone).
+If you’ve only used the standard install, [uninstall Weft](/docs/tools#uninstall-and-reconnect) to return to reMarkable Cloud alone. If you’ve ever used paired sync, keep both libraries, even after you [switch to Weft alone](/docs/paired-sync#return-to-weft-alone). After a firmware update, follow the [paired recovery steps](/docs/firmware-updates#paired-sync-on-paper-pro).
 
 ### Who can read my notes?
 

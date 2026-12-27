@@ -122,7 +122,9 @@ bunx @bxff/weft@0.1.16 setup --paired-profile paired.json --release tablet-v0.3.
 
 ## Uninstall and reconnect
 
-On a standard installation, close the notebook on the tablet, let pending changes sync and [back up the native files](#back-up-over-usb). Over USB, run `bunx @bxff/weft@0.1.16 uninstall`. Check that reMarkable sync resumes. The installer stops if it detects a [paired installation](/docs/paired-sync#return-to-weft-alone). Switching to Weft alone keeps both libraries on disk, so uninstall stays blocked.
+If you’ve ever used paired sync, **don’t run uninstall**. [Switching to Weft alone](/docs/paired-sync#return-to-weft-alone) keeps both libraries on disk. The installer blocks uninstall when it detects the paired setup. A firmware update can remove the file it checks. In that case, follow the [paired recovery steps](/docs/firmware-updates#paired-sync-on-paper-pro).
+
+If you’ve only used the standard install, close the notebook on the tablet, let pending changes sync and [back up the native files](#back-up-over-usb). Over USB, run `bunx @bxff/weft@0.1.16 uninstall`. Check that reMarkable sync resumes.
 
 **Keep `/home/root/weft`.** Uninstall leaves your native notebooks, Weft profile, local history, pending edits and any verified release receipt on the tablet. To reinstall with a verified release, [repeat the update commands](#update-an-encrypted-tablet) without `--connect`. For a local build, choose **Reinstall Weft** and use the same companion options. If access expired, [refresh the existing tablet profile](/docs/self-hosting#reconnect-a-tablet).
 
