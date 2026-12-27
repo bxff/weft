@@ -65,6 +65,50 @@ The saved tap controls include blank one-point and repeated-point Marker and Hig
 
 The reMarkable 2 has a monochrome display. Its physical grayscale response, dithering and handling of custom colors were not measured. Paper dimensions cannot select a model reliably. A 1404 × 1872 page can also come from a Paper Pro.
 
+## Canvas text and labels
+
+Ordinary text, sticky notes, geometric shapes and arrows keep their rich text in the editable Weft overlay. The stock notebook app sees pen marks. It can select, move and erase them as ink. Tapping a checkbox, editing a heading and following a link are browser operations. A standalone native page lacks the overlay required to restore those controls. The separate device text tool writes the page's typed column.
+
+| Editor feature | What reaches the native page | Where equivalence ends |
+| --- | --- | --- |
+| Draw, Sans, Serif and Mono in all four sizes | Use the bundled regular, bold, italic and bold italic faces. Measure the browser's styled spans, including the selected line height, tabs, spaces, hard breaks and wrapping. | Native points and widths have finite precision. Outlines and inset fill strokes differ from rasterized, hinted type, especially at small sizes. |
+| Headings 1–6, code and mixed marks | Preserve the SDK's heading scale and bold face when measuring and displaying. Code selects the matching Mono variant. Links, underlines, strikethroughs and highlights contribute visible ink. | Browser extensions can accept styles without exposing a toolbar button. Ink has no link target. A rectangular highlighter pass approximates the rounded inline background. |
+| Alignment and direction | Use a fixed text width or the SDK's fitted label within the padded box. Center rounded arrow widths on the label handle. Spaces, hard breaks and multiple empty paragraphs also cut the shaft where the SDK leaves a label gap. Apply note font adjustment and growth, shape scale, rotation and ancestor transforms. Keep explicit LTR and RTL changes distinct from automatic direction. | Native strokes cannot reflow. For missing outlines Weft samples a locally shaped fallback run into editable pen paths. Font availability, colored emoji, ligatures and contextual shaping can change the result. |
+| Bulleted and numbered lists | Place numbers outside the first line, including for empty items. Use the browser's tabular numeral variant when available. Project nested discs, rings and squares directly. | Bullet spacing and silhouettes approximate browser primitives. Small squares have rounded pen corners. The tested `type="i"` ordered list computed to decimal in the editor. |
+| Task items | Read the SDK's mask geometry at the measured box, including its six alternating Draw outlines. Keep ticks separate, even on otherwise blank lines. | Checking an item can reissue later ticks. In the six-item Draw test the first toggle preserved 364 of 367 existing native IDs, including every letter and box. The three later ticks received new IDs. Ending a text edit with an empty task removes that shape in the SDK. A separate native erase of its sole letter left the original box and tick as loose ink, with no task control to reattach. |
+| Geometry label overflow | Cut the ink to the rectangular HTML container, including inside a rotated group. Clip a highlight's rectangle before converting it to a stroke. | The stock format has no general clip path. Round caps can extend by a nib radius. A geo's outline can differ from its rectangular clipping box. |
+| Plain CLI edits | Accept normalized TipTap defaults. Refuse edits that would discard direction, list structure, task state, inline formatting or clipped letters. Use the browser for tabs, carriage returns, invisible controls and fallback fonts. | Plain CLI layout uses font advances. A prior label revision can be read-only in the CLI. Empty shapes keep their previous revision. Opening a notebook does not rewrite it. |
+
+### Checking text
+
+Run the [layout comparison](../apps/web/bench/label-layout.ts) after the production web build. It mounts the installed SDK and the production stylesheet in separate contexts. It compares positions and dimensions for each character with the visible SDK DOM. Missing shapes or changed character counts fail the run. [Browser tests](../e2e/shape-typography.spec.ts) separately create a library and notebook, use the File menu, check native marks, edit in another browser profile and reload again.
+
+```sh
+bun run --cwd apps/web build
+for engine in chromium webkit firefox
+do
+    bun --no-env-file apps/web/bench/label-layout.ts "$engine"
+    node node_modules/@playwright/test/cli.js test e2e/shape-typography.spec.ts --browser="$engine" --workers=1
+done
+```
+
+Each engine measured 6,694 characters in 298 cases. The rendered coordinates and dimensions matched the installed SDK. Maximum absolute error in projection was 0.012 CSS pixels in Chromium and WebKit and 0.022 in Firefox, rounded up. The suite crosses font, size, shape family, scaling, script and mark choices, with additional alignment and heading cases. It does not enumerate every possible document or gesture.
+
+The next table compares actual Chromium crops with the **offline Paper Pro model** rendering the downloaded page. Foreground uses green below 170. Overlap is intersection over union at the recorded camera. Misses and extras count pixels with no corresponding foreground within two pixels on either axis. The displaced control samples the native image 16 pixels right and 12 down.
+
+| Scene | Regions | Overlap | Misses | Extras | Displaced misses |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Headings and styled runs | 16 | 81.66% | 10 | 0 | 13,278 |
+| Tasks and lists | 44 | 82.76% | 57 | 0 | 15,162 |
+| Direction and link edit | 1 | 61.33% | 4 | 0 | 407 |
+| Nested group with all four label families | 4 | 82.16% | 14 | 0 | 4,636 |
+| Rotated blank arrow labels | 4 | 97.07% | 0 | 20 | 11,382 |
+| Same arrows after clearing labels | 4 | 97.72% | 0 | 0 | 12,278 |
+| Narrow marked geo and directional lists | 4 | 81.98% | 11 | 0 | 3,730 |
+| CRLF, CR, invisible characters and Hebrew fallback | 1 | 77.38% | 0 | 0 | 637 |
+
+The saved 3.29.1-1831 stock reader and writer preserved all 5,166 ordered live strokes, IDs, payloads and color tags across 29 generated files. This includes repeated downloads. A separate encrypted test client erased glyph 10 after CRLF, CR and invisible controls. A fresh profile kept only the intended survivors with their original coordinates and portable IDs. These measurements do not establish e-paper appearance, on-device text editing, or live companion delivery.
+
 ## Ink, color and fills
 
 The [projector](../apps/web/src/lib/tldraw/shape-projection.ts) uses the installed light theme. Color names remain editable in the overlay. The native page stores a tool, a width for each sample, a color selector and, for custom ink, tag 8 with an unsigned ARGB value. The tag carries the target sRGB values below. The table describes file contents. A physical panel may show fewer colors.

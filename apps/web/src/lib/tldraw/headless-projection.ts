@@ -4,7 +4,7 @@ import {
     Vec, ZERO_INDEX_KEY, type Geometry2d, type TLShape, type TLShapeId, type TLPageId,
 } from 'tldraw'
 import type { LocalOp } from '@weft/sync-engine'
-import { measureText, textToGlyphParts, wrappedLineCount } from '@weft/rm-ink'
+import { glyphClusters, measureText, textToGlyphParts, wrappedLineCount } from '@weft/rm-ink'
 import { projectionFamily, projectionRevision, ShapeInkProjector, STROKE_SIZES } from './shape-projection'
 import type { ProjectionFamily } from './projection-fonts'
 
@@ -57,15 +57,26 @@ function plainLabel(shape: TLShape, text: string, font: Font, t: Mat) {
         throw Error('Unsupported label')
     // A missing glyph can have a perfectly valid rectangular outline.
     // Only the browser can measure an installed fallback font.
-    for (const char of text.normalize('NFC')) {
-        if (!/[\s\p{Default_Ignorable_Code_Point}]/u.test(char) && !font.charToGlyphIndex(char))
+    // Keep one advance and outline per supported grapheme, but retain
+    // each original code point range for tablet erases.
+    const ranges: { start: number; length: number }[] = []
+    let offset = 0
+    for (const cluster of glyphClusters(text)) {
+        const char = cluster.normalize('NFC')
+        const length = [...cluster].length
+        ranges.push({ start: offset, length })
+        offset += length
+        if (char === '\n') continue
+        if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(char))
+            throw new RangeError('Use the browser to lay out tabs, line controls or invisible characters.')
+        if ([...char].length !== 1 || !font.charToGlyphIndex(char))
             throw Error('Missing label glyph')
     }
     const { size, scale } = shape.props
     const sizes = shape.type === 'text' ? { s: 18, m: 24, l: 36, xl: 44 }
         : shape.type === 'arrow' ? { s: 18, m: 20, l: 24, xl: 28 } : { s: 18, m: 22, l: 26, xl: 32 }
     const fontSize = sizes[size] * scale * (shape.type === 'note' ? shape.props.fontSizeAdjustment ?? 1 : 1)
-    const layout = { text, fontSize, lineHeight: 1.35 }
+    const layout = { text: text.normalize('NFC'), fontSize, lineHeight: 1.35 }
     let x = 0, y = 0, width: number | undefined, box
     let align: 'start' | 'middle' | 'end' = 'middle'
     if (shape.type === 'text') {
@@ -97,6 +108,11 @@ function plainLabel(shape: TLShape, text: string, font: Font, t: Mat) {
         x: shape.x, y: shape.y, rotation: shape.rotation,
         m: [t.a, t.b, t.c, t.d, t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f],
     }, color, { nib: 'fineliner', align, ...(width !== undefined && { width }) })
+    if (ranges.length !== offset) for (const part of parts) {
+        const range = ranges[Number(part.partKey.slice('glyph:'.length))]!
+        part.partKey = 'glyph:' + range.start
+        if (range.length > 1) part.sourceLength = range.length
+    }
     return { parts, ...(box && { box }) }
 }
 

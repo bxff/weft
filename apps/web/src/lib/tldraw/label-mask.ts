@@ -7,20 +7,28 @@ type Rect = Xy & { w: number; h: number }
  * Split the shaft where it enters/exits the label or a convex closed head.
  * The mask and the ink are in the same native page coordinates. */
 export function maskConvex(strokes: InkStroke[], polygon: Xy[]): InkStroke[] {
+    return cutConvex(strokes, polygon, 'outside')
+}
+
+function cutConvex(strokes: InkStroke[], polygon: Xy[], keep: 'inside' | 'outside'): InkStroke[] {
     let area = 0
     const edges = polygon.map((a, i) => {
         const b = polygon[(i + 1) % polygon.length]!
         area += a.x * b.y - b.x * a.y
         return { a, x: b.x - a.x, y: b.y - a.y }
     })
-    if (Math.abs(area) < 1e-8) return strokes
+    if (Math.abs(area) < 1e-8) return keep === 'inside' ? [] : strokes
     const sign = Math.sign(area)
     const side = ({ a, x, y }: typeof edges[number], p: Xy) => sign * (x * (p.y - a.y) - y * (p.x - a.x))
     const stored = (v: number) => Math.fround(Math.round(v * 100) / 100)
     const pieces: InkStroke[] = []
     for (const stroke of strokes) {
         const points = stroke.points
-        if (points.length === 1 && edges.some(edge => side(edge, points[0]!) < 0)) pieces.push(stroke)
+        if (keep === 'inside' && points.every(p => edges.every(edge => side(edge, p) >= -1e-8))) {
+            pieces.push(stroke)
+            continue
+        }
+        if (keep === 'outside' && points.length === 1 && edges.some(edge => side(edge, points[0]!) < 0)) pieces.push(stroke)
         let line: Xy[] = []
         const finish = () => {
             // Clipping can leave a sliver smaller than one stored coordinate.
@@ -44,6 +52,14 @@ export function maskConvex(strokes: InkStroke[], polygon: Xy[]): InkStroke[] {
                 if (a < -1e-8) start = Math.max(start, a / (a - b))
                 if (b < -1e-8) end = Math.min(end, a / (a - b))
             }
+            if (keep === 'inside') {
+                if (start < end) {
+                    if (!line.length) line.push(start > 1e-8 ? at(start) : p)
+                    line.push(end < 1 - 1e-8 ? at(end) : q)
+                }
+                if (end < 1 - 1e-8 || start >= end) finish()
+                continue
+            }
             if (!line.length) line.push(p)
             if (start < end) {
                 if (start > 1e-8) line.push(at(start))
@@ -54,6 +70,16 @@ export function maskConvex(strokes: InkStroke[], polygon: Xy[]): InkStroke[] {
         finish()
     }
     return pieces
+}
+
+/** A geo clips its HTML label to its rectangular container, including for
+ * nonrectangular outlines. Ink has round caps and no native clip path. */
+export function clipGeoLabel(strokes: InkStroke[], transform: Mat, w: number, h: number): InkStroke[] {
+    const polygon = [{ x: 0, y: 0 }, { x: w, y: 0 }, { x: w, y: h }, { x: 0, y: h }]
+    return cutConvex(strokes, polygon.map(point => {
+        const p = transform.applyToPoint(point)
+        return { x: p.x / RM_SCALE, y: p.y / RM_SCALE }
+    }), 'inside')
 }
 
 export function maskLabel(strokes: InkStroke[], transform: Mat, { x, y, w, h }: Rect, radius = 0): InkStroke[] {
