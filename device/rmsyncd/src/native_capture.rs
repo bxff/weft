@@ -636,6 +636,16 @@ fn require_stock_working_path(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn check_stock_mounts(editor: &CaptureDirectory, path: &Path, stock_or_parent: &File) -> io::Result<()> {
+    // Before the working directory exists its parent pins the destination
+    // mount. Reject the same nested mounts as on installation and reopen.
+    mounts::require_same_mount(&editor.file, stock_or_parent)?;
+    let table = mounts::Table::open()?;
+    table.reject_mounts_below(&editor.path)?;
+    table.reject_mounts_below(path)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn open_stock_library(path: &Path, live: &Path) -> io::Result<(File, File)> {
     require_stock_working_path(path)?;
     let stock = CaptureDirectory::open(path)?;
@@ -645,11 +655,7 @@ pub(crate) fn open_stock_library(path: &Path, live: &Path) -> io::Result<(File, 
     }
     check_roots(&[&stock], live)?;
     require_private(&stock.file, "stock working copy must be private")?;
-    mounts::require_same_mount(&editor.file, &stock.file)?;
-    let table = mounts::Table::open()?;
-    for root in [path, live] {
-        table.reject_mounts_below(root)?;
-    }
+    check_stock_mounts(&editor, path, &stock.file)?;
     Ok((stock.file, editor.file))
 }
 
@@ -1588,6 +1594,22 @@ mod mounts {
                 .origins_at(Path::new("/run/docker/netns/fixture"), 12, &unused_backing)
                 .is_err());
             assert!(Table::parse(br"11 1 8:3 / relative rw - ext4 /dev/sda3 rw").is_err());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn independent_nested_mounts_need_a_separate_library_check() {
+            let table = Table::parse(
+                br"11 1 8:3 / / rw - ext4 /dev/sda3 rw
+12 11 0:4 / /data/live/nested rw - tmpfs tmpfs rw",
+            ).unwrap();
+            let live = Path::new("/data/live");
+            let working = Path::new("/data/working");
+            let from = table.origins_at(live, 11, &unused_backing).unwrap();
+            let to = table.origins_at(working, 11, &unused_backing).unwrap();
+            assert!(!overlap(&from, &to));
+            assert!(table.reject_mounts_below(live).is_err());
+            table.reject_mounts_below(working).unwrap();
         }
 
         #[test]

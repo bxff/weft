@@ -125,6 +125,13 @@ pub(crate) struct Receipt {
     manifest_sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     working_directory: Option<PathBuf>,
+    #[serde(flatten)]
+    counts: Counts,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Counts {
     equal_local: usize,
     divergent: usize,
     held: usize,
@@ -224,6 +231,154 @@ pub(crate) fn prepare(
     Ok(receipt(directory, vec![editor.path, stock.path], &migration, &encoded))
 }
 
+struct Frozen<'a> {
+    path: &'a Path,
+    parent: CaptureDirectory,
+    archive: CaptureDirectory,
+    editor: CaptureDirectory,
+    stock: CaptureDirectory,
+}
+
+impl<'a> Frozen<'a> {
+    fn open(path: &'a Path) -> io::Result<Self> {
+        let name = path.file_name().ok_or_else(|| invalid("missing archive directory name"))?;
+        let parent = parent_directory(path)?;
+        require_private(&parent.file, "migration archive parent must be private")?;
+        let file = optional_directory(&parent.file, name)?
+            .ok_or_else(|| invalid("missing frozen archive"))?;
+        let archive = CaptureDirectory { path: parent.path.join(name), file };
+        require_private(&archive.file, "migration archive must be private")?;
+        let editor = retained_side(&archive.file, &archive.path, "editor")?;
+        let stock = retained_side(&archive.file, &archive.path, "stock")?;
+        Ok(Self { path, parent, archive, editor, stock })
+    }
+
+    fn verify_roots(&self, live: &Path) -> io::Result<()> {
+        self.parent.check_path()?;
+        check_directory_identity(&self.parent.file, &parent_directory(self.path)?.file)?;
+        require_stock_working_path(&self.parent.path)?;
+        require_private(&self.parent.file, "migration archive parent must be private")?;
+        require_private(&self.archive.file, "migration archive must be private")?;
+        require_private(&self.editor.file, "frozen editor directory must be private")?;
+        require_private(&self.stock.file, "frozen stock directory must be private")?;
+        check_roots(&[&self.archive], live)?;
+        check_roots(&[&self.editor, &self.stock], live)
+    }
+
+    // The caller holds the archive lock through the last check or publication.
+    fn inspect(&self, live: &Path, action: Scan<'_>, seed: bool) -> io::Result<(Migration, Vec<u8>)> {
+        self.verify_roots(live)?;
+        let migration = build(
+            scan(&self.editor, action)?,
+            scan(&self.stock, action)?,
+            &self.editor.path,
+            &self.stock.path,
+        )?;
+        if seed {
+            validate_stock_files(&migration.stock, &self.stock.file)?;
+        }
+        let encoded = serde_json::to_vec(&migration)?;
+        if encoded.len() as u64 > MANIFEST_LIMIT {
+            return Err(invalid("migration manifest exceeds its size limit"));
+        }
+        if scan(&self.editor, Scan::Verify)? != migration.editor
+            || scan(&self.stock, Scan::Verify)? != migration.stock
+        {
+            return Err(invalid("frozen migration inputs changed while preparing"));
+        }
+        self.verify_roots(live)?;
+        Ok((migration, encoded))
+    }
+
+    // Only a retry using a published manifest can adopt a working directory.
+    fn new_working_parent(&self, target: &Path, live: &Path) -> io::Result<CaptureDirectory> {
+        let (parent, name) = working_parent(target, &[&self.archive], live)?;
+        if optional_directory(&parent.file, name)?.is_some() {
+            return Err(invalid("choose a new stock working directory"));
+        }
+        Ok(parent)
+    }
+}
+
+// This is a measurement, never an input to activation or preparation.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Estimate {
+    dry_run: bool,
+    editor_bytes: u64,
+    stock_bytes: u64,
+    stock_index_bytes: u64,
+    working_bytes: u64,
+    manifest_bytes: u64,
+    frozen_additional_bytes: u64,
+    copied_additional_bytes: u64,
+    avoided_bytes: u64,
+    stock_reserve_bytes: u64,
+    archive_available_bytes: u64,
+    working_available_bytes: u64,
+    #[serde(flatten)]
+    counts: Counts,
+}
+
+fn add_bytes(a: u64, b: u64) -> io::Result<u64> {
+    a.checked_add(b).ok_or_else(|| invalid("migration byte count overflow"))
+}
+
+fn file_bytes(files: &Inventory) -> io::Result<u64> {
+    files.values().try_fold(0, |sum, entry| match entry {
+        Entry::File { bytes, .. } => add_bytes(sum, *bytes),
+        _ => Ok(sum),
+    })
+}
+
+pub(crate) fn estimate_frozen(path: &Path, working: &Path, live: &Path) -> io::Result<Estimate> {
+    let frozen = Frozen::open(path)?;
+    let _lock = InboxLock::take(&frozen.archive.file)?;
+    frozen.verify_roots(live)?;
+    let fresh = || {
+        match open_at(&frozen.archive.file, OsStr::new(MANIFEST), libc::O_RDONLY) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+            Ok(_) => return Err(invalid("preview requires a new archive")),
+        }
+        frozen.new_working_parent(working, live)
+    };
+    let parent = fresh()?;
+    let (migration, encoded) = frozen.inspect(live, Scan::Verify, true)?;
+    let editor_bytes = file_bytes(&migration.editor)?;
+    let stock_bytes = file_bytes(&migration.stock)?;
+    let stock_index_bytes = match migration.stock.get(Path::new(".tree")) {
+        Some(Entry::File { bytes, .. }) => *bytes,
+        None => 0,
+        _ => return Err(invalid("invalid stock index")),
+    };
+    let working_bytes = stock_bytes.checked_sub(stock_index_bytes)
+        .ok_or_else(|| invalid("invalid stock index size"))?;
+    let manifest_bytes = encoded.len() as u64;
+    let avoided_bytes = add_bytes(editor_bytes, stock_bytes)?;
+    let frozen_additional_bytes = add_bytes(manifest_bytes, working_bytes)?;
+    let copied_additional_bytes = add_bytes(avoided_bytes, frozen_additional_bytes)?;
+    let report = Estimate {
+        dry_run: true,
+        editor_bytes,
+        stock_bytes,
+        stock_index_bytes,
+        working_bytes,
+        manifest_bytes,
+        frozen_additional_bytes,
+        copied_additional_bytes,
+        avoided_bytes,
+        stock_reserve_bytes: STOCK_FREE_RESERVE,
+        archive_available_bytes: free_bytes(&frozen.archive.file)?,
+        working_available_bytes: free_bytes(&parent.file)?,
+        counts: counts(&migration),
+    };
+    parent.check_path()?;
+    check_directory_identity(&parent.file, &fresh()?.file)?;
+    frozen.verify_roots(live)?;
+    Ok(report)
+}
+
 // The two frozen directories are themselves the retained recovery copies.
 // Neither may ever be handed to a writer. Only a new manifest is published.
 pub(crate) fn seal_frozen(
@@ -231,58 +386,17 @@ pub(crate) fn seal_frozen(
     working: Option<&Path>,
     live: &Path,
 ) -> io::Result<Receipt> {
-    let name = path.file_name().ok_or_else(|| invalid("missing archive directory name"))?;
-    let parent = parent_directory(path)?;
-    require_private(&parent.file, "migration archive parent must be private")?;
-    let file = optional_directory(&parent.file, name)?
-        .ok_or_else(|| invalid("missing frozen archive"))?;
-    let archive = CaptureDirectory { path: parent.path.join(name), file };
-    require_private(&archive.file, "migration archive must be private")?;
+    let frozen = Frozen::open(path)?;
+    let archive = &frozen.archive;
     let _lock = InboxLock::take(&archive.file)?;
-    let editor = retained_side(&archive.file, &archive.path, "editor")?;
-    let stock = retained_side(&archive.file, &archive.path, "stock")?;
-    let verify_roots = || {
-        parent.check_path()?;
-        require_stock_working_path(&parent.path)?;
-        require_private(&parent.file, "migration archive parent must be private")?;
-        require_private(&archive.file, "migration archive must be private")?;
-        require_private(&editor.file, "frozen editor directory must be private")?;
-        require_private(&stock.file, "frozen stock directory must be private")?;
-        check_roots(&[&archive], live)?;
-        check_roots(&[&editor, &stock], live)
-    };
-    verify_roots()?;
-    let migration = build(
-        scan(&editor, Scan::Seal)?,
-        scan(&stock, Scan::Seal)?,
-        &editor.path,
-        &stock.path,
-    )?;
-    if working.is_some() {
-        validate_stock_files(&migration.stock, &stock.file)?;
-    }
-    let encoded = serde_json::to_vec(&migration)?;
-    if encoded.len() as u64 > MANIFEST_LIMIT {
-        return Err(invalid("migration manifest exceeds its size limit"));
-    }
-    if scan(&editor, Scan::Verify)? != migration.editor
-        || scan(&stock, Scan::Verify)? != migration.stock
-    {
-        return Err(invalid("frozen migration inputs changed while preparing"));
-    }
-    verify_roots()?;
+    let (migration, encoded) = frozen.inspect(live, Scan::Seal, working.is_some())?;
     let manifest = OsStr::new(MANIFEST);
     match read_small(&archive.file, manifest, MANIFEST_LIMIT) {
         Ok(saved) if saved == encoded => (),
         Ok(_) => return Err(invalid("migration archive differs from its manifest")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // A new archive must not adopt an existing working tree. Only
-            // retries against a published manifest can verify such a copy.
             if let Some(target) = working {
-                let (parent, name) = working_parent(target, &[&archive], live)?;
-                if optional_directory(&parent.file, name)?.is_some() {
-                    return Err(invalid("choose a new stock working directory"));
-                }
+                frozen.new_working_parent(target, live)?;
             }
             // A torn draft has no authority. Leave it on failure. Cleanup
             // by path could unlink a file in a replacement directory.
@@ -296,7 +410,7 @@ pub(crate) fn seal_frozen(
             draft.write_all(&encoded)?;
             draft.as_file().sync_all()?;
             let temporary = draft.path().file_name().ok_or_else(|| invalid("missing manifest draft"))?;
-            verify_roots()?;
+            frozen.verify_roots(live)?;
             if read_small(&archive.file, temporary, MANIFEST_LIMIT)? != encoded {
                 return Err(invalid("migration draft changed"));
             }
@@ -305,14 +419,14 @@ pub(crate) fn seal_frozen(
         Err(error) => return Err(error),
     }
     archive.file.sync_all()?;
-    parent.file.sync_all()?;
-    verify_roots()?;
+    frozen.parent.file.sync_all()?;
+    frozen.verify_roots(live)?;
     let saved = regular_file(&archive.file, manifest, MANIFEST_LIMIT)?;
     if crate::store::read_stable(&saved, MANIFEST_LIMIT, None)? != encoded {
         return Err(invalid("migration manifest changed"));
     }
     saved.sync_all()?;
-    Ok(receipt(archive.path, vec![], &migration, &encoded))
+    Ok(receipt(archive.path.clone(), vec![], &migration, &encoded))
 }
 
 fn parent_directory(path: &Path) -> io::Result<CaptureDirectory> {
@@ -322,27 +436,27 @@ fn parent_directory(path: &Path) -> io::Result<CaptureDirectory> {
 }
 
 fn receipt(directory: PathBuf, originals: Vec<PathBuf>, migration: &Migration, encoded: &[u8]) -> Receipt {
-    let mut receipt = Receipt {
+    Receipt {
         originals,
         directory,
         manifest_sha256: sha256_hex(encoded),
         working_directory: None,
-        equal_local: 0,
-        divergent: 0,
-        held: 0,
-        editor_only: 0,
-        stock_only: 0,
-    };
+        counts: counts(migration),
+    }
+}
+
+fn counts(migration: &Migration) -> Counts {
+    let mut counts = Counts::default();
     for heads in migration.documents.values() {
         match (&heads.equal_local_bytes, &heads.editor, &heads.stock) {
-            (Some(_), _, _) => receipt.equal_local += 1,
-            (None, Some(_), None) => receipt.editor_only += 1,
-            (None, None, Some(_)) => receipt.stock_only += 1,
-            (None, Some(a), Some(b)) if a.sha256 != b.sha256 => receipt.divergent += 1,
-            _ => receipt.held += 1,
+            (Some(_), _, _) => counts.equal_local += 1,
+            (None, Some(_), None) => counts.editor_only += 1,
+            (None, None, Some(_)) => counts.stock_only += 1,
+            (None, Some(a), Some(b)) if a.sha256 != b.sha256 => counts.divergent += 1,
+            _ => counts.held += 1,
         }
     }
-    receipt
+    counts
 }
 
 // Work relative to the opened parent. Never recursively remove a path on
@@ -384,7 +498,7 @@ fn working_parent<'a>(
     check_locations(inputs, live, Some((&target, &parent.file)))?;
     #[cfg(target_os = "linux")]
     match CaptureDirectory::open(live) {
-        Ok(editor) => mounts::require_same_mount(&editor.file, &parent.file)?,
+        Ok(editor) => check_stock_mounts(&editor, &target, &parent.file)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(error),
     }
@@ -849,6 +963,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reported_file_bytes_never_wrap_or_charge_a_link_twice() {
+        let mut files = Inventory::new();
+        let file = |bytes| Entry::File { bytes, sha256: String::new() };
+        files.insert("photo".into(), file(u64::MAX));
+        files.insert("alias".into(), Entry::Link { target: "photo".into() });
+        assert_eq!(file_bytes(&files).unwrap(), u64::MAX);
+        files.insert("extra".into(), file(1));
+        assert!(file_bytes(&files).is_err());
+        assert!(add_bytes(u64::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn frozen_inputs_recheck_the_named_parent_and_both_pinned_snapshots() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path().canonicalize().unwrap();
+        let alias = base.join("alias");
+        let live = base.join("live");
+        let parent = base.join("private");
+        let archive = parent.join("archive");
+        for dir in [&live, &parent, &archive, &archive.join("editor"), &archive.join("stock")] {
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        symlink(&parent, &alias).unwrap();
+        let path = alias.join("archive");
+        let frozen = Frozen::open(&path).unwrap();
+        frozen.verify_roots(&live).unwrap();
+        for name in ["editor", "stock"] {
+            let side = archive.join(name);
+            let moved = archive.join("old");
+            fs::rename(&side, &moved).unwrap();
+            fs::create_dir(&side).unwrap();
+            fs::set_permissions(&side, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(frozen.verify_roots(&live).is_err());
+            fs::remove_dir(&side).unwrap();
+            fs::rename(&moved, &side).unwrap();
+        }
+        frozen.verify_roots(&live).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&live, &alias).unwrap();
+        assert!(frozen.verify_roots(&live).is_err());
+        assert!(!archive.join(MANIFEST).exists());
+    }
+
+    #[test]
     fn a_moved_draft_never_removes_its_replacement() {
         let home = tempfile::tempdir().unwrap();
         let parent = CaptureDirectory::open(home.path()).unwrap();
@@ -912,8 +1072,18 @@ mod tests {
         fs::write(editor.join("file"), b"editor").unwrap();
         fs::write(stock.join("file"), b"stock").unwrap();
         fs::write(stock.join(".tree"), b"index").unwrap();
+        let estimate = estimate_frozen(&archive, &working, &live).unwrap();
+        assert_eq!((estimate.working_bytes, estimate.avoided_bytes), (5, 16));
+        assert_eq!(fs::read_dir(&archive).unwrap().count(), 2);
+        assert!(!working.exists());
         let mut receipt = seal_frozen(&archive, Some(&working), &live).unwrap();
         receipt.stage_stock(&working, &live).unwrap();
+        let written = fs::metadata(archive.join(MANIFEST)).unwrap().len()
+            + fs::metadata(working.join("file")).unwrap().len();
+        assert_eq!(estimate.frozen_additional_bytes, written);
+        assert_eq!(estimate.copied_additional_bytes, written + 16);
+        assert!(!working.join(".tree").exists());
+        assert_eq!(fs::read(stock.join(".tree")).unwrap(), b"index");
         let (staged, seed) = receipt.pairing().unwrap();
         assert_eq!(staged, working);
         for path in [editor.join("file"), stock.join("file"), stock.join(".tree"), working.join("file")] {
@@ -948,8 +1118,8 @@ mod tests {
         fs::write(stock.join(".tree"), b"old index").unwrap();
 
         let mut first = prepare(&output, &editor, &stock, &live, id).unwrap();
-        assert_eq!(first.divergent, 1);
-        assert_eq!(first.editor_only, 1);
+        assert_eq!(first.counts.divergent, 1);
+        assert_eq!(first.counts.editor_only, 1);
         assert_eq!(
             fs::read(first.directory.join("editor").join(folder)).unwrap(),
             local

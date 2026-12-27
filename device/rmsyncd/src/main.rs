@@ -35,6 +35,7 @@ fn migration_command() -> Result<Option<bool>, ()> {
     const OPTIONS: &[&str] = &[
         "--prepare-paired-migration", "--editor-snapshot", "--stock-snapshot",
         "--migration-id", "--use-frozen-archive", "--stock-working", "--paired-account-sha256",
+        "--dry-run",
     ];
     if !std::env::args().any(|s| OPTIONS.contains(&s.split('=').next().unwrap())) {
         return Ok(None);
@@ -43,7 +44,7 @@ fn migration_command() -> Result<Option<bool>, ()> {
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
         match name.as_str() {
-            "--use-frozen-archive" | "--no-dbus" => {}
+            "--use-frozen-archive" | "--no-dbus" | "--dry-run" => {}
             key if key == "--xochitl-dir" || OPTIONS.contains(&key) => {
                 if !args.next().is_some_and(|v| !v.is_empty() && !v.starts_with("--")) {
                     return Err(());
@@ -57,6 +58,8 @@ fn migration_command() -> Result<Option<bool>, ()> {
     }
     let frozen = seen.contains("--use-frozen-archive");
     if !seen.contains("--prepare-paired-migration")
+        || (seen.contains("--dry-run")
+            && (!frozen || !seen.contains("--stock-working") || seen.contains("--paired-account-sha256")))
         || ["--editor-snapshot", "--stock-snapshot", "--migration-id"]
             .iter().any(|name| seen.contains(*name) == frozen)
     {
@@ -137,6 +140,7 @@ async fn main() {
     }
     let Ok(migration) = migration_command() else {
         eprintln!("Usage: rmsyncd --prepare-paired-migration DIRECTORY (--use-frozen-archive | --editor-snapshot DIRECTORY --stock-snapshot DIRECTORY --migration-id UUID) [--stock-working DIRECTORY [--paired-account-sha256 DIGEST]]");
+        eprintln!("Preview: rmsyncd --prepare-paired-migration DIRECTORY --use-frozen-archive --stock-working DIRECTORY --dry-run");
         std::process::exit(2);
     };
     let xochitl_dir = PathBuf::from(
@@ -196,6 +200,18 @@ async fn main() {
     if let Some(frozen) = migration {
         let output = arg("--prepare-paired-migration").unwrap();
         let stock_working = arg("--stock-working").map(PathBuf::from);
+        if flag("--dry-run") {
+            match native_capture::migration::estimate_frozen(
+                Path::new(&output), stock_working.as_deref().unwrap(), &xochitl_dir,
+            ) {
+                Ok(report) => println!("{}", serde_json::json!(report)),
+                Err(error) => {
+                    eprintln!("paired migration preview: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         let prepared = if frozen {
             native_capture::migration::seal_frozen(
                 Path::new(&output), stock_working.as_deref(), &xochitl_dir,
