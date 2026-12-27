@@ -4,6 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { flowSeeds } from '../scripts/flow-seeds'
 import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
+import { RM_SCALE } from '../packages/rm-ink/src/pen'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { itemRefKey } from '../packages/sync-engine/src/types'
 import { addText, button, canvas, createItem, createLibrary, openNotebook, test } from './notebook'
@@ -329,8 +330,105 @@ async function labelEditor(page: Page, origin: string, name: string, options: {
         })))
         return { partial, erased: receipt.erased }
     }
-    return { open, close, text, actions, snapshot, erase }
+    return { open, close, text, actions, snapshot, erase, tablet }
 }
+
+for (const restore of [true, false]) test('review pasted diagrams from a physical tablet and ' +
+    (restore ? 'recover both bindings' : 'keep only the edited ink'), async ({ page, baseURL }) => {
+    test.setTimeout(150_000)
+    const { open, close, actions, snapshot, tablet } = await labelEditor(page, baseURL!, 'Diagrams')
+    const native = await tablet('edit-pasted-diagram')
+    await page.reload()
+    await open()
+    const selector = actions.getByLabel('Detached shape')
+    await expect(selector.locator('option')).toHaveCount(4)
+    const first = await snapshot()
+    expect(first.hash).toBe(native)
+    expect(first.layers.flatMap(l => l.lines)).toHaveLength(190)
+    await button(page, 'Re-attach').click()
+    await expect(page.getByRole('dialog', { name: 'Re-attach preview' })).toBeVisible()
+    await button(page, 'Cancel').click()
+    expect(await snapshot()).toEqual(first)
+
+    const shiftPublish = async (dx: number) => {
+        await inkState(page)
+        await page.evaluate(dx => {
+            type Editor = Parameters<typeof import('../apps/web/src/lib/tldraw/ink-ownership').paperProPaint>[0]
+            const editor = (window as unknown as { editor: Editor }).editor
+            const box = editor.getCurrentPageShapes().find(s => s.type === 'geo' && JSON.stringify(s.props).includes('Publish'))!
+            editor.updateShape({ id: box.id, type: 'geo', x: box.x + dx })
+        }, dx)
+    }
+    if (restore) await shiftPublish(64)
+    // Resolve the arrow before its target. Its hidden source has no SDK
+    // binding to Draft until both ends are live again.
+    for (const [index, name] of ['arrow', 'Draft', 'Idea', 'Source'].entries()) {
+        if (index < 3) {
+            const option = selector.locator('option').filter({ hasText: name })
+            await selector.selectOption({ label: (await option.innerText()).trim() })
+        } else await expect(actions).toContainText(name)
+        if (restore) {
+            await button(page, 'Re-attach').click()
+            await button(page, 'Apply replacement').click()
+        } else await button(page, 'Keep as ink').click()
+        if (index < 2) await expect(selector.locator('option')).toHaveCount(3 - index)
+        else await expect(selector).toHaveCount(0)
+        if (index === 0) {
+            await close()
+            await open()
+            if (restore) {
+                // The original horizontal shaft ran from x=102.63 to 238.38
+                // in native units. Preview and Apply must follow Publish.
+                const strokes = (await snapshot()).layers.flatMap(l => l.lines)
+                const shaft = strokes.find(({ points }) => points.length === 2 &&
+                    Math.abs(points[0]!.x - 102.63) < 0.1 && Math.abs(points[0]!.y - 1365.78) < 0.1)
+                expect(shaft?.points[1]?.x).toBeCloseTo(238.38 + 64 / RM_SCALE, 1)
+                // Moving the live end again must not unbind the detached end.
+                await shiftPublish(-64)
+                await close()
+                await open()
+            }
+        }
+    }
+    await expect(actions).toHaveCount(0)
+    await close()
+    await open()
+    await expect(actions).toHaveCount(0)
+    if (!restore) expect(await snapshot()).toEqual(first)
+    const { ids } = await inkState(page)
+    expect(ids).toHaveLength(restore ? 0 : 78)
+    const records = async (move = false) => page.evaluate(move => {
+        type Editor = Parameters<typeof import('../apps/web/src/lib/tldraw/ink-ownership').paperProPaint>[0]
+        const editor = (window as unknown as { editor: Editor }).editor
+        const shapes = editor.getCurrentPageShapes()
+        const boxes = shapes.filter(s => s.type === 'geo')
+        if (move) {
+            const draft = boxes.find(s => JSON.stringify(s.props).includes('Draft'))!
+            editor.updateShape({ id: draft.id, type: 'geo', y: draft.y + 220 })
+        }
+        const arrows = shapes.filter(s => s.type === 'arrow')
+        const edges = arrows.map(s => editor.getBindingsFromShape(s, 'arrow').map(b => {
+            const label = JSON.stringify(editor.getShape(b.toId)?.props).match(/Idea|Draft|Publish|Source|Target/)?.[0]
+            return b.props.terminal + ' ' + label
+        }).sort().join(', ')).sort()
+        const tall = arrows.filter(s => editor.getShapePageBounds(s.id)!.h > 90).length
+        return { boxes: boxes.length, edges, tall }
+    }, move)
+    if (!restore) {
+        const { boxes, edges } = await records()
+        expect(boxes).toBe(2)
+        expect(edges).toHaveLength(2)
+        return
+    }
+    const connected = { boxes: 5, edges: ['end Draft, start Idea', 'end Publish, start Draft', 'end Target, start Source'] }
+    expect(await records()).toEqual({ ...connected, tall: 0 })
+    expect(await records(true)).toEqual({ ...connected, tall: 2 })
+    await close()
+    await open()
+    await expect(actions).toHaveCount(0)
+    expect((await inkState(page)).ids).toHaveLength(0)
+    expect(await records()).toEqual({ ...connected, tall: 2 })
+})
 
 test('shorten a suffix, review a hole, re-attach once and then keep a later erase', async ({ page, baseURL }) => {
     const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, 'Label', { generated: true })

@@ -3,6 +3,7 @@
 pub(super) mod changes;
 #[cfg(test)]
 mod clones;
+mod fragments;
 mod guest;
 pub(crate) use guest::guest_delta;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -604,6 +605,7 @@ impl Translations {
 pub(crate) struct LineChanges {
     pub moved: Moves,
     pub erased: HashSet<Portable>,
+    pub split: HashMap<Portable, Vec<Portable>>,
 }
 
 // A move must be a new line naming a single, explicitly erased predecessor.
@@ -638,6 +640,9 @@ pub(crate) fn line_changes(before: &[u8], after: &[u8]) -> Option<LineChanges> {
         if attached[&item.parent] {
             changes.erased.insert(portable(id));
         }
+    }
+    if !changes.erased.is_empty() {
+        fragments::identify(&old, &new, &names, &mut changes);
     }
     for (from, (id, delta)) in translations.verified {
         let parent = old.items[&from].parent;

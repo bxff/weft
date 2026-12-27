@@ -1072,7 +1072,8 @@ export class StudioController {
     private restoreOverlayArrowLinks(): void {
         for (const shape of this.session.currentOverlay.shapes) {
             const id = shape.shapeId as TLShapeId
-            if (shape.kind === 'arrow' && shape.state === 'live' && !this.pending.has(id) &&
+            // A hidden source still needs current geometry for its Re-attach preview.
+            if (shape.kind === 'arrow' && !this.pending.has(id) &&
                 shape.props && typeof shape.props === 'object') {
                 const targets = shape.inkTargets && new Map(shape.inkTargets.map(target =>
                     [target.shapeId, this.inkShapes.get(itemRefKey(target.item))]))
@@ -3434,8 +3435,7 @@ export class StudioController {
         const base: Omit<OverlayShape, 'rendered' | 'state'> = {
             shapeId: shape.id,
             kind,
-            props: shape.type === 'arrow' ? arrowRecordProps(this.editor, shape,
-                prior?.props && typeof prior.props === 'object' ? prior.props : undefined) : shape.props,
+            props: shape.type === 'arrow' ? arrowRecordProps(this.editor, shape, prior) : shape.props,
             x: page?.e ?? shape.x,
             y: page?.f ?? shape.y,
             rotation: page ? Math.atan2(page.b, page.a) : shape.rotation,

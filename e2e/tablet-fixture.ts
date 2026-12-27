@@ -85,6 +85,25 @@ async function seedSearch() {
     } finally { book.close() }
 }
 
+async function editPastedDiagram() {
+    const document = crypto.randomUUID()
+    await owner.importPage('Diagrams', '', document, Bun.file('fixtures/diagram-before.rm'))
+    const { library, book, tip } = await owner.open(document)
+    try {
+        const [page] = await book.pages(tip)
+        const bind = new Changes()
+        bind.put(page + '/overlay', undefined, await Bun.file('fixtures/diagram-overlay.json').bytes())
+        const base = await book.stage(library, tip, bind)
+        await book.publish(base)
+        // The next revision contains only the physical tablet's native file.
+        const key = page + '/ink', edit = new Changes()
+        edit.put(key, await book.read(base, key), await Bun.file('fixtures/diagram-after.rm').bytes())
+        const revision = await book.stage(library, base, edit)
+        await book.publish(revision)
+        console.log(Bun.SHA256.hash((await book.read(revision, key))!, 'hex'))
+    } finally { book.close() }
+}
+
 async function eraseLabel() {
     const { book, tip, library } = await owner.open(owner.list().find(i => i.kind === 'notebook')!.document)
     try {
@@ -282,6 +301,7 @@ try {
         case 'replace-paper': await replacePaper(); break
         case 'status': await postStatus(); break
         case 'search': console.log(await seedSearch()); break
+        case 'edit-pasted-diagram': await editPastedDiagram(); break
         case 'erase-glyphs':
         case 'pierce-label': await eraseLabel(); break
         case 'untag': await removeTag(); break
