@@ -108,6 +108,17 @@ done
 
 The separate [journal test](../device/revisions/tests/disk.rs) interrupts a staged delivery and changes the source PDF in one run. Only the unchanged PDF can accept the conversion.
 
+### Two downloads during a PDF upgrade
+
+In [this separate regression](../device/rmsyncd/src/encrypted/library/mirror/rounds/imports.rs), the tablet inserts a grid sheet and writes on one printed page. The private copy receives ink on another page and an older desktop page list. Two more PDFs arrive while the first is locked. Weft can record both downloads, but it must keep the stock worker stopped until it can capture the locked edit.
+
+Releasing the lock and retrying must preserve both sets of ink. The test supplies local acknowledgements and lets the editor workers install the two downloads. After restart, each download must retain one save and the same files on both sides. Two quiet scans must offer no duplicate registrations. The test starts with files in the private store and does not exercise cloud transport or the physical tablet display.
+
+```sh
+cargo test --locked --manifest-path device/Cargo.toml -p rmsyncd \
+  --bin rmsyncd paired_imports_during_pdf_upgrade
+```
+
 ## Two moves of the same stroke
 
 The random generator gives the writers different strokes. [This separate test](../device/revisions/src/ink/native/tests/histories/overlap.rs) gives them the **same** stroke.

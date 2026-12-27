@@ -1,5 +1,6 @@
 //! Run a stopped private scan, a real journal restart and repeat scans.
 //! The oracle is the original filesystem, not the projection code.
+mod imports;
 mod pdf;
 use super::*;
 use crate::encrypted::opaque;
@@ -92,7 +93,7 @@ fn paired_schedule_boundaries() {
 
 async fn replay(seed: u64) -> Vec<i32> {
     use futures_util::FutureExt;
-    match std::panic::AssertUnwindSafe(scenario(seed))
+    match std::panic::AssertUnwindSafe(scenario(seed, false))
         .catch_unwind()
         .await
     {
@@ -174,7 +175,15 @@ fn strokes(bytes: &[u8]) -> Vec<&[u8]> {
     strokes
 }
 
-async fn scenario(seed: u64) -> io::Result<Vec<i32>> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paired_imports_during_pdf_upgrade() -> io::Result<()> {
+    // Insert a note between printed pages with a delayed desktop v1 list.
+    let seed = PDF_START + 16 * (3 * 5 + 1) + 8;
+    assert_eq!(scenario(seed, true).await?, [0, -1, 2, 1]);
+    Ok(())
+}
+
+async fn scenario(seed: u64, imports: bool) -> io::Result<Vec<i32>> {
     let cache = tempfile::tempdir()?;
     let live = tempfile::tempdir()?;
     let stock_root = tempfile::tempdir()?;
@@ -183,6 +192,7 @@ async fn scenario(seed: u64) -> io::Result<Vec<i32>> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     let (mut dir, sync, stock) = test_stock(cache.path(), root)?;
+    let sync = Arc::new(sync);
     let scope = "01".repeat(16);
     let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
     let folder = dir.path.join(&scope);
@@ -266,7 +276,7 @@ async fn scenario(seed: u64) -> io::Result<Vec<i32>> {
         stamps: Files::new(),
         indexed: None,
     };
-    let mut entries = [
+    let mut entries = vec![
         Entry {
             document: DOC.into(),
             metadata: meta.clone(),
@@ -354,48 +364,54 @@ async fn scenario(seed: u64) -> io::Result<Vec<i32>> {
     #[cfg(target_os = "linux")]
     let mut peer = crate::paired::Peer::stopped_for_test(root, editor)?;
     let scan = async |dir: &mut Directory,
+                      entries: &[Entry],
                       #[cfg(target_os = "linux")] peer: &crate::paired::Peer,
                       baseline: bool|
-           -> io::Result<()> {
-        dir.moves.begin(&entries)?;
+           -> io::Result<Vec<Entry>> {
+        let mut added = vec![];
+        dir.moves.begin(entries)?;
         #[cfg(target_os = "linux")]
         {
             if baseline {
                 peer.test_baseline()?;
             }
-            dir.project(&entries, &registry, peer, &stock, &sync, &mut vec![])
-                .await?;
-            assert!(peer.test_receipt());
-            assert!(!dir.offline.0.lock().unwrap().stock_pending);
+            let result = dir
+                .project(entries, &registry, peer, &stock, &sync, &mut added)
+                .await;
+            assert_eq!(peer.test_receipt(), result.is_ok());
+            assert_eq!(dir.offline.0.lock().unwrap().stock_pending, result.is_err());
+            result?;
         }
         #[cfg(not(target_os = "linux"))]
         dir.mirror(
-            &entries,
+            entries,
             &registry,
             &stock,
             &|| true,
             baseline,
-            (&sync, &mut vec![]),
+            (&sync, &mut added),
         )
         .await?;
-        check()
+        check()?;
+        Ok(added)
     };
     let first = attach(&mut dir, log)?;
     macro_rules! pass {
         ($baseline:expr) => {
             scan(
                 &mut dir,
+                &entries,
                 #[cfg(target_os = "linux")]
                 &peer,
                 $baseline,
             )
-            .await?
+            .await
         };
     }
-    pass!(false);
+    pass!(false)?;
     assert!(!main.exists());
-    pass!(true);
-    pass!(true);
+    pass!(true)?;
+    pass!(true)?;
     assert!(fs::read(&main)? == before, "initial install at {seed}");
     assert!(root.join(format!("{OTHER}.metadata")).exists());
     let writers = [writer.as_str(), remote.writer.as_str()];
@@ -417,7 +433,7 @@ async fn scenario(seed: u64) -> io::Result<Vec<i32>> {
             j.confirm(&inventory)?;
         }
         device.update(local).await?;
-        pass!(true);
+        pass!(true)?;
         next.verify(root, editor, &first.lock().unwrap(), writers)?;
         prior = next;
         saves += 1;
@@ -427,7 +443,7 @@ async fn scenario(seed: u64) -> io::Result<Vec<i32>> {
         next.upgrade(layout, spare.next().unwrap());
     }
     if !plan.late_ink {
-        next.write(ink);
+        next.write(PAGE, ink);
     }
     assert_eq!(first.lock().unwrap().ids().len(), saves);
     next.save(editor, Some(&prior))?;
@@ -453,7 +469,49 @@ async fn scenario(seed: u64) -> io::Result<Vec<i32>> {
         fs::write(&tmp, ink)?;
         fs::rename(tmp, &arriving)?;
     }
-    pass!(true);
+    let arrivals = if imports {
+        // The editor changed the first printed page. Stock independently
+        // added ink to the second, and delivered two unrelated PDFs.
+        let other = root.join(DOC).join(format!("{}.rm", pdf::SECOND));
+        let stroke = crate::encrypted::recordings()[4];
+        let base = fs::read(&other)?;
+        assert!(stroke.starts_with(&base) && strokes(stroke).len() > strokes(&base).len());
+        fs::write(&other, stroke)?;
+        next.write(pdf::SECOND, stroke);
+        imports::arrive(root)?;
+        let lock = root.join(format!("{DOC}.lock"));
+        fs::write(&lock, [])?;
+        assert!(pass!(true).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock));
+        check()?;
+        assert_eq!(first.lock().unwrap().ids().len(), saves);
+        assert_eq!(fs::read(&other)?, stroke);
+        assert_eq!(fs::read(&sibling)?, delayed.as_slice());
+        let captured = imports::snapshot(&dir, &stock)?;
+        fs::remove_file(lock)?;
+        let added = pass!(true)?;
+        saves += 1;
+        {
+            let j = first.lock().unwrap();
+            assert_eq!(j.ids().len(), saves);
+            assert!(j.matches_entry(
+                &j.head(&writer).unwrap(),
+                &format!("{}/ink", pdf::SECOND),
+                stroke
+            ));
+        }
+        assert_eq!(documents(editor)?.books.len(), 1);
+        imports::confirm(&dir, &added)?;
+        entries.extend(added);
+        imports::follow(&mut dir, &mut entries[2..], &sync, &state, &registry).await?;
+        assert!(pass!(true)?.is_empty());
+        assert!(imports::snapshot(&dir, &stock)? == captured);
+        let installed = imports::snapshot(&dir, &state)?;
+        imports::stop(&mut dir).await;
+        Some((captured, installed))
+    } else {
+        pass!(true)?;
+        None
+    };
     assert!(
         fs::read(&main)? == before,
         "published before confirmation at {seed}"
@@ -478,6 +536,7 @@ async fn scenario(seed: u64) -> io::Result<Vec<i32>> {
     drop(device);
     drop(first);
     drop(dir);
+    registry.lock().unwrap().clear();
     dir = test_stock(cache.path(), root)?.0;
     let mut log = Journal::open(&folder, vault)?;
     log.confirm(&log.inventory())?;
@@ -487,7 +546,10 @@ async fn scenario(seed: u64) -> io::Result<Vec<i32>> {
     if matches!(plan.arrival, Arrival::BeforeInstall | Arrival::Both) {
         fs::write(&sibling, delayed)?;
     }
-    pass!(true);
+    if imports {
+        imports::follow(&mut dir, &mut entries[2..], &sync, &state, &registry).await?;
+    }
+    assert!(pass!(true)?.is_empty());
     next.verify(root, editor, &last.lock().unwrap(), writers)?;
     assert!(!sibling.exists());
     if matches!(plan.arrival, Arrival::AfterInstall | Arrival::Both) {
@@ -495,7 +557,7 @@ async fn scenario(seed: u64) -> io::Result<Vec<i32>> {
     }
     if plan.late_ink {
         let installed = next.clone();
-        next.write(ink);
+        next.write(PAGE, ink);
         next.save(editor, Some(&installed))?;
         device.update(local).await?;
         {
@@ -506,7 +568,7 @@ async fn scenario(seed: u64) -> io::Result<Vec<i32>> {
         device.update(local).await?;
         saves += 1;
     }
-    pass!(true);
+    assert!(pass!(true)?.is_empty());
     assert!(!sibling.exists());
     next.verify(root, editor, &last.lock().unwrap(), writers)?;
     let private = |dir: &Directory| -> io::Result<_> {
@@ -537,7 +599,11 @@ async fn scenario(seed: u64) -> io::Result<Vec<i32>> {
     let pending = private(&dir)?;
     for _ in 0..2 {
         assert!(!device.update(local).await?);
-        pass!(true);
+        assert!(pass!(true)?.is_empty());
+        if let Some((captured, installed)) = &arrivals {
+            assert!(&imports::snapshot(&dir, &stock)? == captured);
+            assert!(&imports::snapshot(&dir, &state)? == installed);
+        }
         assert_eq!(ids(), saved, "quiet scan changed the journal at {seed}");
         assert!(!sibling.exists());
         assert!(stable == stamps(), "a quiet scan rewrote a file at {seed}");
@@ -548,6 +614,9 @@ async fn scenario(seed: u64) -> io::Result<Vec<i32>> {
     }
     assert!(fs::read(&arriving)? == ink);
     assert!(!registry.lock().unwrap().contains_key(partial));
+    if imports {
+        imports::stop(&mut dir).await;
+    }
     let final_log = last.lock().unwrap();
     let pages = next.verify(root, editor, &final_log, writers)?;
     assert_eq!(final_log.ids().len(), saves, "unexpected saves at {seed}");
