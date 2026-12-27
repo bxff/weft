@@ -1,7 +1,7 @@
 import { canvasOps, expandCanvas } from './canvas-ops'
 import { Schema as S } from 'effect'
 import { itemRefKey } from '../../../packages/sync-engine/src/types'
-import type { applyOps, ApplyResult } from '../../../packages/sync-engine/src/apply-ops'
+import { guardFoldedMoves, type applyOps, type ApplyResult } from '../../../packages/sync-engine/src/apply-ops'
 import { checkText } from '../../../packages/sync-engine/src/page-text'
 import { RefResolver } from '../../../packages/sync-engine/src/refs'
 import type { Notebook } from '../../../device/revisions/client'
@@ -11,7 +11,9 @@ import type { scene } from './scene'
 
 const id = S.String.check(S.isBetweenLength(1, 80))
 const ids = S.Array(id).check(S.isBetweenLength(1, 256))
-const delta = S.Finite.check(S.isBetween({ minimum: -100000, maximum: 100000 }))
+const limit = 100000
+const delta = S.Finite.check(S.isBetween({ minimum: -limit, maximum: limit }))
+const inRange = (x: number, y: number) => Math.abs(x) <= limit && Math.abs(y) <= limit
 export const name = S.String.check(S.isBetweenLength(1, 128), S.isTrimmed())
 const operation = S.Union([
     draw, raw, createShape, updateShape, deleteShape,
@@ -30,6 +32,18 @@ export function edits(view: Scene, operations: typeof ops.Type, seed?: string): 
     if (view.ambiguous) throw new InputError('Cannot edit ink on a page with duplicate author or item IDs.')
     const result: Edits = []
     const strokes = new Map(view.strokes.map(s => [s.id, s]))
+    const run = privateMoves(operations)
+    if (run) {
+        const stroke = strokes.get(run.id)
+        if (!stroke?.editable || !stroke.ref || itemRefKey(stroke.ref) !== run.id ||
+            !view.repeatable.has(run.id) || view.overlay.shapes.length)
+            throw new InputError('Save moves separately for this stroke.')
+        const edit = foldMoves(stroke, run.steps)
+        operations = edit ? [edit] : []
+        // A final erase consumes no clock. Even a cancellation must pass
+        // the writer's reservation check for every original move.
+        guardFoldedMoves(result, run.steps.length - (edit?.type === 'erase' ? 1 : 0))
+    }
     const touched = new Set<string>()
     const toggled = new Set<string>()
     const modified = new Set<string>()
@@ -90,7 +104,7 @@ export function edits(view: Scene, operations: typeof ops.Type, seed?: string): 
                     ref, translation: { x: op.dx, y: op.dy },
                     points: points.map(p => {
                         const x = p.x + op.dx, y = p.y + op.dy
-                        if (!(Math.abs(x) <= 100000 && Math.abs(y) <= 100000)) throw new InputError('Move outside coordinate range.')
+                        if (!inRange(x, y)) throw new InputError('Move outside coordinate range.')
                         return { ...p, x, y }
                     }),
                 })) })
@@ -122,4 +136,62 @@ export function changes(doc: Parameters<typeof applyOps>[0], batch: Edits, bindi
     const shapes = batch.flatMap(op => op.type === 'upsert-shape' ? [op.shape.shapeId] : [])
     const removedShapes = batch.flatMap(op => op.type === 'remove-shape' ? [op.shapeId] : [])
     return { created, moved, shapes, removedShapes }
+}
+
+type MarkEdit = Extract<typeof operation.Type, { type: 'move' | 'erase' }>
+
+// Only relax the once-per-stroke rule when the entire original batch
+// is one private sequence. Inspect it before expanding canvas commands,
+// which may combine or remove commands that would break the sequence.
+function privateMoves(operations: typeof ops.Type) {
+    const first = operations[0]
+    if (operations.length < 2 || !first || !('ids' in first) || first.type !== 'move') return
+    const id = first.ids[0]
+    if (!id || !operations.every((op, index): op is MarkEdit =>
+        'ids' in op && op.ids.length === 1 && op.ids[0] === id &&
+        (op.type === 'move' || index === operations.length - 1))) return
+    if (operations.length > 32) throw new InputError('Limit the batch to 32 operations.')
+    return { id, steps: operations }
+}
+
+// A lost low bit can change whether we keep the original ID. Both
+// operands must survive subtraction before using the summed intent.
+function exactSum(a: number, b: number) {
+    const sum = a + b
+    if (sum - a !== b || sum - b !== a)
+        throw new InputError('Cannot add these moves exactly. Save them separately.')
+    return sum
+}
+
+function foldMoves(stroke: Scene['strokes'][number], run: readonly MarkEdit[]): MarkEdit | undefined {
+    if (!stroke.line.points.length) throw new InputError('Edit each stroke only once per batch.')
+    const last = run.at(-1)!
+    const moves = run.filter(step => step.type === 'move')
+    let dx = 0, dy = 0
+    for (const step of moves) {
+        if (!step.dx && !step.dy) throw new InputError('Supply a nonzero move.')
+        if (!inRange(step.dx, step.dy)) throw new InputError('Move outside coordinate range.')
+        dx = exactSum(dx, step.dx)
+        dy = exactSum(dy, step.dy)
+    }
+    // The native writer rounds each translated sample once. Only use its
+    // existing translation path if it reproduces the stepwise Float32 result.
+    const cancels = dx === 0 && dy === 0
+    for (const p of stroke.line.points) {
+        let x = p.x, y = p.y
+        for (const step of moves) {
+            x += step.dx
+            y += step.dy
+            if (!inRange(x, y) || !inRange(p.x + step.dx, p.y + step.dy))
+                throw new InputError('Move outside coordinate range.')
+            x = Math.fround(x)
+            y = Math.fround(y)
+        }
+        if (last.type !== 'erase' && (!Object.is(x, cancels ? p.x : Math.fround(p.x + dx)) ||
+            !Object.is(y, cancels ? p.y : Math.fround(p.y + dy))))
+            throw new InputError('These moves round differently. Save them separately.')
+    }
+    if (last.type === 'erase') return last
+    if (!inRange(dx, dy)) throw new InputError('Move outside coordinate range.')
+    return cancels ? undefined : { ...last, dx, dy }
 }

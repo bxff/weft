@@ -125,7 +125,9 @@ Each `ops` array accepts 1–32 operations, both before and after expansion. A f
 - **`move`** takes `ids`, `dx` and `dy`. At least one delta must be nonzero.
 - **`erase`** takes `ids` and removes whole editable native strokes.
 
-Use a visible, editable layer for new marks. Move or erase up to 256 marks, once each. Use IDs from the latest read. Keep coordinates and deltas in ±100,000 native units. A batch can add 128 native strokes, with up to 4,096 samples per stroke and 16,384 in total, including samples generated from curves.
+Use a visible, editable layer for new marks. Count up to 256 stroke IDs across `move` and `erase`, including repeats. Use IDs from the latest read. Keep coordinates and deltas in ±100,000 native units. A batch can add 128 native strokes, with up to 4,096 samples per stroke and 16,384 in total, including samples generated from curves.
+
+Use each ID once per batch. You may repeat one saved ID only when the entire batch moves one plain, unlinked native stroke on a page without browser shapes. Use that ID alone in each command. Each step must be valid. Weft saves one replacement only when it can add the offsets exactly and preserve both the native samples and the paint order. Exact cancellation keeps the original ID. An optional final `erase` deletes the original. If Weft cannot combine the moves, save separately using the latest replacement ID and revision.
 
 ## Pen controls
 

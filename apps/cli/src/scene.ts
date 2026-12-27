@@ -1,7 +1,11 @@
 import { Schema } from 'effect'
 import { encode } from 'fast-png'
 import type { Notebook } from '../../../device/revisions/client'
-import { crdtIdKey, PenColor, type SceneItem } from '../../../packages/rm-format/src/index'
+import { RESERVED_CLOCK_FLOOR } from '../../../packages/rm-format/src/crdt-id'
+import {
+    crdtIdEquals, crdtIdKey, imageMoveOrigin, isEndMarker, PenColor, ROOT_ID,
+    type CrdtId, type SceneItem, type SceneLineItemBlock,
+} from '../../../packages/rm-format/src/index'
 import { rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk } from '../../../packages/rm-ink/src/paper-pro'
 import { notebookPaper, notebookWidth } from '../../../packages/rm-ink/src/sheet'
 import { RM_SCALE } from '../../../packages/rm-ink/src/pen'
@@ -53,6 +57,27 @@ function geometry({ doc, source }: Page, inkBounds: Bounds | null, images: Bound
         source: background && { type: background.docType, fileIndex: background.fileIndex, zoom: background.zoom } }
 }
 
+// Native sequence ordering treats every zero-clock origin as unbound,
+// even if its author slot is nonzero. Only real, resolved IDs can prove
+// a link. System-authored marks still have ordinary positive clocks.
+function knownId(refs: RefResolver, id: CrdtId) {
+    return Number.isSafeInteger(id.part2) && id.part2 > 0 && id.part2 < RESERVED_CLOCK_FLOOR &&
+        Number.isInteger(id.part1) && id.part1 >= 0 && id.part1 <= 0xffff && !!refs.toRef(id)
+}
+
+// The native writer keeps a placement in its own gap on a directly
+// linked chain. Permit simple appends and replacements directly before
+// their tombstones. Concurrent gaps and compact erasures need separate saves.
+function follows(refs: RefResolver, previous: SceneLineItemBlock | null | undefined, block: SceneLineItemBlock) {
+    if (previous === null || block.deletedLength > 1 || !knownId(refs, block.itemId)) return false
+    const line = block.line
+    if (line && (block.emptyMoveId || !knownId(refs, line.timestamp) || line.moveId && !knownId(refs, line.moveId)))
+        return false
+    if (!previous) return isEndMarker(block.leftId)
+    if (isEndMarker(previous.rightId)) return crdtIdEquals(previous.itemId, block.leftId)
+    return crdtIdEquals(previous.rightId, block.itemId) && crdtIdEquals(previous.leftId, block.leftId)
+}
+
 // Author slots can change on every replay. Expose portable references, even on
 // detached browser objects. A projected line is rendered only as native ink.
 export function scene(page: Page) {
@@ -61,11 +86,34 @@ export function scene(page: Page) {
     let ambiguous = refs.ambiguousAuthors
     // Tombstoning is global, even across layers and non-line placements.
     const placements = new Set<string>()
+    const lines = new Map<string, SceneLineItemBlock>()
+    const otherItems = new Set<string>()
+    const moveOrigins = new Set<string>()
+    const nested = new Set<string>()
+    const tails = new Map<string, SceneLineItemBlock | null>()
     for (const block of doc.blocks) {
-        if (block.type !== 'sceneLineItem' && block.type !== 'sceneImageItem' && block.type !== 'sceneGlyphItem') continue
+        if (!('itemId' in block)) continue
         const id = crdtIdKey(block.itemId)
+        const parent = crdtIdKey(block.parentId)
+        tails.set(parent, block.type === 'sceneLineItem' && follows(refs, tails.get(parent), block) ? block : null)
+        if (block.type === 'sceneGroupItem' || block.type === 'sceneTombstoneItem') {
+            otherItems.add(id)
+            if (block.type === 'sceneGroupItem' && block.nodeId && !crdtIdEquals(block.parentId, ROOT_ID))
+                nested.add(crdtIdKey(block.nodeId))
+            continue
+        }
         if (placements.has(id)) ambiguous = true
         placements.add(id)
+        if (block.type === 'sceneLineItem') lines.set(id, block)
+        const origin = block.type === 'sceneLineItem' ? block.line?.moveId :
+            block.type === 'sceneImageItem' && block.image && imageMoveOrigin(block.extraValueData)
+        if (origin) moveOrigins.add(crdtIdKey(origin))
+    }
+    // Placement lookup is global. A duplicate on a neighbor can make the
+    // writer append the moved stroke at the front even if its own ID is unique.
+    for (const id of otherItems) {
+        const line = lines.get(id)
+        if (line) tails.set(crdtIdKey(line.parentId), null)
     }
     const owned = new Map<string, string>()
     const protectedIds = new Set<string>()
@@ -90,9 +138,8 @@ export function scene(page: Page) {
             owned.set(key, shape.shapeId)
         }
     }
-    const lines = new Map(doc.blocks.flatMap(b => b.type === 'sceneLineItem'
-        ? [[crdtIdKey(b.itemId), b] as const] : []))
     const layers = [], strokes = []
+    const repeatable = new Set<string>()
     const projections = new Map<string, { strokeIds: string[]; bounds: Bounds | null }>()
     const warnings = new Set<string>()
     let omitted = 0, inkBounds: Bounds | null = null, paintBounds: Bounds | null = null, images: Bounds | null = null
@@ -112,7 +159,7 @@ export function scene(page: Page) {
     }
     if (ambiguous) warnings.add('Duplicate author or item IDs. Ink is read-only on this page.')
     const tree = doc.tree()
-    for (const [, group] of tree.root.children.entries()) {
+    for (const [membership, group] of tree.root.children.entries()) {
         if (group.kind !== 'group') { skip(group); continue }
         const ref = refs.toLayerRef(group.nodeId)
         if (!ref) warnings.add('A layer has a missing or ambiguous author and is read-only. Reopen the page after syncing.')
@@ -122,12 +169,18 @@ export function scene(page: Page) {
             editable: !!ref && !ambiguous && !group.anchorId, ref,
         }
         layers.push(layer)
+        const groupKey = crdtIdKey(group.nodeId)
+        const tail = tails.get(groupKey)
+        const parent = ref && group.visible && !nested.has(groupKey) &&
+            knownId(refs, membership) && knownId(refs, group.nodeId) &&
+            tail && isEndMarker(tail.rightId) && refs.toLayerId(ref)
         if (group.anchorId) { if (layer.visible) skip(group); continue }
         for (const [itemId, line] of group.children.entries()) {
             if (line.kind !== 'line') { if (layer.visible) skip(line); continue }
             const ref = refs.toRef(itemId)
             const id = ref ? itemRefKey(ref) : crdtIdKey(itemId)
-            const block = lines.get(crdtIdKey(itemId))
+            const key = crdtIdKey(itemId)
+            const block = lines.get(key)
             const argb = block?.extraValueData.length ? readViewerInkArgb(block.extraValueData) : undefined
             const shapeId = ref ? owned.get(itemRefKey(ref)) : undefined
             // Moving appends a v2 line. Floating samples and opaque extensions
@@ -140,6 +193,13 @@ export function scene(page: Page) {
             const writable = layer.editable && layer.visible && !!ref && !linked.has(id) && supported &&
                 block?.version.current === 2 && !block.extraData.length && (!block.extraValueData.length || custom)
             const editable = writable && shapeId === undefined
+            // Only an untagged, independent placement can accept a private
+            // series of moves. Check the portable IDs in both directions.
+            const local = editable && parent && refs.toId(ref)
+            if (editable && local && parent && crdtIdEquals(local, block.itemId) &&
+                crdtIdEquals(parent, block.parentId) && block.line === line && !block.headerExtension?.length &&
+                !block.extraValueData.length && !line.moveId && !moveOrigins.has(key))
+                repeatable.add(id)
             if (!writable && shapeId !== undefined) protectedIds.add(shapeId)
             let bounds: Bounds | null = null
             for (const { x, y, width } of line.points) {
@@ -201,7 +261,7 @@ export function scene(page: Page) {
     if (source && source.fileIndex !== null) omit(source.docType === 'pdf' ? 'PDF background omitted.' : 'EPUB background omitted.')
     if (template && template !== 'Blank') omit('Paper template omitted.')
     if (doc.blocks.some(b => b.type === 'raw')) omit('Unrecognized native blocks omitted.')
-    return { layers, strokes, shapes, overlay, ambiguous, geometry: geometry(page, inkBounds, images, paintBounds),
+    return { layers, strokes, shapes, overlay, ambiguous, repeatable, geometry: geometry(page, inkBounds, images, paintBounds),
         omitted, warnings: [...warnings], complete: omitted === 0 }
 }
 

@@ -159,8 +159,10 @@ Writes target the original notebook on the V3 relay. The relay checks the exact 
 - **Pen inputs** include `brush`, `color`, `thicknessScale` and pressure from 0 to 1. Set pressure once on `draw` for all its strokes, or specify it per stroke. You can vary pressure, speed and either tilt axis on individual vertices and cubic endpoints. For example, replace `[50, 30]` with `{"x":50,"y":30,"pressure":0.7,"speed":2}`.
 - **Profiles** vary an input by distance along the path. Use `pressureProfile`, `speedProfile`, `tiltXProfile` or `tiltYProfile` with increasing distance fractions from 0 to 1. A stroke profile supersedes the group value. For each input, choose a profile or individual values on that stroke. With individual values, either supply both endpoints or provide a shared value to fill missing endpoints.
 - **Edits** use `move` with `ids`, `dx`, `dy`, or `erase` with `ids` for whole editable native marks. Use `visibility` with `layer` and `visible` separately from editing that layer.
-- **Limits** per batch are 32 operations, one new layer, 128 new native strokes, 4,096 samples per stroke and 16,384 total, before and after expansion. Move or erase up to 256 marks once each.
+- **Limits** per batch are 32 operations, one new layer, 128 new native strokes, 4,096 samples per stroke and 16,384 total, before and after expansion. Count each ID in a `move` or `erase` toward the limit of 256 per batch.
 - **Recovery** uses `page_history` and `restore_page` with the current revision and an earlier ID as `source`. This restores the entire page, including other edits since that save. `replace_text` takes the entire revised native text.
+
+Use each stroke ID once per batch. The only exception is a batch devoted entirely to moving one plain, unlinked stroke on a page without browser shapes. Repeat its saved ID alone in `ids` for each move. An optional final `erase` of the same ID deletes the original. Weft checks each position and requires a layer with a clear stroke order. If adding the offsets is exact and one move reproduces every native sample, Weft saves one replacement. Exact cancellation keeps the original ID. When rounding or paint order prevents combining moves, save separately using the replacement ID and revision from each response.
 
 ## Let the pen calculate width
 
