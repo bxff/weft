@@ -153,7 +153,7 @@ test("tablet-only reports and covers bind the owner, directory, generation and i
   const before=await store.usageTotal(owner);
   const rootTag=tag(directory,[dir]), tip=tag(libraryId,[book]);
   const get=(path:string,credentials:Record<string,string>)=>fetch(f.base+path,{headers:credentials});
-  const put=(path:string,body:Uint8Array,credentials:Record<string,string>)=>fetch(f.base+path,{
+  const put=(path:string,body:Uint8Array<ArrayBuffer>,credentials:Record<string,string>)=>fetch(f.base+path,{
     method:"PUT",headers:{"x-weft-generation":"0",...credentials},body});
   const report=Buffer.alloc(50,1);
   expect((await put(root+"/status",report,api)).status).toBe(403);
@@ -189,6 +189,52 @@ test("tablet-only reports and covers bind the owner, directory, generation and i
   await f.db.sql`UPDATE encrypted_covers SET bytes='bad'::bytea WHERE user_id=${owner}`;
   expect((await get(path,auth)).status).toBe(404);
   expect(await (await lists("missing-covers",auth)).json()).toEqual([libraryId]);
+});
+
+test("a cold cover certifies only this account's live private tag and generation", async () => {
+  await using f=await relayFixture();
+  const store=f.cloud.store, sql=f.db.sql, route=f.base+feed+"/cover";
+  const dir=await seed(store,owner,directory), book=await seed(store,owner);
+  await seed(store,peer,libraryId,book);
+  const tip=tag(libraryId,[book]), bytes=Buffer.alloc(800,2);
+  const accept="application/vnd.weft.cover-v3", current={accept,"x-weft-generation":"0"};
+  const get=(auth:Record<string,string>,extra:Record<string,string>=current)=>fetch(route,{headers:{...auth,...extra}});
+  const api=await store.mintApiKey(owner,"preview"), reader={"x-api-key":api.key};
+  expect((await fetch(route,{method:"PUT",headers:{
+    "x-device-token":await store.mintDeviceToken(owner,"tablet"),"x-base-revision":tip,
+    "x-weft-directory":directory+"/"+tag(directory,[dir]),"x-weft-generation":"0",
+  },body:bytes})).status).toBe(204);
+  const before=await store.usageTotal(owner);
+  for (const auth of [reader,{authorization:headers().authorization}]) {
+    const res=await get(auth);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe(accept);
+    expect(res.headers.get("cache-control")).toContain("no-store");
+    expect(res.headers.get("x-base-revision")).toBe(tip);
+    expect(res.headers.get("etag")).toBe('"'+digest(bytes)+'"');
+    expect(await res.bytes()).toEqual(new Uint8Array(bytes));
+  }
+  for (const extra of [{},{accept},{"x-weft-generation":"0"}])
+    expect((await get(reader,extra)).headers.get("content-type")).toBe("application/octet-stream");
+  expect((await get(reader,{accept,"x-weft-generation":"1"})).status).toBe(409);
+  expect((await get(headers(peer))).status).toBe(404);
+  expect(await store.usageTotal(owner)).toBe(before);
+  expect(await sql`SELECT 1 FROM sync_window`).toHaveLength(0);
+  await sql`INSERT INTO sync_window(user_id,library,root,anchor,opened,used,state)
+    VALUES (${owner},${libraryId},${directory},${book.commitment},0,0,'tablet')`;
+  expect((await get(reader)).status).toBe(423);
+  await sql`UPDATE sync_window SET state='online' WHERE user_id=${owner}`;
+  // Even if an old row survives a stream replacement it carries no proof.
+  await sql`UPDATE pack_streams SET shared=true,share_generation=1 WHERE user_id=${owner} AND stream=${libraryId}`;
+  expect((await get(reader)).status).toBe(404);
+  await sql`UPDATE pack_streams SET shared=false,share_generation=NULL WHERE user_id=${owner} AND stream=${libraryId}`;
+  await seed(store,owner);
+  const stale=await get(reader);
+  expect(stale.status).toBe(404);
+  expect(stale.headers.has("x-base-revision")).toBe(false);
+  expect((await get(reader,{})).headers.get("x-base-revision")).toBe(tip);
+  await store.revoke(owner,"apikey",api.id);
+  expect((await get(reader)).status).toBe(401);
 });
 
 test("browser previews stay with the owning account and current signed paper", async () => {
@@ -363,7 +409,7 @@ test("a same-revision preview upgrade follows the stored ciphertext through a re
   const dir=await seed(f.cloud.store,owner,directory);
   const book=await seed(f.cloud.store,owner,libraryId,sizedSave(libraryId,1,(4<<20)+1));
   const tip=tag(libraryId,[book]), old="application/vnd.weft.covers+json", next=old+"; version=4";
-  const put=(accept:string,body:Buffer)=>fetch(f.base+feed+"/browser-cover",{method:"PUT",body,headers:{
+  const put=(accept:string,body:Buffer<ArrayBuffer>)=>fetch(f.base+feed+"/browser-cover",{method:"PUT",body,headers:{
     ...headers(),accept,"x-weft-directory":directory+"/"+tag(directory,[dir]),"x-weft-generation":"0",
     "x-base-revision":tip}});
   const hints=async (accept:string)=>(await fetch(f.base+"/api/encrypted/v3/changes",{
