@@ -77,11 +77,25 @@ We imported the notebook on Paper Pro firmware 3.29.1.0, checked the returned fi
 
 This portrait view has a 1632 × 2154 buffer and page origin (810, 0). Scale is 1620 divided by the recorded page width in the manifest. The 1620, 1872 and 2160 unit views open at 1×, 45/52× and 0.75× respectively. We render at that scale before comparing, without resizing either image. The crop runs from (125, 135) to (1530, 1990) to exclude tablet controls. The edge test starts at y = 0 to include the ink along the top. Empty crops fail. The browser worker and TypeScript renderer both have to match every RGB sample. This is a test of settled ink, excluding gestures and other screen content.
 
-To import your own copy, run these commands from this directory. Import the archive on the tablet and check the displayed page against the printed list. Leave each page at its opening zoom and let the screen settle. Use lossless display captures saved by page number, e.g. `001.png`, in two separate directories. The verifier uses Pillow.
+### Build a tablet notebook
+
+The current import contains **101 of the 105 upstream pages**, including all 57 measured ink pages in their original order. Four pages in `files/` refer to five PNGs that the upstream set lacks. The builder lists each excluded page and its missing filenames on stderr. The three bundled test images have different names. Importing a notebook with missing pictures can leave tablet sync pending.
+
+Use Python 3.10 or later and Bun. From the repository root, build the Rust revision bindings once with `sh device/revisions/build.sh`. Then run these commands from this directory.
 
 ```sh
-python tablet.py /tmp/lines.rmdoc > /tmp/lines.tsv
-python tablet.py --verify /tmp/lines.tsv /tmp/first /tmp/second
+python3 test_tablet.py
+run=$(mktemp -d)
+python3 tablet.py "$run/lines.rmdoc" > "$run/lines.tsv"
+echo "$run"
+```
+
+The builder checks the original scene bytes and image references before creating the archive. If you have the original images, put each under its exact registered filename next to the source `.rm`, in a directory named after its stem, or in the input set’s `images/` directory. Use one location per image. Ambiguous or invalid attachments stop the build. With `--generated`, pages follow numeric filename order. Duplicate numbers or missing attachments stop the build to keep the seed numbers aligned.
+
+Import the archive on the tablet and check the displayed page against the printed list. Leave each page at its opening zoom and let the screen settle. Use lossless display captures saved by page number, e.g. `001.png`, in two separate directories. Keep the TSV from the same import. The verifier accepts older 105-page mappings and needs only Python and Pillow.
+
+```sh
+python3 tablet.py --verify "$run/lines.tsv" /tmp/first /tmp/second
 ```
 
 The documentation gallery compares selected drawings using [explicit viewports](examples.json). It includes a separate 1× view of Fouz’s helmet after resetting zoom. The gallery does not add to the page totals. The optional rebuild above also checks both renderers against the gallery. To render the entire ink subset in a common 1× viewport for inspection, use the following command. The comparison uses blank portrait pages throughout, including files intended for other orientations. The resulting images have a different camera from the fitted tablet tests.
