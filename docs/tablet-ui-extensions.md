@@ -41,6 +41,28 @@ To reproduce, install the ordinary lab requirements described [below](#reproduce
 "$out/env/bin/python" -B "$lab/qt_selection.py" "$out/qt"
 ```
 
+### Testing the same executable on public Paper Pro runtimes
+
+I inspected three [public ferrari SDKs](https://developer.remarkable.com/links#remarkable-software-development-kits) and tested native Qt code inside a disposable ARM64 Debian guest. These are SDK versions for the product. They do not identify the software release on the observed tablet.
+
+| Software release | SDK | Target Qt | Public text files searched | D-Bus interface files |
+| --- | --- | --- | ---: | --- |
+| 3.27.0.97 | 5.7.119 | 6.8.2 | 25,084 | 0 |
+| 3.28.0.172 | 5.8.203 | 6.10.3 | 25,946 | 52 for NetworkManager |
+| 3.29.1.0 | 6.0.112 | 6.10.3 | 26,559 | 52 for NetworkManager |
+
+I checked the target sysroot’s include tree, published D-Bus XML, QML type metadata and pkg-config files for Xochitl, reMarkable namespaces, Page overview and registration of page or selection actions. No matching declaration surfaced. The only target paths named for Xochitl were two license metadata records in the last kit. This is a limited name search with many repeated files. It cannot exclude differently named or private interfaces. Both newer SDKs include a [Wayland client plugin](https://doc.qt.io/qt-6/wayland-and-qt.html). That tells us neither whether a compatible compositor runs on the tablet nor whether it can mediate an editor selection.
+
+For the native test I built a small C++ driver once against the oldest kit’s public Qt APIs. I loaded the same [QML](../tools/tablet-ui-lab/Selection.qml) with `QQuickView` and used Qt Test to select thumbnails, press the action and draw. Each stage used its SDK’s ARM64 loader, Qt libraries, QML imports and offscreen plugin. Each process checked its own loaded Qt paths. The executable digest, owner code, QML and developer table stayed fixed across **3.27 → 3.28 → 3.29 → 3.27**.
+
+In a run of 36 fresh processes, each of the four stages started with the optional feature absent. A separate guest controller launched constrained senders only after the editor had opened, saved and selected pages. Twice per stage the approved table produced 1 beside 4 and 3 beside 6. The other seven cases per stage left the button absent. They covered a missing sender, unsolicited valid bytes without permission, oversize data, an unapproved order, valid output followed by exit 71, a delayed reply and a cgroup memory kill. Locking mid-stroke emitted neither a stroke nor a selection. The app saved a mark before and after each attempt, plus one during each delay. The append-only test file retained all 76 records across restarts. The final success in each stage used a fresh application launch and grant. A separate Python test exercises reactivation in the same window.
+
+**A real dependency failed when returning to the older runtime.** I compiled the same small data sender against both 3.29 and 3.27. Each delivered the 24-byte table on its own runtime. On the older Qt runtime the newer sender exited 1 before delivery because the loader could not find `Qt_6.10`. The already-open test editor saved both before and after that failure and showed no action. Fresh launches with the older sender on either side of the failed trial both worked. The three runs retained six records. This is the useful containment boundary. [Qt’s binary compatibility goals](https://doc.qt.io/qt-6/qt-releases.html#binary-compatibility) are directional and have toolchain and configuration conditions. They give no compatibility guarantee for Xochitl’s private UI.
+
+The guest had no network adapter. Its stress senders ran under systemd with dynamic users, private devices and networking, no new privileges, restricted mounts, explicit inaccessible paths and resource limits. They checked that read and write opens of the test executable, QML and marks file were all denied before sending. The external driver used fixed faults and dropped output after a nonzero exit. The app took at most 25 bytes from a nonblocking pipe and closed the opportunity after 1.75 seconds. In the delay case, editing also disabled activation, and the driver discarded the reply after the app exited. That case demonstrates ongoing edits and a timeout. It cannot isolate rejection of late bytes by the native app. The Python contract tests independently check late delivery against their two-second deadline. The native run checked only the approved four-page arrangement. The portable Python contract tests cover the other sizes. The C++ probe and guest launcher are separate local experiments. The checked-in Qt driver above exercises the same QML on desktop.
+
+This is a test of portability and failure handling in an application we control. The test harness supplies the command, synthetic eligibility and fault schedule. Its test file stores stroke coordinates. A real application must provide the selection, lifecycle and permission checks. No firmware was updated or rolled back. This did not exercise Xochitl, native note files, the tablet kernel, display, unlock or hardware input.
+
 ## A command reached through the stock UI
 
 A developer can build a **workflow** around an action Xochitl already knows. For example, Vellum's [Create document from pages](https://github.com/vellum-dev/vellum/blob/e84555b26a4721d2e3b3d9e3ffc44c31cdbc463a/packages/create-document-from-pages/VELBUILD) adds an item to Page overview → More. That recipe requires the resource rebuilder, Librarian, Qt Command Executor, rm-pdfium and software in `[3.27, 3.30)`. Try to preserve its useful result without placing anything inside the editor.
