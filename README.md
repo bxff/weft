@@ -7,6 +7,7 @@
 Your browser and tablet encrypt your notes before they reach the relay. The standard tablet install pauses reMarkable Cloud. On Paper Pro, experimental [paired sync](https://weft.page/docs/paired-sync) keeps it on and sends a readable copy to reMarkable.
 
 - [Open Weft](https://weft.page/library) or [start with a PDF or notebook](https://weft.page/docs).
+- [Try Weft on a Mac](./apps/web/src/lib/docs/content/mac.md) with notes from the reMarkable desktop app. No tablet installation required.
 - [Back up your tablet over USB](./apps/cli/BACKUP.md) before [setup](https://weft.page/install). Enabling Developer Mode erases the Paper Pro.
 
 ## Developers

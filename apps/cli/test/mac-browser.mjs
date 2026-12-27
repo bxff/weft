@@ -1,0 +1,371 @@
+// Run after the CLI build. All launches use the packaged server, browser
+// assets and revision bindings. Only the temporary library survives a restart.
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { chromium, expect as playwrightExpect } from '@playwright/test'
+import { colorPagesPdf } from '../../../e2e/pdf-fixture.ts'
+import { index } from './mac-index.ts'
+import { startMac } from '../dist/mac.js'
+import init, { desktop_edit, reconcile_overlay } from '../../../device/target/revisions/weft_revisions.js'
+
+const expect = playwrightExpect.configure({ timeout: 15_000 })
+const folder = randomUUID(), doc = randomUUID(), note = randomUUID(), print = randomUUID()
+const blue = randomUUID(), broken = randomUUID(), bad = randomUUID()
+const files = [doc + '.metadata', doc + '.content', doc + '.pdf']
+const home = await realpath(await mkdtemp(join(tmpdir(), 'weft-mac-browser-')))
+const library = join(home, 'Library/Containers/com.remarkable.desktop/Data/Library/Application Support/remarkable/demo')
+
+async function seed() {
+    const json = (file, value) => writeFile(join(library, file), JSON.stringify(value))
+    const item = (id, visibleName, parent = '', type = 'DocumentType') =>
+        json(id + '.metadata', { type, visibleName, parent })
+    await mkdir(join(library, broken), { recursive: true })
+    await item(folder, 'Fieldwork', '', 'CollectionType')
+    await item(doc, 'Sketchbook', folder)
+    await item(randomUUID(), 'Sketchbook in trash', 'trash')
+    // Native order puts the sparse note first. The second sheet refers to
+    // the third printed page, whose center alone is green.
+    await json(doc + '.content', { fileType: 'pdf', formatVersion: 2, originalPageCount: 3, cPages: { pages: [
+        { id: print, idx: { value: 'bb' }, redir: { value: 2 } },
+        { id: blue, idx: { value: 'cc' }, redir: { value: 1 } },
+        { id: randomUUID(), idx: { value: 'ab' }, deleted: { value: 1 } },
+        { id: note, idx: { value: 'aa' } },
+    ] } })
+    await writeFile(join(library, doc + '.pdf'), colorPagesPdf(['1 0 0', '0 0 1', '0 1 0']))
+    await item(broken, 'Damaged page')
+    await json(broken + '.content', { fileType: 'notebook', formatVersion: 2,
+        cPages: { pages: [{ id: bad, idx: { value: 'aa' } }] } })
+    await writeFile(join(library, broken, bad + '.rm'), 'incomplete drawing')
+    await index(library, files)
+}
+
+async function snapshot(dir) {
+    const files = new Map()
+    for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
+        if (entry.isFile()) {
+            const name = join(entry.parentPath, entry.name)
+            files.set(name, await readFile(name))
+        }
+    }
+    return files
+}
+
+async function visit(browser, readOnly, run, expected = []) {
+    const { server, url } = await startMac(home, readOnly)
+    const origin = new URL(url).origin
+    const failures = []
+    let saves = 0
+    let context
+    try {
+        context = await browser.newContext({ viewport: { width: 1200, height: 850 }, serviceWorkers: 'block' })
+        await context.route('**/*', route => {
+            const target = new URL(route.request().url())
+            if (target.origin !== origin) {
+                failures.push('External request to ' + target.origin)
+                return route.abort()
+            }
+            if (target.pathname === '/api/send' || target.pathname === '/api/archive') {
+                failures.push('Unexpected desktop action')
+                return route.abort()
+            }
+            if (target.pathname === '/api/save') saves++
+            return route.continue()
+        })
+        context.on('response', response => {
+            if (response.status() >= 400) failures.push([response.status(), new URL(response.url()).pathname])
+        })
+        context.on('requestfailed', request => {
+            failures.push(['failed', new URL(request.url()).pathname])
+        })
+        context.setDefaultTimeout(15_000)
+        context.on('page', page => {
+            page.on('pageerror', error => failures.push(error.message))
+            page.on('console', message => {
+                if (message.type() === 'error' && /Content Security Policy/i.test(message.text()))
+                    failures.push('Blocked by Content Security Policy')
+            })
+        })
+        const page = await context.newPage()
+        await page.goto(url)
+        await expect(page.getByRole('button', { name: /Fieldwork/ })).toBeVisible()
+        assert(!new URL(page.url()).hash, 'The launch fragment should be cleared')
+        await run(page, url)
+        assert.deepEqual(failures, expected)
+        assert.equal(saves > 0, !readOnly)
+    } finally {
+        try { await context?.close() }
+        finally { await new Promise(resolve => server.close(resolve)) }
+    }
+}
+
+const button = (page, name) => page.getByRole('button', { name })
+const picker = page => page.getByRole('combobox', { name: 'Page' })
+const canvas = page => page.locator('.mac-canvas:not([inert]) .tl-canvas')
+const column = page => page.locator('[data-shape-type="device-text"]')
+const label = page => page.locator('[data-shape-type="text"]')
+
+async function stroke(page, y = 310) {
+    await page.mouse.move(520, y)
+    await page.mouse.down()
+    await page.mouse.move(630, y + 55, { steps: 10 })
+    await page.mouse.up()
+}
+
+async function openBook(page) {
+    await button(page, /Fieldwork/).click()
+    await expect(page.getByRole('heading', { name: 'Fieldwork' })).toBeVisible()
+    await button(page, /Sketchbook/).click()
+}
+
+async function printed(page, id, color) {
+    await expect(picker(page)).toHaveValue(id)
+    await expect(canvas(page)).toBeVisible()
+    const underlay = page.getByTestId('pdf-underlay')
+    await expect(underlay).toBeVisible()
+    const rgb = await underlay.evaluate(async image => {
+        await image.decode()
+        const ctx = new OffscreenCanvas(1, 1).getContext('2d')
+        ctx.drawImage(image, image.naturalWidth / 2, image.naturalHeight / 2, 1, 1, 0, 0, 1, 1)
+        return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3)
+    })
+    assert(rgb.every((value, i) => Math.abs(value - color[i] * 255) < 15), 'Wrong printed sheet')
+}
+
+async function edit(page) {
+    await openBook(page)
+    await expect(canvas(page)).toBeVisible()
+    await expect(picker(page)).toHaveValue(note)
+    await expect(picker(page).locator('option')).toHaveText(['1 of 3', '2 of 3', '3 of 3'])
+    await expect(page.getByTestId('pdf-underlay')).toHaveCount(0)
+    await page.getByTestId('tools.draw').click()
+    await stroke(page)
+    await page.getByTestId('tools.text').click()
+    await canvas(page).click({ position: { x: 450, y: 410 } })
+    await expect(page.locator('.ProseMirror:focus')).toBeVisible()
+    await page.keyboard.type('Sample label')
+    await page.keyboard.press('Escape')
+    await page.getByTestId('tools.device-text').click()
+    await expect(column(page).locator('.ProseMirror')).toBeFocused()
+    await page.keyboard.type('Sample column')
+
+    // Navigate directly out of the active text edit to exercise the save barrier.
+    await button(page, 'Next page').click()
+    await printed(page, print, [0, 1, 0])
+    await picker(page).selectOption(note)
+    await expect(label(page)).toHaveText('Sample label')
+    await expect(column(page)).toHaveText('Sample column')
+    await expect(button(page, 'Send page')).toBeEnabled()
+    await button(page, 'Refresh page').click({ trial: true })
+    await button(page, 'Send page').click()
+    await expect(page.getByRole('dialog')).toContainText('Check sync')
+    await button(page, 'Cancel').click()
+    await button(page, 'Back to library').click()
+    await button(page, 'Back to parent folder').click()
+    await button(page, /Damaged page/).click()
+    await expect(page.getByRole('alert')).toHaveText(/\S/)
+    await expect(page.locator('.tl-canvas')).toHaveCount(0)
+    await button(page, 'Back to library').click()
+    await expect(button(page, /Fieldwork/)).toBeVisible()
+}
+
+async function reopen(page) {
+    await page.getByLabel('Search library').fill('sketchbook')
+    await expect(button(page, /Sketchbook/)).toHaveCount(1)
+    await button(page, /Sketchbook/).click()
+    await expect(canvas(page)).toBeVisible()
+    await expect(column(page)).toHaveText('Sample column')
+    await expect(label(page)).toHaveText('Sample label')
+    await expect(page.locator('.mac-badge')).toHaveText('Read only')
+    await expect(page.getByTestId('tools.draw')).toHaveCount(0)
+    await expect(button(page, 'Send page')).toHaveCount(0)
+    await canvas(page).click({ position: { x: 500, y: 250 } })
+    await page.keyboard.press('d')
+    await stroke(page)
+    await button(page, 'Back to library').click()
+    await expect(button(page, /Sketchbook/)).toBeVisible()
+}
+
+async function download(page, name) {
+    const [file] = await Promise.all([page.waitForEvent('download'), button(page, name).click()])
+    assert.match(file.suggestedFilename(), /\.rm$/)
+    return (await readFile(await file.path())).toString('base64')
+}
+
+async function recoverSave(page, url) {
+    await openBook(page)
+    await expect(canvas(page)).toBeVisible()
+    await page.getByTestId('tools.draw').click()
+    // Lose the reply after the real server has committed. Check what the
+    // tab recovered and which parent its next edit actually uses.
+    let committed
+    await page.route(new URL('/api/save', url).href, async route => {
+        const response = await route.fetch({ maxRedirects: 0 })
+        committed = await response.json()
+        await route.abort()
+    }, { times: 1 })
+    const [lost] = await Promise.all([
+        page.waitForEvent('requestfailed', req => req.url().endsWith('/api/save')), stroke(page, 440),
+    ])
+    const attempted = lost.postDataJSON()
+    assert(committed.version)
+    await expect(button(page, 'Send page')).toBeEnabled()
+    await expect(page.getByRole('alert')).toHaveCount(0)
+    assert(await download(page, 'Download draft') === attempted.ink, 'Dropped reply left a stale drawing')
+
+    // Both tabs now have the same saved parent. Only the first writer can
+    // replace it. The second must still be able to recover its exact drawing.
+    const peer = await page.context().newPage()
+    await peer.goto(url)
+    await openBook(peer)
+    await expect(canvas(peer)).toBeVisible()
+    await page.bringToFront()
+    await page.getByTestId('tools.draw').click()
+    const [accepted] = await Promise.all([page.waitForResponse('**/api/save'), stroke(page, 500)])
+    assert.equal(accepted.status(), 200)
+    const saved = accepted.request().postDataJSON()
+    assert.equal(saved.version, committed.version)
+    await peer.bringToFront()
+    await peer.getByTestId('tools.draw').click()
+    const [stale] = await Promise.all([peer.waitForResponse('**/api/save'), stroke(peer, 560)])
+    assert.equal(stale.status(), 409)
+    const unsaved = stale.request().postDataJSON()
+    assert.equal(unsaved.version, saved.version)
+    assert(unsaved.ink !== saved.ink && unsaved.ink !== attempted.ink)
+    await expect(button(peer, 'Download unsaved drawing')).toBeVisible()
+    await expect(button(peer, 'Send page').and(peer.locator('button:enabled'))).toHaveCount(0)
+    assert(await download(peer, 'Download unsaved drawing') === unsaved.ink, 'The rejected drawing was lost')
+    await button(peer, 'Reload saved page').click()
+    await button(peer, 'Cancel').click()
+    await button(peer, 'Reload saved page').click()
+    await button(peer, 'Discard my changes').click()
+    await expect(button(peer, 'Download unsaved drawing')).toHaveCount(0)
+    await expect(button(peer, 'Send page')).toBeEnabled()
+    await expect(label(peer)).toHaveText('Sample label')
+    await expect(column(peer)).toHaveText('Sample column')
+    assert(await download(peer, 'Download draft') === saved.ink, 'Reload missed the other tab’s draft')
+    await peer.close()
+}
+
+async function recoverPages(page, url) {
+    // A receipt for an absent .rm means that sheet hasn't downloaded.
+    const path = join(doc, note + '.rm')
+    await mkdir(join(library, doc), { recursive: true })
+    await writeFile(join(library, path), 'missing ink')
+    await index(library, [...files, path])
+    await unlink(join(library, path))
+    await openBook(page)
+    await expect(page.getByRole('alert')).toContainText(/download/i)
+    await expect(picker(page)).toHaveValue(note)
+    await button(page, 'Next page').click()
+    await printed(page, print, [0, 1, 0])
+    await button(page, 'Previous page').click()
+    await expect(page.getByRole('alert')).toContainText(/download/i)
+    await expect(picker(page)).toHaveValue(note)
+    await index(library, files)
+    await button(page, 'Refresh page').click()
+    await expect(canvas(page)).toBeVisible()
+    await expect(picker(page)).toHaveValue(note)
+    await expect(label(page)).toHaveText('Sample label')
+    await button(page, 'Back to library').click()
+
+    // Hold the PDF request until Back has returned to the library. The
+    // application must cancel it before the test resumes the transfer.
+    await button(page, /Sketchbook/).click()
+    await expect(canvas(page)).toBeVisible()
+    const asset = new URL('/api/asset', url).href
+    const gate = Promise.withResolvers()
+    await page.route(asset, async route => { await gate.promise; await route.continue() }, { times: 1 })
+    let pending
+    try {
+        const [request] = await Promise.all([page.waitForRequest(asset), button(page, 'Next page').click()])
+        pending = request
+        await button(page, 'Back to library').click()
+        await expect(button(page, /Sketchbook/)).toBeVisible()
+    } finally { gate.resolve() }
+    await expect.poll(() => pending.failure()?.errorText).toContain('ABORTED')
+
+    let reads = 0
+    page.on('request', req => { if (req.url() === asset && req.postDataJSON().name === 'pdf') reads++ })
+    await button(page, /Sketchbook/).click()
+    await expect(canvas(page)).toBeVisible()
+    await button(page, 'Next page').click()
+    await printed(page, print, [0, 1, 0])
+    await button(page, 'Next page').click()
+    await printed(page, blue, [0, 0, 1])
+    assert.equal(reads, 1, 'Page turns must share the verified PDF')
+    // Keep every page ID, the file size and the mapping. Only the PDF changes.
+    await writeFile(join(library, doc + '.pdf'), colorPagesPdf(['0 0 1', '1 0 0', '0 1 0']))
+    await index(library, files)
+    await button(page, 'Refresh page').click()
+    await printed(page, blue, [1, 0, 0])
+    assert.equal(reads, 2, 'A replaced PDF must not reuse the previous background')
+    const layout = join(library, doc + '.content')
+    const content = JSON.parse(await readFile(layout, 'utf8'))
+    content.cPages.pages = content.cPages.pages.filter(entry => entry.id !== blue)
+    await writeFile(layout, JSON.stringify(content))
+    await index(library, files)
+    for (let attempt = 0; attempt < 2; attempt++) {
+        await button(page, 'Refresh page').click()
+        await expect(page.getByRole('alert')).toContainText('no longer in the document')
+        await expect(picker(page)).toHaveValue('')
+        await expect(canvas(page)).toHaveCount(0)
+    }
+    await picker(page).selectOption(print)
+    await printed(page, print, [0, 1, 0])
+}
+
+async function changedAccount(page) {
+    const other = join(library, '..', 'another')
+    await mkdir(other)
+    await writeFile(join(other, randomUUID() + '.metadata'), JSON.stringify({
+        type: 'DocumentType', visibleName: 'Other account', parent: '',
+    }))
+    await button(page, 'Refresh').click()
+    const menu = page.getByRole('combobox', { name: 'Library on this Mac' })
+    await expect(menu).toBeVisible()
+    await expect(page.getByRole('button', { name: /Fieldwork/ })).toBeVisible()
+    await rename(library, join(home, 'former'))
+    for (let attempt = 0; attempt < 2; attempt++) {
+        await button(page, 'Refresh').click()
+        await expect(menu).toHaveValue('')
+        await expect(menu).toBeEnabled()
+        await expect(page.getByRole('button', { name: /Other account/ })).toHaveCount(0)
+    }
+    await menu.selectOption({ index: 1 })
+    await expect(page.getByRole('button', { name: /Other account/ })).toBeVisible()
+}
+
+let browser
+try {
+    await seed()
+    const original = await snapshot(library)
+    browser = await chromium.launch({ channel: 'chromium', args: ['--enable-unsafe-swiftshader'] })
+    await visit(browser, false, edit)
+    assert.deepEqual(await snapshot(library), original, 'Editing must leave the desktop files untouched')
+    const saved = await snapshot(home)
+    const drafts = [...saved].filter(([path]) => path.endsWith(join(doc, note, 'draft.json')))
+    assert.equal(drafts.length, 1)
+    const { ink, overlay } = JSON.parse(drafts[0][1])
+    assert.match(Buffer.from(ink, 'base64').toString('ascii', 0, 43), /^reMarkable \.lines file, version=6/)
+    // Check exactly what Send page will receive after editing in the
+    // browser, including both a native text column and a projected label.
+    await init({ module_or_path: await readFile(new URL('../dist/weft_revisions_bg.wasm', import.meta.url)) })
+    const bytes = Buffer.from(ink, 'base64'), bindings = Buffer.from(overlay, 'base64')
+    assert(desktop_edit(new Uint8Array(), bytes), 'The desktop handoff rejected the saved drawing')
+    assert.deepEqual(Buffer.from(reconcile_overlay(bytes, bytes, bindings) ?? []), bindings)
+    const { shapes } = JSON.parse(bindings)
+    assert.deepEqual(shapes.map(shape => shape.kind).sort(), ['draw-native', 'text'])
+    await visit(browser, true, reopen)
+    assert.deepEqual(await snapshot(home), saved, 'Read-only navigation must not change drafts or desktop files')
+    await visit(browser, false, recoverSave, [['failed', '/api/save'], [409, '/api/save']])
+    assert.deepEqual(await snapshot(library), original)
+    await visit(browser, true, recoverPages, [[409, '/api/page'], [409, '/api/page'], ['failed', '/api/asset']])
+    await visit(browser, true, changedAccount)
+    console.log('Mac companion browser test passed')
+} finally {
+    try { await browser?.close() }
+    finally { await rm(home, { recursive: true, force: true }) }
+}

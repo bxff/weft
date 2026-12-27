@@ -23,6 +23,10 @@ await writeFile('copy.rm', page.serialize(), { flag: 'wx' })
 
 The copy keeps the page’s native records. Store any linked images and the original PDF separately. The [codec guide](https://github.com/bxff/weft/tree/main/packages/rm-format) covers text edits, photos and older pages.
 
+### Use the Mac desktop library
+
+The [Mac companion](/docs/mac) opens downloaded notebooks and PDFs on localhost. Run `weft mac --read-only` for a viewer or `weft mac` to keep drafts on this Mac.
+
 ### Back up over USB
 
 Use [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) for native USB backups. Run `bunx @bxff/weft@0.1.16` for commands or `bunx @bxff/weft@0.1.16 restore --help` for restore options.

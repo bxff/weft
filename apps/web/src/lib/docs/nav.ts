@@ -11,6 +11,7 @@ export const docNav: { title: string; pages: DocLink[] }[] = [
             { title: 'Getting started', url: '/docs' },
             { title: 'Library and PDFs', url: '/docs/library' },
             { title: 'Editing and sync', url: '/docs/editing' },
+            { title: 'Weft on a Mac', url: '/docs/mac' },
             { title: 'Paired sync', url: '/docs/paired-sync' },
             { title: 'Connect an agent', url: '/docs/mcp' },
         ],

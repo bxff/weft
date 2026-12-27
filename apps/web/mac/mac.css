@@ -1,0 +1,73 @@
+@import '../src/app.css';
+@source "../src/lib/tldraw";
+
+#mac { color: #252a27; font-family: system-ui, sans-serif; }
+.mac-library { width: min(900px, calc(100% - 48px)); margin: auto; padding-block: 34px 60px; }
+.mac-head, .mac-heading, .mac-toolbar, .mac-actions, .mac-search, .mac-pagination {
+    display: flex; align-items: center; gap: 14px;
+}
+.mac-library button, .mac-toolbar > button, .mac-actions button, .mac-pagination > button, .mac-notice button {
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px; cursor: pointer;
+    min-height: 34px; font-size: 14px; font-weight: 500; border-radius: 7px;
+}
+#mac :is(.mac-library, .mac-toolbar, .mac-panel) :disabled { cursor: default; opacity: .5; }
+#mac :is(.mac-library, .mac-toolbar, .mac-panel) :focus-visible { outline: 2px solid #8daeff; outline-offset: 3px; }
+.mac-head img { border-radius: 7px; }
+.mac-device, .mac-library footer, .mac-badge { color: #555e58; font: 13px 'JetBrains Mono', monospace; }
+.mac-device { margin-right: auto; }
+.mac-link { color: #1651dd; }
+.mac-light, .mac-primary { padding: 6px 13px; }
+.mac-light { background: #eef0ed; }
+.mac-primary { background: #1954de; color: #fff; }
+.mac-primary:hover { background: #133fb4; }
+.mac-light:hover, .mac-toolbar > button:not(.mac-primary):hover, .mac-pagination > button:enabled:hover { background: #e6e9e6; }
+.mac-heading { margin: 60px 0 30px; }
+.mac-heading h1 { margin-right: auto; font: 500 clamp(27px, 5vw, 34px)/1.24 'JetBrains Mono', monospace; letter-spacing: -.045em; overflow-wrap: anywhere; }
+.mac-search { border: 1px solid #d8dcd7; color: #6b736d; border-radius: 8px; padding: 0 12px; gap: 8px; }
+.mac-search:focus-within { border-color: #89a9ed; box-shadow: 0 0 0 2px #edf3ff; }
+.mac-search input { width: 170px; height: 38px; color: #252a27; font-size: 15px; }
+#mac .mac-library .mac-search input:focus-visible { outline: none; }
+.mac-profiles { margin-bottom: 20px; }
+.mac-list { list-style: none; border-top: 1px solid #dde1dd; }
+.mac-list li { border-bottom: 1px solid #e5e8e5; }
+.mac-list li > button { width: 100%; text-align: left; padding: 17px 10px; gap: 15px; border-radius: 0; }
+.mac-list li > button:hover { background: #f6f7f5; }
+.mac-list li > button > span { flex: 1; font-size: 16px; font-weight: 500; overflow-wrap: anywhere; }
+.mac-list small, .mac-list time { font-size: 14px; font-weight: 400; color: #666e67; width: 95px; }
+.mac-list time { width: 125px; text-align: right; }
+.mac-list svg { flex-shrink: 0; color: #606960; }
+.mac-library footer { padding-top: 22px; }
+.mac-start { max-width: 510px; }
+.mac-panel { width: min(440px, calc(100% - 32px)); margin: auto; border-radius: 14px; padding: 26px; border: 1px solid #ddd; color: inherit; box-shadow: 0 16px 70px #1112; }
+.mac-panel::backdrop { background: #12201735; }
+.mac-panel h2, .mac-start h2 { font: 600 20px/1.35 system-ui, sans-serif; }
+.mac-panel p, .mac-panel li, .mac-start p { font: 400 15px/1.55 system-ui, sans-serif; color: #4d554e; margin-top: 13px; overflow-wrap: anywhere; }
+.mac-panel ol { list-style: decimal; padding-left: 20px; }
+.mac-panel b, .mac-start b { font-weight: 600; }
+.mac-actions { margin-top: 24px; justify-content: flex-end; gap: 10px; }
+.mac-reader { position: fixed; inset: 0; display: flex; flex-direction: column; }
+.mac-toolbar { padding: 10px 64px 10px 16px; border-bottom: 1px solid #e1e4e1; gap: 10px; }
+.mac-toolbar h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 16px; font-weight: 550; flex: 1; }
+.mac-badge { margin-left: auto; font-size: 12px; }
+.mac-toolbar > button:not(.mac-primary), .mac-pagination > button { min-width: 32px; }
+.mac-pagination { gap: 2px; font-size: 14px; }
+.mac-pagination select, .mac-profiles { cursor: pointer; }
+.mac-menu { display: flex; align-items: center; gap: 4px; }
+.mac-notice { font-size: 14px; background: #f1f5ff; color: #283852; line-height: 1.45; padding: 10px 20px; }
+.mac-notice[role=alert], .mac-library [role=alert] { color: #9d3519; background: #fff4ed; }
+.mac-notice button { margin-left: 15px; }
+.mac-canvas { flex: 1; min-height: 0; position: relative; overflow: hidden; }
+@media (max-width: 720px) {
+    .mac-library { width: calc(100% - 32px); padding-block: 21px; }
+    .mac-head { gap: 10px; }
+    .mac-device, .mac-list small { display: none; }
+    .mac-head img { margin-right: auto; }
+    .mac-heading { flex-wrap: wrap; margin: 32px 0 20px; }
+    .mac-search { width: 100%; }
+    .mac-search input { flex: 1; }
+    .mac-list li > button { gap: 9px; padding: 15px 2px; }
+    .mac-list time { width: auto; font-size: 12px; }
+    .mac-toolbar { flex-wrap: wrap; padding: 8px 58px 8px 8px; gap: 4px; }
+    .mac-toolbar h1 { min-width: 120px; }
+    .mac-badge { margin-left: 8px; }
+}
