@@ -492,17 +492,62 @@ impl CaptureDirectory {
 }
 
 fn check_roots(directories: &[&CaptureDirectory], native_root: &Path) -> io::Result<()> {
+    check_locations(directories, native_root, None)
+}
+
+// Resolve every existing component, even if the live directory has not
+// been created yet. A dangling symlink is an existing entry and must fail
+// to resolve. On Linux the closest existing directory pins the mount.
+fn live_location(path: &Path) -> io::Result<(PathBuf, PathBuf, Option<File>)> {
+    // lstat on "link/" follows its final symlink. Strip trailing separators
+    // and dot components without collapsing unresolved parent components.
+    let absolute: PathBuf = std::path::absolute(path)?.components().collect();
+    let mut ancestor = absolute.as_path();
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let root = fs::canonicalize(ancestor)?;
+                let rest = absolute.strip_prefix(ancestor).map_err(|_| invalid("invalid live path"))?;
+                if rest.as_os_str().is_empty() {
+                    let pinned = directory(&root)?;
+                    return Ok((root.clone(), root, Some(pinned)));
+                }
+                // Opening a missing path's parent can trigger a host
+                // automount. Only Linux needs its file for mount origins.
+                let pinned = if cfg!(target_os = "linux") { Some(directory(&root)?) } else { None };
+                return Ok((root.join(rest), root, pinned));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && ancestor.file_name().is_some() => {
+                ancestor = ancestor.parent().ok_or_else(|| invalid("missing live path parent"))?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+// A prospective child inherits its pinned parent's mount. Check the
+// child's full path before creating anything, including a staging folder.
+// Its parent may legitimately also contain an input in a different child.
+fn check_locations(
+    directories: &[&CaptureDirectory],
+    native_root: &Path,
+    child: Option<(&Path, &File)>,
+) -> io::Result<()> {
+    let locations: Vec<_> = directories.iter()
+        .map(|dir| (dir.path.as_path(), &dir.file))
+        .chain(child)
+        .collect();
     #[cfg(target_os = "linux")]
     let mounts = mounts::Table::open()?;
     #[cfg(target_os = "linux")]
-    let origins = directories
+    let origins = locations
         .iter()
-        .map(|dir| mounts.origins(&dir.path, &dir.file))
+        .map(|(path, file)| mounts.origins(path, file))
         .collect::<io::Result<Vec<_>>>()?;
 
-    for (index, dir) in directories.iter().enumerate() {
-        for (other_index, other) in directories[..index].iter().enumerate() {
-            if overlaps(&dir.path, &other.path)? {
+    for (index, (path, _)) in locations.iter().enumerate() {
+        for (other_index, (other, _)) in locations[..index].iter().enumerate() {
+            if overlaps(path, other)? {
                 return Err(invalid("capture directories must be separate"));
             }
             #[cfg(target_os = "linux")]
@@ -515,15 +560,28 @@ fn check_roots(directories: &[&CaptureDirectory], native_root: &Path) -> io::Res
     }
 
     for live in [native_root, Path::new(LIVE_ROOT)] {
-        let (live, pinned) = match CaptureDirectory::open(live) {
-            Ok(opened) => (opened.path, Some(opened.file)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (std::path::absolute(live)?, None)
+        let (live, anchor, pinned) = live_location(live)?;
+        if let Some((target, parent)) = child {
+            // Two absent names have no inode yet. Look at the real parent
+            // even if a bind mount exposes it at a different path.
+            if let Some(Component::Normal(first)) = live.strip_prefix(&anchor)
+                .map_err(|_| invalid("invalid live path"))?.components().next()
+            {
+                let a = parent.metadata()?;
+                let b = fs::metadata(&anchor)?;
+                if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+                    let name = target.file_name().ok_or_else(|| invalid("missing target name"))?;
+                    // Unicode case folding and normalization are filesystem
+                    // specific. If either spelling is ambiguous, require an
+                    // existing live root or a separate working parent.
+                    if name.eq_ignore_ascii_case(first) || !name.is_ascii() || !first.is_ascii() {
+                        return Err(invalid("cannot distinguish working and missing live directories"));
+                    }
+                }
             }
-            Err(error) => return Err(error),
-        };
-        for dir in directories {
-            if overlaps(&dir.path, &live)? {
+        }
+        for (path, _) in &locations {
+            if overlaps(path, &live)? {
                 return Err(invalid(
                     "capture directories must be outside the live store",
                 ));
@@ -533,16 +591,11 @@ fn check_roots(directories: &[&CaptureDirectory], native_root: &Path) -> io::Res
             #[cfg(target_os = "linux")]
             {
                 let live_origins = mounts.origins(&live, &pinned)?;
-                if origins
-                    .iter()
-                    .any(|origin| mounts::overlap(origin, &live_origins))
-                {
-                    return Err(invalid(
-                        "capture directories share a live store mount origin",
-                    ));
+                if origins.iter().any(|origin| mounts::overlap(origin, &live_origins)) {
+                    return Err(invalid("capture directories share a live store mount origin"));
                 }
             }
-            check_directory_path(&pinned, &live)?;
+            check_directory_path(&pinned, &anchor)?;
         }
     }
     for dir in directories {
@@ -567,9 +620,11 @@ pub(crate) fn private_child(root: &File, path: &Path) -> io::Result<File> {
     Ok(child)
 }
 
+const ARCHIVE_MARKERS: [&str; 2] = ["migration.json", "reconciliation.json"];
+
 fn require_stock_working_path(path: &Path) -> io::Result<()> {
     for dir in path.ancestors() {
-        for name in ["migration.json", "reconciliation.json"] {
+        for name in ARCHIVE_MARKERS {
             match dir.join(name).symlink_metadata() {
                 Ok(_) => return Err(invalid("stock requires a working copy")),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),

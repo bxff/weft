@@ -7,7 +7,7 @@ On Paper Pro, paired sync lets you edit a notebook in both Weft and reMarkable�
 
 ## Why there are two copies on the tablet
 
-Weft syncs the notebook you write in. reMarkable Cloud syncs a second copy in a private folder. Separate files keep the two services from writing over each other.
+Weft syncs the notebook you write in. reMarkable Cloud syncs a second copy in a private folder. Separate files keep the two services from writing over each other. Weft records changes from both copies in one encrypted history for each paired notebook. Backups, incomplete downloads and files Weft can’t safely merge can take extra space.
 
 ![The Paper Pro exchanges edits between the notebook you use and the private copy for reMarkable Cloud.](./figures/paired.svg)
 
@@ -20,6 +20,8 @@ In the other direction, Weft waits until reMarkable’s sync service is idle. Th
 ## Existing tablets
 
 [Install Weft](/install) and check that your library opens. Back up both tablet libraries and leave room for the second copy. To pause paired sync, [switch back to Weft alone](/docs/paired-sync#return-to-weft-alone). Both libraries remain on the tablet. To protect them, `weft uninstall` stays blocked even after this switch.
+
+When taking new snapshots, you can put them directly in the private rollback archive. This avoids copying both snapshots again during setup. Leave the archive untouched, keep a separate backup and allow space for the working library and encrypted history.
 
 Follow the [Paper Pro pairing instructions](https://github.com/bxff/weft/blob/main/device/revisions/README.md#try-paired-sync-on-paper-pro). Keep `paired.json` for updates. Open a notebook in the official app to check that it reached reMarkable Cloud.
 
