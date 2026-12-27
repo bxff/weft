@@ -1,5 +1,6 @@
 """A disposable desktop window for the synthetic reader. All marks are in memory."""
 
+import argparse
 import asyncio
 import tempfile
 import tkinter as tk
@@ -10,9 +11,9 @@ from tkinter import ttk
 from controls import BOOK, OFFER, A, B, Controls, Reader
 
 
-async def run(state=None):
+async def run(state=None, discover=None):
     reader = Reader(BOOK, tuple(range(12)))
-    controls = Controls(reader, state)
+    controls = Controls(reader, state, discover)
     window = tk.Tk()
     window.title("Weft  /  Reader simulation")
     window.resizable(False, False)
@@ -21,7 +22,8 @@ async def run(state=None):
     window.protocol("WM_DELETE_WINDOW", done.set)
     bar = tk.Frame(window, bg="#f3f3ef")
     bar.pack(fill="x")
-    tk.Label(bar, text="Simulated firmware", bg="#f3f3ef").pack(side="left")
+    tk.Label(bar, text="Simulation", bg="#f3f3ef").pack(side="left")
+    ttk.Button(bar, text="Off", command=reader.revoke).pack(side="left", padx=4)
     frame = tk.Frame(window, bg="#fff")
     frame.pack(pady=12)
     page = tk.Canvas(frame, bg="#fff", width=520, height=460, highlightthickness=0)
@@ -132,4 +134,12 @@ async def run(state=None):
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shelf", type=Path, help="private simulated package directory")
+    root = parser.parse_args().shelf
+    if root is None:
+        asyncio.run(run())
+    else:
+        from manager import discover
+
+        asyncio.run(run(root, lambda: discover(root)))

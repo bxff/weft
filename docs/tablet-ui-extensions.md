@@ -8,7 +8,7 @@ An update can preserve the extension, remove just the extension, or take down th
 
 The user installs **Pin and return** and **Review by fives**. The first developer supplies [a bookmark function](../tools/tablet-ui-lab/bookmark.wat), the second [a navigation function](../tools/tablet-ui-lab/review.wat). The [reader window](../tools/tablet-ui-lab/window.py) owns the toolbar, page model, pen and input. Turn pages or write even when every add-on is absent. This window runs on a computer. No stock tablet code runs in the lab.
 
-The [owner](../tools/tablet-ui-lab/controls.py) holds an approval for the exact module SHA-256, book revision and ordered pairs of label and allowed effect. These hard-coded receipts stand in for an independently reviewed catalog and local opt-in. The guest cannot change them. On each fresh owner offer the host checks the fictional device profile, unlock state, 60-second lease, protocol and capabilities. Each module needs `position` and every effect on its buttons. Decline an unsupported module before mounting it. Only a tap on a current button can launch a guest.
+The [owner](../tools/tablet-ui-lab/controls.py) holds an approval for the exact module SHA-256, book revision and ordered pairs of label and allowed effect. The two built-in examples have fixed receipts. The local manager can supply independently reviewed choices instead. The guest cannot change them. On each fresh owner offer the host checks the fictional device profile, unlock state, 60-second lease, protocol and capabilities. Each module needs `position` and every effect on its buttons. Decline an unsupported module before mounting it. Only a tap on a current button can launch a guest.
 
 `sim-buttons/1` has one export. All arguments and the result are signed 32-bit integers.
 
@@ -21,7 +21,30 @@ press(buttonIndex, currentPage, pageCount, privatePin) -> number
 - The [disposable worker](../tools/tablet-ui-lab/guest.py) compiles at most 4 KiB of WebAssembly per press with [Wasmtime](https://docs.wasmtime.dev/security.html). No imports or WASI. One instance, zero guest memories or tables, 10,000 units of fuel including initialization. The parent additionally bounds time and output. Compilation is outside fuel accounting. A runtime or compiler defect and host resource exhaustion remain risks. A production worker would still need OS isolation and resource control.
 - Dispatch one request at a time **per module**. Ink, page turns, new permissions, lock, expiration and version changes invalidate pending navigation. A failed module loses its controls and stays quarantined for that digest and build. The second module can still run. The [tests](../tools/tablet-ui-lab/test_controls.py) exercise real traps, infinite loops, wrong signatures, imports, invalid replies, worker loss, interruption and rollback. During a deliberate stall the owner took 36 strokes and turns and the other module navigated successfully.
 
-To try a developer change, copy the lab directory, change both step sizes in `review.wat` from 5 to 3, and run the window. The modified extension disappears because its receipt no longer matches. Review the new module and capabilities, calculate its SHA-256 locally, then update the **test** receipt and labels in `controls.py`. The same code can now run on both fictional builds. A real publisher could never issue their own approval this way.
+### Local developer workflow
+
+The [manager](../tools/tablet-ui-lab/manager.py) also accepts developer packages without edits to the reader. Run the environment setup under [Reproduce without a tablet](#reproduce-without-a-tablet) first. The following commands prepare a package and show the permissions and fingerprint to review.
+
+```sh
+py="$out/env/bin/python"
+shelf=$(mktemp -d)
+"$py" -B "$lab/manager.py" pack "$lab/bookmark.wat" "Pin here=pin" "Return=jump" > "$out/pin.json"
+"$py" -B "$lab/manager.py" inspect "$out/pin.json"
+```
+
+Review the source and exact two controls. For this unmodified example, the expected digest is pinned below. Use a different digest only after reviewing the new release. For a second package, use slot 2 with `review.wat`, `Back five=jump` and `Forward five=jump`.
+
+```sh
+approved=af044b6c409f52ed621510bcb730f02792cefa95817498fdbca3dab461e09ad7
+"$py" -B "$lab/manager.py" enable "$shelf" 1 "$out/pin.json" "$approved"
+"$py" -B "$lab/window.py" --shelf "$shelf"
+# After closing the window
+"$py" -B "$lab/manager.py" disable "$shelf" 1
+```
+
+`Off` revokes the current session immediately. Change packages with the window closed. Each new owner offer reads the current approved packages. There is no background watcher. Expiry or a new offer ends an existing grant. A changed module needs fresh approval, even when it requests the same permissions. A firmware update alone never requires repacking.
+
+The lab accepts a maximum of two 8 KiB JSON packages, with a fixed schema, no dependencies, hooks or paths. It stages a complete receipt in the same private directory, syncs it, renames it, then syncs the directory. A failure before rename leaves the previous selection intact. After rename, check the actual state if persistence is uncertain. An invalid or newer receipt stays off. Quarantine is separate and survives disable and re-enable. Use one manager at a time. The experiment trusts its local files and the operator who approves releases. A digest confirms byte identity only. The manager does not authenticate publishers or prevent a local writer from forging a receipt. Use only the lab fixtures in a disposable environment.
 
 ### The missing tablet interface
 
@@ -70,6 +93,33 @@ for term in ("remarkable-os<", "remarkable-os<3.30", "qt-resource-rebuilder"):
 
 The cost varies. An [AppLoad packaging change](https://github.com/vellum-dev/vellum/commit/1ee6adeb1742923cdaca1cc1a5b8f02377e6ea0d) kept version 0.6.0 and extended its ceiling from 3.29 to 3.30. A [separate update for 3.29](https://github.com/vellum-dev/vellum/commit/bdc58606116af86887aa2fa18ac274312ff90b3e) touched 41 recipes, including a new BetterTOC release with a new lower and upper bound. [Puzzles](https://github.com/vellum-dev/vellum/commit/be2d2ffbbaef43045d5f5af16e368d0c619a24f6) acquired a ceiling at the **patch build** 3.28.0.172 despite using a launcher. A shared adapter can reduce the number of extension updates, but its own failure must be contained.
 
+### How much of the catalog could be ported?
+
+I classified all 120 UI recipes once by the main behavior in each description. This is a design estimate. It applies to that snapshot and counts related variants, shared dependencies and older releases separately. It measures neither popularity nor compatibility. **Zero unmodified Vellum UI packages are supported by this runtime.** The first four groups contain 94 ideas a separate Weft workspace could draw from if it owned the relevant features. Reproducing their behavior in that workspace would still leave the stock editor unchanged.
+
+| Main behavior | Recipes | What the owner would have to provide |
+| --- | ---: | --- |
+| Reading and navigation | 21 | Page turns, viewport, selection, semantic links and reflow. Dictionaries need separate data rights. The lab implements only page position, a temporary pin and bounded jumps. |
+| Editing and tools | 27 | Weft's own tool and layer state, focused input and undo transactions. Expose a small set of owner-defined actions. Never forward the raw stylus stream to guests. |
+| Library and metadata | 21 | An explicitly chosen library, opaque item handles, read scopes and revision checks for any write. A shortcut must not confer access to other notebooks. |
+| Presentation | 25 | A host-owned layout, menus, timers and status slots. Some changes would be irrelevant in a different UI. |
+| Device, services or launcher | 18 | Keep out of the portable API. Includes frontlight, screen refresh, sleep, Bluetooth and sync controls. |
+| Mixed or excluded | 8 | Four bundled Hacks releases, three shared foundations and one entitlement-related modification. No automatic port or entitlement changes. |
+
+The separate 16 `apps` recipes have different needs. Nine declare `launcher`, five directly require AppLoad, one depends on the resource rebuilder and one is a terminal editor. A [QTFB compatibility server](https://github.com/vellum-dev/vellum/blob/e84555b26a4721d2e3b3d9e3ffc44c31cdbc463a/packages/qtfblight/VELBUILD#L1-L16) still depends on Oxide's display. Treat an app like KOReader as an independently supervised client of a virtual display, with an entirely separate policy for code, files, focus and resource limits. A full application must never fit through the button API.
+
+<details>
+<summary>Recipe assignment for the pinned Vellum snapshot</summary>
+
+- **Reading** — `change-vertical-jump`, `dictionary-wiki-translator`, `disable-infinite-scroll`, `ebook-font-size-picker`, `enable-shortcuts`, `enable-shortcuts-scroll-page`, `four-finger-change-filter`, `gesture-contrast-toggle`, `gesture-reset-view`, `gesture-tap-to-page`, `link-touch-targets`, `nav-history`, `navigate-using-arrow-keys`, `prevent-notebook-zoomout`, `scroll-screen-up-or-down`, `tap-to-change-view-or-page`, `three-finger-swipe-to-reset-view`, `white-ebook-margins`, `ebook-fit-to-height`, `fix-custom-fit`, `highlight-reflow`.
+- **Editing** — `button-press-for-pen-change`, `change-green-color`, `disable-selection-autoscroll`, `enable-all-colors`, `enable-extra-pen-on-move`, `enable-typing-on-documents`, `floating-toolbar`, `force-wide-column`, `gestik`, `gesture-colour-settings`, `gestures-2-finger-edge-eraser`, `gestures-2-finger-edge-selection`, `gestures-diagonal-eraser`, `gestures-diagonal-selection`, `gestures-floating-toolbar`, `gestures-fouzr`, `gestures-ingatellent`, `gestures-thickness`, `link-from-selection`, `pen-layer-memory`, `selection-erase`, `selection-stuff`, `shortcuts-to-choose-eraser`, `stylus-button-eraser`, `stylus-button-undo-redo`, `toolbar-icon`, `touch-lock`.
+- **Library** — `add-finished-button`, `add-tags-to-context-menu`, `bettertoc`, `bettertoc-collapse`, `create-document-from-pages`, `createpages-paperpro`, `createpages-rm2`, `default-template`, `dock-buttons`, `duplicate-annotated-pages`, `fav-tag-button`, `favorite-button`, `filter-annotated-pages`, `four-finger-swipe-for-last-doc`, `gestures-document-drawer`, `quicksheet-use-template`, `recents-tagged`, `sort-templates-recent`, `tag-button`, `toc-from-selection`, `uncompress-dock`.
+- **Presentation** — `collapse-toolbar-on-open`, `convert-to-text-remover`, `extend-list-title-width`, `faster-page-labels`, `faster-scroll-bar`, `gesture-toolbar-hide`, `gesture-toolbar-show`, `gestures-hide-show-toolbar`, `hide-back-to-page-bar`, `hide-document-close`, `hide-hyperlink-back-button`, `hide-page-labels-fullscreen`, `hide-show-toolbar`, `hide-title-quick-browse`, `hide-zoom-indicator`, `nav-sidebar-scroller`, `quicksettings-clock-serif`, `quicksettings-timer`, `settings-sidebar-scroller`, `share-button-to-menu`, `sidebar-clock`, `swipe-to-hide-or-show-toolbar`, `tags-button-to-menu`, `fix-page-number-on-slider`, `fix-sidebar-filters`.
+- **System** — `battery-percentage`, `bluetooth-settings`, `delay-stroke-screen-refresh`, `fewer-light-steps`, `force-koreader-landscape`, `force-sync`, `ghostbuster`, `hide-dev-mode-icon`, `mini-light-sleep`, `more-light-settings`, `quicksettings-bluetooth`, `quicksettings-screenshot`, `random-sleep-screen`, `rubber-eraser-rm1`, `settings-rmsync-restart`, `fix-battery-indicator`, `fix-light-indicator-gap`, `fix-quick-settings-temp-separator`.
+- **Other** — `gestures-fouzr-base`, `gestures-fouzr-eraser-base`, `ingatellent-settings`, `rmhacks`, `rmhacks-pre1`, `rmhacks-pre2`, `rmhacks-pre3`, `unlock-methods-content`.
+
+</details>
+
 ## A separate data-only option for document navigation
 
 The [example package](../tools/tablet-ui-lab/meeting.json) requests **Agenda, Notes, Decisions, Actions**. `weft.tabs/1` accepts up to 4 KiB of UTF-8 JSON, one title, two to four unique labels, one prompt per tab and paper chosen from `lines`, `dots` and `tasks`. [The decoder](../tools/tablet-ui-lab/tabs.py) rejects unknown fields, duplicate keys, missing versions and text outside a short ASCII subset. There are no plugins to execute, arbitrary drawing commands, file references, network requests or action URLs.
@@ -97,6 +147,7 @@ Verified the Linux ARM64 tarball and reMarkable AArch64 zip against [KOReader v2
 
 | Trial | Observation | Implication |
 | --- | --- | --- |
+| Full Linux ARM64 application, 2026.07.1, two private virtual displays | An unmodified KOReader opened the synthetic EPUB. A focused click turned page 1 to page 2. In three runs the test owner restored its writing surface after forced process exit, a suspended process with an expired lease, and owner dismissal. It rejected the old frame and accepted another stroke each time. | The synthetic owner retained the underlying page and the right to revoke presentation without waiting for the app. The stall test used a deliberately shortened lease. This demonstrates revocation, without establishing real hardware focus, automatic hang detection, OS isolation between same-user programs, or general app compatibility. |
 | Linux ReaderUI, SDL dummy display, 702 × 936 | A four-chapter EPUB with one heading and four paragraphs per chapter took 4, 8 and 12 pages at font settings 22, 34 and 42. Chapter four moved from page 4 to 7 to 10. All 15 jumps per release using the current table of contents succeeded. The page and destination logs matched across the three releases below. | Resolve logical destinations again on reflow. A cached page number would open the wrong chapter. |
 | Same desktop reader process, eight-page layout | A test driver sent only approved chapter names and independent next/previous commands to the reader. An unknown build removed the shortcut. While the optional child stalled, normal page turns went 3 → 4 → 3. After a six-second test timeout, restarting the bridge kept B quarantined. Rolling the fictional offer back to A restored the jump to chapter three on page 5. Back on B, a normal turn reached page 6. | A cooperating reader can stay usable while the optional process fails. Here the driver called ReaderUI methods directly in a test fixture. No system input, tablet application or native UI hook was involved. |
 | reMarkable bundle, rendering only | Its bundled LuaJIT and crengine rendered the same EPUB into memory at 1404 × 1872. We passed the pages to its unmodified [QTFB client](https://github.com/koreader/koreader-base/blob/6e4bc81af4e04f78d81677a323a780a71b29702a/ffi/framebuffer_qtfb.lua) with a disposable mock display in that container. Five draws yielded four different frame digests and the same first and last frame. An absent peer failed initialization. A peer that accepted and stayed silent left the client waiting until our supervisor killed and reaped it at one second. | Rendering is portable in this test. The result says nothing about physical refresh, input, power, OS ABI or safe focus transfer. A timeout in a helper cannot rescue a blocked stock caller. |
@@ -151,7 +202,7 @@ python3 -m venv "$out/env"
 echo "$out/meeting.pdf"
 ```
 
-For a clickable example run `"$out/env/bin/python" -B "$lab/window.py"` in the same shell. Draw a mark, choose **Pin here**, **Forward five** and **Return**. Choose **Unknown** and keep writing. Choose **Build B** to requalify the controls. The pin resets on a new session. Select a known build again after the 60-second lease expires. Closing the window discards its entire temporary state, including quarantine and ink.
+For a clickable example run `"$out/env/bin/python" -B "$lab/window.py"` in the same shell. Draw a mark, choose **Pin here**, **Forward five** and **Return**. Choose **Unknown** and keep writing. Choose **Build B** to requalify the controls. The pin resets on a new session. Select a known build again after the 60-second lease expires. In the default demo, closing the window discards temporary quarantine and ink. With an explicit shelf, quarantine persists and ink still stays in memory.
 
 The separate tab demo selects Actions on A, drops all tabs on an unknown build, then selects Actions on B and A again. The book's page order differs from the tab order. Stock page turns and all four simulated strokes continue. In a PDF viewer tap **Actions**, then **Notes**, then **Agenda**. The current tab stays dark and the other three link to their own pages.
 

@@ -57,21 +57,35 @@ REVIEW = Approval(
 )
 
 
+def read_regular(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        attrs = os.fstat(fd)
+        require(stat.S_ISREG(attrs.st_mode) and attrs.st_size <= limit, "expected bounded file")
+        data = os.read(fd, limit + 1)
+        require(len(data) == attrs.st_size, "file changed while reading")
+        return data
+    finally:
+        os.close(fd)
+
+
 def examples():
     """Run on the optional path. Missing or partial installations are ordinary."""
     packages = []
     for grant, name in ((BOOKMARK, "bookmark.wat"), (REVIEW, "review.wat")):
         try:
             path = Path(__file__).with_name(name)
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-            try:
-                if stat.S_ISREG(os.fstat(fd).st_mode):
-                    packages.append((grant, os.read(fd, 4097)))
-            finally:
-                os.close(fd)
-        except OSError:
+            packages.append((grant, read_regular(path, 4096)))
+        except (OSError, ValueError):
             continue
     return packages
+
+
+def conflicts(left, right):
+    labels = {name.casefold() for name, _ in left.buttons}
+    return left.digest == right.digest or any(
+        name.casefold() in labels for name, _ in right.buttons
+    )
 
 
 def eligible(state, build, caps, document, packages):
@@ -110,8 +124,8 @@ def eligible(state, build, caps, document, packages):
                 continue
         except (OSError, ValueError):
             continue
-        if grant.digest in enabled:
-            return {}  # Conflicting approvals cannot claim the same slot.
+        if any(conflicts(grant, other) for other, _ in enabled.values()):
+            return {}  # No ambiguous actions, even with hand-edited approval state.
         enabled[grant.digest] = (grant, code)
     return enabled
 
@@ -127,7 +141,8 @@ class Button:
 class Controls:
     """Only this owner can render, dispatch a real tap, or change pages."""
 
-    def __init__(self, reader, state):
+    def __init__(self, reader, state, discover=None):
+        self.discover = discover
         self.reader, self.state = reader, state
         self.session = None
         self._busy = set()
@@ -163,7 +178,7 @@ class Controls:
             return
         document = self.reader.document_revision
         if packages is None:
-            packages = await asyncio.to_thread(examples)
+            packages = await asyncio.to_thread(self.discover or examples)
         if not isinstance(packages, (list, tuple)) or not 1 <= len(packages) <= 4:
             return
         allowed = await asyncio.to_thread(
