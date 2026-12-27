@@ -806,6 +806,113 @@ fn conflicting_signed_saves_are_quarantined_and_retire_the_writer() -> io::Resul
 }
 
 #[test]
+fn observed_files_require_exact_lengths_and_both_guards() -> io::Result<()> {
+    use std::cell::Cell;
+
+    let dir = tempdir()?;
+    let mut j = open(dir.path())?;
+    let initial = save(&mut j, "files", b"inventory")?;
+    j.attach(EDITOR, Provenance::Editor, Some(&initial))?;
+    let key = format!("{PAGE}/photo.png");
+    let input = |bytes: &[u8]| [Ok((key.clone(), bytes.to_vec()))];
+    let mut bytes = vec![5; (4 << 20) + 23];
+    // A missing file and an empty file are distinct. An exact prefix
+    // ending inside a partial last piece is a change in either direction.
+    for size in [0, bytes.len(), bytes.len() - 1, bytes.len(), 0] {
+        let data = &bytes[..size];
+        let n = j.ids().len();
+        j.capture(EDITOR, input(data), || Ok(()))?;
+        assert_eq!(j.ids().len(), n + 1);
+        assert!(j.verify_entry(&j.head(EDITOR).unwrap(), &key, data)?);
+        let progress = j.progress();
+        for fail in [1, 2] {
+            let calls = Cell::new(0);
+            let guard = |n| {
+                assert_eq!(calls.replace(n), n - 1);
+                if n == fail {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            };
+            let result = j.capture_observed(EDITOR, input(data), || guard(1), || guard(2));
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(calls.get(), fail);
+        }
+        j.capture(EDITOR, input(data), || Ok(()))?;
+        assert_eq!(j.progress(), progress);
+    }
+    bytes[0] ^= 1;
+    for fail_input in [true, false] {
+        let result = j.capture_observed(
+            EDITOR,
+            input(&bytes),
+            || {
+                if fail_input {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            },
+            || {
+                assert!(!fail_input);
+                Err(io::ErrorKind::Interrupted.into())
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+    drop(j);
+    let j = open(dir.path())?;
+    assert_eq!(j.ids().len(), 6);
+    assert!(j.read(&initial, &key)?.is_none());
+    assert_eq!(j.read(&j.head(EDITOR).unwrap(), &key)?, Some(vec![]));
+    Ok(())
+}
+
+#[test]
+fn changed_first_byte_still_requires_the_final_authenticated_piece() -> io::Result<()> {
+    for (writer, key) in [
+        (SCOPE, "pdf".to_owned()),
+        (STOCK, format!("{PAGE}/photo.jpg")),
+    ] {
+        let dir = tempdir()?;
+        let mut j = open(dir.path())?;
+        let initial = save(&mut j, "files", b"inventory")?;
+        if writer == STOCK {
+            j.attach(STOCK, Provenance::Stock, Some(&initial))?;
+        }
+        let mut bytes = vec![6; (4 << 20) + 33];
+        let input = |data: &[u8]| [Ok((key.clone(), data.to_vec()))];
+        j.capture(writer, input(&bytes), || Ok(()))?;
+        let save = j.latest_save(&key).unwrap();
+        let pieces = j.log().read_objects(&save, &key).unwrap();
+        assert_eq!(pieces.len(), 2);
+        let path = dir.path().join(format!("object-{}", pieces[1]));
+        let sealed = fs::read(&path)?;
+        fs::write(&path, b"corrupted tail")?;
+        let progress = j.progress();
+        bytes[0] ^= 1;
+        assert!(j
+            .capture_observed(
+                writer,
+                input(&bytes),
+                || panic!("unverified input"),
+                || panic!("unverified commit")
+            )
+            .is_err());
+        bytes[0] ^= 1;
+        assert!(j
+            .capture(writer, input(&bytes), || panic!("unverified no-op"))
+            .is_err());
+        assert_eq!(j.progress(), progress);
+        fs::write(path, sealed)?;
+        drop(j);
+        let j = open(dir.path())?;
+        assert_eq!(j.ids().len(), 2);
+        assert!(j.verify_entry(&j.head(writer).unwrap(), &key, &bytes)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn source_comparison_checks_length_bytes_and_io_failures() -> io::Result<()> {
     let dir = tempdir()?;
     let mut j = open(dir.path())?;

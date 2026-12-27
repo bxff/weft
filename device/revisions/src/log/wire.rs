@@ -266,9 +266,26 @@ impl Log {
         fetch: impl FnMut(&str) -> R<Vec<u8>>,
         mut emit: impl FnMut(&[u8]) -> R<()>,
     ) -> R<bool> {
+        self.read_into_sized(version, key, fetch, |piece, _| emit(piece))
+    }
+
+    pub(crate) fn read_into_sized(
+        &self,
+        version: &str,
+        key: &str,
+        fetch: impl FnMut(&str) -> R<Vec<u8>>,
+        mut emit: impl FnMut(&[u8], usize) -> R<()>,
+    ) -> R<bool> {
         use delta::{Cached, File};
         let selected = self.selected(version)?;
         let view = self.view(key, selected.as_deref())?;
+        let total = match &view {
+            Cached::File(File::External(data)) | Cached::Opaque(File::External(data)) => {
+                Some(data.size()?)
+            }
+            _ => None,
+        };
+        let mut emit = |part: &[u8]| emit(part, total.unwrap_or(part.len()));
         match &view {
             Cached::Absent => return Ok(false),
             Cached::Page(page) => emit(page.page())?,

@@ -102,7 +102,8 @@ impl Change {
         let Some(next) = after else {
             return Ok(Some(Self::Remove));
         };
-        let change = if key.ends_with("/ink") {
+        let kind = capture_kind(key);
+        let change = if kind == CaptureKind::Ink {
             // The browser may still add ink to the page. Keep a complete
             // replacement pending against its exact predecessor, even if
             // an external writer has rewritten the text into readable runs.
@@ -150,13 +151,13 @@ impl Change {
                     File::capture(log, next, objects)?,
                 )
             }
-        } else if key.ends_with("/overlay") {
+        } else if kind == CaptureKind::Overlay {
             let update = shapes::Update::capture(before, &next, force)?;
             if update.empty() && before.is_some() {
                 return Ok(None);
             }
             Self::Shapes(update)
-        } else if matches!(key, "directory" | "metadata" | "content") {
+        } else if kind == CaptureKind::Fields {
             match fields::Updates::capture(&log.scope(), key, before, &next, force) {
                 Ok(update) => {
                     if update.empty() && before.is_some() {

@@ -26,6 +26,9 @@ pub use capture::{source_files, Provenance, MAX_SOURCE_BYTES};
 pub use delivery::{Delivery, OriginalInk};
 use storage::{Boundary, Disk, Slot};
 
+const PHYSICAL_PIECE: usize = storage::CHUNK - 128;
+const MAX_NON_SOURCE_BYTES: usize = 32 << 20;
+
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid encrypted journal")
 }
@@ -1301,25 +1304,49 @@ impl Journal {
         key: &str,
         mut emit: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<bool> {
+        self.visit_file_sized(id, key, |piece, _| emit(piece))
+    }
+
+    // The second argument is a reservation hint only. A private receipt
+    // lists chunks without recording a total byte length.
+    fn visit_file_sized(
+        &self,
+        id: &str,
+        key: &str,
+        mut emit: impl FnMut(&[u8], usize) -> io::Result<()>,
+    ) -> io::Result<bool> {
         self.check_root()?;
         let version = match self.view(id).and_then(|view| view.files.get(key)) {
             Some(Value::Missing) => return Ok(false),
             Some(Value::At(save)) => save,
             Some(Value::Pinned(s)) => &s.tag,
             Some(Value::Exact(chunks) | Value::Legacy(chunks, _)) => {
-                self.visit_chunks(key, chunks, &mut emit)?;
+                let capacity = chunks
+                    .len()
+                    .saturating_mul(PHYSICAL_PIECE)
+                    .min(MAX_NON_SOURCE_BYTES);
+                self.visit_chunks(key, chunks, |piece| {
+                    emit(
+                        piece,
+                        if chunks.len() == 1 {
+                            piece.len()
+                        } else {
+                            capacity
+                        },
+                    )
+                })?;
                 return Ok(true);
             }
             None => self.selected(id),
         };
         let mut output_error = None;
         self.log
-            .read_into(
+            .read_into_sized(
                 version,
                 key,
                 |id| self.disk.fetch(id),
-                |piece| {
-                    emit(piece).map_err(|error| {
+                |piece, size| {
+                    emit(piece, size).map_err(|error| {
                         output_error = Some(error);
                         "File output failed"
                     })

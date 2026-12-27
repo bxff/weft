@@ -33,6 +33,27 @@ const HISTORY: &str = "Read the original saves for this version";
 const REUSE: &str = "Writer reused a save number";
 const RULES: u8 = 1;
 const MAX_KEYS: usize = 131072;
+const MAX_ENTRY_BYTES: usize = 128 << 20;
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum CaptureKind {
+    Ink,
+    Overlay,
+    Fields,
+    File,
+}
+
+pub(crate) fn capture_kind(key: &str) -> CaptureKind {
+    if key.ends_with("/ink") {
+        CaptureKind::Ink
+    } else if key.ends_with("/overlay") {
+        CaptureKind::Overlay
+    } else if matches!(key, "directory" | "metadata" | "content") {
+        CaptureKind::Fields
+    } else {
+        CaptureKind::File
+    }
+}
 
 fn key_ok(key: &str) -> bool {
     key.len() <= 512
@@ -168,13 +189,33 @@ impl Batch {
     }
 
     pub fn put(&mut self, key: String, before: Option<Vec<u8>>, after: Option<Vec<u8>>) -> R<()> {
-        if !self.accepts(&key) || before.iter().chain(&after).any(|buf| buf.len() > 128 << 20) {
+        if !self.accepts(&key)
+            || before
+                .iter()
+                .chain(&after)
+                .any(|buf| buf.len() > MAX_ENTRY_BYTES)
+        {
             return Err(INVALID);
         }
         if before != after {
             self.entries.insert(key, (before, after));
         }
         Ok(())
+    }
+
+    // A complete file assignment never reads the prior bytes. The journal
+    // has authenticated and compared them, but their size still matters.
+    #[cfg(unix)]
+    pub(crate) fn put_replacement(
+        &mut self,
+        key: String,
+        prior_len: usize,
+        after: Vec<u8>,
+    ) -> R<()> {
+        if capture_kind(&key) != CaptureKind::File || prior_len > MAX_ENTRY_BYTES {
+            return Err(INVALID);
+        }
+        self.put(key, None, Some(after))
     }
 
     pub fn resolve(
