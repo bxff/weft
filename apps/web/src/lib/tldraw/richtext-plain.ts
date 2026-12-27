@@ -36,36 +36,49 @@ export function textFromNode(node: unknown): string {
 /**
  * Canonicalize a TipTap doc for hashing/equality only (never for storage or
  * rendering). Two encodings that render identically must hash identically,
- * else the projection can re-mint glyphs when TipTap normalizes bare nodes
- * to carry default attrs. Drop only volatile defaults: `dir` everywhere, and
- * `deviceStyle` when null/absent (a non-null deviceStyle is a real
- * heading/checkbox/list style and must still affect the hash). Recurses
- * structurally; leaves text/marks untouched.
+ * else the projection can re-mint glyphs when TipTap normalizes bare nodes.
+ * Mirror the defaults of getSchema(richTextConfig.extensions). Keep direction,
+ * explicit indentation (even zero), list numbering and non-default marks.
  */
 export function canonicalRichText(rt: unknown): unknown {
     const canon = (n: unknown): unknown => {
         if (Array.isArray(n)) return n.map(canon)
         if (!n || typeof n !== 'object') return n
-        const node = n as { attrs?: Record<string, unknown>; content?: unknown[]; [k: string]: unknown }
-        const out: Record<string, unknown> = {}
-        for (const [k, v] of Object.entries(node)) {
-            if (k === 'attrs') continue
-            if (k === 'content') {
-                out.content = canon(v)
-                continue
+        const { type, attrs, ...rest } = n as { type?: string; attrs?: Record<string, unknown> }
+        const out: Record<string, unknown> = { type }
+        for (const [key, value] of Object.entries(rest).sort(byKey)) {
+            if ((key === 'content' || key === 'marks') && Array.isArray(value) && !value.length && type !== 'doc') continue
+            // ProseMirror restores unique marks in schema rank order.
+            // Keep unknown/duplicate marks and all node sequences in order.
+            if (key === 'marks' && Array.isArray(value) && value.length > 1) {
+                const ranks = value.map(mark => markOrder.indexOf(mark?.type))
+                if (!ranks.includes(-1) && new Set(ranks).size === value.length) {
+                    out[key] = canon([...value].sort((a, b) => markOrder.indexOf(a.type) - markOrder.indexOf(b.type)))
+                    continue
+                }
             }
-            out[k] = v
+            out[key] = canon(value)
         }
-        if (node.attrs) {
-            const a: Record<string, unknown> = {}
-            for (const [k, v] of Object.entries(node.attrs)) {
-                if (k === 'dir') continue // 'auto' default, never meaningful for content
-                if (k === 'deviceStyle' && (v === null || v === undefined)) continue // null == absent
-                a[k] = v
-            }
-            if (Object.keys(a).length > 0) out.attrs = a
+        if (attrs) {
+            const defaults = attributeDefaults.get(type ?? '')
+            const filtered = Object.entries(attrs).filter(([key, value]) => {
+                if (key === 'dir' && (value == null || value === 'auto')) return false
+                return !defaults || !Object.hasOwn(defaults, key) || defaults[key] !== value
+            }).sort(byKey)
+            if (filtered.length) out.attrs = Object.fromEntries(filtered)
         }
         return out
     }
     return canon(rt)
 }
+
+const markOrder = ['highlight', 'link', 'bold', 'code', 'italic', 'strike', 'underline']
+const byKey = ([a]: [string, unknown], [b]: [string, unknown]) => a < b ? -1 : a > b ? 1 : 0
+const attributeDefaults = new Map<string, Record<string, unknown>>([
+    ['paragraph', { deviceIndent: null, deviceStyle: null }],
+    ['heading', { deviceIndent: null, deviceStyle: null, level: 1 }],
+    ['listItem', { deviceListDepthOffset: null }],
+    ['taskItem', { checked: false }],
+    ['orderedList', { start: 1, type: null }],
+    ['link', { href: null, target: '_blank', rel: 'noopener noreferrer nofollow', class: null, title: null }],
+])

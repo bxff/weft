@@ -4,18 +4,19 @@ import type { JSONContent } from '@tiptap/core'
 import { textBlocksFromNode } from './richtext-plain'
 import { projectionFontKey, type ProjectionFamily, type ProjectionFontKey, type ProjectionFontLoader } from './projection-fonts'
 import { measureFallbackInk } from './fallback-glyph'
+import { listMarkers } from './list-markers'
 
-/** Keep unformatted paragraphs on the established projection path. Heading
- * and list nodes need rich layout even when there are no inline marks. */
+/** Some labels paint even when none of their characters have an outline. */
 export function richProjection(rich: TLRichText, family: ProjectionFamily) {
     const fonts = new Set<ProjectionFontKey>([family])
-    let styled = false
+    let paintsBlank = false
     function visit(value: unknown, heading = false) {
         if (!value || typeof value !== 'object') return
         const node = value as JSONContent
         heading ||= node.type === 'heading'
         const marks = node.marks?.map((mark) => mark.type) ?? []
-        styled ||= marks.length > 0 || node.type === 'heading' || node.type === 'bulletList' || node.type === 'orderedList'
+        paintsBlank ||= node.type === 'taskItem' || node.type === 'listItem' ||
+            (!!node.text && marks.some(mark => ['underline', 'strike', 'highlight', 'link'].includes(mark)))
         if (node.type === 'text') {
             fonts.add(projectionFontKey(marks.includes('code') ? 'mono' : family,
                 heading || marks.includes('bold'), marks.includes('italic')))
@@ -23,7 +24,7 @@ export function richProjection(rich: TLRichText, family: ProjectionFamily) {
         node.content?.forEach((child) => visit(child, heading))
     }
     visit(rich)
-    return { styled, fonts }
+    return { paintsBlank, fonts }
 }
 
 type Options = {
@@ -33,6 +34,8 @@ type Options = {
     width: number
     align: string
     lineHeight?: number
+    fitContent: boolean
+    checkboxStyle: Record<string, string> | undefined
 }
 
 export function measureRichProjection(editor: Editor, fonts: ProjectionFontLoader, rich: TLRichText, opts: Options) {
@@ -40,7 +43,8 @@ export function measureRichProjection(editor: Editor, fonts: ProjectionFontLoade
     const doc = host.ownerDocument
     const win = doc.defaultView
     const context = doc.createElement('canvas').getContext('2d')
-    if (!win || !context) return null
+    const baseFont = fonts.get(opts.family)
+    if (!win || !context || !baseFont) return null
     const probe = doc.createElement('div')
     probe.setAttribute('aria-hidden', 'true')
     Object.assign(probe.style, {
@@ -53,7 +57,19 @@ export function measureRichProjection(editor: Editor, fonts: ProjectionFontLoade
     })
     probe.style.setProperty('--tl-rich-text-heading-line-height', String(opts.lineHeight ?? 1.35))
     // The same TipTap extension set and styles used by the SDK to draw text.
-    probe.innerHTML = renderHtmlFromRichTextForMeasurement(editor, rich)
+    // RichTextLabel centers a fit-content child inside the padded width of
+    // a note, geo or arrow. A short RTL paragraph next to a longer LTR line
+    // must resolve direction inside that child, not on the flex container.
+    const text = doc.createElement('div')
+    text.className = 'tl-text'
+    text.dir = 'auto'
+    text.style.width = opts.fitContent ? 'fit-content' : '100%'
+    text.style.maxWidth = '100%'
+    probe.style.display = 'flex'
+    probe.style.justifyContent = opts.align === 'end' ? 'flex-end' : opts.align === 'start' ? 'flex-start' : 'center'
+    text.innerHTML = renderHtmlFromRichTextForMeasurement(editor, rich)
+    for (const [key, value] of Object.entries(opts.checkboxStyle ?? {})) text.style.setProperty(key, value)
+    probe.appendChild(text)
     host.appendChild(probe)
     try {
         const scene = probe.getBoundingClientRect()
@@ -61,7 +77,7 @@ export function measureRichProjection(editor: Editor, fonts: ProjectionFontLoade
         const range = doc.createRange()
         const spans: MeasuredSpan[] = []
         const highlight: { x: number; y: number; w: number; h: number }[] = []
-        const markers: { text: string; sourceIndex: number; x: number; baseline: number }[] = []
+        const indices = new Map<Element, number>()
         // Erase IDs belong to the JSON, not to HTML. A genuine sole hard
         // break and an empty paragraph both render as <p><br></p>.
         const source = textBlocksFromNode(rich)
@@ -71,7 +87,7 @@ export function measureRichProjection(editor: Editor, fonts: ProjectionFontLoade
         for (const [bi, block] of blocks.entries()) {
             const chars = [...source[bi]!]
             let charIndex = 0
-            const firstSpan = spans.length
+            indices.set(block, firstSourceIndex)
             const walker = doc.createTreeWalker(block, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT)
             while (walker.nextNode()) {
                 const node = walker.currentNode
@@ -98,10 +114,14 @@ export function measureRichProjection(editor: Editor, fonts: ProjectionFontLoade
                 const ascent = context.measureText('Hg').fontBoundingBoxAscent
                 let offset = 0
                 const from = spans.length
-                const sourceStart = firstSourceIndex + charIndex
+                const sourceStart = charIndex
                 for (const char of node.textContent ?? '') {
-                    if (chars[charIndex] !== char) return null
-                    const index = firstSourceIndex + charIndex++
+                    // The HTML parser replaces CR and CRLF with one LF.
+                    // Preserve original code point indices for native erases.
+                    const index = firstSourceIndex + charIndex
+                    if (char === '\n' && chars[charIndex] === '\r') {
+                        charIndex += chars[charIndex + 1] === '\n' ? 2 : 1
+                    } else if (chars[charIndex++] !== char) return null
                     range.setStart(node, offset)
                     offset += char.length
                     range.setEnd(node, offset)
@@ -122,30 +142,13 @@ export function measureRichProjection(editor: Editor, fonts: ProjectionFontLoade
                         else highlight.push({ x, y, w, h })
                     }
                 }
-                measureFallbackInk(context, spans.slice(from), node.textContent ?? '', sourceStart, spanScale)
-            }
-            const item = block.parentElement
-            const list = item?.parentElement
-            if (item?.tagName === 'LI' && item.firstElementChild === block && list && spans[firstSpan]) {
-                const style = win.getComputedStyle(item)
-                const numbered = list.tagName === 'OL'
-                const siblings = Array.from(list.children).filter((child) => child.tagName === 'LI')
-                const index = siblings.indexOf(item)
-                const start = (list as HTMLOListElement).start ?? 1
-                const label = numbered ? `${start + index}.` : style.listStyleType === 'square' ? '▪' : style.listStyleType === 'circle' ? '◦' : '•'
-                context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
-                const width = context.measureText(label + ' ').width
-                const x = (block.getBoundingClientRect().left - scene.left - width) * spanScale
-                const rect = block.getBoundingClientRect()
-                const ascent = context.measureText('Hg').fontBoundingBoxAscent
-                const descent = context.measureText('Hg').fontBoundingBoxDescent
-                const lineHeight = parseFloat(style.lineHeight)
-                markers.push({ text: label, sourceIndex: firstSourceIndex, x, baseline:
-                    (rect.top - scene.top + (lineHeight - ascent - descent) / 2 + ascent) * spanScale })
+                measureFallbackInk(context, spans.slice(from), chars.slice(sourceStart, charIndex).join(''),
+                    firstSourceIndex + sourceStart, spanScale)
             }
             if (charIndex !== chars.length) return null
             firstSourceIndex += chars.length + 1 // following block separator
         }
+        const markers = listMarkers(probe, scene, spanScale, context, indices, baseFont)
         return { spans, markers, highlight, height: scene.height * spanScale }
     } finally {
         probe.remove()

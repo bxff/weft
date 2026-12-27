@@ -13,7 +13,7 @@ import { textFromNode, canonicalRichText } from './richtext-plain'
 import { measureRichProjection, richProjection } from './richtext-projection'
 import { flatInk, highlightColor, inlineHighlight, paintLabel, strokeColor } from './native-paint'
 import { shapeFill } from './shape-fill'
-import { maskConvex, maskLabel } from './label-mask'
+import { clipGeoLabel, maskConvex, maskLabel } from './label-mask'
 import { arrowRuns, geometryRuns, splitDashRun, type PathRun } from './vector-path'
 
 export const STROKE_SIZES: Record<string, number> = { s: 2, m: 3.5, l: 5, xl: 10 }
@@ -57,7 +57,7 @@ export class ShapeInkProjector {
             }
             case 'text': {
                 const text = extractPlainText(shape.props)
-                if (!text.trim()) return null
+                if (!needsLabel(shape, text)) return this.source.editor ? [] : null
                 const parts = this.projectLabel(shape, text)
                 if (!parts) return RETRY_TEXT_PROJECTION
                 return parts
@@ -92,7 +92,8 @@ export class ShapeInkProjector {
                     : closed.flatMap(head => shapeFill([head.points], fill, color, scale, toRm))
                         .map((part, i) => ({ ...part, partKey: 'fill:' + i }))
                 const label = extractPlainText(shape.props as { richText?: unknown; text?: string })
-                if (shape.type === 'arrow' && label.trim()) {
+                const showLabel = needsLabel(shape, label)
+                if (shape.type === 'arrow' && (showLabel || hasLabelContent(shapeRichText(shape)))) {
                     const box = !this.source.editor ? this.source.label(shape, label).box : 'children' in geometry
                         ? (geometry.children as { isLabel: boolean; bounds: typeof geometry.bounds }[]).find(c => c.isLabel)?.bounds
                         : undefined
@@ -100,7 +101,7 @@ export class ShapeInkProjector {
                 }
                 rendered.push(...heads)
                 rendered.forEach((stroke, i) => parts.push({ partKey: `contour:${i}`, strokes: [stroke] }))
-                if (label.trim()) {
+                if (showLabel) {
                     const labelParts = this.projectLabel(shape, label)
                     if (!labelParts) return RETRY_TEXT_PROJECTION
                     parts.push(...labelParts)
@@ -128,11 +129,11 @@ export class ShapeInkProjector {
 
     private projectTextExtras(
         measured: NonNullable<ReturnType<typeof measureRichProjection>>,
-        font: NonNullable<ReturnType<ProjectionFontLoader['get']>>,
         fontSize: number,
         transform: ShapeTransform,
         color: string,
-    ): GlyphPart[] {
+    ) {
+        const ticks: GlyphPart[] = []
         const extra: GlyphPart[] = measured.highlight.map(({ x, y, w, h }, i) => {
             // Native highlighter segments have flat caps at the stored ends.
             const mid = y + h / 2
@@ -142,20 +143,30 @@ export class ShapeInkProjector {
                 color: 'yellow', pen: Pen.HIGHLIGHTER_2, argb: inlineHighlight,
             }] }
         })
-        for (const { text, sourceIndex, x, baseline } of measured.markers) {
+        for (const marker of measured.markers) {
+            const { sourceIndex } = marker
+            if ('paths' in marker) {
+                const strokes = marker.paths.map(({ points, width }) => ({
+                    color, points: polylineToPoints(mapToRmSpace(points, transform), { width: tldrawWidthToRmWidth(width) }),
+                }))
+                if (marker.tick) ticks.push({ partKey: `tick:${sourceIndex}`, strokes })
+                else extra.push({ partKey: `marker:${sourceIndex}`, strokes })
+                continue
+            }
+            const { text, x, baseline, font } = marker
             const strokes = textToGlyphParts(font, { text, fontSize }, transform, color, {
                 nib: 'fineliner', spans: [{ text, x, y: 0, w: 0, h: 0, baseline }],
             }).flatMap((part) => part.strokes)
             if (strokes.length) extra.push({ partKey: `marker:${sourceIndex}`, strokes })
         }
-        return extra
+        return { extra, ticks }
     }
 
     /** Measure the SDK's actual rich HTML for plain as well as styled text.
      * The box for an arrow label follows its handle, not the shaft bounds.
      * Geo and note content wraps in the padded body, not its hit target. */
     private projectLabel(shape: TLShape, text: string): GlyphPart[] | null {
-        const parts = this.source.editor
+        let parts = this.source.editor
             ? this.browserLabel(shape, text, this.source.editor, this.source.fonts)
             : this.source.label(shape, text).parts
         if (!parts) return null
@@ -171,58 +182,97 @@ export class ShapeInkProjector {
             return null
         }
         paintLabel(shape, parts)
+        // Verify glyph coverage before removing content the SDK crops.
+        if (shape.type === 'geo') {
+            const { w, h, growY = 0 } = shape.props
+            parts = parts.map(part => {
+                const strokes = clipGeoLabel(part.strokes, this.transform, w, h + growY)
+                // The CLI uses font advances without the browser's fit and
+                // grow pass. Never publish a partial or missing glyph there.
+                if (!this.source.editor && (strokes.length !== part.strokes.length ||
+                    strokes.some((stroke, i) => stroke !== part.strokes[i]))) {
+                    throw new RangeError('The label would be clipped. Enlarge the shape or use the browser.')
+                }
+                return { ...part, strokes }
+            }).filter(p => p.strokes.length > 0)
+        }
         return shape.type === 'text' ? parts : parts.map(part => ({ ...part, partKey: 'label:' + part.partKey }))
     }
 
     private browserLabel(shape: TLShape, text: string, editor: Editor, fonts: ProjectionFontLoader): GlyphPart[] | null {
-        const family = projectionFamily(shape)
-        const font = fonts.get(family)
-        if (!font) return null
-        const rich = shapeRichText(shape) ?? toRichText(text)
-        const scale = (shape.props as { scale?: number }).scale ?? 1
-        const util = editor.getShapeUtil(shape)
-        const geometry = util.getGeometry(shape)
-        const options = util.options as Parameters<typeof getDisplayValues>[0]['options']
-        const display = getDisplayValues({ editor, options }, shape) as {
-            fontSize: number; lineHeight: number
-            labelFontSize: number; labelLineHeight: number; labelPadding: number
-            labelHorizontalAlign?: string; labelVerticalAlign?: string
-        }
-        const plain = shape.type === 'text'
-        const baseSize = plain ? display.fontSize : display.labelFontSize *
-            (shape.type === 'note' ? shape.props.fontSizeAdjustment ?? 1 : 1)
-        const lineHeight = plain ? display.lineHeight : display.labelLineHeight
-        const align = plain ? shape.props.textAlign : display.labelHorizontalAlign ?? 'center'
-        const pad = plain ? 0 : display.labelPadding * scale
-        const children = 'children' in geometry
-            ? geometry.children as { isLabel: boolean; bounds: typeof geometry.bounds }[] : []
-        const box = shape.type === 'arrow' ? children.find(child => child.isLabel)?.bounds
-            : shape.type === 'note' ? children[0]?.bounds
-              : shape.type === 'geo' ? { x: 0, y: 0, w: shape.props.w, h: shape.props.h + shape.props.growY }
-                : geometry.bounds
-        if (!box) return null
-        const available = Math.max(1, (box.w - 2 * pad) / scale)
-        const width = plain || shape.type === 'arrow' ? Math.ceil(available) : available
-        const measured = measureRichProjection(editor, fonts, rich, {
-            family, fontSize: baseSize, scale, width, align, lineHeight,
-        })
-        if (!measured) return null
-        const x = box.x + pad
-        const y = plain ? box.y : display.labelVerticalAlign === 'start' ? box.y + pad
-            : display.labelVerticalAlign === 'end' ? box.y + box.h - pad - measured.height
-              : box.y + (box.h - measured.height) / 2
+        const layout = measureBrowserLabel(editor, fonts, shape, text)
+        if (!layout) return null
+        const { x, y, font, fontSize, measured, box } = layout
         const t = this.transform
         const transform: ShapeTransform = {
             x: shape.x, y: shape.y, rotation: shape.rotation,
             m: [t.a, t.b, t.c, t.d, t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f],
         }
-        const fontSize = baseSize * scale
         const color = (shape.props as { labelColor?: string }).labelColor ?? colorOf(shape)
         const parts = textToGlyphParts(font, { text, fontSize }, transform, color, { nib: 'fineliner', spans: measured.spans })
-        parts.unshift(...this.projectTextExtras(measured, font, fontSize, transform, color))
+        // Clip the actual highlight rectangle before reducing it to a broad
+        // line. Its center can fall outside a geo while one edge is visible.
+        if (shape.type === 'geo') {
+            measured.highlight = measured.highlight.flatMap(rect => {
+                const left = Math.max(rect.x, -x), top = Math.max(rect.y, -y)
+                const w = Math.min(rect.x + rect.w, box.w - x) - left
+                const h = Math.min(rect.y + rect.h, box.h - y) - top
+                return w > 0 && h > 0 ? [{ x: left, y: top, w, h }] : []
+            })
+        }
+        const { extra, ticks } = this.projectTextExtras(measured, fontSize, transform, color)
+        parts.unshift(...extra)
+        // Only an unchanged prefix can reuse its native IDs. Keep the checks
+        // at the paint frontier so a toggle doesn't replace the label text.
+        parts.push(...ticks)
         return parts
     }
 
+}
+
+/** Return the layout used for native projection, in shape-local units.
+ * It also works when the shape is outside the viewport and has no DOM. */
+export function measureBrowserLabel(editor: Editor, fonts: ProjectionFontLoader, shape: TLShape, text: string) {
+    const family = projectionFamily(shape)
+    const font = fonts.get(family)
+    if (!font) return null
+    const rich = shapeRichText(shape) ?? toRichText(text)
+    const scale = (shape.props as { scale?: number }).scale ?? 1
+    const util = editor.getShapeUtil(shape)
+    const geometry = util.getGeometry(shape)
+    const options = util.options as Parameters<typeof getDisplayValues>[0]['options']
+    const display = getDisplayValues({ editor, options }, shape) as {
+        fontSize: number; lineHeight: number
+        labelFontSize: number; labelLineHeight: number; labelPadding: number
+        labelHorizontalAlign?: string; labelVerticalAlign?: string
+        checkboxStyle?: Record<string, string>; labelCheckboxStyle?: Record<string, string>
+    }
+    const plain = shape.type === 'text'
+    const baseSize = plain ? display.fontSize : display.labelFontSize *
+        (shape.type === 'note' ? shape.props.fontSizeAdjustment ?? 1 : 1)
+    const lineHeight = plain ? display.lineHeight : display.labelLineHeight
+    const align = plain ? shape.props.textAlign : display.labelHorizontalAlign ?? 'center'
+    const pad = plain ? 0 : display.labelPadding * scale
+    const children = 'children' in geometry
+        ? geometry.children as { isLabel: boolean; bounds: typeof geometry.bounds }[] : []
+    const box = shape.type === 'arrow' ? children.find(child => child.isLabel)?.bounds
+        : shape.type === 'note' ? children[0]?.bounds
+          : shape.type === 'geo' ? { x: 0, y: 0, w: shape.props.w, h: shape.props.h + shape.props.growY }
+            : geometry.bounds
+    if (!box) return null
+    const available = Math.max(1, (box.w - 2 * pad) / scale)
+    const width = plain || shape.type === 'arrow' ? Math.ceil(available) : available
+    const measured = measureRichProjection(editor, fonts, rich, {
+        family, fontSize: baseSize, scale, width, align, lineHeight, fitContent: !plain,
+        checkboxStyle: plain ? display.checkboxStyle : display.labelCheckboxStyle,
+    })
+    if (!measured) return null
+    // The SDK centers the rounded-up text width on the arrow handle.
+    const x = box.x + pad + (shape.type === 'arrow' ? (available - width) * scale / 2 : 0)
+    const y = plain ? box.y : display.labelVerticalAlign === 'start' ? box.y + pad
+        : display.labelVerticalAlign === 'end' ? box.y + box.h - pad - measured.height
+          : box.y + (box.h - measured.height) / 2
+    return { x, y, box, font, fontSize: baseSize * scale, measured }
 }
 
 function colorOf(shape: TLShape): string {
@@ -232,11 +282,11 @@ function colorOf(shape: TLShape): string {
 // A new version prevents reuse of old geometry on the next content edit.
 // Opening or replaying a page only restores its accepted projection.
 const PROJECTION_VERSION: Record<string, number> = {
-    text: 5,
-    geo: 8,
-    arrow: 8,
+    text: 6,
+    geo: 9,
+    arrow: 9,
     line: 6,
-    note: 8,
+    note: 9,
     draw: 6,
     highlight: 4,
 }
@@ -249,7 +299,10 @@ export function projectionRevision(type: TLShape['type'], t: Mat, saved: object,
             ? { ...props, richText: canonicalRichText(props.richText) }
             : saved
     const json = JSON.stringify({
-        v: PROJECTION_VERSION[type] ?? 1,
+        // A blank shape's contour did not change. Preserve CLI eligibility
+        // for those existing objects while upgrading actual label layouts.
+        v: (type === 'geo' || type === 'note' || type === 'arrow') &&
+            !hasLabelContent(props.richText) ? 8 : PROJECTION_VERSION[type] ?? 1,
         p, route,
         // Position rounds on the native grid, after transforming each
         // point. A small edit can cross that grid at any subpixel offset.
@@ -268,11 +321,19 @@ export function projectionFamily(shape?: TLShape): ProjectionFamily {
     return family === 'sans' || family === 'serif' || family === 'mono' ? family : 'draw'
 }
 
-function needsProjectionFont(shape?: TLShape): boolean {
-    if (!shape) return false
-    if (shape.type === 'text') return true
-    return (shape.type === 'geo' || shape.type === 'arrow' || shape.type === 'line' || shape.type === 'note') &&
-        !!extractPlainText(shape.props as { richText?: unknown; text?: string }).trim()
+// ArrowShapeUtil uses the SDK's internal isEmptyRichText predicate, not
+// trim(). A space, hard break or second paragraph masks the shaft even
+// when it emits no glyphs. Ignore the editor's transient empty input box.
+function hasLabelContent(rich: unknown): boolean {
+    if (typeof rich === 'string') return true // legacy serialized rich text
+    const blocks = (rich as TLRichText | undefined)?.content
+    return !!blocks && (blocks.length > 1 || !!(blocks[0] as { content?: unknown[] } | undefined)?.content?.length)
+}
+
+function needsLabel(shape: TLShape, text: string): boolean {
+    if (text.trim()) return true
+    const rich = shapeRichText(shape)
+    return !!rich && richProjection(rich, projectionFamily(shape)).paintsBlank
 }
 
 function shapeRichText(shape: TLShape): TLRichText | undefined {
@@ -286,10 +347,13 @@ function shapeRichText(shape: TLShape): TLRichText | undefined {
 }
 
 export function projectionKeys(shape: TLShape): Iterable<ProjectionFontKey> {
-    if (!needsProjectionFont(shape)) return []
+    if (shape.type !== 'text' && shape.type !== 'geo' && shape.type !== 'arrow' && shape.type !== 'note') return []
     const family = projectionFamily(shape)
     const rich = shapeRichText(shape)
-    return rich ? richProjection(rich, family).fonts : [family]
+    const projection = rich && richProjection(rich, family)
+    if (!projection?.paintsBlank && !(shape.type === 'arrow' && hasLabelContent(rich)) &&
+        !extractPlainText(shape.props).trim()) return []
+    return projection?.fonts ?? [family]
 }
 
 export function extractPlainText(props: { richText?: unknown; text?: string }): string {

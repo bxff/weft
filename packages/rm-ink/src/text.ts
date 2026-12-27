@@ -311,10 +311,18 @@ function wrapParagraph(para: string, maxW: number, advanceOf: (ch: string) => nu
     return lines
 }
 
+// Fallback selection uses NFC. Match it at outline and advance lookup
+// even for a single source code point such as the Angstrom sign.
+function outlineCharacter(char: string): string {
+    if (char.charCodeAt(0) < 128) return char
+    const normalized = char.normalize('NFC')
+    return [...normalized].length === 1 ? normalized : char
+}
+
 /** Match placement and wrap calculation, including the missing-glyph fallback. */
 function glyphAdvance(font: Font, fontSize: number, ch: string): number {
     try {
-        const glyph = font.charToGlyph(ch)
+        const glyph = font.charToGlyph(outlineCharacter(ch))
         return ((glyph.advanceWidth ?? 0) / font.unitsPerEm) * fontSize
     } catch {
         return fontSize * 0.5
@@ -379,9 +387,12 @@ export function textToGlyphParts(
             for (const path of fallback.paths) {
                 strokes.push({ points: polylineToPoints(mapToRmSpace(path, shape), { width }), color })
             }
-        } else if (!composed || srcIdx === start) try {
+        // Gecko can assign the full width of e + combining acute to the
+        // accent's range, leaving the base with no rectangle. Paint the
+        // composed outline once, at the first measured cell in the cluster.
+        } else if (!composed || !grouped.has(start)) try {
             if (composed) ch = composed
-            const glyph = face.charToGlyph(ch)
+            const glyph = face.charToGlyph(outlineCharacter(ch))
             const path = glyph.getPath(x, baseline, size)
             const strokeWidth = Math.max(0.3, size * 0.04)
             const width = wireWidth(strokeWidth)
@@ -423,7 +434,9 @@ export function textToGlyphParts(
     }
 
     // Browser-measured spans: place glyphs exactly where the DOM put them.
-    if (box.spans?.length) {
+    // An empty measured run (e.g. a zero-width space) deliberately has
+    // no ink. Only absent spans should fall back to font advances.
+    if (box.spans) {
         // CODE-POINT cursor, never raw string indexing: partKey indices are
         // consumed by repairText's [...text] filter (code points), and raw
         // source[i]/indexOf are UTF-16 offsets — one emoji before a glyph
@@ -547,10 +560,7 @@ export function measureText(font: Font, layout: TextLayout): { width: number; he
     let width = 0
     for (const line of lines) {
         let w = 0
-        for (const ch of line) {
-            const glyph = font.charToGlyph(ch)
-            w += ((glyph.advanceWidth ?? 0) / font.unitsPerEm) * layout.fontSize
-        }
+        for (const ch of line) w += glyphAdvance(font, layout.fontSize, ch)
         width = Math.max(width, w)
     }
     return { width, height: lines.length * layout.fontSize * lineHeight }

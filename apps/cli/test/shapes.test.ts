@@ -6,6 +6,7 @@ import type { OverlayDocument } from '../../../packages/sync-engine/src/types'
 import { edits, ops } from '../src/ink'
 import { scene } from '../src/scene'
 import { projectObject } from '../src/project'
+import { shapeDetails } from '../src/shapes'
 
 const authorUuid = crypto.randomUUID()
 function sheet() {
@@ -51,6 +52,74 @@ for (const item of examples) test('editable ' + item.kind + ' projects, updates 
     expect(removed.strokes).toEqual([mark])
     expect(removed.shapes).toHaveLength(0)
     expect(overlay.tombstones?.[shapeId]).toBeDefined()
+})
+
+test('plain editing accepts normalized defaults but cannot discard direction, lists or checks', () => {
+    const { write, read, overlay } = sheet()
+    const layer = read().layers[0]!.id
+    write({ type: 'create_shape', kind: 'text', x: 0, y: 0, layer, text: 'ABC' })
+    const original = overlay.shapes[0]!
+    const rich = (node: object) => ({ ...original, props: {
+        ...original.props as object, richText: { type: 'doc', content: [node] },
+    } })
+    const p = { type: 'paragraph', content: [{ type: 'text', text: 'ABC' }] }
+    const plain = shapeDetails(original)
+    expect(plain).toMatchObject({ text: 'ABC' })
+    expect(shapeDetails(rich({ ...p, attrs: { dir: 'auto', deviceStyle: null, deviceIndent: null } }))).toEqual(plain)
+    for (const node of [
+        { ...p, attrs: { dir: 'rtl' } }, { ...p, attrs: { dir: 'ltr' } },
+        { type: 'orderedList', attrs: { start: 3 }, content: [{ type: 'listItem', content: [p] }] },
+        { type: 'taskList', content: [{ type: 'taskItem', attrs: { checked: true }, content: [p] }] },
+    ]) {
+        overlay.shapes[0] = rich(node)
+        expect(shapeDetails(overlay.shapes[0]!)).toBeUndefined()
+        expect(read().shapes[0]!.editable).toBe(false)
+        expect(() => write({ type: 'update_shape', shapeId: original.shapeId, text: 'XYZ' })).toThrow()
+        expect(overlay.shapes[0]).toEqual(rich(node))
+    }
+})
+
+test('headless writes reject partial or missing glyphs without touching an existing projection', () => {
+    const { doc, overlay, read, write } = sheet()
+    const layer = read().layers[0]!.id
+    const create = { type: 'create_shape', kind: 'geo', geo: 'rectangle', text: 'ABC', layer, x: 0, y: 0, w: 150, h: 120 }
+    const before = write(create)
+    const shapeId = before.shapes[0]!.shapeId
+    const bytes = doc.serialize()
+    const original = structuredClone(overlay)
+    expect(original.shapes[0]!.rendered.filter(p => p.partKey.startsWith('label:'))).toHaveLength(3)
+    for (const [w, h] of [[8, 8], [20, 20], [72, 50]]) {
+        expect(() => write({ ...create, w, h })).toThrow(/clipped/)
+        expect(() => write({ type: 'update_shape', shapeId, w, h })).toThrow(/clipped/)
+    }
+    for (const ch of ['\t', '\r', '\r\n', '\u200b', '\u2060', '\u00ad', '\u202a', '\u2028']) {
+        const text = 'A' + ch + 'B'
+        expect(() => write({ type: 'create_shape', layer, x: 0, y: 0, kind: 'text', text })).toThrow(/browser/)
+        expect(() => write({ type: 'update_shape', shapeId, text })).toThrow(/browser/)
+    }
+    expect(doc.serialize()).toEqual(bytes)
+    expect(overlay).toEqual(original)
+    expect(read().shapes).toEqual(before.shapes)
+    write({ type: 'update_shape', shapeId, text: 'A B\nC' })
+    expect(overlay.shapes[0]!.rendered.filter(p => p.partKey.startsWith('label:')).map(p => p.partKey))
+        .toEqual(['label:glyph:0', 'label:glyph:2', 'label:glyph:4'])
+})
+
+test('plain labels paint canonical equivalents identically with original erase offsets', () => {
+    const render = (text: string) => {
+        const { write, read, overlay } = sheet()
+        const layer = read().layers[0]!.id
+        const scene = write({ type: 'create_shape', kind: 'geo', geo: 'rectangle', text, w: 240, h: 150,
+            dash: 'solid', x: 0, y: 0, layer })
+        expect(scene.shapes[0]).toMatchObject({ editable: true, fields: { text } })
+        return overlay.shapes[0]!.rendered.filter(p => p.partKey.startsWith('label:'))
+    }
+    const reference = render('ÅKéZ')
+    const variants = render('ÅKe\u0301Z')
+    expect(reference.map(p => p.contentHash)).toEqual(variants.map(p => p.contentHash))
+    expect(variants.map(p => [p.partKey, p.sourceLength ?? 1])).toEqual([
+        ['label:glyph:0', 1], ['label:glyph:1', 1], ['label:glyph:2', 2], ['label:glyph:4', 1],
+    ])
 })
 
 test('older props, bound shapes, hidden, shared and detached projections stay protected', () => {

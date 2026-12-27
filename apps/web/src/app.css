@@ -1084,6 +1084,13 @@
 .wf-notebook .tl-container {
     --tl-color-background: var(--wf-editor-background);
 }
+/* tldraw supplies heading line height and margins but expects the browser's
+   heading scale and bold face. Undo preflight in both its measuring DOM and
+   the canvas. Device text has its own paragraph metrics. */
+.tl-container .tl-rich-text :where(h1, h2, h3, h4, h5, h6) {
+    font-size: revert;
+    font-weight: revert;
+}
 :is(.wf-notebook-header, .wf-dock) {
     position: fixed;
     top: var(--wf-chrome-top);
