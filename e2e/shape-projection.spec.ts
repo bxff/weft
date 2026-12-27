@@ -13,6 +13,12 @@ type ShapeId = ReturnType<Editor['getSelectedShapeIds']>[number]
 const profile = { serviceWorkers: 'block', viewport: { width: 1440, height: 1024 }, deviceScaleFactor: 1 } as const
 test.use({ ...profile, trace: 'off', screenshot: 'off', video: 'off' })
 
+async function syncEditor(page: Page) {
+    await button(page, 'Sync').click()
+    await expect(button(page, 'Sync')).toBeEnabled({ timeout: 90_000 })
+    await expect(page.getByRole('alert')).toHaveCount(0)
+}
+
 async function freshEditor(browser: Browser, key: string, name: string, check: (page: Page) => Promise<void>) {
     const page = await browser.newPage(profile)
     try {
@@ -20,6 +26,8 @@ async function freshEditor(browser: Browser, key: string, name: string, check: (
         await unlock(page, key)
         await openEditor(page, name)
         await check(page)
+        // Finish uploading before discarding this temporary browser profile.
+        await syncEditor(page)
         await button(page, 'Close').click()
         await expect(button(page, name)).toBeVisible()
     } finally {
@@ -159,6 +167,7 @@ test('SDK arrows, dashed corners, a flipped geo and a cubic line survive native 
     await expect(arrows(page)).toHaveCount(9)
     const first = await download(page)
     await compareGrid(page, first)
+    await syncEditor(page)
     await button(page, 'Close').click()
     await expect(button(page, 'Paths')).toBeVisible()
     let edited: typeof first = []
@@ -242,6 +251,7 @@ test('a bound elbow reroutes around a taller target with neither terminal moving
         editor.updateShape({ id: target as ShapeId, type: 'geo', x: -160, y: 125, props: { w: 160, h: 190 } })
     }, ids)
     const taller = await checkRoute(page, 351)
+    await syncEditor(page)
     await button(page, 'Close').click()
     await expect(button(page, 'Elbow')).toBeVisible()
     await freshEditor(browser, key, 'Elbow', async other => {
@@ -272,6 +282,7 @@ test('collapsing a labeled arrow retires its ink and keeps the source editable a
     expect(first.length).toBeGreaterThan(5)
     await setLength(0)
     expect(await download(page)).toHaveLength(0)
+    await syncEditor(page)
     await button(page, 'Close').click()
     await expect(button(page, 'Collapsed')).toBeVisible()
     await openEditor(page, 'Collapsed')
