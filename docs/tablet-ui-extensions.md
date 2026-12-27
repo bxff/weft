@@ -4,6 +4,43 @@
 
 An update can preserve the extension, remove just the extension, or take down the editor with it. Only the first two outcomes are acceptable. We cannot promise the first on every future release. Keep [automatic updates](https://support.remarkable.com/s/article/Here-s-how-reMarkable-rolls-out-software-updates) on, even if no compatible extension is available. Never put an extension on the path to boot, unlock, input, saving, sync or the next update.
 
+## The safety test for a new Page overview action
+
+**We have no evidence to qualify a stock Xochitl build.** The application must already offer a place for a command and control when it appears, runs and disappears. The [developer documentation](https://developer.remarkable.com/documentation/software-stack) puts unlock in Xochitl on encrypted tablets. The [stock sync protocol implemented by Weft](../device/rmsyncd/src/dbus.rs) has no such command request. Our limited read-only check on one Paper Pro found no advertised selection action on the synchronizer. This is evidence about one interface and one observation. It cannot rule out private mechanisms. Installing an in-process bridge would make that bridge part of the editor's failure path.
+
+Four distinct questions matter. Protecting the executable answers only the first.
+
+| If the integration fails… | Required property | What can establish it |
+| --- | --- | --- |
+| Can it change the installed system? | No installer, startup hook, binary, setting, updater, boot slot or system service writable by a package. | Authority review and OS enforcement. A digest comparison alone covers only the observed files at two instants. |
+| Does the editor still start and unlock? | No dependency on extension readiness, storage, a helper, a response or recovery logic. | Startup graph and cold boot with all optional files absent. A watchdog that runs later cannot fix the first blocked unlock. |
+| Can a user keep writing? | The editor owns controls, pen input, dismissal and saving. No guest code, synchronous RPC or unbounded work on its event loop. | Exercise actual input and saves while a peer stops responding or is killed. Test changes between press and release. |
+| What happens to existing notes? | The package receives no files, ink, identifiers, credentials or write primitives. The effect is read-only and limited to the current selection. | Compare page order, content and selection, then reopen. Any feature that writes needs a different decision. |
+
+### A smaller interface than a plug-in loader
+
+The [Qt Quick fixture](../tools/tablet-ui-lab/Selection.qml) models what an application vendor could supply. Its **Compare drafts** button pairs the first half of a selection with the second half. Select pages 1, 3, 4 and 6 and the result is 1 beside 4, then 3 beside 6. The application renders only its own thumbnails. The whole [developer contribution](../tools/tablet-ui-lab/drafts.pairs) is 24 bytes. Each of four lines lists the order for two, four, six or eight selected pages. For example, `1324` refers to positions within the selection. A user can review every case in advance.
+
+The [owner](../tools/tablet-ui-lab/selection.py) holds the approved digest, label and privileges. The proposal includes no package code, fonts, rendering language, coordinates, tap handler, launch path or general-purpose data channel. The owner accepts one complete, approved permutation table. It never consults a helper during a tap. Changing the ordering requires a new review. A new kind of effect requires a new owner capability. A browser, pen remapper or KOReader needs a different interface.
+
+1. Start with the action absent. Only an unlocked owner with an exact qualified offer and local approval can begin. The two test offers are fictional. Real tablets have no adapter.
+2. Keep the ordered selection private. Accept one matching reply within two seconds without blocking the UI. Never retry automatically. Unknown formats, corrupt bytes, wrong approval, incomplete replies, failed senders and timeouts leave the command unavailable.
+3. A fresh control has a 30-second lease. Its identity must match on press and release. Dismissal, any document or selection change, lock, loss of approval, update or rollback discards the previous grant and preview. A known version can use the same reviewed bytes again with a fresh grant. Recheck the deadline on use even if a timer was delayed.
+4. A real owner would need authoritative lifecycle events, revocation on suspend, trusted compatibility and policy state, a bounded input queue and resource isolation. The lab uses a fixed local receipt and a monotonic clock. Both tests and the offscreen UI can advance the clock to exercise expiry. It does not implement authenticated firmware detection, secure storage, a distribution protocol or an OS sandbox for native code.
+
+### What failed and what kept working
+
+The [offscreen driver](../tools/tablet-ui-lab/qt_selection.py) runs real Qt Quick with synthetic pages, synthetic lock state and a temporary ink file. On cold start, the owner opens, unlocks and saves before any provider runs. It saves again even when the package is missing, is a pipe with no writer or is 128 MiB long. Lock cancels a pending pen stroke and a pending selection. An expired preview closes and an expired press cannot activate. A negative control waits synchronously for 200 ms on a separate stalled child. No Qt timer callbacks run during that wait. With the same stalled child and a nonblocking handoff, the timer advances, a stroke renders and saves, and the test unlocks and reselects pages. A dead sender, short or excess output, unapproved layout, blocked writer and timeout each leave the command absent. Closing and rebuilding the window recovers seven marks and accepts another. The harness uses fixed child programs for faults. It executes no downloaded extension. The driver hashes only the trusted owner sources at the start and end. Only the child opens the package, with a 25-byte read limit. The source hashes check for changes to those three files. They cannot prove isolation.
+
+The [contract tests](../tools/tablet-ui-lab/test_selection.py) cover 41,066 valid **individual row** permutations and all 6,120 one-byte substitutions of the approved package, plus stale responses, interrupted presses, expiry, permission changes and drift. These are finite tests of a deliberately small language. They do not cover arbitrary native code, real boot, physical unlock, e-ink timing, the proprietary editor or future updates.
+
+To reproduce, install the ordinary lab requirements described [below](#reproduce-without-a-tablet). Only the Qt test needs the extra dependency. Use a new output directory for the optional screenshots. To exercise only startup and ordinary editing with the package absent or damaged, use `--startup-only` in place of the directory.
+
+```sh
+"$out/env/bin/python" -m pip install PySide6-Essentials==6.10.2
+"$out/env/bin/python" -B "$lab/qt_selection.py" "$out/qt"
+```
+
 ## A command reached through the stock UI
 
 A developer can build a **workflow** around an action Xochitl already knows. For example, Vellum's [Create document from pages](https://github.com/vellum-dev/vellum/blob/e84555b26a4721d2e3b3d9e3ffc44c31cdbc463a/packages/create-document-from-pages/VELBUILD) adds an item to Page overview → More. That recipe requires the resource rebuilder, Librarian, Qt Command Executor, rm-pdfium and software in `[3.27, 3.30)`. Try to preserve its useful result without placing anything inside the editor.
@@ -200,6 +237,21 @@ A full reader needs more than a toolbar slot. A vendor compositor would have to 
 Weft [recognizes a complete sync protocol](../device/rmsyncd/src/dbus.rs) and [refuses unknown interfaces before claiming the bus](../device/rmsyncd/tests/bus_disconnect.rs). [Paired mode](../device/rmsyncd/src/paired.rs) checks a pinned binary and working library. Its [stock worker](../device/rmsyncd/src/stock_worker.rs) uses a private bus, mount namespace, writer lease, identity checks and bounded startup. Copy the verification and isolation principles. The [normal install](../device/rmsyncd/README.md) replaces stock sync and [paired OTA handling](../apps/cli/src/paired-firmware.ts) can condition a slot switch. Both would give UI extensions excessive authority. Never link a plugin into `rmsyncd`, reuse its bus name, service hooks, credentials or mounts, or make its health contingent on the UI.
 
 In Weft's existing [private-bus tests](../device/rmsyncd/tests/bus_disconnect.rs), all four cases passed locally, including disconnect, restart and refusal of an unknown interface. They establish the behavior of the sync worker on test buses. They offer no evidence that a tablet UI can be isolated the same way.
+
+### A separate process can still affect startup
+
+The [ordinary Weft unit](../apps/cli/src/cli.ts#L413-L432) and its [editor configuration](../apps/cli/src/cli.ts#L733-L741) distinguish a broken binary from a blocked start. Xochitl has `Wants=weft.service` and `After=weft.service`. The [paired generator](../apps/cli/src/paired-service.ts) puts the paired service after Xochitl and binds the service to the editor in that direction. With [systemd ordering](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit), a weak requirement permits a failed peer. An ordered start can still wait for conditions and pre-start tasks. [Type=simple](https://www.freedesktop.org/software/systemd/man/259/systemd.service.html) also means startup can complete before the launched program is ready.
+
+In a disposable ARM64 Debian 13 guest with systemd 257 and no network adapter, I reproduced those dependency edges with synthetic services. The editor fixture accepts a mark and flushes it to a file. These were service start transactions after guest boot. The experiment did not execute Weft's installer, firmware handling, a real unlock or Xochitl.
+
+| Fault | Observation |
+| --- | --- |
+| Missing executable, crash with restart or unresponsive main process | For both graphs the same editor process saved a mark before and after the optional service stopped. This cannot test an editor waiting for a real D-Bus reply. |
+| Held `ExecCondition` or `ExecStartPre` in the ordinary graph | The editor had not started while the gate was held. Releasing it allowed the editor to run. With no ordering or requirement edge between the two fixtures, the editor saved while the same pre-start operation was held. |
+| Same-privilege process beside four writable dummy files | It could open all four for reading and writing. A separate dynamic user with a restricted mount namespace, explicit inaccessible paths, no new privileges, private devices and resource limits was denied all eight opens. Neither probe wrote to the files. |
+| Worker exceeded a verified 64 MiB cgroup limit with swap disabled | A 96 MiB allocation ended the helper with `oom-kill`. The same editor PID saved before launch, while the helper was active and after it exited. |
+
+These results rule out two shortcuts. A process boundary alone grants no filesystem protection. An optional service can still delay the editor through the ordering graph. Any vendor-owned delivery service would need its own credentials and limits, no writable system or document paths, no raw display or input and no dependency from boot, unlock, saving, sync or the updater. [Mount restrictions](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec) and [cgroup limits](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control) require verification on the actual platform. The guest results provide no evidence of their availability or configuration on a tablet.
 
 **Start from the running owner every time.** An immediate reboot can fall between samples of a [staged-update poller](../device/rmsyncd/src/ab_survival.rs#L23-L46), and a rollback can skip staging altogether. [Vellum re-enablement](https://github.com/vellum-dev/vellum-cli/blob/4d9079de0f23f36399f3ec4b81b2f6cb1b4546f4/src/commands/reenable.rs#L54-L101) can leave a completion marker even when a hook reports failure. A saved compatibility result can inform a preview. It cannot make a panel appear. Require a new owner observation at startup, reconnect and after any change to the installed integration. If the owner cannot establish the current state, leave the panel absent.
 
