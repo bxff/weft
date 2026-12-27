@@ -240,6 +240,177 @@ test('simultaneous tabs share owner connections, hand off on hide, and stop offl
         await feeds(page, 0)
     })
 
+test('offline siblings hand off verified edits on the open canvas without interrupting input', async ({ page, context, browser }) => {
+    await observe(page)
+    const code = await createLibrary(page)
+    await createItem(page, 'Offline')
+    await openNotebook(page, 'Offline')
+    await label(page, 'Base')
+    const peer = await context.newPage()
+    await observe(peer)
+    await peer.goto('/library')
+    await openNotebook(peer, 'Offline')
+    const synced = (tab: Page) => tab.getByText('Synced with Weft.', { exact: true })
+    const shape = (tab: Page, text: string) => tab.locator('.tl-shape[data-shape-type=text]').filter({ hasText: text })
+    await expect(shape(peer, 'Base')).toHaveText('Base')
+    await expect(synced(peer)).toBeVisible()
+    await context.setOffline(true)
+    for (const tab of [page, peer]) {
+        await feeds(tab, 0)
+        await countOutboxWrites(tab)
+        await expect(tab.getByText('Editing offline.', { exact: true })).toBeVisible()
+    }
+    let requests = 0
+    context.on('request', request => { if (new URL(request.url()).pathname.startsWith('/api/')) requests++ })
+    const write = async (text: string, y: number) => {
+        const before = await count(page, 'writes')
+        await writeLabel(page, text, y)
+        await expect.poll(() => count(page, 'writes')).toBeGreaterThan(before)
+    }
+
+    // A slow local read must still be adopted after the network deadline.
+    await peer.evaluate(() => {
+        const timeout = AbortSignal.timeout.bind(AbortSignal)
+        AbortSignal.timeout = ms => !navigator.onLine && ms === 20_000 ? AbortSignal.abort() : timeout(ms)
+    })
+    await write('Visible', 160)
+    await expect(shape(peer, 'Visible')).toHaveText('Visible', { timeout: 3000 })
+    expect(await count(peer, 'writes')).toBe(0)
+    await expect(synced(peer)).toBeHidden()
+
+    // Interrupt one real read. Subsequent handoffs must preserve input
+    // even after the receiving tab has read the sibling's save body.
+    await peer.evaluate(() => {
+        const get = IDBObjectStore.prototype.get
+        let interrupt = true
+        IDBObjectStore.prototype.get = function (key) {
+            const request = get.call(this, key)
+            const tx = this.transaction
+            if (tx.mode === 'readonly' && typeof key === 'string' && key.includes('/save/')) {
+                if (interrupt) {
+                    interrupt = false
+                    tx.addEventListener('abort', () => document.body.dataset.interrupted = 'yes')
+                    tx.abort()
+                } else tx.addEventListener('complete', () => document.body.dataset.replayed = 'yes')
+            }
+            return request
+        }
+    })
+    await write('Retry', 310)
+    await expect(peer.locator('body')).toHaveAttribute('data-interrupted', 'yes')
+    await expect(shape(peer, 'Retry')).toHaveText('Retry', { timeout: 3000 })
+
+    const defer = async (text: string, y: number, release: () => Promise<void>) => {
+        await peer.evaluate(() => { delete document.body.dataset.replayed })
+        await write(text, y)
+        await expect(peer.locator('body')).toHaveAttribute('data-replayed', 'yes')
+        await expect(shape(peer, text)).toHaveCount(0)
+        await release()
+        await expect(shape(peer, text)).toHaveText(text, { timeout: 3000 })
+    }
+    const box = (await canvas(peer).boundingBox())!
+    await peer.mouse.move(box.x + 150, box.y + 340)
+    await peer.mouse.down()
+    await defer('Pressed', 210, () => peer.mouse.up())
+
+    await button(peer, 'Page 1').click()
+    await defer('Picking', 420, async () => {
+        await expect(peer.getByRole('navigation', { name: 'Pages' })).toBeVisible()
+        await peer.keyboard.press('Escape')
+    })
+
+    await button(peer, 'Text — T').click()
+    await peer.mouse.click(box.x + box.width / 2, box.y + 370)
+    const input = peer.locator('.tl-shape[data-shape-type=text] [contenteditable=true]')
+    await expect(input).toBeFocused()
+    await peer.keyboard.type('My')
+    // Let the other canvas adopt the first part before clicking on it.
+    await expect(shape(page, 'My')).toHaveText('My', { timeout: 3000 })
+    await expect(input).toBeFocused()
+    await defer('Remote', 470, async () => {
+        await expect(input).toBeFocused()
+        await peer.keyboard.type(' draft')
+        await canvas(peer).click({ position: { x: 210, y: 340 } })
+    })
+    await expect(shape(page, 'My draft')).toHaveText('My draft', { timeout: 3000 })
+
+    // Receiving another tab's edit must never add another write.
+    const localWrites = await count(peer, 'writes')
+    expect(localWrites).toBeGreaterThan(0)
+    await show(peer, false)
+    await write('While hidden', 560)
+    await show(peer, true)
+    await expect(shape(peer, 'While hidden')).toHaveText('While hidden', { timeout: 3000 })
+    await expect(synced(peer)).toBeHidden()
+    await expect(synced(page)).toBeHidden()
+    expect(await count(peer, 'writes')).toBe(localWrites)
+    expect(requests).toBe(0)
+    await page.close()
+    await context.setOffline(false)
+    await expect(synced(peer)).toBeVisible({ timeout: 12_000 })
+    const fresh = await browser.newPage()
+    try {
+        await login(fresh)
+        await unlock(fresh, code)
+        await openNotebook(fresh, 'Offline')
+        for (const tab of [peer, fresh]) {
+            await expect(tab.locator('.tl-shape[data-shape-type=text]')).toHaveCount(8)
+            for (const text of ['Base', 'Visible', 'Retry', 'Pressed', 'Picking', 'Remote', 'My draft', 'While hidden'])
+                await expect(shape(tab, text)).toHaveText(text)
+        }
+    } finally { await fresh.close() }
+})
+
+test('turning a page during offline sibling replay still refreshes the new canvas', async ({ page, context }) => {
+    await createLibrary(page)
+    await createItem(page, 'Pages')
+    await openNotebook(page, 'Pages')
+    await button(page, 'Page 1').click()
+    await button(page, 'Create new page').click()
+    await expect(button(page, 'Page 2')).toBeVisible()
+    await label(page, 'Second page')
+    const peer = await context.newPage()
+    await observe(peer)
+    await peer.goto('/library')
+    await openNotebook(peer, 'Pages')
+    if (await button(peer, 'Page 2').count()) await button(peer, 'Previous page').click()
+    await expect(button(peer, 'Page 1')).toBeVisible()
+    await expect(peer.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    await context.setOffline(true)
+    await expect(peer.getByText('Editing offline.', { exact: true })).toBeVisible()
+
+    // Hold delivery to the reader after IndexedDB completed the transaction.
+    // Navigation cancels the pending handoff while the editor is still open.
+    await peer.evaluate(() => {
+        const get = IDBObjectStore.prototype.get
+        IDBObjectStore.prototype.get = function (key) {
+            const request = get.call(this, key)
+            const tx = this.transaction
+            if (tx.mode === 'readonly' && typeof key === 'string' && key.includes('/save/')) {
+                IDBObjectStore.prototype.get = get
+                request.addEventListener('success', () => {
+                    const done = tx.oncomplete!
+                    tx.oncomplete = event => {
+                        window.weftWatch.held = true
+                        window.weftWatch.release = () => done.call(tx, event)
+                    }
+                })
+            }
+            return request
+        }
+    })
+    await writeLabel(page, 'Sibling', 160)
+    await held(peer)
+    await button(peer, 'Next page').click()
+    await expect(peer.getByText('Working…', { exact: true })).toBeVisible()
+    await peer.evaluate(() => window.weftWatch.release!())
+    await expect(button(peer, 'Page 2')).toBeVisible()
+    const text = peer.locator('.tl-shape[data-shape-type=text]')
+    for (const label of ['Second page', 'Sibling'])
+        await expect(text.filter({ hasText: label })).toHaveText(label, { timeout: 3000 })
+    await expect(peer.getByText('Editing offline.', { exact: true })).toBeVisible()
+})
+
 test('a cached notebook checks for changes on reopen without claiming an old page is synced', async ({ page, browser }) => {
     await observe(page)
     const code = await createLibrary(page)

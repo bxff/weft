@@ -164,6 +164,7 @@
         if (field === 'content' || field === 'lastModified' || field === 'lastOpened') schedule(650, true)
         if (document.hidden) return
         if (field === 'directory') requestCheck(0)
+        if (field === 'content' && watchedBook && !navigator.onLine) hint()
         // Another tab may have delivered our last edit. A receipt can
         // prompt a check, but only exchange() can confirm this canvas.
         if (field === 'size' && canvas && !canvas.preview && !access.localOnly && (background || awaitingReceipt())) {
@@ -386,14 +387,28 @@
     })
 
     async function poll(stop: AbortSignal) {
-        const deadline = AbortSignal.timeout(20_000)
-        const signal = AbortSignal.any([stop, deadline])
         let update = false, checked = false
         // Firefox can recover connectivity after an offline reload without
         // dispatching an online event to the new document.
         connected = navigator.onLine
+        const deadline = connected ? AbortSignal.timeout(20_000) : undefined
+        const signal = deadline ? AbortSignal.any([stop, deadline]) : stop
         const open = library
         const current = () => !signal.aborted && access.current() && open === library
+        if (!connected) {
+            if (!open || !watchedBook || archivedBranch || !access.signedIn()) return
+            // IndexedDB can abort a read. Retry this hint once, even if
+            // preparing the page changed the verification state.
+            const retry = verification !== 'retry'
+            try { await exchange(signal, true) }
+            catch {
+                if (current()) {
+                    verification = 'retry'
+                    if (retry) pendingHint = true
+                }
+            }
+            return
+        }
         try {
             // A different browser can pause sync while this page is open.
             if (open && await open.refresh(signal) && current()) {
@@ -442,7 +457,7 @@
             // A timed-out pass consumed its hint. A quiet live feed may
             // never send another one. Navigation aborts need no retry.
             if (!stop.aborted && access.current() && !access.localOnly && open === library) {
-                if (deadline.aborted) paused = true
+                if (deadline?.aborted) paused = true
                 if (paused && !checked && watchedBook && !needsUpdate) {
                     if (verification !== 'retry') schedule(1000)
                     verification = 'retry'
@@ -460,6 +475,11 @@
         waitingForIdle = undefined
         hint()
     }
+    // Dismissing the page picker or finishing a rename has no canvas
+    // release event. An offline tab might get no further notifications.
+    $effect(() => {
+        if (header && !header.picking()) untrack(resumeHandoff)
+    })
     const awaitingReceipt = () => status === 'saved' || paused || deferred
     let outgoing = false
     function interval() {
@@ -481,7 +501,10 @@
             timer = undefined
             if (background) return // Its completion schedules the next pass.
             if (busy || branchDialog || editing?.kind === 'revise') return schedule(pendingHint ? 1000 : 5000)
-            if (!access.current() || document.hidden && !outgoing || !navigator.onLine) return schedule(5000)
+            // Offline, only a visible editor with a fresh hint needs the
+            // local journal. Keep the upload wakeup for reconnection.
+            const offline = !navigator.onLine
+            if (!access.current() || (offline ? document.hidden || !pendingHint : document.hidden && !outgoing)) return schedule(5000)
             const sending = outgoing
             pendingHint = false
             outgoing = false
@@ -495,7 +518,7 @@
                 receiptView = undefined
                 if (receipt && receipt === canvas && !access.localOnly && awaitingReceipt()) hint()
                 const changed = outgoing
-                outgoing ||= waiting || sending && paused
+                outgoing ||= waiting || sending && (offline || paused)
                 schedule(pendingHint ? 180 : changed ? 650 : interval())
             })
             background = { stop, task }
@@ -525,13 +548,13 @@
             : 'Weft couldn’t merge ' + held.length + ' versions. Check History.'
     }
 
-    async function exchange(signal: AbortSignal) {
+    async function exchange(signal: AbortSignal, local = false) {
         const { book } = session!
         const view = canvas!
         const parent = displayed
         const current = () => !access.localOnly && !signal.aborted && access.current() && canvas === view && displayed === parent
         let sharingIssue: string | undefined
-        if (branch && branches) {
+        if (!local && branch && branches) {
             const remote = await branches.exchange(signal).catch(cause => {
                 const issue = (cause as { sharing?: string })?.sharing
                 if (!issue) throw cause
@@ -551,9 +574,10 @@
                 return
             }
         }
-        const held = await book.exchangeEditor(undefined, signal)
+        const held = local ? await book.replayEditor() : await book.exchangeEditor(undefined, signal)
         if (!current()) return
         const target = book.editorUpdate()
+        if (local && !target) return
         if (target) verification = 'checking'
         else editor?.imagesOnline()
         if (!editor?.idleNotebook()) {
@@ -572,8 +596,11 @@
             const data = next < 0 ? undefined : await book.page(target, page, true)
             const idle = editor?.idleNotebook()
             if (!current()) return
-            if (!idle) waitingForIdle = view
-            if (header?.picking() || idle?.localRevision !== parent || repair !== book.editorRepair) return
+            if (!idle || header?.picking()) {
+                waitingForIdle = view
+                return
+            }
+            if (idle.localRevision !== parent || repair !== book.editorRepair) return
             const foreground = busy
             // A background handoff also replaces the header. Keep keyboard
             // focus after a rename unless the user moved to another control.
@@ -619,7 +646,7 @@
                 address()
             }
         }
-        if (signal.aborted || !access.current() || book !== session?.book) return
+        if (!held || signal.aborted || !access.current() || book !== session?.book) return
         const caughtUp = !book.editorUpdate()
         if (!pendingHint && caughtUp) verification = undefined
         status = book.main.disagreement
@@ -1064,7 +1091,9 @@
                 editor?.resumeInput()
             }
             if (library && !canvas) schedule(0)
-            else if (initial && watchedBook) requestCheck(0)
+            // Navigation can cancel the only local check for a committed
+            // sibling edit. Recheck the live canvas, never a History view.
+            else if (watchedBook && (initial || !navigator.onLine)) requestCheck(0)
             address(!options.replace)
         }
     }
@@ -1622,7 +1651,7 @@
 
 <svelte:window onhashchange={() => { pendingLink = true; opening?.stop.abort(cancelledOpen) }}
     onfocus={wake} onpageshow={wake} onpagehide={() => visiblePage = false}
-    ononline={wake} onoffline={() => connected = false}
+    ononline={wake} onoffline={() => { connected = false; hint() }}
     ondragover={drop} ondrop={drop} ondragleave={e => { if (!e.relatedTarget) fileTarget = '' }} />
 <svelte:document onvisibilitychange={wake} />
 

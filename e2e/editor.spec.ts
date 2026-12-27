@@ -316,26 +316,46 @@ test('Undo in the typed column edits just the local characters', async ({ page, 
     await expect(column).toContainText('Start today!')
 })
 
-test('Undo follows a restored character even after an offline tab changes writers', async ({ page, context }) => {
-    await createLibrary(page)
+async function sharedColumn(page: Page) {
+    const key = await createLibrary(page)
     await createItem(page, 'Shared')
     await openNotebook(page, 'Shared')
     await typeColumn(page, 'Start')
     await expect(page.getByText('Synced with Weft.')).toBeVisible()
-    const peer = await context.newPage()
+    const peer = await page.context().newPage()
     await peer.goto('/library')
     await openNotebook(peer, 'Shared')
+    await expect(peer.locator('[data-shape-type=device-text]')).toHaveText('Start')
+    await expect(peer.getByText('Synced with Weft.')).toBeVisible()
+    return { key, peer }
+}
+
+// On macOS Home scrolls the document in Firefox and WebKit.
+const columnStart = process.platform === 'darwin' ? 'Meta+ArrowLeft' : 'Home'
+
+test('Undo follows a restored character even after an offline tab changes writers', async ({ page, context }) => {
+    const { peer } = await sharedColumn(page)
+    // Delay the reader's visibility wakeup until both writers have saved
+    // against Start. Leave their shared journal and writer allocation live.
+    await peer.evaluate(() => Object.defineProperty(document, 'hidden', { value: true, configurable: true }))
     await context.setOffline(true)
     await page.bringToFront()
     await typeColumn(page, 'ABC')
     await peer.bringToFront()
-    // On macOS Home scrolls the document in Firefox and WebKit.
-    await typeColumn(peer, 'AB', process.platform === 'darwin' ? 'Meta+ArrowLeft' : 'Home')
+    await typeColumn(peer, 'AB', columnStart)
     const column = peer.locator('[data-shape-type=device-text]')
     await expect(column).toHaveText('ABStart')
     await typeColumn(peer, 'BStart', 'ControlOrMeta+a')
     await expect(column).toHaveText('BStart')
+    await page.bringToFront()
+    await expect(page.locator('[data-shape-type=device-text]')).toHaveText('BStartABC')
+    await peer.bringToFront()
+    await expect(column).toHaveText('BStart')
     await context.setOffline(false)
+    await peer.evaluate(() => {
+        Reflect.deleteProperty(document, 'hidden')
+        document.dispatchEvent(new Event('visibilitychange'))
+    })
     await button(peer, 'Sync').click()
     await expect(column).toHaveText('BStartABC', { timeout: 12000 })
     // The automatic pull can paint the text before manual Sync restores focus.
@@ -347,6 +367,42 @@ test('Undo follows a restored character even after an offline tab changes writer
     await button(peer, 'Close').click()
     await openNotebook(peer, 'Shared')
     await expect(column).toHaveText('StartABC')
+})
+
+test('native Undo and Redo keep sibling edits through live offline handoff and reconnect', async ({ page, context, browser }) => {
+    const { key, peer } = await sharedColumn(page)
+    const both = async (text: string) => {
+        for (const tab of [page, peer])
+            await expect(tab.locator('[data-shape-type=device-text]')).toHaveText(text)
+    }
+    await context.setOffline(true)
+    await typeColumn(page, 'ABC')
+    await both('StartABC')
+    await typeColumn(peer, 'AB', columnStart)
+    await both('ABStartABC')
+    await typeColumn(peer, 'BStartABC', 'ControlOrMeta+a')
+    await both('BStartABC')
+    await typeColumn(page, '!')
+    await both('BStartABC!')
+    for (const [action, text] of [
+        ['Undo', 'ABStartABC!'], ['Undo', 'StartABC!'],
+        ['Redo', 'ABStartABC!'], ['Redo', 'BStartABC!'],
+        // Reconnect with a different result than the pre-Undo page.
+        ['Undo', 'ABStartABC!'],
+    ] as const) {
+        await replay(peer, action)
+        await both(text)
+    }
+    await context.setOffline(false)
+    for (const tab of [page, peer]) await expect(tab.getByText('Synced with Weft.')).toBeVisible({ timeout: 12000 })
+    await both('ABStartABC!')
+    const fresh = await browser.newPage()
+    try {
+        await login(fresh)
+        await unlock(fresh, key)
+        await openNotebook(fresh, 'Shared')
+        await expect(fresh.locator('[data-shape-type=device-text]')).toHaveText('ABStartABC!')
+    } finally { await fresh.close() }
 })
 
 test('a second offline tab formats the characters created on its branch', async ({ page, context }) => {

@@ -2653,7 +2653,13 @@ export class Notebook {
         options:OpenOptions & { [verifyImport]?: (book:Notebook)=>Promise<void> }={}) {
         const preview=typeof access!=='string' && 'preview' in access
         const mode=typeof access==='string' ? access : preview ? access.preview : access.pdf
-        const connection={ store,token:(s:AbortSignal)=>credential(token,s),signal,generation:options.generation,
+        // A previously online editor can still need an evicted photo or
+        // original when adopting a sibling's journal. Keep it local offline.
+        const authorize = (s: AbortSignal) => {
+            if (store instanceof BrowserStorage && !navigator.onLine) throw new RelayUnavailable('Reconnect to open this document')
+            return credential(token, s)
+        }
+        const connection={ store,token:authorize,signal,generation:options.generation,
             replayProgress:options.replayProgress,budget:preview ? access.budget : undefined,editor:!preview,
             // Cover generation can reopen the same large paper just as the user
             // starts editing. It must yield between pieces too.
@@ -3058,6 +3064,16 @@ export class Notebook {
             this.displayed=target
             this.displayedRepair=prepared
             return target
+        })
+    }
+    // Read only this editor's authenticated journal. A local handoff
+    // neither publishes pending saves nor acknowledges a relay receipt.
+    replayEditor() {
+        return this.edit(async () => {
+            if (this.main.connection.guest || this.main.connection.shared) throw Error('Owner access required')
+            await this.active.local()
+            this.writable()
+            if (this.active.log.held()) throw Error('Waiting for missing saves')
         })
     }
     async exchangeEditor(_live=this.library,signal?:AbortSignal):Promise<string[]>{
