@@ -565,3 +565,65 @@ test('byte comparison checks only the requested views, including the first and l
         b[i] = a[i]!
     }
 })
+
+test('a batch only removes the exact committed representations across writers and tabs', async () => {
+    const db = new MemoryStorage()
+    const log = new LocalLog(db, stream, undefined, wrap)
+    const tab = new LocalLog(db, stream, undefined, wrap)
+    const first = await log.append(commit), second = await log.append(commit)
+    await log.retireWriter(first.save.writer)
+    const third = await log.append(commit), fourth = await tab.append(commit)
+    const retired = 'v3/' + stream + '/retired/' + first.save.writer
+    const newer = { ...first.save, generation: 1, seal: '5'.repeat(128), body: 'AQ==' }
+    await tab.retry(first.save, () => ({ save: newer, clock: first.clock }))
+    expect(await tab.ack(third.save)).toBeTrue()
+    const wrong = { ...fourth.save, signature: '9'.repeat(128) }
+    expect(await log.ackMany([first.save, second.save, third.save, wrong])).toBe(1)
+    expect(await db.get(retired)).not.toBeNull()
+    const pending = await tab.pending()
+    expect(pending).toHaveLength(2)
+    expect(pending).toContainEqual(newer)
+    expect(pending).toContainEqual(fourth.save)
+    expect(await log.ackMany([newer, fourth.save])).toBe(2)
+    expect(await db.get(retired)).toBeNull()
+    expect(await tab.ackMany(pending)).toBe(0)
+    expect(await tab.pending()).toEqual([])
+    expect(await tab.receipts()).toHaveLength(4)
+    expect(await tab.saved()).toHaveLength(4)
+})
+
+test('an interrupted local acknowledgement keeps the uncommitted suffix for restart', async () => {
+    const db = new MemoryStorage()
+    const log = new LocalLog(db, stream, undefined, wrap)
+    for (let i = 0; i < 259; i++) await log.append(commit)
+    const pending = await log.pending()
+    const update = db.update.bind(db)
+    let transactions = 0
+    db.update = (keys, change) => {
+        expect(keys.length).toBeLessThanOrEqual(257)
+        if (++transactions === 2) throw Error('interrupted drain')
+        return update(keys, change)
+    }
+    await expect(log.ackMany(pending)).rejects.toThrow('interrupted drain')
+    const restarted = new LocalLog(db, stream, undefined, wrap)
+    expect(await restarted.pending()).toEqual(pending.slice(128))
+    expect(await restarted.ackMany(await restarted.pending())).toBe(131)
+    expect(transactions).toBe(4)
+    expect(await restarted.pending()).toEqual([])
+    expect(await restarted.receipts()).toHaveLength(259)
+    expect(await restarted.saved()).toHaveLength(259)
+})
+
+test('repeated acknowledgements skip absent and stale markers before inspecting their proofs', async () => {
+    for (const reversed of [true, false]) {
+        const db = new MemoryStorage(), log = new LocalLog(db, stream, undefined, wrap)
+        const { save } = await log.append(commit)
+        const other = await log.append(commit)
+        const stale = { ...save, seal: '8'.repeat(128), signature: '' }
+        const input = [stale, save, save, other.save]
+        expect(await log.ackMany(reversed ? input.reverse() : input)).toBe(2)
+        expect(await log.ack({ ...save, signature: '' })).toBeFalse()
+        expect(await log.pending()).toEqual([])
+        expect(await log.receipts()).toHaveLength(2)
+    }
+})

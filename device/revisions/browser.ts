@@ -397,19 +397,49 @@ export class LocalLog {
         return result
     }
 
-    // Called only after the destination confirms the exact save and resources.
-    // A retry from another tab may already have removed this one marker.
     async ack(save: Save) {
-        const id = checkSave(save)
-        const key = this.outbox + id
-        const keys = [key, this.root + 'seen/' + id, this.root + 'retired/' + save.writer]
-        const done = await this.store.update(keys, ([pending, seen, retired]) => {
-            if (!pending || !sameBytes(pending, this.marker(save)) || !sameBytes(seen!, receipt(save))) return { result: 0 }
-            return { result: retired ? 2 : 1, writes: [[key, null]] }
-        })
-        if (done === 2) await this.forgetRetired(save.writer)
-        if (done) notifyBrowser(this.store, 'size')
-        return !!done
+        return (await this.ackMany([save])) === 1
+    }
+
+    // The destination has confirmed these exact saves and resources. A
+    // racing tab can still remove or reseal any individual marker. Bound
+    // each transaction so an interrupted drain leaves a retryable suffix.
+    async ackMany(saves: readonly Save[]) {
+        let count = 0
+        const limit = 128
+        try {
+            for (let at = 0; at < saves.length; at += limit) {
+                const keys: string[] = []
+                const writers = new Map<string, number>()
+                const rows = saves.slice(at, at + limit).map(save => {
+                    const id = checkSave(save), writer = save.writer
+                    if (!writers.has(writer)) {
+                        writers.set(writer, keys.length)
+                        keys.push(this.root + 'retired/' + writer)
+                    }
+                    const index = keys.length
+                    keys.push(this.outbox + id, this.root + 'seen/' + id)
+                    const { seq, commitment, signature } = save
+                    return { index, marker: this.marker(save), proof: { writer, seq, commitment, signature } }
+                })
+                const { removed, retired } = await this.store.update(keys, values => {
+                    const removed = new Set<string>()
+                    const retired = new Set<string>()
+                    for (const { index, marker, proof } of rows) {
+                        if (!sameBytes(values[index]!, marker) || !sameBytes(values[index + 1]!, receipt(proof))) continue
+                        removed.add(keys[index]!)
+                        if (values[writers.get(proof.writer)!]) retired.add(proof.writer)
+                    }
+                    const writes: Write[] = [...removed].map(key => [key, null])
+                    return { result: { removed: writes.length, retired }, writes }
+                })
+                count += removed
+                for (const writer of retired) await this.forgetRetired(writer)
+            }
+            return count
+        } finally {
+            if (count) notifyBrowser(this.store, 'size')
+        }
     }
 
     // Rewrap only the exact, still-unaccepted packet. Never consume a new

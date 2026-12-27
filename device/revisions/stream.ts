@@ -895,20 +895,29 @@ export class Stream {
             const pending = await this.cache.pending()
             if (this.connection.guest === 'view' && pending.length) throw Error('Read-only link')
             const send: Save[] = []
+            // A successful PUT covers the same ciphertext in later saves of
+            // this push only. A failed or interrupted push starts fresh.
+            const staged = new Set<string>()
             for (let save of pending) {
                 if (!this.log.receipt(save.writer, BigInt(save.seq), save.commitment, save.signature)) await this.accept(save)
                 if (!includes(view.have, save)) {
-                    let objects = await this.objects(save.objects, undefined, false)
+                    let supplied: Units | undefined
                     if (save.generation < view.generation) {
                         const old = string(save)
-                        const fresh = await this.cache.retry(save, seed => withBlobs(objects, b =>
+                        const original = await this.objects(save.objects, undefined, false, signal)
+                        const fresh = await this.cache.retry(save, seed => withBlobs(original, b =>
                             unpack(this.log.reseal(seed, view.generation, old, b))))
                         if (!fresh) continue
                         save = fresh.save
-                        objects = await this.objects(save.objects, fresh.objects, false)
+                        supplied = fresh.objects
                     }
                     if (save.generation !== view.generation) throw Error('Reconnect before sending edits')
-                    await this.stage({ objects }, signal)
+                    const needed = save.objects.filter(id => !staged.has(id))
+                    if (needed.length) {
+                        const objects = await this.objects(needed, supplied, false, signal)
+                        await this.stage({ objects }, signal)
+                        for (const id of needed) staged.add(id)
+                    }
                 }
                 send.push(save)
             }
@@ -920,8 +929,8 @@ export class Stream {
             for (const save of send) {
                 if (!includes(view.have, save) || !this.log.receipt(save.writer, BigInt(save.seq), save.commitment, save.signature))
                     throw Error('Save was not confirmed')
-                await this.cache.ack(save)
             }
+            await this.cache.ackMany(send)
             await this.confirmLocal(view, signal)
         })
     }
