@@ -1,0 +1,170 @@
+# Tablet UI extensions that can disappear safely
+
+**Decision, 27 December 2026.** Start with section tabs compiled into a new, ordinary PDF. A second option is a live panel in a reader we control, such as a companion on the computer. Keep live controls in the stock tablet UI **unavailable** until the owner of that UI offers a revocable surface. No tablet build is qualified here.
+
+An update can preserve the extension, remove just the extension, or take down the editor with it. Only the first two outcomes are acceptable. We cannot promise the first on every future release. Keep [automatic updates](https://support.remarkable.com/s/article/Here-s-how-reMarkable-rolls-out-software-updates) on, even if no compatible extension is available. Never put an extension on the path to boot, unlock, input, saving, sync or the next update.
+
+## Start with what the tablet already does
+
+- reMarkable documents [PDF import](https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files), [internal navigation links](https://support.remarkable.com/articles/Knowledge/Software-release-2-6-March-2021) and [writing on PDFs](https://support.remarkable.com/s/getting-started/step-5). A linked workbook can have its own index, tabs, checklists and writing areas. It stays a [separate document](https://support.remarkable.com/articles/Knowledge/Templates). It cannot add a global tool, edit another notebook or observe a tap. If links stop working, the pages can still be read in order provided the viewer renders them.
+- [Methods](https://support.remarkable.com/articles/Knowledge/About-reMarkable-Methods) supplies vendor-distributed templates and workbooks. [Storage integrations](https://support.remarkable.com/articles/Knowledge/Integrations) exchange copies. The [web app](https://support.remarkable.com/articles/Knowledge/Web-app) offers document upload and Screen Share for viewing tablet content. None of those interfaces or the [developer portal](https://developer.remarkable.com/documentation) documents a third-party slot for a toolbar, gesture or overlay. A companion should use a document the user explicitly chooses, without screen capture.
+- The [SDK](https://developer.remarkable.com/documentation/sdk) targets a product and OS image. The OS version and the software version shown to the user differ. The [Qt Quick example](https://developer.remarkable.com/documentation/qt_epaper#running-the-application) stops Xochitl to run another app. Even a perfectly portable app fails our coexistence requirement if it needs that handoff. [Xochitl](https://developer.remarkable.com/documentation/xochitl) has no cross-version compatibility guarantee, and [handles unlock](https://developer.remarkable.com/documentation/software-stack) on encrypted devices. [Developer mode](https://support.remarkable.com/s/article/Developer-mode) can erase data and reduce protections. Neither the workbook nor the lab requires it.
+
+## What the community packages actually change
+
+This comparison comes from inspecting the linked source revisions. No community installer was run.
+
+| Layer | Mechanism and maintenance cost |
+| --- | --- |
+| [reManager](https://github.com/rmitchellscott/reManager/blob/4236b4830992857c5b095d1da69458b069f12aad/internal/vellum/metadata.go#L979-L1048) and [Vellum](https://github.com/vellum-dev/vellum/blob/e84555b26a4721d2e3b3d9e3ffc44c31cdbc463a/README.md#how-it-works) | reManager filters releases by device, architecture and firmware and [checks an OS mismatch before upgrading mods](https://github.com/rmitchellscott/reManager/blob/4236b4830992857c5b095d1da69458b069f12aad/packagesservice.go#L834-L886). Vellum wraps Alpine apk with virtual model and OS packages. Its [upgrade path](https://github.com/vellum-dev/vellum-cli/blob/4d9079de0f23f36399f3ec4b81b2f6cb1b4546f4/src/commands/upgrade.rs#L41-L94) accounts for downgrades too. A [compatible release in an index](https://github.com/vellum-dev/vellum-cli/blob/4d9079de0f23f36399f3ec4b81b2f6cb1b4546f4/src/apk/compat.rs#L11-L45) says little about what a running UI will do. Reuse dependency, conflict and withdrawal information for discovery only. |
+| [ddvk remarkable-hacks](https://github.com/ddvk/remarkable-hacks/blob/37e5197619c1437bf31e8b1c8ddb4b6d7394f46f/README.md) and [mb1986 rm-hacks](https://github.com/mb1986/rm-hacks/blob/08df12eca6803ca9b4d39bc8b34eae065a47579d/install.sh#L130-L199) | Different mechanisms. ddvk distributed binary patches for specific releases. The mb1986 installer selects a payload by Xochitl hash, installs QML cache data, changes service configuration and restarts the UI. Both depend on exact builds. A successful restart is a weak test of editing and unlock. |
+| [XOVI](https://github.com/asivery/xovi/blob/2b99649f5e4fd6288be7792a8570bd16418adb70/README.MD) and [qt-resource-rebuilder](https://github.com/asivery/rm-xovi-extensions/blob/cb685038c0af2881bee6f24ed2ea83b43a0843a4/qt-resource-rebuilder/src/main.c#L300-L368) | The [starter](https://github.com/asivery/rm-xovi-extensions/blob/cb685038c0af2881bee6f24ed2ea83b43a0843a4/xovi-setup/start) uses temporary service overrides, preloads a native extension loader and restarts services. The rebuilder intercepts Qt resource registration. [QMLDiff](https://github.com/asivery/qmldiff/blob/fceacdd79e5cda2333a8a408bbde49901786aea5/src/lib.rs#L280-L323) transforms resource trees. This avoids hard-coding every address but still depends on native symbols, Qt, names, tree structure, patch order and behavior. [Rebuilding the lookup table](https://github.com/asivery/rm-xovi-extensions/blob/cb685038c0af2881bee6f24ed2ea83b43a0843a4/xovi-setup/rebuild_hashtable) itself interrupts the UI. It cannot establish semantic compatibility. |
+| [AppLoad](https://github.com/asivery/rm-appload/blob/df974a6d641f37492df04013c53df2e5d6403488/xovi/template/src/main.cpp#L20-L36), [XOVI message broker](https://github.com/asivery/rm-xovi-extensions/blob/cb685038c0af2881bee6f24ed2ea83b43a0843a4/xovi-message-broker/README.MD) and [remagic Store](https://github.com/MaximeRivest/remagic/blob/30525a164f7127d831421b2c40280520468d7597/README.md) | AppLoad can run [a backend over a socket](https://github.com/asivery/rm-appload/blob/df974a6d641f37492df04013c53df2e5d6403488/src/library.cpp#L28-L60) or an external app. Its UI integration still registers QML types and a diff in Xochitl. The broker likewise needs an in-process endpoint. A catalog checksum and remagic's optional [reboot-loop guard](https://github.com/MaximeRivest/remagic/blob/30525a164f7127d831421b2c40280520468d7597/scripts/99-advanced-autostart.sh#L5-L21) cannot contain the first UI failure. |
+| [Toltec](https://toltec-dev.org/) and [alternative launchers](https://remarkable.guide/guide/software/launcher.html) | Package distribution and application switching solve different problems. An alternative environment can offer its own APIs, but e.g. [Oxide's display server](https://github.com/vellum-dev/vellum/blob/e84555b26a4721d2e3b3d9e3ffc44c31cdbc463a/packages/oxide/VELBUILD#L176-L238) brings its own services and OS constraints. Competing for screen refresh or input, even from another process, cannot meet the stock-first requirement. |
+
+### A concrete mismatch
+
+The [Vellum rmhacks recipe](https://github.com/vellum-dev/vellum/blob/e84555b26a4721d2e3b3d9e3ffc44c31cdbc463a/packages/rmhacks/VELBUILD#L1-L29) accepts `3.24 ≤ software < 3.25`. Its pinned [pre4 entry point](https://github.com/asivery/rm-hacks-qmd/blob/69f905c2747da6bfc6fa79f7c505d43d559acbf2/0.0.11-pre4/zz_rmhacks.qmd#L1-L7) declares only `3.24.0.149`. QMLDiff [propagates that restriction to loaded files](https://github.com/asivery/qmldiff/blob/fceacdd79e5cda2333a8a408bbde49901786aea5/src/parser/diff/parser.rs#L1114-L1120). Its [version filter](https://github.com/asivery/qmldiff/blob/fceacdd79e5cda2333a8a408bbde49901786aea5/src/util/common_util.rs#L36-L64) can omit changes on a mismatch and permits changes with no version list or no environment version. Catalog eligibility, a matching name and safe activation are three separate checks.
+
+In [Vellum at e84555b](https://github.com/vellum-dev/vellum/tree/e84555b26a4721d2e3b3d9e3ffc44c31cdbc463a/packages) 120 of 190 recipes include the `ui` category. All 120 specify a software ceiling, 92 specify `<3.30`, and 119 depend directly on `qt-resource-rebuilder`. The [exception](https://github.com/vellum-dev/vellum/blob/e84555b26a4721d2e3b3d9e3ffc44c31cdbc463a/packages/ebook-fit-to-height/VELBUILD#L1-L13) uses `xovi-extensions`. This is a count of recipes, including older ones. It cannot measure adoption or breakage rates. To reproduce in a checkout of that revision, read the top-level assignments without executing the recipes.
+
+```py
+from pathlib import Path
+import re
+
+recipes = list(Path("packages").glob("*/VELBUILD"))
+deps = []
+for path in recipes:
+    recipe = path.read_text()
+    if re.search(r'^category="[^"]*\bui\b', recipe, re.M):
+        deps.append(next(line for line in recipe.splitlines() if line.startswith("depends=")))
+print(len(recipes), len(deps))  # 190 120
+for term in ("remarkable-os<", "remarkable-os<3.30", "qt-resource-rebuilder"):
+    print(sum(term in row for row in deps))  # 120, 92, 119
+```
+
+The cost varies. An [AppLoad packaging change](https://github.com/vellum-dev/vellum/commit/1ee6adeb1742923cdaca1cc1a5b8f02377e6ea0d) kept version 0.6.0 and extended its ceiling from 3.29 to 3.30. A [separate update for 3.29](https://github.com/vellum-dev/vellum/commit/bdc58606116af86887aa2fa18ac274312ff90b3e) touched 41 recipes, including a new BetterTOC release with a new lower and upper bound. [Puzzles](https://github.com/vellum-dev/vellum/commit/be2d2ffbbaef43045d5f5af16e368d0c619a24f6) acquired a ceiling at the **patch build** 3.28.0.172 despite using a launcher. A shared adapter can reduce the number of extension updates, but its own failure must be contained.
+
+## A small contract with two renderers
+
+The [example package](../tools/tablet-ui-lab/meeting.json) requests **Agenda, Notes, Decisions, Actions**. `weft.tabs/1` accepts up to 4 KiB of UTF-8 JSON, one title, two to four unique labels, one prompt per tab and paper chosen from `lines`, `dots` and `tasks`. [The decoder](../tools/tablet-ui-lab/tabs.py) rejects unknown fields, duplicate keys, missing versions and text outside a short ASCII subset. There are no plugins to execute, arbitrary drawing commands, file references, network requests or action URLs.
+
+1. **Workbook, usable off-device now.** [The compiler](../tools/tablet-ui-lab/workbook.py) creates a new PDF with a fixed layout. A tab is a link rectangle pointing directly at a page in that file. A checklist is a printed writing guide. Only the reader handles input and saves handwriting. No daemon, cloud account, tablet version check or companion connection is needed to read the result. Installing a revised design means creating a new copy. Never silently replace existing ink. Removing a package cannot revoke copies already exported.
+2. **Live tabs, simulation only.** [The synthetic reader](../tools/tablet-ui-lab/simulator.py) owns a single optional panel. A separate, fixed Python child turns the manifest into a list of labels and exits. It never receives the notebook, stroke stream, current page or page order. The owner resolves each label to one section within the open book, highlights the current one if permitted and accepts a jump only from its current panel. No arbitrary path, global shortcut or background callback is possible in this language. A real owner should issue opaque section handles bound to a document revision. The lab accepts exact labels only within a single immutable revision.
+
+For a second primitive, a companion could show a bounded status value such as an outstanding review count from its own local data. The owner would format a number and timestamp, expire stale data and offer a single user-initiated action to open a review list **on the companion**. That would require a different capability and consent. A stock battery icon, global floating toolbar, pen remap or split view needs a corresponding vendor surface. A PDF or an off-device button cannot provide it.
+
+## KOReader as a compatibility test
+
+[reManager](https://remanager.io/) features KOReader. It makes a useful test of a **whole application**. The [Vellum recipe](https://github.com/vellum-dev/vellum/blob/e84555b26a4721d2e3b3d9e3ffc44c31cdbc463a/packages/koreader/VELBUILD) requires a launcher. On this snapshot, [AppLoad](https://github.com/vellum-dev/vellum/blob/e84555b26a4721d2e3b3d9e3ffc44c31cdbc463a/packages/appload/VELBUILD#L5-L16) requires the rebuilder and software in `[3.28, 3.30)`. KOReader's [AppLoad manifest](https://github.com/koreader/koreader/blob/9192014d8bd82a91dc1012473be0f238dedfdb54/platform/remarkable/external.manifest.json) requests QTFB. The [Oxide entry](https://github.com/vellum-dev/vellum/blob/e84555b26a4721d2e3b3d9e3ffc44c31cdbc463a/packages/koreader/KOReader.oxide) selects Blight. Both need a display owner. The separate upstream [service example](https://github.com/koreader/koreader/blob/9192014d8bd82a91dc1012473be0f238dedfdb54/platform/remarkable/koreader.service) conflicts with Xochitl. None provides the independent lifecycle needed here.
+
+### What ran locally
+
+Verified the Linux ARM64 tarball and reMarkable AArch64 zip against [KOReader v2026.07.1](https://github.com/koreader/koreader/releases/tag/v2026.07.1) release digests, and the zip against Vellum's SHA-512. Used disposable non-root Linux containers with private IPC, read-only roots, a memory limit, no network or host mounts. Used synthetic documents only. No tablet launcher, service, Xochitl, physical display or input device ran in the experiment.
+
+| Trial | Observation | Implication |
+| --- | --- | --- |
+| Linux ReaderUI, SDL dummy display, 702 × 936 | A four-chapter EPUB with one heading and four paragraphs per chapter took 4, 8 and 12 pages at font settings 22, 34 and 42. Chapter four moved from page 4 to 7 to 10. All 15 jumps using the current table of contents succeeded. | Resolve logical destinations again on reflow. A cached page number would open the wrong chapter. |
+| Same desktop reader process, eight-page layout | A test driver sent only approved chapter names and independent next/previous commands to the reader. An unknown build removed the shortcut. While the optional child stalled, normal page turns went 3 → 4 → 3. After a six-second test timeout, restarting the bridge kept B quarantined. Rolling the fictional offer back to A restored the jump to chapter three on page 5. Back on B, a normal turn reached page 6. | A cooperating reader can stay usable while the optional process fails. Here the driver called ReaderUI methods directly in a test fixture. No system input, tablet application or native UI hook was involved. |
+| reMarkable bundle, rendering only | Its bundled LuaJIT and crengine rendered the same EPUB into memory at 1404 × 1872. We passed the pages to its unmodified [QTFB client](https://github.com/koreader/koreader-base/blob/6e4bc81af4e04f78d81677a323a780a71b29702a/ffi/framebuffer_qtfb.lua) with a disposable mock display in that container. Five draws yielded four different frame digests and the same first and last frame. An absent peer failed initialization. A peer that accepted and stayed silent left the client waiting until our supervisor killed and reaped it at one second. | Rendering is portable in this test. The result says nothing about physical refresh, input, power, OS ABI or safe focus transfer. A timeout in a helper cannot rescue a blocked stock caller. |
+| Linux ReaderUI and MuPDF, example workbook | The [viewer expands hit areas](https://github.com/koreader/koreader/blob/9192014d8bd82a91dc1012473be0f238dedfdb54/frontend/document/koptinterface.lua#L1321-L1341). On 2026.07.1 with touching rectangles, 48 of 128 edge probes hit a neighbor. With 24 points of space, the same PDF passed on [2026.03](https://github.com/koreader/koreader/releases/tag/v2026.03), [2026.07](https://github.com/koreader/koreader/releases/tag/v2026.07) and 2026.07.1 at four viewport sizes each. All 384 edge probes matched, including the inert current tab. All 144 center taps navigated correctly. | Visible layout and viewer behavior both matter. These are reader releases. Test the stock reader separately. |
+
+The EPUB trials were exploratory. For the desktop run we opened the same book in a fresh emulator per size, resolved each `getToc()` entry's XPointer with `getPageFromXPointer`, then called [`onGotoXPointer`](https://github.com/koreader/koreader/blob/9192014d8bd82a91dc1012473be0f238dedfdb54/frontend/apps/reader/modules/readerrolling.lua#L772-L791) for chapters 1 → 4 → 2 → 3 → 1 and checked the resulting page each time. These are internal KOReader APIs. Never persist these pointers across book revisions or assume the API survives a reader update. The repeatable workbook test below uses only the desktop release.
+
+For users who want KOReader, the low-coupling option is to run it on a computer and keep the tablet's ordinary [EPUB or PDF import](https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files). We also wrapped the four rendered chapter images in a **new** PDF with the same tabs and a writing area. It passed the viewer check at all four sizes on 2026.07.1. This fixes pagination and loses live reflow, plugins, dictionaries, text selection and search in the rasterized pages. Keep the original EPUB. This one-off test used only our own story. A general importer would need separate isolation for untrusted books and fonts.
+
+A full reader needs more than a toolbar slot. A vendor compositor would have to grant one app a time-limited view, route focused events and retain a reserved exit gesture. It would have to discard stale frames and restore the stock surface itself on disconnect, timeout, lock or update, even if the host also died. A reader would receive an explicitly selected copy of a book and private reading state. It would have no ambient access to other documents, global input or power management. No such stock contract was found.
+
+## Where failure stops
+
+Weft [recognizes a complete sync protocol](../device/rmsyncd/src/dbus.rs) and [refuses unknown interfaces before claiming the bus](../device/rmsyncd/tests/bus_disconnect.rs). [Paired mode](../device/rmsyncd/src/paired.rs) checks a pinned binary and working library. Its [stock worker](../device/rmsyncd/src/stock_worker.rs) uses a private bus, mount namespace, writer lease, identity checks and bounded startup. Copy the verification and isolation principles. The [normal install](../device/rmsyncd/README.md) replaces stock sync and [paired OTA handling](../apps/cli/src/paired-firmware.ts) can condition a slot switch. Both would give UI extensions excessive authority. Never link a plugin into `rmsyncd`, reuse its bus name, service hooks, credentials or mounts, or make its health contingent on the UI.
+
+In Weft's existing [private-bus tests](../device/rmsyncd/tests/bus_disconnect.rs), all four cases passed locally, including disconnect, restart and refusal of an unknown interface. They establish the behavior of the sync worker on test buses. They offer no evidence that a tablet UI can be isolated the same way.
+
+The prerequisite for any **live stock** feature is a contract owned by the vendor. The reader must retain drawing, hit testing, focus and emergency dismissal. It must ignore an absent or slow peer without even waiting for a timeout. If implementing either end requires an injected shim, stopping the reader, writing a framebuffer, capturing global input, synthesizing taps, modifying a boot unit or guessing a private object by name, stop at the companion. A watchdog cannot undo a failed unlock.
+
+| Event | Optional path in the lab |
+| --- | --- |
+| Start, lock, permission change, disconnect or new offer | Revoke the old panel and its tap targets first. A missing or locked offer never authorizes a launch. A fresh identity per observation prevents a late reply from becoming valid after A → B → A. |
+| Unknown firmware, changed UI build at the same version, missing evidence or wrong protocol | Compare product, software, OS image and UI build together against two fictional profiles, then require `sim-reader/1`. No guessing a nearest version. Refuse before any launch. |
+| Permission negotiation | Require an approval for the current document revision, exact package digest and ordered labels. Intersect offer, grant and host capabilities. Require `section-tabs/1` and `jump-in-book/1`. Losing `highlight-current/1` only removes the indicator. Unknown additions grant nothing. |
+| Start the host | Only the optional task waits. Serialize attempts and recheck the session. Create and sync an exclusive marker keyed by build and package digest in private state before spawning. Any existing marker, even empty, means quarantine. Check session and expiry again after state and scratch I/O, just before authorizing launch. Release an unused reservation. A launch already authorized can still finish after revocation. Its result cannot publish. |
+| Host reply | Read one bounded response on a private pipe, at most 256 bytes plus one overflow byte. Require EOF, exit success within the default three-second child budget and exactly the approved list. After launch, clear the marker only on success. Reject ambiguous or missing sections as a unit. Check session and the 60-second lease, timed from the offer, at publication. Check panel identity and expiry again on tap. |
+| Crash, hang, invalid frame or storage error | No panel. Kill and reap a stuck child. An interrupted or failed host leaves the marker, so the same tuple cannot crash-loop, even after rollback. Storage errors fail closed. A failed attempt to create a marker cannot launch a child. |
+| Recovery | Re-evaluate on a fresh offer. A known healthy tuple can return automatically. A different reviewed package or qualified build can run independently. Quarantine of the old tuple survives. No automatic firmware rollback, cache rebuild, reinstall, hot-patching or retry timer. |
+
+### What it would take to ship
+
+- Keep the public extension schema independent of firmware. For an officially versioned surface qualify one adapter per supported contract. Until compatibility is documented, require an exact, authenticated product/image/UI/adapter tuple plus a behavior probe from the **owner**, even if the version string matches. A version range is a catalog hint. Unknown, expired or revoked evidence keeps that path off. Never discover compatibility by trying candidate patches on a user's tablet.
+- Keep opt-in separate from distribution. Preview the exact content, capability change and target document. Pin publisher, digest and schema in a signed, expiring release index with monotonic revocation state. Verify before staging, activate atomically, reject downgrades of trust data and re-check the **current** policy after a firmware rollback. Deny conflicting claims on one slot. If offline past expiry, lose only live integration. Keep a local disable control independent of the host.
+- Require authenticated, nonblocking, bounded messages, a fresh session per unlock, document or permission change, and owner-enforced expiry even after supervisor death. Use a dedicated unprivileged worker with OS-enforced CPU, memory, disk and process quotas, no device nodes, live files, bus, credentials or network, and cleanup on parent death. Keep a bounded failure log without document data. Persist only extension-private state. An unreadable or future state format must never silently grant access. Recovery of a quarantined release needs a separately reviewed replacement or explicit requalification.
+- The lab models the owner and bridge together in Python. Only the decoder is a real child process. Temporary directories, isolated interpreter flags and a clean environment **do not sandbox arbitrary code**. The demonstration assumes trusted local program files, a private scratch directory, cooperative OS scheduling and delivery of lifecycle events. No signing service, guest runtime, OS sandbox, compositor, durable installation or hardware protocol is implemented.
+
+## Reproduce without a tablet
+
+From the repository root on macOS or Linux, use Python 3.12. The simulator alone uses the standard library. PDF generation and verification use an isolated environment.
+
+```sh
+lab=tools/tablet-ui-lab
+out=$(mktemp -d)
+python3 -B "$lab/simulator.py"
+python3 -m venv "$out/env"
+"$out/env/bin/python" -m pip install -r "$lab/requirements.txt"
+"$out/env/bin/python" -B -m unittest discover -v -s "$lab"
+"$out/env/bin/python" -B "$lab/workbook.py" "$lab/meeting.json" "$out/meeting.pdf"
+echo "$out/meeting.pdf"
+```
+
+The demo selects Actions on A, drops all tabs on an unknown build, then selects Actions on B and A again. The book's page order differs from the tab order. Stock page turns and all four simulated strokes continue. In a PDF viewer tap **Actions**, then **Notes**, then **Agenda**. The current tab stays dark and the other three link to their own pages.
+
+[Process tests](../tools/tablet-ui-lab/test_simulator.py) drive drift, stale offers, cancellation, permission loss, malformed output, crashes, rollback and interrupted reservation. A child signals readiness and stalls while the reader accepts 40 strokes and turns. [Workbook tests](../tools/tablet-ui-lab/test_workbook.py) independently parse every link and rectangle across two-, three- and four-tab books, check for unwanted actions and protect an existing output. These results cover only the simulator and generated files.
+
+<details>
+<summary>Optional KOReader test in Docker on Linux ARM64 or an ARM64 Linux VM</summary>
+
+The [viewer check](../tools/tablet-ui-lab/check_koreader.lua) exercises the center and both horizontal edges of all four visible tabs on every page, in fit-page mode. The edges are 1.5 PDF points inside the visible border. The example uses only the fresh `meeting.pdf` above. In the same shell, put the unmodified `koreader-linux-arm64-v2026.07.1.tar.xz` from the [release](https://github.com/koreader/koreader/releases/tag/v2026.07.1) in `$out`. The image build needs the pinned Debian base. Run the commands in a disposable Docker environment. No KOReader package is included.
+
+```sh
+(
+set -eu
+mkdir "$out/linux"
+archive=koreader-linux-arm64-v2026.07.1.tar.xz
+(
+ cd "$out"
+ printf '%s  %s\n' 68b399a99a88bf3f036f5e8b67d043215a28e11d375cf0823900aef7b1523a0b "$archive" | shasum -a 256 -c -
+ tar -xf "$archive" -C linux lib/koreader
+)
+cp "$lab/check_koreader.lua" "$out/meeting.pdf" "$out/linux/"
+cat > "$out/linux/Dockerfile" <<'EOF'
+FROM debian@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+COPY lib/koreader /opt/lib/koreader
+COPY check_koreader.lua meeting.pdf /opt/
+WORKDIR /opt/lib/koreader
+USER 11001:11001
+ENV HOME=/tmp/home KO_HOME=/tmp/home XDG_CONFIG_HOME=/tmp/config XDG_RUNTIME_DIR=/tmp/runtime
+ENV SDL_VIDEODRIVER=dummy SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy SDL_RENDER_DRIVER=software
+CMD mkdir /tmp/home /tmp/config /tmp/runtime && cp /opt/meeting.pdf /tmp/ && timeout -k 2 30 ./luajit /opt/check_koreader.lua
+EOF
+image=$(docker build --network=none --quiet "$out/linux")
+for size in 702x936 1404x1872 954x1696 1620x2160; do
+  docker run --rm --pull=never --network none --ipc=private --read-only --cap-drop=ALL \
+    --security-opt=no-new-privileges --pids-limit=40 --memory=512m --cpus=1 \
+    --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777 \
+    -e EMULATE_READER_W="${size%x*}" -e EMULATE_READER_H="${size#*x}" "$image"
+done
+)
+```
+
+For each older release, start in a fresh temporary directory with the same PDF, change the filename in both places and verify the corresponding SHA-256 before extracting.
+
+| Linux ARM64 archive | SHA-256 |
+| --- | --- |
+| `koreader-linux-arm64-v2026.07.tar.xz` | `d73cf5578487e3efd615f5e606bf53b5f8c6284825da4a931e544c4bd2cac2bd` |
+| `koreader-linux-arm64-v2026.03.tar.xz` | `f50304e54ca295860bbddb836873e8a43d677f65832586f707bacd9533152ad6` |
+
+</details>
+
+## Separate validation, only with authorization
+
+1. **Workbook.** Use a dedicated, backed-up test device with the standard reader, stock sync and automatic updates unchanged. Record model and displayed version. Through normal document import, use a fresh synthetic copy. Check every link in both orientations, at fit and zoom, left- and right-handed toolbar positions, cancellation near the toolbar, pen marks beside a tab, page turns, close/reopen, sleep/unlock and export. Compare section destinations and strokes to the original after an ordinary vendor update. Check narrow and large displays separately. Keep an unmodified document as control. Stop on a wrong jump, lost mark, crash or unexpected action. No custom software is needed for this test.
+2. **Live UI.** Blocked pending a supported, independently revocable surface. First use a vendor simulator. Only then, in a separately authorized vendor test environment, compare stock-only and opt-in runs on each model/build. Interrupt the optional peer before and after every handshake, while drawing and during lock, suspend, account change and upgrade. Measure input latency, lost strokes, focus, redraw/ghosting, memory, battery, boot/unlock, sync and update completion against control. Require no lost data or extra stock restarts, no blocked lifecycle transition, and no accepted stale input. Rehearse rollback only on synthetic snapshots or a vendor-provided test facility. Any failure revokes the profile. Do not alter production tablets to obtain this evidence.

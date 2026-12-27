@@ -1,0 +1,10 @@
+{
+  "format": "weft.tabs/1",
+  "title": "Meeting notes",
+  "tabs": [
+    { "label": "Agenda", "prompt": "What do we need to settle today?", "paper": "lines" },
+    { "label": "Notes", "prompt": "Sketch an idea or capture a question.", "paper": "dots" },
+    { "label": "Decisions", "prompt": "What did we decide, and why?", "paper": "lines" },
+    { "label": "Actions", "prompt": "Who will do what, by when?", "paper": "tasks" }
+  ]
+}
