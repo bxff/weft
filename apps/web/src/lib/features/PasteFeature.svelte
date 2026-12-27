@@ -8,6 +8,8 @@
     const draft = new Tween(start, { easing: cubicInOut })
     const point = $derived(draft.current)
     let paper: HTMLDivElement
+    let diagram: SVGSVGElement
+    let code: HTMLElement
     let hint = $state(true)
     let played = false
     let drag: { pointer: number; dx: number; dy: number; scale: number } | undefined
@@ -20,8 +22,13 @@
             void draft.set(start, { duration: 0 })
             return
         }
+        code.animate({ backgroundColor: ['#dbeafe', '#dbeafe', 'transparent'] }, 850)
+        diagram.animate([
+            { opacity: 0.15, transform: 'translateY(12px)' },
+            { opacity: 1, transform: 'translateY(0)' },
+        ], { delay: 260, duration: 360, easing: 'ease-out', fill: 'backwards' })
         void draft.set({ x: 300, y: 174 }, { duration: 0 })
-        void draft.set(start, { delay: 480, duration: 790 })
+        void draft.set(start, { delay: 740, duration: 790 })
     }
 
     onMount(() => {
@@ -72,7 +79,7 @@
 <section id="paste" aria-labelledby="paste-heading">
     <div class="stage">
         <div class="paper" bind:this={paper}>
-            <svg viewBox="0 0 600 300" role="img" aria-labelledby="paste-title" aria-describedby="paste-desc">
+            <svg bind:this={diagram} viewBox="0 0 600 300" role="img" aria-labelledby="paste-title" aria-describedby="paste-desc">
                 <title id="paste-title">From idea to publication</title>
                 <desc id="paste-desc">Two arrows connect Idea to Draft and Draft to Publish. Both stay attached when Draft moves.</desc>
                 <defs>
@@ -109,7 +116,7 @@
                     {#if hint && point.y < 130}
                         <g transform={`translate(${point.x} ${point.y})`} class="hint">
                             <path d="M-3 96Q-36 84 -7 54M-20 60L-7 53L-6 67" />
-                            <text transform="translate(8 123) rotate(-6)">drag me</text>
+                            <text transform="translate(8 123) rotate(-6)">Drag “Draft”</text>
                         </g>
                     {/if}
                 </g>
@@ -123,18 +130,20 @@
                     if (!event.detail || !moved) move(300, point.y < 150 ? 217 : 82, 400)
                 }}
             ></button>
-            <span id="paste-instructions" class="sr-only">Drag the box, press the arrow keys or tap it to move it up or down.</span>
+            <span id="paste-instructions" class="sr-only">Drag the blue Draft box, press the arrow keys or tap it to move it up or down.</span>
         </div>
-        <button type="button" class="example" onclick={pasteExample} aria-label="Paste the Mermaid example again">
-            <code><b>flowchart</b> LR<br />Idea <b>--&gt;</b> Draft <b>--&gt;</b> Publish</code>
-            <span><ClipboardPaste size={16} />Paste</span>
-        </button>
+        <div class="example">
+            <code bind:this={code}><b>flowchart</b> LR<br />Idea <b>--&gt;</b> Draft <b>--&gt;</b> Publish</code>
+            <button type="button" onclick={pasteExample} aria-describedby="paste-desc">
+                <ClipboardPaste size={16} />Paste example
+            </button>
+        </div>
     </div>
     <div class="copy">
         <h2 id="paste-heading">Paste and edit diagrams</h2>
         <p>
-            Copy a drawing from tldraw or paste a Mermaid flowchart into Weft.
-            Edit the labels, move a box and watch the arrows follow.
+            Paste a drawing from tldraw or a few lines of Mermaid code into Weft.
+            Here, the code turns into three connected boxes. Drag the blue “Draft” box and both arrows follow.
         </p>
         <p>
             On your reMarkable, the diagram becomes pen strokes.
@@ -217,11 +226,15 @@
         background: white;
         color: var(--gray-e);
         box-shadow: 0 2px 5px #1b24301a, 0 6px 20px #1b24301a, 0 0 0 1px #141d2c0c;
-        cursor: pointer;
     }
-    code { font: 450 clamp(10px, 2.4cqw, 16px)/1.5 var(--font-mono); }
+    code {
+        display: block;
+        font: 450 clamp(10px, 2.4cqw, 16px)/1.5 var(--font-mono);
+        font-feature-settings: 'liga' 0, 'calt' 0;
+        user-select: all;
+    }
     b { font-weight: 550; color: var(--blue); }
-    .example span {
+    .example button {
         display: flex;
         gap: .45em;
         align-items: center;
@@ -230,8 +243,9 @@
         border-radius: 2em;
         color: white;
         background: #171717;
+        cursor: pointer;
     }
-    .example:hover span { background: #353535; }
+    .example button:hover { background: #353535; }
     h2 {
         color: var(--gray-f);
         font-size: clamp(1.25rem, 2vw, 1.625rem);
@@ -247,6 +261,7 @@
         .paper { left: 2%; width: 96%; top: 3%; }
         .example { bottom: 2%; gap: 2.5cqw; border-radius: 9px; }
         code { font-size: 3.45cqw; }
-        .example span { padding: .7em .85em; }
+        .example button { padding: .85em; }
+        .example button :global(svg) { display: none; }
     }
 </style>

@@ -10,9 +10,13 @@ test('the paste example keeps both arrows attached during a drag and keyboard ed
     await page.goto('/#paste')
     const feature = page.getByRole('region', { name: 'Paste and edit diagrams' })
     const draft = feature.getByRole('button', { name: 'Move Draft' })
-    const replay = feature.getByRole('button', { name: 'Paste the Mermaid example again' })
+    const replay = feature.getByRole('button', { name: 'Paste example' })
+    const hint = feature.getByText('Drag “Draft”')
     await expect(feature.getByRole('link')).toHaveAttribute('href', '/docs/editing#paste-from-tldraw')
-    await expect(feature.getByText('drag me')).toBeVisible()
+    const code = feature.locator('code')
+    await code.click()
+    expect(await page.evaluate(() => window.getSelection()?.toString())).toBe('flowchart LR\nIdea --> Draft --> Publish')
+    await expect(hint).toBeVisible()
     const initial = (await draft.boundingBox())!
     const x = initial.x + initial.width / 2
     const y = initial.y + initial.height / 2
@@ -32,13 +36,14 @@ test('the paste example keeps both arrows attached during a drag and keyboard ed
     await page.mouse.move(x + 12, y + 62, { steps: 5 })
     await aligned()
     await page.mouse.up()
+    await expect(hint).toBeHidden()
     const dropped = (await draft.boundingBox())!
     expect(dropped.y - initial.y).toBeCloseTo(62, 0)
     await draft.press('ArrowUp')
     expect((await draft.boundingBox())!.y).toBeLessThan(dropped.y)
     await aligned()
     await replay.click()
-    await expect(feature.getByText('drag me')).toBeVisible()
+    await expect(hint).toBeVisible()
     expect((await draft.boundingBox())!.y).toBeCloseTo(initial.y, 0)
     await aligned()
 })
@@ -54,10 +59,12 @@ test.describe('mobile paste demo', () => {
         const before = (await draft.boundingBox())!
         await draft.tap()
         const after = (await draft.boundingBox())!
-        const replay = (await page.getByRole('button', { name: 'Paste the Mermaid example again' }).boundingBox())!
+        const replay = (await page.getByRole('button', { name: 'Paste example' }).boundingBox())!
+        const code = (await page.locator('#paste code').boundingBox())!
         expect(after.y).toBeGreaterThan(before.y)
-        expect(after.y + after.height).toBeLessThan(replay.y)
-        expect(replay.x).toBeGreaterThan(0)
+        expect(after.y + after.height).toBeLessThan(code.y)
+        expect(code.x).toBeGreaterThan(0)
+        expect(code.x + code.width).toBeLessThan(replay.x)
         expect(replay.x + replay.width).toBeLessThan(320)
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
     })
