@@ -1,23 +1,32 @@
 // Run with bun run bench:ink. The tablet images are independent, read-only inputs.
 import { deepStrictEqual, strictEqual } from "node:assert";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { decode } from "fast-png";
 import { RmDocument, type Group, type Line } from "@weft/rm-format";
 import { rasterizePaperProInk } from "@weft/rm-ink/paper-pro";
+import { compiledInk } from "@weft/rm-ink/paper-pro/compiled";
 import { swatches } from "./palette";
 import published from "./swatches.json";
+import { fixtures } from "./upstream";
+import { strokesFor } from "./strokes";
+import capturesByFile from "./paper-pro/captures.json";
+import examples from "./examples.json";
 import cases from "./cases.json";
 import expectedDetails from "./details.json";
 import { cropFor, groups, labels, pageFor, renderers } from "./samples";
 
 const root = import.meta.dir;
 const camera = { width: 1632, height: 2154, x: 822, y: -6, scale: 1 };
-const { values: { rebuild, captures } } = parseArgs({
+const { values: { rebuild, captures, repeat } } = parseArgs({
   args: Bun.argv.slice(2),
-  options: { rebuild: { type: "string" }, captures: { type: "string" } },
+  options: { rebuild: { type: "string" }, captures: { type: "string" }, repeat: { type: "string" } },
 });
+
+if (repeat && !captures) throw Error("--repeat requires --captures");
 
 // Keep the public claim tied to 14 distinct inputs and tablet references.
 strictEqual(cases.length, 14);
@@ -74,9 +83,63 @@ function compare(
       if (r !== output[j] || g !== output[j + 1] || b !== output[j + 2]) changed++;
     }
   }
-  if (!ink) throw Error("Empty tablet reference");
+
+  if (!ink) throw Error("Empty ink reference");
   return { changed, ink };
 }
+
+// The imported notebook uses a different viewport from the 14 controls.
+// Use its measured origin and the fitted page width for each capture.
+const wasm = new WebAssembly.Module(await Bun.file(join(root, "../../../../packages/rm-ink/native/ink.wasm")).arrayBuffer());
+const paint = compiledInk(wasm);
+const suite = new Map(capturesByFile.map(row => [row.file, row]));
+strictEqual(suite.size, 57);
+let mismatched = 0;
+const inkFiles = new Set<string>();
+for await (const { file, id, doc, inkOnly } of fixtures()) {
+  strictEqual(suite.has(file), inkOnly, file + ": ink classification changed");
+  if (!inkOnly) continue;
+  inkFiles.add(file);
+  const row = suite.get(file)!;
+  const stock = await loadRGB(join(root, "paper-pro", id + ".png"));
+  strictEqual(createHash("sha256").update(stock.data).digest("hex"), row.sha256, file);
+  const windowBounds = [125, row.top, 1530, 1990];
+  const view = { ...camera, x: 810, y: 0, scale: 1620 / row.width };
+  const strokes = strokesFor(doc);
+  const rgba = rasterizePaperProInk(strokes, view);
+  const { changed } = compare(stock, rgba, view.width, 4, windowBounds);
+  const worker = paint(strokes, view);
+  if (!worker) throw Error(file + ": compiled renderer unavailable");
+  const compiled = compare(stock, worker, view.width, 4, windowBounds);
+  if (changed || compiled.changed) {
+    mismatched++;
+    console.error(`${file}: ${changed} reference and ${compiled.changed} worker pixels differ from Paper Pro`);
+  }
+}
+strictEqual(inkFiles.size, suite.size);
+console.log(`Upstream tablet checks: ${inkFiles.size} ink regions, ${mismatched} mismatches (reference + worker)`);
+if (mismatched) process.exitCode = 1;
+if (rebuild) {
+  execFileSync(process.execPath, [join(root, "examples.ts"), rebuild], { stdio: "inherit" });
+}
+strictEqual(new Set(examples.map(e => e.sample)).size, examples.length);
+for (const { file, sample, bounds, crop, tablet } of examples) {
+  if (!inkFiles.has(file)) throw Error("Expected standalone ink in " + file);
+  const local = [0, 0, bounds[2] - bounds[0], bounds[3] - bounds[1]];
+  const detail = crop.map((n, i) => n - bounds[i % 2]);
+  const stock = tablet ? await loadRGB(join(root, "../../static/ink/pages", sample + "-paper-pro.png")) : null;
+  for (const renderer of ["weft", "librm_lines"]) {
+    const image = await loadRGB(join(root, "../../static/ink/pages", sample + "-" + renderer + ".png"));
+    // Check the published frame dimensions, crop and presence of ink, without scoring the gallery.
+    compare(image, image.data, image.width, 3, local, detail);
+    if (stock) {
+      const { changed } = compare(stock, image.data, image.width, 3, local);
+      if (renderer === "weft") strictEqual(changed, 0, sample + ": changed gallery capture");
+      console.log(`Gallery ${sample} (${renderer}): ${changed} pixels differ in the captured area`);
+    }
+  }
+}
+console.log(`librm_lines: 105 lossless .rm round trips, ${inkFiles.size} ink-only files, ${examples.length} gallery examples outside the 14-page score`);
 
 const rows = groups.flatMap(group => group.rows);
 const exact = { weft: 0, librm_lines: 0, rmc: 0 };
@@ -91,13 +154,22 @@ for (const { input, bounds, sample, homeCrop, differences } of cases) {
   // These fixtures are flat pages with palette colours, no text or custom colours.
   const rgba = rasterizePaperProInk(strokes, camera);
   const tablet = await loadRGB(join(root, "../../static/ink/pages", sample + "-paper-pro.png"));
-  if (captures) {
-    const frame = decode(await Bun.file(join(captures, sample + ".png")).bytes());
+  if (captures && repeat && realpathSync(join(captures, sample + ".png")) === realpathSync(join(repeat, sample + ".png"))) {
+    throw Error(sample + ": supply two independent captures");
+  }
+  for (const directory of [captures, repeat]) {
+    if (!directory) continue;
+    const frame = decode(await Bun.file(join(directory, sample + ".png")).bytes());
     if (frame.depth !== 8 || frame.palette || (frame.channels !== 3 && frame.channels !== 4)) {
       throw Error(sample + ": expected an 8-bit RGB or RGBA tablet frame");
     }
     strictEqual(frame.width, camera.width, sample + ": wrong frame width");
     strictEqual(frame.height, camera.height, sample + ": wrong frame height");
+    if (frame.channels === 4) {
+      for (let i = 3; i < frame.data.length; i += 4) {
+        if (frame.data[i] !== 255) throw Error(sample + ": non-opaque tablet frame");
+      }
+    }
     const delta = compare(tablet, frame.data, frame.width, frame.channels, bounds);
     strictEqual(delta.changed, 0, `${sample}: ${delta.changed} pixels differ from the published capture`);
   }
@@ -168,7 +240,7 @@ for (const id of new Set([...Object.keys(baseline), ...Object.keys(scores)])) {
   }
 }
 console.log(`${rows.length} documentation rows, ${cases.filter(c => c.homeCrop).length} homepage samples`);
-if (captures) console.log(`Verified all ${cases.length} reference crops against supplied tablet captures`);
+if (captures) console.log(`Verified all ${cases.length} reference crops against ${repeat ? "both sets of captures" : "supplied captures"}`);
 console.log(`weft: ${cases.length} pages, ${foreground} ink pixels, ${mismatch} / ${pixels} RGB pixels differ`);
 console.log("Exact matches to the Paper Pro at 1× (entire captured area)");
 for (const [name, count] of Object.entries(exact)) {

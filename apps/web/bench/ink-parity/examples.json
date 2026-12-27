@@ -1,0 +1,12 @@
+[
+  {"sample": "fouz", "label": "Drawing by Fouz", "file": "draw_files/Highlighter test - Drawing by Fouz.rm", "origin": [1024, 460], "bounds": [0, 0, 2048, 4096], "crop": [353, 125, 1695, 1410]},
+  {"sample": "pencil-sheet", "label": "Pencil shading", "file": "draw_files/003 Pencil.rm", "origin": [822, 120], "bounds": [0, 0, 1632, 2154], "crop": [245, 720, 1060, 1160]},
+  {"sample": "brush-sheet", "label": "Brush pressure", "file": "draw_files/007 Brush.rm", "origin": [822, 120], "bounds": [0, 0, 1632, 2154], "crop": [178, 1015, 1170, 1510]},
+  {"sample": "colour-sheet", "label": "Pens and colours", "file": "draw_files/RMPP new pens and colors.rm", "origin": [822, 120], "bounds": [0, 0, 1632, 2154], "crop": [275, 1130, 1445, 1730]},
+  {"sample": "calligraphy-sheet", "label": "Calligraphy", "file": "draw_files/008 Callighraphy pen.rm", "origin": [822, 180], "bounds": [0, 0, 1632, 2154], "crop": [210, 1010, 1510, 1770]},
+  {"sample": "tight-fit", "label": "Tight fit", "file": "draw_files/Tight fit.rm", "origin": [822, 120], "bounds": [0, 0, 1632, 2154], "crop": [260, 745, 1430, 1420]},
+  {"sample": "helmet", "label": "Helmet by Fouz", "file": "draw_files/Highlighter test - Drawing by Fouz.rm", "origin": [810, 0], "bounds": [125, 0, 1525, 1975], "crop": [330, 35, 1330, 940], "tablet": true},
+  {"sample": "pencil-swish", "label": "Pencil strokes", "file": "draw_files/003 Pencil swish test.rm", "origin": [810, 0], "bounds": [125, 135, 1525, 1975], "crop": [390, 575, 1360, 1175], "tablet": true},
+  {"sample": "blend", "label": "Highlighter blends", "file": "draw_files/Highlighter blend test.rm", "origin": [810, 0], "bounds": [125, 135, 1525, 1975], "crop": [740, 1190, 1514, 1810], "tablet": true},
+  {"sample": "overlap-test", "label": "Overlapping strokes", "file": "draw_files/Overlap test.rm", "origin": [810, 0], "bounds": [125, 135, 1525, 1975], "crop": [320, 510, 1300, 1140], "tablet": true}
+]

@@ -1,10 +1,16 @@
 <script lang="ts">
     import { Minus, Plus, RotateCcw, X } from '@lucide/svelte'
     import { tick } from 'svelte'
-    import { renderers, groups, labels, pageFor, cropFor } from '../../../bench/ink-parity/samples'
+    import { renderers, groups, drawings, captures, labels, pageFor, cropFor, sourceFor } from '../../../bench/ink-parity/samples'
 
     let { index, choice = $bindable('') }: { index: number; choice?: string } = $props()
-    const group = $derived(groups[index])
+    const group = $derived([...groups, drawings, captures][index])
+    const paired = $derived(group === drawings)
+    const hardware = $derived(group === captures)
+    const columns = $derived(renderers.filter(([id]) => {
+        if (paired) return id === 'weft' || id === 'librm_lines'
+        return !hardware || id !== 'rmc'
+    }))
     let compare = $state('weft')
     let all = $state(false)
     let trigger: HTMLButtonElement
@@ -32,7 +38,7 @@
     const current = $derived(pageFor(choice || 'writing'))
     const width = $derived(current.bounds[2] - current.bounds[0])
     const height = $derived(current.bounds[3] - current.bounds[1])
-    const shown = $derived(renderers.filter(([id]) => all || id === 'paper-pro' || id === compare))
+    const shown = $derived(paired ? columns : columns.filter(([id]) => all || id === 'paper-pro' || id === compare))
 
     function initialView() {
         const [left, top, right, bottom] = cropFor(choice || 'writing')
@@ -104,13 +110,13 @@
 
 <svelte:window onkeydown={e => { if (group.rows.includes(choice) && e.key === 'Escape') close() }} />
 
-<div class="matrix">
+<div class="matrix" class:paired class:hardware>
     <table aria-label={group.title}>
         <caption>Compared <time datetime="2026-12-27">27 Dec 2026</time> at 1× zoom</caption>
         <thead>
             <tr>
                 <th scope="col">Sample</th>
-                {#each renderers as [key, name]}
+                {#each columns as [key, name]}
                     <th scope="col">
                         {name}
                         {#if key === 'paper-pro'}<small>Reference</small>{/if}
@@ -124,12 +130,16 @@
                 {@const [left, top, right, bottom] = cropFor(id)}
                 <tr class:active={choice === id}>
                     <th scope="row">
-                        {labels[id] ?? id}
+                        {#if paired || hardware}
+                            <a class="wf-link" href={sourceFor(id)}>{labels[id]}</a>
+                        {:else}
+                            {labels[id] ?? id}
+                        {/if}
                         {#if id === 'taps'}<small>First two taps held still.</small>{/if}
                     </th>
-                    {#each renderers as [key, name]}
+                    {#each columns as [key, name]}
                         <td>
-                            <button class="thumb" class:selected={choice === id && (all || key === compare || key === 'paper-pro')}
+                            <button class="thumb" class:selected={choice === id && (paired || all || key === compare || key === 'paper-pro')}
                                 type="button" aria-expanded={choice === id} aria-label="Enlarge {group.title}, {labels[id] ?? id}, {name}"
                                 onclick={event => openSample(id, key, event.currentTarget)}>
                                 <svg viewBox="0 0 {right - left} {bottom - top}" aria-hidden="true">
@@ -144,7 +154,7 @@
                 </tr>
                 {#if choice === id}
                     <tr class="expanded">
-                        <td colspan={renderers.length + 1}>
+                        <td colspan={columns.length + 1}>
                             {@render detail()}
                         </td>
                     </tr>
@@ -157,8 +167,10 @@
 {#snippet detail()}
     <div class="viewer" bind:this={panel}>
         <div class="controls">
-            <button type="button" class="wf-link" onclick={() => all = !all}>{all ? 'Show pair' : 'Show all'}</button>
-            <button type="button" class="wf-link" onclick={fit}>Full page</button>
+            {#if !paired}
+                <button type="button" class="wf-link" onclick={() => all = !all}>{all ? 'Show pair' : 'Show all'}</button>
+            {/if}
+            <button type="button" class="wf-link" onclick={fit}>{hardware ? 'Full capture' : 'Full page'}</button>
             <button type="button" class="icon minus" aria-label="Zoom out" disabled={view.w >= fitWidth} onclick={() => zoom(1 / 1.5)}><Minus size={16}/></button>
             <button type="button" class="icon" aria-label="Zoom in" disabled={view.w <= 12} onclick={() => zoom(1.5)}><Plus size={16}/></button>
             <button type="button" class="icon" aria-label="Reset view" onclick={() => view = initialView()}><RotateCcw size={15}/></button>
@@ -204,6 +216,9 @@
         display: block; width: 100%; background: white; cursor: zoom-in;
         padding: 0.3rem; aspect-ratio: 1.67; color: var(--blue);
     }
+    .paired .thumb, .hardware .thumb { aspect-ratio: 1.9; }
+    .paired tbody tr:first-child .thumb, .hardware tbody tr:first-child .thumb { aspect-ratio: 1.06; }
+    .paired .thumb > svg { max-height: 100%; }
     .matrix .thumb:is(:hover, :focus-visible) { outline: 1px solid currentColor; outline-offset: -2px; }
     .matrix .thumb > svg { display: block; width: 100%; height: 100%; overflow: hidden; }
     .matrix caption { caption-side: bottom; text-align: left; padding-top: 0.65rem; color: var(--gray-b); }
@@ -214,6 +229,8 @@
         .matrix thead small { font-size: 0.9em; }
         .matrix tbody small { display: inline; margin-left: 0.25rem; }
         .matrix tr { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+        .hardware tr { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+        .paired tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         .matrix thead th:first-child { display: none; }
         .matrix th:first-child { grid-column: 1 / -1; width: auto; }
         .matrix tbody th { border: 0; padding: 0.5rem 0 0; }
@@ -240,6 +257,7 @@
     }
     .image:active { cursor: grabbing; }
     .image svg { display: block; width: auto; max-width: 100%; max-height: 16rem; overflow: hidden; pointer-events: none; }
+    .paired .image svg { max-height: 55vh; }
     .image image { image-rendering: pixelated; }
     .all { grid-template-columns: 1fr; gap: 0; }
     .all .pane { display: grid; grid-template-columns: 19% minmax(0, 1fr); text-align: left; align-items: center; padding-block: 0.4rem; }

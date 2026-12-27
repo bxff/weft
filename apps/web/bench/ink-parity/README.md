@@ -7,11 +7,11 @@ bun install --frozen-lockfile
 bun run bench:ink
 ```
 
-The expected total is `14 pages, 204057 ink pixels, 0 / 3160516 RGB pixels differ`. The nine handwriting details in the docs all come from one page, which counts once. Thirteen separate pages test pen behaviour. The summary labels each result. By default weft runs from source and the two other tools use saved output. A page counts as an exact match only if every RGB value in its captured area matches the reference. This measures fidelity to one tablet at one zoom level. It does not rank the tools for other uses.
+The 14-page comparison and 57 additional Paper Pro checks are reported separately. The expected total for the first comparison is `14 pages, 204057 ink pixels, 0 / 3160516 RGB pixels differ`. The nine handwriting details in the docs all come from one page, which counts once. Thirteen separate pages test pen behaviour. The summary labels each result. By default weft runs from source and the two other tools use saved output. A page counts as an exact match only if every RGB value in its captured area matches the reference. This measures fidelity to one tablet at one zoom level. It does not rank the tools for other uses.
 
 ## How the comparison works
 
-On 27 December 2026 we compared the browser's ink rasteriser with lossless RGB captures from a Paper Pro running 3.29.1.0. The camera is 1632 × 2154 at 1×, with page origin (822, −6) on white paper. These are display buffer pixels before the physical screen refresh. Typed text, menus and PDF export fall outside this test.
+On 27 December 2026 we compared the browser's ink rasteriser with lossless RGB captures from a Paper Pro running 3.29.1.0. For these 14 controls the camera is 1632 × 2154 at 1×, with page origin (822, −6) on white paper. These are display buffer pixels before the physical screen refresh. Typed text, menus and PDF export fall outside this test.
 
 Each entry in [cases.json](cases.json) names a page in [inputs](inputs) and a set of [aligned images](../../static/ink/pages). `bounds`, `crop` and the optional `homeCrop` use screen coordinates in the order left, top, right, bottom. Right and bottom are exclusive. The test checks all of `bounds`. The viewer opens on `crop` and lets you pan around the larger area. The homepage uses the `homeCrop` region for the mechanical pencil and paintbrush. The palette displays colour samples from the corresponding lossless crop. [palette.ts](palette.ts) takes the median of each RGB channel in a 5 × 5 area around each stroke centre. The benchmark verifies [swatches.json](swatches.json) independently for every renderer. The rows show marker, shader and highlighter from top to bottom. Each column uses the same saved colour across all three tools. The handwriting details use offsets within the writing capture.
 
@@ -67,4 +67,25 @@ The default run checks against the published crops. To independently check their
 bun run bench:ink --captures /path/to/frames
 ```
 
-The script checks the RGB channels inside each page’s published bounds. It ignores alpha and everything outside those bounds. All 14 frames are required. You can combine `--captures` with `--rebuild`. A photo of the screen or a PDF export uses a different rendering path and cannot serve as a display buffer capture.
+Use `--captures /path/to/first --repeat /path/to/second` to check two independent passes. Each capture must be opaque and match the published RGB values throughout the specified bounds. A variation between passes fails the check. All 14 frames are required. You can combine `--captures` with `--rebuild`. A photo of the screen or a PDF export uses a different rendering path and cannot serve as a display buffer capture.
+
+## LIB rMLines fixtures and tablet captures
+
+We checked [LIB rMLines 1.4.10](https://github.com/RedTTGMoss/librm_lines/releases/tag/1.4.10) and [rmc 0.3.1-dev](https://github.com/ricklupton/rmc/tree/d140843eca0eed59a1211b26560a01cd530bcd65) on 27 December 2026. See [credits and licences](librm_lines/README.md). The 105 upstream files and three image assets are byte-for-byte copies. [upstream.ts](upstream.ts) verifies the Git object IDs, parses each page, checks serialization and identifies pages with visible strokes, no non-blank typed text and no other visible items.
+
+We imported the notebook on Paper Pro firmware 3.29.1.0, checked the returned file contents, then captured the pages in both directions. Each of the 57 ink regions was identical on both passes. We store one lossless RGB crop per file, named after its Git blob ID, and the SHA-256 of its uncompressed RGB bytes in [captures.json](paper-pro/captures.json).
+
+This portrait view has a 1632 × 2154 buffer and page origin (810, 0). Scale is 1620 divided by the recorded page width in the manifest. The 1620, 1872 and 2160 unit views open at 1×, 45/52× and 0.75× respectively. We render at that scale before comparing, without resizing either image. The crop runs from (125, 135) to (1530, 1990) to exclude tablet controls. The edge test starts at y = 0 to include the ink along the top. Empty crops fail. The browser worker and TypeScript renderer both have to match every RGB sample. This is a test of settled ink, excluding gestures and other screen content.
+
+To import your own copy, run these commands from this directory. Import the archive on the tablet and check the displayed page against the printed list. Leave each page at its opening zoom and let the screen settle. Use lossless display captures saved by page number, e.g. `001.png`, in two separate directories. The verifier uses Pillow.
+
+```sh
+python tablet.py /tmp/lines.rmdoc > /tmp/lines.tsv
+python tablet.py --verify /tmp/lines.tsv /tmp/first /tmp/second
+```
+
+The documentation gallery compares selected drawings using [explicit viewports](examples.json). It includes a separate 1× view of Fouz’s helmet after resetting zoom. The gallery does not add to the page totals. The optional rebuild above also checks both renderers against the gallery. To render the entire ink subset in a common 1× viewport for inspection, use the following command. The comparison uses blank portrait pages throughout, including files intended for other orientations. The resulting images have a different camera from the fitted tablet tests.
+
+```sh
+bun examples.ts "$work/build/librm_lines.dylib" --suite /tmp/ink-pairs
+```

@@ -5,7 +5,7 @@ description: How weft draws the strokes in a .rm file and how to compare them wi
 
 When we rewrote weft’s ink renderer, the goal was to match every pixel of ink on the reMarkable. Take a light pencil stroke. Even if you trace its outline perfectly, you still have to work out where the paper shows through.
 
-At 1× zoom, weft matched the Paper Pro pixel for pixel in the captured area of **all 14 pages** in the [public benchmark](#run-the-benchmark). We tested one handwritten page and 13 pages of controlled strokes. The comparison covers ink only. Typed text uses different fonts.
+At 1×, weft matched the Paper Pro pixel for pixel in the captured areas of **14 pages**. We also opened the test pages from [LIB rMLines](https://github.com/RedTTGMoss/librm_lines) on the tablet. All **57 ink samples** matched at the zoom the tablet chose for each page. You can [run both checks](#run-the-benchmark) with the files in the repository.
 
 The Paper Pro column is the reference. The other two open-source tools draw the same files using different methods. [librm_lines](https://github.com/RedTTGMoss/librm_lines) renders strokes in C++. [rmc](https://github.com/ricklupton/rmc) exports them as SVG.
 
@@ -25,7 +25,7 @@ These eight tests use generated strokes so we can vary one property at a time. I
 
 <!-- ink-comparison -->
 
-A `.rm` file stores a sequence of samples for each stroke. Each sample records the pen’s position, pressure, width, speed and direction. The [pencil renderer](https://github.com/bxff/weft/blob/c7d10244c69aeb90eccc51595282744131dc59ac/packages/rm-ink/src/paper-pro/pencil-stroke.ts) uses pressure to decide how much paper to cover and position to place each grain. Open the page again and the grains land in the same places.
+A `.rm` file stores a sequence of samples for each stroke. Each sample records the pen’s position, pressure, width, speed and direction. The [pencil renderer](https://github.com/bxff/weft/blob/main/packages/rm-ink/src/paper-pro/pencil-stroke.ts) uses pressure to decide how much paper to cover and position to place each grain. Open the page again and the grains land in the same places.
 
 ## Colour and stroke order
 
@@ -39,6 +39,22 @@ The [homepage palette](/#ink) shows the marker, shader and highlighter samples a
 
 The Paper Pro draws the last four highlighter swatches in green, cyan, magenta and yellow. The [native librm_lines renderer](https://github.com/RedTTGMoss/librm_lines/blob/ccdd08bfdaf46b40d481c5ca71357b1a078b874f/rm_lines/headers/renderer/rm_lines_stroker/rm_pens/colors.h#L24-L32) uses red for highlighter colours it doesn’t recognise.
 
+## Drawings from librm_lines
+
+These six pages come from the [LIB rMLines test suite](https://github.com/RedTTGMoss/librm_lines/tree/ccdd08bfdaf46b40d481c5ca71357b1a078b874f/tests/draw_files). Select a sample name to open its original `.rm` file. Both renderers use the same position and scale.
+
+[**Fouz**](https://github.com/RedTTGMoss/librm_lines/commit/b20f7aec267f8c7fddd59daf7ec4f7f1aa99a821) drew the first illustration. Look at the shading around the eyes, then choose **Full page** to see the pencil work on the boots.
+
+<!-- ink-comparison -->
+
+## The same drawings on Paper Pro
+
+Here’s the top of Fouz’s drawing on the tablet. Much of the pencil work is anchored to text. When the text moves, the strokes move with it. To keep the grain in the same place on the helmet, weft measures its position from that anchor.
+
+<!-- ink-comparison -->
+
+The next three rows show how pencil strokes taper, how highlighters mix and how the shader darkens where strokes overlap. These views use the tablet’s display buffer at 1×. The full drawing is taller than the screen.
+
 ## Run the benchmark
 
 From the root of the [weft repository](https://github.com/bxff/weft), run the following commands with [Bun](https://bun.sh/). The test includes the notebook files and tablet captures, so you can run it without a tablet or an account.
@@ -48,14 +64,16 @@ bun install --frozen-lockfile
 bun run bench:ink
 ```
 
-The script renders all 14 `.rm` files with the [ink renderer](https://github.com/bxff/weft/tree/c7d10244c69aeb90eccc51595282744131dc59ac/packages/rm-ink/src/paper-pro) we use in the browser. It compares the result and the saved librm_lines and rmc images with the Paper Pro captures. Each page counts once, even when the tables show several details from it. A match means every RGB value in the captured area agrees at 1×. Zooming in here enlarges the saved images.
+The first check renders the 14 pages with the [ink renderer](https://github.com/bxff/weft/tree/main/packages/rm-ink/src/paper-pro) we use in the browser. It compares the result and the saved librm_lines and rmc images with the Paper Pro captures. Each page counts once, even when the tables show several details from it. A match means every RGB value in the captured area agrees at 1×. Zooming in here enlarges the saved images.
 
-To regenerate all three renders, follow the [build instructions](https://github.com/bxff/weft/tree/7d443510fccbbc00998fa6b8f8d0da78c49209a4/apps/web/bench/ink-parity#rebuild-the-other-renders) and run `bun run bench:ink --rebuild /path/to/librm_lines.dylib`. If you have a Paper Pro, you can also [check your own captures](https://github.com/bxff/weft/tree/7d443510fccbbc00998fa6b8f8d0da78c49209a4/apps/web/bench/ink-parity#check-your-own-tablet-captures) against the published references.
+The second check reads and writes all 105 `.rm` files from librm_lines and verifies that every byte survives. Of those, 57 contain visible ink we can test on a blank sheet. We compare both the reference renderer and the browser worker’s renderer with two matching captures of each region. Pages with text, images or no visible strokes are outside this ink test.
+
+To regenerate all three renders, follow the [build instructions](https://github.com/bxff/weft/tree/main/apps/web/bench/ink-parity#rebuild-the-other-renders) and run `bun run bench:ink --rebuild /path/to/librm_lines.dylib`. If you have a Paper Pro, you can also [check your own captures](https://github.com/bxff/weft/tree/main/apps/web/bench/ink-parity#check-your-own-tablet-captures) against the published references.
 
 ## How we made the comparison
 
-We opened the same strokes on a Paper Pro running firmware 3.29.1.0 and in each renderer, with the same page position, zoom and white background. The tablet capture comes from the display buffer before the e-ink screen refreshes.
+We checked these versions on **27 December 2026**. The reference was a reMarkable Paper Pro running firmware **3.29.1.0**. Within each row, all renderers use the same file, viewport and white background. The tablet capture comes from the display buffer before the e-ink screen refreshes.
 
-For [librm_lines](https://github.com/RedTTGMoss/librm_lines/tree/ccdd08bfdaf46b40d481c5ca71357b1a078b874f) we used the native C++ renderer with antialiasing off, as in its [interactive viewer](https://github.com/RedTTGMoss/librm_lines/blob/ccdd08bfdaf46b40d481c5ca71357b1a078b874f/tests/interactive_test.py#L386). For [rmc](https://github.com/ricklupton/rmc/tree/d140843eca0eed59a1211b26560a01cd530bcd65) we converted the SVG export to a PNG with CairoSVG.
+For [librm_lines 1.4.10](https://github.com/RedTTGMoss/librm_lines/tree/ccdd08bfdaf46b40d481c5ca71357b1a078b874f) we used the native C++ renderer with antialiasing off, as in its [interactive viewer](https://github.com/RedTTGMoss/librm_lines/blob/ccdd08bfdaf46b40d481c5ca71357b1a078b874f/tests/interactive_test.py#L386). For [rmc 0.3.1-dev](https://github.com/ricklupton/rmc/tree/d140843eca0eed59a1211b26560a01cd530bcd65) we converted the SVG export to a PNG with CairoSVG 2.9.1.
 
 The result covers handwritten ink. **Typed text** can look different because we use [Noto Sans and Noto Serif](/licenses/noto.txt) in the browser. Their licence lets us distribute them with weft. We don’t bundle the tablet’s fonts.

@@ -1,0 +1,81 @@
+"""Package the upstream pages for manual import. Never contacts a tablet."""
+import hashlib
+import json
+import sys
+import time
+from pathlib import Path
+from uuid import uuid4
+from zipfile import ZIP_DEFLATED, ZipFile
+
+ROOT = Path(__file__).resolve().parent
+TESTS = ROOT / "librm_lines/tests"
+
+
+def record(value):
+    return {"timestamp": "1:1", "value": value}
+
+
+def package(target):
+    examples = json.loads((ROOT / "examples.json").read_text())
+    first = list(dict.fromkeys(TESTS / row["file"] for row in examples))
+    files = first + sorted(set(TESTS.rglob("*.rm")) - set(first))
+    if len(set(files)) != 105 or len(files) != 105:
+        raise ValueError("Expected 105 distinct files")
+    doc = str(uuid4())
+    now = str(int(time.time() * 1000))
+    metadata = {"lastOpenedPage": 0, "new": True, "parent": "", "pinned": False, "source": "",
+                "type": "DocumentType", "version": 3, "visibleName": target.stem,
+                "lastModified": now, "createdTime": now}
+    pages = []
+    with ZipFile(target, "x", compression=ZIP_DEFLATED) as archive:
+        for i, path in enumerate(files):
+            page = str(uuid4())
+            pages.append({"id": page, "idx": record(chr(98 + i // 26) + chr(97 + i % 26)), "template": record("Blank")})
+            archive.write(path, f"{doc}/{page}.rm")
+            print(i + 1, path.relative_to(TESTS), sep="\t")
+        content = {
+            "fileType": "notebook", "formatVersion": 2, "orientation": "portrait",
+            "pageCount": len(pages), "pageTags": [], "tags": [], "sizeInBytes": "0",
+            "cPages": {"lastOpened": record(pages[0]["id"]), "pages": pages,
+                       "original": {"timestamp": "0:0", "value": -1},
+                       "uuids": [{"first": str(uuid4()), "second": 1}]},
+        }
+        archive.writestr(doc + ".metadata", json.dumps(metadata))
+        archive.writestr(doc + ".content", json.dumps(content))
+
+
+def verify(order, first, second):
+    from PIL import Image
+
+    pages = {}
+    for line in order.read_text().splitlines():
+        number, file = line.split("\t")
+        if file in pages:
+            raise ValueError(f"Duplicate page mapping for {file}")
+        pages[file] = f"{int(number):03d}.png"
+    rows = json.loads((ROOT / "paper-pro/captures.json").read_text())
+    if len(rows) != 57 or len({pages[row["file"]] for row in rows}) != len(rows):
+        raise ValueError("Expected 57 distinct ink pages")
+    for row in rows:
+        name = pages[row["file"]]
+        if (first / name).samefile(second / name):
+            raise ValueError(f"{name}: expected independent captures")
+        for folder in (first, second):
+            with Image.open(folder / name) as frame:
+                if frame.size != (1632, 2154) or frame.format != "PNG" or frame.mode not in ("RGB", "RGBA"):
+                    raise ValueError(f"{name}: expected a 1632 × 2154 RGB or RGBA PNG")
+                if frame.mode == "RGBA" and frame.getextrema()[3] != (255, 255):
+                    raise ValueError(f"{name}: non-opaque frame")
+                crop = frame.crop((125, row["top"], 1530, 1990)).convert("RGB")
+                if hashlib.sha256(crop.tobytes()).hexdigest() != row["sha256"]:
+                    raise ValueError(f"{folder / name}: capture differs for {row['file']}")
+    print(f"Verified both tablet captures for {len(rows)} ink pages")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "--verify":
+        verify(*map(Path, sys.argv[2:]))
+    elif len(sys.argv) == 2:
+        package(Path(sys.argv[1]))
+    else:
+        sys.exit("Usage: tablet.py OUTPUT.rmdoc | --verify ORDER.tsv FIRST SECOND")
