@@ -2,7 +2,11 @@
 //! receipt or an in-progress download cannot supply the before-image.
 use super::*;
 use crate::catalogue;
+use crate::log::{capture_kind, CaptureKind};
 use std::{io::Read, os::unix::fs::MetadataExt};
+
+#[cfg(test)]
+mod tests;
 
 pub const MAX_SOURCE_BYTES: u64 = 128 << 20;
 
@@ -56,6 +60,13 @@ fn photo(key: &str) -> bool {
 
 pub(super) fn observation(writer: &str, save: &str) -> String {
     Vault::id(format!("weft/observed/3/{writer}/{save}").as_bytes())
+}
+
+enum Prior {
+    Unchanged,
+    Missing,
+    Bytes(Vec<u8>),
+    Replaced(usize),
 }
 
 impl Journal {
@@ -159,11 +170,60 @@ impl Journal {
         matches!(key, "pdf" | "epub") && self.keys(pin).contains(key)
     }
 
+    // Compare the raw log selection, even while a save awaits commit.
+    // A physical alias cannot witness its own equality with replay.
+    fn matches_replay(&self, id: &str, key: &str, bytes: &[u8]) -> bool {
+        let mut left = Some(bytes);
+        let found = self.log.read_into(
+            id,
+            key,
+            |id| self.disk.fetch(id),
+            |piece| {
+                left = left.and_then(|rest| rest.strip_prefix(piece));
+                Ok(())
+            },
+        );
+        found == Ok(true) && left == Some(&[])
+    }
+
+    // Always finish authentication. Until a difference is found the owned
+    // input also supplies the previous prefix, including a shorter old file.
+    fn compare_prior(&self, id: &str, key: &str, bytes: &[u8], retain: bool) -> io::Result<Prior> {
+        if id.is_empty() {
+            return Ok(Prior::Missing);
+        }
+        let mut matched = true;
+        let mut len = 0usize;
+        let mut prior = Vec::new();
+        let found = self.visit_file_sized(id, key, |piece, capacity| {
+            if matched && !bytes[len..].starts_with(piece) {
+                matched = false;
+                if retain {
+                    prior.reserve_exact(capacity);
+                    prior.extend_from_slice(&bytes[..len]);
+                }
+            }
+            if !matched && retain {
+                prior.extend_from_slice(piece);
+            }
+            len = len.saturating_add(piece.len());
+            Ok(())
+        })?;
+        Ok(if !found {
+            Prior::Missing
+        } else if matched && len == bytes.len() {
+            Prior::Unchanged
+        } else if !retain {
+            Prior::Replaced(len)
+        } else if matched {
+            Prior::Bytes(bytes[..len].to_vec())
+        } else {
+            Prior::Bytes(prior)
+        })
+    }
+
     fn physical(&self, id: &str, key: &str, bytes: &[u8]) -> io::Result<Value> {
-        if self
-            .materialize(id, key)
-            .is_ok_and(|data| data.as_deref() == Some(bytes))
-        {
+        if self.matches_replay(id, key, bytes) {
             return Ok(Value::At(id.to_owned()));
         }
         Ok(Value::Exact(self.physical_chunks(key, bytes)?))
@@ -171,7 +231,7 @@ impl Journal {
 
     pub(super) fn physical_chunks(&self, key: &str, bytes: &[u8]) -> io::Result<Vec<String>> {
         let mut ids = Vec::new();
-        for piece in bytes.chunks(storage::CHUNK - 128) {
+        for piece in bytes.chunks(PHYSICAL_PIECE) {
             let sealed = self
                 .log
                 .vault()
@@ -256,7 +316,7 @@ impl Journal {
             let limit = if source {
                 MAX_SOURCE_BYTES as usize
             } else {
-                32 << 20
+                MAX_NON_SOURCE_BYTES
             };
             if after.len() > limit || !seen.insert(key.clone()) || source && after.is_empty() {
                 return Err(invalid());
@@ -265,14 +325,15 @@ impl Journal {
                 bad_source |= !self.verify_entry(&base, &key, &after)?;
                 continue;
             }
-            let before = if base.is_empty() {
-                None
-            } else {
-                self.read(&base, &key)?
+            let receipt = copy.and_then(|c| c.view.files.get(&key));
+            let plain = capture_kind(&key) == CaptureKind::File;
+            let retain = !plain || matches!(receipt, Some(Value::Legacy(..)));
+            let (before, replaced_len) = match self.compare_prior(&base, &key, &after, retain)? {
+                Prior::Unchanged => continue,
+                Prior::Missing => (None, None),
+                Prior::Bytes(bytes) => (Some(bytes), None),
+                Prior::Replaced(len) => (None, Some(len)),
             };
-            if before.as_ref() == Some(&after) {
-                continue;
-            }
             if !retired.is_empty() {
                 let p = page(&key);
                 let stale_page = catalogue::uuid(p) && retired.contains(&format!("{p}/ink"));
@@ -292,10 +353,7 @@ impl Journal {
                         })
                     });
                 if stale_page || stale_listing || held.contains(&key) {
-                    if self
-                        .materialize("", &key)
-                        .is_ok_and(|bytes| bytes.as_ref() == Some(&after))
-                    {
+                    if self.matches_replay("", &key, &after) {
                         held.remove(&key);
                     } else {
                         held.insert(key.clone());
@@ -308,7 +366,6 @@ impl Journal {
             // identifiers before the first verified installation. Translate
             // both sides of the observation, never the physical receipt.
             let physical = after;
-            let receipt = copy.and_then(|c| c.view.files.get(&key));
             let (before, after) = if let Some(Value::Legacy(_, ids)) = receipt {
                 let mut encoded = Vec::new();
                 self.visit_chunks(&format!("revivals/{key}"), ids, |part| {
@@ -364,18 +421,14 @@ impl Journal {
                     }
                 }
             }
-            if !source
-                && (copy.is_some()
-                    || unbound
-                        && (matches!(key.as_str(), "content" | "metadata" | "directory")
-                            || key.ends_with("/ink")
-                            || key.ends_with("/overlay")))
-            {
+            if !source && (copy.is_some() || unbound && !plain) {
                 actual.entry(key.clone()).or_insert_with(|| after.clone());
             }
-            batch
-                .put(key, before, Some(after))
-                .map_err(io::Error::other)?;
+            match replaced_len {
+                Some(len) => batch.put_replacement(key, len, after),
+                None => batch.put(key, before, Some(after)),
+            }
+            .map_err(io::Error::other)?;
         }
         verify_inputs()?;
         if bad_source {
