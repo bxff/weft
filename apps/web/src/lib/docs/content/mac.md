@@ -7,9 +7,11 @@ The reMarkable desktop app keeps a copy of your downloaded notes on your Mac. We
 
 ## Start the Mac preview
 
-Use a build that includes `weft mac`. Version 0.1.16 on npm doesn’t have it yet. If you already have the preview installed, skip to [Open your library](#open-your-library).
+Open the reMarkable desktop app and let **Settings → Cloud → Check sync** finish. Sync works both ways, one page at a time. It isn’t live.
 
-To build the preview from source, install Bun, Rust with rustup and Node.js 22.12 or later. In Terminal, run these commands from the root of the Weft checkout.
+This preview runs from the [Mac preview source](https://github.com/bxff/weft/tree/9e4a5973cb38aa68fdfb1137dca0590d4c43bbe2). It needs [Bun](https://bun.sh/), [Rust with rustup](https://rustup.rs/) and [Node.js](https://nodejs.org/) 22.12 or later. It doesn't need a global Weft install. The published CLI 0.1.16 predates the Mac preview.
+
+From the root of the checkout, run these commands once.
 
 ```sh
 bun install --frozen-lockfile
@@ -17,13 +19,19 @@ sh device/revisions/build.sh
 bun run --cwd apps/cli build
 ```
 
+To open your library in a browser, run this from the same folder.
+
+```sh
+node apps/cli/dist/cli.js mac
+```
+
+Keep Terminal open while you work. Press **Control-C** to stop.
+
 ## Open your library
 
-1. Open the reMarkable desktop app. Close any open notebook, select **Settings → Cloud → Check sync** and let it finish.
-2. Run `weft mac` in Terminal. If you built it from source, run `node apps/cli/dist/cli.js mac`. Keep Terminal open while you work.
-3. Choose a library if the Mac has more than one. Search by name or open a folder. The page menu jumps to any page. **Refresh** rereads the Mac copy after a sync.
+Choose a library if the desktop app has downloaded notes for more than one account. Search by name or open a folder. The page menu jumps to any page. After a sync, choose **Refresh** to reread the desktop copy.
 
-Add `--read-only` to browse without editing or `--no-open` to choose a different browser. The address printed in Terminal grants access to this local session. Keep it private. Press **Control-C** in Terminal to stop the server.
+Add `--read-only` to browse without editing or `--no-open` to choose a different browser. The address printed in Terminal grants access to this local session. Keep it private.
 
 ## Send a drawing to your tablet
 

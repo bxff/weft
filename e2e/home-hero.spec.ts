@@ -35,6 +35,20 @@ test('the MCP example respects reduced motion and links to every published tool'
     await expect(page).toHaveURL(/\/docs\/mcp-reference#preview-and-save$/)
 })
 
+test('the Mac preview opens the setup guide without requiring sign-in', async ({ page }) => {
+    await page.goto('/#mac')
+    const mac = page.getByRole('region', { name: 'Your reMarkable notes on Mac' })
+    await expect(mac).toBeInViewport()
+    await expect(mac).toContainText('macOS preview')
+    await expect(mac).toContainText('syncs both ways, but it isn’t live')
+    await expect(mac).toContainText('Check sync')
+    await expect(mac).not.toContainText('weft mac')
+    await mac.getByRole('link', { name: 'Try Weft on Mac' }).press('Enter')
+    await expect(page).toHaveURL(/\/docs\/mac$/)
+    await expect(page.getByRole('heading', { name: 'Start the Mac preview' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Send a drawing to your tablet' })).toBeVisible()
+})
+
 for (const [width, height, dpr] of [
     [320, 700, 3],
     [390, 844, 2],
@@ -69,6 +83,22 @@ for (const [width, height, dpr] of [
             expect(assetWidth).toBeGreaterThanOrEqual(rect!.width * dpr * 0.95)
             expect(rect!.width / rect!.height).toBeCloseTo(1200 / 528, 2)
             await expect(page.getByRole('link', { name: 'Read the docs' })).toBeVisible()
+            const mac = page.locator('#mac')
+            await expect(page.locator('main section').first()).toHaveAttribute('id', 'mac')
+            const preview = mac.getByRole('link', { name: 'Try Weft on Mac' })
+            await preview.scrollIntoViewIfNeeded()
+            await expect(preview).toBeInViewport()
+            const shot = mac.getByRole('img', { name: /Weft in Safari/ })
+            await expect.poll(() => shot.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
+            const clipped = await shot.evaluate(img => {
+                const stage = img.parentElement!
+                const frame = stage.getBoundingClientRect()
+                const bounds = img.getBoundingClientRect()
+                return bounds.top > frame.top && bounds.bottom > frame.bottom &&
+                    bounds.left >= frame.left && bounds.right <= frame.right &&
+                    getComputedStyle(stage).overflow === 'hidden'
+            })
+            expect(clipped).toBe(true)
             const demo = page.getByRole('link', { name: 'Demo →', exact: true })
             await expect(demo).toBeVisible()
             await expect(demo).toHaveAttribute('href', 'https://youtu.be/hZe5F_M9wms')

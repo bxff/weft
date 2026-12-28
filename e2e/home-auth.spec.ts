@@ -21,6 +21,8 @@ for (const signedIn of [false, true]) {
             })
         }, signedIn)
         await page.goto('/')
+        const mac = page.getByRole('link', { name: 'Try Weft on Mac' })
+        await expect(mac).toBeVisible()
         await expect(page.getByRole('link', { name: 'Read the docs' })).toBeVisible()
         const demo = page.getByRole('link', { name: 'Demo →', exact: true })
         await expect(demo).toBeVisible()
@@ -50,6 +52,8 @@ for (const signedIn of [false, true]) {
             await expect.poll(() => directSignIns).toEqual([[page.url(), page.url()], [page.url(), page.url()]])
         }
         await expect(demo).toBeVisible()
+        await expect(mac).toHaveAttribute('href', '/docs/mac')
+        await expect(page.locator('main > div > p .wf-cta')).toHaveCount(1)
     })
 }
 

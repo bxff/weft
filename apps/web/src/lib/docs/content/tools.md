@@ -25,7 +25,7 @@ The copy keeps the page’s native records. Store any linked images and the orig
 
 ### Use the Mac desktop library
 
-The [Mac companion](/docs/mac) opens downloaded notebooks and PDFs on localhost. Run `weft mac --read-only` for a viewer or `weft mac` to keep drafts on this Mac.
+The [Mac preview](/docs/mac) opens downloaded notebooks and PDFs on localhost. After building the preview, run `node apps/cli/dist/cli.js mac --read-only` from the checkout to browse without editing or sending a page.
 
 ### Back up over USB
 
