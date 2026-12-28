@@ -89,7 +89,7 @@ const replay = values.replay === undefined || textMode ? undefined : readCase(in
 if (values.replay === undefined) instrument(textMode);
 const { Pen } = await import("@weft/rm-format");
 const { explorer, shrink } = await import("./scenes");
-const { rasterizePaperProInk, supportsPaperProInk } = await import("@weft/rm-ink/paper-pro");
+const { rasterizePaperProInk, progressivePaperProInk, supportsPaperProInk } = await import("@weft/rm-ink/paper-pro");
 if (replay?.strokes.some(({ line, argb }) => !supportsPaperProInk(line.tool, line.color, argb)))
   throw Error("Unsupported replay stroke");
 const { compiledInk } = await import("@weft/rm-ink/paper-pro/compiled");
@@ -119,6 +119,19 @@ function check({ strokes, camera }: Scene) {
         };
       }
     }
+  }
+  if (strokes.length > 1) {
+    // Cover previews read a new opaque RGBA buffer between native batches.
+    // With no intervening paint, every split must preserve the ordered result.
+    const state = {};
+    let frame = new Uint8ClampedArray(expected.length).fill(255);
+    for (const [index, stroke] of strokes.entries()) {
+      if (index) frame = frame.slice();
+      const passes = progressivePaperProInk([stroke], camera, frame, state);
+      while (!passes.next().done) {}
+    }
+    const issue = compare("progressive", expected, frame);
+    if (issue) return issue;
   }
   for (const [mode, top, end] of [
     ["worker", 0, height],

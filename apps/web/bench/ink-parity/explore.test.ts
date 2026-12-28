@@ -163,3 +163,36 @@ test("a broken worker produces a reduced replay with the original seed", async (
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30000);
+
+test("the guided explorer finds and reduces a discarded alpha plane", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ink-progressive-"));
+  const file = join(dir, "failure.json"), preload = join(dir, "discard.ts");
+  try {
+    // Emulate the old cover flush. Leave the renderer and its branch probes intact.
+    await Bun.write(preload, `
+      Bun.plugin({
+        name: "discard-alpha",
+        setup(build) {
+          build.onLoad({ filter: /\\/rm-ink\\/src\\/paper-pro\\/index\\.ts$/ }, () => ({
+            loader: "ts",
+            contents: 'export * from "./rasterize"; import { progressivePaperProInk as paint } from "./rasterize";' +
+              'export const progressivePaperProInk = (strokes, view, frame) => paint(strokes, view, frame);',
+          }));
+        },
+      });`);
+    const broken = (...args: string[]) =>
+      Bun.spawnSync([process.execPath, "--preload", preload, command, ...args]);
+    const trial = broken("--seed", "42", "--runs", "512", "--out", file);
+    expect(trial.exitCode, trial.stderr.toString()).toBe(1);
+    const saved = await Bun.file(file).json();
+    expect(saved.strokes).toHaveLength(2);
+    const replay = broken("--replay", file);
+    expect(replay.exitCode).toBe(1);
+    expect(JSON.parse(replay.stderr.toString().split("\n")[0]!)).toMatchObject({
+      mode: "progressive", seed: 42, iteration: saved.iteration,
+    });
+    expect(run("--replay", file)).toMatchObject({ code: 0, out: "Replay matched" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);

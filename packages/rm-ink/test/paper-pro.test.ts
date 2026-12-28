@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { edgeX } from "../src/paper-pro/stroke-scanline";
 import { DataStream, END_MARKER, PaperProPen, Pen, PenColor, TagType } from "@weft/rm-format";
-import { placeNativeLine, rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk, type NativeStroke } from "../src/paper-pro";
+import { placeNativeLine, progressivePaperProInk, rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk, type NativeStroke } from "../src/paper-pro";
 
 const camera = { width: 160, height: 128, x: 80, y: 10, scale: 1 };
 
@@ -182,6 +182,29 @@ test("Paper Pro Shader uses the backing bytes of a zero-alpha custom Marker", ()
   expect(digest([custom, stroke(Pen.SHADER, PenColor.MAGENTA, true)])).toBe(
     "449e4f6cd2ae01646eeaa54ba2fcb6245e89bd11dd7c2e75fef3fbea789c15d2",
   );
+});
+
+test("progressive ink keeps stored alpha across opaque canvas readbacks", () => {
+  const overlay = stroke(Pen.SHADER, PenColor.MAGENTA, true);
+  for (const argb of [0x00d65923, 0x80d65923, 0xffd65923]) {
+    const under = stroke(Pen.MARKER_2, PenColor.HIGHLIGHT, false, argb);
+    const expected = rasterizePaperProInk([under, overlay], camera);
+    const state: { alpha?: Uint8Array } = {};
+    const frame = new Uint8ClampedArray(expected.length).fill(255);
+    const first = progressivePaperProInk([under], camera, frame, state);
+    expect(first.next().done).toBe(false);
+    expect(first.next().done).toBe(true);
+    expect(!!state.alpha).toBe((argb >>> 24) !== 255);
+    const copy = frame.slice();
+    const next = progressivePaperProInk([overlay], camera, copy, state);
+    expect(next.next().done).toBe(false);
+    expect(next.next().done).toBe(true);
+    expect(copy.every((value, index) => value === expected[index])).toBe(true);
+    const fresh = rasterizePaperProInk([overlay], camera, frame);
+    expect(fresh.every((value, index) => value === expected[index])).toBe((argb >>> 24) === 255);
+  }
+  const invalid = progressivePaperProInk([], camera, new Uint8ClampedArray(camera.width * camera.height * 4), { alpha: new Uint8Array(1) });
+  expect(() => invalid.next()).toThrow("alpha plane");
 });
 
 test("Paper Pro Mechanical Pencil at fractional zoom", () => {

@@ -156,9 +156,15 @@ export function rasterizePaperProInk(
   return compositePaperProInk(layers(strokes, camera, PAPER_PRO_PERMUTATION), camera, backing, region);
 }
 
-/** Advance one ordered stroke at a time so background rendering can yield to a viewport request. */
-export function progressivePaperProInk(strokes: readonly NativeStroke[], camera: NativeCamera, backing: Uint8ClampedArray) {
-  return compositePasses(layers(strokes, camera, PAPER_PRO_PERMUTATION), camera, backing);
+// Start with an empty state for each page. The displayed RGBA is opaque even
+// when copied ink stores a different alpha for a later highlighter or shader.
+type InkState = { alpha?: Uint8Array };
+
+/** Yield after each stroke. Pass the same state to continue the page after a canvas paint. */
+export function progressivePaperProInk(
+  strokes: readonly NativeStroke[], camera: NativeCamera, backing: Uint8ClampedArray, state?: InkState,
+) {
+  return compositePasses(layers(strokes, camera, PAPER_PRO_PERMUTATION), camera, backing, undefined, state);
 }
 
 type RetainedLayer = { layer: RasterLayer; bounds: NativeRasterRegion };
@@ -212,7 +218,7 @@ function compositePaperProInk(
   region?: NativeRasterRegion,
   storedAlpha?: Uint8Array,
 ) {
-  const passes = compositePasses(source, camera, backing, region, storedAlpha);
+  const passes = compositePasses(source, camera, backing, region, storedAlpha && { alpha: storedAlpha });
   let pass = passes.next();
   while (!pass.done) pass = passes.next();
   return pass.value;
@@ -223,7 +229,7 @@ function* compositePasses(
   camera: NativeCamera,
   backing?: Uint8ClampedArray,
   region?: NativeRasterRegion,
-  storedAlpha?: Uint8Array,
+  state?: InkState,
 ) {
   const { width, height } = camera;
   if (
@@ -257,6 +263,8 @@ function* compositePasses(
   const stride = right - left;
   const pixels = stride * (bottom - top);
   if (backing && backing.length !== pixels * 4) throw new RangeError("Invalid Paper Pro raster backing");
+  let storedAlpha = state?.alpha;
+  if (storedAlpha && storedAlpha.length !== pixels) throw new RangeError("Invalid Paper Pro alpha plane");
   const data = backing ?? new Uint8ClampedArray(pixels * 4).fill(255);
 
   const divide255Word = (value: number) =>
@@ -270,6 +278,7 @@ function* compositePasses(
   for (const layer of source) {
     if (layer.kind === "copy" && layer.color[3] !== 255 && !storedAlpha) {
       storedAlpha = new Uint8Array(pixels).fill(255);
+      if (state) state.alpha = storedAlpha;
     }
     for (const [y, start, alpha] of layer.spans) {
       if (y < top || y >= bottom) continue;

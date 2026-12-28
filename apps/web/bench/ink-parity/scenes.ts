@@ -99,7 +99,7 @@ export function explorer(seed: number) {
     const points = current.line.points.slice();
     const j = int(points.length);
     const p = points[j]!;
-    switch (int(7)) {
+    switch (int(8)) {
       case 0:
         return { camera, strokes: [...strokes, stroke(camera)] };
       case 1:
@@ -128,6 +128,16 @@ export function explorer(seed: number) {
       case 5:
         points.push(points[0]!);
         break;
+      case 6: {
+        // Force contact without choosing a particular brush pair. Randomly
+        // scattered paths rarely make later brushes read a stored alpha.
+        const alpha = pick([0, 1, 64, 127, 254, 255, int(256)]);
+        const under = { line: { ...current.line, color: PenColor.HIGHLIGHT }, argb: alpha * 2 ** 24 + int(2 ** 24) };
+        const over = stroke(camera);
+        const next = strokes.slice();
+        next.splice(i, 1, under, { ...over, line: { ...over.line, points: points.reverse() } });
+        return { camera, strokes: next };
+      }
       default:
         points[j] = { ...p, x: Math.fround(p.x + pick([-1, 1]) * 2 ** (int(20) - 16)) };
     }

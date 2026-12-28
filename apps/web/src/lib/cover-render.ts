@@ -49,17 +49,19 @@ async function textLayout(doc: RmDocument) {
     }
 }
 
-async function photo(ctx: Context, item: Photo, read: Parameters<CoverRenderer>[1], signal: AbortSignal) {
+async function photo(contexts: Context[], item: Photo, read: Parameters<CoverRenderer>[1], signal: AbortSignal) {
     const frame = imageFrame(item)
     if (!frame || !item.filename) return
     const bytes = await read(item.filename)
     signal.throwIfAborted()
     if (!bytes) return
     const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)]))
-    ctx.save()
     try {
         signal.throwIfAborted()
-        const { origin, right, bottom, texture, mesh } = frame
+        for (const ctx of contexts) draw(ctx, frame)
+    } finally { bitmap.close() }
+
+    function draw(ctx: Context, { origin, right, bottom, texture, mesh }: NonNullable<typeof frame>) {
         ctx.transform(right.x - origin.x, right.y - origin.y, bottom.x - origin.x, bottom.y - origin.y, origin.x, origin.y)
         if (mesh) {
             for (const { paths, matrix } of imageFaces(mesh)) {
@@ -74,7 +76,7 @@ async function photo(ctx: Context, item: Photo, read: Parameters<CoverRenderer>[
             if (texture.flipY) ctx.transform(1, 0, 0, -1, 0, 1)
             ctx.drawImage(bitmap, 0, 0, 1, 1)
         }
-    } finally { bitmap.close(); ctx.restore() }
+    }
 }
 
 // Older tool IDs use the editor's brush styles instead of the Paper Pro raster.
@@ -98,6 +100,7 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
     const pdf = new NotebookPdf()
     const close = () => pdf.close()
     const canvas = document.createElement('canvas')
+    let matte: Context | undefined
     signal.addEventListener('abort', close, { once: true })
     try {
         signal.throwIfAborted()
@@ -162,11 +165,17 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
         if (items.length >= 512) await pause()
         const strokes: NativeStroke[] = []
         const camera = { x, y: 0, scale, width: canvas.width, height: canvas.height }
-        async function flush() {
+        const state: { alpha?: Uint8Array } = {}
+        const contexts = [ctx]
+        async function flush(last = false) {
             if (!strokes.length) return
             const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height)
+            if (matte && state.alpha) {
+                const { data } = matte.getImageData(0, 0, canvas.width, canvas.height)
+                for (let i = 0; i < state.alpha.length; i++) state.alpha[i] = data[i * 4 + 3]!
+            }
             let start = performance.now()
-            const passes = progressivePaperProInk(strokes, camera, pixels.data)
+            const passes = progressivePaperProInk(strokes, camera, pixels.data, state)
             while (!passes.next().done) {
                 if (performance.now() - start < 8) continue
                 await pause()
@@ -174,6 +183,20 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
             }
             ctx.putImageData(pixels, 0, 0)
             strokes.length = 0
+            // Mirror intervening canvas paints only when ink has stored alpha.
+            // An opaque white glyph in darken mode can change alpha without changing RGB.
+            if (state.alpha && !last) {
+                if (!matte) {
+                    const mask = document.createElement('canvas')
+                    mask.width = canvas.width
+                    mask.height = canvas.height
+                    matte = mask.getContext('2d', { willReadFrequently: true })!
+                    matte.setTransform(scale, 0, 0, scale, x, 0)
+                    contexts.push(matte)
+                }
+                for (let i = 0; i < state.alpha.length; i++) pixels.data[i * 4 + 3] = state.alpha[i]!
+                matte.putImageData(pixels, 0, 0)
+            }
         }
         for (const { item, dx, dy, argb } of items) {
             if (item.kind === 'line' && supportsPaperProInk(item.tool, item.color, argb)) {
@@ -182,19 +205,23 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
                 continue
             }
             await flush()
-            ctx.save()
-            ctx.translate(dx, dy)
-            if (item.kind === 'image') await whileOpen(photo(ctx, item, read, signal), signal)
-            if (item.kind === 'line') legacyInk(ctx, item)
+            for (const target of contexts) {
+                target.save()
+                target.translate(dx, dy)
+            }
+            if (item.kind === 'image') await whileOpen(photo(contexts, item, read, signal), signal)
+            if (item.kind === 'line') for (const target of contexts) legacyInk(target, item)
             if (item.kind === 'glyphRange') {
                 const [r, g, b, a] = viewerGlyphColor(item.color, argb)
-                ctx.globalCompositeOperation = 'darken'
-                ctx.fillStyle = 'rgba(' + [r, g, b, a / 255].join(',') + ')'
-                for (const rect of item.rectangles) if (rect.w > 0 && rect.h > 0) ctx.fillRect(rect.x, rect.y, rect.w, rect.h)
+                for (const target of contexts) {
+                    target.globalCompositeOperation = 'darken'
+                    target.fillStyle = 'rgba(' + [r, g, b, a / 255].join(',') + ')'
+                    for (const rect of item.rectangles) if (rect.w > 0 && rect.h > 0) target.fillRect(rect.x, rect.y, rect.w, rect.h)
+                }
             }
-            ctx.restore()
+            for (const target of contexts) target.restore()
         }
-        await flush()
+        await flush(true)
         signal.throwIfAborted()
         const small = document.createElement('canvas')
         small.width = width
@@ -210,6 +237,7 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
     } finally {
         close()
         signal.removeEventListener('abort', close)
+        if (matte) matte.canvas.width = 0
         canvas.width = 0
     }
 }
