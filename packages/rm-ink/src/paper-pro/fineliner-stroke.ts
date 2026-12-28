@@ -185,7 +185,12 @@ function visitSolidTriangles(
   }
   if (previous && previousSection) {
     if (first?.x === previous.x && first.y === previous.y && firstSection) {
-      joinSections(previous, previousSection, firstSection);
+      // Use the opening positions with the last sample's radius or
+      // length and signed distances for the closing join.
+      joinSections(previous, previousSection, [
+        [firstSection[0][0], firstSection[0][1], ...previousSection[0].slice(2)],
+        [firstSection[1][0], firstSection[1][1], ...previousSection[1].slice(2)],
+      ]);
     } else {
       cap(previous, previousSection, false);
     }

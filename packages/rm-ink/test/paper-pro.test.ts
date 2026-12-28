@@ -264,6 +264,34 @@ test("Paper Pro Highlighter under Marker", () => {
   );
 });
 
+test("Fineliner and Ballpoint close at the initial position with the last nib", async () => {
+  const { compiledInk } = await import("../src/paper-pro/compiled-ink");
+  const paint = compiledInk(new WebAssembly.Module(await Bun.file(new URL("../native/ink.wasm", import.meta.url)).arrayBuffer()));
+  const view = { width: 80, height: 80, x: 0, y: 0, scale: 1 };
+  const point = (x: number, y: number, width: number, pressure = 175) =>
+    ({ x, y, width, speed: 40, direction: 158, pressure });
+  for (const tool of [Pen.FINELINER_2, PaperProPen.BALLPOINT_2]) {
+    const { line } = stroke(tool, PenColor.RED);
+    for (const duplicate of [false, true]) {
+      line.points = [
+        point(32.125, 32.375, 4), ...(duplicate ? [point(32.125, 32.375, 32)] : []),
+        point(32.125, 54.375, 4), point(32.375, 31.5, 1), point(32.125, 32.375, 64),
+      ];
+      const i = 4 * (34 * view.width + 39);
+      const frame = rasterizePaperProInk([{ line }], view);
+      expect([...frame.slice(i, i + 4)]).toEqual([255, 0, 0, 255]);
+      expect(paint([{ line }], view)).toEqual(frame);
+    }
+  }
+  // Even with constant pressure, the Ballpoint grain depends on path length.
+  const { line } = stroke(PaperProPen.BALLPOINT_2, PenColor.BLACK);
+  line.points = [[32, 32], [32, 56], [57, 63], [54, 15], [28, 16], [32, 32]]
+    .map(([x, y]) => point(x, y, 32, 40));
+  const frame = rasterizePaperProInk([{ line }], view);
+  expect([34, 35].map(x => frame[4 * (31 * view.width + x)])).toEqual([248, 108]);
+  expect(paint([{ line }], view)).toEqual(frame);
+});
+
 test("Shader clips the triangle before stepping its edges along the tile", () => {
   // Recovered independently on all four sides of an 810 × 1080 Paper Pro tile.
   // Clamping a finished span gives a different slope in the visible rows.

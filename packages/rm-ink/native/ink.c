@@ -591,7 +591,7 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
         int closed = first.x == prev.x && first.y == prev.y;
         if (grain(v->brush) && !closed) cap(v, first, firstEdge, 1);
         if (closed) {
-            if (v->brush == PENCIL || grain(v->brush)) {
+            if (v->brush == PENCIL || solid(v->brush) || grain(v->brush)) {
                 Vertex l = prevEdge.l, r = prevEdge.r;
                 l.x = firstEdge.l.x;
                 l.y = firstEdge.l.y;
