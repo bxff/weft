@@ -372,6 +372,8 @@ export function projectionRevision(type: TLShape['type'], t: Mat, saved: object,
     // v10 can have adjusted label cuts with the old details. v11 has
     // filtered details and the original cuts. Preserve both on verification.
     const version = () => {
+        if (!legacyProjection && type === 'arrow' && 'kind' in saved && saved.kind === 'arc' &&
+            'bend' in saved && saved.bend && 'dash' in saved && saved.dash === 'dotted') return 17
         // Elbow and bent routes can gain a terminal cap. The CLI accepts
         // only unbound straight arrows, which retain their existing keys.
         if (!legacyProjection && type === 'arrow' &&
