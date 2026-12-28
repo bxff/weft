@@ -497,13 +497,19 @@ pub(crate) enum Activation {
     Start,
 }
 
-impl Peer {
-    pub(crate) async fn open(
-        path: &Path,
-        config: &Path,
-        live: &Path,
-        activation: Activation,
-    ) -> io::Result<crate::encrypted::EnrollmentSet> {
+// The updater needs the same authenticated local inputs as startup,
+// without opening (or creating) a journal or starting an exchange.
+struct Installation {
+    profile: Profile,
+    file: File,
+    directory: crate::encrypted::Profile,
+    library: Library,
+    binary: File,
+    lease: Lease,
+}
+
+impl Installation {
+    fn verify(path: &Path, config: &Path, live: &Path) -> io::Result<Self> {
         let (_, opt_in) = private_config(path)?;
         let profile: Profile = crate::encrypted::config_object(&opt_in)?;
         let (file, bytes) = private_config(config)?;
@@ -524,6 +530,33 @@ impl Peer {
             return Err(io::Error::other("paired profiles must stay with the installed encrypted library"));
         }
         crate::native_capture::check_replica_state_roots(home, &profile.working_library)?;
+        Ok(Self { profile, file, directory, library, binary, lease })
+    }
+}
+
+pub(crate) fn check_installed(path: &Path, config: &Path, live: &Path) -> io::Result<()> {
+    let installed = Installation::verify(path, config, live)?;
+    let home = config.parent().ok_or_else(|| io::Error::other("missing profile directory"))?;
+    let deployment = path.parent().ok_or_else(|| io::Error::other("missing paired deployment"))?;
+    if deployment.parent() != Some(home.join("paired").as_path())
+        || !deployment.file_name().and_then(|id| id.to_str()).is_some_and(crate::native_capture::uuid)
+        || path != deployment.join("profile.json")
+    {
+        return Err(io::Error::other("invalid paired deployment"));
+    }
+    installed.directory.check_installed_pairing(home, live, &serde_json::to_vec(&installed.profile)?)?;
+    installed.library.check_roots()
+}
+
+impl Peer {
+    pub(crate) async fn open(
+        path: &Path,
+        config: &Path,
+        live: &Path,
+        activation: Activation,
+    ) -> io::Result<crate::encrypted::EnrollmentSet> {
+        let Installation { profile, file, directory, library, binary, lease } =
+            Installation::verify(path, config, live)?;
         let mut books = crate::encrypted::open(config, live, &file, directory)?;
         let (receipt, binding) = books.pairing_receipt(&serde_json::to_vec(&profile)?)?;
         let new = match private_config(&receipt) {

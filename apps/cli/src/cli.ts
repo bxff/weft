@@ -190,6 +190,7 @@ const flags = (() => {
                 'no-auto-reinstall': { type: 'boolean' },
                 'experimental-rm2': { type: 'boolean' },
                 'paired-profile': { type: 'string' },
+                'update-paired': { type: 'boolean' },
                 'weft-only': { type: 'boolean' },
             },
         }).values
@@ -545,10 +546,33 @@ function activationScript(script: string) {
     return "trap 'exit 1' 0\n{\n" + script + "}\n"
 }
 
+type VerifiedRelease = { tag: string; commit: string; sha256: string }
+
+const releaseFloor = (receipt: string, release: VerifiedRelease) => `if [ -e "${receipt}" ] || [ -L "${receipt}" ]; then
+    if ! awk -v incoming='${release.tag}' -v commit='${release.commit}' -v digest='${release.sha256}' '
+        NR == 1 && NF == 3 && $1 ~ /^tablet-v[0-9]+[.][0-9]+[.][0-9]+$/ &&
+            $2 ~ /^[0-9a-f]+$/ && length($2) == 40 && $3 ~ /^[0-9a-f]+$/ && length($3) == 64 {
+            split(substr($1, 9), old, ".")
+            split(substr(incoming, 9), next_version, ".")
+            valid = 1
+            for (i = 1; i <= 3; i++) {
+                if (length(old[i]) > 9 || old[i] ~ /^0[0-9]/) valid = 0
+                if (!cmp && (old[i]+0) != (next_version[i]+0))
+                    cmp = (old[i]+0) > (next_version[i]+0) ? 1 : -1
+            }
+            permitted = cmp < 0 || (cmp == 0 && ("sha:" $2) == ("sha:" commit) && ("sha:" $3) == ("sha:" digest))
+        }
+        END { exit !(NR == 1 && valid && permitted) }
+    ' "${receipt}"; then
+        echo 'Verified release is older, replaced, or the installed release receipt is invalid.' >&2
+        exit 1
+    fi
+fi`
+
 /** Activate either setup mode in one remote operation; a failure restores the old install. */
 function activateSetup(
     config: string | undefined, autoReinstall: boolean, stageDir: string,
-    release?: { tag: string; commit: string; sha256: string },
+    release?: VerifiedRelease,
 ): void {
     const receipt = `${INSTALL_DIR}/verified-release`
     const incoming = `${stageDir}/cloud.json.new`
@@ -565,26 +589,7 @@ ${autoReinstall ? `if [ -e ${PAIRED_GENERATOR} ]; then
     exit 1
 fi` : ''}
 ${release ? `printf '%s  %s\n' '${release.sha256}' '${stageDir}/rmsyncd.new' | sha256sum -c - >/dev/null
-if [ -e ${receipt} ] || [ -L ${receipt} ]; then
-    if ! awk -v incoming='${release.tag}' -v commit='${release.commit}' -v digest='${release.sha256}' '
-        NR == 1 && NF == 3 && $1 ~ /^tablet-v[0-9]+[.][0-9]+[.][0-9]+$/ &&
-            $2 ~ /^[0-9a-f]+$/ && length($2) == 40 && $3 ~ /^[0-9a-f]+$/ && length($3) == 64 {
-            split(substr($1, 9), old, ".")
-            split(substr(incoming, 9), next_version, ".")
-            valid = 1
-            for (i = 1; i <= 3; i++) {
-                if (length(old[i]) > 9 || old[i] ~ /^0[0-9]/) valid = 0
-                if (!cmp && (old[i]+0) != (next_version[i]+0))
-                    cmp = (old[i]+0) > (next_version[i]+0) ? 1 : -1
-            }
-            permitted = cmp < 0 || (cmp == 0 && ("sha:" $2) == ("sha:" commit) && ("sha:" $3) == ("sha:" digest))
-        }
-        END { exit !(NR == 1 && valid && permitted) }
-    ' ${receipt}; then
-        echo 'Verified release is older, replaced, or the installed release receipt is invalid.' >&2
-        exit 1
-    fi
-fi` : ''}
+${releaseFloor(receipt, release)}` : ''}
 chmod +x ${stageDir}/rmsyncd.new
 ${firmwarePreflight(`${stageDir}/rmsyncd.new`)}
 check_sync_profile
@@ -790,6 +795,7 @@ function setupStep(label: string, result: { ok: boolean; out: string }): void {
 // ----- commands -----
 
 async function setup(): Promise<void> {
+    if (flags['update-paired']) return updatePaired()
     const profile = flags['paired-profile']
     if (flags.profile !== undefined && (profile !== undefined || flags['weft-only'])) {
         throw Error('Use --profile on its own to set up an encrypted tablet.')
@@ -885,6 +891,172 @@ done`))
     console.log(config ? 'Weft is installed. Open My files to check sync.' : 'Weft is installed. Existing settings were kept.')
 }
 
+const privateDirectory = `private_dir() {
+    [ -d "$1" ] && [ "$(readlink -f "$1")" = "$1" ] &&
+        [ "$(stat -c %u "$1")" = 0 ] && [ "$((0$(stat -c %a "$1") & 022))" -eq 0 ]
+}`
+
+const stockExcluded = `stock_excluded() {
+    case "$(systemctl is-enabled rm-sync.service 2>/dev/null || :)" in masked|masked-runtime) ;; *) return 1 ;; esac
+    test "$(systemctl show -p ActiveState -p MainPID -p ControlPID rm-sync.service | sort)" = "$(printf '%s\\n' ActiveState=inactive ControlPID=0 MainPID=0)"
+}`
+
+const pairedHealthy = `systemctl is-active --quiet weft.service &&
+       wget -q -T 2 -O /dev/null http://127.0.0.1:9000/api/health &&
+       ${ownsSyncName('weft')} 2>/dev/null`
+
+async function updatePaired(): Promise<void> {
+    const { activePairing } = await import('./paired-service')
+    const { stageTabletDaemon, checkTabletReleaseTag } = await import('./tablet-release')
+    const tag = flags.release!
+    checkTabletReleaseTag(tag)
+    if (DRY) {
+        console.log(`Would verify ${tag} and update the active paired companion. Pairing and save delay stay on the tablet.`)
+        return
+    }
+    const probe = ssh('uname -m')
+    if (!probe.ok || probe.out.trim() !== 'aarch64') throw Error('Paired sync requires a reachable Paper Pro.')
+    const installed = `${privateDirectory}
+${stockExcluded}
+${activePairing(PAIRED_GENERATOR, INSTALL_DIR + '/cloud.json')}
+${ownsSyncName('weft')} 2>/dev/null`
+    // Nothing from a profile or a daemon's diagnostics crosses the SSH channel.
+    const probeScript = activationScript(`set -eu\n${installed}\ntrap - 0\n`)
+    if (!run([...sshBase(), 'sh -s'], probeScript).ok) throw Error('Could not verify one active paired Weft installation.')
+    const release = await stageTabletDaemon('aarch64', tag)
+    const stage = `${INSTALL_DIR}/setup-stage-${crypto.randomUUID()}`
+    const binary = `${stage}/rmsyncd.new`
+    let created = false
+    try {
+        console.log(`  verified GitHub release ${release.tag}`)
+        setupStep('create private staging dir', ssh(`set -eu\n${privateDirectory}\nprivate_dir ${INSTALL_DIR}\nmkdir -m 700 ${stage}`))
+        created = true
+        setupStep('stage paired daemon', scp(release.path, binary))
+        const activate = `set -eu
+umask 077
+${setupActivationLock}
+${setupJournals}
+${installed}
+private_dir ${stage}
+safe_file ${binary}
+staged_device=$(stat -c %d ${stage})
+deployed_device=$(stat -c %d "$deployment")
+test "$staged_device" = "$deployed_device"
+receipt="$deployment/verified-release"
+for floor in ${INSTALL_DIR}/verified-release "$receipt"; do
+    if [ -e "$floor" ] || [ -L "$floor" ]; then safe_file "$floor"; fi
+    ${releaseFloor('$floor', release)}
+done
+if [ -f "$receipt" ]; then
+    installed_hash=$(awk '{ print $3 }' "$receipt")
+    printf '%s  %s\\n' "$installed_hash" "$daemon" | sha256sum -c - >/dev/null
+fi
+verified() {
+    printf '%s  %s\\n' '${release.sha256}' "$1" | sha256sum -c - >/dev/null
+}
+verified ${binary}
+chmod 700 ${binary}
+${firmwarePreflight(binary)}
+check_sync_profile
+test "$profile" = weft-dbus-profile=current
+if ${incompatibleJournal(binary)}; then exit 1; fi
+${supports(binary, 'weft-encrypted-profile=v1')}
+${supports(binary, 'weft-paired-profile=v2')}
+${supports(binary, 'weft-installed-pairing=v2')}
+for reader in "$daemon" ${INSTALL_DIR}/rmsyncd; do
+    safe_file "$reader"
+    ${supports('"$reader"', 'weft-journal=v3')}
+done
+result=$(${binary} --check-encrypted-profile "$config" 2>/dev/null)
+test "$result" = weft-encrypted-profile=v1
+settings=$(sha256sum "$unit" "$generator" "$pair" "$config")
+unchanged() {
+    paired_files && stock_excluded &&
+        [ "$(sha256sum "$unit" "$generator" "$pair" "$config")" = "$settings" ]
+}
+ready() {
+    for attempt in $(seq 1 20); do
+        if ${pairedHealthy} && paired_process; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+# Keep rollback files separate from the disposable transfer directory.
+backup=$(mktemp -d "$deployment/.weft-update.XXXXXX")
+stopping=0
+published=0
+restore() {
+    status=$?
+    trap - 0
+    trap '' HUP INT TERM
+    if [ "$status" -ne 0 ] && [ "$stopping" = 1 ]; then
+        if ! (
+            stop_weft && restore_journals || exit 1
+            if [ "$published" = 1 ]; then
+                mv -f "$backup/rmsyncd" "$daemon" || exit 1
+                if [ -f "$backup/receipt" ]; then mv -f "$backup/receipt" "$receipt" || exit 1
+                else rm -f "$receipt" || exit 1
+                fi
+                sync || exit 1
+            fi
+            unchanged && systemctl start weft.service && ready
+        ); then
+            echo 'Paired rollback incomplete.' >&2
+            unlock_setup
+            exit 1
+        fi
+        echo 'Previous paired service restored.' >&2
+    fi
+    finish_journals
+    rm -f "$backup/rmsyncd" "$backup/receipt"
+    rmdir "$backup"
+    unlock_setup
+    exit "$status"
+}
+trap restore 0
+trap 'exit 1' HUP INT TERM
+cp -p "$daemon" "$backup/rmsyncd"
+if [ -f "$receipt" ]; then cp -p "$receipt" "$backup/receipt"; fi
+printf '%s %s %s\\n' '${release.tag}' '${release.commit}' '${release.sha256}' > ${stage}/receipt.new
+sync
+unchanged
+paired_process
+stopping=1
+stop_weft
+remember_journals
+# The enrollment check can contact the relay. Only use the local receipt check.
+result=$(${binary} --check-installed-pairing "$pair" --cloud-config "$config" 2>/dev/null)
+test "$result" = weft-installed-pairing=v2
+unchanged
+cmp -s "$daemon" "$backup/rmsyncd"
+verified ${binary}
+published=1
+mv -f ${binary} "$daemon"
+mv -f ${stage}/receipt.new "$receipt"
+sync
+verified "$daemon"
+systemctl start weft.service
+ready
+unchanged
+verified "$daemon"
+`
+        const result = run([...sshBase(), 'sh -s'], activationScript(activate), 300_000)
+        const failure = result.out.includes('Paired rollback incomplete.')
+            ? 'Paired rollback incomplete. Check the service and the .weft-update backup in the paired deployment.'
+            : result.out.includes('Previous paired service restored.')
+                ? 'Update failed. The previous paired service was restored.'
+                : 'Could not verify paired activation. Check the installation and release before retrying.'
+        setupStep('update paired companion', { ok: result.ok, out: failure })
+    } finally {
+        release.remove()
+        if (created && !ssh(`rm -f ${binary} ${stage}/receipt.new && rmdir ${stage}`).ok) {
+            console.error('Could not clean up the temporary release files.')
+        }
+    }
+    checkHistory()
+    console.log('Paired companion updated. The existing profiles and save delay were kept.')
+}
+
 async function setupPaired(profile: string): Promise<void> {
     const { pairedDirectory } = await import('./paired-service')
     const config = `${INSTALL_DIR}/cloud.json`
@@ -911,10 +1083,7 @@ async function setupPaired(profile: string): Promise<void> {
     try {
         setupStep('create private paired deployment', ssh(`set -eu
 umask 077
-private_dir() {
-    [ -d "$1" ] && [ "$(readlink -f "$1")" = "$1" ] &&
-        [ "$(stat -c %u "$1")" = 0 ] && [ "$((0$(stat -c %a "$1") & 022))" -eq 0 ]
-}
+${privateDirectory}
 for directory in /home /home/root ${INSTALL_DIR}; do private_dir "$directory"; done
 if [ ! -e ${pairedDirectory} ] && [ ! -L ${pairedDirectory} ]; then mkdir ${pairedDirectory}; fi
 private_dir ${pairedDirectory}
@@ -958,10 +1127,7 @@ if [ ! -f "$generator" ]; then test -s /usr/lib/systemd/system/weft.service; fi
 systemctl is-active --quiet xochitl.service
 previous=$(systemctl is-active weft.service 2>/dev/null) || :
 case "$previous" in active|inactive|failed) ;; *) exit 1 ;; esac
-stock_excluded() {
-    case "$(systemctl is-enabled rm-sync.service 2>/dev/null || :)" in masked|masked-runtime) ;; *) return 1 ;; esac
-    test "$(systemctl show -p ActiveState -p MainPID -p ControlPID rm-sync.service | sort)" = "$(printf '%s\\n' ActiveState=inactive ControlPID=0 MainPID=0)"
-}
+${stockExcluded}
 stock_excluded || { echo 'The stock system service must be masked and inactive.' >&2; exit 1; }
 ${paired ? `${verify}
 chmod 700 ${paired.deployment}/rmsyncd
@@ -1044,9 +1210,7 @@ stock_excluded
 ${paired ? 'test "$(systemctl show -p FragmentPath --value weft.service)" = /run/systemd/generator.early/weft.service' : ''}
 systemctl start weft.service
 for attempt in $(seq 1 20); do
-    if systemctl is-active --quiet weft.service &&
-       wget -q -T 2 -O /dev/null http://127.0.0.1:9000/api/health &&
-       ${ownsSyncName('weft')} 2>/dev/null; then exit 0; fi
+    if ${pairedHealthy}; then exit 0; fi
     sleep 1
 done
 echo 'Weft did not become ready. Check the weft.service journal.' >&2
@@ -1186,6 +1350,11 @@ function uninstall(): void {
     }
 }
 
+if (flags['update-paired'] && (command !== 'setup' || !flags.release || AUTO_REINSTALL ||
+    Object.keys(flags).some(k => !['update-paired', 'release', 'no-auto-reinstall', 'dry-run', 'host', 'password'].includes(k)))) {
+    console.error('Use weft setup --update-paired --release tablet-vMAJOR.MINOR.PATCH --no-auto-reinstall.')
+    process.exit(1)
+}
 if (flags.companion !== undefined && (command !== 'setup' || flags.release !== undefined || flags['paired-profile'] !== undefined || flags['weft-only'])) {
     console.error('Use --companion only with setup and a locally built tablet companion.')
     process.exit(1)
@@ -1218,6 +1387,7 @@ switch (command) {
     default:
         console.log('usage: weft <setup [--connect SITE | --profile tablet.json] [--companion PATH | --release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2]|doctor|uninstall> --host root@10.11.99.1 [--password X] [--dry-run]')
         console.log('       weft setup --paired-profile PROFILE | weft setup --weft-only')
+        console.log('       weft setup --update-paired --release tablet-vMAJOR.MINOR.PATCH --no-auto-reinstall')
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         console.log(`       ${restoreUsage} (import a stock USB backup)`)
         console.log(`       ${captureUsage} (check a held archive locally)`)
