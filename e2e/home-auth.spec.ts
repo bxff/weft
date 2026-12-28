@@ -21,7 +21,7 @@ for (const signedIn of [false, true]) {
             })
         }, signedIn)
         await page.goto('/')
-        const mac = page.getByRole('link', { name: 'How to sync a page' })
+        const mac = page.getByRole('link', { name: 'Read the Mac trial guide' })
         await expect(mac).toBeVisible()
         await expect(page.getByRole('link', { name: 'Read the docs' })).toBeVisible()
         const demo = page.getByRole('link', { name: 'Demo →', exact: true })

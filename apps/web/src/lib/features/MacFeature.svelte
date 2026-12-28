@@ -42,19 +42,15 @@
         </div>
     </div>
     <div class="copy">
-        <h2 id="mac-heading">Try Weft without Developer Mode</h2>
+        <h2 id="mac-heading">Try Weft without installing anything on your tablet</h2>
         <p>
-            Try Weft for macOS on the same notebooks and PDFs you open in the
-            official reMarkable desktop app. No Weft sign-in or tablet setup required.
+            The Mac trial opens your reMarkable desktop library locally.
+            It never uploads your notes, PDFs or drafts to Weft.
+            No Weft account or Developer Mode required.
         </p>
         <p>
-            Weft runs locally in your browser. It saves drafts on your Mac
-            and never uploads your notes or PDFs to its servers.
-        </p>
-        <p>
-            Sync is manual. <strong>Send page</strong> updates
-            the same file on your Mac. Choose <strong>Check sync</strong> in
-            the reMarkable app to send it to your tablet via reMarkable Cloud.
+            Send edits back manually through the reMarkable app.
+            <strong>Weft on your tablet</strong> syncs encrypted edits automatically.
         </p>
         <p class="instruction" role="status">{status || 'Run in Terminal on your Mac'}</p>
         <div class="command">
@@ -63,7 +59,7 @@
                 {#if status === 'Copied'}<Check size={16} />{:else}<Copy size={16} />{/if}
             </button>
         </div>
-        <a class="wf-link" href="/docs/mac">How to sync a page &rarr;</a>
+        <a class="wf-link" href="/docs/mac">Read the Mac trial guide &rarr;</a>
     </div>
 </section>
 
@@ -103,6 +99,7 @@
         inset: -12.5%;
     }
     h2 { text-wrap: balance; }
+    p { text-wrap: pretty; }
     strong { font-weight: 500; color: var(--gray-f); white-space: nowrap; }
     .instruction { margin-bottom: 0.4rem; font-size: 0.9rem; }
     .command {
