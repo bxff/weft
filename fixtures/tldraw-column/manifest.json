@@ -1,0 +1,188 @@
+{
+    "archiveSha256": "f5eccebfdacbe52536234ae442f958d8cf180c88f35e6be22c6157514c1e876b",
+    "pdfSha256": "f8cdec62ba42f8802dcd863c5ebca3ef066f3c4ee4ad3129a5d945051711069b",
+    "pages": [
+        {
+            "name": "marks",
+            "sha256": "b3f5c94858c805dd1cd71a0323490ea222ec5ef2ea67682a2cc8dada3759aa14",
+            "deviceSha256": "b3f5c94858c805dd1cd71a0323490ea222ec5ef2ea67682a2cc8dada3759aa14",
+            "screenSha256": "e6c2bfdb6bdc810a142a7ea05a76f9cff1e132010e74ab07652f7119c5534e2a",
+            "browserDownload": null
+        },
+        {
+            "name": "levels",
+            "sha256": "16bd17e8dc24b4f6e84476da9865c317f4e1dbb81e53053e895c3592c9f76e8e",
+            "deviceSha256": "16bd17e8dc24b4f6e84476da9865c317f4e1dbb81e53053e895c3592c9f76e8e",
+            "screenSha256": "8ffb193a4f9d8fa4e6790292d65335350716c600f7d9f98f4664ab18b10c1be8",
+            "browserDownload": null
+        },
+        {
+            "name": "spacing",
+            "sha256": "2c238d8c1d286905ed4f491ddc9bc21de07fe286d57d8e13f885a2b26c767474",
+            "deviceSha256": "2c238d8c1d286905ed4f491ddc9bc21de07fe286d57d8e13f885a2b26c767474",
+            "screenSha256": "7739686a36ac21d66388088a3f6914390e1655453fbe9f876581049a47513793",
+            "browserDownload": null
+        },
+        {
+            "name": "edit",
+            "sha256": "6e923d6de34eaf606bd03b210868ea166a5403669ef22c546f85a7293d1e31c2",
+            "deviceSha256": "6e923d6de34eaf606bd03b210868ea166a5403669ef22c546f85a7293d1e31c2",
+            "screenSha256": "f6254f52275de552963779b90b36fda324ae505b9cb36fbd7370c9da5edfa6a2",
+            "browserDownload": "col13c-95-1.rm"
+        },
+        {
+            "name": "edit2",
+            "sha256": "79a4321b41db45968542137a6dad54d5a559593d1ba9b001fc2f916cd4d65b9f",
+            "deviceSha256": "79a4321b41db45968542137a6dad54d5a559593d1ba9b001fc2f916cd4d65b9f",
+            "screenSha256": "f7330b3931d64e1f4379d0c4ec4ed382f1389cf971dc00d90cb040b14f3e1123",
+            "browserDownload": "col13c-95-2.rm"
+        },
+        {
+            "name": "paste",
+            "sha256": "7ae0159aadd33310d80f6acbd2d09f72c26d581ae9a0a36d89f1047bf1a64c59",
+            "deviceSha256": "7ae0159aadd33310d80f6acbd2d09f72c26d581ae9a0a36d89f1047bf1a64c59",
+            "screenSha256": "f5eaa4ae501377ad9e203ed730ce0bb3300de11f523f2d5850dbcecf6cda0b3f",
+            "browserDownload": "col13c-249-1.rm"
+        },
+        {
+            "name": "mixed",
+            "sha256": "dff1da077203097ed9d6dcb045e46286b2a0d80fccf7130c859ef620e22aaa9f",
+            "deviceSha256": "dff1da077203097ed9d6dcb045e46286b2a0d80fccf7130c859ef620e22aaa9f",
+            "screenSha256": "2f87aff714b72239fa92ee9df9fc18d71e99cc3f0c70883e7ca506ba68e0c0ea",
+            "browserDownload": "col13c-154-2.rm"
+        },
+        {
+            "name": "hold",
+            "sha256": "9deb2a46be697ed4126ccd8cd93800fa32d2648dea3c24d061359ff3ba5a37be",
+            "deviceSha256": "9deb2a46be697ed4126ccd8cd93800fa32d2648dea3c24d061359ff3ba5a37be",
+            "screenSha256": "dc1a522fdd93b70ae47055fd0a0df668ee193bcd206d5bc60e2e315e5b691b37",
+            "browserDownload": null
+        },
+        {
+            "name": "sample32m0",
+            "sha256": "793d0297ebe984e0bc73d714946f7911267489baf8641871f2b5220644c65fd0",
+            "deviceSha256": "793d0297ebe984e0bc73d714946f7911267489baf8641871f2b5220644c65fd0",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample32m1",
+            "sha256": "89dc193cd2a7479ccd5dc6a2cd34931592cb4d110cfae54b13dbee73ad5ea722",
+            "deviceSha256": "89dc193cd2a7479ccd5dc6a2cd34931592cb4d110cfae54b13dbee73ad5ea722",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample32m2",
+            "sha256": "782b48e4480304e4aed077185883f98a9dab3fa53cb7f78ffed7b408e0dcafad",
+            "deviceSha256": "782b48e4480304e4aed077185883f98a9dab3fa53cb7f78ffed7b408e0dcafad",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample32m3",
+            "sha256": "c5a84de374f9303d8c6b7e889a335ec0b75ae2712ec1c4aa8a309eecb75ddc3b",
+            "deviceSha256": "c5a84de374f9303d8c6b7e889a335ec0b75ae2712ec1c4aa8a309eecb75ddc3b",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample36m0",
+            "sha256": "682745c54e7a0a80d1004172cdca7a5a89abc8d49dd7a436be598e32ac6477ba",
+            "deviceSha256": "682745c54e7a0a80d1004172cdca7a5a89abc8d49dd7a436be598e32ac6477ba",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample36m1",
+            "sha256": "bd328d9294f255e4f438f3204794d4133bd411bac990a6deae5366359ed1de13",
+            "deviceSha256": "bd328d9294f255e4f438f3204794d4133bd411bac990a6deae5366359ed1de13",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample36m2",
+            "sha256": "07f9978ca26c53bd526a9e743ccb22142227dd12a7f9e42aaa41c8d596f85aec",
+            "deviceSha256": "07f9978ca26c53bd526a9e743ccb22142227dd12a7f9e42aaa41c8d596f85aec",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample36m3",
+            "sha256": "25a665de598d23a98018ccb8dec920616dc31857c65c434a7e8feee153163160",
+            "deviceSha256": "25a665de598d23a98018ccb8dec920616dc31857c65c434a7e8feee153163160",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample46m0",
+            "sha256": "62103fbe5900db16d4526c893ec567caf443931e614bf9d9b4ca88d214f10781",
+            "deviceSha256": "62103fbe5900db16d4526c893ec567caf443931e614bf9d9b4ca88d214f10781",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample46m1",
+            "sha256": "7689162720347949734e4d8c211c69debca4f637477353a5ec93954595b33b5a",
+            "deviceSha256": "7689162720347949734e4d8c211c69debca4f637477353a5ec93954595b33b5a",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample46m2",
+            "sha256": "b3813984565fce44655358b95d2b41d52fb5ad8a4c223ecd604f1633cae1822b",
+            "deviceSha256": "b3813984565fce44655358b95d2b41d52fb5ad8a4c223ecd604f1633cae1822b",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample46m3",
+            "sha256": "ee2beb227d3ac835721e9cb530e353252b7883e2bde67ebf643bffa2204b3f67",
+            "deviceSha256": "ee2beb227d3ac835721e9cb530e353252b7883e2bde67ebf643bffa2204b3f67",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample64m0",
+            "sha256": "04b804ba1933e6c3717be858c46d661dcde7d020afb07ee485d9e13ccf987d24",
+            "deviceSha256": "04b804ba1933e6c3717be858c46d661dcde7d020afb07ee485d9e13ccf987d24",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample64m1",
+            "sha256": "eca28ade6da919b5864a5c06782e2a41d64b7f51902727d62717c8709f62917b",
+            "deviceSha256": "eca28ade6da919b5864a5c06782e2a41d64b7f51902727d62717c8709f62917b",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample64m2",
+            "sha256": "e054498cbd27ad34db7c1fd3a6f30ac4a63e828c6582a2a04a2ec3119cd0ccc2",
+            "deviceSha256": "e054498cbd27ad34db7c1fd3a6f30ac4a63e828c6582a2a04a2ec3119cd0ccc2",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "sample64m3",
+            "sha256": "bc0201535f39cd3c14cf101600a8533dc8a556ba1fe3f62a164013b240d91ce3",
+            "deviceSha256": "bc0201535f39cd3c14cf101600a8533dc8a556ba1fe3f62a164013b240d91ce3",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "digits",
+            "sha256": "b9bea1c3fbaadfc47ce335141a56320e211abe6cbd7a0a45be42bc1af11439b6",
+            "deviceSha256": "b9bea1c3fbaadfc47ce335141a56320e211abe6cbd7a0a45be42bc1af11439b6",
+            "screenSha256": null,
+            "browserDownload": null
+        },
+        {
+            "name": "kerning",
+            "sha256": "fddd9ab027249f2f5b3f662772c9862a0e3fcf1a40bbee1d9db0e080959722de",
+            "deviceSha256": "fddd9ab027249f2f5b3f662772c9862a0e3fcf1a40bbee1d9db0e080959722de",
+            "screenSha256": null,
+            "browserDownload": null
+        }
+    ]
+}

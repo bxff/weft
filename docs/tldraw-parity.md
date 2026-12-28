@@ -283,3 +283,62 @@ node node_modules/@playwright/test/cli.js test e2e/device-lists.spec.ts --browse
 ```
 
 On the local test run all 12 workflows passed in each of Chromium, Firefox and WebKit. A separate run passed the 105 downloads through a saved stock reader and writer offline. It preserved 720 rows and 4,371 live characters, including paragraph openers, marker kind and depth, inline formatting and column placement. To repeat the optional round trip, set `WEFT_TEST_PAGE_READER` to the absolute path of a compatible local reader that reads one generated page from stdin and writes the resaved page to stdout. The default tests require no private binaries. These numbers measure document structure. They do not establish the appearance of the fallback typeface or accuracy on the RM2 panel.
+
+### Stock Paper Pro typography controls
+
+One synthetic notebook contained four native typed columns and eight browser label sheets. The stock USB import assigned new IDs. All twelve page SHA-256 values from the installed document matched the original archive **in page order**. The [manifest](../fixtures/tldraw-typed/manifest.json) records both hash sequences, the original archive and PDF hashes, twelve screen hashes, and eight browser image hashes and cameras. Each stored camera reserializes to the recorded bytes. The source archive, PDF and image files are byte copies. This comparison uses saved physical observations and never contacts a device.
+
+Run `bun --no-env-file apps/web/bench/tablet-typed.ts` with qpdf 12.3.2, Poppler 26.04.0 and ImageMagick 7.1.2-13 available. The [checker](../apps/web/bench/tablet-typed.ts) reports a JSON record per sheet, including every cell. It fails if the current typed layout disagrees on a marker, checkbox, strike, em size or text origin. Its pixel assertions concern the saved conversion. A successful replay alone says nothing about later writer changes.
+
+The fixed 2154 × 1632 landscape capture puts the notebook origin at (1080, 12), one native unit per pixel. The 445 × 594 point stock PDF places its left edge at −702 native units at 227 dpi. The checker maps each SDK pixel center to the nearest screen pixel and rasterizes the PDF at the recorded camera scale, rounding only the PDF crop origin. No shifts, fitted registration or replacement references are used. Poppler reports the stock preamble's unknown `GSa` graphics state but renders all twelve pages.
+
+#### Native typed columns
+
+These four sheets have no browser PNG. The first comparison uses the stock PDF and framebuffer at **native resolution** in a 1040 × 1290 region beginning at (180, 180) from the PDF page's upper left. The second compares the stock PDF positions with the app's actual `linearizeRootText → paragraphsToRichText → buildSvgLines` output in Bun. The latter checks layout and never measures browser font rendering. The stock measurements are specific to this PDF, its ASCII controls and a 936-unit column at (−468, 234).
+
+| Sheet | Logical paragraphs | Stock lines | PDF vs screen IoU | Shifted misses | Before the list fix, mismatched paragraphs |
+|---|---:|---:|---:|---:|---|
+| Depth | 15 | 15 | 82.54% | 27,950 | None |
+| All style codes | 15 | 15 | 77.92% | 20,679 | 14 |
+| Counter resets | 16 | 16 | 78.15% | 18,363 | 8, 10, 12, 15 |
+| Property precedence | 14 | 15 | 89.08% | 31,688 | 2–7 |
+
+All 60 paragraphs now match on the checked styles and origins. No foreground pixel on either stock output lacked a counterpart within two pixels per axis. The six checkbox interiors independently separated unchecked boxes (0–1 dark pixels in an 18 × 18 interior) from checked boxes (277–283). Their printed strike rules agreed.
+
+- Explicit indent, including zero, takes precedence over the tested style codes without a size override. Depths 0 through 4 yield •, ◦, –, • and •. Text starts at 52, 100, 148, 196 and 244 units relative to the column. In the precedence test the initial SVG kept two numbers and four checkbox styles instead. Nonzero size codes 1, 2 and 3 suppress markers on the sampled rows and use 64, 36 and 46 units respectively.
+- A nonnumbered paragraph resets both counters. A parent number resets its nested sequence. The stock control reads `1. 2. a. b. 3. ☐ a. 1. [plain] 1. • 1. a. ◦ a. [plain]`. The initial SVG showed `4.`, `5.`, `6.` and `b.` at positions 8, 10, 12 and 15. Even when the text agrees, the open-font number marker can begin seven units too far left.
+- The initial unprofiled SVG wraps `size 1` onto a second line at depth row 12. Stock fits the entire row on one line, leaving the next three SVG baselines about 76.016 units too low. On precedence row 8 both wrap, but stock wraps only the final `1`. The 32→64 baseline step is 163.140625 units in the PDF and 163.15625 in the initial SVG. Checkbox tops in these samples sit 24.927083 units above the baseline.
+- Excluding those two wraps, subtracting each line's origin isolates horizontal pen drift. On 1,111 body glyph positions, including spaces, the initial open-font mean absolute difference was 4.25 units and the maximum was 18.67. The 117 positions at size 46 averaged 40.25 and peaked at 85.76. A single constant offset cannot correct these differences. Stock-compatible advances, pair metrics and line breaking require separate coverage. This run used the default open-font tables with no native font profile.
+
+#### Ordinary tldraw labels
+
+These eight stock pages contain native ink. Rich records and task semantics require the Weft overlay for browser editing. The native typed tool is a different representation. The saved browser camera uses 0.796460177 SDK pixels per native unit. The foreground mask follows the existing label tests, green below 170. IoU is intersection over union. Misses and extras require no matching foreground within two pixels per axis. A cell must have more than 25 foreground pixels on each side, less than 5% missing or extra, and more misses when displaced 16 pixels right and 12 down.
+
+| Sheet | Cells | SDK vs screen IoU | Screen miss/extra | SDK vs PDF IoU | PDF miss/extra | SDK vs model at SDK scale | Model at SDK scale vs sampled screen |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Faces, headings and marks | 16 | 78.91% | 7/0 | 80.87% | 10/0 | 81.66% | 85.35% |
+| Lists and tasks | 44 | 81.92% | 30/0 | 75.98% | 18/0 | 82.76% | 84.73% |
+| Direction | 1 | 58.61% | 3/0 | 63.37% | 6/0 | 61.33% | 78.04% |
+| Rotated nested group | 4 | 81.33% | 11/0 | 77.21% | 6/0 | 82.16% | 86.82% |
+| Blank arrow labels | 4 | 93.06% | 0/17 | 83.87% | 0/15 | 97.07% | 94.01% |
+| Cleared arrow labels | 4 | 93.71% | 0/0 | 84.27% | 0/0 | 97.72% | 94.00% |
+| Geometry label clipping | 4 | 81.37% | 11/0 | 75.46% | 13/0 | 81.98% | 87.49% |
+| Line controls and fallback | 1 | 79.50% | 0/0 | 70.61% | 0/0 | 77.38% | 83.98% |
+
+All 78 cells had under 5% missing and under 5% extra foreground beyond a two-pixel tolerance for each independent stock output. The SDK had 74,303 foreground pixels, the sampled screen 68,573 and the rendered PDF 68,767. Screen totals were 62 missing, 17 extra and 61,414 missing after displacement. PDF totals were 53 missing, 15 extra and 62,243 missing after displacement. The highest screen miss rate was 4/124 on the final mono ordered-list marker. A few misses in the first list column touch the left crop edge. The screen's maximum cell extra rate was 0.25%, the PDF's was 0.29%. The mask is less sensitive to light colors, and RGB mean absolute errors include white margins. The weakest whole-sheet overlap is the direction sample. Its 61.33% SDK vs same-grid model overlap also shows a substantial difference without resampling.
+
+**A smaller arrow gap survives the aggregate tolerance.** Counting empty columns through each rotated shaft gives `[118, 10, 10, 0]` in the SDK and `[112, 4, 4, 0]` in both stock outputs, for six spaces, two empty paragraphs, one hard break and one empty paragraph. The archived centerline gaps are 118.155, 10.585 and 10.585 SDK pixels. Round ends consume 6.173 pixels in total at this zoom, predicting both physical measurements within one pixel. All four cleared controls are continuous in all outputs. A correction should allow for the native cap radius at **newly cut** endpoints, with tests for oblique crossings, rounded corners, dashes and short remnants. Preserve real endpoints, arrowheads and underlying content.
+
+The independent native-resolution model used 1,265 archived ink lines and the same unobscured rectangle as the paint replay. Of 20,560,320 pixels, 722 differed in any RGB channel. Only two exceeded a channel error of eight, at (718, 771) on the faces sheet and (742, 282) on the grouped sheet, peaking at 91 and 43. Two pixels changed the red-below-171 classification used for the native-model comparison. A one-native-pixel horizontal shift caused 49,077 red-channel errors above eight. These results concern a captured Paper Pro framebuffer. They do not measure e-ink reflectance, physical color, a monochrome RM2, browser edit behavior after reload or the effect of a future conversion change.
+
+### Stock typed lists and checkbox editing
+
+The [saved column comparison](../apps/web/bench/tablet-column.ts) checks a synthetic 26-page notebook against the [recorded page hashes](../fixtures/tldraw-column/manifest.json). Every page matched the device readback after import. Four pages came from browser downloads. The stock exporter supplied a PDF, and eight pages have matching stock framebuffer captures. This evidence covers stock import and rendering. It cannot establish companion delivery, a fresh tablet session, physical display response or RM2 output.
+
+Pages 1–8 and 25 contain 104 tested paragraphs. The [PDF checker](../apps/web/bench/tablet-column-pdf.ts) reads each page’s text commands and font mappings, including marker positions, vector checkbox outlines and strike endpoints. In these controls, list depth d occupies the low four bits of property 3. Task values start at 0x10 and numbered values at 0x20. Adding 0x100 to a task sets its check and strike. At depth d the first body glyph starts at x = 52 + 48d relative to the column. Bullet x = 24 + 48d. Checkbox x = 10⅔ + 48d. The tested numbered levels use decimal, lowercase letters and lowercase Roman numerals, then repeat this sequence. The stock origin for “10.” is −4 and for “11.” it is 2. The counter’s width determines its starting position. Page 25 has PDF evidence only.
+
+The framebuffer origin in this landscape session was (1074, 0) at 1×. The toolbar moved by (−6, −12) compared with earlier captures. The fixed PDF crop at 227 dpi spans x = [180, 1220) and y = [180, 1550), including the nineteenth row above the page counter. Foreground uses green below 170. Across eight pages the unshifted foreground intersection over union was 78.40%–82.62%. Every foreground pixel on either side had a counterpart within two pixels on each axis. Shifting by (16, 12) missed 112,774 of 176,891 PDF foreground pixels. Reusing the earlier camera reduced overlap to 6.86%–9.28%. All 22 checkbox interiors and 10 strike rules passed independent pixel checks. Outdenting a checked sibling changed 3,003 screen pixels. Translating only that row 48 pixels left exactly accounted for every difference in the comparison area.
+
+Run `bun --no-env-file apps/web/bench/tablet-column.ts` with qpdf, Poppler and ImageMagick available. Add `--strict` to require the current SVG positions, wraps and glyph advances as well. Server-rendered SVG can check coordinates and text attributes without proving the browser’s rasterized font. One serif ligature in “flat” on page 8 has no Unicode mapping in the PDF. The checker bounds that exception to the single missing CID and verifies the surrounding text, then excludes that line from one-to-one glyph measurements.
+
+All 104 paragraph style checks passed, including the first body position, mark sequence and checkbox geometry relative to the baseline. Before correcting fallback advances, the stricter comparison failed. In Bun, the default SVG layout placed 45 of 48 numbered markers 2–12 units too far left. The ten strikes extended 2.03–21.08 units too far right. On page 8 the first paragraph broke differently, shifting the following 12 baselines down by 76 units. Of 1,564 comparable pen positions, 974 were at least one unit to the right and 75 at least one unit to the left. Run both checks when comparing font profiles. No archived camera or reference output changes with the selected profile.
