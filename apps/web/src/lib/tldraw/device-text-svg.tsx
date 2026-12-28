@@ -74,8 +74,8 @@ export function checkboxBounds(line: Pick<SvgLine, 'y' | 'top'>) {
     }
 }
 /** strike line: 1.59375 wide, 9.864583 above the baseline. */
-const STRIKE_RISE_INK = 9.864583
-const STRIKE_WIDTH_INK = 1.59375
+export const STRIKE_RISE_INK = 9.864583
+export const STRIKE_WIDTH_INK = 1.59375
 
 /** Resolve the effective style code (paragraph kinds carry it in deviceStyle). */
 function effectiveStyle(line: RichLine): number {
@@ -210,13 +210,21 @@ export function notesPaintLines(richText: TLRichText, width: number, generation:
     return lines
 }
 
+export function checkmarkPath(x: number, top: number, size: number) {
+    const cx = x + size / 2
+    const cy = top + size / 2
+    return `M ${cx - 5.9} ${cy + 0.6} L ${cx - 1.9} ${cy + 4.6} L ${cx + 6.1} ${cy - 4.4}`
+}
+
+export const EMPTY_CHECKBOX_PATH = 'M0 0H64V64H0Z M6 6H58V58H27A21 21 0 0 1 6 37Z'
+
 function Checkbox({ x, top, size, checked }: { x: number; top: number; size: number; checked: boolean }) {
     if (!checked) {
         return (
             <svg x={x} y={top} width={size} height={size} viewBox="0 0 64 64">
                 {/* The empty box has a six-unit inset and a quarter circle at the lower left. */}
                 <path
-                    d="M0 0H64V64H0Z M6 6H58V58H27A21 21 0 0 1 6 37Z"
+                    d={EMPTY_CHECKBOX_PATH}
                     fill={DEVICE_TEXT_INK}
                     fillRule="evenodd"
                 />
@@ -224,13 +232,11 @@ function Checkbox({ x, top, size, checked }: { x: number; top: number; size: num
         )
     }
     // filled box + white check (device geometry, path from its own PDF)
-    const cx = x + size / 2
-    const cy = top + size / 2
     return (
         <g>
             <rect x={x} y={top} width={size} height={size} fill={DEVICE_TEXT_INK} />
             <path
-                d={`M ${cx - 5.9} ${cy + 0.6} L ${cx - 1.9} ${cy + 4.6} L ${cx + 6.1} ${cy - 4.4}`}
+                d={checkmarkPath(x, top, size)}
                 fill="none"
                 stroke="#ffffff"
                 strokeWidth={2.5}
