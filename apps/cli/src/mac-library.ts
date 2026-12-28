@@ -3,6 +3,7 @@ import { constants, type BigIntStats } from 'node:fs'
 import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
+import { guest_assets, valid_image } from '../../../device/target/revisions/weft_revisions.js'
 
 export type MacItem = {
     id: string
@@ -15,6 +16,7 @@ export type MacPaper = {
     content: Buffer
     ink: Buffer
     revision: string
+    native?: { address: string; scope: string; hash: string; photos: Map<string, string> }
     context?: string
     receipt?: string
     indexed: boolean
@@ -24,6 +26,7 @@ export type MacPaper = {
 }
 
 export const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const v6 = Buffer.from('reMarkable .lines file, version=6')
 const image = /^[A-Za-z0-9_-]{1,64}\.(?:jpg|jpeg|png)$/
 const MiB = 1024 * 1024
 const pdfLimit = 256 * MiB
@@ -337,6 +340,50 @@ async function pdfHash(path: string, stat: BigIntStats) {
     }
 }
 
+// The native bindings decoder resolves registrations by ID. A file in the
+// page directory, by itself, is never evidence that a photo belongs here.
+async function photos(s: Snapshot, doc: string, page: string, ink?: Buffer) {
+    const hashes = new Map<string, string>()
+    const receipts: Receipt[] = []
+    if (!ink?.subarray(0, v6.length).equals(v6)) return { hashes, receipts }
+    let names: string[]
+    try { names = guest_assets(ink) }
+    catch { return }
+    if (!names.length) return { hashes, receipts }
+    const dir = doc + '/' + page
+    if (names.length > 256 || !await s.folder(dir)) return
+    let remaining = 256 * MiB
+    for (const name of names) {
+        if (!image.test(name)) return
+        const path = dir + '/' + name
+        if (await s.inspect(path + '.remote', MiB)) return
+        const data = await s.file(path, 20 * MiB)
+        if (!data || (remaining -= data.length) < 0 || !valid_image(name, data)) return
+        const hash = digest(data)
+        hashes.set(name, hash)
+        receipts.push([path, s.stat(path), hash])
+    }
+    return { hashes, receipts }
+}
+
+export const pageAddress = (root: string, doc: string, page: string) => digest(JSON.stringify([root, doc, page]))
+
+// Exclude only listing and reading state. Unknown fields, page generation
+// stamps, PDF redirection, layout, templates and the photo payloads remain bound.
+function scope(root: string, doc: string, page: string, metadata: Buffer, layout: ReturnType<typeof object>,
+    sidecar: string | undefined, pdf: string | undefined, photos: Map<string, string>) {
+    const meta = object(metadata)
+    for (const key of ['lastModified', 'version', 'lastOpened', 'lastOpenedPage', 'visibleName', 'new', 'pinned']) delete meta[key]
+    delete layout.lastOpenedPage
+    delete layout.lastOpened
+    if (layout.cPages) delete layout.cPages.lastOpened
+    return digest(JSON.stringify([root, doc, page, meta, layout, sidecar, pdf, [...photos]], (_, value) => {
+        if (typeof value === 'number') requireFile(Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value)))
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+        return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+    }))
+}
+
 export async function readPaper(root: string, doc: string, page?: string): Promise<MacPaper> {
     return selected(root, doc, page, async (s, content, metadata) => {
         const pdf = doc + '.pdf'
@@ -369,7 +416,13 @@ export async function readPaper(root: string, doc: string, page?: string): Promi
         const epub = doc + '.epub'
         const notebook = kind === 'notebook' && !paper && (layout.fileType === 'notebook' ||
             (!await s.inspect(epub, Number.MAX_SAFE_INTEGER) && !await s.inspect(epub + '.remote', MiB)))
-        const indexed = !!valid && (kind === 'pdf' ? hasPdf : notebook) &&
+        // A missing or inaccessible photo must not hide an unsent drawing.
+        // Leave the desktop read-only and never accept a racing snapshot.
+        const assets = await photos(s, doc, page, ink).catch(error => {
+            if (error instanceof LibraryError && error.message === changed) throw error
+            return undefined
+        })
+        const indexed = !!valid && !!assets && (kind === 'pdf' ? hasPdf : notebook) &&
             verified(tree, [
                 [pdf, paper, hash],
                 [epub, undefined, undefined],
@@ -378,11 +431,19 @@ export async function readPaper(root: string, doc: string, page?: string): Promi
                 [doc + '.content', s.stat(doc + '.content'), contentHash],
                 [sidecar, s.stat(sidecar), sidecarHash],
                 [key, s.stat(key), inkHash],
+                ...assets.receipts,
             ])
         const revision = digest(JSON.stringify([...inputs, sidecarHash, inkHash, hash]))
-        const context = digest(JSON.stringify([...inputs, sidecarHash, hash]))
+        // Keep the original hashes for legacy draft and handoff receipts.
+        const bindings = assets && assets.hashes.size ? [[...assets.hashes]] : []
+        const context = digest(JSON.stringify([...inputs, sidecarHash, hash, ...bindings]))
+        const native = assets && {
+            address: pageAddress(s.root, doc, page),
+            scope: scope(s.root, doc, page, metadata, layout, sidecarHash, hash, assets.hashes),
+            hash: inkHash ?? digest(''), photos: assets.hashes,
+        }
         return {
-            content, ink: ink ?? Buffer.alloc(0), revision, indexed, context, receipt: tree && digest(tree),
+            content, ink: ink ?? Buffer.alloc(0), revision, native, indexed, context, receipt: tree && digest(tree),
             hasPdf, ...(hash && { pdfHash: hash }), ...(template && { template }),
         }
     })

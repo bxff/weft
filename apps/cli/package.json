@@ -19,6 +19,7 @@
     "dist/mcp.js",
     "dist/mac.js",
     "dist/mac",
+    "dist/mac-editor",
     "dist/weft_revisions_bg.wasm",
     "dist/fonts",
     "dist/tldraw-license.md"

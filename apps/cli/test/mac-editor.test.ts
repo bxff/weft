@@ -5,6 +5,7 @@ import init from '../../../device/target/revisions/weft_revisions.js'
 import { polylineToPoints } from '../../../packages/rm-ink/src/points'
 import { draftJournal, openPage } from '../../web/mac/editor'
 import { pageIds } from '../../web/mac/page'
+import { scene, stroke } from './mac-scene'
 
 beforeAll(async () => {
     const path = new URL('../../../device/target/revisions/weft_revisions_bg.wasm', import.meta.url)
@@ -179,4 +180,31 @@ test('no drafts for missing image files, invalid overlays, or writes after navig
     await expect(journal.commit(journal.revision, [label])).rejects.toThrow()
     await expect(openPage({ ...input, overlay: json({ shapes: [{}] }) })).rejects.toThrow('Invalid Mac draft')
     expect(input.ink.length + input.overlay.length).toBe(0)
+})
+
+test('Mac photo lock survives movement, mixed erasure, reorder and undo without stranding the next pen', async () => {
+    const input = fixture()
+    const { next, overlay, authorUuid, marks, local } = scene(2, 2)
+    input.ink = next
+    input.overlay = Buffer.from(overlay, 'base64')
+    const opened = await openPage(input)
+    expect(opened.lockNativePhotos).toBe(true)
+    const { journal } = opened
+    const image = local.blocks.find(b => b.type === 'sceneImageItem')!
+    const item = { authorUuid, clock: image.itemId.part2 }
+    const ops: LocalOp[] = [
+        { type: 'move-image', item, vertices: [20,0,0,0,140,0,1,0,140,90,1,1,20,90,0,1] },
+        { type: 'remove-ink', items: [item, { authorUuid, clock: marks[0]!.itemId.part2 }] },
+        { type: 'set-ink-index', item, paint: { before: null, rank: 1 } },
+        { type: 'move-image', item, vertices: [0,0,0,0,120,0,1,0,120,90,1,1,0,90,0,1] },
+    ]
+    for (const op of ops) {
+        await expect(journal.commit(journal.revision, [op])).rejects.toThrow()
+        expect(Buffer.from(input.ink)).toEqual(next)
+        expect(Buffer.from(input.overlay).toString('base64')).toBe(overlay)
+    }
+    const saved = await journal.commit(journal.revision, [{ type: 'paste-ink', source: stroke(23) }])
+    expect(saved.overlay.shapes[0]?.state).toBe('live')
+    expect([...saved.doc.tree().walk()].filter(([, x]) => x.kind === 'image')).toHaveLength(1)
+    expect([...saved.doc.tree().walk()].filter(([, x]) => x.kind === 'line')).toHaveLength(5)
 })

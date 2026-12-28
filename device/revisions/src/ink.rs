@@ -172,31 +172,140 @@ pub fn merge_scene(
     )
 }
 
-/// The Mac companion installs exactly one native drawing. The existing page
-/// and the proposed edit must both replay, with no implicit conversion or
-/// external image files. A failed check still leaves a usable local draft.
+// The companion writes only the .rm. Existing 3.29 photos can survive
+// unchanged, but the companion cannot install or change their asset files.
+// Keep the older reader gate for every other frame, including the prelude.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn desktop_photos(page: &[u8]) -> Option<Vec<crate::codec::Block<'_>>> {
+    use crate::codec::{prelude_frame, Reader};
+    let mut data = page.strip_prefix(HEADER)?;
+    let mut photos = Vec::new();
+    let mut leading = true;
+    while !data.is_empty() {
+        let frame = read_frame(&mut data)?;
+        let reader = if matches!(frame.header[3], 14 | 15) {
+            photos.push(frame);
+            Reader::PaperPro329
+        } else {
+            Reader::PaperPro326
+        };
+        require(reader.accepts_header(frame.header, leading))?;
+        leading &= prelude_frame(frame.header[3], frame.header[1]);
+    }
+    Some(photos)
+}
+
+/// The editor cannot publish image moves, deletions, reorders or copies.
+/// Compare the physical registry and placements, including their erases.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn desktop_photos_unchanged(base: &[u8], next: &[u8]) -> bool {
+    desktop_photos(base).is_some_and(|old| desktop_photos(next).is_some_and(|new| old == new))
+}
+
+/// A translated successor is not an erase. In particular an older label
+/// may not record its coordinate system. Keep it in the separate Mac draft
+/// if reconciliation cannot preserve the shape or prove all marks erased.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn desktop_reconcile(before: &[u8], after: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    use crate::overlay::{reconcile_overlay, Overlay};
+    let result = reconcile_overlay(before, after, data)?;
+    if result != data {
+        let next = Overlay::read(Some(&result))?;
+        let live = next
+            .shapes
+            .iter()
+            .map(|s| &s.id)
+            .collect::<std::collections::HashSet<_>>();
+        let mut changes = None;
+        for shape in Overlay::read(Some(data))?.shapes {
+            if !live.contains(&shape.id) {
+                let edits = changes
+                    .get_or_insert_with(|| line_changes(before, after))
+                    .as_ref()?;
+                shape.projections(|id| {
+                    edits.erased.contains(&id) && !edits.split.contains_key(&id)
+                })?;
+            }
+        }
+    }
+    Some(result)
+}
+
+// A complete branch must replay exactly. An omitted prior stroke is not
+// permission to erase it. Nor can a replacement migration hide older ink.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn desktop_branch(base: &[u8], next: &[u8], parent: &NativeCheckpoint) -> Option<NativeChange> {
+    let edit = snapshot_changes(Some(base), next)?;
+    require(desktop_photos_unchanged(base, next) && images(base)? == images(next)?)?;
+    let replay = native_apply(Some(parent), std::slice::from_ref(&edit))?;
+    require(!replay.selected_conversion() && replay.normalized_hash() == native_hash(next)?)?;
+    Some(edit)
+}
+
+/// Check the native transition. The Mac host separately verifies each
+/// referenced file against the retained SHA-256 and current desktop index.
 #[cfg(any(test, target_arch = "wasm32"))]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn desktop_edit(base: &[u8], next: &[u8]) -> bool {
     fn verify(base: &[u8], next: &[u8]) -> Option<()> {
-        let mut history = Vec::with_capacity(2);
-        let mut parent = None;
-        for page in [(!base.is_empty()).then_some(base), Some(next)]
-            .into_iter()
-            .flatten()
-        {
-            require(framed_for(page, Some(crate::codec::Reader::PaperPro326)))?;
-            require(images(page)?.is_empty())?;
-            history.push(native_changes(parent, page)?);
-            let replay = native_apply(None, &history)?;
-            require(
-                !replay.selected_conversion() && replay.normalized_hash() == native_hash(page)?,
-            )?;
-            parent = Some(page);
+        if base.is_empty() {
+            let initial = snapshot_changes(None, next)?;
+            require(desktop_photos(next)?.is_empty() && images(next)?.is_empty())?;
+            let replay = native_apply(None, &[initial])?;
+            return require(!replay.selected_conversion());
         }
-        Some(())
+        let parent = native_apply(None, &[snapshot_changes(None, base)?])?;
+        desktop_branch(base, next, &parent)?;
+        native::DesktopOrder::read(next)?.preserves(&native::DesktopOrder::read(base)?)
     }
     verify(base, next).is_some()
+}
+
+/// Describe visible differences for review only. A line is shared when
+/// portable ID, samples, layer and anchor agree. Counts cannot prove ancestry.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn desktop_differences(draft: &[u8], desktop: &[u8]) -> Option<Vec<u32>> {
+    let local = live_lines(draft)?;
+    let remote = if desktop.is_empty() {
+        Default::default()
+    } else {
+        live_lines(desktop)?
+    };
+    let shared = local
+        .iter()
+        .filter(|(key, value)| remote.get(key) == Some(value))
+        .count();
+    Some(vec![
+        (local.len() - shared) as u32,
+        (remote.len() - shared) as u32,
+    ])
+}
+
+/// Preserve the desktop's physical order and author slots. Independently
+/// replay both branches from the exact ancestor and require the same native
+/// result. No guessed base or whole-file winner for conflicting branches.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn desktop_merge(base: &[u8], draft: &[u8], live: &[u8]) -> Option<Vec<u8>> {
+    let parent = native_apply(None, &[snapshot_changes(None, base)?])?;
+    let local = desktop_branch(base, draft, &parent)?;
+    let remote = desktop_branch(base, live, &parent)?;
+    let replay = native_apply(Some(&parent), &[local, remote])?;
+    require(!replay.selected_conversion())?;
+    let merged = merge_scene(base, draft, live, false, &images(base)?)?;
+    require(desktop_photos(live)? == desktop_photos(&merged)?)?;
+    require(replay.normalized_hash() == native_hash(&merged)?)?;
+    let order = native::DesktopOrder::read(&merged)?;
+    let ancestor = native::DesktopOrder::read(base)?;
+    for branch in [draft, live] {
+        let before = native::DesktopOrder::read(branch)?;
+        before.preserves(&ancestor)?;
+        order.preserves(&before)?;
+    }
+    Some(merged)
 }
 
 #[test]

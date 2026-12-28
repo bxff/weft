@@ -42,7 +42,7 @@ bun run --cwd apps/cli build
 node apps/cli/dist/cli.js mac
 ```
 
-The local server reads the desktop app’s downloaded files and writes drafts. The browser loads the editor from `https://weft.page/mac-editor` in an isolated frame. The frame receives just the selected page, its editable shapes and any rendered PDF background. The file list, full PDF and local access token stay with the local server and its tab. Only the local toolbar can send a page to the desktop app.
+The local server reads the desktop app’s downloaded files and writes drafts. A second local server on a different port supplies the bundled editor in an isolated frame. Neither server needs an internet connection. The frame receives just the selected page, its editable shapes and any rendered PDF background. The file list, full PDF and local access token stay with the local server and its tab. Only the local toolbar can send a page to the desktop app.
 
 ### Back up over USB
 

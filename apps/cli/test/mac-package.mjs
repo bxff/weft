@@ -10,6 +10,8 @@ import { request } from 'node:http'
 import { connect } from 'node:net'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { index } from './mac-index.ts'
+import { checkEditor } from './mac-static.mjs'
 
 export async function macPackage(consumer) {
     const dist = join(consumer, 'node_modules/@bxff/weft/dist')
@@ -21,7 +23,8 @@ export async function macPackage(consumer) {
     const json = (name, data) => writeFile(join(root, name), JSON.stringify(data))
     await json(doc + '.metadata', { type: 'DocumentType', visibleName: 'Draft' })
     await json(doc + '.content', { formatVersion: 2, fileType: 'notebook', cPages: { pages: [{ id: page, idx: { value: 'aa' } }] } })
-    const { server, url } = await startMac(home, true)
+    const session = await startMac(home, true)
+    const { server, url } = session
     const { origin, hostname, hash } = new URL(url)
     assert.equal(hostname, '127.0.0.1')
     assert.match(hash, /^#[0-9a-f]{64}$/)
@@ -30,6 +33,7 @@ export async function macPackage(consumer) {
         method: 'POST', headers: { ...headers, ...override }, body: JSON.stringify(body),
     })
     try {
+        await checkEditor(session)
         const index = await fetch(origin)
         assert.equal(index.status, 200)
         assert.match(index.headers.get('content-security-policy'), /frame-ancestors 'none'/)
@@ -79,6 +83,45 @@ export async function macPackage(consumer) {
         await new Promise(resolve => server.close(resolve))
     }
     await launcherSession(dist, home, doc, page)
+
+    // Real packed API and native guard, confined to the throwaway account.
+    const files = [doc + '.metadata', doc + '.content']
+    await json(files[0], { type: 'DocumentType', visibleName: 'Renamed', lastModified: '2', version: 2 })
+    const layout = JSON.parse(await readFile(join(root, files[1]), 'utf8'))
+    layout.cPages.lastOpened = { value: page, timestamp: '1:2' }
+    await json(files[1], layout)
+    await index(root, files)
+    const running = await startMac(home, false)
+    try {
+        const { origin, hash } = new URL(running.url)
+        const post = (action, data) => fetch(origin + '/api/' + action, {
+            method: 'POST', body: JSON.stringify(data),
+            headers: { origin, authorization: 'Bearer ' + hash.slice(1), 'content-type': 'application/json' },
+        })
+        const id = { profile: (await (await post('profiles', {})).json()).ids[0], doc, page }
+        const opened = await (await post('page', id)).json()
+        assert.equal(opened.state, 'draft')
+        assert.equal(opened.indexed, true)
+        const send = { ...id, version: opened.version, base: opened.base, confirm: 'send-page' }
+        assert.equal((await post('send', { ...send, base: 'old' })).status, 409)
+        assert.equal((await post('send', { ...send, confirm: '' })).status, 409)
+        const result = await post('send', send)
+        const name = join(doc, page + '.rm')
+        if (result.status === 409) {
+            const { error } = await result.json()
+            if (process.platform === 'darwin') assert.match(error, /Quit the reMarkable desktop app/)
+            else assert.match(error, /Cannot safely access/)
+            await assert.rejects(readFile(join(root, name)), { code: 'ENOENT' })
+            assert.equal((await (await post('page', id)).json()).state, 'draft')
+        } else {
+            assert.equal(result.status, 200)
+            assert.equal(await readFile(join(root, name), 'base64'), opened.ink)
+            assert.equal((await (await post('page', id)).json()).state, 'waiting')
+            await index(root, [...files, name])
+            assert.equal((await (await post('page', id)).json()).state, 'received')
+        }
+        await twoOpenings(post, root, id.profile)
+    } finally { await running.stop() }
 }
 
 // Terminal interrupt and hangup must drain active saves and close idle sockets.
@@ -150,4 +193,47 @@ async function launcherSession(dist, home, doc, page) {
             if (child.exitCode === null) child.kill()
         }
     }
+}
+
+// Opening newer desktop bytes in a second tab is not a write. A stale
+// writer cannot displace the first writer, even after a cache eviction.
+async function twoOpenings(post, root, profile) {
+    const doc = randomUUID()
+    const pages = Array.from({ length: 13 }, () => randomUUID())
+    const incoming = await readFile(new URL('../../../fixtures/ferrari-bridge-real-page.rm', import.meta.url))
+    const metadata = doc + '.metadata', content = doc + '.content'
+    await mkdir(join(root, doc))
+    await writeFile(join(root, metadata), JSON.stringify({ type: 'DocumentType', visibleName: 'Two windows' }))
+    await writeFile(join(root, content), JSON.stringify({ formatVersion: 2, fileType: 'notebook', cPages: {
+        pages: pages.map((id, i) => ({ id, idx: { value: 'a' + String.fromCharCode(97 + i) } })),
+    } }))
+    const files = [metadata, content]
+    await index(root, files)
+    const view = async page => {
+        const address = { profile, doc, page }
+        const response = await post('page', address)
+        assert.equal(response.status, 200)
+        const { base, version } = await response.json()
+        return { ...address, base, version, ink: incoming.toString('base64'), overlay: '' }
+    }
+    async function install(page) {
+        const name = join(doc, page + '.rm')
+        files.push(name)
+        await writeFile(join(root, name), incoming)
+        await index(root, files)
+    }
+    const first = await view(pages[0])
+    await install(first.page)
+    const second = await view(first.page)
+    assert.notEqual(second.base, first.base)
+    assert.equal(first.version, second.version)
+    assert.equal((await post('save', first)).status, 200, 'A new reader invalidated another tab')
+    const stale = await post('save', second)
+    assert.equal(stale.status, 409)
+    assert.match((await stale.json()).error, /another window/)
+    const old = await view(pages[1]), current = await view(pages[2])
+    for (const page of pages.slice(3)) await view(page)
+    await install(old.page)
+    assert.equal((await post('save', old)).status, 409, 'Evicted ancestor was guessed')
+    assert.equal((await post('save', current)).status, 200, 'Matching fresh read refused after eviction')
 }

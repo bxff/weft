@@ -643,6 +643,16 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
                 .as_object_mut()
                 .unwrap()
                 .remove("coordinateSpace");
+            assert!(crate::ink::desktop_reconcile(
+                &original,
+                &bytes,
+                &serde_json::to_vec(&linked).unwrap()
+            )
+            .is_none());
+            assert_eq!(
+                crate::ink::desktop_reconcile(&original, &bytes, overlay).unwrap(),
+                result
+            );
             let legacy =
                 reconcile_overlay(&original, &bytes, &serde_json::to_vec(&linked).unwrap())
                     .unwrap();
@@ -1835,6 +1845,48 @@ fn photo_marker_preserves_a_previously_observed_unreferenced_png() -> std::io::R
         assert!(j.matches_entry(&asset.save.commitment, &photo_key, &png));
     }
     Ok(())
+}
+
+#[test]
+fn desktop_preserves_existing_photos_and_merges_explicit_line_erasures() {
+    use crate::ink::{desktop_differences, desktop_edit, desktop_merge, images};
+    let mut base = Writer {
+        data: photo(),
+        ..Writer::default()
+    };
+    stroke(&mut base, (1, 16), (2, 15), 0, false);
+    let mut local = Writer {
+        data: photo(),
+        ..Writer::default()
+    };
+    stroke(&mut local, (1, 16), (2, 15), 0, true);
+    let mut live = Writer {
+        data: base.data.clone(),
+        ..Writer::default()
+    };
+    stroke(&mut live, (2, 17), (1, 16), 1, false);
+    assert_eq!(
+        desktop_differences(&local.data, &live.data),
+        Some(vec![0, 2])
+    );
+    assert!(desktop_edit(&base.data, &local.data));
+    assert!(desktop_edit(&base.data, &live.data));
+    assert!(!desktop_edit(&[], &base.data));
+    assert!(!desktop_edit(&base.data, &photo()));
+    let merged = desktop_merge(&base.data, &local.data, &live.data).unwrap();
+    assert_eq!(images(&merged), images(&base.data));
+    let view = read(&merged);
+    assert!(view.items[&(1, 16)].value == Value::Empty);
+    assert!(view.items[&(2, 17)] == read(&live.data).items[&(2, 17)]);
+    assert!(desktop_edit(&live.data, &merged));
+    let mut renamed = live.data.clone();
+    let offset = memchr::memmem::find(&renamed, b"de000000-").unwrap();
+    renamed[offset] = b'b';
+    assert!(!desktop_edit(&base.data, &renamed));
+    assert!(desktop_merge(&base.data, &local.data, &renamed).is_none());
+    let mut future = live.data;
+    future[photo().len() + 5] = 3;
+    assert!(!desktop_edit(&base.data, &future));
 }
 
 #[test]

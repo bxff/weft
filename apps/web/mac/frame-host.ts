@@ -15,12 +15,13 @@ export async function connectEditor(host: HTMLElement, origin: string, sheet: Sh
     const { port1, port2 } = new MessageChannel()
     signal.addEventListener('abort', () => frame.remove(), { once: true })
     let saving = false
-    let readyToEdit = false
+    let mounted = false
+    let editable = false
     let loaded = false
     function disconnect() {
         if (signal.aborted) return
         stop.abort(Error('Editor disconnected. Refresh the page to reopen your draft.'))
-        if (readyToEdit) input.disconnected?.()
+        if (mounted) input.disconnected?.()
     }
     // The port belongs to one document, not to every page the frame may
     // navigate to. A reload must never leave an enabled Send page button.
@@ -36,7 +37,7 @@ export async function connectEditor(host: HTMLElement, origin: string, sheet: Sh
                     throw Error('Invalid photo name.')
                 return input.asset(message.name, signal)
             case 'save':
-                if (sheet.readOnly || saving || !(message.ink instanceof Uint8Array) ||
+                if (!editable || saving || !(message.ink instanceof Uint8Array) ||
                     !(message.overlay instanceof Uint8Array)) throw Error('Cannot save this page.')
                 saving = true
                 try { await input.save(message.ink, message.overlay) }
@@ -53,7 +54,9 @@ export async function connectEditor(host: HTMLElement, origin: string, sheet: Sh
     })
     try {
         await new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(() => fail('Connect to the internet to load the Weft editor, then refresh the page.'), 25_000)
+            // Only the packaged bootstrap needs to answer here. No page
+            // data, image decoding or draft saves are timed by this guard.
+            const timer = setTimeout(() => fail('The local editor did not open. Refresh the page or restart Try Weft.'), 5_000)
             function cleanup() {
                 clearTimeout(timer)
                 window.removeEventListener('message', ready)
@@ -71,10 +74,12 @@ export async function connectEditor(host: HTMLElement, origin: string, sheet: Sh
             window.addEventListener('message', ready)
             host.replaceChildren(frame)
         })
-        await request(port1, { op: 'open', sheet }, signal)
+        const result = await request(port1, { op: 'open', sheet }, signal)
         signal.throwIfAborted()
-        readyToEdit = true
+        mounted = true
+        editable = !sheet.readOnly && result instanceof Uint8Array && result.length === 1 && result[0] === 1
         return {
+            editable,
             async flush() { await request(port1, { op: 'flush' }, signal) },
             dispose() { stop.abort() },
         }

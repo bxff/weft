@@ -27,7 +27,7 @@ async function archive(directory) {
 }
 
 // Build the same client for Pages and the isolated two-origin browser test.
-export async function buildCompanion(stage, origin) {
+export async function buildCompanion(stage) {
     const cwd = fileURLToPath(new URL('../', import.meta.url))
     const directory = join(stage, 'payload')
     await mkdir(directory)
@@ -41,8 +41,7 @@ export async function buildCompanion(stage, origin) {
     execFileSync('bun', ['build', '../cli/src/mac.ts', '--target=node', '--minify',
         '--outfile=' + join(directory, 'mac.mjs')], { cwd, stdio: 'inherit' })
     execFileSync(process.execPath, ['mac/build.mjs', directory], {
-        cwd, env: { ...process.env, WEFT_MAC_EDITOR_ORIGIN: origin },
-        stdio: 'inherit',
+        cwd, stdio: 'inherit',
     })
     return directory
 }
@@ -54,7 +53,7 @@ export async function packageMac() {
     if (!origin || !script.includes("archive=''")) throw Error('Missing Mac installer configuration')
     const stage = await mkdtemp(join(tmpdir(), 'weft-mac-'))
     try {
-        const directory = await buildCompanion(stage, origin)
+        const directory = await buildCompanion(stage)
         // A piped shell has no script file to copy. Ship the same launcher
         // inside the verified ZIP and fill in its digest at install time.
         await writeFile(join(directory, 'try-weft'), script)

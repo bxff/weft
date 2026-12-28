@@ -1,5 +1,6 @@
 <script lang="ts">
     import '../app.css'
+    import '../native-font-profile.generated.css'
     import { page } from '$app/state'
     let { children } = $props()
     const lightSite = $derived(/^\/(?:share|settings\/keys|login|install|join|docs|blog|privacy|terms)(?:\/|$)/.test(page.url.pathname))

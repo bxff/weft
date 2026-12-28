@@ -27,7 +27,13 @@ jobs:
       - uses: ./.github/actions/postgres
       - run: sh device/revisions/build.sh
       - run: bun test --timeout 180000 apps/cli
-      - run: node apps/cli/test/package-smoke.mjs "$RUNNER_TEMP/weft-cli.tgz"
+      - name: Package and test the CLI with the distributed Mac editor
+        env:
+          WEFT_MAC_TLDRAW_LICENSE_KEY: ${{ secrets.WEFT_MAC_TLDRAW_LICENSE_KEY }}
+        run: |
+          set -euo pipefail
+          : "${WEFT_MAC_TLDRAW_LICENSE_KEY:?Configure the SDK key for the distributed Mac editor}"
+          node apps/cli/test/package-smoke.mjs "$RUNNER_TEMP/weft-cli.tgz"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: weft-cli

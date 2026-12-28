@@ -106,12 +106,14 @@ jobs:
           WEFT_LEGACY_IMPORT: ${{ vars.WEFT_LEGACY_IMPORT || '1' }}
           PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ vars.PUBLIC_CLERK_PUBLISHABLE_KEY }}
           PUBLIC_TLDRAW_LICENSE_KEY: ${{ secrets.PUBLIC_TLDRAW_LICENSE_KEY }}
+          WEFT_MAC_TLDRAW_LICENSE_KEY: ${{ secrets.WEFT_MAC_TLDRAW_LICENSE_KEY }}
         run: |
           set -euo pipefail
           : "${PUBLIC_CLOUD_URL:?Configure PUBLIC_CLOUD_URL in pages-production}"
           : "${PUBLIC_CLERK_PUBLISHABLE_KEY:?Configure PUBLIC_CLERK_PUBLISHABLE_KEY in pages-production}"
           : "${PUBLIC_TLDRAW_LICENSE_KEY:?Configure PUBLIC_TLDRAW_LICENSE_KEY in pages-production}"
           [[ "$WEFT_LEGACY_IMPORT" =~ ^[01]$ ]] || { echo 'WEFT_LEGACY_IMPORT must be 0 or 1'; exit 1; }
+          : "${WEFT_MAC_TLDRAW_LICENSE_KEY:?Configure the SDK key for the distributed Mac editor}"
           # A local preview package must never become the hosted installer.
           test -z "${PUBLIC_WEFT_MAC_PREVIEW:-}"
           bun run build

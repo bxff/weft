@@ -40,19 +40,26 @@ deployment, the previous plaintext client cannot open the library.
 
 ## Try Weft for macOS
 
-The [Mac trial](https://weft.page/docs/mac) runs on localhost. The Pages
-build also publishes the companion ZIP, its launch script at `/mac.sh` and
-the static editor at `/mac-editor`. They ship together. The launch script
+The [Mac companion](https://weft.page/docs/mac) runs on localhost. The Pages
+build publishes the complete companion ZIP and its launch script at
+`/mac.sh`. Keep `/mac-editor` available for older installations. The launch script
 names the ZIP by its SHA-256 and verifies the download before unpacking it.
 It uses the pinned Apple silicon or Intel Node.js archive, verifies its
 checksum and checks the publisher signature. A runtime update needs both
 official archive hashes and a launch check on macOS.
 
-The Mac serves the library and handles saves. The browser loads the
-editor with the site's normal tldraw configuration. The ZIP contains
-neither the site key nor its deployment fonts. Keep the editor headers in
-`src/lib/mac-editor-headers.js` in sync with the browser test. The same
-headers apply to the cached route when the website is unavailable.
+The launcher opens two temporary loopback ports. The library port handles
+local files and drafts. The editor port serves static files from the
+installed bundle, including the fonts, translations and WebAssembly. A
+fresh browser can open a downloaded notebook with the network off.
+
+Before releasing either the ZIP or the npm package, confirm that the
+[tldraw license](https://tldraw.dev/community/license) permits distribution
+of this editor on loopback. Configure the public SDK key approved for that
+use as the repository Actions secret `WEFT_MAC_TLDRAW_LICENSE_KEY`. Both
+release jobs require it. The key ships in the JavaScript that runs on the
+Mac. Never set it to a private credential or copy the website key into it.
+Internal development builds can use the SDK's normal localhost behavior.
 
 To stage the homepage and command together from the repository root, run
 `PUBLIC_WEFT_MAC_PREVIEW=http://localhost:5280 bun run --cwd apps/web build`
