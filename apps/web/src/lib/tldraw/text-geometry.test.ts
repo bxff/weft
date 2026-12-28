@@ -210,3 +210,20 @@ test.each([
         expect(rootTextCharPositions(restored.rootTextBlock!.text).at(-1)?.offset).toBe(4)
     },
 )
+
+test('a leading tab stays available until the following word fits', () => {
+    expect(layoutText([para('\tAA')], 80).paras[0]!.lineStarts).toEqual([0, 1])
+    expect(caretXs([{ ...span('\t'), xs: [4] }], 52, 9, true)).toEqual([4, 52])
+})
+
+test('discretionary breaks keep the original UTF-16 positions and paint one final dash', () => {
+    const starts = (s: string, width: number) => layoutText([para(s)], width).paras[0]!.lineStarts
+    expect(starts('A\u00ad!', 38.625)).toEqual([0])
+    expect(starts('\u00adAA\u00adAA', 51)).toEqual([0, 3])
+    expect(starts('AA\u00adii', 9)).toEqual([0, 1, 4])
+    expect(starts('AA\u00adAi', 9)).toEqual([0, 1, 3])
+    const rows = svg([para('\u00ad\u00ad')], 9)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.runs[0]!.text).toBe('\u00ad-')
+    expect(rows[0]!.endX).toBe(rows[0]!.source.penEnd)
+})

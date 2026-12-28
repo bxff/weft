@@ -3,6 +3,8 @@
  * ink and apply as LocalOps. Journal refreshes use mergeRemoteChanges.
  */
 
+import { sheetScaleOverText } from './ink-over-text'
+import type { DeviceTextShape } from './DeviceTextShapeUtil'
 import { placeNativeLine, readViewerInkArgb, paperProMaskColor, supportsPaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
 
 import {
@@ -1290,7 +1292,7 @@ export class StudioController {
     /** Original native records for an ordered ink layer beneath ordinary shapes. */
     paperProInkScene(withTextPaint = false): {
         strokes: PaintStroke[]
-        foreground?: { rgb: number; zIndex: number }
+        foreground?: { rgb?: number; zIndex: number; minScale?: number }
         textZIndex?: number
     } | undefined {
         if (!this.session || this.disposed) return
@@ -1299,7 +1301,7 @@ export class StudioController {
         const colors = this.nativeColors(document)
         const strokes: PaintStroke[] = []
         let aboveInk = false
-        let textBelow = false
+        let textBelow: DeviceTextShape | undefined
         let firstInk: TLShapeId | undefined
         for (const shape of this.editor.getCurrentPageShapesSorted()) {
             if (!shape.opacity || this.isLayerHidden(shape.id)) continue
@@ -1316,7 +1318,7 @@ export class StudioController {
                         return !('content' in node) || (Array.isArray(node.content) && !node.content.length)
                     })) continue
                 if (shape.type === 'device-text' && !firstInk) {
-                    textBelow = true
+                    textBelow = shape
                     continue
                 }
                 if (textBelow) return
@@ -1359,16 +1361,19 @@ export class StudioController {
             return { strokes, textZIndex: text.index }
         }
         if (!textBelow || !firstInk) return { strokes }
-        // A one-color source-over group can retain its exact coverage above live
-        // text. Destination-dependent brushes still need the real backdrop.
+        const slot = this.editor.getRenderingShapes().find(s => s.id === firstInk)
+        if (!slot) return
         let rgb: number | undefined
         for (const { line, argb } of strokes) {
             const color = paperProMaskColor(line.tool, line.color, argb)
-            if (color === undefined || (rgb !== undefined && color !== rgb)) return
+            if (color === undefined || (rgb !== undefined && color !== rgb)) {
+                if (this.editor.getEditingShapeId() === textBelow.id) return
+                const minScale = sheetScaleOverText(textBelow, strokes)
+                if (minScale === undefined) return
+                return { strokes, foreground: { zIndex: slot.index, minScale } }
+            }
             rgb = color
         }
-        const slot = this.editor.getRenderingShapes().find(s => s.id === firstInk)
-        if (rgb === undefined || !slot) return
         return { strokes, foreground: { rgb, zIndex: slot.index } }
     }
 
@@ -2643,6 +2648,11 @@ export class StudioController {
                 // value 1 + a size extra, so a shadow already at value 1
                 // (plain) still needs the extra or it renders as plain.
                 const curExtra = cur?.extra
+                // The displayed style can hide a second selector. An opener
+                // that already matches the full record needs no repair.
+                const source = sameStyle ? after.styles.get(anchors[i]!)?.extra : undefined
+                if (source && cur?.value === prior.style && source.length === curExtra?.length &&
+                    source.every((b, j) => b === curExtra[j])) continue
                 const expected = paragraphStyleWriteExtra(curExtra, write.extra, indent)
                 const differs =
                     !cur ||

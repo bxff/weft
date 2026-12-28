@@ -31,6 +31,31 @@ test("an independent observer sees the same END attachment through terminal Ente
   expect(offsets).toEqual([267.59375, 267.59375, 337.140625, 267.59375]);
 });
 
+test("earlier paragraph selectors survive typing, replacement and reopening", () => {
+  const style = (size: number, indent: number | null): Extract<Edit, { op: "style" }> => ({ op: "style", at: 0, style: 1, size, indent });
+  for (const first of [style(0, 1), style(1, null)]) {
+    const history: Edit[] = [
+      first, style(1, 1), { op: "type", at: 0, text: "Local first" },
+      style(2, 1), style(0, 1), style(3, null),
+    ];
+    const rows: number[][] = [];
+    const problem = inspectHistory({ tool: Pen.PENCIL_2, scale: 1, history }, (_, frame) => {
+      const p = frame.paragraphs[0]!;
+      rows.push([p.sizeCode ?? 0, p.indentLevel ?? -1, frame.lines[0]!.emInk, frame.dy]);
+      return undefined;
+    });
+    expect(problem).toBeUndefined();
+    const bullet = [32, 267.59375], heading = [64, 297.1875];
+    expect(rows).toEqual([
+      first.indent === 1 ? [0, 1, ...bullet] : [1, -1, ...heading],
+      [1, 1, ...(first.indent === 1 ? bullet : heading)],
+      [1, 1, ...(first.indent === 1 ? bullet : heading)],
+      [2, 1, ...(first.indent === 1 ? bullet : [36, 271.296875])],
+      [0, 1, ...bullet], [3, -1, 46, 280.546875],
+    ]);
+  }
+});
+
 test("seeded edits cover native ranges, column changes, all tools and mutations without changing parents", () => {
   const next = textExplorer(12), repeat = textExplorer(12);
   const corpus: TextScene[] = [];

@@ -13,7 +13,7 @@ import { applyOps } from "../../../../packages/sync-engine/src/apply-ops";
 import { addInkGroup } from "../../../../fixtures/text-group";
 import { buildSvgLines } from "../../src/lib/tldraw/device-text-svg";
 import { notesRasterSetup, notesTextOrigin, prepareNotesTextPaint } from "../../src/lib/tldraw/native-notes-text";
-import { nativeFontProfile } from "../../src/lib/tldraw/native-font-profile";
+import { nativeFontProfile, PROFILE_SERIF } from "../../src/lib/tldraw/native-font-profile";
 import {
   canvasMeasure, columnWidthInk, layoutText, metricsFor,
   DEVICE_TEXT_LEFT_MARGIN_INK, DEVICE_TEXT_RIGHT_MARGIN_INK,
@@ -269,16 +269,25 @@ function expectedParagraphs(text: Text) {
 
 function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, live: ReturnType<typeof view>) {
   const text = doc.rootTextBlock!.text;
-  const paragraphs = expectedParagraphs(text);
+  const stored = expectedParagraphs(text);
   const reopened = saved.rootTextBlock!.text;
-  const visible = (ps: TextParagraph[]) => ps.map(({ startId, ...p }) => p);
-  const actual = visible(paragraphs), expected = visible(expectedParagraphs(reopened));
+  const visible = (source: Text, ps: TextParagraph[]) => ps.map(({ startId, ...p }) =>
+    ({ ...p, extra: source.styles.get(crdtIdKey(startId))?.extra }));
+  const actual = visible(text, stored), expected = visible(reopened, expectedParagraphs(reopened));
   for (let i = 0; i < Math.max(actual.length, expected.length); i++)
     if (!same(actual[i], expected[i]))
       return { mode: "styled history", paragraph: i, expected: expected[i], actual: actual[i] };
   if (text.width !== reopened.width || text.posX !== reopened.posX || text.posY !== reopened.posY)
     return { mode: "column history" };
 
+  // This generator writes only the size and indent properties. The first
+  // field is tagged 0x21, followed by its one-byte key. Check file order
+  // without calling the editor's layout projection or changing stored styles.
+  const paragraphs = stored.map(p => {
+    if (p.sizeCode === undefined || p.indentLevel === undefined) return p;
+    const field = text.styles.get(crdtIdKey(p.startId))?.extra?.[1];
+    return field === 3 ? { ...p, sizeCode: undefined } : { ...p, indentLevel: undefined };
+  });
   const layout = layoutText(paragraphs, text.width, measure);
   const edited = live.refresh();
   const shape = live.column();
@@ -351,12 +360,20 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
     if (caret) return caret;
     const paint = prepareNotesTextPaint(shape, raster);
     if (paint) {
-      const glyphs = [...paint.glyphs.filter(g => !g.marker), ...paint.browserGlyphs].filter(g => "ch" in g);
       const expected = lines.flatMap(l => l.runs.flatMap(r => {
         const chars = r.xs.length === 1 ? [r.text] : Array.from(r.text);
-        return r.xs.map((x, i) => [chars[i], x, l.y, l.emInk]);
+        return r.xs.map((x, i) => {
+          const ch = chars[i]!;
+          // Match a single positioned cluster to its mapped character.
+          // Do not fold unrelated characters or alter source clock counts.
+          const ligature = !l.family.includes(PROFILE_SERIF) && ["ﬁ", "ﬂ"].find(c => c.normalize("NFKD") === ch);
+          const composed = ch.normalize("NFC");
+          const native = ligature || (/^[ -~]$/.test(ch) && ch) || (/^[À-ÿ]$/.test(composed) && composed);
+          return [native || ch, x, l.y, l.emInk, !!native];
+        });
       }));
-      const positions = glyphs.map(g => [g.ch, g.x, g.y, g.em]);
+      const positions = paint.glyphs.filter(g => !g.marker).map(g => [g.ch, g.x, g.y, g.em, true]);
+      for (const g of paint.browserGlyphs) if ("ch" in g) positions.push([g.ch, g.x, g.y, g.em, false]);
       // The worker separates native glyphs and browser fallbacks.
       if (!same(expected.sort(), positions.sort())) return { mode: "native glyphs" };
     }
@@ -384,7 +401,7 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
   const p = s.points[0]!;
   const camera = { scale, rasterScale: scale, width: 61, height: 53,
     x: 21 - Math.round(p.x * scale), y: 18 - Math.round(p.y * scale) };
-  return check({ strokes, camera }, { doc, saved, lines, paragraphs, attached, dx, dy });
+  return check({ strokes, camera }, { doc, saved, lines, paragraphs: stored, attached, dx, dy });
 }
 
 // A copy intentionally has a different timestamp and move ID.

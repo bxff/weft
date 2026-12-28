@@ -508,12 +508,118 @@ export function caretXs(runs: readonly GlyphRun[], penEnd: number, width: number
             xs.push(positions[j]!)
         }
     }
-    if (runs.at(-1)?.text.endsWith('\t')) trailing = 1
+    // A lone tab retains the full stop, even in a column narrower than the tab.
+    if (xs.length > 2 && runs.at(-1)?.text.endsWith('\t')) trailing = 1
     if (trailing && (softWrap || trailing < xs.length - 1)) {
         const right = Math.max(xs[trailing]!, width - DEVICE_TEXT_RIGHT_MARGIN_INK)
         for (let i = 0; i < trailing; i++) xs[i] = Math.min(xs[i]!, right)
     }
     return xs.reverse()
+}
+
+/** A tab consumes a stop relative to its row. A discretionary dash instead
+ * contributes width only at a break. Resolve those widths while fitting the
+ * row, then retry a row which still needs more room at its natural width. */
+function wrapControls(
+    spans: readonly TextSpan[], m: StyleMetrics, column: number,
+    breaks: Set<number>, measure?: MeasureFn,
+): Pick<ParagraphLayout, 'lineStarts' | 'lineWidthsInk' | 'wordsOnlyFrom'> {
+    const units: { char: string; to: number; width: number; dash: number; boundary: boolean }[] = []
+    let to = 0
+    for (const span of graphemePaintSpans(spans)) {
+        const kern = nativeFontProfile ? spanFontKey(m, span) : undefined
+        const latin = kern && nativeFontProfile?.latinKerning?.[kern]
+        const shaped = paintUnits(span.text, m, span)
+        for (let i = 0; i < shaped.length; i++) {
+            const char = shaped[i]!
+            to += char.length
+            const next = shaped[i + 1] ?? ''
+            const width = char === '\t' ? 0 : glyphAdvanceInk(char, m, span, measure)
+            const pair = pairKernInk(kern, char, latin && next === '\u00ad' ? shaped[i + 2] ?? '' : next, m.emInk)
+            const dash = char === '\u00ad' ? glyphAdvanceInk('-', m, span, measure) : 0
+            units.push({ char, to, width: width + pair, dash, boundary: !next })
+        }
+    }
+    const lineStarts = [0]
+    const lineWidthsInk: number[] = []
+    const limit = Math.max(0, column)
+    let wordsOnlyFrom: number | undefined
+    function opportunity(i: number) {
+        // A leading discretionary dash can separate from the next word.
+        const unit = units[i]!
+        if (breaks.has(unit.to)) return true
+        if (!unit.dash || !/^[\p{Letter}\p{Connector_Punctuation}]/u.test(units[i + 1]?.char ?? '')) return false
+        return !i || units[i - 1]!.char === ' ' || units[i - 1]!.char === '\t'
+    }
+    function fit(start: number, max: number, anywhere: boolean) {
+        let at = start, end = start
+        let advance = 0, pending = 0, dash = 0, ink = 0
+        let accepted = false
+        // Spaces belong to this row even if the next word moves down.
+        function spaces() {
+            while (units[at]?.char === ' ') pending += units[at++]!.width
+            end = at
+        }
+        spaces()
+        if (units[at]?.char === '\t') {
+            advance = pending
+            pending = 0
+        }
+        if (pending > max) return { end, natural: 0, ink }
+        while (at < units.length) {
+            if (units[at]!.char === '\t') {
+                if (pending && advance + pending > max && at > start) break
+                advance += pending
+                pending = dash = 0
+                const tab = tabAdvance(advance)
+                if (at > start && advance + tab > max) {
+                    end = at + 1
+                    break
+                }
+                accepted = true
+                advance += tab
+                at++
+                spaces()
+                if (pending > max) break
+                continue
+            }
+            let next = advance + pending
+            do {
+                next += units[at++]!.width
+                // A word can span many rows. Stop at the first overflow
+                // instead of scanning the same suffix once per line.
+                if (!anywhere && wordsOnlyFrom === undefined && !accepted && next > max) return
+            } while (!anywhere && at < units.length && units[at]!.char !== ' ' &&
+                units[at]!.char !== '\t' && !opportunity(at - 1))
+            const last = units[at - 1]!
+            const charge = last.dash && (last.boundary || units[at]?.char === '\t' || opportunity(at - 1))
+                ? last.dash : 0
+            if (accepted && next + (advance ? charge : 0) > max) break
+            if (next !== advance || charge) dash = charge
+            accepted = true
+            advance = next
+            ink = next
+            pending = 0
+            spaces()
+        }
+        // A forced cut can paint a dash that contributed no break cost.
+        // Tabs and trailing spaces affect carets but add no visible ink.
+        return { end, natural: advance + dash, ink: ink + units[end - 1]!.dash }
+    }
+    for (let start = 0; start < units.length;) {
+        let row = fit(start, limit, false)
+        if (!row || (wordsOnlyFrom === undefined && row.natural > limit)) row = fit(start, limit, true)!
+        // Compare to the signed width. A deep indent can exhaust the
+        // column even on a row with zero natural width.
+        if (row.natural > column) {
+            row = fit(start, row.natural, true)!
+            wordsOnlyFrom ??= units[row.end - 1]!.to
+        }
+        lineWidthsInk.push(row.ink)
+        start = row.end
+        if (start < units.length) lineStarts.push(units[start - 1]!.to)
+    }
+    return { lineStarts, lineWidthsInk, wordsOnlyFrom }
 }
 
 /** Keep the width of the current line and of the word since the last
@@ -522,15 +628,25 @@ export function caretXs(runs: readonly GlyphRun[], penEnd: number, width: number
 function wrapParagraph(
     spans: readonly TextParagraph['spans'][number][],
     m: StyleMetrics,
-    availInk: number,
+    columnInk: number,
     measure?: MeasureFn,
 ): Pick<ParagraphLayout, 'lineStarts' | 'lineWidthsInk' | 'wordsOnlyFrom'> {
+    const availInk = Math.max(1, columnInk)
     const text = spans.map(s => s.text).join('')
     const canWrap = typeof Intl.Segmenter === 'function' || /^[ -~]*$/.test(text)
     // Ordinary words need only the space check. Elsewhere take Unicode
     // line opportunities only at the ends of complete graphemes.
     const breaks = canWrap && /[^a-zA-Z0-9 ]/.test(text)
         ? new Set(Array.from(new LineBreaker(text), b => b.position)) : undefined
+    // A tab can leave less than a space after an indent. The expanded
+    // row then depends on the native space advance. On the open profile,
+    // keep the existing tab fit and only retry discretionary hyphens.
+    // Italic punctuation and numbers also need unavailable right bearings.
+    if (breaks && /[\t\u00ad]/.test(text) && (nativeFontProfile || !text.includes('\t')) &&
+        /^[\t -~\u00a0\u00ad\p{Script=Latin}\p{Mark}]*$/u.test(text) &&
+        spans.every(s => !s.italic || /^[\p{Letter}\p{Mark} \u00ad]*$/u.test(s.text))) {
+        return wrapControls(spans, m, columnInk, breaks, measure)
+    }
     const lineStarts = [0]
     const lineWidthsInk: number[] = []
     let start = 0, at = 0
@@ -591,7 +707,10 @@ function wrapParagraph(
                 word = 0
                 continue
             }
-            if (candidate > start && (candidateWidth > 0 || tabStop)) {
+            // Keep an initial tab until the rest of the word fits. An
+            // invisible discretionary mark inside the word has no advance.
+            const afterTab = tabStop && (!visible || advance > 0)
+            if (candidate > start && (candidateWidth > 0 || afterTab)) {
                 // A new line cannot kern against the preceding space or hyphen.
                 const wordEnd = (index === candidate ? 0 : word + kern) + advance
                 if (next + trailing + dash > availInk) {
@@ -611,8 +730,8 @@ function wrapParagraph(
                 next = advance
             }
             pen = visible = next
-            tabStop = false
             if (dash || breaks?.has(at)) {
+                tabStop = false
                 candidate = at
                 candidateWidth = visible + dash + (latin ? trailing : 0)
                 candidateOverflows = visible + trailing > availInk
@@ -642,12 +761,8 @@ export function layoutText(
     let lastStride = BODY_LINE_STRIDE_INK
     for (const p of paragraphs) {
         const m = metricsFor(p.style, p.sizeCode, p.indentLevel)
-        const avail = Math.max(
-            1,
-            widthInk -
-                (m.indentInk > 0 ? m.indentInk : DEVICE_TEXT_LEFT_MARGIN_INK) -
-                DEVICE_TEXT_RIGHT_MARGIN_INK,
-        )
+        const left = m.indentInk > 0 ? m.indentInk : DEVICE_TEXT_LEFT_MARGIN_INK
+        const avail = widthInk - left - DEVICE_TEXT_RIGHT_MARGIN_INK
         const lines = wrapParagraph(p.spans, m, avail, measure)
         const nativeTop = paras.length ? lastTop + lastStride + m.marginTopInk : 0
         const firstBaseline: number = nativeFontProfile ? nativeTop + m.baselineInk

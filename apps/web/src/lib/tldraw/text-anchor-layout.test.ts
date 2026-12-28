@@ -435,3 +435,19 @@ test('a native anchor after a shaped emoji follows the wrapped baseline and the 
     expect(bounds.x1).toBeCloseTo(lines[0]!.startX + penPositions('A👩‍💻', m).end, 8)
     expect(bounds.y1).toBe(lines[1]!.bottom)
 })
+
+test('a newline anchor stays before the discretionary dash on the previous row', () => {
+    const doc = sentinelDocument(ANCHOR_TEXT_END, 1, 'A\u00ad\nB')
+    const [a, shy, lf] = rootTextCharPositions(doc.rootTextBlock!.text)
+    const child = doc.blocks.find(b => b.type === 'treeNode' && b.anchorId)
+    if (child?.type !== 'treeNode') throw Error('missing group')
+    child.anchorType = lww(crdtId(1, 1000), 1)
+    const offset = (id: typeof ANCHOR_TEXT_END) => {
+        child.anchorId = lww(crdtId(1, 1001), id)
+        return groupOffset(RmDocument.parse(doc.serialize()))
+    }
+    const start = offset(a!.id)!
+    const before = offset(shy!.id)!
+    expect(before.dx - start.dx).toBe(penPositions('A', metricsFor(1)).end)
+    expect(offset(lf!.id)).toEqual(before)
+})

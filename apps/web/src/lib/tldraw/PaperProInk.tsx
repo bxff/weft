@@ -73,6 +73,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
         let storeEditAt = 0
         let scene: PaintStroke[] = []
         let foreground: number | undefined
+        let minScale = 0
         let notes: NotesTextPaint | undefined
         let preparedShape: DeviceTextShape | undefined
         let preparedNotes: NotesTextPaint | undefined
@@ -93,7 +94,9 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             a?.width === b.width && a.height === b.height && a.x === b.x && a.y === b.y &&
             a.scale === b.scale && a.facePhases === b.facePhases && a.landscape === b.landscape
         const covered = (v: NotesCamera) => {
-            if (revision !== publishedRevision || published?.scale !== v.scale) return false
+            // A turn at unchanged zoom changes the tile grid under the crop.
+            if (revision !== publishedRevision || published?.scale !== v.scale ||
+                published.landscape !== v.landscape || published.facePhases !== v.facePhases) return false
             if (!coverage || !sceneBounds) return sameView(published, v)
             const left = Math.max(-v.x, Math.floor(sceneBounds.left * v.scale))
             const top = Math.max(-v.y, Math.floor(sceneBounds.top * v.scale))
@@ -145,8 +148,10 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             worker!.postMessage({ revision, order, insert, foreground, notes } satisfies InkRequest, insert.map(s => s.stroke.points.buffer as ArrayBuffer))
         }
         const paint = (sample?: NotesCamera) => {
-            if (busy || !eligible || failed || surfaceLost || !controller.initialCameraReady.get()) return
+            if (!eligible || failed || surfaceLost || !controller.initialCameraReady.get()) return
             const current = sample ?? viewportCamera(editor)
+            if (current.scale < minScale) return hide()
+            if (busy) return
             if (publishedRevision === revision && sameView(emptyView, current)) {
                 canvas.dataset.camera = JSON.stringify(current)
                 return
@@ -195,6 +200,10 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
                 return
             }
             const current = viewportCamera(editor)
+            if (current.scale < minScale) {
+                data.bitmap?.close()
+                return hide()
+            }
             const moved = !sameView(requested, current)
             if (data.error) {
                 if (moved) paint()
@@ -338,15 +347,17 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             const index = layer?.textZIndex ?? layer?.foreground?.zIndex
             canvas.style.zIndex = index?.toString() ?? ''
             const rgb = layer?.foreground?.rgb
-            if (nextNotes === notes && rgb === foreground && scene.length === next.length &&
+            const limit = layer?.foreground?.minScale ?? 0
+            if (limit === minScale && nextNotes === notes && rgb === foreground && scene.length === next.length &&
                 scene.every((s, i) => s.line === next[i]!.line && s.argb === next[i]!.argb)) return
             // Only a drag of the same ordered strokes can present intermediate
             // bitmaps. An erase, layer switch or reorder invalidates them.
-            const keepBatch = !notes && !nextNotes && rgb === foreground && ownsPaint.get() === 'batch' &&
+            const keepBatch = limit === minScale && !notes && !nextNotes && rgb === foreground && ownsPaint.get() === 'batch' &&
                 next.length >= 160 && scene.length === next.length &&
                 scene.every((s, i) => s.source === next[i]!.source && s.argb === next[i]!.argb)
             if (!published || (!(notes && nextNotes) && !keepBatch)) hide()
             scene = next
+            minScale = limit
             foreground = rgb
             notes = nextNotes
             eligible = !!scene.length || !!notes
@@ -366,7 +377,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
                     (before.props !== after.props || before.meta.layoutGen !== after.meta.layoutGen ||
                         before.x !== after.x || before.y !== after.y || before.rotation !== after.rotation)) reload()
             })
-        const stopEdit = raster && editor.store.sideEffects.registerAfterChangeHandler('instance_page_state', (before, after) => {
+        const stopEdit = editor.store.sideEffects.registerAfterChangeHandler('instance_page_state', (before, after) => {
             if (before.editingShapeId !== after.editingShapeId) reload()
         })
         const stopDoc = editor.store.listen(({ changes }) => {

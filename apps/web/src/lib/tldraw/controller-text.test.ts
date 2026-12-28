@@ -173,3 +173,50 @@ test('projection preserves marked text, hard breaks and astral characters across
     ]
     expect(textFromNode(doc({ type: 'paragraph', content: leaves }))).toBe('A🖋D\né')
 })
+
+test('the first stored selector controls layout without changing the dormant selector', () => {
+    const size = encodeStyleExtra({ size: 1 })!
+    const indent = encodeStyleExtra({ indent: 1 })!
+    for (const indentFirst of [true, false]) {
+        const doc = RmDocument.empty(authorUuid)
+        createRootText(doc)
+        const extra = new Uint8Array(indentFirst ? [...indent, ...size] : [...size, ...indent])
+        setParagraphStyle(doc, END_MARKER, 1, { authorUuid, extra })
+        for (const filled of [false, true]) {
+            if (filled) insertText(doc, null, 'Local first', { authorUuid })
+            const bytes = doc.serialize()
+            const reopened = RmDocument.parse(bytes)
+            const ps = displayParagraphs(reopened.rootTextBlock!.text)
+            const line = buildSvgLines(paragraphsToRichText(ps), 444)[0]!
+            expect([line.y, line.marker?.text]).toEqual(indentFirst ? [33.59375, '◦'] : [63.1875, undefined])
+            if (filled) expect(line.runs[0]!.xs[0]).toBe(indentFirst ? 100 : 4)
+            expect(convert(reopened, {})).toEqual([])
+            expect(reopened.serialize()).toEqual(bytes)
+        }
+    }
+})
+
+test('a deleted opener keeps both selectors until the paragraph changes', () => {
+    const size = encodeStyleExtra({ size: 1 })!
+    const depth = encodeStyleExtra({ indent: 1 })!
+    for (const indentFirst of [true, false]) {
+        const page = RmDocument.empty(authorUuid)
+        createRootText(page)
+        const id = insertText(page, null, 'AB', { authorUuid })
+        const extra = new Uint8Array(indentFirst ? [...depth, ...size] : [...size, ...depth])
+        setParagraphStyle(page, END_MARKER, 1, { authorUuid, extra })
+        setParagraphStyle(page, id, 1, { authorUuid, extra })
+        deleteText(page, [id])
+        const bytes = page.serialize()
+        expect(convert(page, {})).toEqual([])
+        expect(page.serialize()).toEqual(bytes)
+        const reversed = new Uint8Array([...extra.slice(7), ...extra.slice(0, 7)])
+        setParagraphStyle(page, id, 1, { authorUuid, extra: reversed })
+        const shadow = () => page.rootTextBlock!.text.styles.get(crdtIdKey(id))!
+        expect(convert(page, {})).toHaveLength(1)
+        expect(parseStyleExtra(shadow().extra)).toEqual(new Map([[indentFirst ? 3 : 2, 1]]))
+        expect(convert(page, {})).toEqual([])
+        expect(convert(page, { kind: 'paragraph' })).toHaveLength(1)
+        expect(parseStyleExtra(shadow().extra).size).toBe(0)
+    }
+})

@@ -30,10 +30,23 @@ export function lineTopOf(paras: ParagraphLayout[], pIdx: number, offset: number
 // Empty text still has a first paragraph style. There is no character
 // for linearizeRootText to emit until the first insert or tombstone.
 export function displayParagraphs(text: Text, ps = linearizeRootText(text)): TextParagraph[] {
-    if (ps.length) return ps
-    const style = text.styles.get(crdtIdKey(END_MARKER))
-    const props = parseStyleExtra(style?.extra)
-    return [{ startId: END_MARKER, style: style?.value ?? 1, sizeCode: props.get(2), indentLevel: props.get(3), spans: [] }]
+    if (!ps.length) {
+        const style = text.styles.get(crdtIdKey(END_MARKER))
+        const props = parseStyleExtra(style?.extra)
+        ps = [{ startId: END_MARKER, style: style?.value ?? 1, sizeCode: props.get(2), indentLevel: props.get(3), spans: [] }]
+    }
+    // A new size and a list depth can both survive an edit. The tablet
+    // displays the first selector in file order. Keep the original fields
+    // on disk, including the one hidden by the active selector.
+    return ps.map(p => {
+        if (p.sizeCode === undefined || p.indentLevel === undefined) return p
+        const fields = parseStyleExtra(text.styles.get(crdtIdKey(p.startId))?.extra)
+        for (const key of fields.keys()) {
+            if (key === 3) return { ...p, sizeCode: undefined }
+            if (key === 2) return { ...p, indentLevel: undefined }
+        }
+        return p
+    })
 }
 
 /** Missing targets leave the group in page coordinates. Type 1 follows
@@ -102,7 +115,11 @@ export function computeAnchorOffsets(
                     pens.set(i, rows)
                 }
                 const xs = rows[row]!
-                dx = text.posX + (lf ? xs[xs.length - 1]! : xs[offset - p.lineStarts[row]!]!)
+                // At an explicit newline the tablet anchors before the
+                // discretionary dash painted at the end of the last row.
+                const beforeDash = lf && ps[i]!.spans.at(-1)?.text.endsWith('\u00ad')
+                const column = lf ? xs.length - (beforeDash ? 2 : 1) : offset - p.lineStarts[row]!
+                dx = text.posX + xs[column]!
             }
         } else {
             // Older records without a typed anchor retain the previous

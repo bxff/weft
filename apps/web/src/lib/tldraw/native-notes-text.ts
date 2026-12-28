@@ -33,6 +33,17 @@ function face(serif: boolean, weight: number, italic: boolean): string {
     return weight === 500 ? 'medium' : 'regular'
 }
 
+// Use one bitmap for one positioned cluster. In the stock sans faces
+// the fi and fl substitutions have their own Unicode mappings. The
+// corresponding serif ligatures require glyph indices instead.
+export function notesGlyph(cluster: string, serif: boolean): string | undefined {
+    if (/^[ -~]$/.test(cluster)) return cluster
+    if (!serif && cluster === 'fi') return '\ufb01'
+    if (!serif && cluster === 'fl') return '\ufb02'
+    const composed = cluster.normalize('NFC')
+    return /^[\u00c0-\u00ff]$/.test(composed) ? composed : undefined
+}
+
 export function prepareNotesTextPaint(shape: DeviceTextShape, raster: NativeNotesRaster): NotesTextPaint | undefined {
     if (shape.rotation !== 0 || shape.opacity !== 1) return
     const generation = typeof shape.meta.layoutGen === 'number' ? shape.meta.layoutGen : 0
@@ -61,7 +72,8 @@ export function prepareNotesTextPaint(shape: DeviceTextShape, raster: NativeNote
             if (!raster.faces.includes(font)) return
             for (const [index, ch] of chars.entries()) {
                 const glyph = { ch, font, em: line.emInk, x: run.xs[index]!, y: line.y }
-                if (/^[ -~]$/.test(ch)) glyphs.push({ ...glyph, marker: false })
+                const scalar = notesGlyph(ch, serif)
+                if (scalar !== undefined) glyphs.push({ ...glyph, ch: scalar, marker: false })
                 else browserGlyphs.push(glyph)
             }
         }
