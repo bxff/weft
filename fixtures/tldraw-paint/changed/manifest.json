@@ -1,0 +1,38 @@
+{
+    "sha256": {
+        "probe.rmdoc": "aa9b7cc0273194e5012a47781e12b72f4d0c0f74a1fd0aedd51f97da79073a0a",
+        "tools.sdk.png": "bf5b02e3d5c6a04687f5e05cb7921562420f10ee64de99e2e28ea42687ad74c2",
+        "palette.screen.png": "c7492938e677f711246c4fcf4bb15b77c0716c6b5f9f50c1d7aaad7ddcc68dfc",
+        "tools.screen.png": "cbeffb435ddb64cdfb8600317cddf3fe4d8a62fad33852671a5cdb5461530a6e",
+        "recolored.screen.png": "25ae78828f82f888a1d9dff97418204e2e54ad9c2846a57331b7cfe5ada47509",
+        "pen-screen.png": "a52cde8f105cd61dfe79bc88cb250dd923d3a3e155cfba1aa20265ea65ea2dfc",
+        "pen-reopened.png": "b358cfb2a6a2f1f1b6a6eaac906b146a48380256910ef984c3d6dbe820133df5"
+    },
+    "readback": "0f094600520bffb4de98ea65f9edf26c7c32aeb97ca3243f91075e9d02d99707",
+    "device": [
+        "7ef5a143a7b4c9efb41955e454dbdaaa967e8f9cd72d2e0965755be3135b99ec",
+        "336f793ce8c519c2595cdf1b5d613c5adf17d8ea98e10775e04153a8d90eb1af",
+        "5ca17bd3bac844f87efb5bbf97581d2aa6597927efa07dacdcef39dc9bc32126"
+    ],
+    "pages": [
+        {
+            "name": "palette",
+            "sha256": "7ef5a143a7b4c9efb41955e454dbdaaa967e8f9cd72d2e0965755be3135b99ec"
+        },
+        {
+            "name": "tools",
+            "sha256": "336f793ce8c519c2595cdf1b5d613c5adf17d8ea98e10775e04153a8d90eb1af"
+        },
+        {
+            "name": "recolored",
+            "sha256": "5ca17bd3bac844f87efb5bbf97581d2aa6597927efa07dacdcef39dc9bc32126"
+        }
+    ],
+    "tools": {
+        "width": 780,
+        "height": 560,
+        "x": 390,
+        "y": -75.5,
+        "scale": 0.7964601769911505
+    }
+}
