@@ -1,7 +1,8 @@
 import { RM_SCALE } from '@weft/rm-ink'
+import { CanvasPasteError } from './canvas-paste'
 import {
     AssetRecordType, createShapeId, FileHelpers, getIndices, isPageId,
-    type Editor, type TLAssetId, type TLContent, type TLImageAsset, type TLImageShape,
+    type Editor, type TLAssetId, type TLContent, type TLImageAsset, type TLImageShape, type TLShape,
 } from 'tldraw'
 
 /** The SDK pastes inside editor.run, where a bad record can crash the
@@ -34,18 +35,27 @@ export function clipboardDrawing(store: Editor['store'], input: TLContent): TLCo
     const byId = new Map(shapes.map(shape => [shape.id, shape]))
     const roots = new Set(input.rootShapeIds)
     if (!roots.size || roots.size !== input.rootShapeIds.length) throw Error('Invalid clipboard roots')
-    const linked = new Set<string>()
+    // Parent checks must include already visited groups. A shared asset
+    // can have just one placement under a translucent ancestor.
+    const opaque = new Map<string, boolean>()
     for (const shape of shapes) {
         if (isPageId(shape.parentId) && !roots.delete(shape.id)) throw Error('Missing clipboard root')
         let node = shape
-        const path = new Set<string>()
-        while (!isPageId(node.parentId) && !linked.has(node.id)) {
+        const path = new Set<TLShape>()
+        while (!isPageId(node.parentId) && !opaque.has(node.id)) {
             const parent = byId.get(node.parentId)
-            if (parent?.type !== 'group' || path.has(node.id)) throw Error('Invalid clipboard group')
-            path.add(node.id)
+            if (parent?.type !== 'group' || path.has(node)) throw Error('Invalid clipboard group')
+            path.add(node)
             node = parent
         }
-        for (const id of path) linked.add(id)
+        let fullOpacity = opaque.get(node.id) ?? (node.opacity === 1)
+        for (const child of [...path].reverse()) {
+            fullOpacity &&= child.opacity === 1
+            opaque.set(child.id, fullOpacity)
+        }
+        if (shape.type === 'image' && !fullOpacity) {
+            throw new CanvasPasteError('Couldn’t paste this tldraw selection. Set the photo and its groups to 100% opacity first. Otherwise the tablet would show the full photo.')
+        }
     }
     if (roots.size) throw Error('Unknown clipboard root')
     for (const link of bindings) {

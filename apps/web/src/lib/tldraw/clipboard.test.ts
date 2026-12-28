@@ -58,3 +58,22 @@ test('a pasted arrow needs both endpoint records', () => {
     }
     expect(() => clipboardDrawing(store, { ...drawing(image), bindings: [binding] })).toThrow('Invalid arrow binding')
 })
+
+test('image opacity includes every parent even when a sibling populated the parent cache first', () => {
+    const root: TLShape = { ...base, id: createShapeId(), type: 'group', props: {} }
+    const inner = { ...root, id: createShapeId(), parentId: root.id }
+    const leaf = { ...image, parentId: inner.id }
+    const sibling = { ...inner, id: createShapeId(), parentId: inner.id }
+    const ordered = [root, inner, sibling, leaf]
+    for (const shapes of [ordered, ordered.slice().reverse(), [sibling, root, leaf, inner]]) {
+        const content = drawing(...shapes)
+        expect(clipboardDrawing(store, content).shapes).toHaveLength(4)
+        for (const step of [root, inner, leaf]) for (const opacity of [0, 0.25, 0.99]) {
+            const changed = shapes.map(s => s.id === step.id ? { ...s, opacity } : s)
+            expect(() => clipboardDrawing(store, drawing(...changed))).toThrow('100% opacity')
+        }
+        // A different group can be translucent without affecting the image.
+        expect(clipboardDrawing(store, drawing(...shapes.map(s => s === sibling ? { ...s, opacity: 0 } : s))).shapes).toHaveLength(4)
+    }
+    expect(store.has(leaf.id)).toBe(false)
+})

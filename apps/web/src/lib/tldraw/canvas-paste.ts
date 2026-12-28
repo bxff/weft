@@ -1,4 +1,4 @@
-import type { Editor, TLContent, TLExternalContent } from 'tldraw'
+import type { Editor, TLContent, TLExternalContent, TLExternalContentSource } from 'tldraw'
 import { diagramContent, mermaidSource } from './paste-diagram'
 
 export type CanvasPaste = Exclude<TLExternalContent<unknown>, { type: 'file-replace' | 'tldraw' }>
@@ -15,6 +15,18 @@ export function hasNativePage(files: File[]) {
     return files.some(file => /\.(rm|rmdoc)$/i.test(file.name))
 }
 
+// If the SDK leaves a drawing wrapper in the text sources, its decoder
+// did not recognize the selection. A PNG alongside it may be a preview.
+const drawingTag = /<div(?:\s[^<>]*?)?\sdata-tldraw(?=[\s=/>]|$)/i
+const plainDrawing = (text: string) => /^<div\s/i.test(text.trimStart()) && drawingTag.test(text)
+
+export function unreadableDrawing(source: TLExternalContentSource) {
+    if (source.type === 'error') return /^(found tldraw |failed to decompress version \d+ clipboard data)/.test(source.reason)
+    if (source.type !== 'text') return false
+    return source.subtype === 'html' ? drawingTag.test(source.data)
+        : source.subtype === 'text' && plainDrawing(source.data)
+}
+
 const svgSource = /^\s*(?:<\?xml[^>]*>\s*)?<svg(?:\s|>)/i
 const svgNotice = 'Pasted as a PNG image. SVG paths aren’t editable in Weft.'
 
@@ -26,7 +38,7 @@ export function nativePaste(data: DataTransfer): CanvasPaste | undefined {
     if (hasNativePage(files)) return { type: 'files', files }
     const html = data.getData('text/html')
     const text = data.getData('text/plain')
-    if (html.includes('<div data-tldraw') || text.trimStart().startsWith('<div data-tldraw')) return
+    if (drawingTag.test(html) || plainDrawing(text)) return
     if (text.trim()) {
         try {
             if (JSON.parse(text)?.type === 'excalidraw/clipboard') return

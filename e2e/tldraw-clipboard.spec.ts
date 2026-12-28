@@ -372,3 +372,51 @@ test('a broken tldraw envelope does not flatten to the bitmap preview', async ({
     await expect(page.getByText(/Couldn’t paste this tldraw selection/)).toBeVisible()
     await expect(page.locator('.tl-shape')).toHaveCount(0)
 })
+
+test('an undecoded multiline tldraw wrapper never falls back to the preview photo', async ({ page }) => {
+    await openDiagram(page)
+    await paste(page, browserDrawing)
+    await checkDrawing(page, false)
+    // This is a real drawing envelope. The SDK reads its payload on one line.
+    const multiline = browserDrawing.replace(',"kind"', ',\n"kind"')
+    expect(multiline).not.toEqual(browserDrawing)
+    await paste(page, multiline, true)
+    await expect(page.getByText(/Couldn’t paste this tldraw selection/)).toBeVisible({ timeout: 5000 })
+    await checkDrawing(page, false)
+    await page.keyboard.press('ControlOrMeta+z')
+    await expect(page.locator('.tl-shape')).toHaveCount(0)
+})
+
+for (const [problem, warning] of [
+    ['hidden group', /100% opacity/],
+    ['collapsed edge', /photo .*this position/],
+] as const) test(`one invalid placement of a shared photo cancels the entire paste (${problem})`, async ({ page }) => {
+    await openDiagram(page)
+    await enableDebug(page)
+    await paste(page, nestedDrawing)
+    await expect(page.locator('.tl-shape')).toHaveCount(11)
+    const assets = () => page.evaluate(() => (window as unknown as { editor: Editor }).editor.getAssets().length)
+    const invalid = await page.evaluate(problem => {
+        const editor = (window as unknown as { editor: Editor }).editor
+        const data = structuredClone(editor.getContentFromCurrentPage(editor.getSelectedShapeIds())!)
+        const image = data.shapes.find(s => s.type === 'image' && s.parentId.startsWith('shape:'))!
+        const group = data.shapes.find(s => s.id === image.parentId)!
+        if (problem === 'hidden group') group.opacity = 0
+        // This is a positive width in the SDK. Float32 cannot preserve it on the page.
+        else Object.assign(image.props, { w: 0.000001 })
+        return '<div data-tldraw>' + JSON.stringify({ type: 'application/tldraw', kind: 'content', version: 2, data }) + '</div>'
+    }, problem)
+    expect(await assets()).toBe(1)
+    await paste(page, invalid, true)
+    await expect(page.getByText(warning)).toBeVisible({ timeout: 5000 })
+    await expect(page.locator('.tl-shape')).toHaveCount(11)
+    expect(await assets()).toBe(1)
+    await page.keyboard.press('ControlOrMeta+z')
+    await expect(page.locator('.tl-shape')).toHaveCount(0)
+    await paste(page, nestedDrawing)
+    await expect(page.locator('.tl-shape')).toHaveCount(11)
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Diagram')
+    await expect(page.locator('.tl-shape')).toHaveCount(11)
+    await checkImageBindings(page)
+})
