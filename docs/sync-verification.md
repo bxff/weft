@@ -15,6 +15,8 @@ Two details matter when restarting. A `documentFinished` signal can leave the pr
 
 With `--sync-timings`, the local health probe reports `reloadReceipts` after a notified restore or delivery commits. It increments `bookChecks` once per successful notebook exchange or batch that confirms at least one active notebook. Empty polls, directory-only checks and failed requests don't qualify. Each test starts a relay containing just one book. After a restart it requires a fresh capture and a successful check, explicit zeroes for the pending counts and no extra reload.
 
+See [how four text columns stopped a library](paired-sync-recovery.md) for the separate failure during a first installation and the checks needed when upgrading an existing tablet.
+
 ## Regression cases
 
 A test that starts with a page ready for delivery skips the wait for a private download. Seed 0 of the [stopped handoff test](history-batches.md#the-stopped-worker) exposed a second error there. A neighboring file could change after capture while its filename and the original notification stayed the same. The last check now covers the bytes recorded for partial downloads and the names and file identities observed on disk. A separate test replaces the incoming sidecar just before cleanup. The replacement must still exist after the scan. A marked PDF over the size limit must also appear in the pending and oversized totals.
