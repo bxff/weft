@@ -44,12 +44,12 @@
     <div class="copy">
         <h2 id="mac-heading">Try Weft on macOS without installing anything on your tablet</h2>
         <p>
-            The Mac trial opens your reMarkable desktop library locally.
-            It never uploads your notes, PDFs or drafts to Weft.
+            Open notebooks and PDFs from the reMarkable desktop app.
+            The editor runs on your Mac and never uploads your files or drafts to Weft.
             No Weft account or Developer Mode required.
         </p>
         <p>
-            Send edits back manually through the reMarkable app.
+            Send pages back manually through reMarkable.
             <strong>Weft on your tablet</strong> syncs encrypted edits automatically.
         </p>
         <p class="instruction" role="status">
@@ -61,7 +61,7 @@
                 {#if status === 'Copied'}<Check size={16} />{:else}<Copy size={16} />{/if}
             </button>
         </div>
-        <a class="wf-link" href="/docs/mac">Read the Mac trial guide &rarr;</a>
+        <a class="wf-link" href="/docs/mac">Read the macOS guide &rarr;</a>
     </div>
 </section>
 
