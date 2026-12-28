@@ -131,11 +131,48 @@ function densifyCenterline(pts: DensePoint[], maxGap: number, closed = false): D
     return out
 }
 
+/** The SDK writes the vertices of a smooth SVG quadratic chain in
+ * hundredths. Each T command reflects the previous control through the
+ * rounded midpoint. A small length error can add an entire final dot.
+ * Measure at normal zoom, independently from the dense native path. */
+function dottedLength(samples: DensePoint[], closed: boolean) {
+    const n = samples.length
+    if (n < 3) return 0
+    const at = (i: number) => samples[i % n]!.point
+    const rounded = (a: Xy, b = a) => ({
+        x: Math.round((a.x + b.x) * 50), y: Math.round((a.y + b.y) * 50),
+    })
+    let a = rounded(at(0), closed ? at(1) : at(0)), c = rounded(at(1)), length = 0
+    for (let i = 1; i <= (closed ? n : n - 2); i++) {
+        const b = rounded(at(i), at(i + 1))
+        // Subdivide until the quadratic midpoint and chord midpoint are
+        // within half an editor pixel. Each split quarters that distance.
+        const error = Math.max(Math.abs(a.x + b.x - 2 * c.x), Math.abs(a.y + b.y - 2 * c.y))
+        let steps = 1
+        while (error > 200 * steps * steps && steps < 1024) steps *= 2
+        let prev = a
+        for (let j = 1; j <= steps; j++) {
+            const t = j / steps, u = 1 - t
+            const p = { x: u * u * a.x + 2 * u * t * c.x + t * t * b.x,
+                y: u * u * a.y + 2 * u * t * c.y + t * t * b.y }
+            length += Math.hypot(p.x - prev.x, p.y - prev.y)
+            prev = p
+        }
+        c = { x: 2 * b.x - c.x, y: 2 * b.y - c.y }
+        a = b
+    }
+    if (!closed) {
+        const b = rounded(at(n - 1))
+        length += Math.hypot(b.x - a.x, b.y - a.y)
+    }
+    return length / 100
+}
+
 /** svgInk caps each partition at a sharp turn. The point at a very
  * acute reversal is the original input location, which can be much farther
  * away than the streamlined sample. Keep one native line through those
  * partitions so the whole pressure mark stays selectable. */
-function pressureCenterline(pts: ReturnType<typeof freehandStrokePoints>) {
+function pressureCenterline(pts: ReturnType<typeof freehandStrokePoints>, legacy: boolean) {
     if (pts.length < 3) return pts
     const out: DensePoint[] = []
     let start = 0, first: DensePoint = pts[0]!
@@ -159,6 +196,10 @@ function pressureCenterline(pts: ReturnType<typeof freehandStrokePoints>) {
         const cos = (dx * ux + dy * uy) / Math.sqrt(l * m)
         if (cos < -0.8) finish(i, { ...b, point: b.input })
         else if (cos <= 0.7 && l + m < 1.5 * ((a.radius + b.radius + c.radius) / 3) ** 2) finish(i, b)
+        // After partitionAtElbows, the SDK's buildTracks still draws a
+        // round cap around the raw input at hard corners. Splitting the
+        // native centerline here keeps the tip without splitting the mark.
+        else if (!legacy && cos <= -0.62) finish(i, { ...b, point: b.input })
     }
     finish(pts.length - 1, pts.at(-1)!)
     return out
@@ -258,7 +299,7 @@ function roundHighlighter(points: DensePoint[], radius: number): DensePoint[] {
 
 /** Project the SDK's completed drawing, keeping its fill contour separate.
  * A pressure stroke has open round ends even if the area it encloses is filled. */
-export function projectFreehand(shape: TLDrawShape | TLHighlightShape, toRm: (p: Xy) => Xy) {
+export function projectFreehand(shape: TLDrawShape | TLHighlightShape, toRm: (p: Xy) => Xy, legacyFreehand = false) {
     const { size, isPen, segments, isComplete, scale = 1, color = 'black' } = shape.props
     // The SDK draws the origin dot for an empty completed highlighter
     // or non-pressure line. Keep the accepted shape's segment list intact.
@@ -279,7 +320,7 @@ export function projectFreehand(shape: TLDrawShape | TLHighlightShape, toRm: (p:
     if (!samples.length) return
     const closed = !highlight && shape.props.isClosed && shape.props.fill !== 'none' && samples.length > 2
     const loop = closed ? densifyCenterline(samples, DRAW_POINT_DENSITY, true) : []
-    let dense = dash === 'draw' ? pressureCenterline(samples) : closed ? loop : densifyCenterline(samples, DRAW_POINT_DENSITY)
+    let dense = dash === 'draw' ? pressureCenterline(samples, legacyFreehand) : closed ? loop : densifyCenterline(samples, DRAW_POINT_DENSITY)
     const first = dense[0]!
     const tap = dense.every(p => Math.hypot(p.point.x - first.point.x, p.point.y - first.point.y) < 0.01)
     if (tap) dense = [first]
@@ -309,5 +350,12 @@ export function projectFreehand(shape: TLDrawShape | TLHighlightShape, toRm: (p:
             }
         }),
     }
-    return { ink, width, tap, contour: loop.map(p => p.point) }
+    const measure = !legacyFreehand && !tap && dash === 'dotted' ? dottedLength(samples, closed) : 0
+    let length = 0
+    if (measure) for (let i = 1; i < dense.length; i++) {
+        const a = dense[i - 1]!.point, b = dense[i]!.point
+        length += Math.hypot(a.x - b.x, a.y - b.y)
+    }
+    const dotScale = measure > 0 ? length / measure : 1
+    return { ink, width, tap, contour: loop.map(p => p.point), dotScale }
 }

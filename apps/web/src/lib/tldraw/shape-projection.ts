@@ -44,7 +44,7 @@ export class ShapeInkProjector {
             case 'draw':
             case 'highlight': {
                 const toRm = this.pageMapper()
-                const projected = projectFreehand(shape, toRm)
+                const projected = projectFreehand(shape, toRm, !!previous)
                 if (!projected) {
                     if (!shape.props.isComplete) return null
                     // A blank pressure path has no visible contour. Retire
@@ -63,8 +63,9 @@ export class ShapeInkProjector {
                 if (dash === 'none') return parts
                 ink.argb = strokeColor(ink.color)
                 if (!tap && (dash === 'dashed' || dash === 'dotted')) {
-                    const runs = splitDashRun(ink.points, width / RM_SCALE, (dash === 'dotted' ? 0.1 : 2 * width) / RM_SCALE,
-                        width * 2 / RM_SCALE, 0, dash === 'dotted')
+                    const dot = dash === 'dotted'
+                    const runs = splitDashRun(ink.points, width / RM_SCALE, (dot ? 0.1 * projected.dotScale : 2 * width) / RM_SCALE,
+                        width * 2 * projected.dotScale / RM_SCALE, 0, dot)
                     runs.forEach((run, i) => parts.push({
                         partKey: 'contour:' + i,
                         strokes: [{ ...ink, points: polylineToPoints(run.points, { width: tldrawWidthToRmWidth(run.width * RM_SCALE) }) }],
@@ -372,6 +373,8 @@ export function projectionRevision(type: TLShape['type'], t: Mat, saved: object,
     // v10 can have adjusted label cuts with the old details. v11 has
     // filtered details and the original cuts. Preserve both on verification.
     const version = () => {
+        if (!legacyProjection && type === 'draw' && 'dash' in saved &&
+            (saved.dash === 'draw' || saved.dash === 'dotted')) return 18
         if (!legacyProjection && type === 'arrow' && 'kind' in saved && saved.kind === 'arc' &&
             'bend' in saved && saved.bend && 'dash' in saved && saved.dash === 'dotted') return 17
         // Elbow and bent routes can gain a terminal cap. The CLI accepts
