@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import {
     createShapeId, createTLStore, defaultAssetUtils, defaultBindingUtils, defaultShapeUtils, defaultTools,
-    Editor, getArrowInfo,
+    Editor, getArrowInfo, getIndices,
 } from 'tldraw'
 import { RmDocument } from '@weft/rm-format'
 import { itemRefKey, RefResolver, type LocalOp, type PageJournal } from '@weft/sync-engine'
-import { applyOps } from '../../../../../packages/sync-engine/src/apply-ops'
+import { applyOps, hashStrokes } from '../../../../../packages/sync-engine/src/apply-ops'
 import { StudioController } from './controller'
+import { createHeadlessProjector } from './headless-projection'
 import type { ProjectionFontLoader } from './projection-fonts'
 
 const authorUuid = 'db245fc2-104a-4a80-9d16-819000000033'
@@ -450,4 +451,52 @@ test('a missing binding target cannot leave a singleton during an ungroup Undo',
     expect(e.getBindingsFromShape(arrow, 'arrow')).toHaveLength(0)
     expect(e.getCurrentPageShapesSorted().map(s => s.id)).toEqual(fresh.editor.getCurrentPageShapesSorted().map(s => s.id))
     expect(local.writes.some(op => op.type === 'upsert-shape' && op.shape.shapeId === outer)).toBe(false)
+})
+
+for (const type of ['geo', 'line'] as const) test(type + ' speed is stable across a rotated group reload, move and Undo', async () => {
+    const { editor, save } = await page()
+    editor.createShape({ type: 'geo', id: start, x: 30, y: 50, props: { w: 40, h: 60, dash: 'solid' } })
+    if (type === 'geo') editor.createShape({
+        type, id: end, x: 180, y: 80, props: { w: 70, h: 45, color: 'blue', dash: 'solid' },
+    })
+    else {
+        const points = Object.fromEntries(getIndices(1).map((index, i) =>
+            [index, { id: index, index, x: 0, y: i * 45 }]))
+        editor.createShape({ type, id: end, x: 180, y: 80, props: { points, color: 'blue', dash: 'solid' } })
+    }
+    editor.groupShapes([start, end], { groupId: outer })
+    editor.rotateShapesBy([outer], -0.61)
+    const saved = await save()
+    const fresh = await page(saved)
+    await fresh.save()
+    expect(fresh.writes).toEqual([])
+    const group = fresh.editor.getShape(outer)!
+    fresh.editor.markHistoryStoppingPoint()
+    fresh.editor.updateShape({ id: outer, type: 'group', x: group.x + 42.75, y: group.y + 18.125 })
+    const moved = await fresh.save()
+    fresh.editor.undo()
+    const restored = await fresh.save()
+    const record = (view: View) => view.overlay.shapes.find(s => s.shapeId === end)!
+    const ink = (view: View) => {
+        const ref = record(view).rendered[0]!.items[0]!
+        const refs = new RefResolver(view.doc)
+        return [...view.doc.tree().walk()].flatMap(([id, item]) =>
+            item.kind === 'line' && itemRefKey(refs.toRef(id)!) === itemRefKey(ref) ? item.points : [])
+    }
+    // 45 editor units / (144 / 226) times four gives exactly 282.5.
+    const speeds = type === 'geo' ? [0, 439, 283, 439, 283] : [0, 283]
+    expect(ink(saved).map(p => p.speed)).toEqual(speeds)
+    expect(ink(moved).map(p => p.speed)).toEqual(speeds)
+    expect(ink(restored)).toEqual(ink(saved))
+    expect(record(restored).rendered[0]!.contentHash).toBe(record(saved).rendered[0]!.contentHash)
+
+    // Ungrouping at the same pose must restore ordinary headless ownership.
+    fresh.editor.ungroupShapes([outer])
+    const loose = await fresh.save()
+    const { shapeId, x, y, rotation, props, renderRevision, rendered } = record(loose)
+    const project = createHeadlessProjector(() => { throw Error('Unexpected font request') })
+    const headless = project({ id: shapeId, x, y, rotation, props: props as object, type })
+    expect(renderRevision).toBe(headless.renderRevision)
+    expect(rendered[0]!.contentHash).toBe(hashStrokes(headless.parts[0]!.strokes))
+    expect(ink(loose).map(p => p.speed)).toEqual(headless.parts[0]!.strokes[0]!.points.map(p => p.speed))
 })

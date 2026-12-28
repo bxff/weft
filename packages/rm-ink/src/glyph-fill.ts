@@ -197,7 +197,7 @@ function safeJoin(a: Xy, b: Xy, edges: Edge[], r: number): boolean {
 type Row = { y: number; spans: Interval[] }
 
 function fill(edges: Edge[], lo: number, hi: number, r: number,
-    shape?: { rule: FillRule; limits: Edge[]; record?: Row[]; exclude?: (y: number) => Interval[] }): Xy[][] {
+    shape?: { rule: FillRule; limits: Edge[]; record?: Row[]; exclude?: (y: number) => Interval[]; refinement?: boolean }): Xy[][] {
     const coverEdges = !!shape
     const limits = shape?.limits ?? edges
     const height = hi - lo - 2 * r
@@ -207,6 +207,9 @@ function fill(edges: Edge[], lo: number, hi: number, r: number,
     const steps = Math.max(1, Math.ceil(height / (r * (coverEdges ? 1.2 : 1.55))))
     const count = coverEdges ? steps + 1 : Math.min(256, steps)
     if (coverEdges && (count > (shape.exclude ? 65536 : 8192) || count * Math.max(edges.length, limits.length) > (shape.exclude ? 128_000_000 : 16_000_000))) {
+        // Keep previously exportable shapes when the additional tip sweep
+        // alone would exceed the scan budget. Required passes still fail.
+        if (shape.refinement) return []
         throw complexFill()
     }
     // A filled shape must reach a horizontal edge even with no outline.
@@ -255,9 +258,24 @@ function fill(edges: Edge[], lo: number, hi: number, r: number,
     return out
 }
 
+// Keep each pass outside the footprint of earlier rows. Call in increasing y.
+function rowMasks(rows: Row[], reach: number) {
+    let start = 0
+    return (y: number) => {
+        while (start < rows.length && rows[start]!.y < y - reach) start++
+        const masks: Interval[] = []
+        for (let i = start; i < rows.length && rows[i]!.y <= y + reach; i++) {
+            const row = rows[i]!
+            const dx = Math.sqrt(Math.max(0, reach ** 2 - (y - row.y) ** 2))
+            for (const [a, b] of row.spans) masks.push([a - dx, b + dx])
+        }
+        return masks
+    }
+}
+
 /** Scan-convert a shape in its own axes. Spans and turns are inset by
  * the actual encoded nib radius. This also protects holes in the path. */
-export function insetContourFill(contours: Xy[][], radius: number, fine: number, rule: FillRule) {
+export function insetContourFill(contours: Xy[][], radius: number, fine: number, rule: FillRule, minimum?: number) {
     const edges = edgesOf(contours)
     let lo = Infinity, hi = -Infinity
     for (const [p] of edges) {
@@ -270,24 +288,20 @@ export function insetContourFill(contours: Xy[][], radius: number, fine: number,
     // A rectangle already has one continuous pass to each edge. A finer
     // scan here would add four isolated subpixel dots at its corners.
     const rectangle = edges.length === 4 && edges.every(([a, b]) => a.x === b.x || a.y === b.y)
-    if (!paths.length || rectangle || !(fine < radius)) return { paths, details: [] }
+    if (!paths.length || rectangle) return { paths, details: [], tips: [] }
 
-    // A narrow arm can be smaller than the broad nib or land entirely
-    // between two rows. Scan it with a fine nib, subtracting the footprint
-    // of nearby broad passes to avoid repainting the complete shape.
-    let start = 0
-    const reach = radius + fine
-    const exclude = (y: number) => {
-        while (start < rows.length && rows[start]!.y < y - reach) start++
-        const masks: Interval[] = []
-        for (let i = start; i < rows.length && rows[i]!.y <= y + reach; i++) {
-            const row = rows[i]!
-            const dx = Math.sqrt(Math.max(0, reach ** 2 - (y - row.y) ** 2))
-            for (const [a, b] of row.spans) masks.push([a - dx, b + dx])
-        }
-        return masks
-    }
-    return { paths, details: fill(edges, lo, hi, fine, { rule, limits, exclude }) }
+    // An acute arm can still lose a long stretch to the two-unit detail
+    // nib. Keep both original sweeps and fill only the remaining slivers.
+    const finer = minimum !== undefined && minimum < fine
+    const detailRows: Row[] = []
+    const details = fine < radius ? fill(edges, lo, hi, fine, {
+        rule, limits, exclude: rowMasks(rows, radius + fine), ...(finer ? { record: detailRows } : {}),
+    }) : []
+    if (!finer) return { paths, details, tips: [] }
+    const broad = rowMasks(rows, radius + minimum)
+    const narrow = rowMasks(detailRows, fine + minimum)
+    const tips = fill(edges, lo, hi, minimum, { rule, limits, refinement: true, exclude: y => broad(y).concat(narrow(y)) })
+    return { paths, details, tips }
 }
 
 /** Horizontal segments that can accommodate a round nib at a given y.

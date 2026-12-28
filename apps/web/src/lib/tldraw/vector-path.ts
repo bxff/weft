@@ -3,18 +3,31 @@ import {
     PathBuilder, Vec, clamp, getArrowInfo, intersectCircleCircle,
     type Editor, type Geometry2d, type TLArrowInfo, type TLArrowShape, type TLDefaultDashStyle,
 } from 'tldraw'
-import { flattenSvgD, type Xy } from '@weft/rm-ink'
+import { flattenSvgD, RM_SCALE, type Xy } from '@weft/rm-ink'
 
 export type PathRun = { points: Xy[]; width: number }
+
+function ring(center: Xy, radius: number, width: number, sides: number): PathRun {
+    const points = Array.from({ length: sides + 1 }, (_, i) => ({
+        x: center.x + Math.cos(i * Math.PI / (sides / 2)) * radius,
+        y: center.y + Math.sin(i * Math.PI / (sides / 2)) * radius,
+    }))
+    return { points, width }
+}
 
 // Short segments do not reliably stamp a dot with every native brush.
 // The outer diameter of this ring is one stroke width.
 function dot(center: Xy, width: number): PathRun {
-    const points = Array.from({ length: 13 }, (_, i) => ({
-        x: center.x + Math.cos(i * Math.PI / 6) * width / 4,
-        y: center.y + Math.sin(i * Math.PI / 6) * width / 4,
-    }))
-    return { points, width: width / 2 }
+    return ring(center, width / 4, width / 2, 12)
+}
+
+function headCap(center: Xy, width: number): PathRun {
+    // Choose a whole Fineliner width that covers the center, then
+    // compensate the ring radius to keep the requested outer diameter.
+    const unit = RM_SCALE / 4
+    const nib = Math.ceil(width / 2 / unit) * unit
+    if (width - nib < 0.02) return dot(center, width)
+    return ring(center, (width - nib) / 2, nib, 24)
 }
 
 // A round-capped SVG subpath can still paint when even its endpoints
@@ -159,7 +172,9 @@ function headBase(info: Route, side: 'start' | 'end', width: number): Xy | undef
     }
     const other = info.type === 'elbow' ? info.route.points.at(side === 'end' ? -2 : 1)
         : info[side === 'end' ? 'start' : 'end'].point
-    if (!other || Vec.Equals(tip, other)) return
+    // A valid elbow can have a final leg shorter than Vec.Equals'
+    // tolerance. The SDK still extends that direction to a full-size head.
+    if (!other) return
     return Vec.Nudge(tip, other, reach(info.type === 'elbow' ? Vec.ManhattanDist(tip, other) / 2 : Vec.Dist(tip, other) / 5))
 }
 
@@ -207,14 +222,23 @@ export function arrowRuns(shape: TLArrowShape, width: number, geometry: Geometry
         info = { type: 'straight', start: { point: start }, end: { point: end } }
     }
     const body = outline(shaftPath(info), dash ?? 'solid', width, shape.id)
-    const heads: PathRun[] = []
+    const heads: (PathRun & { closed: boolean })[] = []
     for (const side of ['start', 'end'] as const) {
         const type = side === 'start' ? shape.props.arrowheadStart ?? 'none' : shape.props.arrowheadEnd ?? 'arrow'
         if (type === 'none' || type === 'pipe') continue
+        const tip = info[side].point
         const base = headBase(info, side, width)
-        if (!base || !Number.isFinite(base.x) || !Number.isFinite(base.y)) continue
-        const points = headPath(info[side].point, base, type)
-        if (points.length) heads.push({ points, width })
+        if (!base || !Vec.IsFinite(tip)) continue
+        // The SDK falls back to the tip for an impossible arc chord.
+        // A coincident elbow leg gives the same zero-length, round-capped
+        // path. Its cap has no interior to fill or cut out of the shaft.
+        if (info.type !== 'straight' && (Vec.IsNaN(base) || (tip.x === base.x && tip.y === base.y))) {
+            heads.push({ ...headCap(tip, width), closed: false })
+            continue
+        }
+        if (!Vec.IsFinite(base)) continue
+        const points = headPath(tip, base, type)
+        if (points.length) heads.push({ points, width, closed: points.length >= 4 })
     }
     return { body, heads }
 }

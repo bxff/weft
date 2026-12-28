@@ -136,16 +136,20 @@ export function createHeadlessProjector(readFont: (family: ProjectionFamily) => 
             index: ZERO_INDEX_KEY, isLocked: false, opacity: 1, meta: {},
         } as TLShape
         const transform = Mat.Translate(shape.x, shape.y).rotate(shape.rotation)
-        // During read-only ownership checks reproduce the accepted fill,
-        // including pre-grid pages. Edits always project with current ink.
+        // Verify accepted pages with the original fill passes and label cuts.
+        // Edits always project with current ink.
         let renderRevision = projectionRevision(shape.type, transform, shape.props)
-        const legacyFill = verifyRevision !== undefined && verifyRevision !== renderRevision &&
-            verifyRevision === projectionRevision(shape.type, transform, shape.props, undefined, true)
-        if (legacyFill) renderRevision = verifyRevision
+        let legacyProjection: true | 'v10' | 'v11' | 'v12' | undefined
+        if (verifyRevision !== undefined && verifyRevision !== renderRevision) {
+            legacyProjection = ([true, 'v10', 'v11', 'v12'] as const).find(mode =>
+                verifyRevision === projectionRevision(shape.type, transform, shape.props, undefined, mode))
+            if (legacyProjection) renderRevision = verifyRevision
+        }
         let geometry: Geometry2d | undefined
         let label: ReturnType<typeof plainLabel> | undefined
         const projector = new ShapeInkProjector(transform, () => geometry ??= bodyGeometry(shape), {
-            legacyFill, label: (s, text) => label ??= plainLabel(s, text, fonts.get(projectionFamily(s)), transform),
+            legacyProjection: legacyProjection ?? false,
+            label: (s, text) => label ??= plainLabel(s, text, fonts.get(projectionFamily(s)), transform),
         })
         const parts = projector.project(shape)
         if (!Array.isArray(parts)) throw Error('Cannot project this shape as native ink')

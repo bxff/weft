@@ -1046,9 +1046,17 @@ export class StudioController {
         if (other.length) this.editor.updateShapes(other as never[])
         const accepted: TLShape[] = []
         for (const d of [...toCreate, ...toUpdate]) {
-            if (!label(d.type)) continue
+            if (!label(d.type) && d.type !== 'line') continue
             const live = this.editor.getShape(d.id)
             if (!live || live.type !== d.type) continue
+            if (live.type === 'line') {
+                // LineShapeUtil nudges coincident handles during local creation.
+                // Restore the author's points, retaining SDK defaults and index.
+                const { points } = d.props as typeof live.props
+                if (points && !isEqual(live.props.points, points))
+                    accepted.push({ ...live, props: { ...live.props, points } })
+                continue
+            }
             const restored = {
                 ...live, ...d, index: live.index, meta: { ...live.meta, ...d.meta },
             } as TLShape
@@ -3441,5 +3449,9 @@ function hashOf(shape: TLShape, editor: Editor): string {
     // following on the tablet)
     const t = editor.getShapePageTransform(shape)
     const saved = shape.type === 'arrow' ? arrowRecordProps(editor, shape) : shape.props
-    return projectionRevision(shape.type, t, saved, shape.type === 'arrow' ? arrowRevision(editor, shape) : undefined)
+    // Crossing a group boundary can change encoded speeds at an unchanged
+    // page pose. An ungrouped shape must match its headless projection again.
+    const geometryKey = shape.type === 'arrow' ? arrowRevision(editor, shape) :
+        ShapeInkProjector.usesLocalSpeed(shape, editor) ? 'group' : undefined
+    return projectionRevision(shape.type, t, saved, geometryKey)
 }

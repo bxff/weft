@@ -1,8 +1,10 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { DEFAULT_THEME, DefaultColorStyle, GeoShapeUtil, getColorValue, NoteShapeUtil, toRichText } from 'tldraw'
+import { ArrowShapeUtil, Mat, DEFAULT_THEME, DefaultColorStyle, GeoShapeUtil, getColorValue, NoteShapeUtil, toRichText } from 'tldraw'
 import { RM_SCALE } from '@weft/rm-ink'
+import { hashStrokes } from '../../../../../packages/sync-engine/src/apply-ops'
 import { createHeadlessProjector } from './headless-projection'
+import { projectionRevision } from './shape-projection'
 
 const origin = { id: 'shape:example', x: 15, y: -6, rotation: Math.PI / 2 }
 
@@ -79,5 +81,66 @@ test('note, outline and label paint keep the SDK colors even where the old pen p
     ] as const) {
         const [background, , glyph] = pens(type, color, label)
         expect(background).not.toBe(glyph)
+    }
+})
+
+test('labeled arrows verify the old shaft, while edits change only its cut ends', () => {
+    const project = createHeadlessProjector(() =>
+        Uint8Array.from(readFileSync(new URL('../../../static/fonts/ShantellSans.ttf', import.meta.url))).buffer)
+    const input = { id: 'shape:cap', type: 'arrow' as const, x: -42, y: 16, rotation: 0.31, props: {
+        ...ArrowShapeUtil.prototype.getDefaultProps(), start: { x: 0, y: 0 }, end: { x: 280, y: 0 },
+        color: 'blue', labelColor: 'red', dash: 'solid', size: 'l', font: 'draw', richText: toRichText('Hello'),
+    } }
+    // Keys and centerline endpoints measured on b8146c2f before cap compensation.
+    const previous = project(input, 'b07d0ef9')
+    expect(previous.renderRevision).toBe('b07d0ef9')
+    expect(previous.parts[0]!.strokes[0]!.points.at(-1)!.x).toBeCloseTo(88.404358934, 7)
+    const revised = project(input)
+    expect(revised.renderRevision).not.toBe(previous.renderRevision)
+    expect(project(input, 'unrelated')).toEqual(revised)
+    expect(project(input, revised.renderRevision)).toEqual(revised)
+    expect(revised.parts.slice(2)).toEqual(previous.parts.slice(2))
+    expect(revised.parts[2]!.strokes[0]!.argb).toBe(0xff4465e9)
+    expect(revised.parts[3]!.strokes[0]!.argb).toBe(0xffe03131)
+    for (let i = 0; i < 2; i++) {
+        const a = previous.parts[i]!.strokes[0]!.points[1 - i]!, b = revised.parts[i]!.strokes[0]!.points[1 - i]!
+        expect(Math.hypot(b.x - a.x, b.y - a.y)).toBeCloseTo(a.width / 8, 7)
+    }
+    const cleared = { ...input, props: { ...input.props, richText: toRichText('') } }
+    expect(project(cleared).renderRevision).toBe('21aea665')
+    const blank = { ...input, props: { ...input.props, richText: toRichText('    ') } }
+    expect(project(blank, 'ec06c379').renderRevision).toBe('ec06c379')
+    expect(project(blank).renderRevision).not.toBe('ec06c379')
+    const transform = Mat.Translate(input.x, input.y).rotate(input.rotation)
+    const filled = { ...input, props: { ...input.props, arrowheadStart: 'triangle', arrowheadEnd: 'diamond', fill: 'pattern' } }
+    const oldKey = projectionRevision('arrow', transform, filled.props, undefined, true)
+    const unmasked = (ink: ReturnType<typeof project>) => ink.parts.filter(p => !['contour:0', 'contour:1'].includes(p.partKey))
+    expect(unmasked(project(filled))).toEqual(unmasked(project(filled, oldKey)))
+    const noShaft = { ...filled, props: { ...filled.props, dash: 'none' } }
+    // The shaftless version stays on its filtered-fill revision. Pages
+    // created before the detail filter still verify with the earlier key.
+    expect(project(noShaft).renderRevision).toBe('d8cfc9ac')
+    expect(project(noShaft, 'd726728d').renderRevision).toBe('d726728d')
+})
+
+test('old head details and label cuts are independently reproducible when both apply', () => {
+    const project = createHeadlessProjector(() =>
+        Uint8Array.from(readFileSync(new URL('../../../static/fonts/ShantellSans.ttf', import.meta.url))).buffer)
+    const input = { id: 'shape:cap', type: 'arrow' as const, x: 0, y: 0, rotation: 0, props: {
+        ...ArrowShapeUtil.prototype.getDefaultProps(), start: { x: 0, y: 0 }, end: { x: 80, y: 24 },
+        arrowheadEnd: 'triangle', dash: 'solid', fill: 'fill', richText: toRichText('Hi'),
+    } }
+    // Independent outputs from the original, cap-only and detail-only projectors.
+    for (const [key, detail, shaft] of [
+        ['54668937', '2:f5f7ab34', '2:b17c7fea'],
+        ['3baf2b95', '2:f5f7ab34', '2:15cb2749'],
+        ['aa94d53c', '2:10310e14', '2:b17c7fea'],
+        [undefined, '2:10310e14', '2:15cb2749'],
+    ] as const) {
+        const verified = project(input, key)
+        expect(verified.renderRevision).toBe(key ?? '9156e4de')
+        const hash = (part: string) => hashStrokes(verified.parts.find(p => p.partKey === part)!.strokes)
+        expect(hash('fill:1')).toBe(detail)
+        expect(hash('contour:0')).toBe(shaft)
     }
 })

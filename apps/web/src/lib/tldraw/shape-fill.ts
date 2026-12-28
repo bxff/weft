@@ -11,7 +11,8 @@ const tooLarge = () => RangeError('This fill needs too many native strokes. Redu
  * capsules, cut out of paper to reveal the pattern color. In axes rotated
  * 45 degrees this is a staggered grid. Clip each dash before transforming
  * back so flipping, translating or rotating never slides the pattern. */
-function* pattern(contours: Xy[][], scale: number, radius: number, rule: 'nonzero' | 'evenodd'): Generator<Xy[]> {
+function* pattern(contours: Xy[][], scale: number, radius: number, rule: 'nonzero' | 'evenodd',
+    reach = 0): Generator<Xy[]> {
     let top = Infinity, bottom = -Infinity, points = 0
     const rotated = contours.map(line => line.map(p => {
         const x = (p.x - p.y) * Math.SQRT1_2, y = (p.x + p.y) * Math.SQRT1_2
@@ -21,14 +22,21 @@ function* pattern(contours: Xy[][], scale: number, radius: number, rule: 'nonzer
         return { x, y }
     }))
     const pitch = 8 * scale * Math.SQRT1_2
-    const half = pitch / 6
-    const first = Math.ceil(top * 3 / pitch), last = Math.floor(bottom * 3 / pitch)
+    const first = Math.ceil((top - reach) * 3 / pitch), last = Math.floor((bottom + reach) * 3 / pitch)
     if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || (last - first + 1) * points > 16_000_000) {
         throw tooLarge()
     }
+    // Where a full-width dash cannot fit anywhere, sweep a finer nib
+    // across its capsule. Each center must clear both the shape boundary
+    // and the rounded ends of the original dash. Bound the extra scans.
+    const steps = Math.min(6, Math.ceil(reach / (2 * radius)))
+    const scans = (last - first + 1) * (2 * steps + 1)
+    if (steps && (scans > budget || scans * points > 16_000_000)) return
     const spans = insetScanlines(rotated, radius, rule)
-    for (let i = first; i <= last; i++) {
-        const y = pitch * i / 3
+    for (let i = first; i <= last; i++) for (let k = -steps; k <= steps; k++) {
+        const offset = steps ? k * reach / steps : 0
+        const half = pitch / 6 + Math.sqrt(Math.max(0, reach * reach - offset * offset))
+        const y = pitch * i / 3 + offset
         const phase = i % 2 ? 0 : pitch
         const at = (x: number) => ({ x: (x + y) * Math.SQRT1_2, y: (y - x) * Math.SQRT1_2 })
         for (const [lo, hi] of spans(y)) {
@@ -78,9 +86,10 @@ export function fillWidth(extent: number) {
 
 export function shapeFill(
     contours: Xy[][], fill: string, color: string, scale: number, toRm: (p: Xy) => Xy,
-    rule: 'nonzero' | 'evenodd' = 'evenodd', gridAxis?: 'x' | 'y',
+    rule: 'nonzero' | 'evenodd' = 'evenodd', layout?: 'x' | 'y' | 'legacy' | 'narrow', finePattern = false,
 ): GlyphPart[] {
     if (fill === 'none' || !contours.length) return []
+    const gridAxis = layout === 'x' || layout === 'y' ? layout : undefined
     let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity
     for (const line of contours) for (const p of line) {
         left = Math.min(left, p.x)
@@ -94,42 +103,61 @@ export function shapeFill(
     const patterned = fill === 'pattern'
     const argb = fillColor(color, fill)
     const parts: GlyphPart[] = []
-    const add = (paths: Iterable<Xy[]>, width: number, paint: number, align?: 'x' | 'y') => {
+    const wire = (n: number) => Math.fround(Math.round(n * 100) / 100)
+    const add = (paths: Iterable<Xy[]>, width: number, paint: number, pass?: 'x' | 'y' | 'detail') => {
         const ink = flatInk(color, paint)
         // A separate native stroke for every separated dash. Share provenance
         // within a small batch so a large patterned shape stays manageable.
         let strokes: InkStroke[] = []
         for (const path of paths) {
+            const points = path.map(toRm)
+            // An isolated fine pass has no native area if both ends encode
+            // to one point. Keep primary passes and legacy ownership intact.
+            if (pass === 'detail' && points.length === 2 &&
+                wire(points[0]!.x) === wire(points[1]!.x) &&
+                wire(points[0]!.y) === wire(points[1]!.y)) continue
             if (!strokes.length || strokes.length === 128) {
                 if (parts.length >= budget / 128) throw tooLarge()
                 strokes = []
                 parts.push({ partKey: 'fill:' + parts.length, strokes })
             }
-            const points = path.map(toRm)
-            strokes.push({ ...ink, points: polylineToPoints(align ? rectangularPasses(points, align) : points, { width }) })
+            const line = pass && pass !== 'detail' ? rectangularPasses(points, pass) : points
+            strokes.push({ ...ink, points: polylineToPoints(line, { width }) })
         }
     }
     // Use a narrow pen along the contour even on a borderless shape.
     // Small arrowheads and narrow shapes may need a smaller second try.
     // Keep solid areas opaque when the SDK's style scale is very small.
     // Scale the tile separately. The native pen feather is screen-relative.
+    // Allow one native hundredth for rounding a projected cap in both
+    // axes. Keep the encoded nib at one wire unit.
+    const tipRadius = layout === 'narrow' ? (1 / 8 + 0.01) * RM_SCALE : undefined
     let width = fillWidth(extent)
     while (true) {
         const fine = Math.min(width, 2)
-        const { paths, details } = insetContourFill(contours, width * RM_SCALE / 8, fine * RM_SCALE / 8, rule)
+        const { paths, details, tips } = insetContourFill(contours, width * RM_SCALE / 8, fine * RM_SCALE / 8,
+            rule, tipRadius)
         if (paths.length || width === 1) {
             const rectangle = width === 16 && gridAxis && contours.length === 1 && paths.length === 1 &&
                 contours[0]!.length === 5 && contours[0]!.every(p =>
                     (p.x === left || p.x === right) && (p.y === top || p.y === bottom))
             add(paths, width, patterned ? paperColor : argb, rectangle ? gridAxis : undefined)
-            add(details, fine, patterned ? paperColor : argb)
+            add(details, fine, patterned ? paperColor : argb, layout === 'legacy' ? undefined : 'detail')
+            if (tips.length) add(tips, 1, patterned ? paperColor : argb, 'detail')
             break
         }
         width = Math.floor(width / 2)
     }
     if (patterned) {
         const dash = tldrawWidthToRmWidth(1.25 * scale)
-        add(pattern(contours, scale, dash * RM_SCALE / 8, rule), dash, argb)
+        // Some curved paths extend beyond the stored box. Preserve their
+        // ordinary dashes whenever a full-width nib may already fit.
+        const unit = RM_SCALE / 4
+        if (finePattern && parts.length && dash > 1 && extent < dash * unit) {
+            const fine = Math.max(1, Math.floor(extent / (3 * unit)))
+            const radius = fine * unit / 2 + 0.01 * RM_SCALE
+            add(pattern(contours, scale, radius, rule, 1.25 * scale / 2 - radius), fine, argb)
+        } else add(pattern(contours, scale, dash * RM_SCALE / 8, rule), dash, argb)
     }
     return parts
 }

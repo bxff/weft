@@ -1,11 +1,11 @@
 import {
-    toRichText, getDisplayValues, Mat, type Editor, type Geometry2d,
+    toRichText, getDisplayValues, isShapeId, Mat, type Editor, type Geometry2d,
     type TLRichText, type TLShape,
 } from 'tldraw'
 import { Pen } from '@weft/rm-format'
 import {
     mapToRmSpace, projectFreehand,
-    polylineToPoints, RM_SCALE, textToGlyphParts, tldrawWidthToRmWidth,
+    polylineToPoints, RM_SCALE, speedU16, textToGlyphParts, tldrawWidthToRmWidth,
     type GlyphPart, type InkStroke, type ShapeTransform,
 } from '@weft/rm-ink'
 import type { ProjectionFontLoader, ProjectionFamily, ProjectionFontKey } from './projection-fonts'
@@ -22,27 +22,44 @@ export const RETRY_TEXT_PROJECTION = Symbol('retry-text-projection')
 /** Both web edits and headless writes use the same native strokes, part
  * keys and revision. Only browser measurements require a mounted Editor. */
 export class ShapeInkProjector {
+    // Group transforms contain only rotation and translation. Reconstructing
+    // them after reload can perturb a half-step speed. Measure the original
+    // segments before composing the page pose, while retaining page directions.
+    static usesLocalSpeed(shape: TLShape, editor?: Editor) {
+        return (shape.type === 'geo' || shape.type === 'line') && isShapeId(shape.parentId) &&
+            editor?.getShape(shape.parentId)?.type === 'group'
+    }
+
     constructor(
         private readonly transform: Mat,
         private readonly geometry: () => Geometry2d,
         private readonly source: { editor: Editor; fonts: ProjectionFontLoader }
-            | { editor?: undefined; legacyFill?: boolean; label: (shape: TLShape, text: string) => { parts: GlyphPart[]; box?: { x: number; y: number; w: number; h: number } } },
+            | { editor?: undefined; legacyProjection?: boolean | 'v10' | 'v11' | 'v12'; label: (shape: TLShape, text: string) => { parts: GlyphPart[]; box?: { x: number; y: number; w: number; h: number } } },
     ) {}
 
     project(shape: TLShape): GlyphPart[] | null | typeof RETRY_TEXT_PROJECTION {
+        const previous = !this.source.editor && this.source.legacyProjection
+        const legacy = previous === true || previous === 'v10' ? 'legacy' : undefined
         switch (shape.type) {
             case 'draw':
             case 'highlight': {
                 const toRm = this.pageMapper()
                 const projected = projectFreehand(shape, toRm)
-                if (!projected) return null
+                if (!projected) {
+                    if (!shape.props.isComplete) return null
+                    // A blank pressure path has no visible contour. Retire
+                    // its previous strokes while preserving the SDK record.
+                    if (shape.type === 'draw' && shape.props.segments.every(s => s.path === '') &&
+                        (shape.props.dash === 'draw' || shape.props.dash === 'none')) return []
+                    throw RangeError('This stroke has unreadable points. Undo or remove it before saving.')
+                }
                 const { ink, width, tap, contour } = projected
                 if (shape.type === 'highlight') {
                     ink.argb = highlightColor(ink.color)
                     return [{ partKey: 'whole', strokes: [ink] }]
                 }
                 const { fill, dash, scale = 1 } = shape.props
-                const parts = contour.length ? shapeFill([contour], fill, ink.color, scale, toRm, 'nonzero') : []
+                const parts = contour.length ? shapeFill([contour], fill, ink.color, scale, toRm, 'nonzero', legacy) : []
                 if (dash === 'none') return parts
                 ink.argb = strokeColor(ink.color)
                 if (!tap && (dash === 'dashed' || dash === 'dotted')) {
@@ -72,9 +89,15 @@ export class ShapeInkProjector {
                 const scale = shape.props.scale ?? 1
                 const toRm = this.pageMapper()
                 const paint = flatInk(color)
-                const toInk = (run: PathRun): InkStroke => ({
-                    points: polylineToPoints(run.points.map(toRm), { width: tldrawWidthToRmWidth(run.width) }), ...paint,
-                })
+                const localLength = ShapeInkProjector.usesLocalSpeed(shape, this.source.editor)
+                const toInk = (run: PathRun): InkStroke => {
+                    const points = polylineToPoints(run.points.map(toRm), { width: tldrawWidthToRmWidth(run.width) })
+                    if (localLength) for (let i = 1; i < points.length; i++) {
+                        const a = run.points[i - 1]!, b = run.points[i]!
+                        points[i]!.speed = speedU16(Math.hypot(b.x - a.x, b.y - a.y) / RM_SCALE)
+                    }
+                    return { points, ...paint }
+                }
                 const dash = 'dash' in shape.props ? shape.props.dash : 'solid'
                 const fill = 'fill' in shape.props ? shape.props.fill : 'none'
                 const arrow = shape.type === 'arrow' ? arrowRuns(shape, width, geometry, this.source.editor) : undefined
@@ -83,14 +106,16 @@ export class ShapeInkProjector {
                 if (shape.type === 'arrow' && !arrow) return []
                 const body = shape.type === 'note' ? [] : arrow?.body ?? geometryRuns(geometry, dash, width, shape.id, false)
                 const heads = arrow?.heads.map(toInk) ?? []
-                const closed = arrow?.heads.filter(head => head.points.length >= 4) ?? []
+                const closed = arrow?.heads.filter(head => head.closed) ?? []
                 let rendered = body.map(toInk)
                 for (const head of closed) rendered = maskConvex(rendered, head.points.map(toRm))
                 const parts = shape.type === 'note' || (shape.type === 'geo' && fill !== 'none')
                     ? shapeFill(geometryRuns(geometry, dash, width, shape.id, true).map(run => run.points),
                         shape.type === 'note' ? 'note' : fill, color, scale, toRm, 'evenodd',
-                        !this.source.editor && this.source.legacyFill ? undefined : fillGridAxis(shape.type, this.transform, shape.props))
-                    : closed.flatMap(head => shapeFill([head.points], fill, color, scale, toRm))
+                        (!previous || previous === 'v12') && narrowFill(shape.type, shape.props) ? 'narrow' :
+                            legacy ?? fillGridAxis(shape.type, this.transform, shape.props),
+                        !previous && narrowPattern(shape.type, shape.props))
+                    : closed.flatMap(head => shapeFill([head.points], fill, color, scale, toRm, 'evenodd', legacy))
                         .map((part, i) => ({ ...part, partKey: 'fill:' + i }))
                 const label = extractPlainText(shape.props as { richText?: unknown; text?: string })
                 const showLabel = needsLabel(shape, label)
@@ -98,7 +123,8 @@ export class ShapeInkProjector {
                     const box = !this.source.editor ? this.source.label(shape, label).box : 'children' in geometry
                         ? (geometry.children as { isLabel: boolean; bounds: typeof geometry.bounds }[]).find(c => c.isLabel)?.bounds
                         : undefined
-                    if (box) rendered = maskLabel(rendered, this.transform, box, 3.5 * shape.props.scale)
+                    if (box) rendered = maskLabel(rendered, this.transform, box, 3.5 * shape.props.scale,
+                        previous === true || previous === 'v11')
                 }
                 rendered.push(...heads)
                 rendered.forEach((stroke, i) => parts.push({ partKey: `contour:${i}`, strokes: [stroke] }))
@@ -305,17 +331,61 @@ function fillGridAxis(type: TLShape['type'], t: Mat, props: object) {
     if (Math.abs(t.a) < 1e-12 && Math.abs(t.d) < 1e-12) return 'x'
 }
 
-export function projectionRevision(type: TLShape['type'], t: Mat, saved: object, route?: unknown, legacyFill = false): string {
+// A fine secondary pass can occur only on nonrectangular contours.
+// Version these separately so headless ownership checks can still
+// reproduce the exact strokes of accepted pages, including invisible ones.
+function mayHaveDetails(type: TLShape['type'], props: object) {
+    if (!('fill' in props) || props.fill === 'none') return false
+    if (type === 'draw') return 'isClosed' in props && props.isClosed
+    if (type === 'arrow') return true
+    if (type !== 'geo') return false
+    const { geo, dash } = props as TLShape<'geo'>['props']
+    return dash === 'draw' || (geo !== 'rectangle' && geo !== 'check-box' && geo !== 'x-box')
+}
+
+// At full fill width, retain the established contour and detail passes.
+// Narrow nonrectangular shapes can still have room for a one-unit nib.
+function narrowFill(type: TLShape['type'], props: object) {
+    if (type !== 'geo' || !mayHaveDetails(type, props)) return false
+    const { w, h, growY } = props as TLShape<'geo'>['props']
+    return fillWidth(Math.min(w, h + growY)) < 16
+}
+
+function narrowPattern(type: TLShape['type'], props: object) {
+    if (type !== 'geo') return false
+    const { fill, w, h, growY, scale } = props as TLShape<'geo'>['props']
+    return fill === 'pattern' && Math.min(w, h + growY) < tldrawWidthToRmWidth(1.25 * scale) * RM_SCALE / 4
+}
+
+export function projectionRevision(type: TLShape['type'], t: Mat, saved: object, route?: unknown,
+    legacyProjection: boolean | 'v10' | 'v11' | 'v12' = false): string {
     // Ignore equivalent TipTap default attrs so hydration does not reproject glyphs.
     const props = saved as { richText?: unknown }
     const p =
         props && props.richText !== undefined
             ? { ...props, richText: canonicalRichText(props.richText) }
             : saved
+    const labeled = hasLabelContent(props.richText)
+    const masked = type === 'arrow' && labeled && (!('dash' in saved) || saved.dash !== 'none')
+    const details = mayHaveDetails(type, saved)
+    // v10 can have adjusted label cuts with the old details. v11 has
+    // filtered details and the original cuts. Preserve both on verification.
+    const version = () => {
+        // Elbow and bent routes can gain a terminal cap. The CLI accepts
+        // only unbound straight arrows, which retain their existing keys.
+        if (!legacyProjection && type === 'arrow' &&
+            (('kind' in saved && saved.kind === 'elbow') || ('bend' in saved && saved.bend))) return 14
+        if (!legacyProjection && narrowPattern(type, saved)) return 15
+        if ((!legacyProjection || legacyProjection === 'v12') && narrowFill(type, saved)) return 12
+        if (!legacyProjection && masked && details) return 13
+        if (legacyProjection !== true && fillGridAxis(type, t, saved)) return 10
+        if ((!legacyProjection || legacyProjection === 'v10') && masked) return 10
+        if ((!legacyProjection || legacyProjection === 'v11') && details) return 11
+        if ((type === 'geo' || type === 'note' || type === 'arrow') && !labeled) return 8
+        return PROJECTION_VERSION[type] ?? 1
+    }
     const json = JSON.stringify({
-        // Keep previous revision keys for unaffected fills and labels.
-        v: !legacyFill && fillGridAxis(type, t, saved) ? 10 : (type === 'geo' || type === 'note' || type === 'arrow') &&
-            !hasLabelContent(props.richText) ? 8 : PROJECTION_VERSION[type] ?? 1,
+        v: version(),
         p, route,
         // Position rounds on the native grid, after transforming each
         // point. A small edit can cross that grid at any subpixel offset.

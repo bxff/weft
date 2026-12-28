@@ -259,14 +259,18 @@ function roundHighlighter(points: DensePoint[], radius: number): DensePoint[] {
 /** Project the SDK's completed drawing, keeping its fill contour separate.
  * A pressure stroke has open round ends even if the area it encloses is filled. */
 export function projectFreehand(shape: TLDrawShape | TLHighlightShape, toRm: (p: Xy) => Xy) {
-    const raw = rawInput(shape)
-    if (!raw) return
     const { size, isPen, segments, isComplete, scale = 1, color = 'black' } = shape.props
+    // The SDK draws the origin dot for an empty completed highlighter
+    // or non-pressure line. Keep the accepted shape's segment list intact.
+    const originDot = isComplete && segments.every(s => s.path === '') && (shape.type === 'highlight' ||
+        (shape.props.dash !== 'draw' && shape.props.dash !== 'none'))
+    const raw = originDot ? [{ x: 0, y: 0, z: 0.5 }] : rawInput(shape)
+    if (!raw) return
     const last = isComplete || segments.at(-1)?.type === 'straight'
     const highlight = shape.type === 'highlight'
     const dash = highlight ? 'solid' : shape.props.dash
     let width = (highlight ? { s: 18, m: 24, l: 36, xl: 44 }[size] * 1.12 : (STROKE_SIZES[size] ?? 3.5) + 1) * scale
-    if (!isPen && raw.length === 1 && (highlight || dash === 'draw')) width += rng(shape.id)() * (width / 6)
+    if (!originDot && !isPen && raw.length === 1 && (highlight || dash === 'draw')) width += rng(shape.id)() * (width / 6)
     const options: StrokeOptions = highlight ? {
         size: 1 + width, thinning: 0, streamline: 0.5, smoothing: 0.5,
         simulatePressure: false, easing: easeOutSine, last,
