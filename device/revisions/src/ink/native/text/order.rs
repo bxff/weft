@@ -14,6 +14,29 @@ pub(in crate::ink::native) struct TextOrder {
     split: BTreeSet<Portable>,
 }
 
+impl Runs<'_> {
+    // The two known format pairs are 1/2 and 3/4. Require the
+    // immediately preceding command to open the same style inside
+    // a single literal. An arbitrary dangling edge proves nothing.
+    fn pair_inside_literal(&self, close: &Run) -> Option<()> {
+        let id = close.links.id;
+        let open = self.0.get(&(id.0, id.1.checked_sub(1)?))?;
+        let Links { left, right, .. } = open.links;
+        require(
+            matches!(close.format, Some(2 | 4))
+                && open.format? == close.format? - 1
+                && left.0 != 0
+                && right == (left.0, left.1 + 1)
+                && self.0.values().any(|r| {
+                    !r.value.is_empty()
+                        && r.links.id.0 == left.0
+                        && r.links.id.1 <= left.1
+                        && right.1 < r.end()
+                }),
+        )
+    }
+}
+
 impl TextOrder {
     pub(in crate::ink::native) fn observe(&mut self, text: &Text, table: &Table) {
         if text.runs.stored(table) {
@@ -53,6 +76,11 @@ impl TextOrder {
 
     pub(super) fn link_split(&mut self, (slot, clock): Key, table: &Table) {
         self.split.insert((table[&slot], clock));
+    }
+
+    #[cfg(any(target_arch = "wasm32", all(unix, feature = "relay")))]
+    pub(in crate::ink::native) fn has_split(&self) -> bool {
+        !self.split.is_empty()
     }
 
     pub(in crate::ink::native) fn bounded(&self) -> bool {
@@ -117,6 +145,174 @@ impl TextOrder {
         (result.len() == incoming.len()).then_some(result)
     }
 
+    // A chronological reader ignores a marker that depends on the
+    // future. Prove that the complete input contains the matching
+    // opener inside one literal. Never infer this from a sparse edit
+    // or an already ordered snapshot.
+    pub(in crate::ink::native) fn ignored_close(
+        &self,
+        text: &Text,
+        table: &Table,
+        layers: &IndexMap<Key, Node<'_>>,
+    ) -> Option<Key> {
+        let runs = &text.runs;
+        let (&id, close) = runs.0.iter().find(|(_, r)| {
+            let Links {
+                id, left, right, ..
+            } = r.links;
+            matches!(r.format, Some(2 | 4))
+                && ((left.1 >= id.1 && right == END) || (right.1 >= id.1 && left == END))
+        })?;
+        runs.pair_inside_literal(close)?;
+        self.intact(
+            runs,
+            table,
+            Anchors {
+                layers,
+                styles: &text.styles,
+            },
+        )?;
+        Some(id)
+    }
+
+    // Keep only markers that no author uses as a position.
+    // A chronological omission is different from a stored snapshot,
+    // a paragraph anchor or an edit still waiting for its predecessor.
+    fn unused(
+        &self,
+        candidates: &mut BTreeSet<Key>,
+        runs: &Runs,
+        table: &Table,
+        anchors: Anchors<'_>,
+    ) -> Option<()> {
+        for run in runs.0.values() {
+            candidates.remove(&run.links.left);
+            candidates.remove(&run.links.right);
+        }
+        for node in anchors.layers.values() {
+            if let Some(id) = node.target(0x7c) {
+                candidates.remove(&id);
+            }
+        }
+        candidates.retain(|id| !anchors.styles.contains_key(id));
+        if !candidates.is_empty() && !self.snapshots.is_empty() {
+            let slots = table
+                .iter()
+                .map(|(&slot, &name)| (name, slot))
+                .collect::<BTreeMap<_, _>>();
+            for &(owner, start, len) in self.snapshots.iter().flatten() {
+                let slot = *slots.get(&owner)?;
+                let span = (slot, start)..(slot, start.checked_add(len)?);
+                while let Some(&id) = candidates.range(span.clone()).next() {
+                    candidates.remove(&id);
+                }
+            }
+        }
+        Some(())
+    }
+
+    // A native save splits the literal and records its opener as a
+    // one-position deletion. A later erase preserves each position.
+    fn rewritten_pair(&self, runs: &Runs, spans: &Ranges, table: &Table, id: Key) -> Option<()> {
+        let opener = runs.0.get(&(id.0, id.1.checked_sub(1)?))?.links;
+        require(
+            opener.deleted == 1
+                && opener.left.0 != 0
+                && opener.right == (opener.left.0, opener.left.1 + 1)
+                && self
+                    .split
+                    .contains(&(*table.get(&opener.right.0)?, opener.right.1)),
+        )?;
+        let before = &runs.0[&covering(spans, opener.left)?];
+        let end = runs.0.get(&opener.right)?;
+        let close = runs.0.get(&id)?.links;
+        let future = if close.left == END {
+            close.right
+        } else {
+            close.left
+        };
+        require(
+            close.deleted == 0
+                && (!before.value.is_empty() || before.links.deleted > 0)
+                && (!end.value.is_empty() || end.links.deleted > 0)
+                && before.end() == opener.right.1
+                && end.links.left == opener.left
+                && covering(spans, future).is_none(),
+        )
+    }
+
+    // Reinserting the rejected command produces an extra deletion on
+    // the next native save. Keep it in the checkpoint until a later
+    // edit supplies the missing origin or makes the command necessary.
+    pub(super) fn reopened(
+        &self,
+        id: Key,
+        runs: &mut Runs,
+        table: &Table,
+        anchors: Anchors<'_>,
+    ) -> Option<Vec<u8>> {
+        let spans = runs.0.iter().map(|(&k, r)| (k, r.end())).collect();
+        if self.rewritten_pair(runs, &spans, table, id).is_none() {
+            return Some(Vec::new());
+        }
+        let mut pending = BTreeSet::from([id]);
+        self.unused(&mut pending, runs, table, anchors)?;
+        if pending.is_empty() {
+            return Some(Vec::new());
+        }
+        let removed = runs.0.shift_remove(&id)?;
+        let mut w = Writer::default();
+        removed.links.write(&mut w);
+        w.data.extend(removed.wire);
+        Some(w.data)
+    }
+
+    // A prior checkpoint can contain the original future-right marker
+    // after a native rewrite deleted its opener. Only the signed originals
+    // tell us whether the two commands actually matched. Check all
+    // candidates together so a large column still takes one pass.
+    pub(in crate::ink::native) fn check_cached_text(&self, bytes: &[u8]) -> Option<()> {
+        if self.split.is_empty() {
+            return Some(());
+        }
+        let table = authors(bytes)?;
+        let page = Page::view(bytes, &Slots::new(&table, &table)?, &table)?;
+        let text = page.text.as_ref()?;
+        let mut candidates = text
+            .runs
+            .0
+            .values()
+            .filter_map(|r| {
+                let Links {
+                    id, left, right, ..
+                } = r.links;
+                (matches!(r.format, Some(2 | 4))
+                    && left == END
+                    && right.0 != 0
+                    && right.0 != id.0
+                    && right.1 >= id.1)
+                    .then_some(id)
+            })
+            .collect::<BTreeSet<_>>();
+        if !candidates.is_empty() {
+            self.unused(
+                &mut candidates,
+                &text.runs,
+                &table,
+                Anchors {
+                    layers: &page.layers,
+                    styles: &text.styles,
+                },
+            )?;
+            let spans = text.spans().collect();
+            require(candidates.into_iter().all(|id| {
+                self.rewritten_pair(&text.runs, &spans, &table, id)
+                    .is_none()
+            }))?;
+        }
+        Some(())
+    }
+
     // A legacy format marker can name a missing future origin. The
     // chronological reader (C94860) ignores that row. The snapshot reader
     // would retain it, potentially changing the styling. Keep all records
@@ -133,19 +329,26 @@ impl TextOrder {
             } = run.links;
             require(
                 id.0 != 0
-                    && left.1 < id.1
                     && run.encoding == Encoding::Plain
                     && (run.links.deleted != 0
                         || !run.value.is_empty()
                         || matches!(run.format, Some(1..=4))),
             )?;
-            if right.1 >= id.1 {
+            if left.1 >= id.1 || right.1 >= id.1 {
+                // C94860 tests both origins. There must be just one
+                // missing edge. A second one is not evidence of a pair.
+                let future = if left.1 >= id.1 { left } else { right };
                 require(
                     matches!(run.format, Some(1..=4))
-                        && right.0 != id.0
-                        && covering(&spans, right).is_none(),
+                        && (left.1 < id.1 || right.1 < id.1)
+                        && future.0 != id.0
+                        && covering(&spans, future).is_none(),
                 )?;
                 require(exception.replace((id, None)).is_none())?;
+                if left.1 >= id.1 {
+                    require(right == END && left.0 != 0)?;
+                    runs.pair_inside_literal(run)?;
+                }
                 continue;
             }
             if left == END || right == END {
@@ -195,7 +398,7 @@ impl TextOrder {
         for run in runs.0.values() {
             let l = run.links;
             for (origin, after) in [(l.left, true), (l.right, false)] {
-                if origin == END || (target.is_none() && l.id == id && !after) {
+                if origin == END || (target.is_none() && l.id == id && origin.1 >= id.1) {
                     continue;
                 }
                 require(origin != id)?;

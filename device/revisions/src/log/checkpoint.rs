@@ -204,7 +204,7 @@ impl Log {
                 .prefix
                 .values
                 .values()
-                .any(|v| matches!(v, Cached::Page(page) if page.needs_move_replay()))
+                .any(|v| matches!(v, Cached::Page(page) if page.needs_original_replay()))
             || snapshot.history.values().any(|path| {
                 path.values()
                     .any(|v| matches!(v.data, Change::ArchiveAppend(..)))

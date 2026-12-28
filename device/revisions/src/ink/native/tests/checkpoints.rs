@@ -1885,7 +1885,7 @@ mod variants;
 
 mod repeated;
 mod retained;
-mod scene_info;
+pub(super) mod scene_info;
 
 mod unattached;
 
@@ -1908,7 +1908,7 @@ fn a_retired_photo_keeps_its_identity_as_an_original_or_a_move() {
         let reports = [initial(&first), initial(&deleted), initial(&other)];
         assert!(native_apply(None, &reports).is_none());
         let resumed = round_trip(&native_apply(None, &reports[..2]).unwrap());
-        assert!(!resumed.needs_move_replay());
+        assert!(!resumed.needs_original_replay());
         assert!(native_apply(Some(&resumed), &reports[2..]).is_none());
         let unknown = checkpoint(&deleted);
         assert!(native_apply(Some(&unknown), &reports[2..]).is_some());
@@ -1916,7 +1916,7 @@ fn a_retired_photo_keeps_its_identity_as_an_original_or_a_move() {
         let mut bare = serde_json::to_value(&unknown).unwrap();
         bare["rules"] = "Original".into();
         let legacy: NativeCheckpoint = serde_json::from_value(bare).unwrap();
-        assert!(legacy.needs_move_replay());
+        assert!(legacy.needs_original_replay());
         assert!(native_apply(Some(&legacy), &reports[2..]).is_none());
         if copy {
             let local = &encoded["rules"]["Moves"][0]["plain"][0];

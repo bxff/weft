@@ -2231,6 +2231,7 @@ fn restore(
         page.text = Some(Text::restore(
             page.text.take(),
             target.text.as_ref(),
+            &target.layers,
             &table,
             &mut state,
         )?);

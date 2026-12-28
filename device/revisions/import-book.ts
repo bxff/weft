@@ -43,7 +43,14 @@ export function inspectInk(bytes: Uint8Array, kind: 'loose' | 'note' | 'paper', 
     }
     // Check the exact first replay before creating the new notebook. An
     // independently verified group may need a fresh ID in this copy.
-    const mapped = prepare_ink_import(bytes)
+    let mapped
+    try {
+        mapped = prepare_ink_import(bytes)
+    } catch (error) {
+        if (kind === 'loose' && error === 'This page needs an earlier edit or an updated reader')
+            throw new BookImportError('This page needs an earlier edit or a newer version of Weft. Keep the original file.')
+        throw error
+    }
     if (mapped) {
         bytes = mapped
         blocks = [...readBlocks(bytes, { strictFraming: true })]
