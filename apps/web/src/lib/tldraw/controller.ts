@@ -2022,11 +2022,94 @@ export class StudioController {
         this.opts.notebook.status('saved')
     }
 
+    private async flushBatch(stageDraw: boolean): Promise<void> {
+        if (this.disposed) return
+        // A pending refresh can fire between pointer-up and the next frame.
+        if (this.pendingAnchorReflow && !stageDraw) this.editor.store._flushHistory()
+        const missing = this.missingProjectionFonts()
+        if (missing.size) {
+            await Promise.all([...missing].map(key => this.ensureFont(key)))
+            if (this.disposed) return
+        }
+        const ops: LocalOp[] = []
+
+        const batch = this.pending
+        let plan
+        try {
+            plan = this.planShapeEdits(batch, ops)
+        } catch (error) {
+            const detail = error instanceof RangeError ? error.message : 'Simplify the last shape or undo the change.'
+            this.opts.notebook.status({ error: 'Edits are still unsaved. ' + detail })
+            throw error
+        }
+
+        // Detach the batch before any journal await. New gestures always
+        // enter a fresh queue. Deferred edits keep all their fields.
+        const { overlay, replacements, transforms, projected, orderChanged } = plan
+        this.pending = plan.deferred
+        for (const id of batch.keys()) if (!this.pending.has(id)) this.orderedInk.delete(id)
+        if (plan.moving) this.schedule() // pointer release may emit no store change
+        const erases: LocalOp[] = []
+        const detachedErase = plan.deleting && this.inkShapes.size > 0 && this.eraseNative(batch, erases)
+        if (erases.length) ops.splice(plan.eraseAt, 0, ...erases)
+        if (this.hasDeferredText) {
+            if (this.retryTimer) clearTimeout(this.retryTimer)
+            this.retryTimer = setTimeout(() => void this.schedule(), 2000)
+            const text = this.deferredLabels().map(label => label.text).join('\n\n')
+            if (text) await this.opts.notebook.pendingText?.(text)
+        }
+
+        if (ops.length && !this.disposed) {
+            await this.applyLocal(ops, () => {
+                if (this.disposed) return
+                // The session now owns this batch, including on a failed
+                // commit. A preview during planning cannot consume the flag.
+                if (detachedErase) this.detachedErasePending = true
+                if (transforms.length) this.rebindTransformedInk(transforms)
+                if (replacements.size) this.rebindNative(replacements)
+                for (const id of projected) this.projectedShapeIds.add(id)
+                const accepted = this.session.currentOverlay
+                const wonByPeer = ops.some(op => {
+                    if (op.type !== 'upsert-shape' && op.type !== 'remove-shape') return false
+                    const id = op.type === 'upsert-shape' ? op.shape.shapeId : op.shapeId
+                    const submitted = op.type === 'upsert-shape' ? op.shape.version : op.version
+                    const shape = accepted.shapes.find(candidate => candidate.shapeId === id)
+                    const winner = shape?.version ?? accepted.tombstones?.[id]
+                    return winner && (winner.ts > submitted.ts ||
+                        (winner.ts === submitted.ts && winner.actor > submitted.actor))
+                })
+                if (wonByPeer) this.reconcileToSessionState()
+                else if (this.hasHiddenLayers) this.applyLayerVisibility()
+                else for (const op of ops) {
+                    // Avoid walking the page on every stroke when all layers are visible.
+                    if (op.type === 'upsert-shape' && op.layer) {
+                        const layer = accepted.shapes.find(s => s.shapeId === op.shape.shapeId)?.layer
+                        if (layer) this.overlayLayers.set(op.shape.shapeId, layer)
+                    }
+                }
+                if (orderChanged || this.browserOrderNeedsRefresh) {
+                    this.remote(() => this.applyBrowserOrder())
+                }
+            })
+        }
+        if (!this.disposed && !this.pending.size && !this.session.pendingCount) await this.opts.notebook.pendingText?.('')
+        if (!this.disposed) this.applyDeferredOpacity(overlay)
+        if (!this.disposed && this.pendingAnchorReflow) {
+            if (this.editor.inputs.getIsPointing()) {
+                this.schedule()
+            } else {
+                // Another drag may have landed while this batch was saving.
+                this.editor.store._flushHistory()
+                this.pendingAnchorReflow = false
+                this.refreshTextLayout()
+            }
+        }
+    }
+
     // Projection can reject a path or a whole page at its native limits.
     // Plan the entire batch before consuming pending edits, native erases
     // or ordering flags. A resize or Undo can correct the same batch.
-    private planShapeEdits(batch: ReadonlyMap<TLShapeId, ShapeEdit>) {
-        const ops: LocalOp[] = []
+    private planShapeEdits(batch: ReadonlyMap<TLShapeId, ShapeEdit>, ops: LocalOp[]) {
         const deferred = new Map<TLShapeId, ShapeEdit>()
         const overlay = new Map<TLShapeId, OverlayEdit>()
         const replacements = new Map<TLShapeId, NativeReplacement>()
@@ -2093,89 +2176,7 @@ export class StudioController {
         }
         const orderChanged = this.capturePaintOrder(ops, replacements, transforms, ordered)
         if (ops.length) checkProjectionCapacity(this.session.document, this.session.currentOverlay, ops)
-        return { ops, deferred, overlay, replacements, transforms, projected, orderChanged, deleting, eraseAt, moving }
-    }
-
-    private async flushBatch(stageDraw: boolean): Promise<void> {
-        if (this.disposed) return
-        // A pending refresh can fire between pointer-up and the next frame.
-        if (this.pendingAnchorReflow && !stageDraw) this.editor.store._flushHistory()
-        const missing = this.missingProjectionFonts()
-        if (missing.size) {
-            await Promise.all([...missing].map(key => this.ensureFont(key)))
-            if (this.disposed) return
-        }
-        const batch = this.pending
-        let plan
-        try {
-            plan = this.planShapeEdits(batch)
-        } catch (error) {
-            const detail = error instanceof RangeError ? error.message : 'Simplify the last shape or undo the change.'
-            this.opts.notebook.status({ error: 'Edits are still unsaved. ' + detail })
-            throw error
-        }
-
-        // Detach the batch before any journal await. New gestures always
-        // enter a fresh queue. Deferred edits keep all their fields.
-        const { ops, overlay, replacements, transforms, projected, orderChanged } = plan
-        this.pending = plan.deferred
-        for (const id of batch.keys()) if (!this.pending.has(id)) this.orderedInk.delete(id)
-        if (plan.moving) this.schedule() // pointer release may emit no store change
-        const erases: LocalOp[] = []
-        const detachedErase = plan.deleting && this.inkShapes.size > 0 && this.eraseNative(batch, erases)
-        if (erases.length) ops.splice(plan.eraseAt, 0, ...erases)
-        if (this.hasDeferredText) {
-            if (this.retryTimer) clearTimeout(this.retryTimer)
-            this.retryTimer = setTimeout(() => void this.schedule(), 2000)
-            const text = this.deferredLabels().map(label => label.text).join('\n\n')
-            if (text) await this.opts.notebook.pendingText?.(text)
-        }
-
-        if (ops.length && !this.disposed) {
-            await this.applyLocal(ops, () => {
-                if (this.disposed) return
-                // The session now owns this batch, including on a failed
-                // commit. A preview during planning cannot consume the flag.
-                if (detachedErase) this.detachedErasePending = true
-                if (transforms.length) this.rebindTransformedInk(transforms)
-                if (replacements.size) this.rebindNative(replacements)
-                for (const id of projected) this.projectedShapeIds.add(id)
-                const accepted = this.session.currentOverlay
-                const wonByPeer = ops.some(op => {
-                    if (op.type !== 'upsert-shape' && op.type !== 'remove-shape') return false
-                    const id = op.type === 'upsert-shape' ? op.shape.shapeId : op.shapeId
-                    const submitted = op.type === 'upsert-shape' ? op.shape.version : op.version
-                    const shape = accepted.shapes.find(candidate => candidate.shapeId === id)
-                    const winner = shape?.version ?? accepted.tombstones?.[id]
-                    return winner && (winner.ts > submitted.ts ||
-                        (winner.ts === submitted.ts && winner.actor > submitted.actor))
-                })
-                if (wonByPeer) this.reconcileToSessionState()
-                else if (this.hasHiddenLayers) this.applyLayerVisibility()
-                else for (const op of ops) {
-                    // Avoid walking the page on every stroke when all layers are visible.
-                    if (op.type === 'upsert-shape' && op.layer) {
-                        const layer = accepted.shapes.find(s => s.shapeId === op.shape.shapeId)?.layer
-                        if (layer) this.overlayLayers.set(op.shape.shapeId, layer)
-                    }
-                }
-                if (orderChanged || this.browserOrderNeedsRefresh) {
-                    this.remote(() => this.applyBrowserOrder())
-                }
-            })
-        }
-        if (!this.disposed && !this.pending.size && !this.session.pendingCount) await this.opts.notebook.pendingText?.('')
-        if (!this.disposed) this.applyDeferredOpacity(overlay)
-        if (!this.disposed && this.pendingAnchorReflow) {
-            if (this.editor.inputs.getIsPointing()) {
-                this.schedule()
-            } else {
-                // Another drag may have landed while this batch was saving.
-                this.editor.store._flushHistory()
-                this.pendingAnchorReflow = false
-                this.refreshTextLayout()
-            }
-        }
+        return { deferred, overlay, replacements, transforms, projected, orderChanged, deleting, eraseAt, moving }
     }
 
     // Erasing surviving native lines can shorten or retire a detached label

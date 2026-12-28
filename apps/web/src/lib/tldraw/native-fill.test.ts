@@ -187,7 +187,7 @@ test('a rejected fill keeps the entire batch until the user corrects it, includi
     const first = make(1, 40), second = make(2, 15000)
     store.put([first, second])
     const editor = {
-        store, getShape: (id: TLGeoShape['id']) => store.get(id),
+        store, getShape: (id: TLGeoShape['id']) => store.get(id), inputs: { getIsPointing: () => false },
         getCurrentPageShapesSorted: () => [first, second], getEditingShapeId: () => null,
         getShapePageTransform: (s: TLGeoShape) => Mat.Translate(s.x, s.y),
         getShapeGeometry: (shape: TLGeoShape) => defaultGeoTypeDefinitions.rectangle
