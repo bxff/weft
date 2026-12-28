@@ -55,17 +55,17 @@ PostgreSQL keeps each writer’s coverage in an `int8multirange` scoped to the a
 
 A save can contain several edits. The same pen stroke can reach two tablets via reMarkable Cloud. Both tablets might then send it to Weft. Each tablet numbers its own save. Weft recognizes the same stroke by its page, author and native clock. Weft draws it once.
 
-Now draw a 40 × 24 rectangle with a patterned fill in tldraw. In the tablet’s `.rm` file, one stroke outlines the rectangle and eight short diagonal strokes fill it. A larger rectangle needs more diagonals.
+Draw a 40 × 24 rectangle in tldraw with a solid outline and a patterned fill at the default scale. Weft writes 47 strokes into the tablet’s `.rm` file. One stroke zigzags across the interior to cover ink underneath, 45 short diagonal marks make the pattern, and one stroke outlines the rectangle. Larger rectangles need more marks.
 
-![The overlay links one editable rectangle to its outline and eight diagonal strokes.](./figures/overlay.svg)
+![The overlay links one editable rectangle to a base, 45 diagonal marks and an outline.](./figures/overlay.svg)
 
-The **overlay** links the shape ID to all nine strokes. It uses a stable author ID because two files can give the same author different numbers. You can still select and resize the rectangle in the browser. The tablet displays ordinary ink.
+The **overlay** links the shape ID to all 47 strokes. It uses a stable author ID because two files can give the same author different numbers. You can still select and resize the rectangle in the browser. The tablet displays ordinary ink.
 
 A label can have dozens of strokes. Erasing whole letters from the end can shorten the text. If only part of a letter survives, Weft keeps the remaining ink so you can decide whether to reconnect the text.
 
 When you resize the rectangle, [`projectShape`](https://github.com/bxff/weft/blob/main/apps/web/src/lib/tldraw/controller.ts) saves its properties and position alongside the [new ink strokes](https://github.com/bxff/weft/blob/main/apps/web/src/lib/tldraw/shape-projection.ts) in one `upsert-shape` operation. A move keeps the shape on its original layer.
 
-On read, `renderSceneShapes` uses the [overlay’s stroke references](https://github.com/bxff/weft/blob/main/device/revisions/src/overlay.rs) to skip the nine strokes when drawing loose ink. It rebuilds the editable rectangle once. If a tablet edit detaches the shape, the browser can show the surviving ink.
+On read, `renderSceneShapes` uses the [overlay’s stroke references](https://github.com/bxff/weft/blob/main/device/revisions/src/overlay.rs) to skip those 47 strokes when drawing loose ink. It rebuilds the editable rectangle once. If a tablet edit detaches the shape, the browser can show the surviving ink.
 
 ## When both devices edit
 

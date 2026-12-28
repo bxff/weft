@@ -1,99 +1,17 @@
-import { expect, type Browser, type Page } from '@playwright/test'
-import { readFile } from 'node:fs/promises'
-import { crdtIdKey, RmDocument } from '../packages/rm-format/src/index'
+import { expect, type Page } from '@playwright/test'
+import { crdtIdKey } from '../packages/rm-format/src/index'
 import { RM_SCALE } from '../packages/rm-ink/src/pen'
-import { rasterizePaperProInk, readViewerInkArgb } from '../packages/rm-ink/src/paper-pro'
-import { button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
-import { saveThroughReader } from './page-resave'
+import { button, createItem, createLibrary, test } from './notebook'
+import { comparePaint, download, freshEditor, openEditor, profile, syncEditor, type Debug, type ShapeId } from './projection'
 
-type Editor = Parameters<typeof import('../apps/web/src/lib/tldraw/ink-ownership').paperProPaint>[0]
-type Debug = { editor: Editor }
-type ShapeId = ReturnType<Editor['getSelectedShapeIds']>[number]
-
-const profile = { serviceWorkers: 'block', viewport: { width: 1440, height: 1024 }, deviceScaleFactor: 1 } as const
 test.use({ ...profile, trace: 'off', screenshot: 'off', video: 'off' })
-
-async function syncEditor(page: Page) {
-    await button(page, 'Sync').click()
-    await expect(button(page, 'Sync')).toBeEnabled({ timeout: 90_000 })
-    await expect(page.getByRole('alert')).toHaveCount(0)
-}
-
-async function freshEditor(browser: Browser, key: string, name: string, check: (page: Page) => Promise<void>) {
-    const page = await browser.newPage(profile)
-    try {
-        await login(page)
-        await unlock(page, key)
-        await openEditor(page, name)
-        await check(page)
-        // Finish uploading before discarding this temporary browser profile.
-        await syncEditor(page)
-        await button(page, 'Close').click()
-        await expect(button(page, name)).toBeVisible()
-    } finally {
-        await page.close()
-    }
-}
-
-async function openEditor(page: Page, name: string) {
-    await openNotebook(page, name)
-    if (!await page.evaluate(() => 'editor' in window)) {
-        await page.keyboard.press('ControlOrMeta+k')
-        await page.getByText('Toggle debug mode', { exact: true }).click()
-    }
-    await page.waitForFunction(() => 'editor' in window)
-    await page.evaluate(() => {
-        const editor = (window as unknown as Debug).editor
-        const v = editor.getViewportScreenBounds()
-        editor.setCamera({ x: v.w / 2.5, y: 70, z: 1.25 }, { immediate: true })
-    })
-}
-
-async function download(page: Page) {
-    await page.getByTestId('main-menu.button').click()
-    await page.getByRole('menuitem', { name: 'File', exact: true }).hover()
-    const downloading = page.waitForEvent('download')
-    await page.getByText('Download .rm (reMarkable)').click()
-    const bytes = await readFile(await (await downloading).path())
-    await test.info().attach('Generated native page', { body: bytes, contentType: 'application/octet-stream' })
-    const read = (data: Uint8Array) => {
-        const doc = RmDocument.parse(data, { strictFraming: true })
-        const tags = new Map(doc.blocks.flatMap(block => block.type === 'sceneLineItem'
-            ? [[crdtIdKey(block.itemId), readViewerInkArgb(block.extraValueData)] as const] : []))
-        return [...doc.tree().walk()].flatMap(([id, line]) => line.kind === 'line'
-            ? [{ id, line, argb: tags.get(crdtIdKey(id)) }] : [])
-    }
-    const strokes = read(bytes)
-    // Only generated pages go through the optional, external stock file reader.
-    if (process.env.WEFT_TEST_PAGE_READER) expect(read(saveThroughReader(bytes))).toEqual(strokes)
-    return strokes
-}
 
 /** Compare the mounted SDK's own paint with a raster of the native download.
  * This is the local Paper Pro model. No browser geometry feeds the renderer.
  * Count both missing and extra foreground at the fixed camera, per grid cell. */
 async function compareGrid(page: Page, strokes: Awaited<ReturnType<typeof download>>) {
-    await page.mouse.move(20, 20)
-    const { left, top, x, y, z } = await page.evaluate(async () => {
-        const editor = (window as unknown as Debug).editor
-        editor.selectNone()
-        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
-        const { x, y } = editor.pageToScreen({ x: 0, y: 0 })
-        const z = editor.getZoomLevel()
-        return { left: Math.round(x - 318 * z), top: Math.round(y + 40 * z), x, y, z }
-    })
-    const width = Math.round(636 * z), height = Math.round(560 * z)
-    const image = await page.screenshot({ clip: { x: left, y: top, width, height } })
-    const raster = rasterizePaperProInk(strokes, { width, height, x: x - left, y: y - top, scale: z * RM_SCALE })
-    const results = await page.evaluate(async ({ width, height, image, model }) => {
-        const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(image), c => c.charCodeAt(0))], { type: 'image/png' }))
-        const canvas = document.createElement('canvas')
-        canvas.width = width
-        canvas.height = height
-        const ctx = canvas.getContext('2d')!
-        ctx.drawImage(bitmap, 0, 0)
-        const sdk = ctx.getImageData(0, 0, width, height).data
-        const native = Uint8Array.from(atob(model), c => c.charCodeAt(0))
+    const { sdk, native, width, height } = await comparePaint(page, strokes, { left: -318, top: 40, w: 636, h: 560 })
+    const results = (() => {
         const cells = Array.from({ length: 12 }, () => ({ sdk: 0, native: 0, missing: 0, extra: 0, overlap: 0 }))
         const dark = (data: Uint8Array | Uint8ClampedArray, x: number, y: number) =>
             x >= 0 && x < width && y >= 0 && y < height && data[(x + width * y) * 4]! < 180
@@ -116,7 +34,7 @@ async function compareGrid(page: Page, strokes: Awaited<ReturnType<typeof downlo
             }
         }
         return { cells, shifted }
-    }, { width, height, image: image.toString('base64'), model: Buffer.from(raster).toString('base64') })
+    })()
     await test.info().attach('SDK and native foreground', { body: JSON.stringify(results), contentType: 'application/json' })
     expect(results.shifted).toBeGreaterThan(0.5 * results.cells.reduce((sum, cell) => sum + cell.sdk, 0))
     for (const [i, c] of results.cells.entries()) {

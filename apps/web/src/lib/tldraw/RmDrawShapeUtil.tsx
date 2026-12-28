@@ -5,12 +5,14 @@ import {
     getStyleFn,
     getWidthFn,
     isRmBrush,
+    penColorName,
     RM_COLORS,
     RM_SCALE,
     type RmBrush,
     type Rgb,
 } from '@weft/rm-ink'
 
+import { supportsPaperProInk, viewerInkColor } from '@weft/rm-ink/paper-pro'
 import { paperProOpeningReservation, paperProPaint } from './ink-ownership'
 
 type Pt = { x: number; y: number }
@@ -20,6 +22,39 @@ type Pt = { x: number; y: number }
 type TabletInk = { bounds: Box; element?: ReactElement }
 
 const f = (v: number) => v.toFixed(2)
+
+// Native highlighters use straight sections of varying width. Drawing a
+// whole band with the first sample would collapse tapered caps to hairlines.
+// Use one filled path so self-crossings do not accumulate a second opacity.
+function highlightBand(points: Pt[], radius: (i: number) => number) {
+    const paths: string[] = []
+    const pair = (p: Pt) => f(p.x) + ',' + f(p.y)
+    const triangle = (a: Pt, b: Pt, c: Pt) => {
+        const sign = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+        if (sign) paths.push('M' + pair(a) + 'L' + pair(sign > 0 ? b : c) + 'L' + pair(sign > 0 ? c : b) + 'Z')
+    }
+    let last: [Pt, Pt] | undefined
+    for (let i = 1; i < points.length; i++) {
+        const a = points[i - 1]!, b = points[i]!
+        const dx = b.x - a.x, dy = b.y - a.y
+        const length = Math.hypot(dx, dy)
+        if (!length) continue
+        const section = (p: Pt, r: number): [Pt, Pt] => [
+            { x: p.x + dy * r / length, y: p.y - dx * r / length },
+            { x: p.x - dy * r / length, y: p.y + dx * r / length },
+        ]
+        const start = section(a, radius(i - 1))
+        const end = section(b, radius(i))
+        if (last) {
+            triangle(last[0], a, start[0])
+            triangle(last[1], a, start[1])
+        }
+        triangle(start[0], start[1], end[1])
+        triangle(start[0], end[0], end[1])
+        last = end
+    }
+    return paths.join('')
+}
 
 export class RmDrawShapeUtil extends DrawShapeUtil {
     override onBeforeDuplicate(source: TLDrawShape, copy: TLDrawShape) {
@@ -71,7 +106,8 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
         // Reflow moves anchored ink without changing its local bounds or paint.
         if (cached && (cached.meta === shape.meta || (
             cached.meta.rmPointData === shape.meta.rmPointData && cached.meta.rmBrush === shape.meta.rmBrush &&
-            cached.meta.rmColor === shape.meta.rmColor && cached.meta.rmArgb === shape.meta.rmArgb
+            cached.meta.rmColor === shape.meta.rmColor && cached.meta.rmArgb === shape.meta.rmArgb &&
+            cached.meta.rmPenColor === shape.meta.rmPenColor && cached.meta.rmTool === shape.meta.rmTool
         ))) {
             if (render && cached.ink && !cached.ink.element) {
                 cached.ink = this.prepareInk(shape, true, cached.ink.bounds)
@@ -105,18 +141,33 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
         const color = typeof meta.rmColor === 'string' && Object.hasOwn(RM_COLORS, meta.rmColor) ? meta.rmColor : 'black'
         const argb = shape.meta.rmArgb
         const custom = color === 'highlight' && typeof argb === 'number' ? argb : undefined
-        const opacity = custom === undefined ? undefined : (custom >>> 24) / 255
-        const base: Rgb = custom === undefined ? RM_COLORS[color]! : [custom >>> 16 & 255, custom >>> 8 & 255, custom & 255]
+        const { rmTool, rmPenColor } = shape.meta
+        const native = typeof rmTool === 'number' && typeof rmPenColor === 'number' &&
+            penColorName(rmPenColor) === color && supportsPaperProInk(rmTool, rmPenColor, custom)
+            ? viewerInkColor(rmTool, rmPenColor, custom) : undefined
+        const base: Rgb = native ? [native[0], native[1], native[2]]
+            : custom === undefined ? RM_COLORS[color]! : [custom >>> 16 & 255, custom >>> 8 & 255, custom & 255]
+        const opacity = native ? native[3] / 255 : custom === undefined ? undefined : (custom >>> 24) / 255
         const styleAt = (offset: number) =>
             styleFn(base, rmData[offset + 2]! / 4, rmData[offset + 3]! / 255, rmData[offset]! / 4)
         const widthAt = (offset: number) =>
             widthFn(rmData[offset + 2]! / 4, rmData[offset + 3]! / 255)
 
-        // Highlighter: one path per stroke, not per-segment lines. Per-segment
-        // opacity would stack toward opaque at overlapping round-cap joints
-        // and blot out what's underneath. A single polyline applies opacity
-        // once; width is constant for this brush so no fidelity is lost.
-        const highlighter = meta.rmBrush === 'highlighter'
+        if (meta.rmBrush === 'highlighter') {
+            const radius = (i: number) => widthAt(Math.min(i * 4, rmData.length - 4)) * RM_SCALE * wScale / 2
+            let pad = 0
+            for (let i = 0; i < points.length; i++) pad = Math.max(pad, radius(i))
+            const bounds = cachedBounds ?? Box.FromPoints(points).expandBy(pad)
+            if (!render) return { bounds }
+            const rgba = custom === undefined && !native ? styleAt(0) : undefined
+            return { bounds, element: (
+                <svg className="weft-highlighter" style={{ overflow: 'visible', mixBlendMode: 'darken', opacity }}>
+                    <path d={highlightBand(points, radius)} fill={rgba?.color ?? 'rgb(' + base.join(',') + ')'}
+                        opacity={rgba?.opacity} />
+                </svg>
+            ) }
+        }
+
         // These pens use a constant color and opacity. A uniform native width
         // makes the entire stroke one paint operation at every zoom level.
         let flat = meta.rmBrush === 'fineliner' || meta.rmBrush === 'calligraphy' ||
@@ -124,7 +175,7 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
         for (let offset = 6; flat && offset < rmData.length; offset += 4) {
             flat = rmData[offset] === rmData[2]
         }
-        if (highlighter || points.length === 1 || flat) {
+        if (points.length === 1 || flat) {
             const style = render ? styleAt(0) : undefined
             const rawWidth = style?.width ?? widthAt(0)
             const width = flat && points.length > 1
@@ -134,14 +185,11 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
             if (!style) return { bounds }
             const p = points[0]!
             return { bounds, element: (
-                <svg className={highlighter ? 'weft-highlighter' : undefined}
-                    style={{ overflow: 'visible', mixBlendMode: highlighter ? 'darken' : undefined, opacity }}>
+                <svg style={{ overflow: 'visible', opacity }}>
                     {points.length === 1
                         ? <circle cx={p.x} cy={p.y} r={width / 2} fill={style.color} opacity={style.opacity} />
-                        : flat ? <path d={points.map((p, i) => `${i === 0 ? 'M' : 'L'}${f(p.x)},${f(p.y)}`).join('')}
-                            fill="none" stroke={style.color} strokeWidth={width} strokeLinecap="round" strokeLinejoin="round" opacity={style.opacity} />
-                        : <polyline points={points.map((p) => `${p.x},${p.y}`).join(' ')} fill="none"
-                            stroke={style.color} strokeWidth={width} strokeLinecap="round" strokeLinejoin="round" opacity={style.opacity} />}
+                        : <path d={points.map((p, i) => `${i === 0 ? 'M' : 'L'}${f(p.x)},${f(p.y)}`).join('')}
+                            fill="none" stroke={style.color} strokeWidth={width} strokeLinecap="round" strokeLinejoin="round" opacity={style.opacity} />}
                 </svg>
             ) }
         }

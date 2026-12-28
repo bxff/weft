@@ -96,7 +96,7 @@ function plainLabel(shape: TLShape, text: string, font: Font, t: Mat) {
     const parts = textToGlyphParts(font, layout, {
         x: shape.x, y: shape.y, rotation: shape.rotation,
         m: [t.a, t.b, t.c, t.d, t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f],
-    }, color, { align, ...(width !== undefined && { width }) })
+    }, color, { nib: 'fineliner', align, ...(width !== undefined && { width }) })
     return { parts, ...(box && { box }) }
 }
 

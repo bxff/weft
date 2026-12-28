@@ -1,8 +1,9 @@
 import { expect, test } from 'bun:test'
-import { RmDocument, PenColor, crdtIdKey, type CrdtId } from '@weft/rm-format'
+import { RmDocument, Pen, PenColor, crdtIdKey, type CrdtId } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
-import { applyOps, layerIdToRef, type LocalOp } from '../src/apply-ops'
+import { applyOps, hashStrokes, layerIdToRef, matchesProjectedStroke, type LocalOp } from '../src/apply-ops'
 import { RefResolver } from '../src/refs'
+import { checkProjectionCapacity } from '../src/projection-capacity'
 import { itemRefKey, type ItemRef, type OverlayDocument } from '../src/types'
 import { auditOverlay } from './audit-overlay'
 
@@ -89,6 +90,55 @@ test('insert between blue and red, reorder, undo, redo and reopen retain unaffec
         expect(f.line(f.items('green')[0]!)).toEqual(green)
         expect(f.line(f.items('red')[0]!)).toEqual(red)
     }
+})
+
+test('single and batch projection, edit and reorder keep native ARGB, cap width and provenance together', () => {
+    const f = fixture()
+    const color = (name: string, index: string, ts: number, argb: number) => {
+        const op = draw(name, index, ts)
+        const stroke = op.parts[0]!.strokes[0]!
+        stroke.argb = argb
+        stroke.pen = Pen.FINELINER_2
+        stroke.points[1]!.width = 64
+        return op
+    }
+    const check = (op: ReturnType<typeof color>, expected: number[]) => {
+        const name = op.shape.shapeId.slice(6)
+        const live = f.line(f.items(name)[0]!)
+        const line = live.line!
+        const stroke = op.parts[0]!.strokes[0]!
+        expect(line.color).toBe(PenColor.HIGHLIGHT)
+        expect(line.tool).toBe(Pen.FINELINER_2)
+        expect(line.thicknessScale).toBe(6)
+        expect([...live.extraValueData]).toEqual([0x84, 1, ...expected])
+        expect(matchesProjectedStroke(line, stroke, undefined, live.extraValueData)).toBe(true)
+        expect(matchesProjectedStroke(line, stroke)).toBe(false)
+        for (const extra of [[0x84, 1, 1], [0x84, 1, ...expected, 0], [0xa4, 1, ...expected],
+            [0x84, 1, ...expected.slice(0, 3), expected[3]! ^ 1]]) {
+            expect(matchesProjectedStroke(line, stroke, undefined, Uint8Array.from(extra))).toBe(false)
+        }
+        expect(matchesProjectedStroke({ ...line, thicknessScale: 2 }, stroke, undefined, live.extraValueData)).toBe(false)
+        return live.itemId
+    }
+    const clear = color('black', 'a1', 1, 0)
+    const solid = color('red', 'a2', 1, 0xff123456)
+    f.apply(clear, solid)
+    expect(f.view()).toEqual(['black', 'red'])
+    const first = check(clear, [0, 0, 0, 0])
+    const red = check(solid, [0x56, 0x34, 0x12, 255])
+    const half = color('black', 'a1', 2, 0x80000000)
+    expect(hashStrokes(clear.parts[0]!.strokes)).not.toEqual(hashStrokes(half.parts[0]!.strokes))
+    f.apply(half)
+    expect(f.view()).toEqual(['black', 'red'])
+    const changed = check(half, [0, 0, 0, 128])
+    expect(changed).not.toEqual(first)
+    expect(check(solid, [0x56, 0x34, 0x12, 255])).toEqual(red)
+    f.apply({ ...color('black', 'a1', 3, 0x80000000), exactProjection: true })
+    expect(check(half, [0, 0, 0, 128])).toEqual(changed)
+    f.apply(order('black', 'a3', 4))
+    expect(f.view()).toEqual(['red', 'black'])
+    expect(check(half, [0, 0, 0, 128])).not.toEqual(changed)
+    expect(check(solid, [0x56, 0x34, 0x12, 255])).toEqual(red)
 })
 
 test('moving several unindexed script shapes together preserves native order across reopen', () => {
@@ -198,4 +248,107 @@ test('a stale order supplied during a newer redraw cannot override the accepted 
     f.apply(changed)
     expect(f.view()).toEqual(['blue', 'red'])
     expect(f.overlay.shapes.find(s => s.shapeId === shapeId('red'))!.browserIndex).toBe('a9')
+})
+
+test('an exact edit cannot replace or silently claim an opaque predecessor even when part hashes agree', () => {
+    for (const field of ['header', 'tail', 'v1', 'future', 'wrong tag', 'truncated', 'trailing', 'missing']) {
+        const f = fixture()
+        const mark = (ts: number) => {
+            const op = draw('red', 'a1', ts)
+            op.parts[0]!.strokes[0]!.argb = 0xff62c6ed
+            return op
+        }
+        f.apply(mark(1))
+        const line = f.line(f.items('red')[0]!)
+        if (field === 'header') line.headerExtension = Uint8Array.of(0x14, 1)
+        if (field === 'tail') line.extraData = Uint8Array.of(0x14, 2)
+        if (field === 'v1') line.version.current = 1
+        if (field === 'future') line.version.current = 3
+        if (field === 'wrong tag') line.extraValueData[0] = 0xa4
+        if (field === 'truncated') line.extraValueData = line.extraValueData.slice(0, 5)
+        if (field === 'trailing') line.extraValueData = Uint8Array.of(...line.extraValueData, 0)
+        if (field === 'missing') line.extraValueData = new Uint8Array()
+        const original = structuredClone(f.doc.blocks)
+        const overlay = structuredClone(f.overlay)
+        for (const changed of [false, true]) {
+            const op = mark(2)
+            if (changed) op.parts[0]!.strokes[0]!.points[0]!.x++
+            expect(() => f.apply({ ...op, exactProjection: true }), field).toThrow(/unsupported encoding/)
+            expect(f.doc.blocks).toEqual(original)
+            expect(f.overlay).toEqual(overlay)
+        }
+    }
+})
+
+test('a legacy named Marker retains its accepted paint through order changes until the first content edit', () => {
+    const f = fixture()
+    const legacy = draw('red', 'a1')
+    f.apply(legacy, draw('blue', 'a2'))
+    const old = f.line(f.items('red')[0]!)
+    expect(old.line!.tool).toBe(Pen.MARKER_2)
+    expect(old.line!.color).toBe(PenColor.RED)
+    expect(old.extraValueData.length).toBe(0)
+    expect(f.view()).toEqual(['red', 'blue'])
+    f.apply(order('red', 'a3', 2))
+    expect(f.view()).toEqual(['blue', 'red'])
+    const ordered = f.line(f.items('red')[0]!)
+    expect(ordered.line!.points).toEqual(old.line!.points)
+    expect(ordered.line!.tool).toBe(Pen.MARKER_2)
+    expect(ordered.line!.color).toBe(PenColor.RED)
+    expect(ordered.extraValueData.length).toBe(0)
+    expect(f.overlay.shapes.find(s => s.shapeId === 'shape:red')?.renderRevision).toBe(legacy.shape.renderRevision)
+    const update = draw('red', 'a3', 3)
+    const stroke = update.parts[0]!.strokes[0]!
+    stroke.pen = Pen.FINELINER_2
+    stroke.argb = 0xffe16919
+    f.apply(update)
+    expect(f.view()).toEqual(['blue', 'red'])
+    const repainted = f.line(f.items('red')[0]!)
+    expect(repainted.line!.tool).toBe(Pen.FINELINER_2)
+    expect([...repainted.extraValueData]).toEqual([0x84, 1, 0x19, 0x69, 0xe1, 0xff])
+})
+
+test('the history budget includes moved projections and their descendants, with room to undo a rejected move', () => {
+    const f = fixture()
+    const group = draw('group', 'a1', 1, [])
+    group.shape.kind = 'group'
+    const child = draw('green', 'a0', 1, ['fill', 'dashes', 'edge'])
+    child.shape.parentId = group.shape.shapeId
+    f.apply(group, child, draw('red', 'a2'))
+    expect(f.view()).toEqual(['green/fill', 'green/dashes', 'green/edge', 'red'])
+    const move = { ...order('green', 'a3', 2), paint: { before: null, rank: 2 } }
+    const reorder = order('group', 'a4', 2)
+    const source = f.doc.serialize()
+    for (const op of [move, reorder]) {
+        const candidate = RmDocument.parse(source)
+        const baseline = candidate.blocks.length
+        applyOps(candidate, structuredClone(f.overlay), [op], { authorUuid })
+        expect(candidate.blocks.length - baseline).toBe(3)
+    }
+    const page = f.doc
+    const count = page.blocks.reduce((n, b) => n + (b.type === 'treeNode' ? 4 : 1), 0)
+    // Model retained historical records without allocating any page samples.
+    const retained = page.blocks.find(b => b.type === 'pageInfo')!
+    for (let i = count; i < 131_070; i++) page.blocks.push(retained)
+    const original = structuredClone(f.overlay)
+    for (const op of [move, reorder]) {
+        expect(() => checkProjectionCapacity(page, f.overlay, [op])).toThrow(/history/)
+    }
+    expect(() => checkProjectionCapacity(page, f.overlay, [order('group', 'a1', 3)])).not.toThrow()
+    const opacity = { type: 'set-opacity' as const, shapeId: child.shape.shapeId, opacity: 1, version: version(4) }
+    expect(() => checkProjectionCapacity(page, f.overlay, [order('green', 'a0', 3), opacity])).not.toThrow()
+    const restored = structuredClone(child)
+    restored.shape.version = version(4)
+    restored.shape.browserIndexVersion = version(4)
+    expect(() => checkProjectionCapacity(page, f.overlay, [restored, opacity])).not.toThrow()
+    expect(f.overlay).toEqual(original)
+    for (const shape of original.shapes) delete shape.browserIndex
+    const undo = { ...order('green', 'a0', 4), paint: { before: f.items('red')[0]!, rank: 1 } }
+    expect(() => checkProjectionCapacity(page, original, [undo, opacity])).not.toThrow()
+    expect(() => checkProjectionCapacity(page, original, [{ ...restored, paint: undo.paint }])).not.toThrow()
+    expect(() => checkProjectionCapacity(page, original, [move])).toThrow(/history/)
+    // Replacing the child already includes the fresh ink in the new slot.
+    const fewer = draw('green', 'a1', 3, ['fill', 'edge'])
+    fewer.shape.parentId = group.shape.shapeId
+    expect(() => checkProjectionCapacity(page, f.overlay, [fewer, reorder])).not.toThrow()
 })

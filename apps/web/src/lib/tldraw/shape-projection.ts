@@ -1,16 +1,18 @@
 import {
     toRichText, getDisplayValues, Mat, type Editor, type Geometry2d,
-    type TLDrawShape, type TLRichText, type TLShape,
+    type TLRichText, type TLShape,
 } from 'tldraw'
 import { Pen } from '@weft/rm-format'
 import {
-    drawShapeToInk, fillContours, mapToRmSpace,
-    polylineToPoints, RM_SCALE, textToGlyphParts, tldrawColorToPenColor, tldrawWidthToRmMarkerWidth,
+    mapToRmSpace, projectFreehand,
+    polylineToPoints, RM_SCALE, textToGlyphParts, tldrawWidthToRmWidth,
     type GlyphPart, type InkStroke, type ShapeTransform,
 } from '@weft/rm-ink'
 import type { ProjectionFontLoader, ProjectionFamily, ProjectionFontKey } from './projection-fonts'
 import { textFromNode, canonicalRichText } from './richtext-plain'
 import { measureRichProjection, richProjection } from './richtext-projection'
+import { flatInk, highlightColor, inlineHighlight, paintLabel, strokeColor } from './native-paint'
+import { shapeFill } from './shape-fill'
 import { maskConvex, maskLabel } from './label-mask'
 import { arrowRuns, geometryRuns, splitDashRun, type PathRun } from './vector-path'
 
@@ -29,41 +31,29 @@ export class ShapeInkProjector {
 
     project(shape: TLShape): GlyphPart[] | null | typeof RETRY_TEXT_PROJECTION {
         switch (shape.type) {
-            case 'draw': {
-                const ink = drawShapeToInk(shape as TLDrawShape, colorOf(shape), this.pageMapper())
-                if (!ink) return null
-                const { isClosed, fill, dash } = (shape as TLDrawShape).props
-                const sw = ((STROKE_SIZES[shape.props.size] ?? 3.5) + 1) * (shape.props.scale ?? 1)
-                const rendered = dash === 'none' ? [] : ink.points.length > 1 && (dash === 'dashed' || dash === 'dotted')
-                    ? splitDashRun(ink.points, sw / RM_SCALE, (dash === 'dotted' ? 0.1 : 2 * sw) / RM_SCALE,
-                        sw * 2 / RM_SCALE, 0, dash === 'dotted').map(({ points, width }) => ({
-                        points: polylineToPoints(points, { width: tldrawWidthToRmMarkerWidth(width * RM_SCALE) }),
-                        color: ink.color,
-                    }))
-                    : [ink]
-                const parts = isClosed ? this.fillParts(shape, [ink], fill) : []
-                if (!rendered.length && !parts.length && dash !== 'none') return null
-                rendered.forEach((stroke, i) => parts.push({
-                    partKey: stroke === ink ? 'whole' : `contour:${i}`, strokes: [stroke],
-                }))
-                return parts
-            }
+            case 'draw':
             case 'highlight': {
-                // A highlight IS ink — the tablet has a native highlighter. Same
-                // freehand geometry as a draw stroke, but stamped with the
-                // highlighter brush so it renders as a highlight on-device.
-                const ink = drawShapeToInk(
-                    shape as unknown as TLDrawShape,
-                    colorOf(shape),
-                    this.pageMapper(),
-                )
-                if (!ink) return null
-                ink.pen = Pen.HIGHLIGHTER_2
-                // A highlighter lays down a MUCH wider band than a pen at the
-                // same size — the draw-shape width formula alone renders it
-                // pen-thin on-device. Widen the band to read as a highlight.
-                for (const p of ink.points) p.width = Math.round(p.width * 3.2)
-                return [{ partKey: 'whole', strokes: [ink] }]
+                const toRm = this.pageMapper()
+                const projected = projectFreehand(shape, toRm)
+                if (!projected) return null
+                const { ink, width, tap, contour } = projected
+                if (shape.type === 'highlight') {
+                    ink.argb = highlightColor(ink.color)
+                    return [{ partKey: 'whole', strokes: [ink] }]
+                }
+                const { fill, dash, scale = 1 } = shape.props
+                const parts = contour.length ? shapeFill([contour], fill, ink.color, scale, toRm, 'nonzero') : []
+                if (dash === 'none') return parts
+                ink.argb = strokeColor(ink.color)
+                if (!tap && (dash === 'dashed' || dash === 'dotted')) {
+                    const runs = splitDashRun(ink.points, width / RM_SCALE, (dash === 'dotted' ? 0.1 : 2 * width) / RM_SCALE,
+                        width * 2 / RM_SCALE, 0, dash === 'dotted')
+                    runs.forEach((run, i) => parts.push({
+                        partKey: 'contour:' + i,
+                        strokes: [{ ...ink, points: polylineToPoints(run.points, { width: tldrawWidthToRmWidth(run.width * RM_SCALE) }) }],
+                    }))
+                } else parts.push({ partKey: 'whole', strokes: [ink] })
+                return parts
             }
             case 'text': {
                 const text = extractPlainText(shape.props)
@@ -78,10 +68,12 @@ export class ShapeInkProjector {
             case 'line': {
                 const geometry = this.geometry()
                 const width = (STROKE_SIZES[shape.props.size] ?? 3.5) * (shape.props.scale ?? 1)
-                const color = shape.type === 'note' ? tintColor(shape.type, colorOf(shape)) : colorOf(shape)
+                const color = colorOf(shape)
+                const scale = shape.props.scale ?? 1
                 const toRm = this.pageMapper()
+                const paint = flatInk(color)
                 const toInk = (run: PathRun): InkStroke => ({
-                    points: polylineToPoints(run.points.map(toRm), { width: tldrawWidthToRmMarkerWidth(run.width) }), color,
+                    points: polylineToPoints(run.points.map(toRm), { width: tldrawWidthToRmWidth(run.width) }), ...paint,
                 })
                 const dash = 'dash' in shape.props ? shape.props.dash : 'solid'
                 const fill = 'fill' in shape.props ? shape.props.fill : 'none'
@@ -89,16 +81,16 @@ export class ShapeInkProjector {
                 // An invalid arrow hides its label too. It has no label box
                 // to measure, so retrying would leave old native ink forever.
                 if (shape.type === 'arrow' && !arrow) return []
-                const body = arrow?.body ?? geometryRuns(geometry, dash, width, shape.id, false)
+                const body = shape.type === 'note' ? [] : arrow?.body ?? geometryRuns(geometry, dash, width, shape.id, false)
                 const heads = arrow?.heads.map(toInk) ?? []
-                const closed = heads.filter(h => h.points.length >= 4)
+                const closed = arrow?.heads.filter(head => head.points.length >= 4) ?? []
                 let rendered = body.map(toInk)
-                for (const head of closed) rendered = maskConvex(rendered, head.points)
-                const parts = shape.type === 'note' ? this.fillParts(shape, rendered, 'tint')
-                    : shape.type === 'geo' && fill !== 'none'
-                        ? this.fillParts(shape, geometryRuns(geometry, dash, width, shape.id, true).map(toInk), fill)
-                        : closed.flatMap(head => this.fillParts(shape, [head], fill))
-                            .map((part, i) => ({ ...part, partKey: 'fill:' + i }))
+                for (const head of closed) rendered = maskConvex(rendered, head.points.map(toRm))
+                const parts = shape.type === 'note' || (shape.type === 'geo' && fill !== 'none')
+                    ? shapeFill(geometryRuns(geometry, dash, width, shape.id, true).map(run => run.points),
+                        shape.type === 'note' ? 'note' : fill, color, scale, toRm)
+                    : closed.flatMap(head => shapeFill([head.points], fill, color, scale, toRm))
+                        .map((part, i) => ({ ...part, partKey: 'fill:' + i }))
                 const label = extractPlainText(shape.props as { richText?: unknown; text?: string })
                 if (shape.type === 'arrow' && label.trim()) {
                     const box = !this.source.editor ? this.source.label(shape, label).box : 'children' in geometry
@@ -134,63 +126,6 @@ export class ShapeInkProjector {
         }
     }
 
-    // Native pages have no vector fill. Use denser ink for solid fills
-    // and a light hatch behind labels so text remains legible on e-ink.
-    private fillParts(shape: TLShape, body: InkStroke[], fill?: string): GlyphPart[] {
-        if (!body.length || !fill || fill === 'none') return []
-        const props = shape.props as { size?: string; scale?: number }
-        const sw = (STROKE_SIZES[props.size ?? 'm'] ?? 3.5) * (props.scale ?? 1)
-        if (fill === 'pattern') {
-            // Thin diagonal lines, clipped to the contour with even/odd
-            // holes. Split scanlines so no connector crosses a hatch gap.
-            const t = this.transform
-            const angle = Math.atan2(t.b, t.a) - Math.PI / 4
-            const c = Math.cos(angle), s = Math.sin(angle)
-            const contours = body.map(stroke => stroke.points.map(({ x, y }) =>
-                ({ x: c * x + s * y, y: c * y - s * x })))
-            const size = Math.max(0.5, props.scale ?? 1)
-            const pitch = 8 * Math.SQRT1_2 * size / RM_SCALE
-            const width = tldrawWidthToRmMarkerWidth(1.15 * size)
-            const color = colorOf(shape)
-            const parts: GlyphPart[] = []
-            for (const line of fillContours(contours, pitch)) {
-                for (let i = 0; i + 1 < line.length; i += 2) {
-                    const a = line[i]!, b = line[i + 1]!
-                    const inset = Math.sign(b.x - a.x) * Math.min(size / RM_SCALE, Math.abs(b.x - a.x) / 3)
-                    const ends = [a.x + inset, b.x - inset].map(x => ({ x: c * x - s * a.y, y: s * x + c * a.y }))
-                    parts.push({ partKey: 'fill:' + parts.length, strokes: [{ color, points: polylineToPoints(ends, { width }) }] })
-                }
-            }
-            return parts
-        }
-        // A narrow shape may be entirely smaller than its selected outline
-        // width. Work in local axes so rotating it cannot change the fit.
-        const inverse = Mat.Inverse(this.transform)
-        let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity
-        const contours = body.map(stroke => stroke.points.map(({ x, y }) => {
-            const p = Mat.applyToPoint(inverse, { x: x * RM_SCALE, y: y * RM_SCALE })
-            x0 = Math.min(x0, p.x)
-            x1 = Math.max(x1, p.x)
-            y0 = Math.min(y0, p.y)
-            y1 = Math.max(y1, p.y)
-            return p
-        }))
-        const extent = Math.min(x1 - x0, y1 - y0)
-        if (!(extent > 0)) return []
-        const brush = Math.max(RM_SCALE / 4, Math.min(sw, extent / 2))
-        const width = tldrawWidthToRmMarkerWidth(brush)
-        const pitch = brush * 0.9
-        const toRm = this.pageMapper()
-        const color = fill === 'semi' ? 'white'
-            : fill === 'tint' || fill === 'solid'
-              ? labelBacking(shape.type, shape.props) ?? tintColor(shape.type, colorOf(shape))
-              : colorOf(shape)
-        return fillContours(contours, pitch).map((line, i) => ({
-            partKey: `fill:${i}`,
-            strokes: [{ points: polylineToPoints(line.map(toRm), { width }), color }],
-        }))
-    }
-
     private projectTextExtras(
         measured: NonNullable<ReturnType<typeof measureRichProjection>>,
         font: NonNullable<ReturnType<ProjectionFontLoader['get']>>,
@@ -199,22 +134,17 @@ export class ShapeInkProjector {
         color: string,
     ): GlyphPart[] {
         const extra: GlyphPart[] = measured.highlight.map(({ x, y, w, h }, i) => {
-            // A native yellow mark is transparent over ink and can survive
-            // separate stroke reuse. Inset ends to account for the round caps.
-            const thickness = Math.min(h * 0.82, w)
+            // Native highlighter segments have flat caps at the stored ends.
             const mid = y + h / 2
-            const points = mapToRmSpace([
-                { x: x + thickness / 2, y: mid },
-                { x: x + w - thickness / 2 + 0.01, y: mid },
-            ], transform)
+            const points = mapToRmSpace([{ x, y: mid }, { x: x + w, y: mid }], transform)
             return { partKey: `highlight:${i}`, strokes: [{
-                points: polylineToPoints(points, { width: tldrawWidthToRmMarkerWidth(thickness) }),
-                color: 'yellow', pen: Pen.HIGHLIGHTER_2,
+                points: polylineToPoints(points, { width: tldrawWidthToRmWidth(h) }),
+                color: 'yellow', pen: Pen.HIGHLIGHTER_2, argb: inlineHighlight,
             }] }
         })
         for (const { text, sourceIndex, x, baseline } of measured.markers) {
             const strokes = textToGlyphParts(font, { text, fontSize }, transform, color, {
-                spans: [{ text, x, y: 0, w: 0, h: 0, baseline }],
+                nib: 'fineliner', spans: [{ text, x, y: 0, w: 0, h: 0, baseline }],
             }).flatMap((part) => part.strokes)
             if (strokes.length) extra.push({ partKey: `marker:${sourceIndex}`, strokes })
         }
@@ -240,6 +170,7 @@ export class ShapeInkProjector {
         if ([...text].some((ch, i) => !/[\s\p{Default_Ignorable_Code_Point}]/u.test(ch) && !covered.has(i))) {
             return null
         }
+        paintLabel(shape, parts)
         return shape.type === 'text' ? parts : parts.map(part => ({ ...part, partKey: 'label:' + part.partKey }))
     }
 
@@ -287,7 +218,7 @@ export class ShapeInkProjector {
         }
         const fontSize = baseSize * scale
         const color = (shape.props as { labelColor?: string }).labelColor ?? colorOf(shape)
-        const parts = textToGlyphParts(font, { text, fontSize }, transform, color, { spans: measured.spans })
+        const parts = textToGlyphParts(font, { text, fontSize }, transform, color, { nib: 'fineliner', spans: measured.spans })
         parts.unshift(...this.projectTextExtras(measured, font, fontSize, transform, color))
         return parts
     }
@@ -298,38 +229,16 @@ function colorOf(shape: TLShape): string {
     return ((shape.props as { color?: string }).color ?? 'black') as string
 }
 
-// Native pages have a fixed palette. Keep the SDK's translucent backgrounds
-// distinct from their outlines and the ink that labels them.
-function tintColor(type: TLShape['type'], color: string) {
-    if (color === 'black') return type === 'note' ? 'yellow' : 'grey'
-    if (color === 'red' || color === 'orange') return 'light-red'
-    if (color === 'green' || color === 'blue') return 'light-' + color
-    return color
-}
-
-// SDK notes and translucent solid fills can share a native pen with a
-// visibly distinct label. Use a neutral backing only for these collisions.
-// Keep the outline, label, and explicit opaque fills in their authored colors.
-function labelBacking(type: TLShape['type'], saved: object) {
-    const props = saved as { color?: string; labelColor?: string; fill?: string; richText?: unknown; text?: string }
-    if (type !== 'note' && !(type === 'geo' && props.fill === 'solid')) return
-    const label = props.labelColor
-    if (!label || (type === 'note' && label === 'white')) return
-    const tint = tintColor(type, props.color ?? 'black')
-    if (tldrawColorToPenColor(label) !== tldrawColorToPenColor(tint) || !extractPlainText(props).trim()) return
-    return label === 'white' || label === 'yellow' ? 'grey' : 'white'
-}
-
 // A new version prevents reuse of old geometry on the next content edit.
 // Opening or replaying a page only restores its accepted projection.
 const PROJECTION_VERSION: Record<string, number> = {
-    text: 4,
-    geo: 7,
-    arrow: 7,
-    line: 5,
-    note: 7,
-    draw: 5,
-    highlight: 2,
+    text: 5,
+    geo: 8,
+    arrow: 8,
+    line: 6,
+    note: 8,
+    draw: 6,
+    highlight: 4,
 }
 
 export function projectionRevision(type: TLShape['type'], t: Mat, saved: object, route?: unknown): string {
@@ -341,10 +250,10 @@ export function projectionRevision(type: TLShape['type'], t: Mat, saved: object,
             : saved
     const json = JSON.stringify({
         v: PROJECTION_VERSION[type] ?? 1,
-        // Keep unrelated projection revisions byte-for-byte compatible.
-        backing: labelBacking(type, saved),
         p, route,
-        m: [t.a, t.b, t.c, t.d, Math.round(t.e * 100), Math.round(t.f * 100)],
+        // Position rounds on the native grid, after transforming each
+        // point. A small edit can cross that grid at any subpixel offset.
+        m: [t.a, t.b, t.c, t.d, t.e, t.f],
     })
     let hash = 0x811c9dc5
     for (let i = 0; i < json.length; i++) {

@@ -1,5 +1,6 @@
 import { canvasOps, expandCanvas } from './canvas-ops'
 import { Schema as S } from 'effect'
+import { checkProjectionCapacity } from '../../../packages/sync-engine/src/projection-capacity'
 import { itemRefKey } from '../../../packages/sync-engine/src/types'
 import type { applyOps, ApplyResult } from '../../../packages/sync-engine/src/apply-ops'
 import { checkText } from '../../../packages/sync-engine/src/page-text'
@@ -99,6 +100,11 @@ export function edits(view: Scene, operations: typeof ops.Type, seed?: string): 
     }
     for (const layer of toggled) {
         if (modified.has(layer)) throw new InputError('Change visibility separately from editing ink on the same layer.')
+    }
+    try { checkProjectionCapacity(view.doc, view.overlay, result) }
+    catch (error) {
+        if (error instanceof RangeError) throw new InputError(error.message)
+        throw error
     }
     return result
 }

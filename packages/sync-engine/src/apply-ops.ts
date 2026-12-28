@@ -4,6 +4,7 @@ import {
     TagType,
     writeBlocks,
     Pen,
+    PenColor,
     crdtId,
     crdtIdEquals,
     isEndMarker,
@@ -30,7 +31,7 @@ import {
     type RmBlock,
     tombstoneItem,
 } from '@weft/rm-format'
-import { tldrawColorToPenColor, type InkStroke } from '@weft/rm-ink/pure'
+import { projectedColor, projectedLine, projectedThickness, type InkStroke } from '@weft/rm-ink/pure'
 import { layerKey, RefResolver } from './refs'
 import { PaintEdit } from './paint-order'
 import { sameBytes } from './storage'
@@ -256,12 +257,25 @@ export function applyOps(
     return applyLocalOps(doc, overlay, ops, opts)
 }
 
-function writeInkColor(block: SceneLineItemBlock, argb?: number) {
-    if (argb === undefined) return
+function inkColorBytes(argb: number) {
     const data = new DataStream()
     data.writeTag(8, TagType.Byte4)
     data.writeUint32(argb)
-    block.extraValueData = data.getBytes()
+    return data.getBytes()
+}
+
+/** All bytes that a new v2 line can reproduce. Protect an unknown
+ * extension before attempting either reuse or replacement. */
+export function knownLineEncoding(block: SceneLineItemBlock): boolean {
+    const extra = block.extraValueData
+    return block.version.current === 2 && block.version.min <= 2 && !block.headerExtension && !block.extraData.length &&
+        (block.line?.color === PenColor.HIGHLIGHT
+            ? extra.length === 6 && extra[0] === 0x84 && extra[1] === 0x01
+            : !extra.length)
+}
+
+function writeInkColor(block: SceneLineItemBlock, argb?: number) {
+    if (argb !== undefined) block.extraValueData = inkColorBytes(argb)
 }
 
 function requireImageQuad(vertices: number[], indices: number[]) {
@@ -509,6 +523,16 @@ function applyLocalOps(
                     }
                     break
                 }
+                if (existing && op.exactProjection) {
+                    const refs = new RefResolver(doc)
+                    for (const part of existing.rendered) for (const ref of part.items) {
+                        const id = refs.toId(ref)
+                        const block = id && items.line(id)
+                        if (!block?.line || block.deletedLength || !knownLineEncoding(block)) {
+                            throw Error('A native mark in this shape has a missing or unsupported encoding')
+                        }
+                    }
+                }
                 if (op.onNewLayer && (!newLayer || op.layer)) throw Error('Expected a layer created in this batch')
                 const layer = op.onNewLayer ? layerIdToRef(doc, newLayer!) : op.layer ? resolve(op.layer) : existing?.layer
                 // A peer can retire the selected layer before a *new* pen
@@ -575,7 +599,7 @@ function applyLocalOps(
                             const id = resolver.toId(ref)
                             const block = id ? items.line(id) : null
                             if (!block || !block.line || block.deletedLength > 0 ||
-                                (op.exactProjection && !matchesProjectedStroke(block.line, next.strokes[i]!, opts.pen))) {
+                                (op.exactProjection && !matchesProjectedStroke(block.line, next.strokes[i]!, opts.pen, block.extraValueData))) {
                                 allLive = false
                                 break
                             }
@@ -615,32 +639,15 @@ function applyLocalOps(
                 // Rounding is safe ONLY here, where the rounded value becomes
                 // the item's canonical origin everywhere (2dp survives the
                 // float32 store round-trip bit-exactly).
-                const flatStrokes = freshParts
-                    .flatMap((p) => p.strokes)
-                    .map((s) => ({
-                        ...s,
-                        points: s.points.map((pt) => ({
-                            ...pt,
-                            x: Math.round(pt.x * 100) / 100,
-                            y: Math.round(pt.y * 100) / 100,
-                        })),
-                    }))
-                const lines = flatStrokes.map((stroke): Line => ({
-                    kind: 'line' as const,
-                    // per-stroke pen (e.g. highlighter) overrides the
-                    // session default; both fall back to the marker
-                    tool: stroke.pen ?? opts.pen ?? Pen.MARKER_2,
-                    color: tldrawColorToPenColor(stroke.color),
-                    thicknessScale: 2,
-                    startingLength: 0,
-                    timestamp: { part1: 0, part2: 1 }, // replaced by appendLines
-                    moveId: null,
-                    points: stroke.points,
-                }))
+                const flatStrokes = freshParts.flatMap(part => part.strokes)
+                const lines = flatStrokes.map(stroke => projectedLine(stroke, opts.pen))
                 const blocks = appendFresh ? appendFresh(lines) : doc.appendLines(lines, {
                     authorUuid: opts.authorUuid, ...(parentId ? { parentId } : {}),
                 })
-                for (const block of blocks) items.added(block)
+                for (const [i, block] of blocks.entries()) {
+                    writeInkColor(block, flatStrokes[i]!.argb)
+                    items.added(block)
+                }
                 const resolver = new RefResolver(doc) // author table stable post-append
                 if (existing) {
                     // Native Undo can free a clock still named by the old overlay.
@@ -979,10 +986,12 @@ function applyLocalOps(
 
 // Compare the native representation after coordinate rounding and v2 sample
 // packing. A matching part hash alone cannot establish ownership or exactness.
-export function matchesProjectedStroke(line: Line, stroke: InkStroke, pen = Pen.MARKER_2) {
+export function matchesProjectedStroke(line: Line, stroke: InkStroke, pen = Pen.MARKER_2, extra?: Uint8Array) {
     const stored = (n: number) => Math.fround(Math.round(n * 100) / 100)
-    return line.tool === (stroke.pen ?? pen) && line.thicknessScale === 2 && line.startingLength === 0 &&
-        line.color === tldrawColorToPenColor(stroke.color) && line.points.length === stroke.points.length &&
+    return line.tool === (stroke.pen ?? pen) && line.thicknessScale === projectedThickness(stroke, pen) &&
+        line.startingLength === 0 && line.color === projectedColor(stroke) &&
+        (stroke.argb === undefined ? !extra?.length : !!extra && sameBytes(extra, inkColorBytes(stroke.argb))) &&
+        line.points.length === stroke.points.length &&
         stroke.points.every((p, k) => {
             const q = line.points[k]!
             return Math.fround(q.x) === stored(p.x) && Math.fround(q.y) === stored(p.y) &&
@@ -1005,8 +1014,12 @@ export function hashStrokes(strokes: InkStroke[], pen: Pen = Pen.MARKER_2): stri
     }
     mix(strokes.length)
     for (const stroke of strokes) {
-        mix(tldrawColorToPenColor(stroke.color))
+        mix(projectedColor(stroke))
         mix(stroke.pen ?? pen)
+        // Keep accepted palette strokes compatible with the original v2 hash.
+        if (stroke.argb !== undefined) mix(stroke.argb)
+        const thickness = projectedThickness(stroke, pen)
+        if (thickness !== 2) mix(thickness)
         mix(stroke.points.length)
         for (const p of stroke.points) {
             coord(p.x)

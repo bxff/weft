@@ -5,10 +5,11 @@
  */
 
 import {
+    b64Vecs,
     EASINGS,
     getPointsFromDrawSegments,
     getStrokePoints,
-    type TLDrawShape,
+    type TLDrawShape, type TLHighlightShape,
     type StrokeOptions,
     type StrokePoint,
     type PathBuilder,
@@ -18,9 +19,28 @@ import type { PathCommand } from './path'
 /** Extract raw input points from a draw shape's (compressed) segments.
  *  scaleX/scaleY are how tldraw 5 stores a RESIZE; ignoring them projects a
  *  resized stroke at its original size. */
-export function drawShapeRawPoints(shape: TLDrawShape): { x: number; y: number; z: number }[] {
-    const props = shape.props as { segments: unknown; scaleX?: number; scaleY?: number }
-    const vecs = getPointsFromDrawSegments(props.segments as never, props.scaleX ?? 1, props.scaleY ?? 1)
+export function drawShapeRawPoints(shape: TLDrawShape | TLHighlightShape): { x: number; y: number; z: number }[] {
+    const { segments, scaleX = 1, scaleY = 1 } = shape.props
+    // getPointsFromDrawSegments expands straight segments before returning.
+    // Bound both the decoder and the SDK's per-segment spread in advance.
+    let inputs = 0, expanded = 0
+    const tooLong = () => RangeError('Freehand stroke is too long for a native page. Simplify the path.')
+    for (const { path, dim = 3, type } of segments) {
+        // First vector is float32, followed by float16 deltas.
+        const bytes = path.length * 3 / 4 - (path.endsWith('==') ? 2 : path.endsWith('=') ? 1 : 0)
+        let count = Math.max(0, Math.ceil(bytes / (2 * dim)) - 1)
+        inputs += count
+        if (inputs > 262144 || count > 65536) throw tooLong()
+        if (type === 'straight' && count >= 2) {
+            const [a, b] = b64Vecs.decodePoints(path, dim)
+            const distance = Math.hypot(b!.x * scaleX - a!.x * scaleX, b!.y * scaleY - a!.y * scaleY)
+            if (!Number.isFinite(distance)) throw tooLong()
+            count = distance === 0 ? 1 : 2 + Math.max(4, Math.floor(distance / 16))
+        }
+        expanded += count
+        if (count > 65536 || expanded > 262144) throw tooLong()
+    }
+    const vecs = getPointsFromDrawSegments(segments, scaleX, scaleY)
     return vecs.map((v) => ({ x: v.x, y: v.y, z: (v as { z?: number }).z ?? 0.5 }))
 }
 
@@ -32,7 +52,7 @@ export function freehandStrokePoints(
     const pts = getStrokePoints(rawPoints, options)
     const { size = 16, thinning = 0.5, simulatePressure = true, easing = t => t, start = {}, end = {} } = options
     if (pts.length === 0) return pts
-    // The 5.6 SDK exposes the streamed centerline but keeps its width buffer
+    // The 5.7 SDK exposes the streamed centerline but keeps its width buffer
     // private. Retain the previous width mapping, including public taper options.
     const radius = (pressure: number) => size * easing(0.5 + thinning * (pressure - 0.5))
     if (!simulatePressure && pts[pts.length - 1]!.runningLength < size) {

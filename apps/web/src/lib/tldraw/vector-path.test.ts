@@ -4,9 +4,9 @@ import {
     b64Vecs, DefaultDashStyle, DefaultFillStyle, DefaultSizeStyle, DEFAULT_THEME, DrawShapeUtil, GeoShapeGeoStyle,
     GeoShapeUtil, LineShapeUtil, Mat, toRichText, type Editor, type TLGeoShape, type TLLineShape,
 } from 'tldraw'
-import { RmDocument } from '@weft/rm-format'
+import { crdtIdKey, RmDocument } from '@weft/rm-format'
 import { flattenCubic, RM_SCALE } from '@weft/rm-ink'
-import { rasterizePaperProInk } from '@weft/rm-ink/paper-pro'
+import { rasterizePaperProInk, readViewerInkArgb } from '@weft/rm-ink/paper-pro'
 import { applyOps } from '../../../../../packages/sync-engine/src/apply-ops'
 import { createHeadlessProjector } from './headless-projection'
 import { ShapeInkProjector } from './shape-projection'
@@ -157,8 +157,11 @@ test('coincident and sub-quantum line handles leave a visible round cap after na
             shapeId: origin.id, x: 0, y: 0, rotation: 0, kind: 'line', props, renderRevision,
             version: { ts: 1, actor: authorUuid },
         } }], { authorUuid })
-        const strokes = [...RmDocument.parse(doc.serialize()).tree().walk()].flatMap(([, line]) =>
-            line.kind === 'line' ? [{ line }] : [])
+        const parsed = RmDocument.parse(doc.serialize())
+        const colors = new Map(parsed.blocks.flatMap(b => b.type === 'sceneLineItem'
+            ? [[crdtIdKey(b.itemId), readViewerInkArgb(b.extraValueData)] as const] : []))
+        const strokes = [...parsed.tree().walk()].flatMap(([id, line]) =>
+            line.kind === 'line' ? [{ line, argb: colors.get(crdtIdKey(id))! }] : [])
         for (const { line } of strokes) {
             expect(line.points.some(p => p.x !== line.points[0]!.x || p.y !== line.points[0]!.y)).toBe(true)
         }

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { DefaultFillStyle, Mat, b64Vecs, defaultGeoTypeDefinitions, type TLGeoShape } from 'tldraw'
+import { createTLStore, GeoShapeUtil, DefaultFillStyle, Mat, b64Vecs, defaultGeoTypeDefinitions, type TLGeoShape } from 'tldraw'
 import { RmDocument } from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink'
 import { itemRefKey, RefResolver, type LocalOp, type OverlayDocument } from '@weft/sync-engine'
@@ -46,7 +46,10 @@ test('only closed freehand paths, sticky notes and closed arrowheads get fill in
     const path = b64Vecs.encodePoints(vertices.map(p => ({ ...p, z: 0.5 })))
     const draw = { size: 'm', dash: 'solid', isComplete: true, segments: [{ type: 'free', path }] }
     const line = { vertices: vertices.slice(0, 2) }
-    expect(project('note', {}, { vertices, isClosed: true }).length).toBeGreaterThan(1)
+    const note = project('note', {}, { vertices, isClosed: true })
+    expect(note).toHaveLength(1)
+    expect(note[0]!.some(p => p.y * RM_SCALE > 140)).toBe(true)
+    expect(note[0]!.every(p => p.x > 0 && p.x * RM_SCALE < 200)).toBe(true)
     for (const fill of DefaultFillStyle.values) {
         expect(project('draw', { ...draw, fill, isClosed: false }, null)).toHaveLength(1)
         expect(project('draw', { ...draw, fill, isClosed: true }, null).length > 1).toBe(fill !== 'none')
@@ -70,36 +73,54 @@ test('a borderless rectangle exports only its fill strokes', () => {
     }
 })
 
-test('the sync guide’s 40 × 24 rectangle becomes eight diagonals and one outline in the .rm file', () => {
+test('the sync guide’s 40 × 24 rectangle has one paper base, 15 three-dash tiles and one outline', () => {
     const props = { geo: 'rectangle', dash: 'solid', fill: 'pattern', scale: 1, size: 'm', w: 40, h: 24, growY: 0 }
     const shape = { id: 'shape:demo', props } as TLGeoShape
     const geometry = defaultGeoTypeDefinitions.rectangle.getPath(40, 24, shape).toGeometry()
     const lines = project('geo', props, geometry)
-    expect(lines).toHaveLength(9)
-    const diagonals = lines.filter(line => line.every(p =>
-        Math.abs(p.x + p.y - line[0]!.x - line[0]!.y) * RM_SCALE < 0.02))
-    expect(diagonals).toHaveLength(8)
-    expect(project('geo', { ...props, dash: 'none' }, geometry)).toEqual(diagonals)
+    expect(lines).toHaveLength(47)
+    expect(lines[0]!.length).toBeGreaterThan(20)
+    expect(lines.at(-1)!.some(p => p.x === 0)).toBe(true)
+    const tiles = new Set<string>()
+    for (const line of lines.slice(1, -1)) {
+        expect(line).toHaveLength(2)
+        const a = line[0]!, b = line[1]!
+        const x = a.x * RM_SCALE, y = a.y * RM_SCALE
+        const i = Math.floor(x / 8), j = Math.floor(y / 8)
+        const k = Math.round(((x - 8 * i) * 1.5 - 1) / 4)
+        expect(k >= 0 && k <= 2).toBe(true)
+        expect(x).toBeCloseTo(i * 8 + (1 + 4 * k) * 2 / 3)
+        expect(y).toBeCloseTo(j * 8 + (3 + 4 * k) * 2 / 3)
+        expect(b.x * RM_SCALE).toBeCloseTo(i * 8 + (3 + 4 * k) * 2 / 3)
+        expect(b.y * RM_SCALE).toBeCloseTo(j * 8 + (1 + 4 * k) * 2 / 3)
+        tiles.add([i, j, k].join())
+    }
+    expect(tiles.size).toBe(45)
+    expect(project('geo', { ...props, dash: 'none' }, geometry)).toEqual(lines.slice(0, -1))
 })
 
-test('pattern fill stays clipped, evenly spaced and diagonal in the rotated shape', () => {
+test('pattern stays clipped to a scaled, rotated shape and maintains the local tile phase', () => {
     const transform = Mat.Translate(320, 90).rotate(Math.PI / 3)
     const inverse = Mat.Inverse(transform)
-    // The writer rounds each endpoint coordinate to 0.01 native units.
     const tolerance = 0.02 * RM_SCALE
     for (const scale of [1, 1.5]) {
         const props = { geo: 'rectangle', dash: 'none', fill: 'pattern', scale, size: 'm', w: 200, h: 150, growY: 0 }
-        const lines = project('geo', props, { vertices, isClosed: true }, transform)
-        const offsets = lines.map(line => {
+        const [base, ...lines] = project('geo', props, { vertices, isClosed: true }, transform)
+        expect(base!.length).toBeGreaterThan(90)
+        expect(lines.length).toBeGreaterThan(550)
+        const rows = new Set<number>()
+        for (const line of lines) {
             const local = line.map(p => Mat.applyToPoint(inverse, { x: p.x * RM_SCALE, y: p.y * RM_SCALE }))
             const offset = local[0]!.x + local[0]!.y
-            expect(local.every(p => p.x > 0 && p.x < 200 && p.y > 0 && p.y < 150)).toBe(true)
-            // No connector from the end of one diagonal to the next.
+            const row = Math.round(offset / scale * 3 / 8)
+            expect(Math.abs(offset - row * scale * 8 / 3)).toBeLessThan(tolerance)
+            rows.add(row)
+            const radius = line[0]!.width * RM_SCALE / 8 - tolerance
+            expect(local.every(p => p.x >= radius && p.x <= 200 - radius && p.y >= radius && p.y <= 150 - radius)).toBe(true)
             expect(local.every(p => Math.abs(p.x + p.y - offset) < tolerance)).toBe(true)
-            return offset
-        }).sort((a, b) => a - b)
-        expect(offsets.length).toBeGreaterThan(25)
-        expect(offsets.every((value, i) => !i || Math.abs(value - offsets[i - 1]! - 8 * scale) < tolerance)).toBe(true)
+            expect(local[1]!.x - local[0]!.x).toBeLessThan(4 * scale / 3 + tolerance)
+        }
+        expect(rows.size).toBeGreaterThan(80)
     }
 })
 
@@ -154,4 +175,52 @@ test('an unpainted rectangle keeps its stored slot through native replay and del
     applyOps(doc, overlay, [{ type: 'remove-shape', shapeId: empty.id, version: { ...version, ts: 2 } }], { authorUuid })
     shapes = shapes.filter(s => s.id !== empty.id)
     replay([box.id, loose.id])
+})
+
+test('a rejected fill keeps the entire batch until the user corrects it, including order and the latest pose', async () => {
+    const store = createTLStore()
+    const make = (i: number, h: number) => ({
+        id: 'shape:card' + i, index: 'a' + i, type: 'geo', typeName: 'shape', parentId: 'page:main',
+        x: 0, y: 0, rotation: 0, opacity: 1, isLocked: false, meta: {},
+        props: { ...GeoShapeUtil.prototype.getDefaultProps(), w: 40, h, fill: 'fill', dash: 'solid' },
+    }) as TLGeoShape
+    const first = make(1, 40), second = make(2, 15000)
+    store.put([first, second])
+    const editor = {
+        store, getShape: (id: TLGeoShape['id']) => store.get(id), inputs: { getIsPointing: () => false },
+        getCurrentPageShapesSorted: () => [first, second], getEditingShapeId: () => null,
+        getShapePageTransform: (s: TLGeoShape) => Mat.Translate(s.x, s.y),
+        getShapeGeometry: (shape: TLGeoShape) => defaultGeoTypeDefinitions.rectangle
+            .getPath(shape.props.w, shape.props.h, shape).toGeometry(),
+    }
+    const version = { actor: authorUuid, ts: 1 }
+    const doc = RmDocument.empty(authorUuid), overlay: OverlayDocument = { shapes: [] }
+    const pending = new Map([first, second].map(s => [s.id, { kind: 'overlay', projection: 'content', version }]))
+    const orderedInk = new Set([first.id])
+    const errors: string[] = [], status: boolean[] = []
+    let saves = 0
+    const controller = Object.assign(Object.create(StudioController.prototype), {
+        editor, session: { document: doc, currentOverlay: overlay }, pending, orderedInk,
+        opts: { notebook: { pendingShapes: (v: boolean) => status.push(v), status: (v: { error: string }) => errors.push(v.error) } },
+        overlayLayers: new Map(), textCommands: [], pendingCommands: new Set(),
+        capturePaintOrder: () => false, applyDeferredOpacity: () => {}, rebuildSceneWhenIdle: () => {},
+        applyLocal: async (ops: LocalOp[]) => { saves++; applyOps(doc, overlay, ops, { authorUuid }) },
+    })
+    await expect(controller.flush()).rejects.toThrow(/too complex/)
+    expect(controller.hasUnsavedEdits).toBe(true)
+    expect(pending.size).toBe(2)
+    expect(orderedInk.has(first.id)).toBe(true)
+    expect(saves).toBe(0)
+    expect(status).toEqual([])
+    expect(errors[0]).toMatch(/unsaved.*Reduce/)
+    store.put([{ ...first, x: 24 }, make(2, 40)])
+    await controller.flush()
+    expect(saves).toBe(1)
+    expect(controller.hasUnsavedEdits).toBe(false)
+    expect(status).toEqual([false])
+    expect(overlay.shapes.map(s => [s.shapeId, s.x])).toEqual([[first.id, 24], [second.id, 0]])
+    expect([...RmDocument.parse(doc.serialize()).tree().walk()].length).toBeGreaterThanOrEqual(4)
+    await controller.flush()
+    expect(saves).toBe(1)
+    store.dispose()
 })

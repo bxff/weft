@@ -9,7 +9,7 @@
 import type { Font, Path } from 'opentype.js'
 import type { Xy } from './points'
 import { polylineToPoints, type InkStroke } from './points'
-import { tldrawWidthToRmMarkerWidth, rmMarkerWidthToRadius, RM_SCALE } from './pen'
+import { tldrawWidthToRmMarkerWidth, tldrawWidthToRmWidth, rmMarkerWidthToRadius, RM_SCALE } from './pen'
 import { insetGlyphFill } from './glyph-fill'
 import { mapToRmSpace, type ShapeTransform } from './transform'
 
@@ -219,6 +219,8 @@ export function fillContours(contours: Xy[][], pitch: number): Xy[][] {
  * the letter by tracing a marker centered on its outer and inner boundaries.
  */
 export interface TextBox {
+    /** Select width encoding and contour inset together. Legacy callers use Marker. */
+    nib?: 'marker' | 'fineliner'
     /** Wrap width in the SAME units as fontSize (shape-local px, scale folded
      *  in). Omit / non-finite for autoSize text: only explicit '\n' break. */
     width?: number
@@ -328,11 +330,11 @@ function decorationLines(font: Font, size: number, marks: NonNullable<MeasuredSp
     const lines: { offset: number; width: number }[] = []
     if (marks.underline) lines.push({
         offset: -metric(post?.underlinePosition, -0.12),
-        width: tldrawWidthToRmMarkerWidth(Math.max(0.3, metric(post?.underlineThickness, 0.05))),
+        width: Math.max(0.3, metric(post?.underlineThickness, 0.05)),
     })
     if (marks.strike) lines.push({
         offset: -metric(os2?.yStrikeoutPosition, 0.30),
-        width: tldrawWidthToRmMarkerWidth(Math.max(0.3, metric(os2?.yStrikeoutSize, 0.05))),
+        width: Math.max(0.3, metric(os2?.yStrikeoutSize, 0.05)),
     })
     return lines
 }
@@ -357,6 +359,8 @@ export function textToGlyphParts(
     const advanceOf = (ch: string) => glyphAdvance(font, fontSize, ch)
     const wrapW = box.width && box.width > 0 ? box.width : Infinity
     const align = box.align ?? 'start'
+    const wireWidth = box.nib === 'fineliner' ? tldrawWidthToRmWidth : tldrawWidthToRmMarkerWidth
+    const radius = box.nib === 'fineliner' ? (width: number) => width * RM_SCALE / 8 : rmMarkerWidthToRadius
 
     const parts: GlyphPart[] = []
     const clusters = sourceClusters(layout.text)
@@ -371,7 +375,7 @@ export function textToGlyphParts(
         const strokes: InkStroke[] = []
         const composed = cluster?.composed && face.charToGlyphIndex?.(cluster.composed) ? cluster.composed : undefined
         if (fallback) {
-            const width = tldrawWidthToRmMarkerWidth(fallback.width)
+            const width = wireWidth(fallback.width)
             for (const path of fallback.paths) {
                 strokes.push({ points: polylineToPoints(mapToRmSpace(path, shape), { width }), color })
             }
@@ -380,9 +384,9 @@ export function textToGlyphParts(
             const glyph = face.charToGlyph(ch)
             const path = glyph.getPath(x, baseline, size)
             const strokeWidth = Math.max(0.3, size * 0.04)
-            const width = tldrawWidthToRmMarkerWidth(strokeWidth)
+            const width = wireWidth(strokeWidth)
             const widths = [...new Set([width, Math.max(1, Math.floor(width / 2)), 1])]
-            const radii = widths.map(rmMarkerWidthToRadius)
+            const radii = widths.map(radius)
             const contours = extractContours(path).filter((c) => c.length >= 4)
             for (const { paths, widthIndex } of insetGlyphFill(contours, radii)) {
                 for (const path of paths) {
@@ -402,7 +406,7 @@ export function textToGlyphParts(
             for (const { offset, width } of lines ?? []) {
                 const y = baseline + offset
                 strokes.push({
-                    points: polylineToPoints(mapToRmSpace([{ x, y }, { x: decorationEnd, y }], shape), { width }),
+                    points: polylineToPoints(mapToRmSpace([{ x, y }, { x: decorationEnd, y }], shape), { width: wireWidth(width) }),
                     color,
                 })
             }

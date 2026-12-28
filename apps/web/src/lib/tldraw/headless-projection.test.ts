@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { GeoShapeUtil, NoteShapeUtil, toRichText } from 'tldraw'
-import { RM_SCALE, tldrawColorToPenColor } from '@weft/rm-ink'
+import { DEFAULT_THEME, DefaultColorStyle, GeoShapeUtil, getColorValue, NoteShapeUtil, toRichText } from 'tldraw'
+import { RM_SCALE } from '@weft/rm-ink'
 import { createHeadlessProjector } from './headless-projection'
 
 const origin = { id: 'shape:example', x: 15, y: -6, rotation: Math.PI / 2 }
@@ -43,7 +43,7 @@ test('plain text uses the regular face once, with stable glyph keys across TipTa
     expect(reads).toEqual(['sans'])
 })
 
-test('a label remains legible when its SDK tint and glyphs would use the same native pen', () => {
+test('note, outline and label paint keep the SDK colors even where the old pen palette collided', () => {
     const project = createHeadlessProjector(() => {
         const path = new URL('../../../static/fonts/projection/WeftOverlaySans.woff', import.meta.url)
         return Uint8Array.from(readFileSync(path)).buffer
@@ -54,20 +54,30 @@ test('a label remains legible when its SDK tint and glyphs would use the same na
             : NoteShapeUtil.prototype.getDefaultProps()
         const props = { ...defaults, font: 'sans', richText: toRichText(text), color, labelColor }
         const { parts } = project({ ...origin, type, props })
-        const pen = (key: string) => parts.find(p => p.partKey.startsWith(key))?.strokes[0]?.color
-        return [pen('fill:'), pen('contour:'), pen('label:glyph:')]
+        const paint = (key: string) => parts.find(p => p.partKey.startsWith(key))?.strokes[0]?.argb
+        return [paint('fill:'), paint('contour:'), paint('label:glyph:')]
+    }
+    const palette = DEFAULT_THEME.colors.light
+    const value = (color: string, variant: Parameters<typeof getColorValue>[2]) =>
+        Number.parseInt('ff' + getColorValue(palette, color, variant).slice(1), 16)
+    for (const color of DefaultColorStyle.values) {
+        const solid = value(color, 'solid')
+        expect(pens('geo', color, color)).toEqual([value(color, 'semi'), solid, solid])
+        expect(pens('geo', color, color, 'fill')).toEqual([value(color, 'fill'), solid, solid])
+        expect(pens('geo', color, color, 'solid', '')).toEqual([value(color, 'semi'), solid, undefined])
+        expect(pens('note', color, 'black')).toEqual([value(color, 'noteFill'), undefined, value(color, 'noteText')])
+        for (const label of DefaultColorStyle.values) {
+            expect(pens('geo', color, label)).toEqual([value(color, 'semi'), solid, value(label, 'solid')])
+            if (label !== 'black') {
+                expect(pens('note', color, label)).toEqual([value(color, 'noteFill'), undefined, value(label, 'fill')])
+            }
+        }
     }
     for (const [type, color, label] of [
         ['geo', 'black', 'grey'], ['geo', 'violet', 'light-violet'], ['geo', 'blue', 'light-blue'],
         ['note', 'black', 'yellow'], ['note', 'light-red', 'light-red'],
     ] as const) {
         const [background, , glyph] = pens(type, color, label)
-        expect(glyph).toBe(label)
-        expect(background).toBeDefined()
-        expect(tldrawColorToPenColor(background!)).not.toBe(tldrawColorToPenColor(label))
+        expect(background).not.toBe(glyph)
     }
-    expect(pens('geo', 'violet', 'violet')).toEqual(['white', 'violet', 'violet'])
-    expect(pens('geo', 'violet', 'violet', 'fill')).toEqual(['violet', 'violet', 'violet'])
-    expect(pens('geo', 'violet', 'violet', 'solid', '')).toEqual(['violet', 'violet', undefined])
-    expect(pens('geo', 'red', 'black')).toEqual(['light-red', 'red', 'black'])
 })

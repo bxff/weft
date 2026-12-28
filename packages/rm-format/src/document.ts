@@ -35,14 +35,21 @@ function lastSceneId({ itemId, deletedLength }: { itemId: CrdtId; deletedLength:
 export class RmDocument {
     readonly blocks: RmBlock[]
 
-    private constructor(blocks: RmBlock[], private clockFloor = 0, readonly readOnly = false) {
+    #parsedLength: number | undefined
+
+    private constructor(blocks: RmBlock[], private clockFloor = 0, readonly readOnly = false, length?: number) {
         this.blocks = blocks
+        this.#parsedLength = length
     }
+
+    /** Only available until the first write intent. A journal may expose
+     * an edited in-memory page while its latest commit is still pending. */
+    get sourceByteLength() { return this.#parsedLength }
 
     static parse(data: ArrayBuffer | Uint8Array): RmDocument
     static parse(data: ArrayBuffer | Uint8Array, options?: ReadOptions): RmDocument
     static parse(data: ArrayBuffer | Uint8Array, options?: ReadOptions): RmDocument {
-        return new RmDocument([...readBlocks(data, options)], 0, options?.readOnly)
+        return new RmDocument([...readBlocks(data, options)], 0, options?.readOnly, options?.legacy ? undefined : data.byteLength)
     }
 
     /** Create the minimal valid empty page (mirrors xochitl's structure). */
@@ -52,6 +59,7 @@ export class RmDocument {
 
     assertWritable(): void {
         if (this.readOnly) throw new Error('Read-only native page')
+        this.#parsedLength = undefined
     }
 
     serialize(): Uint8Array {

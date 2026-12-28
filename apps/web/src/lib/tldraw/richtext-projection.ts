@@ -112,7 +112,7 @@ export function measureRichProjection(editor: Editor, fonts: ProjectionFontLoade
                         text: char, sourceIndex: index,
                         x: (rect.left - scene.left) * spanScale, y, w: rect.width * spanScale, h: rect.height * spanScale,
                         font: face, fontSize: size * spanScale, baseline: y + ascent * spanScale, decorations,
-                        ...(link ? { color: 'blue' } : {}),
+                        ...(link ? { color: 'link' } : {}),
                     })
                     if (highlighted) {
                         const { x, y, w, h } = spans[spans.length - 1]!
