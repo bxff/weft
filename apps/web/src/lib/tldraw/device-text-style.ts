@@ -1,18 +1,13 @@
 /**
- * The device-text stylesheet: one set of CSS rules, derived from the metrics
- * in text-metrics.ts, applied to both the static rich-text HTML and the
- * TipTap editor (they share the .tl-rich-text DOM), so entering edit mode
- * cannot shift the text; both match layoutText(), which positions ink anchors.
- *
- * Vertical model (uniform-glyph): every line is a lineStride-tall box; each
- * block adds marginTop(size) — body 19.6, h1 89.2, h2 54.4, h3 36.2 ink.
+ * Use the saved column's metrics for the TipTap editing layer.
+ * Browser font substitution can still change wrapping and caret positions.
  *
  * tldraw's label CSS centers content (built for note/geo labels); the
  * scoped overrides below pin the column to the top-left instead.
  */
 
 import { RM_SCALE } from '@weft/rm-ink'
-import { DEVICE_TEXT_LEFT_MARGIN_INK, metricsFor, nativeBulletGlyph } from './text-metrics'
+import { DEVICE_TEXT_LEFT_MARGIN_INK, metricsFor } from './text-metrics'
 
 const S = RM_SCALE
 const px = (ink: number) => `${(ink * S).toFixed(3)}px`
@@ -20,22 +15,11 @@ export const DEVICE_TEXT_INK = '#000000'
 
 
 const body = metricsFor(1)
-const bold = metricsFor(3)
 const h1 = metricsFor(2) // legacy heading = size 1 (XL serif)
 const h2 = metricsFor(1, 3) // size 3: large serif
 const h3 = metricsFor(1, 2) // size 2: medium bold sans
 const bullet = metricsFor(4)
-const bullet2 = metricsFor(5)
-const bulletStep = bullet2.indentInk - bullet.indentInk
-const bulletContent = (depth: number) => JSON.stringify(nativeBulletGlyph(depth))
-const oldNumberedItem = ":has(> p:is([data-device-style='10'], [data-device-style='11']))"
-const bulletOffset = (offset?: number) =>
-    `[data-device-list-depth-offset${offset === undefined ? '' : `='${offset}'`}]:not(${oldNumberedItem})`
 const checkbox = metricsFor(6)
-const checkbox2 = metricsFor(8)
-const numbered = metricsFor(10)
-const numbered2 = metricsFor(11)
-
 const SCOPE = `.tl-shape[data-shape-type='device-text']`
 
 /* first-child margins are zeroed below: the device puts the first
@@ -81,7 +65,8 @@ ${SCOPE} .tl-rich-text p {
     min-height: 1lh;
     padding-left: ${px(DEVICE_TEXT_LEFT_MARGIN_INK)};
 }
-${SCOPE} .tl-rich-text li > p {
+${SCOPE} .tl-rich-text li > p,
+${SCOPE} .tl-rich-text li > div > p {
     padding-left: 0;
 }
 ${headingRule('h1', h1)}
@@ -143,158 +128,65 @@ ${SCOPE} .tl-rich-text ol {
     margin: ${px(body.marginTopInk)} 0 0 0;
     padding: 0;
     text-align: inherit;
-    counter-reset: weft-ol;
-    --weft-parent-depth-offset: 0;
 }
-${SCOPE} .tl-rich-text li {
+${SCOPE} .tl-rich-text li[data-weft-marker] {
+    display: block;
     position: relative;
-    padding-left: ${px(bullet.indentInk)};
+    padding-left: var(--weft-item-indent);
 }
 ${SCOPE} .tl-rich-text li + li {
     margin-top: ${px(body.marginTopInk)};
 }
-${SCOPE} .tl-rich-text li > p {
+${SCOPE} .tl-rich-text li > p:first-child,
+${SCOPE} .tl-rich-text li > div > p:first-child {
     margin-top: 0;
 }
-${SCOPE} .tl-rich-text li > ul,
-${SCOPE} .tl-rich-text li > ol {
-    margin-top: ${px(body.marginTopInk)};
-}
-/* An imported paragraph can skip a nesting level or start without a parent.
-   The saved offset fills that gap, but a child already inherits its parent's
-   offset through indentation. Add only the difference at each <li>. */
-${SCOPE} .tl-rich-text ul > li {
-    --weft-recorded-depth-offset: 0;
-    --weft-list-depth-offset: var(--weft-recorded-depth-offset);
-    --weft-list-indent-delta: calc((var(--weft-list-depth-offset) - var(--weft-parent-depth-offset, 0)) * ${px(bulletStep)});
-    padding-left: calc(${px(bullet.indentInk)} + var(--weft-list-indent-delta));
-}
-/* A converted ordered item can still carry its old attribute until save. */
-${SCOPE} .tl-rich-text ul > li${oldNumberedItem} {
-    --weft-list-depth-offset: 0;
-}
-${SCOPE} .tl-rich-text ul > li > ul {
-    --weft-parent-depth-offset: var(--weft-list-depth-offset);
-}
-${SCOPE} .tl-rich-text ul > li::before {
-    content: ${bulletContent(0)};
+${SCOPE} .tl-rich-text li[data-weft-marker]:not([data-weft-marker=''])::before {
+    content: attr(data-weft-marker);
     position: absolute;
-    left: calc(${px(bullet.marker!.xInk)} + var(--weft-list-indent-delta));
     top: 0;
+    left: calc(var(--weft-item-indent) - ${px(bullet.indentInk - bullet.marker!.xInk)});
+    direction: ltr;
 }
-${SCOPE} .tl-rich-text ul ul > li {
-    padding-left: calc(${px(bulletStep)} + var(--weft-list-indent-delta));
-}
-${SCOPE} .tl-rich-text ul ul > li::before {
-    content: ${bulletContent(1)};
-    left: calc(${px(bullet2.marker!.xInk - bullet.indentInk)} + var(--weft-list-indent-delta));
-}
-${SCOPE} .tl-rich-text ul ul ul > li::before {
-    content: ${bulletContent(2)};
-}
-${SCOPE} .tl-rich-text ul ul ul ul > li::before,
-${SCOPE} .tl-rich-text ul > li${bulletOffset()}::before {
-    content: ${bulletContent(3)};
-}
-${SCOPE} .tl-rich-text ul > li${bulletOffset(1)}:not(li li)::before {
-    content: ${bulletContent(1)};
-}
-${SCOPE} .tl-rich-text ul > li${bulletOffset(2)}:not(li li)::before,
-${SCOPE} .tl-rich-text ul ul > li${bulletOffset(1)}:not(ul ul ul > li)::before {
-    content: ${bulletContent(2)};
-}
-
-/* --- numbered lists (device styles 10/11): "1." then "a." nested,
-       numbers right-aligned before the text like the device --- */
-${SCOPE} .tl-rich-text ol > li {
-    counter-increment: weft-ol;
-    padding-left: ${px(numbered.indentInk)};
-}
-${SCOPE} .tl-rich-text ol > li::before {
-    content: counter(weft-ol) '.';
-    position: absolute;
+${SCOPE} .tl-rich-text ol > li[data-weft-marker]:not([data-weft-marker=''])::before {
     left: 0;
-    top: 0;
-    /* marker right-aligned at indent - 16.8125; static view positions it
-       per-glyph instead, this CSS is edit-mode only */
-    width: ${px(numbered.indentInk - 16.8125)};
+    width: calc(var(--weft-item-indent) - ${px(16.8125)});
     text-align: right;
     font-variant-numeric: proportional-nums;
 }
-${SCOPE} .tl-rich-text ol ol > li {
-    padding-left: ${px(numbered2.indentInk - numbered.indentInk)};
-}
-${SCOPE} .tl-rich-text ol ol > li::before {
-    content: counter(weft-ol, lower-alpha) '.';
-    width: ${px(numbered2.indentInk - numbered.indentInk - 17.1)};
-}
-${SCOPE} .tl-rich-text ol > li[data-device-list-depth-offset='1']:has(> p[data-device-style='11']):not(li li) {
-    padding-left: ${px(numbered2.indentInk)};
-}
-${SCOPE} .tl-rich-text ol > li[data-device-list-depth-offset='1']:has(> p[data-device-style='11']):not(li li)::before {
-    content: counter(weft-ol, lower-alpha) '.';
-    width: ${px(numbered2.indentInk - 17.1)};
-}
 
-/* --- paragraph styles the editor has no node for (carried on the
-       data-device-style attr): 3 BOLD, 6/8 CHECKBOX, 7/9 CHECKED --- */
-${SCOPE} .tl-rich-text p[data-device-style='3'] {
-    /* a full-BOLD paragraph takes the medium-bold-sans metrics
-       (stride 43.4, margin 36.2), not body 50/19.6 */
-    font-family: ${bold.css.fontFamily};
-    font-size: ${bold.css.fontSizePx}px;
-    font-weight: 700;
-    line-height: ${px(bold.lineStrideInk)};
-    min-height: 1lh;
-    margin: ${px(bold.marginTopInk)} 0 0 0;
-}
-${SCOPE} .tl-rich-text p[data-device-style='6'],
-${SCOPE} .tl-rich-text p[data-device-style='7'] {
-    position: relative;
-    padding-left: ${px(checkbox.indentInk)};
-}
-${SCOPE} .tl-rich-text p[data-device-style='8'],
-${SCOPE} .tl-rich-text p[data-device-style='9'] {
-    position: relative;
-    padding-left: ${px(checkbox2.indentInk)};
-}
-/* checkboxes are real boxes, not glyphs: checkboxes must be consistent across fonts, so a
-   substituted glyph would render at an arbitrary size. Box is a 26.667-ink
-   square from baseline-24.9 */
-${SCOPE} .tl-rich-text p[data-device-style='6']::before,
-${SCOPE} .tl-rich-text p[data-device-style='7']::before,
-${SCOPE} .tl-rich-text p[data-device-style='8']::before,
-${SCOPE} .tl-rich-text p[data-device-style='9']::before {
-    content: '';
+/* TipTap owns the real checkbox and its input events. Align its hit area
+   with the saved square and omit the SDK's hand-drawn label masks here. */
+${SCOPE} .tl-rich-text ul[data-type='taskList'] > li > label {
     position: absolute;
     top: ${px(8.677)};
+    left: calc(var(--weft-item-indent) - ${px(checkbox.indentInk - checkbox.checkbox!.xInk)});
     width: ${px(26.667)};
     height: ${px(26.667)};
+}
+${SCOPE} .tl-rich-text ul[data-type='taskList'] > li > label > span {
+    translate: none;
+    width: 100%;
+    height: 100%;
     border: ${px(1.594)} solid ${DEVICE_TEXT_INK};
     box-sizing: border-box;
 }
-${SCOPE} .tl-rich-text p[data-device-style='7']::before,
-${SCOPE} .tl-rich-text p[data-device-style='9']::before {
+${SCOPE} .tl-rich-text ul[data-type='taskList'] > li > label > span::before,
+${SCOPE} .tl-rich-text ul[data-type='taskList'] > li > label > input:checked + span::after {
+    content: none;
+}
+${SCOPE} .tl-rich-text ul[data-type='taskList'] > li > label > input:checked + span {
     background: ${DEVICE_TEXT_INK} url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 27 27'%3E%3Cpath d='M7.5 14l4 4 8-9' fill='none' stroke='white' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/contain no-repeat;
 }
-${SCOPE} .tl-rich-text p[data-device-style='6']::before,
-${SCOPE} .tl-rich-text p[data-device-style='7']::before {
-    left: ${px(checkbox.checkbox!.xInk)};
-}
-${SCOPE} .tl-rich-text p[data-device-style='8']::before,
-${SCOPE} .tl-rich-text p[data-device-style='9']::before {
-    left: ${px(checkbox2.checkbox!.xInk)};
-}
-${SCOPE} .tl-rich-text p[data-device-style='7'],
-${SCOPE} .tl-rich-text p[data-device-style='9'] {
+${SCOPE} .tl-rich-text li[data-checked='true'] > div > p {
     text-decoration: line-through;
 }
-${SCOPE} .ProseMirror[data-weft-ascii-paint]:not([data-weft-native-composition])
-    :is(li, p:is([data-device-style='6'], [data-device-style='7'], [data-device-style='8'], [data-device-style='9']))::before {
+${SCOPE} .ProseMirror[data-weft-ascii-paint]:not([data-weft-native-composition]) li::before,
+${SCOPE} .ProseMirror[data-weft-ascii-paint]:not([data-weft-native-composition]) li > label > span {
     visibility: hidden;
 }
 ${SCOPE} .ProseMirror[data-weft-ascii-paint]:not([data-weft-native-composition])
-    :is(p[data-device-style='7'], p[data-device-style='9']) {
+    li[data-checked='true'] > div > p {
     text-decoration-color: transparent;
 }
 

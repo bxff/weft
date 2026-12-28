@@ -2,6 +2,7 @@
 
 import type { TextParagraph } from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink'
+import { nativeList } from './native-list'
 import { OPEN_FONT_ADVANCES } from './noto-font-advances'
 import { nativeFontProfile, PROFILE_SANS, PROFILE_SERIF, usesNativeFontFaces } from './native-font-profile'
 
@@ -120,58 +121,21 @@ export function nativeBulletGlyph(depth: number): string {
     return depth === 1 ? '◦' : depth === 2 ? '-' : '•'
 }
 
-/** A plain paragraph with native style extra 3 is rendered as a bullet at that depth.
- * Depth k places its text at 52 + 48k and its marker at 24 + 48k. */
-export function indentMetrics(level: number): StyleMetrics {
-    const k = Math.max(1, level)
-    return {
-        ...BODY,
-        indentInk: 52 + 48 * k,
-        marker: { glyph: nativeBulletGlyph(k), xInk: 24 + 48 * k },
-    }
-}
-
 export function metricsFor(style: number, sizeCode?: number, indentLevel?: number): StyleMetrics {
     if (sizeCode === 1) return HEADING
     if (sizeCode === 2) return BOLD_PARA
     if (sizeCode === 3) return SIZE3
-    if (indentLevel && indentLevel >= 1 && (style === 0 || style === 1)) {
-        return indentMetrics(indentLevel)
+    const list = nativeList(style, indentLevel)
+    if (!list) return style === 2 ? HEADING : style === 3 ? BOLD_PARA : BODY
+    const { depth, type, checked } = list
+    const indentInk = 52 + 48 * depth
+    if (type === 'taskList') return {
+        ...BODY, indentInk,
+        checkbox: { xInk: 10.666667 + 48 * depth, checked },
+        ...(checked && { strike: true }),
     }
-    switch (style) {
-        case 2:
-            return HEADING
-        case 3:
-            return BOLD_PARA
-        case 4:
-            return { ...BODY, indentInk: 52, marker: { glyph: '•', xInk: 24 } }
-        case 5:
-            return { ...BODY, indentInk: 100, marker: { glyph: '◦', xInk: 72 } }
-        case 6:
-            return { ...BODY, indentInk: 52, checkbox: { xInk: 10.666667, checked: false } }
-        case 7:
-            return {
-                ...BODY,
-                indentInk: 52,
-                checkbox: { xInk: 10.666667, checked: true },
-                strike: true,
-            }
-        case 8:
-            return { ...BODY, indentInk: 100, checkbox: { xInk: 58.666667, checked: false } }
-        case 9:
-            return {
-                ...BODY,
-                indentInk: 100,
-                checkbox: { xInk: 58.666667, checked: true },
-                strike: true,
-            }
-        case 10:
-            return { ...BODY, indentInk: 52, marker: { glyph: '#', xInk: 24 } }
-        case 11:
-            return { ...BODY, indentInk: 100, marker: { glyph: '#', xInk: 72 } }
-        default:
-            return BODY
-    }
+    const glyph = type === 'orderedList' ? '#' : nativeBulletGlyph(depth)
+    return { ...BODY, indentInk, marker: { glyph, xInk: 24 + 48 * depth } }
 }
 
 export type MeasureFn = (text: string, font: string) => number

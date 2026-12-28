@@ -28,7 +28,7 @@ export interface TextParagraph {
      *  absent/0 = body, 1 = XL serif (~legacy HEADING), 2 = medium bold
      *  sans, 3 = large serif. */
     sizeCode?: number
-    /** List indent level (style-entry property 3): bullets by depth. */
+    /** Raw list property 3. Low four bits are depth, higher bits include marker type and checked state. */
     indentLevel?: number
     spans: TextSpan[]
 }

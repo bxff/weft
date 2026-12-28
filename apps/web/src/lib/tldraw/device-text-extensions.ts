@@ -1,4 +1,8 @@
+import { deviceSelection, formatDeviceRows, restructureDeviceRows, toggleSelectedTasks } from './device-text-commands'
 import { parseDeviceIndent } from './device-text-richtext'
+import { metricsFor } from './text-metrics'
+import { MAX_LIST_DEPTH, nativeListMarker, nativeListProperty } from './native-list'
+import { RM_SCALE } from '@weft/rm-ink'
 import { liveInkLayout } from './device-text-live-layout'
 import { notesRasterSetup } from './native-notes-text'
 import {
@@ -15,12 +19,11 @@ import { Bold } from '@tiptap/extension-bold'
 import { Italic } from '@tiptap/extension-italic'
 import { DOMParser, Slice, type Mark, type Node, type ParseOptions } from '@tiptap/pm/model'
 import { Plugin } from '@tiptap/pm/state'
+import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { StarterKit } from '@tiptap/starter-kit'
 import { getTipTapDefaultExtensions } from 'tldraw'
 
-/** Paragraph/heading nodes carry their rm paragraph style
- *  (data-device-style) so BOLD/CHECKBOX/CHECKED (styles with no TipTap node)
- *  survive edits and render via CSS. */
+/** Keep the native code and skipped list levels across TipTap edits. */
 const DeviceStyleAttr = Extension.create({
     name: 'weftDeviceStyle',
     addGlobalAttributes() {
@@ -51,7 +54,7 @@ const DeviceStyleAttr = Extension.create({
                 },
             },
             {
-                types: ['listItem'],
+                types: ['listItem', 'taskItem'],
                 attributes: {
                     deviceListDepthOffset: {
                         default: null,
@@ -61,7 +64,6 @@ const DeviceStyleAttr = Extension.create({
                             const offset = parseDeviceIndent(attrs.deviceListDepthOffset)
                             return offset ? {
                                 'data-device-list-depth-offset': String(offset),
-                                style: `--weft-recorded-depth-offset: ${offset}`,
                             } : {}
                         },
                     },
@@ -131,6 +133,7 @@ const tabletClipboardSchema = getSchema([
     }),
     Bold,
     Italic,
+    ...getTipTapDefaultExtensions().filter(ext => ext.name === 'taskItem' || ext.name === 'taskList'),
     DeviceStyleAttr,
     extensions.TextDirection.configure({ direction: 'auto' }),
 ])
@@ -155,9 +158,44 @@ function hasUnsupportedMarks(marks: readonly Mark[]): boolean {
     return marks.some((mark) => !isDeviceMark(mark))
 }
 
-function wasNumbered(item: Node): boolean {
-    const style = item.firstChild?.attrs.deviceStyle
-    return style === 10 || style === 11
+// The same structural level can be a bullet, number or checkbox. Native
+// counters continue across list wrappers and reset at any other paragraph.
+// Compute the absolute indent once per item, then subtract its parent's
+// padding. The DOM-only attributes never enter a document or journal.
+function deviceLists(doc: Node) {
+    const decorations: Decoration[] = []
+    const counters: number[] = []
+    let valid = true, normalize = false
+    function visit(node: Node, pos: number, depth: number, inherited: number, padding: number) {
+        if (node.isTextblock) {
+            nativeListMarker(counters)
+            return
+        }
+        const ordered = node.type.name === 'orderedList'
+        const task = node.type.name === 'taskList'
+        node.forEach((item, offset) => {
+            const at = pos + 1 + offset
+            const skipped = Math.max(inherited, parseDeviceIndent(item.attrs.deviceListDepthOffset) ?? 0)
+            const level = depth + skipped
+            if (level > MAX_LIST_DEPTH) {
+                valid = false
+                return
+            }
+            const style = ordered ? level ? 11 : 10 : task ? level ? 8 : 6 : level ? 5 : 4
+            const m = metricsFor(style, undefined, nativeListProperty(style, level))
+            const marker = nativeListMarker(counters, m.marker?.glyph, level)
+            decorations.push(Decoration.node(at, at + item.nodeSize, {
+                'data-weft-marker': marker ?? '',
+                style: `--weft-item-indent: ${(m.indentInk - padding) * RM_SCALE}px`,
+            }))
+            item.forEach((child, inner) => {
+                if (child.isTextblock && inner > 0) normalize = true
+                if (!child.isTextblock) visit(child, at + 1 + inner, depth + 1, skipped, m.indentInk)
+            })
+        })
+    }
+    doc.forEach((node, pos) => visit(node, pos, 0, 0, 0))
+    return { valid, normalize, decorations: DecorationSet.create(doc, decorations) }
 }
 
 const nativeNavigationKeys = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])
@@ -170,15 +208,32 @@ const DeviceInput = Extension.create({
         return {
             'Mod-b': () => toggleDeviceMark(this.editor, 'bold'),
             'Mod-i': () => toggleDeviceMark(this.editor, 'italic'),
+            'Mod-Shift-7': () => formatDeviceRows(this.editor, 'orderedList'),
+            'Mod-Shift-8': () => formatDeviceRows(this.editor, 'bulletList'),
+            'Mod-Shift-9': () => formatDeviceRows(this.editor, 'taskList'),
+            'Mod-Alt-0': () => formatDeviceRows(this.editor, 0),
+            'Mod-Alt-1': () => formatDeviceRows(this.editor, 1),
+            'Mod-Alt-2': () => formatDeviceRows(this.editor, 2),
+            'Mod-Alt-3': () => formatDeviceRows(this.editor, 3),
         }
     },
     addProseMirrorPlugins() {
         if (!isDeviceColumn(this.editor)) return []
+        const cache = new WeakMap<Node, ReturnType<typeof deviceLists>>()
+        const lists = (doc: Node) => {
+            let result = cache.get(doc)
+            if (!result) {
+                result = deviceLists(doc)
+                cache.set(doc, result)
+            }
+            return result
+        }
         return [
             ...(notesRasterSetup() ? [liveInkLayout(this.editor.options.element)] : []),
             new Plugin({
                 props: {
                     clipboardParser: new TabletClipboardParser(this.editor.schema),
+                    decorations: state => lists(state.doc).decorations,
                     handleKeyDown(view, event) {
                         if (
                             event.isTrusted &&
@@ -194,27 +249,10 @@ const DeviceInput = Extension.create({
                         return false
                     },
                 },
-                appendTransaction(transactions, previous, state) {
-                    if (!transactions.some((transaction) => transaction.docChanged)) return null
-                    const start = previous.doc.content.findDiffStart(state.doc.content)
-                    if (start === null) return null
-                    const end = previous.doc.content.findDiffEnd(state.doc.content)?.b ?? start
-                    const update = state.tr
-                    state.doc.nodesBetween(start, Math.max(start, end), (item, pos, list) => {
-                        if (item.type.name !== 'listItem' || list?.type.name !== 'bulletList' || wasNumbered(item)) return
-                        const at = update.doc.resolve(pos)
-                        if (at.depth < 3 || at.node(at.depth - 2).type.name !== 'bulletList') return
-                        const parent = at.node(at.depth - 1)
-                        if (wasNumbered(parent)) return
-                        const parentOffset = parseDeviceIndent(parent.attrs.deviceListDepthOffset) ?? 0
-                        const offset = parseDeviceIndent(item.attrs.deviceListDepthOffset) ?? 0
-                        // A list edit can move a flat bullet under an imported orphan.
-                        // Inherit the parent's skipped levels before painting or saving the child.
-                        if (offset < parentOffset) {
-                            update.setNodeMarkup(pos, undefined, { ...item.attrs, deviceListDepthOffset: parentOffset })
-                        }
-                    })
-                    return update.docChanged ? update : null
+                appendTransaction(transactions, _, state) {
+                    if (!transactions.some(tr => tr.docChanged) || !lists(state.doc).normalize) return null
+                    const tr = state.tr
+                    return restructureDeviceRows(tr) && tr.docChanged ? tr : null
                 },
                 filterTransaction(transaction, state) {
                     if (transaction.storedMarks && hasUnsupportedMarks(transaction.storedMarks))
@@ -233,7 +271,7 @@ const DeviceInput = Extension.create({
                             valid = false
                         return valid
                     })
-                    return valid
+                    return valid && lists(transaction.doc).valid
                 },
             }),
         ]
@@ -280,14 +318,32 @@ const stockExtensions = getTipTapDefaultExtensions().map((extension) => {
     return extension
 })
 
-const deviceRules = ['bold', 'italic', 'bulletList', 'orderedList', 'heading']
+const deviceRules = ['bold', 'italic', 'bulletList', 'orderedList', 'taskItem', 'heading']
 
 export const richTextConfig = {
     extensions: [...stockExtensions, DeviceStyleAttr, DeviceInput, PreserveLabelCaret],
     onBeforeCreate({ editor }: { editor: TextEditor }) {
         if (isDeviceColumn(editor)) {
             const initializeText = editor.options.onCreate
-            editor.setOptions({ autofocus: 'end', enableInputRules: deviceRules, enablePasteRules: deviceRules })
+            const original = editor.options.editorProps
+            editor.setOptions({
+                autofocus: 'end', enableInputRules: deviceRules, enablePasteRules: deviceRules,
+                editorProps: {
+                    ...original,
+                    handleKeyDown(view, event) {
+                        if (!view.composing && !event.isComposing && !event.altKey) {
+                            // Handle mixed selections before the SDK inserts
+                            // literal tabs or completes the current shape.
+                            if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.shiftKey &&
+                                toggleSelectedTasks(view)) return true
+                            if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey && deviceSelection(view.state).inList) {
+                                return formatDeviceRows(editor, event.shiftKey ? 'outdent' : 'indent')
+                            }
+                        }
+                        return original.handleKeyDown?.call(this, view, event) ?? false
+                    },
+                },
+            })
             queueMicrotask(() => {
                 if (editor.isDestroyed) return
                 // Start at the toolbar's default caret. Apply any SDK entry hint

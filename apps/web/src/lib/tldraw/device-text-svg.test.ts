@@ -14,6 +14,7 @@ import { buildSvgLines } from './device-text-svg'
 describe('native imported indentation before editing', () => {
     const authorUuid = 'aaaaaaaa-0000-4000-a000-000000000001'
     const expected = [
+        { depth: 0, glyphX: 52, markerX: 24, marker: '•' },
         { depth: 1, glyphX: 100, markerX: 72, marker: '◦' },
         { depth: 2, glyphX: 148, markerX: 120, marker: '-' },
         { depth: 3, glyphX: 196, markerX: 168, marker: '•' },

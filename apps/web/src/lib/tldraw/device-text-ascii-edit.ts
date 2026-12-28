@@ -7,7 +7,7 @@ import type { TLRichText } from 'tldraw'
 import { prepareEditorSvgLines } from './device-text-svg'
 import { nativeFontProfile } from './native-font-profile'
 
-const blockTypes = new Set(['doc', 'paragraph', 'heading', 'bulletList', 'orderedList', 'listItem'])
+const blockTypes = new Set(['doc', 'paragraph', 'heading', 'bulletList', 'orderedList', 'listItem', 'taskList', 'taskItem'])
 
 // Canonically composed kana qualify for the same simple layout as their
 // decomposed input. The document and the visible SVG retain the input text.
@@ -133,7 +133,7 @@ export function asciiEditDecorations(state: EditorState, projection: AsciiEditor
 }
 
 export function asciiEditClick(view: EditorView, projection: AsciiEditorProjection, event: MouseEvent, width: number): boolean {
-    if (view.composing || event.shiftKey) return false
+    if (view.composing || event.shiftKey || (event.target instanceof Element && event.target.closest('label'))) return false
     const rect = view.dom.getBoundingClientRect()
     if (!rect.width) return false
     const scale = width / rect.width

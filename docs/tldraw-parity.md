@@ -261,3 +261,25 @@ The private run used the actual disposable page after a stock pen edit. The file
 * All 52 note, line, arrow shaft and freehand centers matched. For each of 13 colors, at least 183 text and 53 geometry-label pixels matched the exact stroke color in both H windows. This measures shared pixels only. The largest sampled highlighter channel differences were one over white and **78 over dark ink**. The broader modeled Chromium patch test above measures 79.
 * The native model missed 500 pixels by at most one channel level on each palette screen. On the cross-tool screen 105 pixels differed, one by more than 8, with a peak of 88. No foreground classification changed on these three screens. These are framebuffer comparisons, independent of the display's reflected color.
 * Editing red to light violet after a browser reload changed 4,749 stock screen pixels, all inside the intended cell. Its center and edge matched the reference light violet. A stock pen gesture added 4,323 changed pixels. Every pixel of the 1,770 × 1,452 content region matched after closing and reopening the notebook. The private native readback added one 17-sample black Fineliner to the 1,119 existing marks. Only the readback digest and synthetic screen captures are published.
+
+## The editable device text column
+
+The device text tool edits the page’s root text. It writes native paragraph styles, character IDs and inline bold and italic codes. Stock can continue editing that text without a Weft overlay. The root column uses the notebook’s position, width and native font sizes. It cannot act as an arbitrary rotated canvas label. The column accepts one block per logical row, including empty rows between items. A first list marker with no native opener needs text before it can be saved.
+
+| Feature | Native representation and editing boundary |
+| --- | --- |
+| Headings | Size codes 1, 3 and 2 select 64, 46 and 36 units. The legacy heading and medium-bold styles have the same visual roles as sizes 1 and 2. A known explicit size suppresses markers. |
+| Lists | Styles 4–5 are bullets, 6–9 are unchecked or checked boxes, and 10–11 are numbers. A separate list property can override those codes. Depth 0 starts at 52 units. Each further step adds 48. |
+| Packed list property | The low four bits store depths 0 through 15. The next four bits select bullet (0), task (1) or number (2). Bit 8 marks a checked task. For example, a stock save can write 273 for a checked child at depth 1. Reading that as a literal indent would move it outside the page. A seventeenth level is blocked. |
+| Counters | Numbers continue through uninterrupted numbered rows. Moving up resets descendant counters. Decimal, lowercase letter and lowercase Roman markers cycle every three levels. A nonnumbered row ends the sequence. Extreme counter values and unrecognized flags have limited coverage. |
+| Editing | Use the toolbar or Ctrl/Cmd + Shift + 7, 8 or 9 for numbers, bullets or tasks. Tab and Shift + Tab change list depth. Ctrl/Cmd + Enter checks selected tasks. A click on a saved box changes that item alone. The nearest list item owns the row. |
+| Reload and Undo | No-op formatting retains the source fields. A changed format clears stale properties on the live opener and deleted opener records. Undo restores hidden size and list fields only when the recorded native text revision still matches. An inverse insertion may need new native IDs. Formatting alone must keep the original live character IDs. |
+
+[Column tests](../apps/web/src/lib/tldraw/device-text-formatting.test.ts) exercise 260 combinations of base style, size and explicit depth, 132 style transitions, 768 packed marker combinations and 128 pending mark combinations. They also cover mixed parents, deleted openers, Unicode and blank rows. [Browser tests](../e2e/device-lists.spec.ts) use the library, native imports, the editor, an isolated relay and File → Download .rm. They include keyboard, pointer and toolbar edits, selection across list types, a synthetic HTML paste, undo of a first formatted save and fresh browser profiles. Run them after building the web app.
+
+```sh
+bun test apps/web/src/lib/tldraw/device-text-formatting.test.ts
+node node_modules/@playwright/test/cli.js test e2e/device-lists.spec.ts --browser=all --workers=1
+```
+
+On the local test run all 12 workflows passed in each of Chromium, Firefox and WebKit. A separate run passed the 105 downloads through a saved stock reader and writer offline. It preserved 720 rows and 4,371 live characters, including paragraph openers, marker kind and depth, inline formatting and column placement. To repeat the optional round trip, set `WEFT_TEST_PAGE_READER` to the absolute path of a compatible local reader that reads one generated page from stdin and writes the resaved page to stdout. The default tests require no private binaries. These numbers measure document structure. They do not establish the appearance of the fallback typeface or accuracy on the RM2 panel.

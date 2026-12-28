@@ -75,6 +75,7 @@ type TextChange = {
     added: { key: string; value: string }[]
     removed: TextRun[]
     formatted: boolean
+    styles?: { style: number; sizeCode?: number; indentLevel?: number }[]
     before: symbol
     after: symbol
 }
@@ -132,7 +133,16 @@ export class TextHistory {
         const end = this.observe(after, replay?.after === start ? replay.before : undefined)
         let edges = this.changes.get(mark)
         if (!edges) this.changes.set(mark, edges = new WeakMap())
-        edges.set(priorMark, { added, removed, formatted, before: start, after: end })
+        // A heading or bullet can hide an earlier checkbox code. The
+        // editor tree alone cannot reconstruct that combination on Undo.
+        // Only retain style fields from a trusted, committed native edit.
+        const styles = formatted && before.rootTextBlock
+            ? linearizeRootText(before.rootTextBlock.text).map(({ style, sizeCode, indentLevel }) => ({
+                style, ...(sizeCode !== undefined && { sizeCode }), ...(indentLevel !== undefined && { indentLevel }),
+            })) : undefined
+        // A newly created column has no native rows. Undoing its first
+        // insertion leaves one empty row with a deleted character opener.
+        edges.set(priorMark, { added, removed, formatted, before: start, after: end, ...(styles?.length && { styles }) })
     }
 
     inverse(from: object, to: object, doc: RmDocument) {
@@ -151,6 +161,7 @@ export class TextHistory {
                 c.keys.some(key => live.has(key) || !deleted.has(key)))) return null
         return {
             formatted,
+            styles: change.styles,
             deleteKeys: added.map(c => crdtIdKey(live.get(c.key)!.id)),
             // A deletion may span several valid pastes. Insert the last
             // chunk first so each earlier chunk goes beside the same anchor.

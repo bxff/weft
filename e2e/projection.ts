@@ -75,8 +75,9 @@ export async function downloadProjection(page: Page, { privatePage = false } = {
     }
     const strokes = read(bytes)
     // Only generated pages go through the optional, external stock file reader.
-    if (!privatePage && process.env.WEFT_TEST_PAGE_READER) expect(read(saveThroughReader(bytes))).toEqual(strokes)
-    return { bytes, strokes }
+    const resaved = !privatePage && process.env.WEFT_TEST_PAGE_READER ? saveThroughReader(bytes) : undefined
+    if (resaved) expect(read(resaved)).toEqual(strokes)
+    return { bytes, strokes, resaved }
 }
 
 /** An untouched Chromium crop and a raster of the separately downloaded page
