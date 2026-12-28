@@ -2,10 +2,12 @@ import { expect, test } from 'bun:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { Mat } from 'tldraw'
-import { imageCorners } from '@weft/rm-format'
+import { imageCorners, isImage, RmDocument } from '@weft/rm-format'
+import { applyOps } from '../../../../../packages/sync-engine/src/apply-ops'
 import { RM_SCALE } from '@weft/rm-ink'
+import { itemRefKey, RefResolver } from '@weft/sync-engine'
 import { StudioController } from './controller'
-import { ImageMeshPreview } from './NativeImageUtil'
+import { ImageMeshPreview, NativeImageUtil } from './NativeImageUtil'
 import { imageFrame, imageTexture, imageVertices } from './image-texture'
 
 const full = [0, 0, 0, 0, 20, 0, 1, 0, 20, 10, 1, 1, 0, 10, 0, 1]
@@ -167,4 +169,92 @@ test('the display guard keeps photos with missing stamp or origin authors read-o
     expect(locked(absent, Uint8Array.of(0x5f, 1, 5))).toBe(true)
     expect(locked(stamp, Uint8Array.of(0x5f, 3, 4))).toBe(true)
     expect(locked(stamp, Uint8Array.of(0x5f, 1, 5, 0x61, 1))).toBe(true)
+})
+
+test('scaling or flipping a noisy native rectangle preserves the requested corners at float32 precision', () => {
+    for (const [w, h, dx, dy, scale, flipX, flipY] of [
+        [20, 10, .04, 0, 3, false, false], [100, 2, .04, 0, 1, true, false],
+        [2, 100, 0, .04, 1, false, true], [5, 800, 0, .05, 1, false, true],
+    ] as const) {
+        const source = [0, 0, 0, 0, w, 0, 1, 0, w, h, 1, 1, dx, h + dy, 0, 1].map(Math.fround)
+        expect(imageCorners(source, quad)).not.toBeNull()
+        for (const angle of [0, .7]) {
+            const transform = Mat.Translate(15, 25).rotate(angle)
+            const corners = transform.applyToPoints([{ x: 0, y: 0 }, { x: w * scale, y: 0 },
+                { x: w * scale, y: h * scale }, { x: 0, y: h * scale }])
+            const texture = { flipX, flipY, crop: null }
+            const vertices = imageVertices(source, corners, texture, quad).map(Math.fround)
+            const frame = imageFrame({ vertices, indices: quad })!
+            expect(frame.mesh).toBeNull()
+            expect(frame.texture).toEqual(texture)
+            const { origin, right, bottom } = frame
+            const end = { x: right.x + bottom.x - origin.x, y: right.y + bottom.y - origin.y }
+            for (const [i, p] of [origin, right, end, bottom].entries())
+                expect(Math.hypot(p.x - corners[i]!.x, p.y - corners[i]!.y)).toBeLessThanOrEqual(.01)
+        }
+    }
+    const far = moved.map(p => ({ x: 1e40 + p.x, y: p.y }))
+    expect(() => imageVertices(full, far, imageTexture(full)!)).toThrow(RangeError)
+})
+
+test('a registry restriction keeps the native placement without creating or exporting an SDK asset', async () => {
+    const authorUuid = '10000000-0000-4000-a000-000000000001'
+    const filename = authorUuid + '.png'
+    const doc = RmDocument.empty(authorUuid)
+    applyOps(doc, { shapes: [] }, [{ type: 'insert-image', assetUuid: authorUuid, filename, vertices: full }], { authorUuid })
+    const info = doc.blocks.find(b => b.type === 'sceneImageInfo')!
+    const row = info.images[0]!
+    const id = 'shape:photo'
+    let requests = 0
+    const c = Object.assign(Object.create(StudioController.prototype), {
+        disposed: true, createNativeImageAsset() { requests++; return 'asset:photo' },
+    })
+    const current = () => [...doc.tree().walk()].map(([, item]) => item).find(isImage)!
+    const shape = c.imageRecord(id, current())
+    expect(shape.props.assetId).toBe('asset:photo')
+    expect(shape.isLocked).toBe(false)
+    const flags = Uint8Array.of(17, 1, 36, 0, 0, 0, 0, 52, 0, 0, 0, 0, 68, 20, 0, 0, 0, 84, 30, 0, 0, 0)
+    // A newer registry can change only the restriction. An older row with
+    // the same name must never make the full pixels available again.
+    const update = { ...row, flags: { timestamp: { ...row.flags.timestamp, part2: 500 }, value: flags } }
+    doc.blocks.splice(doc.blocks.indexOf(info), 0, { ...info, images: [update] })
+    for (const value of [flags, Uint8Array.of(17, 0, 1), Uint8Array.of(31), new Uint8Array()]) {
+        update.flags.value = value
+        const before = doc.serialize()
+        const page = RmDocument.parse(before, { strictFraming: true })
+        const item = [...page.tree().walk()].map(([, mark]) => mark).find(isImage)!
+        expect(item.filename).toBe(filename)
+        const locked = c.imageRecord(id, item)
+        expect(locked).toMatchObject({ x: shape.x, y: shape.y, isLocked: true, meta: { weftReadOnlyNative: true },
+            props: { w: shape.props.w, h: shape.props.h, assetId: null } })
+        expect(requests).toBe(1)
+        expect(renderToStaticMarkup(NativeImageUtil.prototype.component(locked))).toContain('Unsupported native photo')
+        await expect(NativeImageUtil.prototype.toSvg(locked, {} as never)).rejects.toThrow(/unsupported/)
+        expect(page.serialize()).toEqual(before)
+    }
+    c.previewPhotos = []
+    expect(() => c.imageRecord(id, current())).toThrow('Incomplete photo preview')
+    expect(c.previewPhotos).toHaveLength(0)
+    c.previewPhotos = undefined
+
+    // A selected placement can still have the old asset attached when the
+    // registry changes remotely. Hide that asset immediately and rebind on recovery.
+    const key = itemRefKey(new RefResolver(doc).toRef(doc.blocks.find(b => b.type === 'sceneImageItem')!.itemId)!)
+    let live = { ...shape, parentId: 'page:photo' }
+    Object.assign(c, {
+        session: { document: doc, currentOverlay: { shapes: [] } }, pending: new Map(),
+        inkShapes: new Map([[key, id]]), inkShapeOff: new Map(), inkImageSources: new Map(), inkLineSources: new Map(),
+        anchorOffsetByItem: () => new Map(), syncDeviceTextShape() {}, loadNativeImage() {},
+        editor: { getCurrentPageId: () => live.parentId, getShape: () => live, getAsset: () => ({ type: 'image', props: { name: filename } }),
+            inputs: { getIsPointing: () => !!live.props.assetId }, getSelectedShapeIds: () => [id],
+            run: (fn: () => void) => fn(), updateShapes: ([next]: typeof live[]) => { live = { ...live, ...next } } },
+    })
+    c.renderInkItems(new Set())
+    expect(live.props.assetId).toBeNull()
+    expect(live.isLocked).toBe(true)
+    update.flags.value = Uint8Array.of(17, 0)
+    c.renderInkItems(new Set())
+    expect(live.props.assetId).toBe('asset:photo')
+    expect(live.isLocked).toBe(false)
+    expect(requests).toBe(2)
 })

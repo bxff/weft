@@ -34,6 +34,7 @@ import {
 import { projectedColor, projectedLine, projectedThickness, type InkStroke } from '@weft/rm-ink/pure'
 import { layerKey, RefResolver } from './refs'
 import { PaintEdit } from './paint-order'
+import { validPlacement, imageIndices } from './image-publication'
 import { sameBytes } from './storage'
 import { compareVersion, currentObjectVersion, mergeBrowserOrder, mergeShapeOpacity } from './ops'
 import { itemRefKey, type ItemRef, type LayerRef, type OpVersion, type OverlayDocument, type OverlayShape, type PaintPosition, type RenderedPart } from './types'
@@ -279,7 +280,35 @@ function writeInkColor(block: SceneLineItemBlock, argb?: number) {
 }
 
 function requireImageQuad(vertices: number[], indices: number[]) {
-    if (!imageCorners(vertices, indices)) throw Error('Invalid image placement')
+    if (!imageCorners(vertices, indices)) throw new RangeError('Invalid image placement')
+}
+
+/** Check photo edits while a failed projection can still be corrected.
+ * A journal retains failed writes for retry, including their native IDs.
+ * Return true when only replay can resolve a same-batch move target. */
+export function checkImageEdits(doc: RmDocument, ops: LocalOp[]) {
+    let replay = false
+    let refs: RefResolver | undefined
+    let items: EditItems | undefined
+    for (const op of ops) {
+        if (op.type === 'insert-image') {
+            if (!validPlacement(op)) throw new RangeError('Invalid image placement. Resize, move or undo the photo.')
+        } else if (op.type === 'move-image') {
+            const id = (refs ??= new RefResolver(doc)).toId(op.item)
+            const matches = id ? (items ??= new EditItems(doc)).get(id) : []
+            const [block] = matches
+            // A peer may have removed the original, or an earlier operation
+            // in this batch may create it. Only the latter can fail on write.
+            if (!matches.length && op !== ops[0]) replay = true
+            if (matches.length !== 1 || block?.type !== 'sceneImageItem' || block.deletedLength || !block.image) continue
+            requireImageQuad(block.image.vertices, block.image.indices)
+            requireImageQuad(op.vertices, block.image.indices)
+        } else if ((op.type === 'copy-ink' || op.type === 'restore-ink') && op.source.kind === 'image') {
+            if (op.source.unsupportedAsset) throw new RangeError('Cannot copy a photo with unsupported native settings.')
+            requireImageQuad(op.source.vertices, op.source.indices)
+        }
+    }
+    return replay
 }
 
 function keepImageFields(to: SceneImageItemBlock, from: SceneImageItemBlock, extra: Uint8Array) {
@@ -713,7 +742,7 @@ function applyLocalOps(
                 break
             }
             case 'insert-image': {
-                const indices = [0, 1, 2, 2, 3, 0]
+                const indices = imageIndices.slice()
                 requireImageQuad(op.vertices, indices)
                 const parentId = op.layer && layerRefToId(doc, resolve(op.layer))
                 if (op.layer && !parentId) throw Error('The selected layer is no longer available')

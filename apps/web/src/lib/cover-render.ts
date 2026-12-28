@@ -70,7 +70,7 @@ async function textLayout(doc: RmDocument) {
 
 async function photo(ctx: Context, item: Photo, read: Parameters<CoverRenderer>[1], signal: AbortSignal) {
     const frame = imageFrame(item)
-    if (!frame || !item.filename) return
+    if (!frame || !item.filename || item.unsupportedAsset) return
     const bytes = await read(item.filename)
     signal.throwIfAborted()
     if (!bytes) return
@@ -152,7 +152,7 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
         if (doc.blocks.length >= 512) await pause()
         visit(tree.root)
         if (fits && !await fits(items.flatMap(({ item }) =>
-            item.kind === 'image' && item.filename && imageFrame(item) ? [item.filename] : []))) return
+            item.kind === 'image' && !item.unsupportedAsset && item.filename && imageFrame(item) ? [item.filename] : []))) return
         const paper = source?.fileIndex != null
             ? await pdf.render(source.pdfId!, source.fileIndex, () => read('pdf'), signal, true) : undefined
         if (!text && !items.length && (!paper || paper.blank)) return
