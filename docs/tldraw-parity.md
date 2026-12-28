@@ -102,6 +102,31 @@ bun --no-env-file apps/web/bench/grid/negative-geo.ts /tmp/weft-geo
 
 Use a different output directory per browser and run. The opt-in modes are `smoke`, `geo`, `geo-size`, `geo-all`, `arrow` and `arrow-all`. For a subset, pass a board name expression to Playwright with `--grep` and to the summary with `WEFT_SHAPE_MATCH`. The full geometry verifier accepts multiple directories and requires exactly one of every board. Use `--captures-only` only for archived captures that predate the reload files. Preserve originals and run negative controls on disposable copies. Set `WEFT_SHAPE_SUPPORT=1` to require zero unmatched foreground beyond two pixels or `WEFT_SHAPE_EXACT=1` to require equal RGB. The default checks persistence, visibility, bounds and shift sensitivity, and reports residuals even when they are nonzero.
 
+### Freehand caps and dotted ends
+
+[The freehand sweep](../e2e/freehand-coverage.spec.ts) reads the mounted draw schema and crosses the five dashes with six fills, four sizes, open and closed paths, pen and mouse input, and free or mixed straight/free segments. It visits 960 cases on 40 boards. Two- and three-component encodings, scales, reflections and rotations vary within boards. Each board goes through the File menu, a local encrypted relay, a fresh browser, signed resize and rotation, a second download and another fresh browser. The displaced control and the per-cell visibility checks include paths that should paint nothing.
+
+The original Chromium captures cover 1,920 observations at 125% zoom. The 16 affected boards ran again after fixing sharp turns and measuring dotted quadratics. All 32 new mounted SDK PNGs matched their original bytes. Every original and repeated board downloaded the same page bytes in its fresh profile. The other 24 boards are unchanged controls. The comparison uses a red underlay and the same independent [foreground measurement](../e2e/paint-grid.ts) as the geometry grid.
+
+| Browser vs downloaded ink in the Paper Pro model | Before | After |
+| --- | ---: | ---: |
+| Pressure path pixels missing within two pixels | 4,559 | 404 |
+| Extra pressure pixels at that distance | 840 | 840 |
+| Extra dotted pixels at that distance | 40 | 0 |
+| Foreground overlap, all 1,920 observations | 96.125% | 96.468% |
+| Mean absolute RGB channel difference across the cells | 0.974 | 0.939 |
+
+The installed SDK caps some sharp turns at the original input, well past the smoothed point. On a three-point stroke, moving the last point one unit switched the visible turn between those two locations. Before the change, that tip was off by 77 screenshot pixels. Chromium, Firefox and WebKit now match within two pixels through the edit and reload. A single native line retains the pressure mark. Its variable-width centerline can still differ from the SDK's filled outline.
+
+The dotted path follows a smooth chain of quadratic curves. Measure its reflected controls from the rounded SDK vertices, then place the intervals on the dense native path. At normal zoom this avoids a final cap on a short empty remainder. Zoom, rounding and other browser engines can change the measured path. The earlier projections are checked against their original hashes. The corrections apply on creation and content edits.
+
+```sh
+bun --no-env-file test apps/web/src/lib/tldraw/native-paint.test.ts
+bun run --cwd apps/web build
+node node_modules/@playwright/test/cli.js test e2e/freehand-coverage.spec.ts --browser=all --workers=1
+WEFT_FREEHAND_COVERAGE=1 WEFT_SHAPE_ARTIFACTS=1 node node_modules/@playwright/test/cli.js test e2e/freehand-coverage.spec.ts --browser=chromium --workers=1
+```
+
 ### Curved dotted arrows on Paper Pro
 
 At a bend, the SVG renderer's measured length can fall just short of the start of a dot. A tiny difference adds or removes an entire round cap. In a separate 32-arrow control the mounted 100% and 125% views disagreed on a tip even in the same browser. Weft now measures dash spacing at a fixed 100% scale and places the dots along the more precise curve. Changing camera zoom cannot affect saved strokes. Only bent dotted arcs get the new projection revision. Straight arrows, elbows and other stroke styles retain their keys.

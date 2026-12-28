@@ -6,7 +6,7 @@ import {
 import { crdtIdKey, Pen, PenColor, RmDocument } from '@weft/rm-format'
 import { polylineToPoints, projectFreehand, RM_SCALE, type GlyphPart, type InkStroke } from '@weft/rm-ink'
 import { rasterizePaperProInk, readViewerInkArgb } from '@weft/rm-ink/paper-pro'
-import { applyOps } from '../../../../../packages/sync-engine/src/apply-ops'
+import { applyOps, hashStrokes } from '../../../../../packages/sync-engine/src/apply-ops'
 import { createHeadlessProjector } from './headless-projection'
 import { shapeFill } from './shape-fill'
 
@@ -143,6 +143,56 @@ test('taps remain visible on the native raster for every brush, size, input kind
     }
     expect(cases.length).toBe(192)
 }, 90000)
+
+test('pressure caps follow sharp input turns while earlier open and filled revisions remain verifiable', () => {
+    function hook(y: number, isClosed: boolean) {
+        const path = b64Vecs.encodePoints([
+            { x: 0, y: 0, z: 0.4 }, { x: 100, y: 0, z: 0.5 }, { x: 0, y, z: 0.6 },
+        ])
+        return { ...origin, id: 'shape:hook', type: 'draw' as const, props: { ...DrawShapeUtil.prototype.getDefaultProps(),
+            isPen: true, isComplete: true, isClosed, fill: isClosed ? 'solid' : 'none', size: 's',
+            dash: 'draw', segments: [{ type: 'free', path }] } }
+    }
+    // Recorded before the hard-corner fix. The filled hook also owns its
+    // original paper and detail passes, independent of the pressure line.
+    for (const [closed, key, hashes] of [
+        [false, '2e55e85e', ['2:acb4965c']],
+        [true, 'daac30d6', ['2:b92653bc', '2:a8b6a1b9', '2:acb4965c']],
+    ] as const) {
+        const old = project(hook(59, closed), key)
+        expect(old.renderRevision).toBe(key)
+        expect(old.parts.map(p => hashStrokes(p.strokes))).toEqual([...hashes])
+        for (const y of [35, 36, 48, 59, 60]) {
+            const current = project(hook(y, closed))
+            expect(current.renderRevision).not.toBe(key)
+            const line = current.parts.find(p => p.partKey === 'whole')!
+            expect(line.strokes).toHaveLength(1)
+            const right = Math.max(...saved([line])[0]!.line.points.map(p => p.x)) * RM_SCALE
+            if (y === 60) expect(right).toBeLessThan(40)
+            else expect(right).toBeCloseTo(100, 2)
+            if (y === 59) expect(current.parts.slice(0, -1)).toEqual(old.parts.slice(0, -1))
+        }
+    }
+})
+
+test('a dotted endpoint can end in a gap, then regain a cap one resize step later', () => {
+    const points = [[-31, -14], [-20, -24], [-7, -27], [30, -21], [26, 22], [0, 25],
+        [-22, 12], [11, 1], [-28, -2]].map(([x, y]) => ({ x: x!, y: y!, z: 0.5 }))
+    const path = b64Vecs.encodePoints(points, 2)
+    const dotted = (scaleX: number) => ({ ...origin, id: 'shape:hook', type: 'draw' as const,
+        props: { ...DrawShapeUtil.prototype.getDefaultProps(), isPen: true, isComplete: true,
+            isClosed: false, fill: 'solid', size: 'm', dash: 'dotted', scale: 0.93, scaleX, scaleY: 0.81,
+            segments: [{ type: 'free', dim: 2, path }] } })
+    const earlier = project(dotted(1.04), 'f47f1bfc')
+    expect(earlier.renderRevision).toBe('f47f1bfc')
+    expect(hashStrokes(earlier.parts.flatMap(p => p.strokes))).toBe('2:9f02388e')
+    expect(earlier.parts).toHaveLength(14)
+    for (const x of [1.03, 1.04, 1.05]) {
+        const current = project(dotted(x))
+        expect(current.renderRevision).not.toBe(earlier.renderRevision)
+        expect(saved(current.parts)).toHaveLength(x < 1.05 ? 13 : 14)
+    }
+})
 
 test('a resized pressure stroke preserves variation and follows the full page transform', () => {
     const samples = [0.1, 0.3, 0.95, 0.9, 0.2].map((z, i) => ({ x: i * 25, y: 10 + i * 6 + (i === 2 ? 16 : 0), z }))

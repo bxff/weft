@@ -70,8 +70,11 @@ export async function downloadProjection(page: Page, { privatePage = false } = {
         const doc = RmDocument.parse(data, { strictFraming: true })
         const tags = new Map(doc.blocks.flatMap(block => block.type === 'sceneLineItem'
             ? [[crdtIdKey(block.itemId), readViewerInkArgb(block.extraValueData)] as const] : []))
-        return [...doc.tree().walk()].flatMap(([id, line]) => line.kind === 'line'
-            ? [{ id, line, argb: tags.get(crdtIdKey(id)) }] : [])
+        return [...doc.tree().walk()].flatMap(([id, line]) => {
+            if (line.kind !== 'line') return []
+            const argb = tags.get(crdtIdKey(id))
+            return [{ id, line, ...(argb !== undefined && { argb }) }]
+        })
     }
     const strokes = read(bytes)
     // Only generated pages go through the optional, external stock file reader.
