@@ -366,10 +366,28 @@ impl Feed {
             if let Some(seconds @ 1..=3) = delay {
                 drop(response);
                 tokio::time::sleep(Duration::from_secs(seconds)).await;
+                let (client, retry) = request.build_split();
+                let mut retry = retry.map_err(disconnected)?;
                 if let Some(check) = &self.directory {
-                    check()?;
+                    let current = check()?;
+                    // Preserve the original request body and scope. Only a
+                    // guarded write needs the latest verified directory tip.
+                    if let Some(prior) = retry.headers_mut().get_mut("x-weft-directory") {
+                        let (scope, head) = current.split_once('/').ok_or_else(invalid)?;
+                        if !identifier(head, 64)
+                            || prior
+                                .to_str()
+                                .ok()
+                                .and_then(|v| v.split_once('/'))
+                                .map(|(id, _)| id)
+                                != Some(scope)
+                        {
+                            return Err(io::ErrorKind::AlreadyExists.into());
+                        }
+                        *prior = current.parse().map_err(|_| invalid())?;
+                    }
                 }
-                response = request.send().await.map_err(disconnected)?;
+                response = client.execute(retry).await.map_err(disconnected)?;
             }
         }
         if !response.status().is_success() {
@@ -906,6 +924,48 @@ pub struct Registration {
     scopes: BTreeSet<String>,
 }
 
+/// Only a completed transfer can issue this receipt. The directory may
+/// have advanced meanwhile, so match it against a newly validated candidate.
+pub struct StagedBook {
+    book: crate::directory::Book,
+    indexed: Option<String>,
+    disk: std::sync::Weak<Mutex<Journal>>,
+}
+
+impl Registration {
+    pub const LIMIT: usize = 128;
+
+    pub fn include(
+        &mut self,
+        staged: &StagedBook,
+        disk: &Arc<Mutex<Journal>>,
+        entry: &crate::directory::Entry,
+    ) -> io::Result<bool> {
+        if entry.book.as_ref() != Some(&staged.book)
+            || entry.indexed != staged.indexed
+            || !staged.disk.ptr_eq(&Arc::downgrade(disk))
+        {
+            return Ok(false);
+        }
+        let j = disk.try_lock().map_err(|e| match e {
+            std::sync::TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
+            std::sync::TryLockError::Poisoned(_) => invalid(),
+        })?;
+        j.require_agreement()?;
+        if !j.is_confirmed(&staged.book.revision)
+            || staged
+                .indexed
+                .as_ref()
+                .is_some_and(|id| !j.is_confirmed(id))
+            || self.scopes.len() >= Self::LIMIT
+            || !self.scopes.insert(staged.book.library.clone())
+        {
+            return Err(invalid());
+        }
+        Ok(true)
+    }
+}
+
 pub struct PreparedSave {
     id: String,
     parent: String,
@@ -1065,26 +1125,19 @@ impl Relay {
         })
     }
 
-    pub async fn stage_book(
+    pub fn stage_book(
         &self,
-        registration: &mut Registration,
-        head: &str,
-        disk: &Mutex<Journal>,
+        directory: impl Fn() -> io::Result<String> + Send + Sync + 'static,
+        disk: Arc<Mutex<Journal>>,
         entry: &crate::directory::Entry,
         first: FirstSave,
-    ) -> io::Result<bool> {
+    ) -> io::Result<impl std::future::Future<Output = io::Result<StagedBook>> + Send + 'static>
+    {
         let book = entry.book.as_ref().ok_or_else(invalid)?;
-        if book.revision != first.anchor
-            || entry.indexed != first.indexed
-            || !identifier(head, 64)
-            || registration.scopes.contains(&book.library)
-        {
+        if book.revision != first.anchor || entry.indexed != first.indexed {
             return Err(invalid());
         }
-        if registration.scopes.len() >= 128 {
-            return Ok(false);
-        }
-        let directory = format!("{}/{head}", self.feed.live);
+        let library = self.feed.live.clone();
         let mut feed = Feed::new(
             self.feed
                 .url
@@ -1096,17 +1149,27 @@ impl Relay {
             self.feed.client.clone(),
             self.feed.generation.clone(),
         )?;
-        feed.directory = Some(Box::new(move || Ok(directory.clone())));
-        feed.sync(Storage::Tablet(disk), Some(first.have)).await?;
-        let j = disk.lock().map_err(|_| invalid())?;
-        j.require_agreement()?;
-        if !j.is_confirmed(&book.revision)
-            || entry.indexed.as_ref().is_some_and(|id| !j.is_confirmed(id))
-        {
-            return Err(invalid());
-        }
-        registration.scopes.insert(book.library.clone());
-        Ok(true)
+        // Folder edits and unrelated publications can advance the verified
+        // directory between object PUTs. Never replay a cached parent tag.
+        feed.directory = Some(Box::new(move || {
+            let current = directory()?;
+            if !current
+                .split_once('/')
+                .is_some_and(|(scope, head)| scope == library && identifier(head, 64))
+            {
+                return Err(invalid());
+            }
+            Ok(current)
+        }));
+        let staged = StagedBook {
+            book: book.clone(),
+            indexed: first.indexed,
+            disk: Arc::downgrade(&disk),
+        };
+        Ok(async move {
+            feed.sync(Storage::Tablet(&disk), Some(first.have)).await?;
+            Ok(staged)
+        })
     }
 
     pub async fn publish_directory(

@@ -158,6 +158,12 @@ impl Signal {
         self.transferring.try_lock().is_err()
     }
 
+    // As with an ordinary exchange, count time only after acquiring the
+    // shared transfer slot. Dropping the transfer clears the sample.
+    pub(super) async fn mark_transfer(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.transferring.lock().await
+    }
+
     pub(super) fn resume(&self, relay: &Relay, log: &Journal) -> bool {
         let ready = relay.ready(log);
         self.ready.store(ready, Ordering::Release);
@@ -348,7 +354,7 @@ pub(super) async fn run(
             if signal.paused() {
                 continue;
             }
-            let _transfer = signal.transferring.lock().await;
+            let _transfer = signal.mark_transfer().await;
             let _timing = crate::timing::RELAY.start();
             let ready = {
                 let log = journal.lock().unwrap();
