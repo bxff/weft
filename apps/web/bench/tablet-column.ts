@@ -2,12 +2,10 @@
 // captures. Page 25 adds two-digit counters. No calibration sheets are fitted.
 import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
-import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { verifySvg } from './column-svg'
 import { linearizeRootText, RmDocument, type TextParagraph } from '@weft/rm-format'
 import { inArchive } from '../src/lib/book-archive'
-import { paragraphsToRichText } from '../src/lib/tldraw/device-text-richtext'
-import { buildSvgLines, checkboxBounds, DeviceTextSvgContent } from '../src/lib/tldraw/device-text-svg'
+import { checkboxBounds } from '../src/lib/tldraw/device-text-svg'
 import { MARKER_BASELINE_DROP_INK } from '../src/lib/tldraw/text-metrics'
 import { nativeFontProfile } from '../src/lib/tldraw/native-font-profile'
 import { camera, compareRegions, digest, fixture } from './tablet-pixels'
@@ -166,61 +164,12 @@ function outdent(before: Buffer, after: Buffer) {
     return { changed, residual }
 }
 
-// Also check that the mounted shape's SVG component emits the measured
-// coordinates and styles. SSR tests markup, not a browser's font raster.
-function svgLines(ps: TextParagraph[], widthInk: number) {
-    const richText = paragraphsToRichText(ps)
-    const lines = buildSvgLines(richText, widthInk)
-    const markup = renderToStaticMarkup(createElement(DeviceTextSvgContent, { richText, widthInk, layoutGen: 0 }))
-    assert.doesNotMatch(markup, /\btransform\s*[=:]/)
-    const elements = [...markup.matchAll(/<(text|svg|rect|line) ([^>]+)>([^<]*)/g)]
-    let i = 0
-    function element(tag: string, value = '') {
-        const [, name, attributes, content] = elements[i++]!
-        assert.equal(name, tag)
-        assert.equal(content, value)
-        return Object.fromEntries([...attributes!.matchAll(/([\w:-]+)="([^"]*)"/g)].map(m => [m[1]!, m[2]!]))
-    }
-    for (const line of lines) {
-        if (line.marker) {
-            const m = element('text', line.marker.text)
-            assert.equal(m.x, line.marker.xs?.join(' ') ?? String(line.marker.x))
-            assert.equal(Number(m.y), line.y + MARKER_BASELINE_DROP_INK)
-            assert.equal(Number(m['font-size']), 32)
-            assert.equal(m['font-family']?.replaceAll('&#x27;', "'"), expectedFamily(32, nativeFontProfile))
-        }
-        if (line.checkbox) {
-            const box = element(line.checkbox.checked ? 'rect' : 'svg')
-            const { top, size } = checkboxBounds(line)
-            assert.deepEqual([box.x, box.y, box.width, box.height].map(Number), [line.checkbox.x, top, size, size])
-        }
-        for (const run of line.runs) {
-            const t = element('text', run.text)
-            assert.equal(t.x, run.xs.join(' '))
-            assert.equal(Number(t.y), line.y)
-            assert.equal(Number(t['font-size']), line.emInk)
-            assert.equal(t['font-family']?.replaceAll('&#x27;', "'"), line.family)
-            assert.equal(Number(t['font-weight']), run.bold ? 700 : line.weight)
-            assert.equal(t['font-style'], run.italic ? 'italic' : undefined)
-        }
-        if (line.strike) {
-            const rule = element('line')
-            assert.deepEqual([rule.x1, rule.x2].map(Number), [line.strike.x0, line.strike.x1])
-            assert.equal(rule.y1, rule.y2)
-            assert(close(Number(rule.y1), line.y - 9.864583))
-            assert.equal(Number(rule['stroke-width']), 1.59375)
-        }
-    }
-    assert.equal(i, elements.length)
-    return lines
-}
-
 function compareSvg(ps: TextParagraph[], rows: StockRow[], width: number) {
-    const svg = svgLines(ps, width)
+    const { lines: svg } = verifySvg(ps, width)
     const styles: number[] = [], wrap: number[] = [], baseline: number[] = [], boxes: number[] = []
     const markers: number[][] = [], strikes: number[][] = []
     let maxBodyX = 0, maxMarkerX = 0, maxY = 0, maxStrikeEnd = 0, maxBoxX = 0, maxBoxRise = 0
-    let maxPen = 0, maxPenRow = 0, pens = 0, outside = 0, skippedRows = 0
+    let maxPen = 0, maxPenRow = 0, pens = 0, outside = 0, skippedRows = 0, excluded = 0
     let implicitMarkers = 0, maxMarkerAdvance = 0
     for (const [i, row] of rows.entries()) {
         const source = ps[i]!, stock = row.runs[0]!, n = i + 1
@@ -277,16 +226,22 @@ function compareSvg(ps: TextParagraph[], rows: StockRow[], width: number) {
         if (row.strike && line.strike) {
             const difference = Math.abs(row.strike.right - line.strike.x1)
             maxStrikeEnd = Math.max(maxStrikeEnd, difference)
-            // Qt emits integer endpoints. Expose subunit deltas in the maximum.
-            if (difference >= 1) strikes.push([n, row.strike.right, line.strike.x1])
+            if (difference >= (nativeFontProfile ? 1 : 0.001)) strikes.push([n, row.strike.right, line.strike.x1])
         }
-        // Only compare like-for-like pens. A wrapped paragraph or an unmapped
-        // ligature cannot yield a one-to-one sequence. Count both exclusions.
-        if (lines.length !== 1 || row.runs.some(r => r.text.includes('\uFFFD'))) {
+        if (lines.length !== 1) {
             skippedRows++
             continue
         }
         const xs = runs.flatMap(r => r.xs), expected = row.runs.flatMap(r => r.xs)
+        // checkStock limits the missing CID to one fl on page 8. Keep
+        // the first pen of the cluster and remove only its interior.
+        const text = row.runs.map(r => r.text).join('')
+        const ligature = text.indexOf('\uFFFD')
+        if (ligature >= 0) {
+            assert.equal(text.replace('\uFFFD', 'fl'), body(source))
+            xs.splice(ligature + 1, 1)
+            excluded++
+        }
         assert.equal(xs.length, expected.length)
         for (const [j, pen] of xs.entries()) {
             const delta = Math.abs(pen - start - (expected[j]! - stock.xs[0]!))
@@ -299,12 +254,13 @@ function compareSvg(ps: TextParagraph[], rows: StockRow[], width: number) {
         }
     }
     return { lines: svg.length, styles, wrap, baseline, boxes, markers, strikes, maxBodyX, maxMarkerX,
-        maxY, maxBoxX, maxBoxRise, maxStrikeEnd, maxPen, maxPenRow, pens, outside, skippedRows,
+        maxY, maxBoxX, maxBoxRise, maxStrikeEnd, maxPen, maxPenRow, pens, outside, skippedRows, excluded,
         implicitMarkers, maxMarkerAdvance }
 }
 
 const strict = process.argv[2] === '--strict'
 assert.deepEqual(process.argv.slice(2), strict ? ['--strict'] : [], 'Usage: bun apps/web/bench/tablet-column.ts [--strict]')
+const coverage = { pens: 0, outside: 0, excluded: 0, skippedRows: 0 }
 const groups = ['styles', 'markers', 'layout', 'advances'] as const
 const differences: Record<typeof groups[number], string[]> = { styles: [], markers: [], layout: [], advances: [] }
 checked('stock.pdf', manifest.pdfSha256)
@@ -345,14 +301,19 @@ await inArchive(new Blob([Uint8Array.from(book)]), new AbortController().signal,
         console.log(JSON.stringify({ number, name, browserDownload, stock, edit, rows: rows.length,
             symbols: rows.map(symbol).join(' '), bodyX: rows.map(r => r.runs[0]!.xs[0]),
             markerX: rows.map(r => r.marker?.xs[0] ?? r.box?.x), strikeEnds: rows.flatMap(r => r.strike ? [r.strike.right] : []), svg }))
+        coverage.pens += svg.pens
+        coverage.outside += svg.outside
+        coverage.excluded += svg.excluded
+        coverage.skippedRows += svg.skippedRows
         if (svg.styles.length) differences.styles.push(name)
         if (svg.markers.length) differences.markers.push(name)
         if (svg.wrap.length || svg.baseline.length || svg.boxes.length || svg.strikes.length) differences.layout.push(name)
         if (svg.outside || svg.implicitMarkers || svg.maxMarkerAdvance >= 1) differences.advances.push(name)
     }
 })
-const requested = groups.filter(g => g === 'styles' || strict)
+const requested = groups.filter(g => strict || g === 'styles' || !nativeFontProfile && g !== 'advances')
 const failed = requested.filter(g => differences[g].length)
-console.log(JSON.stringify({ profile: Boolean(nativeFontProfile), differences, requested, failed }))
+if (!coverage.skippedRows) assert.deepEqual([coverage.pens, coverage.excluded], [1625, 1])
+console.log(JSON.stringify({ profile: Boolean(nativeFontProfile), differences, requested, failed, coverage }))
 // The editor imports an idle timer. Finish only after all archival checks.
 process.exit(failed.length ? 1 : 0)

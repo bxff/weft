@@ -17,8 +17,13 @@ import {
     T,
     richTextValidator,
     toRichText,
+    useComputed,
+    useEditor,
     useIsEditing,
+    useSvgExportContext,
+    useValue,
     type Editor,
+    type SvgExportContext,
     type TLBaseShape,
     type TLRichText,
 } from 'tldraw'
@@ -28,6 +33,7 @@ import { DEVICE_TEXT_INK, ensureDeviceTextStyles } from './device-text-style'
 import { buildSvgLines, checkboxBounds, DeviceTextSvgContent, notesPaintLines, svgContentBounds } from './device-text-svg'
 import { toggleDeviceTask } from './device-text-richtext'
 import { BODY_FAMILY, BODY_PX } from './text-metrics'
+import { nativeFontProfile } from './native-font-profile'
 import { useInteracting } from './use-interacting'
 
 export interface DeviceTextLine {
@@ -78,6 +84,37 @@ class GhostRectangle2d extends Rectangle2d {
     }
 }
 
+// With measured pens the fallback can need a separate DOM node per
+// glyph. Keep the complete layout and hit geometry, but mount only the
+// lines near the live viewport. Quantize to avoid work on each pan tick.
+const BAND_INK = 512
+function LongColumn({ shape, layoutGen }: { shape: DeviceTextShape; layoutGen: number }) {
+    const editor = useEditor()
+    const id = shape.id
+    const band = useComputed(
+        'visible text lines',
+        () => {
+            const view = editor.getViewportPageBounds()
+            if (!editor.getShape(id) || view.w <= 0 || view.h <= 0) return undefined
+            const ys = view.corners.map(p => editor.getPointInShapeSpace(id, p).y / RM_SCALE)
+            if (!ys.every(Number.isFinite)) return undefined
+            return {
+                top: (Math.floor(Math.min(...ys) / BAND_INK) - 1) * BAND_INK,
+                bottom: (Math.ceil(Math.max(...ys) / BAND_INK) + 1) * BAND_INK,
+            }
+        },
+        { isEqual: (a, b) => a?.top === b?.top && a?.bottom === b?.bottom },
+        [editor, id],
+    )
+    return (
+        <DeviceTextSvgContent
+            richText={shape.props.richText}
+            widthInk={shape.props.w / RM_SCALE}
+            layoutGen={layoutGen}
+            band={useValue(band)}
+        />
+    )
+}
 
 export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
     static override type = 'device-text' as const
@@ -189,11 +226,54 @@ export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
         editHandlers.get(this.editor)?.commit(shape.props.richText)
     }
 
+    // Sending thousands of positioned glyphs through the SDK's HTML
+    // fallback copies the computed style of every element. Emit the SVG
+    // directly with only the bundled faces used here. Configured profiles
+    // continue to use their own CSS and the normal SDK export pipeline.
+    override toSvg = nativeFontProfile ? undefined : (shape: DeviceTextShape, ctx: SvgExportContext) => {
+        const widthInk = shape.props.w / RM_SCALE
+        const layoutGen = typeof shape.meta.layoutGen === 'number' ? shape.meta.layoutGen : 0
+        const { richText } = shape.props
+        const used = new Set<string>()
+        const embed = (serif: boolean, bold = false, italic = false) => {
+            const family = serif ? 'Noto Serif' : 'Noto Sans'
+            const slant = !serif && italic
+            const face = bold ? slant ? 'BoldItalic' : 'Bold' : slant ? 'Italic' : 'Regular'
+            const url = '/fonts/rm/' + family.replace(' ', '') + '-' + face + '.woff2'
+            if (used.has(url)) return
+            used.add(url)
+            ctx.addExportDef({
+                key: url,
+                getElement: async () => {
+                    const css = await this.editor.fonts.toEmbeddedCssDeclaration({
+                        family: 'RM ' + family,
+                        style: slant ? 'italic' : 'normal',
+                        weight: bold ? '700' : '400',
+                        src: { url, format: 'woff2' },
+                    })
+                    return <style nonce={this.editor.options.nonce}>{css}</style>
+                },
+            })
+        }
+        for (const line of notesPaintLines(richText, widthInk, layoutGen)) {
+            if (line.marker) embed(false)
+            for (const run of line.runs) embed(line.family !== BODY_FAMILY, run.bold, run.italic)
+        }
+        return (
+            <g transform={`scale(${RM_SCALE})`}>
+                <DeviceTextSvgContent richText={richText} widthInk={widthInk} layoutGen={layoutGen} exporting />
+            </g>
+        )
+    }
+
     override component(shape: DeviceTextShape) {
         ensureDeviceTextStyles()
         /* eslint-disable react-hooks/rules-of-hooks */
-        const isEditing = useIsEditing(shape.id)
-        const interacting = useInteracting()
+        // tldraw mounts the live component in a second root for SVG/PNG
+        // exports. Always include the full column without editing guides.
+        const exporting = !!useSvgExportContext()
+        const isEditing = useIsEditing(shape.id) && !exporting
+        const interacting = useInteracting() && !exporting
         /* eslint-enable react-hooks/rules-of-hooks */
         const h = Math.max(shape.props.h, 24)
         const widthInk = shape.props.w / RM_SCALE
@@ -216,11 +296,16 @@ export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
                     />
                 )}
                 <g transform={`scale(${RM_SCALE})`}>
-                    <DeviceTextSvgContent
-                        richText={shape.props.richText}
-                        widthInk={widthInk}
-                        layoutGen={layoutGen}
-                    />
+                    {!isEditing && !exporting && !nativeFontProfile && h > 4000 * RM_SCALE ? (
+                        <LongColumn shape={shape} layoutGen={layoutGen} />
+                    ) : (
+                        <DeviceTextSvgContent
+                            richText={shape.props.richText}
+                            widthInk={widthInk}
+                            layoutGen={layoutGen}
+                            exporting={exporting}
+                        />
+                    )}
                     {isEditing && <g data-weft-preedit-marks="" aria-hidden="true" />}
                 </g>
             </SVGContainer>

@@ -3,7 +3,8 @@
 import type { TextParagraph } from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink'
 import { nativeList } from './native-list'
-import { OPEN_FONT_ADVANCES } from './noto-font-advances'
+import measured from './stock-text-metrics.generated.json'
+import { OPEN_FONT_ADVANCES, OPEN_FONT_CELLS, OPEN_FONT_LEFTS, OPEN_FONT_UNITS } from './noto-font-advances'
 import { nativeFontProfile, PROFILE_SANS, PROFILE_SERIF, usesNativeFontFaces } from './native-font-profile'
 
 /** body paragraph baseline->baseline step. */
@@ -193,6 +194,115 @@ function spanFontKey(m: StyleMetrics, span?: SpanStyle): string {
     return m.fontKey
 }
 
+// From independent stock PDF pen deltas in 1/64 native units. Only the
+// four observed sizes and printable ASCII are covered. Native profiles own
+// their entire shaping path, including unavailable-glyph fallback.
+type StockFace = { advances: number[]; pairs: Record<string, number | undefined> }
+const stock: Record<number, StockFace[]> = measured
+
+function stockFace(m: StyleMetrics, span?: SpanStyle) {
+    return stock[m.emInk]?.[(span?.bold ? 1 : 0) + (span?.italic ? 2 : 0)]
+}
+
+function kernTable(m: StyleMetrics, span?: SpanStyle) {
+    return nativeFontProfile ? nativeFontProfile.kerning[spanFontKey(m, span)] : stockFace(m, span)?.pairs
+}
+
+// Use Noto for glyph outlines while retaining measured pens and baselines.
+// The open fallback covers printable ASCII at the four observed em sizes.
+// Do not split a grapheme or substitute metrics in a staged native profile.
+const facesBySize = new Map([BODY, BOLD_PARA, SIZE3, HEADING].map(m => [m.emInk, m]))
+type PaintRun = SpanStyle & { text: string; xs: number[] }
+type Part = { text: string; x: string; scale: number; run: PaintRun }
+export function svgTextParts(runs: PaintRun[], emInk: number): Part[] {
+    const m = nativeFontProfile ? undefined : facesBySize.get(emInk)
+    if (!m) return runs.map(run => ({ run, text: run.text, x: run.xs.join(' '), scale: 1 }))
+    const unit = emInk / OPEN_FONT_UNITS
+    const factors = runs.map(run => new Float64Array(run.xs.length).fill(1))
+    let previous: { scales: Float64Array; i: number; x: number; right: number; low: number; high: number } | undefined
+    // Fit each outline to the advance, including negative kerning. A second
+    // glyph can extend to the left of its own pen. Share that adjustment
+    // across the pair so narrow punctuation remains visible before italic J.
+    for (const [j, run] of runs.entries()) {
+        const { text, xs } = run
+        const face = stockFace(m, run)
+        const key = spanFontKey(m, run)
+        const font = key === 'sansMedium' ? 'sansRegular' : key
+        // Only the open serif faces use browser-synthesized italics.
+        // Include the slanted outline in the same cell and pair tests.
+        const cells = OPEN_FONT_CELLS[run.italic && font.startsWith('serif') ? font + 'Slanted' : font]
+        const scales = factors[j]!
+        for (const [i, x] of xs.entries()) {
+            const cluster = text.length !== xs.length
+            const code = cluster ? -1 : text.charCodeAt(i)
+            const edge = cells?.[code - 33]
+            const ticks = face?.advances[code - 32]
+            if (!edge || !ticks) {
+                // Preserve the neighbor's pen, full accent and shaping.
+                // NFC is only a lookup key, including for a multi-unit
+                // cluster emitted as a single SVG chunk.
+                if (previous && (cluster || code > 126)) {
+                    const ch = cluster ? text.normalize('NFC') : text[i]!
+                    let overhang = OPEN_FONT_LEFTS[font]?.[ch]
+                    if (!overhang && cluster && /^\p{L}\p{M}+$/u.test(ch)) {
+                        const base = String.fromCodePoint(ch.codePointAt(0)!)
+                        const cell = cells?.[base.charCodeAt(0) - 33]
+                        overhang = cell && cell[0] < 0 ? [cell[0], cell[3], cell[4]] : OPEN_FONT_LEFTS[font]?.[base]
+                    }
+                    if (overhang && overhang[1] < previous.high && overhang[2] > previous.low) {
+                        const left = overhang[0]!
+                        const space = x - previous.x - 0.5
+                        const room = space + left * unit
+                        if (space > 0 && room < previous.right) {
+                            if (room >= previous.right / 2) {
+                                previous.scales[previous.i]! *= room / previous.right
+                            } else {
+                                // With a deep overhang even a zero-width
+                                // first glyph may be insufficient. Fit the
+                                // two outlines together as for ASCII below.
+                                scales[i] = space / (previous.right - left * unit)
+                                previous.scales[previous.i]! *= scales[i]!
+                            }
+                        }
+                    }
+                }
+                previous = undefined
+                continue
+            }
+            const [left, right, advance, low, high] = edge
+            const cell = Math.min(ticks / 64, (xs[i + 1] ?? Infinity) - x)
+            let scale = Math.min(1, cell / (unit * Math.max(right, advance)))
+            if (previous) {
+                // Reserve half a native pixel for raster rounding.
+                const space = x - previous.x - 0.5
+                const ink = previous.right - Math.min(0, left * unit * scale)
+                if (space > 0 && ink > space) {
+                    const ratio = space / ink
+                    previous.scales[previous.i]! *= ratio
+                    scale *= ratio
+                }
+            }
+            scales[i] = scale
+            previous = { scales, i, x, right: right * unit * scale, low, high }
+        }
+    }
+
+    const parts: Part[] = []
+    runs.forEach((run, j) => {
+        const scales = factors[j]!
+        for (let i = 0; i < scales.length;) {
+            const scale = scales[i]!
+            let end = i + 1
+            while (end < scales.length && scales[end] === scale) end++
+            const x = run.xs.slice(i, end).map(value => value / scale).join(' ')
+            const text = run.xs.length === 1 ? run.text : run.text.slice(i, end)
+            parts.push({ run, x, text, scale })
+            i = end
+        }
+    })
+    return parts
+}
+
 const PROFILE_ADVANCE_TABLE: Record<number, string> = {
     32: 'sans32', 36: 'med36', 46: 'serif46', 64: 'serif64',
 }
@@ -221,6 +331,10 @@ export function glyphAdvanceInk(
         }
         if (hinted !== undefined) return hinted * m.emInk
     } else {
+        if (ch.length === 1) {
+            const observed = stockFace(m, span)?.advances[ch.charCodeAt(0) - 32]
+            if (observed !== undefined) return observed / 64
+        }
         const advance = OPEN_FONT_ADVANCES[font]?.[ch]
         if (advance !== undefined) return advance * m.emInk
     }
@@ -233,13 +347,14 @@ export function glyphAdvanceInk(
 }
 
 function pairKernInk(
-    table: Record<string, number> | undefined,
+    table: Record<string, number | undefined> | undefined,
     previous: string,
     next: string,
     emInk: number,
 ): number {
     const pair = previous && table?.[previous + next]
-    return pair ? Math.round(pair * emInk * 64 / 1000) / 64 : 0
+    if (!pair) return 0
+    return nativeFontProfile ? Math.round(pair * emInk * 64 / 1000) / 64 : pair / 64
 }
 
 /** Pen positions for a run: x offset of each glyph (from pen start) plus the
@@ -254,7 +369,7 @@ export function penPositions(
     const units: string[] = []
     let pen = 0
     let previous = ''
-    const kerning = nativeFontProfile?.kerning[spanFontKey(m, span)]
+    const kerning = kernTable(m, span)
     for (const ch of paintUnits(text)) {
         units.push(ch)
         pen += pairKernInk(kerning, previous, ch, m.emInk)
@@ -345,15 +460,15 @@ function wrapParagraph(
 ): { lineStarts: number[]; lineWidthsInk: number[] } {
     const text = spans.map((s) => s.text).join('')
     const cumulative = new Float64Array(text.length + 1)
-    const leadingKern = nativeFontProfile ? new Float64Array(text.length) : undefined
+    const leadingKern = new Float64Array(text.length)
     let at = 0
     for (const span of graphemePaintSpans(spans)) {
-        const kerning = nativeFontProfile?.kerning[spanFontKey(m, span)]
+        const kerning = kernTable(m, span)
         let previous = ''
         for (const char of paintUnits(span.text)) {
             const kern = pairKernInk(kerning, previous, char, m.emInk)
             const next = at + char.length
-            if (leadingKern) leadingKern[at] = kern
+            leadingKern[at] = kern
             cumulative[next] = cumulative[at]! + kern + glyphAdvanceInk(char, m, span, measure)
             at = next
             previous = char
@@ -361,7 +476,7 @@ function wrapParagraph(
     }
     // The first glyph on a new line doesn't kern against the previous line.
     const width = (start: number, end: number) =>
-        start < end ? cumulative[end]! - cumulative[start]! - (leadingKern?.[start] ?? 0) : 0
+        start < end ? cumulative[end]! - cumulative[start]! - leadingKern[start]! : 0
     const lineStarts = [0]
     const lineWidthsInk: number[] = []
     let start = 0

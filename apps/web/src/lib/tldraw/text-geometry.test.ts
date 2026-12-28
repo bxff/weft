@@ -24,7 +24,7 @@ const para = (text: string, style = 1): LayoutParagraph => ({
 const svg = (ps: LayoutParagraph[], width: number) =>
     buildSvgLines(paragraphsToRichText(ps.map((p) => ({ ...p, startId: crdtId(0, 0) }))), width)
 
-// Synthetic fixtures pinned to the bundled open font profile. Keep a narrower
+// Pinned synthetic layout from the independent Paper Pro ASCII controls. Keep a narrower
 // tolerance than 1/64 ink so accumulating even a tiny error fails near EOL.
 function expectInk(actual: number, expected: number) {
     expect(Math.abs(actual - expected)).toBeLessThan(1 / 128)
@@ -43,13 +43,13 @@ test('absolute glyph origins and end of line stay stable across a long mixed-sty
     const [line] = svg([p], width)
     const [layout] = layoutText([p], width).paras
     expect(layout!.lineStarts).toEqual([0])
-    expectInk(layout!.lineWidthsInk[0]!, 22_216)
-    expectInk(line!.runs[0]!.xs[511]!, 7_343.75)
-    expectInk(line!.runs[1]!.xs[0]!, 7_352)
-    expectInk(line!.runs[1]!.xs[511]!, 15_494.234375)
-    expectInk(line!.runs[2]!.xs[0]!, 15_504)
-    expectInk(line!.runs[2]!.xs[511]!, 22_211.75)
-    expectInk(line!.endX, 22_220)
+    expectInk(layout!.lineWidthsInk[0]!, 22_572)
+    expectInk(line!.runs[0]!.xs[511]!, 7_348.046875)
+    expectInk(line!.runs[1]!.xs[0]!, 7_356)
+    expectInk(line!.runs[1]!.xs[511]!, 15_215.40625)
+    expectInk(line!.runs[2]!.xs[0]!, 15_224)
+    expectInk(line!.runs[2]!.xs[511]!, 22_568.046875)
+    expectInk(line!.endX, 22_576)
 })
 
 test('exact mixed-style wraps respect heading sizes, list indents, and absolute vertical geometry', () => {
@@ -99,14 +99,16 @@ test('exact mixed-style wraps respect heading sizes, list indents, and absolute 
     expect(lines[3]!.marker).toEqual({ text: '◦', x: 72 })
     expect(lines.slice(4, 7).map((l) => l.marker)).toEqual([undefined, undefined, undefined])
     expect(lines[7]!.checkbox?.checked).toBe(true)
-    expect(lines[7]!.strike).toEqual({ x0: 52, x1: 60.25 })
+    // The stock PDFs use whole-number rule ends but fractional glyph advances.
+    expect(lines[7]!.endX).toBe(59.953125)
+    expect(lines[7]!.strike).toEqual({ x0: 52, x1: 59 })
     expectInk(layout.bottomInk, 684.828125)
 })
 
 test('styled wrap changes at the measured edge and avoids splitting Unicode fallback', () => {
     const p = { style: 1, spans: [span('Ai '), span('Ai', true)] }
-    // 8 margins + 28.703125 regular Ai + 8.3125 space + 31.84375 bold Ai
-    const edge = 76.859375
+    // 8 margins + 28.71875 regular Ai + 7.546875 space + 30.734375 bold Ai
+    const edge = 75
     expect(layoutText([p], edge).paras[0]!.lineStarts).toEqual([0])
     expect(layoutText([p], edge - 1 / 64).paras[0]!.lineStarts).toEqual([0, 3])
 

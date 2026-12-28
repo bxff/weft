@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Regenerate the layout advances from Weft's bundled, OFL-licensed Noto faces."""
+from math import ceil, floor
 from pathlib import Path
 import json
+from unicodedata import category
 from fontTools.ttLib import TTFont
+from fontTools.pens.boundsPen import BoundsPen
+from fontTools.pens.transformPen import TransformPen
 
 root = Path(__file__).resolve().parents[1]
 fonts = root / "apps/web/static/fonts/rm"
@@ -15,11 +19,43 @@ faces = {
     "serifSmallBold": "NotoSerif-Bold",
 }
 tables = {}
-for key, stem in faces.items():
+cells = {}
+lefts = {}
+for key, stem in {**faces, "sansBoldItalic": "NotoSans-BoldItalic"}.items():
     with TTFont(fonts / f"{stem}.woff2") as font:
         upm = font["head"].unitsPerEm
         hmtx = font["hmtx"].metrics
         glyphs = sorted(font.getBestCmap().items())
+        assert upm == 2048
+        # Printable, non-space ASCII. Capture both side bearings so the
+        # static SVG can fit overhanging outlines at measured pen positions.
+        cmap = font.getBestCmap()
+        cells[key] = [
+            [font["glyf"][g].xMin, font["glyf"][g].xMax, hmtx[g][0], font["glyf"][g].yMin, font["glyf"][g].yMax]
+            for g in (cmap[c] for c in range(33, 127))
+        ]
+        if stem.startswith("NotoSerif"):
+            # The bundled serif has no italic face. Use the actual contours
+            # under a quarter-em shear, enclosing the 14-degree synthesis.
+            glyph_set = font.getGlyphSet()
+            slanted = []
+            for c in range(33, 127):
+                g = cmap[c]
+                pen = BoundsPen(glyph_set)
+                glyph_set[g].draw(TransformPen(pen, (1, 0, .25, 1, 0, 0)))
+                left, low, right, high = pen.bounds
+                slanted.append([floor(left), ceil(right), hmtx[g][0], floor(low), ceil(high)])
+            cells[key + "Slanted"] = slanted
+        # A Latin character with a non-ASCII accent may follow a
+        # narrowed glyph. Record only protruding, spacing outlines.
+        lefts[key] = {
+            chr(code): [font["glyf"][g].xMin, font["glyf"][g].yMin, font["glyf"][g].yMax]
+            for code, g in glyphs
+            if code > 126 and hmtx[g][0] and category(chr(code))[0] not in "CMZ"
+            and getattr(font["glyf"][g], "xMin", 0) < 0
+        }
+        if key not in faces:
+            continue
         tables[key] = ["".join(chr(code) for code, _ in glyphs),
                        [hmtx[glyph][0] for _, glyph in glyphs], upm]
 declarations = [
@@ -39,6 +75,13 @@ target.write_text(
     + "\n".join(declarations)
     + "\n\nexport const OPEN_FONT_ADVANCES: Record<string, Record<string, number>> = {\n"
     + "\n".join(f"    {key}," for key in tables)
-    + "\n    sansMedium: sansRegular,\n}\n",
+    + "\n    sansMedium: sansRegular,\n}\n"
+    + "\nexport const OPEN_FONT_UNITS = 2048\n"
+    + "// Indexed by ASCII code minus 33. Each entry is [xMin, xMax, advance, yMin, yMax].\n"
+    + "export const OPEN_FONT_CELLS: Record<string, [number, number, number, number, number][]> = "
+    + json.dumps(cells, separators=(',', ':')) + "\n"
+    + "// [xMin, yMin, yMax] of overhanging spacing, non-ASCII outlines in the same design units.\n"
+    + "export const OPEN_FONT_LEFTS: Record<string, Record<string, [number, number, number]>> = "
+    + json.dumps(lefts, separators=(',', ':'), ensure_ascii=False) + "\n",
     encoding="utf-8",
 )
