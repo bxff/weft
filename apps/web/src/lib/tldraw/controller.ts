@@ -105,7 +105,7 @@ import { PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT, LEGACY_NOTEBOOK_HEIGHT
 import { drawableRect, pdfHighlightRecord, type PdfHighlightShape } from './PdfHighlightShapeUtil'
 import { imageFrame, imageVertices, type ImageFrame } from './image-texture'
 import { CanvasHistory, guardHistory, isReplayingHistory, replayPlacement } from './canvas-history'
-import { canvasGroups, displayStack, validIndex } from './canvas-order'
+import { canvasGroups, displayStack, layerOrder, validIndex } from './canvas-order'
 import { extractPlainText, projectionKeys, projectionRevision, RETRY_TEXT_PROJECTION, ShapeInkProjector } from './shape-projection'
 import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts'
 import { atom, getPointsFromDrawSegments, react } from 'tldraw'
@@ -344,6 +344,7 @@ export class StudioController {
     private releaseHistory?: () => void
     private canvasGuardUnsub?: () => void
     private nativeGuardUnsub?: () => void
+    private layerOrderUnsub?: () => void
     private anchorHistoryUnsub: (() => void) | null = null
     private storeUnsub: (() => void) | null = null
     constructor(private readonly opts: ControllerOptions) {
@@ -420,6 +421,7 @@ export class StudioController {
                 ? next : { ...next, selectedShapeIds, erasingShapeIds }
         })
         this.nativeGuardUnsub = this.guardNativeMarks()
+        this.layerOrderUnsub = this.guardLayerOrder()
         // SDK shortcuts also run on window, outside the inert canvas.
         // Keep them off until every shape, binding and font is ready.
         const restoreFocus = editor.getIsFocused()
@@ -658,6 +660,7 @@ export class StudioController {
         this.releaseHistory?.()
         this.canvasGuardUnsub?.()
         this.nativeGuardUnsub?.()
+        this.layerOrderUnsub?.()
         this.anchorHistoryUnsub?.()
         this.anchorHistoryUnsub = null
         this.storeUnsub?.()
@@ -1157,10 +1160,26 @@ export class StudioController {
             const owner = ref && owners.get(itemRefKey(ref))
             if (owner) ordered.push(owner)
         }
-        const updates = displayStack(this.editor.getCurrentPageShapes(), ordered, keys)
+        const shapes = this.editor.getCurrentPageShapes()
+        const updates = displayStack(shapes, ordered, keys)
         if (updates.length) this.editor.run(() => this.editor.updateShapes(updates), {
             history: 'ignore', ignoreShapeLock: true,
         })
+        // Imported or peer-edited layers can already be interleaved. Do
+        // not rewrite the page on read or dissolve the editable group.
+        let split = false
+        if (shapes.some(shape => shape.type === 'group')) {
+            const painted = new Set(ordered)
+            let next = 0
+            for (const shape of this.editor.getCurrentPageShapesSorted()) {
+                if (!painted.has(shape.id)) continue
+                if (ordered[next] !== shape.id) { split = true; break }
+                while (ordered[next] === shape.id) next++
+            }
+            split ||= next < ordered.length
+        }
+        if (split) this.splitGroupOrder.set(true)
+        else this.orderWarning?.set(false)
     }
 
     /**
@@ -1591,6 +1610,12 @@ export class StudioController {
                     this.inkShapeOff.set(key, offset)
                     if (line) this.inkLineSources.set(key, line)
                     if (image) this.inkImageSources.set(key, image)
+                    // The direct photo writer already appended the placement.
+                    // Reconcile its slot if an existing group crosses layers.
+                    if (localPhoto && image?.filename === localPhoto && this.multiLayer &&
+                        this.editor.getCurrentPageShapes().some(row => row.type === 'group')) {
+                        this.queueNativeOrder(this.editor.getShape(shape.id)!)
+                    }
                 } else if (this.previewPhotos) throw Error('Incomplete ink preview')
                 else if (shape.type === 'image' && shape.props?.assetId) {
                     unusedAssets.push(shape.props.assetId)
@@ -2139,6 +2164,21 @@ export class StudioController {
             } else if (op) {
                 ops.push(op)
                 projected.push(shapeId)
+            }
+        }
+        if (this.multiLayer) {
+            // Reject a new crossing before the journal accepts the batch.
+            // Existing split stacks can still be opened and edited.
+            const stored = new Set(this.session.currentOverlay.shapes.map(s => s.shapeId))
+            const fresh = new Set<TLShapeId>()
+            for (const op of ops) {
+                if (op.type === 'upsert-shape' && !stored.has(op.shape.shapeId)) fresh.add(op.shape.shapeId as TLShapeId)
+                if (op.type === 'insert-image' && 'editorId' in op && typeof op.editorId === 'string' && isShapeId(op.editorId))
+                    fresh.add(op.editorId)
+            }
+            for (const [id, op] of replacements) if (op.type === 'paste-ink' || op.type === 'copy-ink') fresh.add(id)
+            if (fresh.size && layerOrder(this.editor.getCurrentPageShapesSorted(), this.nativeLayerRanks, fresh, true).conflicts.size) {
+                throw new RangeError('This edit would split a group across reMarkable layers. Undo the edit or ungroup before saving.')
             }
         }
         const orderChanged = this.capturePaintOrder(ops, replacements, transforms, ordered)
@@ -2763,6 +2803,75 @@ export class StudioController {
         }))
     }
 
+    private orderWarning?: ReturnType<typeof atom<boolean>>
+    get splitGroupOrder() {
+        return this.orderWarning ??= atom('Native paint order differs inside a group', false)
+    }
+
+    private readonly nativeLayerRanks = new Map<TLShapeId, number>()
+    private readonly layerRanks = new Map<string, number>()
+
+    // Compose with the SDK group predicate. A group spanning two layers
+    // is valid unless another sibling must be painted between its members.
+    canGroupInLayerOrder(): boolean {
+        if (!this.multiLayer) return true
+        const selected = this.editor.getSelectedShapes().filter(s => !this.editor.isShapeOrAncestorLocked(s))
+        if (selected.length < 2) return true
+        const parentId = this.editor.findCommonAncestor(selected) ?? this.editor.getCurrentPageId()
+        const ids = new Set(selected.map(s => s.id))
+        let id = createShapeId('group-plan')
+        for (let i = 1; this.editor.getShape(id); i++) id = createShapeId('group-plan-' + i)
+        const rows = this.editor.getCurrentPageShapesSorted().map(row => ids.has(row.id) ? { ...row, parentId: id } : row)
+        const first = rows.findIndex(row => row.parentId === id)
+        rows.splice(first, 0, { ...selected[0]!, id, type: 'group', props: {}, parentId })
+        return !layerOrder(rows, this.nativeLayerRanks, new Set([id]), true).conflicts.size
+    }
+
+    // A direct photo drop writes the file before its shape is mounted.
+    // Test the same layer constraint with a provisional top-level leaf.
+    private canInsertPhotoInLayer(key?: string): boolean {
+        if (!this.multiLayer) return true
+        const id = createShapeId()
+        const ranks = new Map(this.nativeLayerRanks)
+        ranks.set(id, key ? this.layerRanks.get(key) ?? 0 : 0)
+        const rows = this.editor.getCurrentPageShapesSorted()
+        return !layerOrder([...rows, { id, parentId: this.editor.getCurrentPageId(), type: 'image',
+            index: getIndicesBetween(undefined, undefined, 1)[0]! }], ranks, new Set([id]), true).conflicts.size
+    }
+
+    // Correct a layer-constrained index within the originating gesture. Doing
+    // this only after the save leaves the SDK's Undo record with a different
+    // index and can prevent undoing an insertion on a lower layer.
+    private guardLayerOrder(): () => void {
+        const effects = this.editor.sideEffects
+        const changed = new Set<TLShapeId>()
+        const create = effects.registerAfterCreateHandler('shape', (shape, source) => {
+            if (source !== 'user' || !this.multiLayer) return
+            if (shape.type !== 'group' && !this.nativeLayerRanks.has(shape.id)) {
+                const original = shape.meta.weftCopyOf
+                const copy = typeof original === 'string' && isShapeId(original) ? this.nativeLayerRanks.get(original) : undefined
+                const layer = this.activeLayer && this.layerRanks.get(layerKey(this.activeLayer))
+                this.nativeLayerRanks.set(shape.id, copy ?? layer ?? 0)
+            }
+            changed.add(shape.id)
+        })
+        const change = effects.registerAfterChangeHandler('shape', (before, after, source) => {
+            if (source !== 'user' || !this.multiLayer) return
+            if (before.index !== after.index || before.parentId !== after.parentId) changed.add(after.id)
+        })
+        const finish = effects.registerOperationCompleteHandler(() => {
+            if (!changed.size) return
+            const { updates } = layerOrder(this.editor.getCurrentPageShapesSorted(), this.nativeLayerRanks, changed)
+            changed.clear()
+            if (updates.length) this.editor.updateShapes(updates)
+        })
+        return () => {
+            create()
+            change()
+            finish()
+        }
+    }
+
     private hasHiddenLayers = false
     private multiLayer = false
     private readonly overlayLayers = new Map<string, LayerRef>()
@@ -2855,15 +2964,19 @@ export class StudioController {
         }
         this.hasHiddenLayers = layers.some(layer => !layer.visible)
         this.multiLayer = layers.length > 1
+        this.layerRanks.clear()
+        if (!this.multiLayer) this.nativeLayerRanks.clear()
         if (!this.hasHiddenLayers && layers.length < 2) {
             this.overlayLayers.clear()
             return this.setHiddenShapes(new Set())
         }
         // Resolve each native group to its containing layer once for the page.
         const resolver = new RefResolver(doc)
-        const owners = new Map(layers.map(layer => [crdtIdKey(layer.nodeId), {
-            ref: resolver.toLayerRef(layer.nodeId), visible: layer.visible,
-        }]))
+        const owners = new Map(layers.map((layer, rank) => {
+            const ref = resolver.toLayerRef(layer.nodeId)
+            if (ref) this.layerRanks.set(layerKey(ref), rank)
+            return [crdtIdKey(layer.nodeId), { ref, visible: layer.visible, rank }] as const
+        }))
         // Only new drawings follow the active layer. Keep the user's
         // selection unless it is hidden and another layer can accept ink.
         if (this.hasHiddenLayers) {
@@ -2905,16 +3018,22 @@ export class StudioController {
         const masked = new Set<TLShapeId>()
         const layerOf = (key: string) => owners.get(parentOf.get(key) ?? '')
         for (const [key, id] of this.inkShapes) {
-            if (layerOf(key)?.visible === false) masked.add(id)
+            const owner = layerOf(key)
+            if (owner) this.nativeLayerRanks.set(id, owner.rank)
+            if (owner?.visible === false) masked.add(id)
         }
         // An overlay edit can replace all of its native parts together.
         for (const shape of this.session.currentOverlay.shapes) {
             // Refresh live placements, leaving erased shapes for local Undo.
             this.overlayLayers.delete(shape.shapeId)
+            if (shape.kind !== 'group') this.nativeLayerRanks.set(shape.shapeId as TLShapeId, 0)
             for (const part of shape.rendered) for (const item of part.items) {
                 const owner = layerOf(itemRefKey(item))
                 if (!owner) continue
-                if (owner.ref && !this.overlayLayers.has(shape.shapeId)) this.overlayLayers.set(shape.shapeId, owner.ref)
+                if (owner.ref && !this.overlayLayers.has(shape.shapeId)) {
+                    this.overlayLayers.set(shape.shapeId, owner.ref)
+                    this.nativeLayerRanks.set(shape.shapeId as TLShapeId, owner.rank)
+                }
                 if (!owner.visible) masked.add(shape.shapeId as TLShapeId)
             }
             if (!this.overlayLayers.has(shape.shapeId) && shape.layer) {
@@ -2922,6 +3041,7 @@ export class StudioController {
                 const owner = id && owners.get(crdtIdKey(id))
                 if (owner?.ref && layerKey(owner.ref) === layerKey(shape.layer)) {
                     this.overlayLayers.set(shape.shapeId, owner.ref)
+                    this.nativeLayerRanks.set(shape.shapeId as TLShapeId, owner.rank)
                     if (!owner.visible) masked.add(shape.shapeId as TLShapeId)
                 }
             }
@@ -2985,6 +3105,10 @@ export class StudioController {
                 }
                 this.insertingPhotos.add(filename)
                 try {
+                    if (!this.canInsertPhotoInLayer(target?.key)) {
+                        this.opts.notebook.status({ error: 'Ungroup the drawing or choose another layer before adding this photo.' })
+                        return
+                    }
                     checkProjectionCapacity(this.session.document, this.session.currentOverlay, [placement])
                     await this.session.insertJournalImage(placement, bytes)
                     if (ownerIsCurrent()) {

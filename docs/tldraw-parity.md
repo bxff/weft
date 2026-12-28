@@ -36,6 +36,12 @@ The [browser cases](../e2e/bound-arrow-history.spec.ts) use the SDK for precise 
 
 Run `bun --no-env-file test apps/web/src/lib/tldraw/arrow-replay.test.ts` and `bunx playwright test e2e/bound-arrow-history.spec.ts e2e/editor-bindings.spec.ts --browser=all --workers=1` after a web build.
 
+### Groups, native layers and frames
+
+Group and layer boundaries both constrain paint order. A new lower-layer mark belongs below an existing group that spans that layer and the one above it. Correct the index during the gesture so Undo can remove that mark. Disable grouping when another layer would have to split the proposed group. Preflight new shapes and photos before writing. If a received page already has interleaved marks, warn without rewriting the group or moving ink between native layers.
+
+Frames have no saved overlay type or equivalent native clipping container. The SDK's **Frame selection** shortcut used to put editable shapes inside an unsaved parent. Weft removes frame creation from the keyboard, palette and menu. Group, Ungroup and their history remain available. The [three-browser checks](../e2e/frame-guard.spec.ts) use three native layers, positive and negative grouping controls, direct inspection of downloaded stroke order and a second profile.
+
 ### Small geometry and reload controls
 
 A nonzero elbow leg still determines the direction of its head, even below the SDK point-equality tolerance. A collapsed round cap paints at the resolved tip. Narrow fills and hatches get a finer clipped pass where the ordinary nib cannot fit. A wire unit is a quarter of a native pixel. Shapes narrower than the smallest usable nib and shapes beyond the scan budget can still differ. Label masks cut through the bent shaft using the label’s actual shape. The headless reader continues to check earlier revisions against their original ink.
