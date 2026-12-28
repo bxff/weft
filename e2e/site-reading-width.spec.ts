@@ -43,7 +43,7 @@ test('the first share paint is light without running the app', async ({ browser,
 })
 
 for (const width of [320, 390, 799, 800, 900, 1100, 1440]) {
-    test(`homepage copy and artwork share their left and right edges at ${width}px`, async ({ page }) => {
+    test(`homepage copy and artwork align with their columns at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 900 })
         await page.goto('/')
         const hero = page.locator('main img').first()
@@ -75,7 +75,13 @@ for (const width of [320, 390, 799, 800, 900, 1100, 1440]) {
                 expect(gap).toBeLessThanOrEqual(41)
             }
         }
+        const safari = (await page.locator('#mac img.library').boundingBox())!
         if (width < 800) {
+            // The stacked Safari window is centered in its own background.
+            const mac = panels[0]!.stage
+            const left = safari.x - mac.left
+            const right = mac.right - (safari.x + safari.width)
+            expect(Math.abs(left - right)).toBeLessThan(1)
             expect(new Set(panels.map(p => p.background)).size).toBe(1)
             expect(panels[0]!.background).not.toBe('none')
             const sync = panels[1]!.stage
@@ -85,14 +91,12 @@ for (const width of [320, 390, 799, 800, 900, 1100, 1440]) {
             expect(sample.x).toBeGreaterThan(paste.left)
             expect(sample.x + sample.width).toBeLessThan(paste.right)
             expect(sample.y + sample.height).toBeLessThan(paste.bottom - 9)
-        }
-        // Measure the bezel itself, allowing for the transparent pixels in the cutout.
-        const device = (await page.locator('#mcp .device').boundingBox())!
-        const safari = (await page.locator('#mac img.library').boundingBox())!
-        for (const [bezel, edge] of [[175, 0], [2069, 1]] as const) {
-            const x = device.x + device.width * bezel / 2233
-            expect(Math.abs(x - (safari.x + safari.width * edge))).toBeLessThan(1)
-            if (width >= 800) {
+        } else {
+            // Desktop aligns Safari with both tablets, excluding transparent bezel margins.
+            const device = (await page.locator('#mcp .device').boundingBox())!
+            for (const [bezel, edge] of [[175, 0], [2069, 1]] as const) {
+                const x = device.x + device.width * bezel / 2233
+                expect(Math.abs(x - (safari.x + safari.width * edge))).toBeLessThan(1)
                 const heroEdge = artwork.x + artwork.width * (edge ? 2381 : 90) / 4320
                 expect(Math.abs(x - heroEdge)).toBeLessThan(1)
             }
