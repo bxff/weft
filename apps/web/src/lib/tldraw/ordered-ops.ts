@@ -1,6 +1,8 @@
 import { PaperProPen, Pen, PenColor } from '@weft/rm-format'
 import {
     PAPER_PRO_PERMUTATION,
+    strokeCos,
+    strokeSin,
     type NativeCamera,
     type NativeStroke,
     viewerInkColor,
@@ -14,7 +16,7 @@ type Core = {
 function core() {
     const bytes = Uint8Array.from(atob(binary.slice(binary.indexOf(',') + 1)), (c) => c.charCodeAt(0))
     return new WebAssembly.Instance(new WebAssembly.Module(bytes), {
-        env: { sin: Math.sin, cos: Math.cos, atan2: Math.atan2 },
+        env: { sin: strokeSin, cos: strokeCos, atan2: Math.atan2 },
     }).exports as Core
 }
 // Keep the point buffer and color texture on the same retained shader.
@@ -50,6 +52,25 @@ export function gpuGrain(s: NativeStroke) {
     }
     return true
 }
+export const exactDivision = `// Correct a hardware float quotient using the exact low word of its mantissa remainder.
+float exactDiv(float a,float b){
+    float q=a/b;
+    if(q==0.||isinf(q)||isnan(q))return q;
+    uint A=floatBitsToUint(a),B=floatBitsToUint(b),Q=floatBitsToUint(q);
+    uint x=(A&0x7fffffu)|0x800000u,y=(B&0x7fffffu)|0x800000u,m=(Q&0x7fffffu)|0x800000u;
+    int adj=int(x<y),e=int((A>>23)&255u)-int((B>>23)&255u)+127-adj;
+    if(e<1||e>254)return q;
+    int shift=int((Q>>23)&255u)-e;
+    if(shift>0)m<<=1;else if(shift<0)m>>=1;
+    int rem=int((x<<uint(23+adj))-m*y),den=int(y);
+    int delta=rem/den;m=uint(int(m)+delta);rem-=delta*den;
+    if(rem<0){m--;rem+=den;}
+    if(2*rem>den||(2*rem==den&&(m&1u)!=0u))m++;
+    if(m>=0x1000000u){m>>=1;e++;}
+    return uintBitsToFloat(((A^B)&0x80000000u)|(uint(e)<<23)|(m&0x7fffffu));
+}
+`
+
 export function orderedOps(gl: WebGL2RenderingContext) {
     const maxSize: number = gl.getParameter(gl.MAX_TEXTURE_SIZE)
     const w = core(),
@@ -85,6 +106,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
     void main(){vec2 xy=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(xy*2.-1.,0.,1.);}`,
         `#version 300 es
     precision highp float;precision highp int;precision highp usampler2D;
+    ${exactDivision}
     uniform sampler2D grainIds; uniform usampler2D grain;uniform usampler2D palette;uniform usampler2D firstOp;uniform usampler2D commands;
     uniform int height;uniform ivec2 camera;uniform float invScale;out vec4 outputColor;
     uvec4 entry(uint offset){return texelFetch(palette,ivec2(offset&255u,offset>>8),0);}
@@ -155,8 +177,8 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                 vec3 f=brush==4u?uintBitsToFloat(getWord(base+3u).xyz):vec3(0.);float r=brush==4u?f.x:v.x,dist=abs(v.y),clear=r-.75;
                 if(dist>r)continue;
                 float ink=1.;
-                if(brush==4u){float n=float(noise(vec2(v.x,v.y*invScale)))/255.;if(n>f.z)continue;if(n>=f.y)ink=1.-(n-f.y)/(f.z-f.y);}
-                uint coverage=uint((dist<clear?ink:ink*(1.-(dist-clear)/(r-clear)))*255.);
+                if(brush==4u){float n=exactDiv(float(noise(vec2(v.x,v.y*invScale))),255.);if(n>f.z)continue;if(n>=f.y)ink=1.-exactDiv(n-f.y,f.z-f.y);}
+                uint coverage=uint((dist<clear?ink:ink*(1.-exactDiv(dist-clear,r-clear)))*255.);
                 if(brush==5u){pending=id;best=max(best,coverage);}else if(coverage!=0u)mixInk(dst,id,coverage,tile);
             }
         }
@@ -306,13 +328,11 @@ export function orderedOps(gl: WebGL2RenderingContext) {
     }
 
     return {
-        load(strokes: NativeStroke[]) {
+        loadRows(strokes: NativeStroke[], mesh: Uint8Array) {
             previous = undefined
             reusable = true
-            if ((strokes.length + 1) * 2 > 256 * maxSize || strokes.length >= 0x1000000)
-                throw RangeError('Ink palette exceeds GPU capacity')
             const indices = strokes.flatMap((s, i) => {
-                const endsOnly = gpuGrain(s)
+                const endsOnly = mesh[i + 1] === 1
                 if (
                     endsOnly &&
                     (s.line.tool !== Pen.MARKER_2 ||
@@ -390,6 +410,11 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                 f.set([l, t, r, b, line.startingLength, max], pos / 8)
                 u.set([ptr, line.points.length, brush + (endsOnly ? 16 : 0), id], pos / 4 + 12)
             })
+            return count > 0
+        },
+        loadPalette(strokes: NativeStroke[]) {
+            if ((strokes.length + 1) * 2 > 256 * maxSize || strokes.length >= 0x1000000)
+                throw RangeError('Ink palette exceeds GPU capacity')
             const bytes = new Uint8Array(Math.ceil(((strokes.length + 1) * 2) / 256) * 1024)
             bytes.set([255, 255, 255, 255])
             strokes.forEach(({ line, argb }, i) => {
@@ -419,7 +444,6 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                 gl.UNSIGNED_BYTE,
                 bytes,
             )
-            return count > 0
         },
         begin(v: NativeCamera) {
             if (width !== v.width || h !== v.height) {

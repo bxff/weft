@@ -135,7 +135,9 @@ export function rasterizeTriangle(
     if (firstY > lastY) return;
     const anchor = upper ? top : bottom;
     const short = gradient(start, end);
-    const longLeft = upper ? long[0]! <= short[0]! : long[0]! >= short[0]!;
+    // A cap can fold onto itself. At equal slopes, the short edge
+    // supplies the upper half’s interpolated distance and pressure.
+    const longLeft = upper ? long[0]! < short[0]! : long[0]! >= short[0]!;
     const left = longLeft ? long : short;
     const right = longLeft ? short : long;
     const onEdge = (y: number, steps: number[]) => {
@@ -220,6 +222,11 @@ export function rasterizeQuad(
   height: number,
   visit: (x: number, y: number, varyings: readonly number[]) => void,
 ) {
-  for (const triangle of quadTriangles(from, to, join))
-    rasterizeTriangle(triangle, width, height, visit);
+  for (const triangle of quadTriangles(from, to, join)) {
+    // The first pixel column belongs to this tile. Interpolate only after
+    // clipping, then truncate the right endpoint just as for Fineliner.
+    for (const clipped of clipTileTriangle(triangle, width, height)) {
+      rasterizeTriangle(clipped, width, height, visit, Math.trunc);
+    }
+  }
 }

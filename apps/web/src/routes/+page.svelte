@@ -4,6 +4,7 @@
     import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
+    import InkFeature from '$lib/features/InkFeature.svelte'
     import SyncFeature from '$lib/features/SyncFeature.svelte'
     import McpFeature from '$lib/features/McpFeature.svelte'
     import PasteFeature from '$lib/features/PasteFeature.svelte'
@@ -83,6 +84,7 @@
                     The code is open source if you&rsquo;d rather run it yourself.
                 </p>
 
+                <InkFeature />
                 <SyncFeature />
                 <McpFeature />
                 <PasteFeature />

@@ -1,0 +1,127 @@
+{
+  "writing": {
+    "weft": 0,
+    "librm_lines": 1111,
+    "rmc": 2462
+  },
+  "Ballpoint": {
+    "weft": 0,
+    "librm_lines": 3066,
+    "rmc": 3214
+  },
+  "Fineliner": {
+    "weft": 0,
+    "librm_lines": 1034,
+    "rmc": 1671
+  },
+  "Marker": {
+    "weft": 0,
+    "librm_lines": 2209,
+    "rmc": 2030
+  },
+  "Mechanical pencil": {
+    "weft": 0,
+    "librm_lines": 578,
+    "rmc": 2431
+  },
+  "Paintbrush": {
+    "weft": 0,
+    "librm_lines": 1404,
+    "rmc": 13095
+  },
+  "Highlighter": {
+    "weft": 0,
+    "librm_lines": 3706,
+    "rmc": 22605
+  },
+  "Calligraphy": {
+    "weft": 0,
+    "librm_lines": 1824,
+    "rmc": 8125
+  },
+  "Thin and thick": {
+    "weft": 0,
+    "librm_lines": 1419,
+    "rmc": 7278
+  },
+  "pencil": {
+    "weft": 0,
+    "librm_lines": 1867,
+    "rmc": 1397
+  },
+  "home/pencil": {
+    "weft": 0,
+    "librm_lines": 1867,
+    "rmc": 1397
+  },
+  "brush": {
+    "weft": 0,
+    "librm_lines": 1432,
+    "rmc": 2720
+  },
+  "home/brush": {
+    "weft": 0,
+    "librm_lines": 1432,
+    "rmc": 2720
+  },
+  "overlap": {
+    "weft": 0,
+    "librm_lines": 8042,
+    "rmc": 11272
+  },
+  "shader": {
+    "weft": 0,
+    "librm_lines": 7011,
+    "rmc": 6936
+  },
+  "marker": {
+    "weft": 0,
+    "librm_lines": 1533,
+    "rmc": 1874
+  },
+  "ballpoint": {
+    "weft": 0,
+    "librm_lines": 3401,
+    "rmc": 4477
+  },
+  "mechanical": {
+    "weft": 0,
+    "librm_lines": 5779,
+    "rmc": 6992
+  },
+  "calligraphy": {
+    "weft": 0,
+    "librm_lines": 5944,
+    "rmc": 8299
+  },
+  "fineliner": {
+    "weft": 0,
+    "librm_lines": 406,
+    "rmc": 1475
+  },
+  "taps": {
+    "weft": 0,
+    "librm_lines": 317,
+    "rmc": 414
+  },
+  "stack": {
+    "weft": 0,
+    "librm_lines": 4311,
+    "rmc": 6740
+  },
+  "alpha": {
+    "weft": 0,
+    "librm_lines": 1406,
+    "rmc": 1393
+  },
+  "palette": {
+    "weft": 0,
+    "librm_lines": 16832,
+    "rmc": 20607
+  },
+  "home/palette": {
+    "weft": 0,
+    "librm_lines": 4668,
+    "rmc": 6401
+  }
+}

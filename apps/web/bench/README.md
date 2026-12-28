@@ -1,5 +1,7 @@
 # Native ink benchmarks
 
+For pixel comparisons against the tablet, see the [Paper Pro ink benchmark](ink-parity/README.md).
+
 Run from the repository root after `bun install --frozen-lockfile` and `bunx playwright install --no-shell chromium`.
 
 ```sh

@@ -1,0 +1,108 @@
+e799bb51dc5be06c32d26dabfadc81b871a5657f  tests/color_files/Ballpoint v2 all colors.rm
+14065a574f83435d599eef9069cd02e0bfa9498a  tests/color_files/Ballpoint v2 black.rm
+aed301ec2c55e3d2e6449c5c9d36f0df6b5edebd  tests/color_files/Ballpoint v2 blue.rm
+cfc290b19af08215150f539d0795cc279e11c829  tests/color_files/Ballpoint v2 cyan.rm
+4a727bd38cad5948a0467751822901d483982a77  tests/color_files/Ballpoint v2 green.rm
+5efd122d6d7af0f3e1f583fca42eee0606ea89a9  tests/color_files/Ballpoint v2 magenta.rm
+9153e985ae6afbfe175cf35cbae3b7c00e21fc04  tests/color_files/Ballpoint v2 red.rm
+50239a1064f1bbfc3f0851d6bc3249b7af0fb75e  tests/color_files/Ballpoint v2 yellow.rm
+d201a2c333461144363f75ac3a5987d6e76265d1  tests/draw_files/001 Ballpoint Pen strip test.rm
+af7384d455a76fba871b98c28a95068310f35398  tests/draw_files/001 Ballpoint pen.rm
+125bece3450ccf4818cc1a4cbd12da38b047c4aa  tests/draw_files/002 Fineliner.rm
+9abc5e35077748af20a80598ce927540554d3b23  tests/draw_files/003 Pencil swish test.rm
+0d423dfdf2d3648bfaa67d3fdccff75917d3cba3  tests/draw_files/003 Pencil.rm
+0606552b5cd8e61a6b9d04855b27cf809b8eea38  tests/draw_files/004 Mechanical pencil soft test.rm
+9a0ce43cc4a95a57bf69def8c8dec05852010533  tests/draw_files/004 Mechanical pencil.rm
+b87ccb829cbd7f647362f047e095d5d02a92dced  tests/draw_files/005 Highlighter test overlap.rm
+4511a5fe4d3afbba63aa76172b17424997e3fba9  tests/draw_files/005 Highlighter.rm
+80a9204202303dffe7f472217a46f17097302737  tests/draw_files/006 Marker.rm
+91c58c95cf0cded58c8adda09316d75f25b9a4b3  tests/draw_files/007 Brush.rm
+656013255660d6b33d1dc33f12fd43cb8c788cfa  tests/draw_files/008 Callighraphy pen.rm
+bb457c1f1e83ad67e86a812aa6c54801d78ea743  tests/draw_files/2025-01-16_113353.rm
+0caf3a932d58f1edde1265aa6d6729ec90c479b5  tests/draw_files/Highlighter blend test.rm
+428d4559fd3fa192ab53f787500a250e555e6846  tests/draw_files/Highlighter test - Drawing by Fouz.rm
+cdf74b86fb2d2f21fe5bc517ddedfe6c601d3597  tests/draw_files/Landscape.rm
+452a4f12fbf73e15d4a0baf44c7d613385e9e214  tests/draw_files/Overlap test.rm
+70e1cbe08c7a8329b743c402547dd39e5b29eb34  tests/draw_files/Page block down test.rm
+17e6b2211d137410c6a94ae14deae4245049ba81  tests/draw_files/Page block horizontal test.rm
+ebba822fc930763c2611c3010aacfffc2609cec0  tests/draw_files/Page block left test.rm
+f8deb988b06af3ac1d3b47730771d37556d4174e  tests/draw_files/Page block right test.rm
+2b4f4d01fced2d38b1ce88eee2e7e317189c89d1  tests/draw_files/Page block up test.rm
+f84ec86c691dd5707bcd6dbba4499de705c9c149  tests/draw_files/Page cross test.rm
+9a1afdc1af957c6d7029fd2837a9429fa8857358  tests/draw_files/Page cube vertical test.rm
+b5b7cc3e0d8012917cce08b831254988838cf626  tests/draw_files/Page down test.rm
+15b1347bb02475c6aa6fd347b99b18dda0b67d3e  tests/draw_files/Page horizontal test.rm
+529a3a2b8b8581057b19aceb0b4372c317856ad0  tests/draw_files/Page left test.rm
+d5a80d6eb04e7bb5aa3c2fa74ac555ef0b294200  tests/draw_files/Page plus test.rm
+7c9940059aacb3512cb7584f09485cfe2563173e  tests/draw_files/Page right test.rm
+4dcef7d2c5bde5809566561e9d7dcbd7418a63e5  tests/draw_files/Page vertical test.rm
+e7d544ff5d80c4b6710fa979e0547bcde21287f1  tests/draw_files/RMPP new pens and colors.rm
+4642e34ad6143016470eb876220622c524c10959  tests/draw_files/Scaling landscape.rm
+7f580a5a27bf6b7841b9bf8cd060788120307244  tests/draw_files/Test designs.rm
+21bcc6da0fc88cb5bf1733b64a345f1e8b74bf56  tests/draw_files/Test, all tools.rm
+68b1c7e57e1616a96ee44e5da45edac3c6b4140b  tests/draw_files/Tight fit.rm
+b45b7ce91c9ea77a21d9474787483d51a9de5961  tests/draw_files/all tools & colors.rm
+2c30b49e4a8f6944a0ea3a6f413838dd49ffff7d  tests/draw_files/colors 3.rm
+2a28798d89b5f3108d449f971b5145199d37a5ef  tests/draw_files/test rmpp  highlighter.rm
+6f2027279870a8caa35c45fe4c5631412ea00382  tests/draw_files/test rmpp edges.rm
+d245d624177499c3975098d71c6734496a136974  tests/files/001 Test methods.rm
+d245d624177499c3975098d71c6734496a136974  tests/files/002 Test methods.rm
+d245d624177499c3975098d71c6734496a136974  tests/files/003 Test methods.rm
+d245d624177499c3975098d71c6734496a136974  tests/files/004 Test methods.rm
+823fcbf85ba2eb9e11e3afb95f7c191e39b0783e  tests/files/005 Test methods.rm
+af7dbbbbe89182257b025c3869b2a976f1dc4e9f  tests/files/006 Test new text styles.rm
+9f342fcc2b2450d2c8595b165ae19cc86d3879be  tests/files/007 Test new text styles.rm
+6be2b1c112e6d016c867ee5e83536b5097d23c7c  tests/files/008 Test new text styles.rm
+30b53a5273a0d78a38c36a322f8a9d7ef919d34a  tests/files/009 New text style combo test.rm
+740bf9b46a58f8599b1b0cc381d86b19ea50367d  tests/files/Bold_Heading_Bullet_Normal.rm
+4c55d90a4e7956c86ae402fcb03d6ad7ab48e2f3  tests/files/Capture tool.rm
+b00c6da7a455798621025218b7a081d53997ff70  tests/files/Color_and_tool_v3.14.4.rm
+f1bd602a1e138ec799fe5bd1fa8170ec00072806  tests/files/Got_Lines.rm
+1ad5e9322dd76f1c076f07eb20802c75a8212b96  tests/files/Hard file.rm
+451d5d5601fbb89ed0e232abfc84e8cb616a2546  tests/files/Layers.rm
+25ac522407838447a62c797557768912a0b50c64  tests/files/Lines_v2.rm
+47f49717721713cbcaae5d91df16cdfe65316c10  tests/files/Lines_v2_updated.rm
+6092ec94674799d8707af96ff5b9939a82dda8d3  tests/files/Normal_AB.rm
+ef5a02aff744113984a95a4a8a6351a4534dd262  tests/files/Normal_A_stroke_2_layers.rm
+b216797a16dabfb4639aef035bf372019d43bf64  tests/files/Normal_A_stroke_2_layers_v3.2.2.rm
+5fcee73401296a11e6036a0cce95a30573be4f9a  tests/files/Normal_A_stroke_2_layers_v3.3.2.rm
+13a07417d1945dd2a23ffc59889d1445ad81dba4  tests/files/Test Calligraphy stroke.rm
+6ddc99698542a8668403f4034193a26a3df80a84  tests/files/Test Images.rm
+671e60fff9ec77a8891cb70237c5cf03d5acc927  tests/files/Test Images_2.rm
+364c2cec8a48037eb1183dd397534a57211723d0  tests/files/Test Images_3.rm
+c9eae93e6e4b0367ef2880dd71c768e2c6f79119  tests/files/Test OOB.rm
+215ccbe7bfb764049b41a40af4d8502b300fe500  tests/files/Test PDF 1000x500.rm
+4088f2bad128ce048a10c642bb493b042a92025d  tests/files/Test PDF 500x1000.rm
+66c44527a282f2dd0df29a57189f7ad2a488d395  tests/files/Test PDF alignment.rm
+412a95e53b398623cfc92cd333e34ec05585458a  tests/files/Test deleted text.rm
+f31cbbd3179c3b7bf7f888bae9ee92d246dccd8c  tests/files/Test direction.rm
+13ee59a6a1bdc60c8932f61e4c04d7450ecbbce0  tests/files/Test glyph.rm
+e38f797407dba86bafa46b349fcdfe883660c6b5  tests/files/Test methods.rm
+6538f613688959647dada80f35a6d9737dccf778  tests/files/Test single rectangle.rm
+487e9065f6a7fca1e797723ba1a77b3e9eaeadff  tests/files/Test strokes.rm
+89cf18fbdbc9477b792aeb207b18e10732e6c6ed  tests/files/Test tomb para.rm
+8741cfe76d92ebaf7447bcd9da52778d33963a4a  tests/files/Test tomb.rm
+064322496ffc7253213ed0da8492d36690f5f95c  tests/files/Text Indents.rm
+b1cb04b97b4bc67455ad0cedf0e16a82bdd77f05  tests/files/Text Move medium.rm
+c1059f63aac6835654bca4e5e03964f6500b40ca  tests/files/Text Move narrow.rm
+7c91ff1fdb48a40f281081f393eae5f6d8c57cf1  tests/files/Text Move wide.rm
+e327bad788646e25afb1f9dc06d98e184f26b688  tests/files/Text Title-Sub from tablet.rm
+691fd2ceb6a9497e4c864fa0013a349458079d23  tests/files/Text combos.rm
+793882267308b7597bd1dc52ddb299030d575df5  tests/files/Text fit medium.rm
+3a2125c106a0a3767acd1df6a37ffc91db2b2df2  tests/files/Text fit narrow.rm
+19adf84655941930120549dd17477f07cee0789c  tests/files/Text fit wide.rm
+22f70c37d575bae50635698bb08d0432b7f26d76  tests/files/Text layout bullet.rm
+f7b20d288be754807e5c2311ea6a3af435560af0  tests/files/Text layout checkbox.rm
+7c86c9b17b9ccb8efa8a4d7a3efc6c0c2a6fbc3c  tests/files/Text layout header.rm
+4b0934e7e15c0a496d6c49121920504b4700f6fa  tests/files/Text layout numbered.rm
+45a11ea55cbf595d2f93e433813dcfcde2b050d8  tests/files/Text layout plain.rm
+d81c08e3a1b61fef583b20333cc3b9aaa50a6b5f  tests/files/Text layout sub.rm
+36d31ba7c32c385a3f74b38f76d6a90296127764  tests/files/Text test align.rm
+91faaa73e3b3af53cdb34dddbbc6077df09a038a  tests/files/Weird text.rm
+1bc84cd7b53ee4c20a1c184d2d8f5d166b241675  tests/files/Wikipedia_highlighted_p1.rm
+c74ace5786db9e7778cfe5afadfa910eeaa8a1c0  tests/files/Wikipedia_highlighted_p2.rm
+f87cd8a05379603f2fe5141649b1e472c5749f00  tests/files/With_SceneInfo_Block.rm
+0ea3e3ae675da5e6308083ca6cc8369f189dfe34  tests/files/multi line.rm
+547491c33b15aa1ab543af933de5d9a424167957  tests/images/lines_icon.png
+29b2ccc170f780c19c48d686218a181c6145780a  tests/images/rainbow.png
+b4f4e7b81734828328c7b5e80502a4c8682de065  tests/images/silly_cat.png

@@ -91,10 +91,10 @@ export function RetainedSceneInk({
             onFallback()
         }
 
-        function prepare() {
+        function prepare(scale: number) {
             mesh ??= meshSurface(surface)
             if (loaded !== strokes) {
-                mesh.load(strokes)
+                mesh.load(strokes, scale)
                 loaded = strokes
             }
             return mesh
@@ -106,13 +106,14 @@ export function RetainedSceneInk({
 
         function prepareForOpening() {
             const root = container.closest('[data-testid="editor-root"]')
-            if (!container.closest('[inert]') || !root?.querySelector('.wf-editor-opening') ||
-                !fitsViewport(viewportCamera(editor))) {
+            const view = container.closest('[inert]') && root?.querySelector('.wf-editor-opening') &&
+                viewportCamera(editor)
+            if (!view || !fitsViewport(view)) {
                 reserve(false)
                 return
             }
             try {
-                prepare()
+                prepare(view.scale)
                 const gl = surface.getContext('webgl2')
                 if (!gl || gl.isContextLost() || gl.getError() !== gl.NO_ERROR) {
                     throw Error('Unable to prepare ink geometry')
@@ -134,7 +135,7 @@ export function RetainedSceneInk({
             if (loaded === strokes && previous === camera) return
             const resized = surface.width !== view.width || surface.height !== view.height
             try {
-                const currentMesh = prepare()
+                const currentMesh = prepare(view.scale)
                 if (resized) {
                     surface.width = view.width
                     surface.height = view.height
@@ -167,7 +168,7 @@ export function RetainedSceneInk({
             if (!active || fallingBack) return
             const scene = blank.current || controller.hasBlankInkPage() ? controller.paperProInkScene() : undefined
             const next = scene?.strokes ?? []
-            if (scene?.foreground || next.some(({ line }) => !retainedPens.has(line.tool))) {
+            if (scene?.foreground || next.some(({ line }) => line.grainOrigin || !retainedPens.has(line.tool))) {
                 fallback()
                 return
             }

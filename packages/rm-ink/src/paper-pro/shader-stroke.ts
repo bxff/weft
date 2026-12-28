@@ -1,3 +1,4 @@
+import { strokeCos, strokeSin } from "./stroke-angle";
 import type { RasterSpan } from "./stroke-scanline";
 import { nominalStrokeBounds } from "./stroke-bounds";
 import type { Line } from "@weft/rm-format";
@@ -67,7 +68,9 @@ function scanTriangle(
     while (y < end[1]) {
       const first = Math.trunc(left);
       const last = Math.trunc(right);
-      if (first < last) paint(Math.trunc(y), first, last);
+      // A centre at -0.5 belongs to the previous tile. Truncating it
+      // first would paint this tile's row zero twice.
+      if (y >= 0 && first < last) paint(Math.trunc(y), first, last);
       y = f32(y + 1);
       left = f32(left + leftStep);
       right = f32(right + rightStep);
@@ -94,7 +97,7 @@ function angle(point: Position, center: Position): number {
 }
 
 function radial(sample: Sample, heading: number, side = 1): Position {
-  return across(sample, [f32(Math.cos(heading)), f32(Math.sin(heading))], side);
+  return across(sample, [strokeCos(heading), strokeSin(heading)], side);
 }
 
 function tileStart(pixel: number, origin: number, size: number): number {
@@ -132,7 +135,9 @@ function shaderTileSpans(
     if (sample.radius <= 0) return;
     let previous: Section = start ? [edge[1], edge[0]] : edge;
     const direction = angle(previous[0], sample.position);
-    const count = Math.min(30, Math.ceil((sample.radius * Math.PI) / Math.PI));
+    // Round the arc length to the device's float precision before
+    // determining how many segments make up the semicircle.
+    const count = Math.min(30, Math.ceil(f32(sample.radius * Math.PI) / Math.PI));
     const step = f32(Math.PI / count);
     let near = f32(direction + step);
     let far = f32(f32(direction + f32(Math.PI)) - step);
@@ -143,6 +148,12 @@ function shaderTileSpans(
       near = f32(near + step);
       far = f32(far - step);
     }
+  }
+  // At a turn both sections pass through the same centre. The viewer
+  // connects opposite edges, so the two triangles cross at the pen tip.
+  function joinSections(a: Section, b: Section) {
+    scanTriangle(a[0], b[0], b[1], paint);
+    scanTriangle(b[1], b[0], a[1], paint);
   }
   function join(sample: Sample, before: Section, after: Section) {
     let direction = angle(before[0], sample.position);
@@ -157,7 +168,7 @@ function shaderTileSpans(
         f32(s[1][0] - s[0][0]),
         f32(s[1][1] - s[0][1]),
       ];
-      quad(
+      joinSections(
         after,
         dot(edge(after), edge(before)) < 0 ? [before[1], before[0]] : before,
       );
@@ -175,12 +186,15 @@ function shaderTileSpans(
         radial(sample, direction),
         radial(sample, direction, -1),
       ];
-      quad(previous, next);
+      joinSections(previous, next);
       previous = next;
     }
   }
 
   let previous: Sample | undefined;
+  let firstSection: Section | undefined;
+  let first: Sample | undefined;
+  let startCoverage = 0;
   let lastSection: Section | undefined;
   for (const point of line.points) {
     coverage = shade(point.speed, point.pressure);
@@ -203,12 +217,26 @@ function shaderTileSpans(
       const to = section(current, normal);
       quad(from, to);
       if (lastSection) join(previous, lastSection, from);
-      else cap(previous, from, true);
+      else {
+        first = previous;
+        startCoverage = coverage;
+        firstSection = from;
+      }
       lastSection = to;
     }
     previous = current;
   }
-  if (previous && lastSection) cap(previous, lastSection, false);
+  if (previous && lastSection && first && firstSection) {
+    if (first.position[0] === previous.position[0] && first.position[1] === previous.position[1]) {
+      join(previous, lastSection, firstSection);
+    } else {
+      const endCoverage = coverage;
+      coverage = startCoverage;
+      cap(first, firstSection, true);
+      coverage = endCoverage;
+      cap(previous, lastSection, false);
+    }
+  }
 
   const spans: RasterSpan[] = [];
   for (const [y, row] of rows) {

@@ -36,7 +36,7 @@ static void shader_triangle(View *v, Vertex a, Vertex b, Vertex c) {
         float l = madd(y - anchor.y, dl, anchor.x) + .5f;
         float r = madd(y - anchor.y, dr, anchor.x) + .5f;
         while (y < end.y) {
-            shader_row(v, (int)y, (int)l, (int)r);
+            if (y >= 0) shader_row(v, (int)y, (int)l, (int)r);
             y += 1.f;
             l += dl;
             r += dr;

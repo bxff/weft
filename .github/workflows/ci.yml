@@ -116,6 +116,11 @@ jobs:
         with:
           node-version: "22.22.3"
       - run: bun install --frozen-lockfile
+      - run: bun run bench:ink
+      - run: bun run bench:ink:fuzz
+      - run: bun run bench:ink:fuzz --endpoints
+      - name: Exercise a fresh set of ink seeds on every run
+        run: bun run bench:ink:fuzz --seed $((10 + GITHUB_RUN_ID % 4000000000)) --pages 16
       - run: bun run check
         working-directory: apps/web
         env:
@@ -125,6 +130,8 @@ jobs:
         run: npm run test:package --workspace @bxff/weft
       - run: bun test --timeout 180000 apps/cli
       - run: bun test tools/weft-tablet/notebook.test.ts
+      - name: Verify the tablet benchmark archive and its image attachments
+        run: python3 apps/web/bench/ink-parity/test_tablet.py
 
   native:
     env:
@@ -411,6 +418,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Install Chromium
         run: bash scripts/install-ci-chromium.sh
+      - run: bun run bench:ink:gpu
       - name: Follow a browser edit to the tablet and a pen stroke back to both browsers
         run: node node_modules/@playwright/test/cli.js test --config=playwright.delivery.config.ts --workers=1 --reporter=list
 

@@ -1,0 +1,300 @@
+[
+  {
+    "input": "writing-tools",
+    "bounds": [
+      118,
+      0,
+      1526,
+      1868
+    ],
+    "sample": "writing",
+    "crop": [
+      420,
+      490,
+      643,
+      632
+    ],
+    "differences": {
+      "librm_lines": 21802,
+      "rmc": 81698
+    }
+  },
+  {
+    "input": "probe",
+    "bounds": [
+      719,
+      862,
+      925,
+      1025
+    ],
+    "sample": "pencil",
+    "crop": [
+      719,
+      894,
+      925,
+      922
+    ],
+    "differences": {
+      "librm_lines": 7352,
+      "rmc": 6769
+    },
+    "homeCrop": [
+      719,
+      894,
+      925,
+      922
+    ]
+  },
+  {
+    "input": "paintbrush-held-out",
+    "bounds": [
+      724,
+      826,
+      920,
+      1028
+    ],
+    "sample": "brush",
+    "crop": [
+      772,
+      978,
+      872,
+      1028
+    ],
+    "differences": {
+      "librm_lines": 9559,
+      "rmc": 14762
+    },
+    "homeCrop": [
+      772,
+      978,
+      872,
+      1028
+    ]
+  },
+  {
+    "input": "ink-curves",
+    "bounds": [
+      720,
+      814,
+      924,
+      1003
+    ],
+    "sample": "overlap",
+    "crop": [
+      720,
+      814,
+      924,
+      920
+    ],
+    "differences": {
+      "librm_lines": 18865,
+      "rmc": 21486
+    }
+  },
+  {
+    "input": "shader-held-out",
+    "bounds": [
+      716,
+      857,
+      928,
+      1024
+    ],
+    "sample": "shader",
+    "crop": [
+      716,
+      857,
+      928,
+      943
+    ],
+    "differences": {
+      "librm_lines": 14330,
+      "rmc": 14096
+    }
+  },
+  {
+    "input": "layered-ink",
+    "bounds": [
+      720,
+      841,
+      924,
+      1017
+    ],
+    "sample": "marker",
+    "crop": [
+      720,
+      973,
+      822,
+      1017
+    ],
+    "differences": {
+      "librm_lines": 8194,
+      "rmc": 13378
+    }
+  },
+  {
+    "input": "ballpoint-held-out",
+    "sample": "ballpoint",
+    "bounds": [
+      724,
+      827,
+      920,
+      1101
+    ],
+    "crop": [
+      724,
+      827,
+      920,
+      933
+    ],
+    "differences": {
+      "librm_lines": 5130,
+      "rmc": 6876
+    }
+  },
+  {
+    "input": "mechanical-held-out",
+    "sample": "mechanical",
+    "bounds": [
+      724,
+      827,
+      920,
+      1101
+    ],
+    "crop": [
+      724,
+      827,
+      920,
+      933
+    ],
+    "differences": {
+      "librm_lines": 9559,
+      "rmc": 10829
+    }
+  },
+  {
+    "input": "calligraphy-held-out",
+    "sample": "calligraphy",
+    "bounds": [
+      724,
+      827,
+      920,
+      1101
+    ],
+    "crop": [
+      724,
+      827,
+      920,
+      933
+    ],
+    "differences": {
+      "librm_lines": 8867,
+      "rmc": 13142
+    }
+  },
+  {
+    "input": "fineliner-probe",
+    "sample": "fineliner",
+    "bounds": [
+      720,
+      841,
+      924,
+      1019
+    ],
+    "crop": [
+      720,
+      971,
+      924,
+      1019
+    ],
+    "differences": {
+      "librm_lines": 2389,
+      "rmc": 5010
+    }
+  },
+  {
+    "input": "ink-taps",
+    "sample": "taps",
+    "bounds": [
+      730,
+      839,
+      914,
+      1026
+    ],
+    "crop": [
+      730,
+      839,
+      914,
+      925
+    ],
+    "differences": {
+      "librm_lines": 575,
+      "rmc": 1391
+    }
+  },
+  {
+    "input": "ink-color-stacks",
+    "sample": "stack",
+    "bounds": [
+      723,
+      830,
+      921,
+      1018
+    ],
+    "crop": [
+      723,
+      830,
+      921,
+      923
+    ],
+    "differences": {
+      "librm_lines": 9889,
+      "rmc": 12818
+    }
+  },
+  {
+    "input": "ink-alpha-stacks",
+    "sample": "alpha",
+    "bounds": [
+      723,
+      835,
+      921,
+      1014
+    ],
+    "crop": [
+      723,
+      974,
+      921,
+      1014
+    ],
+    "differences": {
+      "librm_lines": 7353,
+      "rmc": 9774
+    }
+  },
+  {
+    "input": "ink-palette",
+    "sample": "palette",
+    "bounds": [
+      717,
+      826,
+      927,
+      1030
+    ],
+    "crop": [
+      717,
+      826,
+      927,
+      996
+    ],
+    "differences": {
+      "librm_lines": 19471,
+      "rmc": 26563
+    },
+    "homeCrop": [
+      769,
+      942,
+      927,
+      994
+    ]
+  }
+]

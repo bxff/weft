@@ -47,6 +47,10 @@ typedef struct {
     float forceLow, forceHigh, radius;
     uint8_t *alpha;
     unsigned opacity;
+#ifndef WEFT_ROW_COMMANDS
+    float paperX, paperY;
+    int fractional;
+#endif
 } View;
 static uint8_t perm[512], paper[256 * 256];
 
@@ -62,12 +66,13 @@ API uintptr_t permutation(void) {
 static inline unsigned lattice(int x, int y) {
     return (perm[perm[y & 255] + (x & 255)] * 65025u) >> 16;
 }
+static inline unsigned paper_noise(unsigned coarse, unsigned medium, unsigned fine) {
+    return (7 * (2 * coarse / 6 + 3 * medium / 6 + fine / 6)) >> 3;
+}
 API void prepare_paper(void) {
     for (int y = 0; y < 256; y++)
         for (int x = 0; x < 256; x++)
-            paper[y * 256 + x] =
-                (7 * (2 * lattice(x, y) / 6 + 3 * lattice(3 * x, 3 * y) / 6 + lattice(7 * x, 7 * y) / 6)) >>
-                3;
+            paper[y * 256 + x] = paper_noise(lattice(x, y), lattice(3 * x, 3 * y), lattice(7 * x, 7 * y));
 }
 static inline unsigned noise(float x, float y) {
     int i = (int)x - (x < 0), j = (int)y - (y < 0);
@@ -106,8 +111,11 @@ static inline __attribute__((always_inline)) void pixel(View *view, int x, int y
                 threshold *= madd(-t * t, madd(-t, 2, 3), 1);
             }
         }
-        int paperx = px - view->ox, papery = py - view->oy;
-        int base = paper[(papery & 255) * 256 + (paperx & 255)];
+        float paperX = x - view->paperX, paperY = y - view->paperY;
+        unsigned base = view->fractional
+                            ? paper_noise(noise(paperX, paperY), noise(3 * paperX, 3 * paperY),
+                                          noise(7 * paperX, 7 * paperY))
+                            : paper[((int)paperY & 255) * 256 + ((int)paperX & 255)];
         if (base > threshold)
             return;
         if (base + 31 <= threshold || base + (noise(v.u, v.v) >> 3) <= threshold) {
@@ -186,7 +194,7 @@ static inline __attribute__((always_inline)) void half(View *view, Vertex start,
     if (first > last || last + view->ty < 0 || first + view->ty >= view->h)
         return;
     Vertex shortEdge = grad(start, end, end.y - start.y);
-    int longLeft = upper ? along.x <= shortEdge.x : along.x >= shortEdge.x;
+    int longLeft = upper ? along.x < shortEdge.x : along.x >= shortEdge.x;
     Vertex left = longLeft ? along : shortEdge, right = longLeft ? shortEdge : along;
     float dy = (upper ? last : first) + 0.5f - anchor.y;
     Vertex l = at(anchor, left, dy), r = at(anchor, right, dy);
@@ -196,7 +204,7 @@ static inline __attribute__((always_inline)) void half(View *view, Vertex start,
     for (int y = first; y <= last; y++) {
         if ((unsigned)y < TH && (unsigned)(y + view->ty) < (unsigned)view->h) {
             int x0 = MAX(0, (int)(l.x + 0.5f));
-            int x1 = solid(brush) ? (int)(rx - 0.5f) : (int)FLOOR(rx - 0.5f);
+            int x1 = (int)(rx - 0.5f);
             x1 = MIN(TW - 1, x1);
             x1 = MIN(x1, view->w - 1 - view->tx);
             Vertex v = at(l, across, x0 + 0.5f - l.x);
@@ -264,15 +272,15 @@ static Vertex intersect(Vertex a, Vertex b, int axis, float bound) {
                 madd(t, b.y - a.y, a.y),
                 madd(t, b.u - a.u, a.u),
                 madd(t, b.v - a.v, a.v),
-                0,
-                0};
+                madd(t, b.t - a.t, a.t),
+                madd(t, b.h - a.h, a.h)};
     if (axis)
         v.y = bound;
     else
         v.x = bound;
     return v;
 }
-// Solid meshes use the stock clipper's diagonal and blending order at tile edges.
+// Stroke meshes use the stock clipper's diagonal and blending order at tile edges.
 static void clip(View *view, Vertex a, Vertex b, Vertex c, int stage) {
     if (stage == 4) {
         triangle(view, a, b, c);
@@ -322,7 +330,11 @@ static inline void emit(View *v, Vertex a, Vertex b, Vertex c) {
     int l=MAX(0,-v->tx)-2,t=MAX(0,-v->ty)-2,r=MIN(TW,v->w-v->tx)+2,end=MIN(TH,v->h-v->ty)+2;
     if((a.x<l&&b.x<l&&c.x<l)||(a.x>r&&b.x>r&&c.x>r)||(a.y<t&&b.y<t&&c.y<t)||(a.y>end&&b.y>end&&c.y>end))return;
 #endif
-    if (solid(v->brush) && !(inside(a) && inside(b) && inside(c)))
+    if (
+#ifdef WEFT_ROW_COMMANDS
+        v->brush != SHADER &&
+#endif
+        !(inside(a) && inside(b) && inside(c)))
         clip(v, a, b, c, 0);
     else
         triangle(v, a, b, c);
@@ -333,7 +345,9 @@ static void quad(View *v, Section a, Section b, int join) {
     if (join && v->brush == SHADER) {
         const float ax=a.r.x-a.l.x, ay=a.r.y-a.l.y, bx=b.r.x-b.l.x, by=b.r.y-b.l.y;
         if (madd(ax,bx,ay*by)<0) { Vertex tmp=b.l; b.l=b.r; b.r=tmp; br=b.r; }
-        join=0;
+        emit(v, a.l, b.l, b.r);
+        emit(v, b.r, b.l, a.r);
+        return;
     }
 #endif
     if (join && madd(b.l.x - a.l.x, b.r.x - a.r.x, (b.l.y - a.l.y) * (b.r.y - a.r.y)) < 0) {
@@ -390,7 +404,7 @@ static void cap(View *v, Sample s, Section e, int start) {
     float a = heading(s, curr.l);
     int count = MIN(30, (int)__builtin_ceil((float)(s.r * PI) / PI));
 #ifdef WEFT_ROW_COMMANDS
-    if(v->brush==SHADER)count=MIN(30,(int)__builtin_ceil((s.r*PI)/PI));
+    if(v->brush==SHADER)count=MIN(30,(int)__builtin_ceil((float)(s.r*PI)/PI));
 #endif
     if (!count)
         return;
@@ -438,11 +452,7 @@ static void join(View *v, Sample s, Section before, Section after) {
     for (int i = 0; i < count; i++) {
         a += step;
         Section next = {radial(s, a, 1, before.l), radial(s, a, -1, before.r)};
-#ifdef WEFT_ROW_COMMANDS
-        quad(v, before, next, v->brush!=SHADER);
-#else
         quad(v, before, next, 1);
-#endif
         before = next;
     }
 }
@@ -453,6 +463,9 @@ static inline float map(double p, double scale, int offset, int precise) {
     return (float)(sum + ((leading - (sum - extra) + (offset - extra)) + p * (scale - (float)scale)));
 }
 static void mesh(View *v, const Point *points, int count, double length0, int precise) {
+#ifdef WEFT_ROW_COMMANDS
+    unsigned firstOpacity = 0;
+#endif
     Sample first = {0}, prev = {0};
     Section firstEdge = {0}, prevEdge = {0};
     int active = 0;
@@ -530,7 +543,8 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
         }
         else {
             firstEdge = from;
-            if (!endsOnly&&!solid(v->brush)&&v->brush!=HIGHLIGHT)
+            firstOpacity = v->opacity;
+            if (!endsOnly && v->brush == PENCIL)
                 cap(v, prev, from, 1);
         }
         double dw=(p->width-points[i-1].width)/8.;
@@ -541,7 +555,7 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
             join(v, prev, prevEdge, from);
         else {
             firstEdge = from;
-            if (!solid(v->brush))
+            if (v->brush == PENCIL)
                 cap(v, prev, from, 1);
         }
         quad(v, from, to, 0);
@@ -558,10 +572,17 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
     if (active) {
 #endif
 #ifdef WEFT_ROW_COMMANDS
-        if(v->brush==SHADER){cap(v,prev,prevEdge,0);return;}
+        if (v->brush == SHADER && (first.x != prev.x || first.y != prev.y)) {
+            unsigned endOpacity = v->opacity;
+            v->opacity = firstOpacity;
+            cap(v, first, firstEdge, 1);
+            v->opacity = endOpacity;
+        }
 #endif
-        if (!grain(v->brush) && first.x == prev.x && first.y == prev.y) {
-            if (v->brush == PENCIL) {
+        int closed = first.x == prev.x && first.y == prev.y;
+        if (grain(v->brush) && !closed) cap(v, first, firstEdge, 1);
+        if (closed) {
+            if (v->brush == PENCIL || grain(v->brush)) {
                 Vertex l = prevEdge.l, r = prevEdge.r;
                 l.x = firstEdge.l.x;
                 l.y = firstEdge.l.y;
@@ -576,15 +597,27 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
 }
 API void paint(uint32_t *pixels, int w, int h, int ox, int oy, double scale, int brush, const Point *points,
                int count, double length, uint32_t color, int precise, int left, int top, int right,
-               int bottom, int transparent, uint8_t *alpha, unsigned opacity) {
+               int bottom, int transparent, uint8_t *alpha, unsigned opacity
+#ifndef WEFT_ROW_COMMANDS
+               , double anchorX, double anchorY
+#endif
+               ) {
     View v = {pixels, color, w, h, 0, 0, ox, oy, scale, brush, transparent};
     v.alpha = alpha;
     v.opacity = opacity;
     int firstX = ox + (int)__builtin_floor((MAX(0, left) - (double)ox) / TW) * TW;
     int firstY = oy + (int)__builtin_floor((MAX(0, top) - (double)oy) / TH) * TH;
     for (v.ty = firstY; v.ty < MIN(h, bottom); v.ty += TH)
-        for (v.tx = firstX; v.tx < MIN(w, right); v.tx += TW)
+        for (v.tx = firstX; v.tx < MIN(w, right); v.tx += TW) {
+#ifndef WEFT_ROW_COMMANDS
+            // Only the paper follows the anchor. Round once in tile coordinates,
+            // independently of the worker band or screen origin.
+            v.paperX = (float)(ox - v.tx + anchorX);
+            v.paperY = (float)(oy - v.ty + anchorY);
+            v.fractional = v.paperX != FLOOR(v.paperX) || v.paperY != FLOOR(v.paperY);
+#endif
             mesh(&v, points, count, length, precise && solid(brush));
+        }
 }
 
 API void present(uint32_t *pixels, int count, int tinted, uint32_t rgb) {

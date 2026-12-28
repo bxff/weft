@@ -3,7 +3,7 @@
  * ink and apply as LocalOps. Journal refreshes use mergeRemoteChanges.
  */
 
-import { readViewerInkArgb, paperProMaskColor, supportsPaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
+import { placeNativeLine, readViewerInkArgb, paperProMaskColor, supportsPaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
 
 import {
     AssetRecordType,
@@ -1176,7 +1176,7 @@ export class StudioController {
 
     readonly initialCameraReady = atom('Notebook camera restored', false)
     onPaperProInkImported?: () => void
-    private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number; placement?: { dx: number; dy: number; line: Line } }>()
+    private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number; placement?: { dx: number; dy: number; anchor: AnchorOffset; line: Line } }>()
     private paintColors?: {
         document: OfflineSession['document']
         values: Map<string, number | undefined>
@@ -1263,11 +1263,11 @@ export class StudioController {
             const dx = (shape.x - x * RM_SCALE) / RM_SCALE
             const dy = (shape.y - y * RM_SCALE) / RM_SCALE
             let placed = line
-            if (dx || dy) {
-                if (origin.placement?.dx !== dx || origin.placement.dy !== dy) {
-                    origin.placement = { dx, dy, line: {
-                        ...line, points: line.points.map(p => ({ ...p, x: p.x + dx, y: p.y + dy })),
-                    } }
+            const anchor = shapeAnchor(shape)
+            if (dx || dy || anchor.dx || anchor.dy) {
+                if (origin.placement?.dx !== dx || origin.placement.dy !== dy ||
+                    origin.placement.anchor.dx !== anchor.dx || origin.placement.anchor.dy !== anchor.dy) {
+                    origin.placement = { dx, dy, anchor, line: placeNativeLine(line, dx, dy, anchor) }
                 }
                 placed = origin.placement.line
             }

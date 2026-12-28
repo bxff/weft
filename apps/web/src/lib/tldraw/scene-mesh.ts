@@ -1,4 +1,5 @@
-import { orderedOps, gpuGrain } from './ordered-ops'
+import { strokeCos, strokeSin } from '@weft/rm-ink/paper-pro'
+import { orderedOps, gpuGrain, exactDivision } from './ordered-ops'
 import { PaperProPen, Pen } from '@weft/rm-format'
 import { type NativeStroke, type NativeCamera } from '@weft/rm-ink/paper-pro'
 
@@ -74,23 +75,7 @@ int noise(vec2 p){
     int lower=int(texelFetch(grainGrid,(ij+ivec2(0,1))&ivec2(255),0).g)*(255-w.x)+int(texelFetch(grainGrid,(ij+ivec2(1,1))&ivec2(255),0).g)*w.x;
     return (upper*(255-w.y)+lower*w.y)>>16;
 }
-// Correct a hardware float quotient using the exact low word of its mantissa remainder.
-float exactDiv(float a,float b){
-    float q=a/b;
-    if(q==0.||isinf(q)||isnan(q))return q;
-    uint A=floatBitsToUint(a),B=floatBitsToUint(b),Q=floatBitsToUint(q);
-    uint x=(A&0x7fffffu)|0x800000u,y=(B&0x7fffffu)|0x800000u,m=(Q&0x7fffffu)|0x800000u;
-    int adj=int(x<y),e=int((A>>23)&255u)-int((B>>23)&255u)+127-adj;
-    if(e<1||e>254)return q;
-    int shift=int((Q>>23)&255u)-e;
-    if(shift>0)m<<=1;else if(shift<0)m>>=1;
-    int rem=int((x<<uint(23+adj))-m*y),den=int(y);
-    int delta=rem/den;m=uint(int(m)+delta);rem-=delta*den;
-    if(rem<0){m--;rem+=den;}
-    if(2*rem>den||(2*rem==den&&(m&1u)!=0u))m++;
-    if(m>=0x1000000u){m>>=1;e++;}
-    return uintBitsToFloat(((A^B)&0x80000000u)|(uint(e)<<23)|(m&0x7fffffu));
-}
+${exactDivision}
 // Recover the product's low bits from its integer significands. The rounded
 // product differs by at most half an ulp, so the low 32 bits determine the error.
 float exactMad(float a,float b,float c){
@@ -144,7 +129,7 @@ void main(){
     if(pass==0){
     float longX=(c.x-a.x)/(c.y-a.y),shortX=(end.x-start.x)/(end.y-start.y);
     vec4 longV=(vc-va)/(c.y-a.y), shortV=(upper?vb-va:vc-vb)/(end.y-start.y);
-    bool longLeft=upper?longX<=shortX:longX>=shortX;
+    bool longLeft=upper?longX<shortX:longX>=shortX;
     float lx=longLeft?longX:shortX,rx=longLeft?shortX:longX;
     vec4 lv=longLeft?longV:shortV,rv=longLeft?shortV:longV;
     float dy=float(upper?last:first)+.5-anchor.y;
@@ -161,7 +146,7 @@ void main(){
     }else{
     float longX=exactDiv(c.x-a.x,c.y-a.y),shortX=exactDiv(end.x-start.x,end.y-start.y);
     vec4 longV=d4(vc-va,c.y-a.y), shortV=d4(upper?vb-va:vc-vb,end.y-start.y);
-    bool longLeft=upper?longX<=shortX:longX>=shortX;
+    bool longLeft=upper?longX<shortX:longX>=shortX;
     float lx=longLeft?longX:shortX,rx=longLeft?shortX:longX;
     vec4 lv=longLeft?longV:shortV,rv=longLeft?shortV:longV;
     float dy=float(upper?last:first)+.5-anchor.y;
@@ -204,6 +189,52 @@ void main(){
     }
     discard;
 }`
+
+// The native scanner clips and retriangulates at every 810 x 1080 tile
+// before interpolation. Scissoring a mesh after interpolation can change
+// a grain decision by a full pixel. Tile origins move with the page, so
+// the same stroke IDs stay on the mesh throughout a pan.
+export function grainPlan(scene: NativeStroke[]) {
+    const mesh = new Uint8Array(scene.length + 1)
+    const strokes: NativeStroke[] = []
+    const bounds: { id: number; l: number; t: number; r: number; b: number }[] = []
+    for (const [i, stroke] of scene.entries()) {
+        if (!gpuGrain(stroke)) continue
+        let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity
+        for (const p of stroke.line.points) {
+            const radius = Math.abs(p.width) / 8
+            l = Math.min(l, p.x - radius)
+            t = Math.min(t, p.y - radius)
+            r = Math.max(r, p.x + radius)
+            b = Math.max(b, p.y + radius)
+        }
+        // The axes are tile edges at every scale. Avoid allocating these meshes.
+        if ((l <= 0 && r >= 0) || (t <= 0 && b >= 0)) continue
+        strokes.push(stroke)
+        bounds.push({ id: i + 1, l, t, r, b })
+    }
+    let scale: number | undefined
+    return {
+        scene, strokes, mesh,
+        update(next: number) {
+            if (next === scale) return false
+            let changed = scale === undefined
+            scale = next
+            for (const { id, l, t, r, b } of bounds) {
+                // Allow for the pencil's extra 0.375 px radius and float32 rounding.
+                const inside = Number(
+                    Math.floor((l * scale - 1) / 810) === Math.floor((r * scale + 1) / 810) &&
+                    Math.floor((t * scale - 1) / 1080) === Math.floor((b * scale + 1) / 1080),
+                )
+                if (mesh[id] !== inside) {
+                    mesh[id] = inside
+                    changed = true
+                }
+            }
+            return changed
+        },
+    }
+}
 
 export function meshSurface(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', {
@@ -302,6 +333,10 @@ export function meshSurface(canvas: HTMLCanvasElement) {
     let frame = 0
     let allocated = false
     let needsCompositing = true
+    let plan = grainPlan([])
+    function prepareRows(scale: number) {
+        if (plan.update(scale)) needsCompositing = ops.loadRows(plan.scene, plan.mesh)
+    }
     function newProjection(rows: number): Projection {
         const texture = gl!.createTexture()
         if (!texture || rows > maxSize) throw RangeError('Ink projection exceeds GPU capacity')
@@ -322,6 +357,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
     function clear() {
         chunks.forEach(release)
         chunks = []
+        plan = grainPlan([])
     }
     return {
         clear,
@@ -331,13 +367,15 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             gl.deleteProgram(program)
             gl.getExtension('WEBGL_lose_context')?.loseContext()
         },
-        load(scene: NativeStroke[]) {
+        load(scene: NativeStroke[], scale?: number) {
             measure(scene)
             const old = new Map(chunks.map((c) => [c.firstId, c]))
             chunks = []
             const ids = new Map(scene.map((s, i) => [s, i + 1]))
-            needsCompositing = ops.load(scene)
-            const strokes = scene.filter(gpuGrain)
+            ops.loadPalette(scene)
+            plan = grainPlan(scene)
+            if (scale !== undefined) prepareRows(scale)
+            const { strokes } = plan
             for (let base = 0; base < strokes.length; base += 48) {
                 const vertices: number[] = [],
                     indices: number[] = []
@@ -540,6 +578,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             )
                 throw RangeError('Ink exceeds retained scan range')
             frame++
+            prepareRows(v.scale)
             // With grain meshes alone, each surviving fragment replaces the last one.
             // Resolve its palette entry on the mesh and skip the viewport-wide pass.
             if (needsCompositing) ops.begin(v)
@@ -566,7 +605,8 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                             c.right * v.scale < l - 2 ||
                             c.left * v.scale > r + 2 ||
                             c.bottom * v.scale < t - 2 ||
-                            c.top * v.scale > b + 2
+                            c.top * v.scale > b + 2 ||
+                            !c.ids.some((id) => plan.mesh[id])
                         )
                             continue
                         gl.activeTexture(gl.TEXTURE2)
@@ -602,6 +642,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                                         (Math.max(0, Math.floor(e.t * v.scale + v.y) - e.pad) - v.y) / 1080,
                                     ) * 1080
                                 const include =
+                                    plan.mesh[c.ids[si]!] === 1 &&
                                     tx >= startX &&
                                     ty >= startY &&
                                     tx + v.x < Math.ceil(e.r * v.scale + v.x) + e.pad &&
@@ -684,10 +725,10 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                                     let dst = (c.capBase + (si * 2 + end) * 15) * 4
                                     for (let k = 0; k < 15; k++) {
                                         if (k < pairs) {
-                                            c.coords[dst] = radius * f(Math.cos(near)) + x
-                                            c.coords[dst + 1] = radius * f(Math.sin(near)) + y
-                                            c.coords[dst + 2] = radius * f(Math.cos(far)) + x
-                                            c.coords[dst + 3] = radius * f(Math.sin(far)) + y
+                                            c.coords[dst] = radius * strokeCos(near) + x
+                                            c.coords[dst + 1] = radius * strokeSin(near) + y
+                                            c.coords[dst + 2] = radius * strokeCos(far) + x
+                                            c.coords[dst + 3] = radius * strokeSin(far) + y
                                             near = f(near + step)
                                             far = f(far - step)
                                         } else {
