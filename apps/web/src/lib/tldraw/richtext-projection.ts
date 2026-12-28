@@ -61,6 +61,7 @@ export function measureRichProjection(editor: Editor, fonts: ProjectionFontLoade
         const range = doc.createRange()
         const spans: MeasuredSpan[] = []
         const highlight: { x: number; y: number; w: number; h: number }[] = []
+        const highlightedSpans = new Set<MeasuredSpan>()
         const markers: { text: string; sourceIndex: number; x: number; baseline: number }[] = []
         // Erase IDs belong to the JSON, not to HTML. A genuine sole hard
         // break and an empty paragraph both render as <p><br></p>.
@@ -114,15 +115,17 @@ export function measureRichProjection(editor: Editor, fonts: ProjectionFontLoade
                         font: face, fontSize: size * spanScale, baseline: y + ascent * spanScale, decorations,
                         ...(link ? { color: 'blue' } : {}),
                     })
-                    if (highlighted) {
-                        const { x, y, w, h } = spans[spans.length - 1]!
-                        const previous = highlight[highlight.length - 1]
-                        if (previous && Math.abs(y - previous.y) < 0.1 && Math.abs(h - previous.h) < 0.1 &&
-                            Math.abs(previous.x + previous.w - x) < 0.1) previous.w = x + w - previous.x
-                        else highlight.push({ x, y, w, h })
-                    }
+                    if (highlighted) highlightedSpans.add(spans[spans.length - 1]!)
                 }
                 measureFallbackInk(context, spans.slice(from), node.textContent ?? '', sourceStart, spanScale)
+            }
+            const rect = block.getBoundingClientRect()
+            const css = win.getComputedStyle(block)
+            if (css.direction === 'ltr') {
+                fonts.place(spans.slice(firstSpan), {
+                    align: css.textAlign, left: rect.left - scene.left, top: rect.top - scene.top,
+                    width: rect.width, lineHeight: parseFloat(css.lineHeight), scale: spanScale,
+                })
             }
             const item = block.parentElement
             const list = item?.parentElement
@@ -136,7 +139,6 @@ export function measureRichProjection(editor: Editor, fonts: ProjectionFontLoade
                 context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
                 const width = context.measureText(label + ' ').width
                 const x = (block.getBoundingClientRect().left - scene.left - width) * spanScale
-                const rect = block.getBoundingClientRect()
                 const ascent = context.measureText('Hg').fontBoundingBoxAscent
                 const descent = context.measureText('Hg').fontBoundingBoxDescent
                 const lineHeight = parseFloat(style.lineHeight)
@@ -145,6 +147,12 @@ export function measureRichProjection(editor: Editor, fonts: ProjectionFontLoade
             }
             if (charIndex !== chars.length) return null
             firstSourceIndex += chars.length + 1 // following block separator
+        }
+        for (const { x, y, w, h } of highlightedSpans) {
+            const previous = highlight[highlight.length - 1]
+            if (previous && Math.abs(y - previous.y) < 0.1 && Math.abs(h - previous.h) < 0.1 &&
+                Math.abs(previous.x + previous.w - x) < 0.1) previous.w = x + w - previous.x
+            else highlight.push({ x, y, w, h })
         }
         return { spans, markers, highlight, height: scene.height * spanScale }
     } finally {
