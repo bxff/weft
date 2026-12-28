@@ -1065,37 +1065,47 @@ export class Library {
     }
 
     async refresh(signal?: AbortSignal, editor?: ActiveEditor & { onRead(changed: boolean): Promise<void> }) {
-        if (!editor) return this.#refreshListing(signal)
+        return this.#refreshListing(signal, undefined, editor && this.foregroundRead(editor, signal))
+    }
+
+    // Pin the original registration when scheduling the read. Both a
+    // directory race and a slow sibling can outlive a policy change.
+    foregroundRead(editor: ActiveEditor & { onRead(changed: boolean): Promise<void> }, signal?: AbortSignal) {
         const session = this.#current
         const { book, document } = editor
-        const original = session.entries
-        return this.#refreshListing(signal, undefined, async () => {
+        const original = session.entries.find(item => item.document === document)
+        // A concurrent last-opened update re-decodes every entry. Check
+        // the live registration and policy on both sides of the pull.
+        const eligible = () => {
             const entry = session.entries.find(item => item.document === document)
             const registration = entry?.book
-            if (!entry || !registration || !sameRegistration(original.find(item => item.document === document), entry)) return
-            const eligible = () => session === this.#session && !signal?.aborted && !book.main.signal.aborted &&
-                session.entries.includes(entry) && !session.excluded.has(document) && !session.trash.has(document) &&
+            if (!entry || !registration || !sameRegistration(original, entry)) return
+            if (session === this.#session && !signal?.aborted && !book.main.signal.aborted &&
+                !session.excluded.has(document) && !session.trash.has(document) &&
                 !this.#unavailable[registration.library] && book.editingScope === registration.library &&
                 book.main.scope === registration.library && book.main.store === session.store &&
                 book.main.relay === session.key.relay && book.main.matches(registration.key) &&
-                book.generation === session.root.generation
+                book.generation === session.root.generation) return entry
+        }
+        return async () => {
             if (!eligible()) return
             // Inventory, saves and objects each check current relay access and
             // tablet holds. No outbox or visit may run before policy succeeds.
             try { await book.pull(true, signal) }
             catch (error) {
                 signal?.throwIfAborted()
-                // This extra read is optional. Let the policy retry finish
-                // and leave transient or local failures to normal exchange.
+                // This extra read is optional. Leave transient or local
+                // failures to normal exchange.
                 const code = (error as { status?: number })?.status
                 if (code === 401 || code === 403 || code === 426) throw error
                 return
             }
-            if (eligible() && book.coversProof(session.proof) &&
-                book.covers(registration.revision, entry.indexed ?? registration.revision)) {
+            const entry = eligible()
+            if (entry?.book && book.coversProof(session.proof) &&
+                book.covers(entry.book.revision, entry.indexed ?? entry.book.revision)) {
                 await editor.onRead(!!book.editorUpdate())
             }
-        })
+        }
     }
 
     async #refreshListing(signal?: AbortSignal, pulled?: Notebook, onRace?: () => Promise<void>) {
@@ -2060,7 +2070,7 @@ export class Library {
         let waiting = damaged
         // Let independent notebooks finish before reporting a version mismatch.
         let upgrade: unknown
-        const { entries, trash, excluded } = this.#current
+        const { entries } = this.#current
         // A slow or unavailable book can exhaust the entire poll deadline.
         // Start after it next time without acknowledging or dropping its saves.
         const first = this.#resumeAfter ? entries.findIndex(item => item.document === this.#resumeAfter) + 1 : 0
@@ -2068,77 +2078,110 @@ export class Library {
         // Include the activity batch in that rotation. Otherwise even
         // unrelated last-opened dates always wait behind the slowest book.
         const slots = entries.length + 1
-        for (let i = 0; i < slots; i++) {
-            const index = (first + i) % slots
+        // Each notebook owns its journal. Window proofs and activity edits,
+        // however, advance the same directory and must run one at a time.
+        let tail = Promise.resolve()
+        const policy = <T>(work: () => Promise<T>) => {
+            const next = tail.then(() => {
+                signal.throwIfAborted()
+                return work()
+            })
+            tail = next.then(() => {}, () => {})
+            return next
+        }
+        let interrupted = slots
+        const visit = async (index: number) => {
             if (index === entries.length) {
                 this.#heldWrites = held
-                waiting += await this.#flushActivity(signal)
-                // A concurrent move during a conditional retry can change
-                // eligibility. Recheck the directory before resuming uploads.
-                if (first && entries !== this.#current.entries) {
-                    waiting++
-                    break
-                }
-                continue
+                const count = await policy(() => this.#flushActivity(signal))
+                waiting += count
+                return
             }
             const { document, book } = entries[index]!
-            if (!book) continue
+            if (!book) return
             const writing = pending.has(book.library), reading = viewed.get(book.library)
             const owner = branches.size ? Stream.outboxOwner(book) : undefined
             const drafts = owner ? branches.get(owner) : undefined
             if (drafts) branches.delete(owner!)
             const queued = writing || !!drafts?.size
-            if (!queued && !reading) continue
+            if (!queued && !reading) return
             signal.throwIfAborted()
-            if (trash.has(document) || excluded.has(document)) {
+            // A conditional activity retry may have installed a new directory.
+            // Never use the old outbox for a replacement registration.
+            const registered = () => entries === this.#current.entries || sameRegistration(
+                this.#current.entries.find(item => item.document === document), entries[index]!
+            )
+            if (!registered()) {
+                waiting++
+                return
+            }
+            const changeWindow = (work: () => Promise<void>) => policy(() => {
+                this.#guard(document)
+                if (!registered()) throw Object.assign(Error('Library changed'), { status: 412 })
+                return work()
+            })
+            if (this.#current.trash.has(document) || this.#current.excluded.has(document)) {
                 if (queued) held.add(document)
-                continue
+                return
             }
             try {
                 if (this.#unavailable[book.library]) {
                     if (queued) {
-                        if (this.#unavailable[book.library] === 'tablet') await this.requestSync(document, signal)
+                        if (this.#unavailable[book.library] === 'tablet')
+                            await changeWindow(() => this.requestSync(document, signal))
                         waiting++
                     } else if (reading) {
                         // A visit from before a hold is neither a request nor
                         // a new open. Preserve any later visit from another tab.
                         await discardVisit(store, visits + book.library, reading)
                     }
-                    continue
+                    return
                 }
                 // The canvas handles its own stream. A closed sibling can
                 // still owe Main or a different private branch of this book.
                 const foreground = active?.document === document ? active.book.editingScope : undefined
                 if (foreground) drafts?.delete(foreground)
-                if (!writing && !reading && !drafts?.size) continue
+                if (!writing && !reading && !drafts?.size) return
                 const needsSpace = queued && reading && this.#availability?.paused
                 if (active?.document === document && foreground === book.library && !drafts?.size) {
                     // A refused upload stops before the usual pull. Verify the
                     // current head without replacing the page under the pen.
                     if (needsSpace) await active.book.pull(true, signal)
-                    if (reading && (needsSpace || !active.book.editorUpdate())) await this.#renew(book, active.book, signal)
-                    continue
+                    if (reading && (needsSpace || !active.book.editorUpdate()))
+                        await changeWindow(() => this.#renew(book, active.book, signal))
+                    return
                 }
                 const opened = await this.open(document, 'online', signal)
                 try {
                     // The relay checks the live head and registration, and never
                     // accepts a local draft as proof. A stale visit must not block a save.
                     if (needsSpace)
-                        await this.#renew(book, opened.book, signal).catch(() => signal.throwIfAborted())
+                        await changeWindow(() => this.#renew(book, opened.book, signal)).catch(() => signal.throwIfAborted())
+                    if (!registered()) {
+                        waiting++
+                        return
+                    }
                     if (writing && foreground !== book.library) await opened.book.exchangeEditor(undefined, signal)
                     if (drafts?.size) {
                         // Recheck the encrypted catalogue on a separate
                         // notebook. Never switch or merge the visible canvas.
                         const { Branches } = await import('./branches')
                         const manager = new Branches(await opened.book.branchLog())
-                        waiting += await manager.resumePending(drafts, signal)
+                        const pending = await manager.resumePending(drafts, signal)
+                        waiting += pending
                     }
                     // A closed tab has no canvas to refresh. Its visit can
                     // finish once the verified live version is on disk.
-                    if (reading) await this.#renew(book, opened.book, signal)
+                    if (reading) await changeWindow(() => this.#renew(book, opened.book, signal))
                 } finally { opened.book.close() }
             } catch (cause) {
-                if (signal.aborted) this.#resumeAfter = document
+                // Cancellation order is arbitrary. Rotate past the oldest
+                // unfinished book even when its sibling rejects first.
+                const position = (index + slots - first) % slots
+                if (signal.aborted && position < interrupted) {
+                    interrupted = position
+                    this.#resumeAfter = document
+                }
                 signal.throwIfAborted()
                 const code = (cause as { status?: number })?.status
                 if (code === 426) upgrade = cause
@@ -2146,6 +2189,21 @@ export class Library {
                 // edit. Keep the original visit on the normal retry timer.
                 if (queued || reading && (code === 409 || cause instanceof RelayUnavailable)) waiting++
             }
+        }
+        let cursor = 0
+        const drain = async () => {
+            while (cursor < slots) {
+                signal.throwIfAborted()
+                await visit((first + cursor++) % slots)
+            }
+        }
+        // One blocked inventory leaves a lane for other books. After a
+        // deadline, finish the healthy prefix before retrying the blocker.
+        // Join both lanes on cancellation so no upload outlives its pass.
+        if (first) await drain()
+        else {
+            const results = await Promise.allSettled([drain(), drain()])
+            for (const result of results) if (result.status === 'rejected') throw result.reason
         }
         if (upgrade) throw upgrade
         return waiting + held.size + branches.size
