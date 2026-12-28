@@ -927,6 +927,156 @@ impl<'a> Text<'a> {
             })
     }
 
+    // The tablet joins successive live literals before resolving peer
+    // origins. Send the reciprocal links as sparse evidence, keeping the
+    // original observation and every character ID intact.
+    fn continuations(&self, table: &Table) -> Option<BTreeMap<Key, Links>> {
+        let rows = &self.runs.0;
+        if rows.len() < 3 || self.runs.stored(table) {
+            return None;
+        }
+        let mut links = BTreeMap::new();
+        for run in rows.values() {
+            let l = run.links;
+            let end = (l.id.0, run.end());
+            let next = rows
+                .get(&end)
+                .filter(|r| r.links.left == (end.0, end.1 - 1));
+            // The native reader coalesces a reciprocal pair before
+            // checking for forward references elsewhere on the page.
+            if l.left.1 >= l.id.1 || l.right.1 >= l.id.1 && (l.right != end || next.is_none()) {
+                return None;
+            }
+            let Some(next) = next else {
+                continue;
+            };
+            if !run.value.is_empty()
+                && !next.value.is_empty()
+                && run.encoding != Encoding::Opaque
+                && next.encoding != Encoding::Opaque
+                && next.links.right == l.right
+            {
+                links.insert(end, l);
+            }
+        }
+        // Do not resend unaffected text on each pen edit. Retain evidence
+        // only if an interior origin would actually move an existing row.
+        let order = |join: bool| {
+            let items = rows
+                .values()
+                .map(|run| {
+                    let mut l = run.links;
+                    let end = (l.id.0, run.end());
+                    if join && links.contains_key(&end) {
+                        l.right = end;
+                    }
+                    changes::sequence_item(l, run.len, table)
+                })
+                .collect::<Vec<_>>();
+            crate::order::native_text_runs(&items, &[]).ok()
+        };
+        if links.is_empty() || order(false)? == order(true)? {
+            return None;
+        }
+        Some(links)
+    }
+
+    // An erase can hide a former continuation and a new peer can expose
+    // one for the first time. Check both chronological observations.
+    pub(super) fn signed_difference(
+        &self,
+        prior: Option<&Self>,
+        table: &Table,
+    ) -> Option<Result<Vec<u8>, &'static str>> {
+        let mut links = prior
+            .and_then(|old| old.continuations(table))
+            .unwrap_or_default();
+        if prior.is_none_or(|old| old.runs != self.runs && !old.runs.stored(table)) {
+            if let Some(incoming) = self.continuations(table) {
+                links.extend(incoming);
+            }
+        }
+        if links.is_empty() {
+            return None;
+        }
+        let mut joined = BTreeMap::new();
+        let mut edit = prior.map_or_else(|| self.clone(), |old| self.difference(old));
+        // Replay removes the reciprocal edge when a previous observation
+        // proves a split. A new suffix has no such observation. Keep its
+        // contiguous literals as one insertion so a mixture of links
+        // cannot break that same word again on reopen.
+        if let Some(old) = prior {
+            let mut absorbed = BTreeSet::new();
+            let mut chain = None;
+            for (&end, l) in &links {
+                if old.runs.0.contains_key(&l.id) || old.runs.0.contains_key(&end) {
+                    continue;
+                }
+                let first = edit.runs.0.get(&l.id)?;
+                let next = edit.runs.0.get(&end)?;
+                if first.encoding != Encoding::Plain || next.encoding != Encoding::Plain {
+                    continue;
+                }
+                let head = match chain {
+                    Some((head, last)) if last == l.id => head,
+                    _ => l.id,
+                };
+                let value = joined.entry(head).or_insert_with(|| first.value.to_owned());
+                value.push_str(next.value);
+                absorbed.insert(end);
+                chain = Some((head, end));
+            }
+            edit.runs.0.retain(|id, _| !absorbed.contains(id));
+            links.retain(|_, l| !absorbed.contains(&l.id) && !joined.contains_key(&l.id));
+            for (id, value) in &joined {
+                if !crate::codec::safe_literal(value.as_bytes()) {
+                    return Some(Err("Cannot preserve text order across this UTF-8 boundary"));
+                }
+                let run = edit.runs.0.get_mut(id)?;
+                run.value = value;
+                run.len = value.encode_utf16().count() as u64;
+            }
+        }
+        for mut current in self.runs.0.values().copied() {
+            let start = current.links.id;
+            let end = (start.0, current.end());
+            let Some(old) = links.remove(&end) else {
+                continue;
+            };
+            // An erase can partition the old prefix. Keep the final
+            // piece at its original boundary, even if it is a tombstone.
+            let left = if start == old.id {
+                old.left
+            } else {
+                (start.0, start.1.checked_sub(1)?)
+            };
+            if start.1 < old.id.1
+                || current.links.left != left
+                || current.links.right != old.right
+                || current.encoding == Encoding::Opaque
+            {
+                return None;
+            }
+            // The original retains its UTF-8 signature. Repeating it on
+            // the witness would also pin every new writer slot.
+            if current.encoding == Encoding::Utf8Bom
+                && prior.is_some_and(|p| p.runs.0.get(&start) == Some(&current))
+            {
+                current.wire = &[];
+                current.encoding = Encoding::Plain;
+            }
+            current.links.right = end;
+            edit.runs.0.insert(start, current);
+        }
+        require(links.is_empty())?;
+        if edit.has_extra() {
+            return Some(Err("Cannot preserve text order with this page extension"));
+        }
+        let mut writer = Writer::default();
+        edit.write(&mut writer);
+        Some(Ok(writer.data))
+    }
+
     pub(super) fn difference(&self, old: &Self) -> Self {
         let mut output = self.clone();
         output

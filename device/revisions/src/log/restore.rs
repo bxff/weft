@@ -161,7 +161,12 @@ impl Log {
                 let Some(old) = ink::native_changes(None, before) else {
                     continue;
                 };
-                let Some(edit) = ink::native_changes(Some(before), after) else {
+                let edit = if batch.held_ink.contains_key(key) {
+                    ink::native_changes(Some(before), after)
+                } else {
+                    ink::NativeChange::signed(Some(before), after)?
+                };
+                let Some(edit) = edit else {
                     continue;
                 };
                 if edit.is_empty() {
