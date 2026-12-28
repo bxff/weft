@@ -301,7 +301,7 @@ impl Directory {
                         if files.is_none() {
                             withheld.push(doc.as_str());
                         }
-                        holds.push((doc, hold));
+                        holds.push((doc, writer, hold));
                         changed |= installed;
                         continue;
                     }
@@ -460,11 +460,21 @@ impl Directory {
             // fence same-name edits to the primary and new install markers
             // right before the stopped generation can be handed back.
             recheck(&expected)?;
-            for (doc, hold) in holds {
+            for (doc, writer, hold) in holds {
                 // recheck() verified every archived file, including siblings.
                 if matches!(&hold.primary, HeldPrimary::Partial(files) if expected.get(doc) != Some(files))
                     || !hold.unchanged(&state.store, doc)?
                 {
+                    return Err(invalid());
+                }
+                // The relay can advance while other books are archived.
+                // Ordinary progress leaves the original hold eligible.
+                let Some(Some(book)) = self.opened.get(doc) else {
+                    return Err(invalid());
+                };
+                let log = book.journal.lock().unwrap();
+                log.check_root()?;
+                if log.install_blocked() || log.head(&writer).is_some() != hold.joined {
                     return Err(invalid());
                 }
             }
@@ -769,16 +779,31 @@ impl OpenBook {
             Ok(_) => StockState::Clear,
         };
         self.stock_reader_update = result.as_ref().is_err_and(reader_update);
-        if waiting || self.stock_reader_update && copy.deliver {
+        // A confirmed first projection can lack a photo or a readable ink
+        // dependency. Isolate it only when there was no stock copy to capture
+        // and this writer has never joined. Recheck absence before admission.
+        let first_dependency = files.is_none()
+            && captured.is_none()
+            && result.as_ref().is_err_and(|e| {
+                e.get_ref()
+                    .is_some_and(|cause| cause.is::<restore::PendingDependency>())
+            });
+        // Before the baseline and during deferred enrollment the ordinary
+        // inventory cannot see a staged metadata file. Pin absence too.
+        let withheld =
+            waiting || (matches!(result, Ok(false)) && files.is_none() && captured.is_none());
+        if withheld || (self.stock_reader_update || first_dependency) && copy.deliver {
             let writer = copy.writer.ok_or_else(invalid)?;
             let log = self.journal.lock().unwrap();
             let joined = log.head(writer).is_some();
+            log.check_root()?;
             if !log.install_blocked()
-                && (waiting && !joined || reader_can_wait(files, joined, captured.is_some()))
+                && (withheld && !joined || reader_can_wait(files, joined, captured.is_some()))
             {
                 drop(log);
                 let store = &copy.state.store;
                 let hold = InstallHold {
+                    joined,
                     primary: match files {
                         None => HeldPrimary::Absent,
                         Some(_) if waiting => match pending_files {
@@ -798,7 +823,7 @@ impl OpenBook {
                     return Ok(Projection::Held(captured.unwrap_or(false), hold));
                 }
             }
-            if waiting {
+            if withheld {
                 return Err(invalid());
             }
         }
@@ -820,6 +845,7 @@ enum HeldPrimary {
 }
 
 struct InstallHold {
+    joined: bool,
     primary: HeldPrimary,
     marker: PathBuf,
     staged: PathBuf,
@@ -2045,7 +2071,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
     let second = "20000000-1111-2222-3333-444444444444";
     let page = "10000000-1111-2222-3333-444444444444";
     let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
-    for (stage, notified) in (0..21).flat_map(|stage| [(stage, false), (stage, true)]) {
+    for (stage, notified) in (0..23).flat_map(|stage| [(stage, false), (stage, true)]) {
         let modern = serde_json::to_vec(&serde_json::json!({
             "fileType":"pdf","formatVersion":2,"pageCount":2,
             "cPages":{"uuids":[],"original":{"timestamp":"0:1","value":2},"pages":[
@@ -2098,11 +2124,9 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
         let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
         let scope = "01".repeat(16);
         let writer = relay::Relay::book_writer(&dir.relay.writer, &scope, true);
-        fs::create_dir(dir.path.join(&scope))?;
-        let mut log = Journal::open(
-            &dir.path.join(&scope),
-            Vault::new(&[1; 16], &[2; 32]).unwrap(),
-        )?;
+        let journal = dir.path.join(&scope);
+        fs::create_dir(&journal)?;
+        let mut log = Journal::open(&journal, Vault::new(&[1; 16], &[2; 32]).unwrap())?;
         let pdf = b"%PDF-1.7\n%%EOF";
         log.capture(
             &scope,
@@ -2118,7 +2142,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             || Ok(()),
         )?;
         let pin = log.head(&scope).unwrap();
-        if stage != 20 {
+        if !matches!(stage, 20 | 22) {
             log.confirm(&log.inventory())?;
         }
         let mut remote = sync.connect(&scope, Some(pin.clone()))?;
@@ -2139,7 +2163,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 || Ok(()),
             )?;
             assert!(log.unpublished(&editor));
-        } else if !matches!(stage, 6 | 7 | 9 | 15..=18) {
+        } else if !matches!(stage, 6 | 7 | 9 | 15..=18 | 21 | 22) {
             fs::write(root.join(format!("{doc}.pdf")), pdf)?;
         }
         if matches!(stage, 1 | 2) {
@@ -2215,6 +2239,49 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             dir.offline.report(&mut health);
             health["pairedPending"].clone()
         };
+        if stage >= 21 {
+            // No metadata, directory or writer yet. A staged metadata
+            // file alone must still invalidate a stopped generation.
+            use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+            let path = root.join(format!(".weft-install-{writer}-{doc}"));
+            for baseline in [false, true] {
+                if stage == 21 && baseline {
+                    continue;
+                }
+                let calls = AtomicUsize::new(0);
+                let run = async |dir: &mut Directory, late: usize| {
+                    dir.moves.begin(&entries)?;
+                    dir.mirror(
+                        &entries,
+                        &reg,
+                        &stock,
+                        &|| {
+                            if calls.fetch_add(1, Relaxed) + 1 == late {
+                                fs::write(&path, b"late").unwrap();
+                            }
+                            true
+                        },
+                        baseline,
+                        (&sync, &mut vec![]),
+                    )
+                    .await
+                };
+                run(&mut dir, 0).await?;
+                let last = calls.swap(0, Relaxed);
+                assert!(last > 1);
+                assert!(run(&mut dir, last).await.is_err(), "late stage {stage}");
+                assert_eq!(fs::read(&path)?, b"late");
+                assert!(
+                    scan(&mut dir, baseline).await.is_err(),
+                    "prior stage {stage}"
+                );
+                assert_eq!(fs::read(&path)?, b"late");
+                assert!(log.lock().unwrap().head(&writer).is_none());
+                fs::remove_file(&path)?;
+                scan(&mut dir, baseline).await?;
+            }
+            continue;
+        }
         if matches!(stage, 19 | 20) {
             // Stock has the original. The editor has a newer local save.
             // Stage 20 also lacks the initial receipt for a Free reservation.
@@ -2254,7 +2321,8 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
             let calls = AtomicUsize::new(0);
             let listing = root.join(format!("{doc}.content"));
-            for step in 0..4 {
+            let moved = tmp.path().join("moved");
+            for step in 0..6 {
                 let last = calls.swap(0, Relaxed);
                 dir.moves.begin(&entries)?;
                 let result = dir
@@ -2266,7 +2334,10 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                             let n = calls.fetch_add(1, Relaxed) + 1;
                             if step == 1 && n == last {
                                 fs::write(&marker, b"late").unwrap();
-                            } else if step == 3 && n + 2 == last {
+                            } else if step == 3 && n == last {
+                                // Stock files are unchanged, but the held journal is gone.
+                                fs::rename(&journal, &moved).unwrap();
+                            } else if step == 5 && n + 2 == last {
                                 fs::remove_file(&listing).unwrap();
                             }
                             true
@@ -2275,10 +2346,12 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                         (&sync, &mut vec![]),
                     )
                     .await;
-                assert_eq!(result.is_err(), step % 2 == 1);
+                assert_eq!(result.is_err(), step % 2 == 1, "stage {stage}, step {step}");
                 if step == 1 {
                     assert_eq!(fs::read(&marker)?, b"late");
                     fs::remove_file(&marker)?;
+                } else if step == 3 {
+                    fs::rename(&moved, &journal)?;
                 }
             }
             assert!(!listing.exists());

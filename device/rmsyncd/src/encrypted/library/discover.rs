@@ -7,7 +7,7 @@ use crate::store::Store;
 // unpublished notebook on each directory pass while its upload is offline.
 struct Checked {
     tip: String,
-    retry: Option<(std::time::Instant, io::ErrorKind)>,
+    retry: Option<std::time::Instant>,
 }
 
 #[derive(serde::Serialize, Deserialize)]
@@ -143,10 +143,30 @@ fn delayed_photo_invalidates_a_pending_notebook_without_another_pen_edit() -> io
         || Ok(()),
     )?;
     pending.log = Some(Arc::new(Mutex::new(log)));
-    assert!(pending.candidate(doc).is_err());
+    assert!(pending.candidate(doc, None).is_err());
     let blocked = pending.checked.as_ref().unwrap().retry;
-    assert!(pending.candidate(doc).is_err());
+    let deadline = blocked.unwrap();
+    for tick in 1..120 {
+        assert!(pending.validation_deferred(deadline - Duration::from_secs(tick)));
+        assert!(pending.candidate(doc, None)?.is_none());
+    }
+    assert!(!pending.validation_deferred(deadline));
     assert_eq!(pending.checked.as_ref().unwrap().retry, blocked);
+    assert!(pending.upload.is_none());
+    // The bounded retry still revalidates a persistently broken tip.
+    pending.checked.as_mut().unwrap().retry = Some(std::time::Instant::now());
+    assert!(pending.candidate(doc, None).is_err());
+    assert!(pending.checked.as_ref().unwrap().retry.unwrap() > deadline);
+    // The scheduling cache is not a receipt and does not survive restart.
+    let saved = serde_json::to_vec(&pending)?;
+    drop(pending);
+    let mut pending: Pending = serde_json::from_slice(&saved)?;
+    assert!(pending.checked.is_none());
+    pending.log = Some(Arc::new(Mutex::new(Journal::open(
+        history.path(),
+        Vault::from_hex(&pending.library, &pending.key).unwrap(),
+    )?)));
+    assert!(pending.candidate(doc, None).is_err());
     assert!(pending.upload.is_none());
     let png = include_bytes!("../../../../../fixtures/test-photo.png");
     pending.log.as_ref().unwrap().lock().unwrap().capture(
@@ -154,9 +174,24 @@ fn delayed_photo_invalidates_a_pending_notebook_without_another_pen_edit() -> io
         [Ok((format!("{page}/{photo}"), png.to_vec()))],
         || Ok(()),
     )?;
-    assert!(pending.candidate(doc)?.is_some());
+    assert!(!pending.validation_deferred(deadline - Duration::from_secs(1)));
+    assert!(pending.candidate(doc, None)?.is_some());
     assert!(pending.checked.as_ref().unwrap().retry.is_none());
     assert!(pending.upload.is_some());
+    // A prepared transfer for that once-complete selection cannot be
+    // reused if another sheet appears before publication without its asset.
+    let next = "11111111-2222-3333-4444-555555555553";
+    let content = format!(r#"{{"fileType":"notebook","pages":["{page}","{next}"]}}"#);
+    pending.log.as_ref().unwrap().lock().unwrap().capture(
+        &pending.library,
+        [
+            Ok(("content".into(), content.into_bytes())),
+            Ok((format!("{next}/ink"), stock_photo_placement())),
+        ],
+        || Ok(()),
+    )?;
+    assert!(pending.candidate(doc, None).is_err());
+    assert!(pending.upload.is_none());
     Ok(())
 }
 
@@ -314,32 +349,63 @@ impl Pending {
         )))
     }
 
-    fn candidate(&mut self, doc: &str) -> io::Result<Option<Entry>> {
+    // A blocked first publication still counts as pending. Only the exact
+    // selection already checked may use the normal idle scan interval.
+    fn validation_deferred(&self, now: std::time::Instant) -> bool {
+        // A remote registration starts a handoff. Its download can
+        // complete without changing this local writer's tip.
+        if self.target.is_some() {
+            return false;
+        }
+        self.checked.as_ref().is_some_and(|check| {
+            check.retry.is_some_and(|deadline| deadline > now)
+                && self
+                    .log
+                    .as_ref()
+                    .and_then(|log| log.try_lock().ok())
+                    .and_then(|log| log.live_head(&self.library))
+                    .is_some_and(|tip| tip == check.tip)
+        })
+    }
+
+    fn candidate(
+        &mut self,
+        doc: &str,
+        signal: Option<&relay::Signal>,
+    ) -> io::Result<Option<Entry>> {
+        // A prior upload describes one exact selection, never a newer attempt.
+        self.upload = None;
         let Some(mut log) = self.log.as_ref().and_then(|log| log.try_lock().ok()) else {
             return Ok(None);
         };
         let Some((first, tip)) = self.initial(&log)? else {
             return Ok(None);
         };
-        let first = first.to_owned();
         log.check_root()?;
         let checked = self.checked.as_ref().filter(|c| c.tip == tip);
-        if let Some((deadline, kind)) = checked.and_then(|c| c.retry) {
-            if deadline > std::time::Instant::now() {
-                return Err(kind.into());
-            }
+        if checked
+            .and_then(|c| c.retry)
+            .is_some_and(|deadline| deadline > std::time::Instant::now())
+        {
+            // Already reported this failed check. No registration until
+            // another successful validation, including after restart.
+            return Ok(None);
         }
+        let first = first.to_owned();
         if checked.is_none_or(|c| c.retry.is_some()) {
             let result = verify_member(&log, &tip, doc, Some(&self.kind))
                 .and_then(|_| check_pages(&mut log, &tip));
+            // Arm under the same journal lock as validation. A new save
+            // cannot fall between the failure and the notification request.
+            if let Some(signal) = signal {
+                signal.wait_for_capture(result.is_err().then_some(&log));
+            }
             self.checked = Some(Checked {
                 tip: tip.clone(),
-                retry: result.as_ref().err().map(|e| {
-                    (
-                        std::time::Instant::now() + Duration::from_secs(120),
-                        e.kind(),
-                    )
-                }),
+                retry: result
+                    .as_ref()
+                    .err()
+                    .map(|_| std::time::Instant::now() + Duration::from_secs(120)),
             });
             result?;
         }
@@ -365,6 +431,13 @@ impl Pending {
 }
 
 impl Directory {
+    pub(super) fn enrollment_due(&self) -> bool {
+        let now = std::time::Instant::now();
+        self.local.books.iter().any(|(doc, p)| {
+            !self.hidden.contains(doc) && p.joined.is_none() && !p.validation_deferred(now)
+        })
+    }
+
     pub(super) fn enrolling(&self) -> usize {
         self.local
             .books
@@ -677,7 +750,9 @@ impl Directory {
             }
             // A persisted writer can predate the source check. Count only
             // uncaptured local state, not a completed save awaiting the relay.
-            if !pending.stock {
+            let signal = if pending.stock {
+                None
+            } else {
                 use std::sync::atomic::Ordering::Acquire;
                 let clients = registry.lock().unwrap();
                 let signal = clients
@@ -689,8 +764,9 @@ impl Directory {
                         signal.is_some_and(|(_, s)| s.oversized.load(Acquire)),
                     );
                 }
-            }
-            match pending.candidate(doc) {
+                signal.map(|(_, s)| s.clone())
+            };
+            match pending.candidate(doc, signal.as_deref()) {
                 Ok(Some(entry)) => additions.push(entry),
                 Err(e) => {
                     eprintln!("Encrypted registration pending: {}", e.kind());
@@ -777,4 +853,168 @@ impl Directory {
         }
         Ok(())
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_registration_sleeps_between_scans_and_wakes_on_each_late_photo() -> io::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let native = live.path().canonicalize()?;
+    let sync = Arc::new(serde_json::from_value::<relay::Connection>(
+        serde_json::json!({
+            "relay":"http://127.0.0.1:1", "token":format!("che_{}", "1".repeat(64)), "replica":"2".repeat(32)
+        }),
+    )?);
+    let mut dir = Key {
+        library: "a".repeat(32),
+        key: "b".repeat(64),
+        from: "c".repeat(64),
+        pins: None,
+    }
+    .open(&sync, &tmp.path().canonicalize()?, &native)?;
+    let state = AppState {
+        store: Store::new(native.clone()),
+        dbus: None,
+        events: tokio::sync::broadcast::channel(1).0,
+        firmware: String::new(),
+        model: String::new(),
+    };
+    let doc = "11111111-2222-3333-4444-555555555551";
+    let a = "11111111-2222-3333-4444-555555555552";
+    let b = "11111111-2222-3333-4444-555555555553";
+    fs::write(
+        native.join(format!("{doc}.metadata")),
+        br#"{"type":"DocumentType","visibleName":"Book","parent":""}"#,
+    )?;
+    fs::write(
+        native.join(format!("{doc}.content")),
+        format!(r#"{{"fileType":"notebook","pages":["{a}","{b}"]}}"#),
+    )?;
+    let scene = stock_photo_placement();
+    let photo = weft_revisions::ink::images(&scene).unwrap().pop().unwrap();
+    for page in [a, b] {
+        fs::create_dir_all(native.join(doc).join(page))?;
+        fs::write(state.store.page_path(doc, page), &scene)?;
+    }
+    let registry = Registry::default();
+    let root = relay::Signal::new(&dir.journal.lock().unwrap());
+    registry
+        .lock()
+        .unwrap()
+        .insert(String::new(), (dir.library.clone(), root.clone()));
+    let scan = |dir: &mut Directory, listed: &[Entry]| {
+        let mut additions = Vec::new();
+        dir.scan(listed, &sync, &state, &registry, None, &mut additions)?;
+        Ok::<_, io::Error>(additions)
+    };
+    assert!(scan(&mut dir, &[])?.is_empty());
+    let writer = registry.lock().unwrap()[doc].1.clone();
+    tokio::time::timeout(Duration::from_secs(4), root.received.notified()).await?;
+    assert!(scan(&mut dir, &[])?.is_empty());
+    let before = writer.report_state();
+    assert!(before.1 && before.2);
+    assert_eq!(dir.enrolling(), 1);
+    // Count actual directory passes scheduled over 119 virtual seconds.
+    // No task, receipt or watch signal is injected during these idle ticks.
+    for (window, expected) in [(false, 3), (true, 11)] {
+        let mut due = dir.scan_interval(window).as_secs();
+        let mut passes = 0;
+        for now in 1..120 {
+            if now == due {
+                assert!(scan(&mut dir, &[])?.is_empty());
+                passes += 1;
+                due = now + dir.scan_interval(window).as_secs();
+            }
+        }
+        assert_eq!(passes, expected);
+    }
+    dir.retry_listing = true;
+    assert_eq!(dir.scan_interval(true), Duration::from_secs(1));
+    dir.retry_listing = false;
+    // An unrelated new notebook must still advance, even if the first
+    // book cannot complete. A competing listing can reuse its paused writer.
+    let other = "11111111-2222-3333-4444-555555555554";
+    let sheet = "11111111-2222-3333-4444-555555555555";
+    fs::write(
+        native.join(format!("{other}.metadata")),
+        br#"{"type":"DocumentType","visibleName":"Other","parent":""}"#,
+    )?;
+    fs::write(
+        native.join(format!("{other}.content")),
+        format!(r#"{{"fileType":"notebook","pages":["{sheet}"]}}"#),
+    )?;
+    fs::create_dir_all(native.join(other).join(sheet))?;
+    fs::write(state.store.page_path(other, sheet), &scene)?;
+    let png = include_bytes!("../../../../../fixtures/test-photo.png");
+    fs::write(native.join(other).join(sheet).join(&photo), png)?;
+    let _ = scan(&mut dir, &[])?;
+    assert_eq!(dir.scan_interval(true), Duration::from_secs(1));
+    tokio::time::timeout(Duration::from_secs(4), root.received.notified()).await?;
+    let listed = scan(&mut dir, &[])?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].document, other);
+    let other_writer = registry.lock().unwrap()[other].1.clone();
+    {
+        let mut log = dir.local.books[other].log.as_ref().unwrap().lock().unwrap();
+        other_writer.wait_for_capture(Some(&log));
+        let inventory = log.inventory();
+        log.confirm(&inventory)?;
+    }
+    let mut open = dir
+        .enroll(&listed[0], &sync, &state, &registry)
+        .await?
+        .unwrap();
+    let task = open.task.take().unwrap();
+    task.abort();
+    let _ = task.await;
+    assert!(other_writer.paused());
+    {
+        let mut log = open.journal.lock().unwrap();
+        let previous = log.ids().len();
+        log.capture(
+            &open.key.library,
+            [Ok(("pagedata".into(), b"Blank\n".to_vec()))],
+            || Ok(()),
+        )?;
+        assert!(log.ids().len() > previous);
+        assert!(!other_writer.registration_changed(&log, &open.key.library));
+    }
+    dir.local.books.remove(other);
+    assert_eq!(dir.scan_interval(true), Duration::from_secs(10));
+    // Another device registered the same notebook while local admission
+    // was deferred. Its download can finish without a local file event.
+    let waiting = dir.local.books.get_mut(doc).unwrap();
+    let target = listed[0].book.clone().unwrap();
+    assert_ne!(waiting.library, target.library);
+    waiting.target = Some(target);
+    assert_eq!(dir.scan_interval(false), Duration::from_secs(1));
+    assert_eq!(dir.scan_interval(true), Duration::from_secs(1));
+    dir.local.books.get_mut(doc).unwrap().target = None;
+    assert_eq!(dir.scan_interval(false), Duration::from_secs(30));
+    assert_eq!(dir.scan_interval(true), Duration::from_secs(10));
+    for page in [a, b] {
+        fs::write(native.join(doc).join(page).join(&photo), png)?;
+        writer.received.notify_one();
+        tokio::time::timeout(Duration::from_secs(4), root.received.notified()).await?;
+        assert_eq!(dir.scan_interval(true), Duration::from_secs(1));
+        let ready = scan(&mut dir, &listed)?;
+        if page == a {
+            // One photo is still absent. No status bit changed, yet the
+            // first verified append woke validation and armed it again.
+            assert_eq!(writer.report_state(), before);
+            assert!(ready.is_empty());
+            assert_eq!(dir.scan_interval(true), Duration::from_secs(10));
+        } else {
+            assert_eq!(ready.len(), 1);
+            let pending = &dir.local.books[doc];
+            assert!(pending.upload.is_some());
+            let log = pending.log.as_ref().unwrap().lock().unwrap();
+            for sheet in [a, b] {
+                assert!(log.matches_entry("", &format!("{sheet}/{photo}"), png));
+            }
+        }
+    }
+    dir.local.books.get_mut(doc).unwrap().stop().await;
+    Ok(())
 }

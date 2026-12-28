@@ -1,7 +1,10 @@
 //! Run a stopped private scan, a real journal restart and repeat scans.
 //! The oracle is the original filesystem, not the projection code.
 mod imports;
+mod neighbor;
+use neighbor::Neighbor;
 mod pdf;
+mod upgrade;
 use super::*;
 use crate::encrypted::opaque;
 use pdf::Document;
@@ -179,8 +182,22 @@ fn strokes(bytes: &[u8]) -> Vec<&[u8]> {
 async fn paired_imports_during_pdf_upgrade() -> io::Result<()> {
     // Insert a note between printed pages with a delayed desktop v1 list.
     let seed = PDF_START + 16 * (3 * 5 + 1) + 8;
-    assert_eq!(scenario(seed, true).await?, [0, -1, 2, 1]);
+    for neighbor in 0..=3 {
+        assert_eq!(
+            scenario(seed + PERIOD * neighbor, true).await?,
+            [0, -1, 2, 1]
+        );
+    }
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmed_neighbors_never_starve_other_books() {
+    for neighbor in 1..=3 {
+        for flags in [0, 4, 8, 12, PDF_START + 9, PDF_START + 16 * 159 + 15] {
+            replay(PERIOD * neighbor + flags).await;
+        }
+    }
 }
 
 async fn scenario(seed: u64, imports: bool) -> io::Result<Vec<i32>> {
@@ -294,10 +311,15 @@ async fn scenario(seed: u64, imports: bool) -> io::Result<Vec<i32>> {
             indexed: None,
         },
     ];
+    let registry = Registry::default();
+    let neighbor = Neighbor::for_seed(seed);
+    if let Some(n) = neighbor {
+        entries.push(n.attach(&mut dir, &sync, &registry)?);
+    }
     if seed & 4 != 0 {
         entries.reverse();
     }
-    let registry = Registry::default();
+    let originals = entries.len();
     let attach = |dir: &mut Directory, log: Journal| -> io::Result<_> {
         #[cfg(target_os = "linux")]
         {
@@ -412,6 +434,9 @@ async fn scenario(seed: u64, imports: bool) -> io::Result<Vec<i32>> {
     assert!(!main.exists());
     pass!(true)?;
     pass!(true)?;
+    if let Some(n) = neighbor {
+        n.check(&dir, &registry, root, false)?;
+    }
     assert!(fs::read(&main)? == before, "initial install at {seed}");
     assert!(root.join(format!("{OTHER}.metadata")).exists());
     let writers = [writer.as_str(), remote.writer.as_str()];
@@ -502,7 +527,14 @@ async fn scenario(seed: u64, imports: bool) -> io::Result<Vec<i32>> {
         assert_eq!(documents(editor)?.books.len(), 1);
         imports::confirm(&dir, &added)?;
         entries.extend(added);
-        imports::follow(&mut dir, &mut entries[2..], &sync, &state, &registry).await?;
+        imports::follow(
+            &mut dir,
+            &mut entries[originals..],
+            &sync,
+            &state,
+            &registry,
+        )
+        .await?;
         assert!(pass!(true)?.is_empty());
         assert!(imports::snapshot(&dir, &stock)? == captured);
         let installed = imports::snapshot(&dir, &state)?;
@@ -541,13 +573,23 @@ async fn scenario(seed: u64, imports: bool) -> io::Result<Vec<i32>> {
     let mut log = Journal::open(&folder, vault)?;
     log.confirm(&log.inventory())?;
     let last = attach(&mut dir, log)?;
+    if let Some(n) = neighbor {
+        n.attach(&mut dir, &sync, &registry)?;
+    }
     let mut device = open_editor(&last);
     device.update(local).await?;
     if matches!(plan.arrival, Arrival::BeforeInstall | Arrival::Both) {
         fs::write(&sibling, delayed)?;
     }
     if imports {
-        imports::follow(&mut dir, &mut entries[2..], &sync, &state, &registry).await?;
+        imports::follow(
+            &mut dir,
+            &mut entries[originals..],
+            &sync,
+            &state,
+            &registry,
+        )
+        .await?;
     }
     assert!(pass!(true)?.is_empty());
     next.verify(root, editor, &last.lock().unwrap(), writers)?;
@@ -616,6 +658,15 @@ async fn scenario(seed: u64, imports: bool) -> io::Result<Vec<i32>> {
     assert!(!registry.lock().unwrap().contains_key(partial));
     if imports {
         imports::stop(&mut dir).await;
+    }
+    if let Some(n) = neighbor {
+        n.check(&dir, &registry, root, false)?;
+        if n == Neighbor::Photo {
+            Neighbor::late_photo(&dir)?;
+            pass!(true)?;
+            pass!(true)?;
+            n.check(&dir, &registry, root, true)?;
+        }
     }
     let final_log = last.lock().unwrap();
     let pages = next.verify(root, editor, &final_log, writers)?;

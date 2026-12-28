@@ -27,18 +27,17 @@ impl Counts {
             0
         };
         let counts = [self.scanned, self.pending, self.transferring, self.paired];
+        // A paired survey may stay incomplete indefinitely. Report a wait
+        // only for files already known to be pending. An unknown total or
+        // zero outstanding files must never look like a completed survey.
+        let stalled = stalled && self.pending > 0 && self.transferring == 0;
         if !self.oversized
-            && !self.checking
+            && (!self.checking || stalled)
             && self.pending > 0
             && counts.iter().all(|&n| n <= u16::MAX as u32)
         {
             let mut body = [0; 9];
-            body[0] = flags
-                | if stalled && self.transferring == 0 {
-                    6
-                } else {
-                    5
-                };
+            body[0] = flags | if stalled { 6 } else { 5 };
             for (field, count) in body[1..].chunks_exact_mut(2).zip(counts) {
                 field.copy_from_slice(&(count as u16).to_be_bytes());
             }
@@ -48,11 +47,11 @@ impl Counts {
         // the pending count, after all Weft journals have receipts.
         let (phase, count) = if self.oversized {
             (2, self.pending)
-        } else if self.checking {
+        } else if self.checking && !stalled {
             (0, self.pending)
         } else if self.pending == 0 && self.paired > 0 {
             (3, self.paired)
-        } else if stalled && self.pending > 0 {
+        } else if stalled {
             (4, self.pending)
         } else {
             (1, self.pending)
@@ -145,6 +144,26 @@ pub(super) struct Reports {
     latest: watch::Sender<Option<Counts>>,
 }
 
+// Age only consecutive, unchanged samples. A new survey or a transfer
+// resets the timer even if the pending file count happens to stay equal.
+#[derive(Default)]
+struct Progress(Option<(Counts, Instant)>);
+
+impl Progress {
+    fn encode(&mut self, next: Option<Counts>, now: Instant) -> [u8; 9] {
+        let Some(counts) = next else {
+            self.0 = None;
+            return [0; 9];
+        };
+        let since = match self.0 {
+            Some((previous, since)) if previous == counts => since,
+            _ => now,
+        };
+        self.0 = Some((counts, since));
+        counts.encode(now.duration_since(since) >= Duration::from_secs(120))
+    }
+}
+
 impl Reports {
     pub(super) fn new(vault: Vault) -> Self {
         Self {
@@ -165,24 +184,14 @@ impl Reports {
         let mut reports = self.latest.subscribe();
         tokio::spawn(async move {
             let mut last: Option<(Option<Counts>, Instant)> = None;
-            let mut progress = None;
-            let mut changed = Instant::now();
+            let mut progress = Progress::default();
             let mut display_sample = None;
             loop {
                 let next = *reports.borrow_and_update();
                 if last.is_none_or(|(prior, at)| {
                     prior != next || at.elapsed() >= Duration::from_secs(60)
                 }) {
-                    if let Some(counts) = next.filter(|c| !c.checking) {
-                        let current = (counts.scanned, counts.pending);
-                        if progress != Some(current) {
-                            progress = Some(current);
-                            changed = Instant::now();
-                        }
-                    }
-                    let mut body = next.map_or([0; 9], |c| {
-                        c.encode(changed.elapsed() >= Duration::from_secs(120))
-                    });
+                    let mut body = progress.encode(next, Instant::now());
                     let state = match display_sample {
                         Some((state, at))
                             if Instant::now().duration_since(at) < Duration::from_secs(30) =>
@@ -390,4 +399,79 @@ async fn screen_uses_the_latest_transition_even_after_a_busy_sync() {
     let beyond = "x".repeat(4 * 1024 * 1024);
     assert_eq!(screen(format!("{beyond}\n{sleep}").as_bytes()).await, None);
     assert_eq!(screen(wake.trim_end().as_bytes()).await, None);
+}
+
+#[test]
+fn a_stuck_paired_survey_can_report_only_real_waiting_files() {
+    let checking = Counts {
+        scanned: 9,
+        pending: 2,
+        transferring: 0,
+        paired: 1,
+        oversized: false,
+        reader_update: true,
+        checking: true,
+    };
+    let start = Instant::now();
+    let mut progress = Progress::default();
+    let mut report =
+        |counts, seconds| progress.encode(counts, start + Duration::from_secs(seconds));
+    assert_eq!(report(Some(checking), 0)[0], 0x40);
+    assert_eq!(report(Some(checking), 119)[0], 0x40);
+    assert_eq!(report(Some(checking), 120)[0], 0x46);
+    assert_eq!(
+        report(
+            Some(Counts {
+                pending: 1,
+                ..checking
+            }),
+            121
+        )[0],
+        0x40
+    );
+    let active = Counts {
+        transferring: 1,
+        ..checking
+    };
+    assert_eq!(report(Some(active), 122)[0], 0x40);
+    assert_eq!(report(Some(active), 242)[0], 0x40);
+    assert_eq!(report(Some(checking), 243)[0], 0x40);
+    assert_eq!(report(Some(checking), 363)[0], 0x46);
+    assert_eq!(report(None, 364), [0; 9]);
+    assert_eq!(report(Some(checking), 365)[0], 0x40);
+    assert_eq!(checking.encode(false)[0], 0x40);
+    assert_eq!(checking.encode(true), [0x46, 0, 9, 0, 2, 0, 0, 0, 1]);
+    assert_eq!(
+        Counts {
+            transferring: 1,
+            ..checking
+        }
+        .encode(true)[0],
+        0x40
+    );
+    assert_eq!(
+        Counts {
+            oversized: true,
+            ..checking
+        }
+        .encode(true)[0],
+        0x42
+    );
+    assert_eq!(
+        Counts {
+            scanned: 70000,
+            ..checking
+        }
+        .encode(true)[0],
+        0x44
+    );
+    for scanned in [0, 9] {
+        let empty = Counts {
+            scanned,
+            pending: 0,
+            paired: 0,
+            ..checking
+        };
+        assert_eq!(empty.encode(true)[0], 0);
+    }
 }
