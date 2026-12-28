@@ -25,7 +25,7 @@ The copy keeps the page’s native records. Store any linked images and the orig
 
 ### Build Try Weft
 
-The [macOS trial](/docs/mac) runs on localhost. To look around without creating drafts or sending pages, pass `--read-only`.
+[Try Weft for macOS](/docs/mac) runs on localhost. To look around without creating drafts or sending pages, pass `--read-only`.
 
 ```sh
 curl -fsSL https://weft.page/mac.sh | sh -s -- --read-only

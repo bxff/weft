@@ -5,9 +5,9 @@ description: Try the editor on a page from the reMarkable desktop app before ins
 
 Try the editor on a few pages from the reMarkable desktop app before you install Weft on your tablet. You can draw in a notebook or mark up a PDF on your Mac without signing in to Weft or turning on Developer Mode.
 
-**For everyday use, [install Weft on your tablet](/docs#connect-your-tablet).** Add a note in your browser and pick up your pen on the tablet. Weft syncs the edit automatically. The Mac trial requires a manual transfer each time.
+The editor runs on your Mac. It never uploads your notebooks, PDFs or drafts to Weft. You choose which pages to send back through the reMarkable desktop app.
 
-Your files stay on your Mac while you edit. The trial never uploads your notebooks, PDFs or drafts to Weft.
+**For everyday use, [install Weft on your tablet](/docs#connect-your-tablet).** Add a note in your browser and pick up your pen on the tablet. Weft syncs the edit automatically.
 
 ## Open your first notebook
 
@@ -25,7 +25,7 @@ The command downloads Weft and a private copy of Node.js for Apple silicon or In
 
 Search for your notebook and open a page. If the desktop app has downloaded notes from more than one account, choose a library first.
 
-You need an internet connection to install or update the trial. The first time you open a page, your browser loads the editor from `weft.page`. After that, `try-weft` can work offline as long as the downloads and browser cache are still available. If your browser clears the editor cache, reconnect and open the page again. If macOS clears the downloads, run the install command again.
+You need an internet connection to install or update `try-weft`. The first time you open a page, your browser loads the editor from `weft.page`. After that, `try-weft` can work offline as long as the downloads and browser cache are still available. If your browser clears the editor cache, reconnect and open the page again. If macOS clears the downloads, run the install command again.
 
 ## Send a page back to your tablet
 
@@ -47,7 +47,7 @@ Close the notebook on your tablet and let it sync. On your Mac, run **Check sync
 
 **Version history, branches and sharing are only available in full Weft.** You can invite someone to edit a branch, review their changes and bring them into your notebook. If you need an earlier version, restore it from History.
 
-| | Full Weft with a tablet | Mac trial |
+| | Weft on your tablet | Weft on your Mac only |
 |---|---|---|
 | Library | Notebooks synced directly from the tablet | Files downloaded by the desktop app |
 | Sync | Automatic when connected | Send or refresh one page at a time |
@@ -83,6 +83,6 @@ If the library is empty, open the notebook in the reMarkable desktop app and wai
 
 If you closed Terminal or restarted your Mac, run `try-weft`. Each launch creates a new private link. Use the new tab even if the address bar looks the same. If another session is still running, you may need to reconnect to load the editor.
 
-To update the trial, run the install command again. If Terminal reports an existing command or can’t add the shortcut, the install command still opens the trial.
+To update `try-weft`, run the install command again. If Terminal reports an existing command or can’t add the shortcut, the install command still opens Weft in your browser.
 
-To remove the trial, stop Weft and move `~/Library/Caches/page.weft.mac` to the Trash. Remove `~/.local/bin/try-weft` only if Weft installed it. If the installer added a shortcut, remove the line containing `alias try-weft=` from the profile it named. Your drafts stay in the separate Application Support folder. Developers can also [build from source or run in read-only mode](/docs/tools#build-try-weft).
+To uninstall `try-weft`, stop Weft and move `~/Library/Caches/page.weft.mac` to the Trash. Remove `~/.local/bin/try-weft` only if Weft installed it. If the installer added a shortcut, remove the line containing `alias try-weft=` from the profile it named. Your drafts stay in the separate Application Support folder. Developers can also [build from source or run in read-only mode](/docs/tools#build-try-weft).
