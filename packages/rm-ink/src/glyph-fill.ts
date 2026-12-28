@@ -295,7 +295,7 @@ export function insetContourFill(contours: Xy[][], radius: number, fine: number,
     const finer = minimum !== undefined && minimum < fine
     const detailRows: Row[] = []
     const details = fine < radius ? fill(edges, lo, hi, fine, {
-        rule, limits, exclude: rowMasks(rows, radius + fine), record: finer ? detailRows : undefined,
+        rule, limits, exclude: rowMasks(rows, radius + fine), ...(finer ? { record: detailRows } : {}),
     }) : []
     if (!finer) return { paths, details, tips: [] }
     const broad = rowMasks(rows, radius + minimum)
