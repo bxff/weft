@@ -77,11 +77,31 @@ bun --no-env-file apps/web/bench/projection-fuzz.ts --replay apps/web/bench/fuzz
 | --- | --- | --- |
 | Pairwise persistence | 529 geos and 169 each of lines, arrows, draw and highlight | The schedule covers 7,123 distinct pairs of choices within the five specified factor sets. It checks the overlay, native ownership and reloaded geometry. Some triples never occur. |
 | Seeded edit sequences | Each seed independently selects shape properties and a sequence of style, resize, move, rotation, opacity, refresh and reopen actions | The real SDK editor, controller and offline session run against a synthetic journal. Native bytes and overlay JSON round-trip. Each changed edit also goes through Undo and Redo. A fresh editor must preserve pose, properties and ordered paint. |
-| Fresh run on this revision | Seeds 10000–10255 with 12 actions each | All 256 passed with 2,151 history checks, 630 reopens and 401 refreshes. This run is separate from the development sweep. |
+| Seeded runs after the development sweep | Three batches of 256 seeds starting at 10000, 10256 and 10512 with 12 actions each | All 768 passed. The last batch included the small arrowhead change and executed 2,166 history checks, 646 reopens and 365 refreshes. |
 
 The fuzzer exercises a single unbound, unlabelled shape per case. It has no browser layout, loaded font faces, real relay or tablet. The browser and stock controls below address those separately. A failure exits nonzero. A repeatable failure is reduced with at most 100 attempts. The tool prints the case or exclusively creates the requested output file. Reuse the saved JSON with `--replay`.
 
 An earlier development sweep ran 2,400 eight-action and 7,600 twelve-action seeds. Seed 147 exposed the coincident-handle mutation and reduced to one edit. The checked-in replay covers it. After the fix, 9,999 sequences finished. Seed 4740 with 12 actions reached the 131,072-block history limit on Undo after rotating a dense pattern. The last saved page stayed intact. The tool reports capacity refusals once with their full input, counts them as failures and skips reduction.
+
+### Clipped patterns in small arrowheads
+
+The edited arrow in row 143 of the pairwise test lost every pattern stroke. Its closed heads straddle separate dashes of the 8-unit tile. Each dash touched a head without leaving room for a full pen. When a small head has paper and the normal pass yields nothing, [the fill converter](../apps/web/src/lib/tldraw/shape-fill.ts) tries a finer nib inside the clipped capsule. It skips passes that cannot reach beyond the outline. The test no longer allows the missing pattern. Older accepted projections, including labeled shafts, still verify against their original hashes.
+
+The [browser control](../e2e/arrow-pattern.spec.ts) uses the same geometry in opaque blue for contrast. It compares a pattern with plain paper at 8× zoom on the triangle and dot separately. The interior mask requires red above 235 on plain paper in both renders. A drop of more than 50 in red counts as a hatch pixel.
+
+| Render | Triangle pixels | Dot pixels | Total shared with SDK |
+| --- | ---: | ---: | ---: |
+| SDK in Chromium and Firefox | 5 | 14 | 19 |
+| SDK in WebKit | 4 | 13 | 17 |
+| Original native download in the model | 0 | 0 | 0 |
+| Revised native download in the model | 4 | 12 | 15 |
+
+All 28 original Chromium screenshots across seven two-head controls and both fills stayed byte-identical on repeat. The stock 3.29.1-1831 ARM reader and writer preserved 375 live lines and their color tags across the 12 browser downloads, counting reopens. These are high-zoom model and offline file checks. Tiny hatch tips can still disappear at lower zoom. No new physical measurement is implied.
+
+```sh
+bun --no-env-file test apps/web/src/lib/tldraw/{projection-pairs,headless-projection,narrow-pattern}.test.ts --timeout 120000
+bunx playwright test e2e/arrow-pattern.spec.ts --browser=all --workers=1
+```
 
 ### Dotted check boxes
 
@@ -127,6 +147,8 @@ The original Chromium captures cover 1,920 observations at 125% zoom. The 16 aff
 | Extra dotted pixels at that distance | 40 | 0 |
 | Foreground overlap, all 1,920 observations | 96.125% | 96.468% |
 | Mean absolute RGB channel difference across the cells | 0.974 | 0.939 |
+
+A subsequent combined build ran all 40 boards again. All 80 mounted SDK screenshots matched the original PNGs, all 80 downloads matched their fresh-profile copies, and the aggregate measurements above were unchanged. The offline stock reader retained 143,648 live lines across the initial and corrected checks of 236 downloads, including repeats.
 
 The installed SDK caps some sharp turns at the original input, well past the smoothed point. On a three-point stroke, moving the last point one unit switched the visible turn between those two locations. Before the change, that tip was off by 77 screenshot pixels. Chromium, Firefox and WebKit now match within two pixels through the edit and reload. A single native line retains the pressure mark. Its variable-width centerline can still differ from the SDK's filled outline.
 

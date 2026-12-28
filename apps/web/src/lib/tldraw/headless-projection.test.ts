@@ -162,3 +162,29 @@ test('dotted checks use the mounted endpoint while verifying the historical cont
         expect(project({ ...check, props }).renderRevision).toBe(projectionRevision('geo', transform, props, undefined, true))
     }
 })
+
+test('a pattern clipped to the rims of two heads keeps earlier fill, shaft and label ownership verifiable', () => {
+    const project = createHeadlessProjector(() =>
+        Uint8Array.from(readFileSync(new URL('../../../static/fonts/ShantellSans.ttf', import.meta.url))).buffer)
+    // Digests from before the additional hatch pass, with and without a label.
+    for (const [label, key, shaft] of [['', '8e8b04fe', '2:c01b3be3'], ['Ab', '93dad24a', '2:59d0ee4b']] as const) {
+        const input = { ...origin, id: 'shape:tip', type: 'arrow' as const, props: {
+            ...ArrowShapeUtil.prototype.getDefaultProps(), start: { x: 0, y: 0 }, end: { x: 159.9025323230553, y: 5.583919472400155 },
+            arrowheadStart: 'triangle', arrowheadEnd: 'dot', fill: 'pattern', size: 's', dash: 'solid', color: 'blue',
+            scale: 1.4, richText: toRichText(label),
+        } }
+        const previous = project(input, key)
+        const current = project(input)
+        expect(previous.renderRevision).toBe(key)
+        expect(previous.parts.slice(0, 5).map(p => hashStrokes(p.strokes))).toEqual([
+            '2:b12894af', '2:92994420', '2:e64aeb4b', '2:ebad7bd7', shaft,
+        ])
+        expect(current.renderRevision).not.toBe(key)
+        expect(project(input, current.renderRevision)).toEqual(current)
+        const hatches = current.parts.filter(part => part.strokes.some(s => s.argb === 0xff6681ee))
+        expect(hatches).toHaveLength(2)
+        // Check old and new paint independently of consecutive fill part numbers.
+        expect(current.parts.filter(p => !hatches.includes(p)).map(p => hashStrokes(p.strokes)))
+            .toEqual(previous.parts.map(p => hashStrokes(p.strokes)))
+    }
+})

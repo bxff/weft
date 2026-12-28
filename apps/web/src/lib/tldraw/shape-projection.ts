@@ -18,6 +18,8 @@ import { arrowRuns, geometryRuns, splitDashRun, type PathRun } from './vector-pa
 
 export const STROKE_SIZES: Record<string, number> = { s: 2, m: 3.5, l: 5, xl: 10 }
 export const RETRY_TEXT_PROJECTION = Symbol('retry-text-projection')
+export const legacyProjections = [true, 'v10', 'v11', 'v12', 'v13', 'v15'] as const
+type LegacyProjection = false | typeof legacyProjections[number]
 
 /** Both web edits and headless writes use the same native strokes, part
  * keys and revision. Only browser measurements require a mounted Editor. */
@@ -34,7 +36,7 @@ export class ShapeInkProjector {
         private readonly transform: Mat,
         private readonly geometry: () => Geometry2d,
         private readonly source: { editor: Editor; fonts: ProjectionFontLoader }
-            | { editor?: undefined; legacyProjection?: boolean | 'v10' | 'v11' | 'v12' | 'v15'; label: (shape: TLShape, text: string) => { parts: GlyphPart[]; box?: { x: number; y: number; w: number; h: number } } },
+            | { editor?: undefined; legacyProjection?: LegacyProjection; label: (shape: TLShape, text: string) => { parts: GlyphPart[]; box?: { x: number; y: number; w: number; h: number } } },
     ) {}
 
     project(shape: TLShape): GlyphPart[] | null | typeof RETRY_TEXT_PROJECTION {
@@ -117,7 +119,8 @@ export class ShapeInkProjector {
                         (!previous || previous === 'v12') && narrowFill(shape.type, shape.props) ? 'narrow' :
                             legacy ?? fillGridAxis(shape.type, this.transform, shape.props),
                         (!previous || previous === 'v15') && narrowPattern(shape.type, shape.props))
-                    : closed.flatMap(head => shapeFill([head.points], fill, color, scale, toRm, 'evenodd', legacy))
+                    : closed.flatMap(head => shapeFill([head.points], fill, color, scale, toRm, 'evenodd',
+                        !previous && smallPatternHead(shape.type, shape.props) ? { headWidth: width } : legacy))
                         .map((part, i) => ({ ...part, partKey: 'fill:' + i }))
                 const label = extractPlainText(shape.props as { richText?: unknown; text?: string })
                 const showLabel = needsLabel(shape, label)
@@ -359,8 +362,15 @@ function narrowPattern(type: TLShape['type'], props: object) {
     return fill === 'pattern' && Math.min(w, h + growY) < tldrawWidthToRmWidth(1.25 * scale) * RM_SCALE / 4
 }
 
+function smallPatternHead(type: TLShape['type'], saved: object) {
+    if (type !== 'arrow') return false
+    const { size, fill, arrowheadStart, arrowheadEnd } = saved as TLShape<'arrow'>['props']
+    return size === 's' && fill === 'pattern' && [arrowheadStart, arrowheadEnd].some(
+        head => head === 'triangle' || head === 'inverted' || head === 'diamond' || head === 'square' || head === 'dot')
+}
+
 export function projectionRevision(type: TLShape['type'], t: Mat, saved: object, route?: unknown,
-    legacyProjection: boolean | 'v10' | 'v11' | 'v12' | 'v15' = false): string {
+    legacyProjection: LegacyProjection = false): string {
     // Ignore equivalent TipTap default attrs so hydration does not reproject glyphs.
     const props = saved as { richText?: unknown }
     const p =
@@ -373,6 +383,7 @@ export function projectionRevision(type: TLShape['type'], t: Mat, saved: object,
     // v10 can have adjusted label cuts with the old details. v11 has
     // filtered details and the original cuts. Preserve both on verification.
     const version = () => {
+        if (!legacyProjection && smallPatternHead(type, saved)) return 19
         if (!legacyProjection && type === 'draw' && 'dash' in saved &&
             (saved.dash === 'draw' || saved.dash === 'dotted')) return 18
         if (!legacyProjection && type === 'arrow' && 'kind' in saved && saved.kind === 'arc' &&
@@ -385,7 +396,7 @@ export function projectionRevision(type: TLShape['type'], t: Mat, saved: object,
             'dash' in saved && saved.dash === 'dotted') return 16
         if ((!legacyProjection || legacyProjection === 'v15') && narrowPattern(type, saved)) return 15
         if ((!legacyProjection || legacyProjection === 'v12') && narrowFill(type, saved)) return 12
-        if (!legacyProjection && masked && details) return 13
+        if ((!legacyProjection || legacyProjection === 'v13') && masked && details) return 13
         if (legacyProjection !== true && fillGridAxis(type, t, saved)) return 10
         if ((!legacyProjection || legacyProjection === 'v10') && masked) return 10
         if ((!legacyProjection || legacyProjection === 'v11') && details) return 11

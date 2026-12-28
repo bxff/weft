@@ -155,7 +155,7 @@ function verify(doc: RmDocument, overlay: OverlayDocument, shapes: Shape[], writ
     const ids: string[] = []
     const lines = new Map(doc.blocks.flatMap(b => b.type === 'sceneLineItem' && !b.deletedLength && b.line
         ? [[itemRefKey(refs.toRef(b.itemId)!), b] as const] : []))
-    let points = 0, collapsed = 0, clippedPatterns = 0
+    let points = 0, collapsed = 0
     for (const shape of shapes) {
         const saved = sdk.get(shape.id)
         const context = shape.id + '/' + JSON.stringify(shape.props)
@@ -236,11 +236,6 @@ function verify(doc: RmDocument, overlay: OverlayDocument, shapes: Shape[], writ
         if (hasFill) {
             if ('fill' in p && p.fill === 'pattern') {
                 assert(fillColors.delete(expected(DEFAULT_THEME.colors.light.solid)), context + ' missing paper')
-                // A small head can clip away every full tile dash.
-                if (!fillColors.size && shape.type === 'arrow' && p.size === 's') {
-                    clippedPatterns++
-                    continue
-                }
             }
             assert.deepEqual([...fillColors], [expected(dv.fillColor!)], 'fill color ' + context)
         }
@@ -248,13 +243,13 @@ function verify(doc: RmDocument, overlay: OverlayDocument, shapes: Shape[], writ
     assert.equal(ids.length, lines.size)
     assert.deepEqual(sdk.editor.getCurrentPageShapesSorted().map(s => s.id), shapes.map(s => s.id))
     assert.deepEqual([...doc.tree().walk()].flatMap(([id, node]) => node.kind === 'line' ? [itemRefKey(refs.toRef(id)!)] : []), ids)
-    return { sdk, lines: lines.size, points, collapsed, clippedPatterns }
+    return { sdk, lines: lines.size, points, collapsed }
 }
 
 for (const type of Object.keys(families) as Family[]) test('persisted pairs / ' + type, () => {
     const prime = type === 'geo' ? 23 : 13
     const { rows, pairs } = cases(families[type], prime)
-    let lines = 0, points = 0, collapsed = 0, clippedPatterns = 0
+    let lines = 0, points = 0, collapsed = 0
     for (let i = 0; i < rows.length; i += prime) {
         let doc = RmDocument.empty(authorUuid)
         let overlay: OverlayDocument = { shapes: [] }
@@ -307,12 +302,10 @@ for (const type of Object.keys(families) as Family[]) test('persisted pairs / ' 
             lines += result.lines
             points += result.points
             collapsed += result.collapsed
-            clippedPatterns += result.clippedPatterns
             sdk = result.sdk
         }
     }
-    console.log(type, { rows: rows.length, pairs, lines, points, collapsed, clippedPatterns })
-    assert(clippedPatterns <= (type === 'arrow' ? 1 : 0), 'lost all tile dashes')
+    console.log(type, { rows: rows.length, pairs, lines, points, collapsed })
     assert.equal(collapsed, 0, 'a native line collapsed at wire precision')
 }, 90000)
 
