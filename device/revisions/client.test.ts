@@ -962,10 +962,38 @@ test('a foreground visit renews Free once, even if the tab closed offline', asyn
         await book.syncEditor()
         book.close()
         const cached = await owner.open(doc, 'local')
+        // The browser can be online while the cached child still has no
+        // verified inventory. Its fallback tag is behind the other writer.
+        const before = requests
+        await owner.markOpened(doc, cached.book)
+        expect(requests).toBe(before)
+        expect(await disk.keys('visited/')).toHaveLength(1)
+        // An older marker without its paired date cannot earn a new visit.
+        await disk.delete(url + '/api/encrypted/' + cached.library + '/view')
+        await owner.resumeEdits(new AbortController().signal, cached)
+        expect(await disk.keys('visited/')).toHaveLength(0)
+        expect(opens).toBe(1)
         await owner.markOpened(doc, cached.book, true)
         cached.book.close()
         await owner.refresh()
         const signal = new AbortController().signal
+        // Losing the network keeps this read-only marker scheduled. A
+        // cancelled pass or denied grant must not start a background loop.
+        const cancelled = new AbortController()
+        let attempts = 0
+        const offline = interceptFetch(url => {
+            if (!url.endsWith('/window')) return
+            if (++attempts === 2) cancelled.abort(Error('Closed'))
+            if (attempts === 3) return new Response(null, { status: 403 })
+            throw new TypeError('Network disconnected')
+        })
+        try {
+            expect(await owner.resumeEdits(signal, undefined, true)).toBe(1)
+            await expect(owner.resumeEdits(cancelled.signal, undefined, true)).rejects.toThrow('Closed')
+            expect(await owner.resumeEdits(signal, undefined, true)).toBe(0)
+            expect(attempts).toBe(3)
+            expect(await disk.keys('visited/')).toHaveLength(1)
+        } finally { offline.mockRestore() }
         await owner.resumeEdits(signal)
         expect(opens).toBe(2)
         const viewed = await disk.get(url + '/api/encrypted/' + cached.library + '/view')
