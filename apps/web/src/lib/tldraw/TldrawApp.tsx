@@ -607,6 +607,7 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
     const notebook = useMemo(() => unresolved && !source.preview ? { ...source, preview: true } : source, [source, unresolved])
     const preview = !!notebook.preview
     const [hiddenText, setHiddenText] = useState(false)
+    const [unstableHeadings, setUnstableHeadings] = useState<number | 'blocked'>(0)
     const [conflictDraft, setConflict] = useState<DeviceTextConflict | null>(null)
     const [draftCopied, setDraftCopied] = useState(false)
     const discardedWhileReadOnly = useRef(false)
@@ -618,6 +619,7 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
         notebook, clientId: crypto.randomUUID(),
         fonts,
         onHiddenText: setHiddenText,
+        onUnstableHeadings: setUnstableHeadings,
         onDeviceTextConflict: draft => {
             setConflict(draft)
             setDraftCopied(false)
@@ -772,11 +774,22 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
     const { image, panel } = useTemplates(notebook.templates, canvasPage)
     const underlay = useMemo(() => canvasPage && { geo: canvasPage, visiblePdf: notebook.paper?.data, template: image },
         [canvasPage, notebook, image])
-    const textNotice = (hiddenText || unresolved) && (
+    const textNotice = !conflictDraft && (hiddenText || unresolved || !!unstableHeadings) && (
         <div role="status" className="wf-panel">
             <div className="wf-panel-body" style={panelProse}>
                 {unresolved && <div>This page is read-only because a layer’s author is missing or ambiguous. Some marks may be hidden. Reopen the page after syncing.</div>}
                 {hiddenText && <div>This page has too many text edits to display Device text. The text stays in the .rm file.</div>}
+                {!!unstableHeadings && <div>
+                    {unstableHeadings === 'blocked'
+                        ? 'reMarkable may turn headings into list items when it saves this page. Weft cannot safely remove the hidden list formatting from this text.'
+                        : <>
+                            reMarkable may turn {unstableHeadings === 1 ? 'a heading into a list item' : unstableHeadings + ' headings into list items'} when it saves this page.
+                            {!preview && !suspended && !typing && <>
+                                {' '}Remove hidden list formatting from these headings.{' '}
+                                <button type="button" onClick={() => void controller.keepDeviceHeadings().catch(() => {})}>Keep headings</button>
+                            </>}
+                        </>}
+                </div>}
             </div>
         </div>
     )

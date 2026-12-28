@@ -7,7 +7,7 @@ import {
 } from '@weft/rm-format'
 import { pageText, type LocalOp } from '@weft/sync-engine'
 import { applyOps } from '../../../../../packages/sync-engine/src/apply-ops'
-import { StudioController } from './controller'
+import { headingRisk, StudioController } from './controller'
 import { restructureDeviceRows, toggleSelectedTasks } from './device-text-commands'
 import { richTextConfig } from './device-text-extensions'
 import { paragraphsToRichText, richTextToLines } from './device-text-richtext'
@@ -48,6 +48,28 @@ function plan(doc: RmDocument, input: TLRichText) {
 }
 
 const styles = Array.from({ length: 12 }, (_, i) => i)
+test('only size 1 or 2 with a list property needs repair, including explicit zero', () => {
+    for (const style of styles) for (const size of [undefined, 1, 2, 3]) for (const indent of [undefined, 0, 0x111]) {
+        const doc = source('A', [style], size, indent)
+        const original = paragraphsToRichText(rows(doc))
+        const draft = paragraphsToRichText(rows(doc), { keepHeadings: true })
+        const expected = (size === 1 || size === 2) && indent !== undefined
+        expect(headingRisk(root(doc), rows(doc))).toBe(expected ? 1 : 0)
+        if (expected) {
+            expect(draft).not.toEqual(original) // even for style 2 + size 1 and style 3 + size 2
+            expect(richTextToLines(draft)).toEqual([{ ...richTextToLines(original)[0]!, deviceStyle: null }])
+        } else expect(draft).toEqual(original)
+    }
+})
+
+test('a deleted opener with a conflicting style cannot be restored by ordinary paragraph Undo', () => {
+    const doc = source('XA', [7], 1, 0)
+    const opener = rootTextCharPositions(root(doc))[0]!.id
+    setParagraphStyle(doc, opener, 6, { ...options, indent: 2 })
+    deleteText(doc, [opener])
+    expect(headingRisk(root(doc), rows(doc))).toBe('blocked')
+})
+
 test('every known base style and one unknown retain exact bytes with each size and explicit depth', () => {
     for (const style of [...styles, 19]) for (const size of [undefined, 1, 2, 3]) for (const depth of [undefined, 0, 1, 2, 4]) {
         const doc = source('A', [style], size, depth)

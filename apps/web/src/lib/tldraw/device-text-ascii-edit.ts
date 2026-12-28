@@ -15,12 +15,14 @@ const simpleCharacters = /^[ -~\u3041-\u3096\u309d-\u309f\u30a0-\u30ff\u3400-\u4
 
 /** Project simple left-to-right text from the saved painter. */
 export function canProjectSimpleEditor(doc: TLRichText): boolean {
-    if (!nativeFontProfile?.notesRaster) return false
+    if (nativeFontProfile && !nativeFontProfile.notesRaster) return false
     let total = 0
     function plain(node: JSONContent): boolean {
         if (node.type === 'text') {
             const text = node.text ?? ''
             total += text.length
+            // Open-face stock calibration covers printable ASCII only.
+            if (!nativeFontProfile) return total <= 1000 && /^[ -~]*$/.test(text)
             return total <= 1000 && (simpleCharacters.test(text) ||
                 (/[\u3099\u309a]/u.test(text) && simpleCharacters.test(text.normalize('NFC'))))
         }
