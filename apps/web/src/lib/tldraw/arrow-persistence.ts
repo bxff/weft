@@ -33,8 +33,10 @@ export function unpackArrowProps(raw: object): { props: object; links?: Link[] }
 export function restoreArrowLinks(
     editor: Editor, id: TLShapeId, raw: object, native?: ReadonlyMap<string, TLShapeId | undefined>,
 ): void {
-    const { links } = unpackArrowProps(raw)
-    if (!links || editor.getShape(id)?.type !== 'arrow') return
+    // An older shape with no link field has no targets. A warm refresh
+    // must clear previous links just as a fresh editor would.
+    const { links = [] } = unpackArrowProps(raw)
+    if (editor.getShape(id)?.type !== 'arrow') return
     const current = editor.getBindingsFromShape<TLArrowBinding>(id, 'arrow')
     const pageShapes = editor.getCurrentPageShapeIds()
     const fromShape = editor.getShape(id)!

@@ -1,4 +1,4 @@
-import { getArrowInfo, isEqual, type Editor, type TLBinding, type TLShape, type TLShapeId, type TLRichText } from 'tldraw'
+import { getArrowInfo, isEqual, isShapeId, type Editor, type TLBinding, type TLShape, type TLShapeId, type TLRichText } from 'tldraw'
 import type { OverlayDocument } from '@weft/sync-engine'
 import { arrowRecordProps } from './arrow-persistence'
 
@@ -57,6 +57,80 @@ export class CanvasHistory {
         if (!now) return true
         const then = shape.meta.weftHistory as Owners | null
         return field ? now[field] === then?.[field] : isEqual(now, then)
+    }
+}
+
+type HistoryDiff = Parameters<Editor['store']['applyDiff']>[0]
+
+// A local pose is meaningful only inside its recorded parent. A peer
+// can ungroup that parent, or move one of its children, between the
+// original edit and Undo. Never create an unreachable shape or a group
+// which would be discarded as a singleton on the next open.
+function filterReplayParents(editor: Editor, diff: HistoryDiff, preserved: Set<TLShapeId>) {
+    const { added, updated, removed } = diff
+    const shapes = new Map<TLShapeId, TLShape>()
+    const counts = new Map<TLShapeId, number>()
+    for (const target of [...Object.values(added), ...Object.values(updated).map(pair => pair[1])]) {
+        if (target.typeName !== 'shape') continue
+        shapes.set(target.id, target)
+        if (isShapeId(target.parentId)) counts.set(target.parentId, (counts.get(target.parentId) ?? 0) + 1)
+    }
+    const invalid = new Set<TLShapeId>()
+    const short = [...shapes.values()].filter(s => s.type === 'group' && added[s.id] && (counts.get(s.id) ?? 0) < 2)
+    while (short.length) {
+        const group = short.pop()!
+        invalid.add(group.id)
+        const parent = isShapeId(group.parentId) && shapes.get(group.parentId)
+        if (!parent || parent.type !== 'group' || !added[parent.id]) continue
+        const n = counts.get(parent.id)! - 1
+        counts.set(parent.id, n)
+        if (n === 1) short.push(parent)
+    }
+    const checked = new Set<TLShapeId>()
+    for (const candidate of shapes.values()) {
+        if (!isShapeId(candidate.parentId) || checked.has(candidate.id) || invalid.has(candidate.id)) continue
+        let node = candidate
+        const path = new Set([candidate.id])
+        while (isShapeId(node.parentId) && !checked.has(node.parentId)) {
+            const id = node.parentId
+            const parent = shapes.get(id) ?? editor.getShape(id)
+            if (parent?.type !== 'group' || invalid.has(id) || path.has(id) || removed[id]) {
+                for (const child of path) invalid.add(child)
+                break
+            }
+            path.add(id)
+            node = parent
+        }
+        // Only the rest of the chain can be reused as a valid parent.
+        if (candidate.type !== 'group') path.delete(candidate.id)
+        for (const id of path) if (!invalid.has(id)) checked.add(id)
+    }
+    for (const id of invalid) {
+        preserved.add(id)
+        delete added[id]
+        delete updated[id]
+    }
+}
+
+/** Binding callbacks can move a restored arrow to another parent and
+ * rewrite its sibling index, even dissolving a group. The SDK reports
+ * these secondary changes as user edits during remote and history replay.
+ * Preserve the accepted placement only while applying that transaction. */
+export function replayPlacement(editor: Editor, run: () => void, diff?: HistoryDiff) {
+    const release = editor.sideEffects.registerBeforeChangeHandler('shape', (before, after, source) => {
+        if (source !== 'user' || before.type !== 'arrow' ||
+            (before.parentId === after.parentId && before.index === after.index)) return after
+        if (!diff) return before.meta.weft === true ? before : after
+        // History writes also use the user source. Allow the placement
+        // requested by the filtered diff, and escapes from deleted parents.
+        const target = diff.updated[before.id]?.[1] ?? diff.added[before.id]
+        if (target?.typeName === 'shape' && target.parentId === after.parentId && target.index === after.index) return after
+        return diff.removed[before.parentId] ? after : before
+    })
+    try {
+        run()
+    } finally {
+        release()
     }
 }
 
@@ -143,6 +217,8 @@ export function guardHistory(editor: Editor, history: CanvasHistory, replayText:
             if (isEqual(target, live)) delete updated[from.id]
             else updated[from.id] = [live, target]
         }
+        filterReplayParents(editor, diff, preserved)
+        let removedChild = false
         // A restored link must have both ends in the resulting scene.
         for (const record of [...Object.values(added), ...Object.values(updated).map(pair => pair[1])]) {
             if (record.typeName !== 'binding' || record.type !== 'arrow' || added[record.toId] ||
@@ -154,11 +230,15 @@ export function guardHistory(editor: Editor, history: CanvasHistory, replayText:
                 added[id] = { ...shape, props: { ...shape.props, [record.props.terminal]: point } }
                 delete added[record.id]
             } else {
+                removedChild ||= !!(added[id] || updated[id])
                 preserved.add(id)
                 delete added[id]
                 delete updated[id]
             }
         }
+        // A vanished target can exclude an arrow that supplied the second
+        // child of a group. Prune the now-incomplete branch before applying.
+        if (removedChild) filterReplayParents(editor, diff, preserved)
         for (const records of [added, removed]) {
             for (const binding of Object.values(records)) {
                 if (binding.typeName === 'binding' && preserved.has(binding.fromId)) delete records[binding.id]
@@ -167,7 +247,7 @@ export function guardHistory(editor: Editor, history: CanvasHistory, replayText:
         for (const [binding] of Object.values(updated)) {
             if (binding.typeName === 'binding' && preserved.has(binding.fromId)) delete updated[binding.id]
         }
-        apply.call(store, diff, options)
+        replayPlacement(editor, () => apply.call(store, diff, options), diff)
         for (const shape of creating) {
             const installed = added[shape.id] && editor.getShape(shape.id)
             applied.set(shape, installed ? fields(installed) : null)

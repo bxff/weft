@@ -18,6 +18,24 @@ This matrix uses the installed tldraw 5.7.0 schema and shape utilities. The nati
 
 A normal reopen restores accepted marks. A subsequent content edit can project the edited shape with the newer algorithm. This avoids rewriting a notebook or reviving erased ink during a read.
 
+### Group membership, binding history and paint order
+
+The notebook stores the current marks. Weft separately saves the group, parent, binding, order and fallback endpoint data needed for later browser edits. A standalone native page cannot supply the tldraw hierarchy.
+
+| Edit | What to check after sync and reload |
+| --- | --- |
+| Drag one bound rectangle exactly onto its partner, then Undo | The shaft ceases to paint. Its reappearance must restore the original position beneath the orange card even though the SDK index never changed. A rectangle switched to no outline and back has the same requirement. |
+| Delete one binding or the group containing its target | A remaining binding must not move the arrow out of its saved parent, reorder the arrow, dissolve a group, or generate a new local edit just by opening the page. The free end travels with its containing group. |
+| Reconnect the arrow in another group, delete the remaining target, or ungroup | Normal user edits still use SDK parenting. Undo, Redo and Undo again must preserve the captured group and free endpoint. A live legacy arrow with no saved link list has no targets, even if a previous revision had two. |
+| Another editor removes the old parent before Undo | Drop the part of the gesture that would need the missing parent or rebuild an incomplete group. A peer's new group membership and links survive. Independent changes in the same gesture can still be undone. |
+| One owner spans several native layers | The slot check applies within a representable native order. The native format and group structure can impose conflicting orders. |
+
+The [SDK and native history tests](../apps/web/src/lib/tldraw/arrow-replay.test.ts) use a disposable journal and strict binary reparse. The 6 × 9 regression matrix covers rebinding, deleting either an arrow or its target, changing order, reparenting and ungrouping against nine peer actions. Fourteen of 54 failed before the parent checks. Twelve installed unreachable records and two recreated a group with one surviving member. All 54 agreed on live membership, order, bindings, free endpoint and fresh reload after the fix. Passing this check does not promise identical speed samples after floating-point transform reconstruction.
+
+The [browser cases](../e2e/bound-arrow-history.spec.ts) use the SDK for precise placement, then the app’s File menu, Undo, Sync, and fresh profiles. The overlap check compares real browser pixels with a separate render of the downloaded bytes in Weft’s Paper Pro model. In the earlier Undo downloads each engine produced 156 wrong pixels out of 2,040 inside the card, including 114 fully green shaft pixels. After the fix the same checks found zero mismatches above one RGB level in each engine. The saved stock reader and writer preserved all 417 live lines across 72 downloads. This verifies the files offline. It does not measure the physical display.
+
+Run `bun --no-env-file test apps/web/src/lib/tldraw/arrow-replay.test.ts` and `bunx playwright test e2e/bound-arrow-history.spec.ts e2e/editor-bindings.spec.ts --browser=all --workers=1` after a web build.
+
 ## How to check the paths
 
 Run from the root after the normal frozen install, with Chromium and the local PostgreSQL test binary available.
