@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import type { IndexKey, TLParentId, TLShape, TLShapeId } from 'tldraw'
 import { type OverlayShape, itemRefKey } from '@weft/sync-engine'
-import { canvasGroups, displayStack, siblingIndices, validIndex } from './canvas-order'
+import { canvasGroups, displayStack, layerOrder, siblingIndices, validIndex } from './canvas-order'
 
 const key = (s: string) => s as IndexKey
 const id = (name: string) => ('shape:' + name) as TLShapeId
@@ -67,4 +67,46 @@ test('a missing or conflicting group cannot claim loose ink, and a cycle cannot 
     expect(conflict.ink.size).toBe(0)
     const cycle = canvasGroups([record('g', 'q', true), record('q', 'g', true), member, record('b', 'q')], live)
     expect(cycle.groups.size).toBe(0)
+})
+
+const entry = (name: string, index: string, parentId: TLParentId = page, type: TLShape['type'] = 'geo') =>
+    ({ id: id(name), type, index: key(index), parentId })
+const groupRow = (name: string, index: string, parentId: TLParentId = page) => entry(name, index, parentId, 'group')
+
+test('new lower-layer ink goes below the mixed group without rewriting any stationary item', () => {
+    const rows = [entry('left', 'a0'), groupRow('pair', 'a1'), entry('pen', 'a0', id('pair'), 'draw'),
+        entry('photo', 'a1', id('pair'), 'image'), entry('top', 'a2'), entry('new', 'a3')]
+    const layers = new Map([[id('left'), 0], [id('pen'), 0], [id('photo'), 1], [id('top'), 1], [id('new'), 0]])
+    const changed = new Set([id('new')])
+    const { updates, conflicts } = layerOrder(rows, layers, changed)
+    expect(conflicts.size).toBe(0)
+    expect(updates.map(s => s.id)).toEqual([id('new')])
+    const moved = updates[0]!
+    expect(validIndex(moved.index) && key('a0') < moved.index && moved.index < key('a1')).toBe(true)
+    const stable = [rows[0]!, { ...rows[5]!, ...moved }, ...rows.slice(1, 5)]
+    expect(layerOrder(stable, layers, changed).updates).toEqual([])
+})
+
+test('two nested groups can meet on a boundary layer but cannot overlap across layers', () => {
+    const out = id('outer')
+    const rows = [groupRow('outer', 'a1'), groupRow('first', 'a1', out), entry('a', 'a1', id('first')),
+        entry('b', 'a2', id('first')), groupRow('second', 'a2', out), entry('c', 'a1', id('second')),
+        entry('d', 'a2', id('second')), entry('middle', 'a3', out)]
+    const layers = new Map([[id('a'), 0], [id('b'), 1], [id('c'), 1], [id('d'), 2], [id('middle'), 1]])
+    const { updates } = layerOrder(rows, layers, new Set([id('middle')]))
+    expect(updates.map(s => s.id)).toEqual([id('middle')])
+    expect(key('a1') < updates[0]!.index && updates[0]!.index < key('a2')).toBe(true)
+    layers.set(id('c'), 0)
+    const crossed = layerOrder(rows, layers, new Set([id('second')]))
+    expect(crossed.updates).toEqual([])
+    expect(crossed.conflicts.has(out)).toBe(true)
+})
+
+test('a nonempty intervening layer prevents grouping, without blocking another layer on an old page', () => {
+    const rows = [groupRow('pair', 'a1'), entry('a', 'a1', id('pair')), entry('b', 'a2', id('pair')),
+        entry('middle', 'a2'), entry('other', 'a3')]
+    const layers = new Map([[id('a'), 0], [id('b'), 2], [id('middle'), 1], [id('other'), 3]])
+    for (const changed of ['pair', 'middle'])
+        expect(layerOrder(rows, layers, new Set([id(changed)]), true).conflicts.has(page)).toBe(true)
+    expect(layerOrder(rows, layers, new Set([id('other')]), true).conflicts.size).toBe(0)
 })

@@ -169,6 +169,16 @@ const uiOverrides: TLUiOverrides = {
         delete actions['insert-embed']
         delete actions['image-replace']
         delete actions['crop-image']
+        // Frame selection also has its own shortcut and palette entry. Only
+        // groups can round-trip as editable containers in the page overlay.
+        delete actions['frame-selection']
+        delete actions['toggle-frame']
+        delete actions['remove-frame']
+        delete actions['fit-frame-to-content']
+        // toggle-group and the menu both consult the final group action.
+        const group = actions.group!
+        actions.group = { ...group, isEnabled: current =>
+            (group.isEnabled?.(current) ?? true) && (controllers.get(current)?.canGroupInLayerOrder() ?? true) }
         // Alt+Right would create an SDK page outside this notebook.
         delete actions['change-page-next']
         delete actions['change-page-prev']
@@ -670,7 +680,7 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
         if (tools.saved) {
             const { tool, ...styles } = tools.saved
             editor.updateInstanceState(styles)
-            if (editor.getStateDescendant(tool)) editor.setCurrentTool(tool)
+            if (tool !== 'frame' && editor.getStateDescendant(tool)) editor.setCurrentTool(tool)
         }
         return () => {
             const { stylesForNextShape, opacityForNextShape, isToolLocked } = editor.getInstanceState()
@@ -774,10 +784,12 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
     const { image, panel } = useTemplates(notebook.templates, canvasPage)
     const underlay = useMemo(() => canvasPage && { geo: canvasPage, visiblePdf: notebook.paper?.data, template: image },
         [canvasPage, notebook, image])
-    const textNotice = !conflictDraft && (hiddenText || unresolved || !!unstableHeadings) && (
+    const splitOrder = useValue('split layer order', () => controller.splitGroupOrder.get(), [controller])
+    const textNotice = !conflictDraft && (hiddenText || unresolved || !!unstableHeadings || splitOrder) && (
         <div role="status" className="wf-panel">
             <div className="wf-panel-body" style={panelProse}>
                 {unresolved && <div>This page is read-only because a layer’s author is missing or ambiguous. Some marks may be hidden. Reopen the page after syncing.</div>}
+                {splitOrder && <div>Some objects cross reMarkable layers and overlap differently on the tablet. Ungroup them to restore the native order.</div>}
                 {hiddenText && <div>This page has too many text edits to display Device text. The text stays in the .rm file.</div>}
                 {!!unstableHeadings && <div>
                     {unstableHeadings === 'blocked'
