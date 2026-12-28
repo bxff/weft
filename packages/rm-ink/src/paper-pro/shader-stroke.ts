@@ -1,10 +1,9 @@
 import { strokeCos, strokeSin } from "./stroke-angle";
-import { edgeX, type RasterSpan } from "./stroke-scanline";
+import { clipTileTriangle, edgeX, type RasterSpan, type Vertex as Position } from "./stroke-scanline";
 import { nominalStrokeBounds } from "./stroke-bounds";
 import type { Line } from "@weft/rm-format";
 import { multiplyAdd } from "./pencil-fill";
 
-type Position = readonly [number, number];
 type Section = readonly [Position, Position];
 type Sample = { position: Position; radius: number };
 type Camera = {
@@ -127,9 +126,14 @@ function shaderTileSpans(
       if (coverage > (row.get(x) ?? 0)) row.set(x, coverage);
     }
   }
+  function triangle(a: Position, b: Position, c: Position) {
+    for (const [u, v, w] of clipTileTriangle([a, b, c], grid.width, grid.height)) {
+      scanTriangle(u, v, w, paint);
+    }
+  }
   function quad(start: Section, end: Section) {
-    scanTriangle(start[0], end[0], start[1], paint);
-    scanTriangle(start[1], end[0], end[1], paint);
+    triangle(start[0], end[0], start[1]);
+    triangle(start[1], end[0], end[1]);
   }
   function cap(sample: Sample, edge: Section, start: boolean) {
     if (sample.radius <= 0) return;
@@ -152,8 +156,8 @@ function shaderTileSpans(
   // At a turn both sections pass through the same centre. The viewer
   // connects opposite edges, so the two triangles cross at the pen tip.
   function joinSections(a: Section, b: Section) {
-    scanTriangle(a[0], b[0], b[1], paint);
-    scanTriangle(b[1], b[0], a[1], paint);
+    triangle(a[0], b[0], b[1]);
+    triangle(b[1], b[0], a[1]);
   }
   function join(sample: Sample, before: Section, after: Section) {
     let direction = angle(before[0], sample.position);

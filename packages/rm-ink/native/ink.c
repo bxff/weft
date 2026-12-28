@@ -352,11 +352,7 @@ static inline void emit(View *v, Vertex a, Vertex b, Vertex c) {
     int l=MAX(0,-v->tx)-2,t=MAX(0,-v->ty)-2,r=MIN(v->tileW,v->w-v->tx)+2,end=MIN(v->tileH,v->h-v->ty)+2;
     if((a.x<l&&b.x<l&&c.x<l)||(a.x>r&&b.x>r&&c.x>r)||(a.y<t&&b.y<t&&c.y<t)||(a.y>end&&b.y>end&&c.y>end))return;
 #endif
-    if (
-#ifdef WEFT_ROW_COMMANDS
-        v->brush != SHADER &&
-#endif
-        !(inside(v, a) && inside(v, b) && inside(v, c)))
+    if (!(inside(v, a) && inside(v, b) && inside(v, c)))
         clip(v, a, b, c, 0);
     else
         triangle(v, a, b, c);

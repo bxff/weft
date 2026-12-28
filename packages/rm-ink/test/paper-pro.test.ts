@@ -264,6 +264,36 @@ test("Paper Pro Highlighter under Marker", () => {
   );
 });
 
+test("Shader clips the triangle before stepping its edges along the tile", () => {
+  // Recovered independently on all four sides of an 810 × 1080 Paper Pro tile.
+  // Clamping a finished span gives a different slope in the visible rows.
+  const view = { x: 0, y: 0, width: 810, height: 1080, scale: 1 };
+  for (const [x, y, endX, endY, atX, atY, red] of [
+    [1, 32, 0, 33, 0, 32, 12],
+    [12, 1, 13, 2, 12, 1, 6],
+    [10, 1079, 11, 1078, 10, 1079, 255],
+    [810, 10, 809, 11, 809, 10, 255],
+  ] as const) {
+    const { line } = stroke(Pen.SHADER, PenColor.BLACK);
+    line.points = [[x, y], [endX, endY]].map(([px, py]) => ({
+      x: px, y: py, width: 48, speed: 0, direction: 0, pressure: 0,
+    }));
+    const rgba = rasterizePaperProInk([{ line }], view);
+    expect(rgba[(atY * view.width + atX) * 4]).toBe(red);
+  }
+});
+
+test("a Shader join at a pixel centre covers the upper of two adjacent rows", () => {
+  // Same coordinates and channel values as the physical landscape capture.
+  const { line } = stroke(Pen.SHADER, PenColor.BLACK);
+  line.points = [[13.5, 10], [5.5, 17], [10, 17]].map(([x, y]) => ({
+    x, y: 810 + y, width: 24, speed: 0, direction: 0, pressure: 0,
+  }));
+  const view = { x: 0, y: -810, width: 24, height: 24, scale: 1, landscape: true };
+  const pixels = rasterizePaperProInk([{ line }], view);
+  expect([18, 19].map(y => pixels[4 * (y * view.width + 5)])).toEqual([5, 255]);
+});
+
 test("Paper Pro Shader uses the backing bytes of a zero-alpha custom Marker", () => {
   const custom = stroke(Pen.MARKER_2, PenColor.HIGHLIGHT, false, 0x00d65923);
   expect(digest([custom, stroke(Pen.SHADER, PenColor.MAGENTA, true)])).toBe(
