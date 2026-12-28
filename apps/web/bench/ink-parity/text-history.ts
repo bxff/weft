@@ -241,7 +241,12 @@ function paintedOrigin(doc: RmDocument, lines: ReturnType<typeof buildSvgLines>)
   throw Error("Anchor outside painted text");
 }
 
-type Check = (s: Scene) => { mode: string } | undefined;
+// External comparisons get this frame before the next edit mutates the
+// working page. Snapshot the values you need inside the callback.
+type Check = (s: Scene, frame: Readonly<{
+  doc: RmDocument; saved: RmDocument; paragraphs: readonly TextParagraph[];
+  lines: ReturnType<typeof buildSvgLines>; attached: boolean; dx: number; dy: number;
+}>) => { mode: string } | undefined;
 
 // A hyphen in the middle of a word can change to an initial hyphen
 // after removal. Compare the suffix only when it retains the same breaks.
@@ -379,7 +384,7 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
   const p = s.points[0]!;
   const camera = { scale, rasterScale: scale, width: 61, height: 53,
     x: 21 - Math.round(p.x * scale), y: 18 - Math.round(p.y * scale) };
-  return check({ strokes, camera });
+  return check({ strokes, camera }, { doc, saved, lines, paragraphs, attached, dx, dy });
 }
 
 // A copy intentionally has a different timestamp and move ID.

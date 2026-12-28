@@ -1,6 +1,6 @@
 import { parseArgs } from "node:util";
-import { join } from "node:path";
-import { instrument, record } from "./feedback";
+import { join, resolve } from "node:path";
+import { coverage, instrument, record, resetHits } from "./feedback";
 import type { Scene } from "./scenes";
 import type { TextScene } from "./text-scenes";
 
@@ -14,6 +14,7 @@ const { values } = parseArgs({
     runs: { type: "string", default: "1000" },
     replay: { type: "string" },
     out: { type: "string" },
+    coverage: { type: "string" },
   },
 });
 const seed = Number(values.seed),
@@ -68,6 +69,9 @@ function readCase(scene: Scene & Origin & { gpu?: boolean }) {
     throw Error("Expected a camera and non-empty ink strokes");
   return scene;
 }
+if (values.coverage !== undefined && (!values.coverage || values.replay !== undefined ||
+    (values.out && resolve(values.out) === resolve(values.coverage))))
+  throw Error("Use --coverage with a generated run and a separate output file");
 const input = values.replay === undefined ? undefined : await Bun.file(values.replay).json();
 if (values.replay !== undefined && (!input || typeof input !== "object" ||
     (input.gpu !== undefined && typeof input.gpu !== "boolean") ||
@@ -164,10 +168,12 @@ async function inspect(scene: Scene) {
 async function run() {
   const draw = explorer(seed),
     corpus: Scene[] = [];
+  resetHits();
   let covered = 0;
   for (let i = 0; i < (replay ? 1 : runs); i++) {
     const scene = replay ?? draw(corpus);
     const failure = await inspect(scene);
+    const feedback = replay ? undefined : record();
     if (failure) {
       const same = (issue: typeof failure | undefined) =>
         issue?.mode === failure.mode &&
@@ -195,10 +201,9 @@ async function run() {
       process.exitCode = 1;
       return;
     }
-    if (!replay) {
-      const result = record();
-      if (result.novel && !values.fresh) corpus.push(scene);
-      covered = result.covered;
+    if (feedback) {
+      if (feedback.novel && !values.fresh) corpus.push(scene);
+      covered = feedback.covered;
     }
   }
   if (gpu && !gpuScenes) throw Error("No WebGL-eligible scenes");
@@ -228,10 +233,12 @@ async function runText(replay?: TextScene & Origin & { profile?: string }) {
   console.debug = () => {}; // Skip the editor's per-frame timers in CLI output.
   const { inspectHistory } = await import("./text-history");
   const draw = textExplorer(seed), corpus: TextScene[] = [];
+  resetHits();
   let covered = 0, textCovered = 0, editCovered = 0, frames = 0, declinedDeletes = 0;
   for (let i = 0; i < (replay ? 1 : runs); i++) {
     const scene = replay ?? draw(corpus);
     const issue = inspectHistory(scene, check, () => { declinedDeletes++ });
+    const feedback = replay ? undefined : record();
     if (issue) {
       const small = replay ?? reduceText(scene, c => inspectHistory(c, check)?.mode === issue.mode);
       const result = inspectHistory(small, check);
@@ -248,12 +255,11 @@ async function runText(replay?: TextScene & Origin & { profile?: string }) {
       return;
     }
     frames += scene.history.length;
-    if (!replay) {
-      const result = record();
-      covered = result.covered;
-      textCovered = result.textCovered;
-      editCovered = result.editCovered;
-      if (result.novel && !values.fresh) corpus.push(scene);
+    if (feedback) {
+      covered = feedback.covered;
+      textCovered = feedback.textCovered;
+      editCovered = feedback.editCovered;
+      if (feedback.novel && !values.fresh) corpus.push(scene);
     }
   }
   if (!replay && (!textCovered || !editCovered)) throw Error("Missing text or edit coverage");
@@ -268,10 +274,11 @@ async function runText(replay?: TextScene & Origin & { profile?: string }) {
 try {
   if (textMode) {
     await runText(input);
-    // The editor SDK installs a long-lived timer even without a browser.
-    process.exit(process.exitCode ?? 0);
   }
   else await run();
+  if (values.coverage) await Bun.write(values.coverage, JSON.stringify(coverage(), null, 2) + "\n");
+  // The editor SDK installs a long-lived timer even without a browser.
+  if (textMode) process.exit(process.exitCode ?? 0);
 } finally {
   await gpu?.browser.close();
 }

@@ -62,6 +62,41 @@ function run(...args: string[]) {
   return { code: result.exitCode, out: result.stdout.toString().trim(), err: result.stderr.toString() };
 }
 
+test("coverage reports unvisited outcomes at reproducible source locations", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ink-decisions-"));
+  const file = join(dir, "coverage.json");
+  try {
+    const args = ["--seed", "19", "--runs", "40", "--coverage", file];
+    const first = run(...args);
+    expect(first.code, first.err).toBe(0);
+    const saved = await Bun.file(file).text();
+    const { covered, total, locations } = JSON.parse(saved);
+    expect(covered).toBe(JSON.parse(first.out).covered);
+    expect(covered).toBeLessThan(total);
+    let visited = 0, missed = 0;
+    const kinds = new Set<string>();
+    const sites = new Set<string>();
+    for (const { file, line, column, kind, hit, missed: missing } of locations) {
+      expect(file).toStartWith("packages/rm-ink/src/paper-pro/");
+      expect(Math.min(line, column)).toBeGreaterThan(0);
+      visited += hit.length;
+      missed += missing.length;
+      kinds.add(kind);
+      sites.add([file, line, column, kind].join(":"));
+      if (kind === "??") expect([...hit, ...missing].sort()).toEqual(["defined", "nullish"]);
+    }
+    expect([visited, visited + missed, sites.size]).toEqual([covered, total, locations.length]);
+    for (const kind of ["??", "&&", "||", "if", "?:", "for"]) expect(kinds.has(kind)).toBe(true);
+    expect(run(...args).out).toBe(first.out);
+    expect(await Bun.file(file).text()).toBe(saved);
+    expect(run(...args, "--out", join(dir, ".", "coverage.json")).code).not.toBe(0);
+    expect(run(...args, "--replay", file).code).not.toBe(0);
+    expect(await Bun.file(file).text()).toBe(saved);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);
+
 test("the CLI observes renderer branches and retains only interesting parents", () => {
   const first = run("--seed", "4", "--runs", "64");
   expect(first.code, first.err).toBe(0);

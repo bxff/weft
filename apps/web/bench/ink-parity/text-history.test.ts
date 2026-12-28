@@ -10,6 +10,27 @@ import { inspectHistory } from "./text-history";
 import { textExplorer, reduceText, validateTextScene, type Edit, type TextScene } from "./text-scenes";
 import { tools, type Scene } from "./scenes";
 
+test("an independent observer sees the same END attachment through terminal Enters and deletion", () => {
+  const history: Edit[] = [
+    { op: "type", at: 0, text: "ALPHA" },
+    { op: "type", at: -1, text: "\n" },
+    { op: "type", at: -1, text: "\n" },
+    { op: "erase", at: -1, count: 1 },
+  ];
+  const offsets: number[] = [];
+  const ids = new Set<string>();
+  const failure = inspectHistory({ tool: Pen.MARKER_2, scale: 1, history }, ({ strokes }, frame) => {
+    for (const d of [frame.doc, frame.saved]) ids.add(JSON.stringify(d.anchoredGroups()[0]!.anchorId));
+    expect(frame.attached).toBe(true);
+    expect(strokes[0]!.line.points[0]!.y).toBe(frame.dy);
+    offsets.push(frame.dy);
+    return undefined;
+  });
+  expect(failure).toBeUndefined();
+  expect(ids.size).toBe(1);
+  expect(offsets).toEqual([267.59375, 267.59375, 337.140625, 267.59375]);
+});
+
 test("seeded edits cover native ranges, column changes, all tools and mutations without changing parents", () => {
   const next = textExplorer(12), repeat = textExplorer(12);
   const corpus: TextScene[] = [];

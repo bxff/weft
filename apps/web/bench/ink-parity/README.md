@@ -135,11 +135,13 @@ The worker uses WebAssembly for most pens. It calls the TypeScript reference cod
 Run from the repository root. The first command needs only Bun and the installed dependencies. Add `--gpu` to exercise the editor in Playwright Chromium.
 
 ```sh
-bun run bench:ink:explore --seed 4 --runs 1000 --out /tmp/ink.json
+bun run bench:ink:explore --seed 4 --runs 1000 --out /tmp/ink.json --coverage /tmp/branches.json
 bun run bench:ink:explore --gpu --seed 35 --runs 1000 --out /tmp/ink.json
 ```
 
-The explorer mixes new drawings with edits to earlier ones. It varies pen samples, colour, order and zoom, and places points near viewport and tile edges. A Bun load hook counts both outcomes of `if` and ternary expressions in the TypeScript renderer. A drawing becomes a parent when an outcome occurs for the first time or reaches a new hit-count range (1, 2–3, 4–7, …). `covered` counts distinct outcomes. It says nothing about coverage of the compiled instructions or the tablet firmware.
+The explorer varies pen samples, colour, order and zoom. It places points near viewport and tile edges. A drawing becomes a parent when a branch takes a new direction or its visit count reaches a new range (1, 2–3, 4–7, …).
+
+`--coverage` records the file, line, column and missed outcomes for each instrumented decision. It works with `--text` and `--fresh`. For example, a missed `nullish` outcome means every sample supplied the value to the left of `??`. Try omitting that value in the generator. The report counts conditions, loop tests, short circuits and entries into switch cases, including fallthrough. It covers loaded TypeScript modules only. It cannot tell you which paths ran inside the compiled worker or the tablet firmware.
 
 Use `--fresh` to draw every scene from scratch with the same checks. This gives rare point combinations more chances to occur. For example, `--fresh --seed 11026 --runs 1000` found a marker segment so short that adding a camera offset erased it. The worker showed the segment only when rendering part of the page. We now project each point relative to its tile and round the scaled tile bounds before adding the integer camera offset.
 
@@ -189,6 +191,8 @@ WEFT_INK_ALL_ORDERS=1 bun test apps/web/bench/ink-parity/text-history.test.ts -t
 This runs all 720 orders for each of nine pens. Within each set we compare the final samples, grain origin, viewport and ink pixels. We check both edit histories at every step and rasterise only the final frame. The ordinary unit test fixes the insertion and deletion first and tries all 24 orders of the other four edits.
 
 #### Limits of the comparison
+
+For a separate layout engine, pass a callback to [inspectHistory](text-history.ts). The second argument exposes the page, the reopened copy, the source paragraphs, the painted rows and the stroke offset for that edit. Copy the inputs before returning. The next edit mutates the page. Derive your expected lines from the text and column width, then compare the line breaks, baselines and anchor positions. Reusing weft’s own line breaks would hide a shared error.
 
 - The editor and the anchor resolver both call [the line breaker](../../src/lib/tldraw/text-metrics.ts). The redraw and reopen checks can agree on a shared error. For a worked example, see [One line too many](../../src/lib/docs/content/posts/one-line-too-many.md).
 - [Notebook covers](../../src/lib/cover-render.ts) also use the column layout and anchor resolver. The text explorer uses one anchored layer. It does not check nested anchor precedence, thumbnail resampling, browser font substitution, composition input or the tablet’s camera. The [CLI preview](../../../cli/src/scene.ts) reports omissions for native text and anchored groups.
