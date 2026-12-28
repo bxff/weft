@@ -15,6 +15,8 @@ Two details matter when restarting. A `documentFinished` signal can leave the pr
 
 With `--sync-timings`, the local health probe reports `reloadReceipts` after a notified restore or delivery commits. It increments `bookChecks` once per successful notebook exchange or batch that confirms at least one active notebook. Empty polls, directory-only checks and failed requests don't qualify. Each test starts a relay containing just one book. After a restart it requires a fresh capture and a successful check, explicit zeroes for the pending counts and no extra reload.
 
+See [how four text columns stopped a library](paired-sync-recovery.md) for the separate failure during a first installation and the checks needed when upgrading an existing tablet.
+
 ## Regression cases
 
 A test that starts with a page ready for delivery skips the wait for a private download. Seed 0 of the [stopped handoff test](history-batches.md#the-stopped-worker) exposed a second error there. A neighboring file could change after capture while its filename and the original notification stayed the same. The last check now covers the bytes recorded for partial downloads and the names and file identities observed on disk. A separate test replaces the incoming sidecar just before cleanup. The replacement must still exist after the scan. A marked PDF over the size limit must also appear in the pending and oversized totals.
@@ -157,6 +159,27 @@ WEFT_FLOW_SEED=0 bun test -t 'typed page keeps' packages/rm-format/test/text-edi
 WEFT_FLOW_SEED=8 bunx playwright test e2e/browser-watch.spec.ts --grep 'tab handoff seed' --workers=1
 WEFT_BINDING_SEED=320 bunx playwright test e2e/editor-bindings.spec.ts --grep 'binding history seed' --workers=1
 ```
+
+### Reproduce a busy hosted directory
+
+Use the web build and Chromium above, with PostgreSQL 18 and its backup tools available. The [hosted replay](../e2e/hosted-contention.ts) creates a private relay, a synthetic Free account and a fresh browser. It reopens a cached blank page after a second writer adds ink. Cases 0 and 9 race the opened-date commit. Case 9 also advances the directory nine times during policy checks. Browser CI runs one case per shard on shards 2 through 5.
+
+```sh
+bun --no-env-file e2e/hosted-contention.ts 0
+bun --no-env-file e2e/hosted-contention.ts 9
+bun --no-env-file e2e/hosted-contention.ts --visit-races
+bun --no-env-file e2e/hosted-contention.ts --stalled-probe
+bun --no-env-file test --timeout 180000 ./device/revisions/refresh.test.ts
+bunx playwright test e2e/browser-watch.spec.ts e2e/library-reliability.spec.ts --workers=1
+```
+
+In `--visit-races`, a second writer changes the notebook twice while a hidden tab tries to confirm a visit. The relay rejects both stale proofs with 409. The local proxy then returns one 503. The fourth attempt must confirm the original visit time while the tab stays hidden.
+
+In `--stalled-probe`, a second writer advances the directory seven times. The first foreground read stalls until its deadline. The next pass gives pending work a turn, but all three policy requests conflict. The fifth conflict must trigger a fresh read. The screen must show the new stroke beside a locally typed label while its signed save stays in the outbox. After policy succeeds, the relay should accept the save exactly once and the outbox should clear. A fresh SDK reader checks the live label and the original stroke’s pen, color and coordinates.
+
+The browser suites also hold the foreground inventory across a deadline, then verify a separate browser can read a previously closed notebook’s offline edit while that hold remains. They cover a hidden tab through four rejected activity commits and a visible tab that misses a live event. A new page save should wake only the affected editor. Moving its parent folder to Trash should prompt a directory check even if the page is unchanged, without extra checks in the notifying or hidden tabs.
+
+The replay adds 55 ms to each browser request for encrypted data, excluding event streams. Its final JSON shows elapsed milliseconds from reopening to the cached canvas, visible ink and the sync notice. The stalled case samples the screen where the stroke crosses the page, since the label can put the stroke above the ink canvas. It records response codes and counts requests through 850 ms of quiet. It checks requests as they arrive to catch any upload or visit started before policy succeeds, including a late reply. Check the accepted visit time and all concurrent folders, and make sure the busy run shows the new stroke before the last rejected policy check. To compare with the original failure, copy the script into a checkout of `5682543d` after building it and add `--baseline` to cases 0 and 9. That build also submits one stale visit.
 
 ### Running a local page reader
 

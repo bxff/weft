@@ -229,7 +229,7 @@ fn hidden_pen_payload_survives_checkpoint() {
         let sheets = [low.file(false), high.file(false), different.file(true)];
         let reports = sheets.each_ref().map(|x| native_changes(None, x).unwrap());
         let pair = native_apply(None, &reports[..2]).unwrap();
-        assert!(!pair.needs_move_replay());
+        assert!(!pair.needs_original_replay());
         let encoded = postcard::to_allocvec(&pair).unwrap();
         let cached: NativeCheckpoint = postcard::from_bytes(&encoded).unwrap();
         assert_eq!(cached, pair);
@@ -253,7 +253,7 @@ fn hidden_pen_payload_survives_checkpoint() {
         assert!(native_apply(Some(&broken), &[]).is_none());
         old["rules"] = "Original".into();
         let old: NativeCheckpoint = serde_json::from_value(old).unwrap();
-        assert!(old.needs_move_replay());
+        assert!(old.needs_original_replay());
         assert!(native_apply(Some(&old), &[]).is_none());
         assert_eq!(old.normalized_hash(), cached.normalized_hash());
         assert_eq!(postcard::to_allocvec(&old).unwrap()[0], 1);

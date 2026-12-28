@@ -834,7 +834,11 @@ impl Feed {
 
     /// Pin the outgoing inventory before the first upload. A pen capture
     /// during HTTP remains queued for the next pass.
-    async fn sync(&self, mut disk: Storage<'_>, limit: Option<Vec<Have>>) -> io::Result<bool> {
+    async fn sync(
+        &self,
+        mut disk: Storage<'_>,
+        limit: Option<Vec<Have>>,
+    ) -> io::Result<(Inventory, InventoryFlags)> {
         let (inventory, flags) = if disk.with(|j| Ok(j.archive_pending()))? {
             self.recover(&mut disk, None).await?
         } else {
@@ -846,14 +850,14 @@ impl Feed {
         };
         let wanted = log::missing(&selected, &inventory.have).map_err(io::Error::other)?;
         if wanted.is_empty() {
-            return Ok(flags.window);
+            return Ok((inventory, flags));
         }
         let result = self.push(&mut disk, &inventory, &wanted).await;
         if result
             .as_ref()
             .is_err_and(|e| e.kind() != io::ErrorKind::ConnectionAborted)
         {
-            return result.map(|_| flags.window);
+            return result.map(|_| (inventory, flags));
         }
         let (after, flags) = self.pull(&mut disk).await?;
         if !log::missing(&selected, &after.have)
@@ -862,7 +866,7 @@ impl Feed {
         {
             return Err(result.err().unwrap_or_else(invalid));
         }
-        Ok(flags.window)
+        Ok((after, flags))
     }
 }
 
@@ -953,8 +957,13 @@ impl Relay {
         self.ready(log) && !log.fully_confirmed()
     }
 
+    fn observed(&mut self, (inventory, flags): (Inventory, InventoryFlags)) {
+        self.window_enabled = flags.window;
+        self.checkpoint.advertised = inventory.checkpoints.into_iter().next();
+    }
+
     pub async fn exchange(&mut self, disk: &Mutex<Journal>) -> io::Result<Vec<String>> {
-        self.window_enabled = self.feed.sync(Storage::Tablet(disk), None).await?;
+        self.observed(self.feed.sync(Storage::Tablet(disk), None).await?);
         Ok(disk
             .lock()
             .map_err(|_| invalid())?
@@ -965,7 +974,7 @@ impl Relay {
 
     pub async fn pull_pinned(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
         let mut storage = Storage::Tablet(disk);
-        self.window_enabled = self.feed.recover(&mut storage, Some(pin)).await?.1.window;
+        self.observed(self.feed.recover(&mut storage, Some(pin)).await?);
         if !storage.with(|j| Ok(j.is_confirmed(pin)))? {
             return Err(invalid());
         }
@@ -974,14 +983,13 @@ impl Relay {
 
     pub async fn bootstrap(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
         let mut storage = Storage::Tablet(disk);
-        let (_, flags) = self.feed.recover(&mut storage, Some(pin)).await?;
-        self.window_enabled = flags.window;
+        self.observed(self.feed.recover(&mut storage, Some(pin)).await?);
         let (known, pending) = storage.with(|j| Ok((j.contains(pin), !j.fully_confirmed())))?;
         if !known {
             return Err(invalid());
         }
         if pending {
-            self.window_enabled = self.feed.sync(storage, None).await?;
+            self.observed(self.feed.sync(storage, None).await?);
         }
         if !disk.lock().map_err(|_| invalid())?.is_confirmed(pin) {
             return Err(invalid());
@@ -1121,7 +1129,7 @@ impl Relay {
         if save.parent != parent || !registration.scopes.is_subset(&save.children) {
             return Err(invalid());
         }
-        self.window_enabled = self.feed.sync(Storage::Tablet(disk), None).await?;
+        self.observed(self.feed.sync(Storage::Tablet(disk), None).await?);
         if !disk.lock().map_err(|_| invalid())?.is_confirmed(&save.id) {
             return Err(invalid());
         }

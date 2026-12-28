@@ -5,7 +5,22 @@ use log::{Agreement, Comparison, Log};
 use std::time::Instant;
 
 #[derive(Default)]
-pub(super) struct Scan(Option<(String, Instant)>);
+pub(super) struct Scan {
+    attempted: Option<(String, u32, Instant)>,
+    checked: bool,
+}
+
+impl Scan {
+    fn recent(&self, tag: &str, generation: u32) -> bool {
+        self.attempted.as_ref().is_some_and(|(last, epoch, when)| {
+            last == tag && *epoch == generation && when.elapsed() < Duration::from_secs(300)
+        })
+    }
+
+    pub(super) fn verified(&self, tag: &str, generation: u32) -> bool {
+        self.checked && self.recent(tag, generation)
+    }
+}
 
 fn ready(j: &Journal) -> bool {
     j.fully_confirmed()
@@ -14,8 +29,18 @@ fn ready(j: &Journal) -> bool {
         && j.confirmed_head().is_some()
 }
 
-fn compare(log: &Log, local: &Agreement, peers: &[Agreement]) -> Option<bool> {
-    let mut matched = false;
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Waiting,
+    Matched,
+    Invalid,
+    Conflict,
+}
+
+// A valid empty response is enough to refresh an undisputed checkpoint
+// on a single device. Only a peer match can clear an existing hold.
+fn compare(log: &Log, local: &Agreement, peers: &[Agreement]) -> Verdict {
+    let mut verdict = Verdict::Waiting;
     for peer in peers {
         if peer.generation != local.generation
             || peer.writer == local.writer
@@ -24,16 +49,24 @@ fn compare(log: &Log, local: &Agreement, peers: &[Agreement]) -> Option<bool> {
             continue;
         }
         match log.compare(peer) {
-            Ok(Comparison::Conflict) => return Some(true),
-            Ok(Comparison::Equal | Comparison::NormalizedOnly) => matched = true,
-            _ => {}
+            Ok(Comparison::Conflict) => return Verdict::Conflict,
+            Ok(Comparison::Equal | Comparison::NormalizedOnly) => {
+                if verdict == Verdict::Waiting {
+                    verdict = Verdict::Matched;
+                }
+            }
+            Ok(Comparison::DifferentVersion) => {}
+            Err(_) => verdict = Verdict::Invalid,
         }
     }
-    matched.then_some(false)
+    verdict
 }
 
 impl Feed {
-    pub(super) async fn agreement(&self, mut disk: Storage<'_>) -> io::Result<()> {
+    pub(super) async fn agreement(
+        &self,
+        mut disk: Storage<'_>,
+    ) -> io::Result<Option<(String, u32)>> {
         let Some((log, seed, generation)) = disk.with(|j| {
             if !ready(j) {
                 return Ok(None);
@@ -44,7 +77,7 @@ impl Feed {
             j.peer_input().map(Some)
         })?
         else {
-            return Ok(());
+            return Ok(None);
         };
         let (local, log) =
             tokio::task::spawn_blocking(move || (log.agreement(&seed, generation), log))
@@ -57,7 +90,7 @@ impl Feed {
                 && self.generation.load(Ordering::Acquire) == generation
         };
         if !disk.with(|j| Ok(current(j)))? {
-            return Ok(());
+            return Ok(None);
         }
         let request = self
             .client
@@ -78,33 +111,30 @@ impl Feed {
                         | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Ok(())
+                return Ok(None)
             }
             Err(e) => return Err(e),
         };
         let Reply { peers } = serde_json::from_slice(&bytes)?;
-        if peers.len() > 64 {
+        if peers.len() > 4 {
             return Err(invalid());
         }
-        if peers.is_empty() {
-            return Ok(());
-        }
-        let own = local.clone();
-        let (result, peers) =
+        let (verdict, peers) = if peers.is_empty() {
+            (Verdict::Waiting, peers)
+        } else {
+            let own = local.clone();
             tokio::task::spawn_blocking(move || (compare(&log, &own, &peers), peers))
                 .await
-                .map_err(io::Error::other)?;
-        let Some(conflict) = result else {
-            return Ok(());
+                .map_err(io::Error::other)?
         };
-        let checked = if conflict {
+        let checked = if verdict == Verdict::Conflict {
             let Some(replay) = disk.with(|j| Ok(current(j).then(|| j.recheck())))? else {
-                return Ok(());
+                return Ok(None);
             };
             let own = local.clone();
             tokio::task::spawn_blocking(move || {
                 let rebuilt = replay?()?;
-                let agrees = compare(&rebuilt, &own, &peers) == Some(false);
+                let agrees = compare(&rebuilt, &own, &peers) == Verdict::Matched;
                 Ok::<_, io::Error>(agrees.then_some(rebuilt))
             })
             .await
@@ -113,33 +143,45 @@ impl Feed {
         } else {
             Ok(None)
         };
-        disk.with(|j| {
+        let verified = disk.with(|j| {
             if !current(j) {
-                return Ok(());
+                return Ok(false);
             }
-            resolve(j, conflict, checked)
-        })
+            resolve(j, verdict, checked)
+        })?;
+        Ok(verified.then_some((local.tag, generation)))
     }
 }
 
-fn resolve(j: &mut Journal, conflict: bool, checked: io::Result<Option<Log>>) -> io::Result<()> {
+fn resolve(
+    j: &mut Journal,
+    verdict: Verdict,
+    checked: io::Result<Option<Log>>,
+) -> io::Result<bool> {
+    match verdict {
+        Verdict::Invalid => return Ok(false),
+        Verdict::Waiting => return Ok(!j.disagreement()),
+        Verdict::Matched | Verdict::Conflict => {}
+    }
     match checked {
-        Ok(rebuilt) => j.verdict(conflict && rebuilt.is_none(), rebuilt),
+        Ok(rebuilt) => j.verdict(verdict == Verdict::Conflict && rebuilt.is_none(), rebuilt)?,
         Err(error) => {
             // An authenticated conflict remains unresolved if its
             // original bytes cannot be read. Keep recording locally.
             j.verdict(true, None)?;
-            Err(error)
+            return Err(error);
         }
     }
+    Ok(!j.disagreement())
 }
 
 impl Relay {
     pub fn agreement_due(&self, j: &Journal) -> bool {
         ready(j)
-            && self.agreement.0.as_ref().is_none_or(|(tag, when)| {
-                j.confirmed_head().as_ref() != Some(tag)
-                    || when.elapsed() >= Duration::from_secs(300)
+            && j.confirmed_head().is_some_and(|tag| {
+                !self
+                    .agreement
+                    .recent(&tag, self.feed.generation.load(Ordering::Acquire))
             })
     }
 
@@ -149,9 +191,16 @@ impl Relay {
             if !self.agreement_due(&j) {
                 return Ok(());
             }
-            self.agreement.0 = j.confirmed_head().map(|tag| (tag, Instant::now()));
+            let generation = self.feed.generation.load(Ordering::Acquire);
+            self.agreement.attempted = j
+                .confirmed_head()
+                .map(|tag| (tag, generation, Instant::now()));
+            self.agreement.checked = false;
         }
-        self.feed.agreement(Storage::Tablet(disk)).await
+        if let Some((tag, generation)) = self.feed.agreement(Storage::Tablet(disk)).await? {
+            self.agreement.checked = self.agreement.recent(&tag, generation);
+        }
+        Ok(())
     }
 }
 
@@ -159,6 +208,72 @@ impl Relay {
 mod tests {
     use super::*;
     use crate::{log::Batch, Provenance};
+
+    #[test]
+    fn prior_format_peer_cannot_create_or_clear_a_hold_across_restart() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let open = || Journal::open(root.path(), Vault::new(&[61; 16], &[62; 32]).unwrap());
+        let mut j = open()?;
+        #[derive(Deserialize)]
+        struct Fixture {
+            saves: Vec<Save>,
+        }
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../../previous-format.fixture.json"))?;
+        for save in fixture.saves {
+            j.receive(&save, &log::Objects::new())?;
+        }
+        j.confirm(&j.inventory())?;
+        // Recorded with the previous WASM reader on the same signed saves
+        // (test seed 0x48). It emitted a 637-byte page, now 604 bytes.
+        let old: Agreement = serde_json::from_str(include_str!(
+            "../../../../fixtures/format-origin-v1.agreement.json"
+        ))?;
+        let (log, seed, generation) = j.peer_input()?;
+        let ours = log.agreement(&seed, generation).unwrap();
+        assert_eq!(old.tag, ours.tag);
+        assert_eq!(old.generation, generation);
+        assert_eq!(old.writer, log::writer(&[0x48; 32]));
+        assert_eq!(log.compare(&old), Ok(Comparison::DifferentVersion));
+        let mut tampered = old.clone();
+        tampered.writer = log::writer(&[0x50; 32]);
+        assert!(log.compare(&tampered).is_err());
+        let prior = std::slice::from_ref(&old);
+        let waiting = compare(&log, &ours, prior);
+        assert_eq!(waiting, Verdict::Waiting);
+        assert!(resolve(&mut j, waiting, Ok(None))?);
+        assert!(!j.install_blocked());
+        assert!(!resolve(&mut j, Verdict::Conflict, Ok(None))?);
+        drop(j);
+        let mut j = open()?;
+        let replay = j.recheck()?()?;
+        let held = j.progress();
+        assert!(!resolve(&mut j, compare(&replay, &ours, prior), Ok(None))?);
+        assert_eq!(j.progress(), held);
+        assert!(j.install_blocked());
+        let current = replay.agreement(&[0x49; 32], generation).unwrap();
+        let matched = compare(&replay, &ours, &[old, current]);
+        assert_eq!(matched, Verdict::Matched);
+        assert!(resolve(&mut j, matched, Ok(None))?);
+        assert_ne!(j.progress(), held);
+        drop(j);
+        assert!(!open()?.install_blocked());
+        Ok(())
+    }
+
+    #[test]
+    fn a_throttled_attempt_is_not_proof_of_a_current_comparison() {
+        let mut scan = Scan {
+            attempted: Some(("selection".into(), 3, Instant::now())),
+            checked: false,
+        };
+        assert!(scan.recent("selection", 3));
+        assert!(!scan.verified("selection", 3));
+        scan.checked = true;
+        assert!(scan.verified("selection", 3));
+        assert!(!scan.verified("selection", 4));
+        assert!(!scan.verified("another", 3));
+    }
 
     #[test]
     fn a_persistent_hold_protects_the_install_but_not_local_recording() -> io::Result<()> {
@@ -182,16 +297,26 @@ mod tests {
         let remote = log.agreement(&[8; 32], generation).unwrap();
         assert_eq!(
             compare(&log, &own, std::slice::from_ref(&remote)),
-            Some(false)
+            Verdict::Matched
         );
         let mut forged = remote.clone();
         forged.sealed = "00".repeat(100);
-        assert_eq!(compare(&log, &own, &[forged]), None);
+        assert_eq!(
+            compare(&log, &own, std::slice::from_ref(&forged)),
+            Verdict::Invalid
+        );
+        assert_eq!(
+            compare(&log, &own, &[remote.clone(), forged]),
+            Verdict::Invalid
+        );
+        assert_eq!(compare(&log, &own, &[]), Verdict::Waiting);
         let rebuilt = j.recheck()?()?;
-        assert_eq!(compare(&rebuilt, &own, &[remote]), Some(false));
+        assert_eq!(compare(&rebuilt, &own, &[remote]), Verdict::Matched);
         let failure = io::Error::from(io::ErrorKind::UnexpectedEof);
         assert_eq!(
-            resolve(&mut j, true, Err(failure)).unwrap_err().kind(),
+            resolve(&mut j, Verdict::Conflict, Err(failure))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::UnexpectedEof
         );
         assert!(j.disagreement());

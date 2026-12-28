@@ -663,6 +663,10 @@ pub(super) struct Directory {
 }
 
 impl Key {
+    fn history_path(&self, parent: &Path, writer: &str) -> PathBuf {
+        parent.join(format!("history-{}-{writer}", self.library))
+    }
+
     pub(super) fn connect(&self, sync: &relay::Connection) -> io::Result<(Vault, relay::Relay)> {
         if sync.from.is_some() || self.pins.as_ref().is_some_and(|p| !p.valid(&self.library)) {
             return Err(invalid());
@@ -678,7 +682,7 @@ impl Key {
         live: &Path,
     ) -> io::Result<Directory> {
         let (vault, relay) = self.connect(sync)?;
-        let path = parent.join(format!("history-{}-{}", self.library, relay.writer));
+        let path = self.history_path(parent, &relay.writer);
         let home = Home::Standalone(live).prepare(&path)?;
         let dir = path.join("directory");
         Home::Library(&home).prepare(&dir)?;
@@ -721,23 +725,157 @@ impl Key {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn pairing_binding(opt_in: &[u8], root: &fs::Metadata, log: &fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let profile = crate::store::sha256_hex(opt_in);
+    format!(
+        "{profile}:{}:{}:{}:{}",
+        root.dev(),
+        root.ino(),
+        log.dev(),
+        log.ino()
+    )
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl Profile {
+    // Check the pinned local installation without Home::prepare, Journal::open
+    // or relay bootstrap. None of these files may be created or repaired here.
+    pub(crate) fn check_installed_pairing(
+        &self,
+        parent: &Path,
+        live: &Path,
+        opt_in: &[u8],
+    ) -> io::Result<()> {
+        let Self::Directory { directory, sync } = self else {
+            return Err(invalid());
+        };
+        let (_, relay) = directory.connect(sync)?;
+        let path = directory.history_path(parent, &relay.writer);
+        if path.canonicalize()? != path {
+            return Err(invalid());
+        }
+        let home = open_separate_capture_directory(&path, live)?;
+        require_private(&home, "Private history directory required")?;
+        let log = crate::native_capture::private_child(&home, &path.join("directory"))?;
+        log.try_lock()?;
+        let expected = pairing_binding(opt_in, &home.metadata()?, &log.metadata()?);
+        let receipt = regular_file(&home, "paired-v2".as_ref(), 256)?;
+        require_private(&receipt, "Private pairing receipt required")?;
+        if crate::store::read_stable(&receipt, 256, None)? != expected.as_bytes() {
+            return Err(invalid());
+        }
+        for name in ["journal.v3", "saves.v3"] {
+            let file = regular_file(&log, name.as_ref(), u64::MAX)?;
+            require_private(&file, "Private journal required")?;
+            if file.metadata()?.len() == 0 {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn installed_pairing_checks_only_existing_local_receipts() -> io::Result<()> {
+    use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
+    let tmp = tempfile::tempdir()?;
+    let parent = tmp.path().canonicalize()?;
+    let editor = tempfile::tempdir()?;
+    let live = editor.path().canonicalize()?;
+    let config = || -> io::Result<Profile> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "directory":{"library":"a".repeat(32), "key":"b".repeat(64), "from":"c".repeat(64)},
+            "sync":{
+                "relay":"http://127.0.0.1:1", "token":format!("che_{}", "1".repeat(64)),
+                "replica":"2".repeat(32)
+            }
+        }))?)
+    };
+    let profile = config()?;
+    let opt_in = b"installed profile";
+    let check = || profile.check_installed_pairing(&parent, &live, opt_in);
+    let home = parent.join(format!("history-{}-{}", "a".repeat(32), "2".repeat(32)));
+    let dir = home.join("directory");
+    let receipt = home.join("paired-v2");
+    assert!(check().is_err() && !home.exists());
+    let Profile::Directory { directory, sync } = config()? else {
+        unreachable!()
+    };
+    let opened = directory.open(&sync, &parent, &live)?;
+    let mut save = weft_revisions::log::Batch::default();
+    save.put("api/file".to_owned(), None, Some(vec![1]))
+        .unwrap();
+    opened.journal.lock().unwrap().publish("edit", save)?;
+    // The legacy receipt records the identity of both directories.
+    let root = home.metadata()?;
+    let log = dir.metadata()?;
+    let binding = format!(
+        "{}:{}:{}:{}:{}",
+        crate::store::sha256_hex(opt_in),
+        root.dev(),
+        root.ino(),
+        log.dev(),
+        log.ino()
+    );
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&receipt)?;
+    fs::write(&receipt, &binding)?;
+    assert!(
+        check().is_err(),
+        "an active journal writer must be excluded"
+    );
+    drop(opened);
+    let saves = dir.join("saves.v3");
+    let state = dir.join("journal.v3");
+    let committed = fs::read(&state)?;
+    // A normal writable open can truncate an uncommitted tail. Preflight cannot.
+    std::io::Write::write_all(
+        &mut fs::OpenOptions::new().append(true).open(&saves)?,
+        b"tail",
+    )?;
+    let pending = fs::read(&saves)?;
+    check()?;
+    assert!(profile
+        .check_installed_pairing(&parent, &live, b"different")
+        .is_err());
+    assert_eq!(fs::read(&state)?, committed);
+    assert_eq!(fs::read(&saves)?, pending);
+    for path in [&receipt, &state, &saves] {
+        let moved = home.join("prior");
+        fs::rename(path, &moved)?;
+        assert!(check().is_err() && !path.exists());
+        symlink(&moved, path)?;
+        assert!(check().is_err());
+        fs::remove_file(path)?;
+        fs::rename(&moved, path)?;
+    }
+    check()?;
+    fs::rename(&dir, home.join("original"))?;
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    fs::rename(home.join("original/saves.v3"), &saves)?;
+    fs::rename(home.join("original/journal.v3"), &state)?;
+    assert!(
+        check().is_err(),
+        "a copied directory cannot inherit a receipt"
+    );
+    assert_eq!(fs::read(&receipt)?, binding.as_bytes());
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 impl EnrollmentSet {
     // Bind admission to this directory and its journal. A copy of the
     // profile alone cannot create a second writer with an empty history.
     pub(crate) fn pairing_receipt(&self, opt_in: &[u8]) -> io::Result<(PathBuf, String)> {
-        use std::os::unix::fs::MetadataExt;
         let dir = self.directory.as_ref().ok_or_else(invalid)?;
         let root = dir.home.metadata()?;
         let log = dir.path.join("directory").symlink_metadata()?;
-        let profile = crate::store::sha256_hex(opt_in);
-        let binding = format!(
-            "{profile}:{}:{}:{}:{}",
-            root.dev(),
-            root.ino(),
-            log.dev(),
-            log.ino()
-        );
+        let binding = pairing_binding(opt_in, &root, &log);
         Ok((dir.path.join("paired-v2"), binding))
     }
 
@@ -864,12 +1002,8 @@ impl Directory {
                 }
                 let delay = if pull {
                     retry_at.saturating_duration_since(tokio::time::Instant::now())
-                } else if self.retry_listing || self.enrolling() != 0 || !self.renewing.is_empty() {
-                    Duration::from_secs(1)
-                } else if self.relay.window_enabled() {
-                    Duration::from_secs(10)
                 } else {
-                    Duration::from_secs(30)
+                    self.scan_interval(self.relay.window_enabled())
                 };
                 tokio::select! {
                     _ = signal.wake.notified() => {
@@ -882,6 +1016,16 @@ impl Directory {
                 }
             }
         });
+    }
+
+    fn scan_interval(&self, window: bool) -> Duration {
+        if self.retry_listing || self.enrollment_due() || !self.renewing.is_empty() {
+            Duration::from_secs(1)
+        } else if window {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(30)
+        }
     }
 
     // Poll the pull in this task, never concurrently with a local pass.
@@ -1381,12 +1525,20 @@ impl Directory {
             if entry.book.is_none() || !self.opened.contains_key(&entry.document) {
                 match self.enroll(entry, sync, state, registry).await {
                     Ok(open) => {
-                        if self
+                        if let Some(pending) = self
                             .local
                             .books
                             .get(&entry.document)
-                            .is_some_and(|p| p.joined.is_none())
+                            .filter(|p| p.joined.is_none())
                         {
+                            // Use the confirmed listing, including after a lost
+                            // publication reply. Staging a child is not enough.
+                            if open
+                                .as_ref()
+                                .is_some_and(|book| book.key.library == pending.library)
+                            {
+                                self.window.registered(&pending.library);
+                            }
                             self.local.books.remove(&entry.document);
                             self.dirty = true;
                         }
@@ -1629,6 +1781,16 @@ impl Directory {
                     // reply can coincide with another client's key change.
                     local.stop().await;
                 } else if let Some(log) = &local.log {
+                    // Promotion reuses the worker. A later Free hold must
+                    // not inherit a failed first-publication wake.
+                    if let Some((_, signal)) = registry
+                        .lock()
+                        .unwrap()
+                        .get(doc)
+                        .filter(|(scope, _)| *scope == book.library)
+                    {
+                        signal.wait_for_capture(None);
+                    }
                     let mut open = OpenBook::new(book, log);
                     open.task = local.task.take();
                     return Ok(Some(open));

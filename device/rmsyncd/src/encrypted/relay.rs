@@ -62,6 +62,9 @@ pub(super) struct Signal {
     transferring: tokio::sync::Mutex<()>,
     ready: AtomicBool,
     confirmed: AtomicUsize,
+    // Only a failed first-publication check can arm this append boundary.
+    // The same local writer survives promotion and subsequent Free holds.
+    blocked_registration: AtomicUsize,
     sample_missed: AtomicBool,
     paused: AtomicBool,
     hidden: AtomicBool,
@@ -84,6 +87,7 @@ impl Signal {
             transferring: tokio::sync::Mutex::new(()),
             ready: AtomicBool::new(false),
             confirmed: AtomicUsize::new(0),
+            blocked_registration: AtomicUsize::new(0),
             sample_missed: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             hidden: AtomicBool::new(false),
@@ -129,6 +133,25 @@ impl Signal {
 
     pub(super) fn paused(&self) -> bool {
         self.paused.load(Ordering::Acquire) || self.hidden()
+    }
+
+    pub(super) fn wait_for_capture(&self, blocked: Option<&Journal>) {
+        self.blocked_registration
+            .store(blocked.map_or(0, |log| log.ids().len()), Ordering::Release);
+    }
+
+    // A receipt changes progress too. Require a durable append and consume
+    // the wake once, unless a new check or promotion already superseded it.
+    pub(super) fn registration_changed(&self, log: &Journal, scope: &str) -> bool {
+        let end = self.blocked_registration.load(Ordering::Acquire);
+        end != 0
+            && !self.hidden()
+            && log.ids().len() > end
+            && log.live_head(scope).is_some()
+            && self
+                .blocked_registration
+                .compare_exchange(end, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
     }
 
     pub(super) fn transferring(&self) -> bool {

@@ -1,0 +1,463 @@
+//! Upgrade a v3 installation whose original signed saves did not change.
+use super::*;
+use crate::ink;
+
+const INK: &str = "11111111-1111-1111-1111-111111111111/ink";
+const WRITER: &str = "77777777777777777777777777777777";
+
+fn open(dir: &Path) -> io::Result<Journal> {
+    Journal::open(dir, Vault::new(&[61; 16], &[62; 32]).unwrap())
+}
+
+fn previous_saves() -> io::Result<Vec<Save>> {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../previous-format.fixture.json"))?;
+    Ok(serde_json::from_value(fixture["saves"].clone())?)
+}
+
+fn prior_page() -> Vec<u8> {
+    let old: ink::NativeCheckpoint = postcard::from_bytes(include_bytes!(
+        "../../../../../fixtures/format-origin-v1.postcard"
+    ))
+    .unwrap();
+    assert_eq!(old.page().len(), 637);
+    old.page().to_vec()
+}
+
+fn install(dir: &Path, provenance: Provenance, interrupted: bool) -> io::Result<Vec<u8>> {
+    let mut j = open(dir)?;
+    let saves = previous_saves()?;
+    j.receive(&saves[0], &Objects::new())?;
+    j.confirm(&j.inventory())?;
+    j.attach(WRITER, provenance, Some(&j.inventory().tag))?;
+    j.receive(&saves[1], &Objects::new())?;
+    j.confirm(&j.inventory())?;
+    let d = j.delivery(WRITER, false)?.unwrap();
+    assert_eq!(d.keys, [INK]);
+    j.stage_delivery(&d)?;
+    assert_eq!(j.read("", INK)?.unwrap().len(), 604);
+    if !interrupted {
+        // A normal install records its selection, not its page bytes.
+        j.finish_delivery(&d, || Ok(()))?;
+        assert!(j.state.copies[WRITER].view.files.is_empty());
+    }
+    Ok(prior_page())
+}
+
+// Append a one-sample v6 pen at (77, 2) on layer 0:11, with a fresh
+// item and timestamp in the existing second writer's dictionary.
+fn with_pen(mut page: Vec<u8>) -> Vec<u8> {
+    let mut point = Vec::new();
+    point.extend(77f32.to_le_bytes());
+    point.extend(2f32.to_le_bytes());
+    point.extend([0, 0, 20, 0, 0, 128]);
+    let mut pen = vec![3, 0x14, 17, 0, 0, 0, 0x24, 0, 0, 0, 0, 0x38];
+    pen.extend(2f64.to_le_bytes());
+    pen.extend([0x44, 0, 0, 0, 0, 0x5c]);
+    pen.extend((point.len() as u32).to_le_bytes());
+    pen.extend(point);
+    pen.extend([0x6f, 2]);
+    crate::codec::write_var(&mut pen, 402);
+    let mut row = vec![0x1f, 0, 11, 0x2f, 2];
+    crate::codec::write_var(&mut row, 402);
+    row.extend([0x3f, 0, 0, 0x4f, 0, 0, 0x54, 0, 0, 0, 0, 0x6c]);
+    row.extend((pen.len() as u32).to_le_bytes());
+    row.extend(pen);
+    page.extend((row.len() as u32).to_le_bytes());
+    page.extend([0, 0, 2, 5]);
+    page.extend(row);
+    page
+}
+
+#[test]
+fn installed_old_projection_never_becomes_a_new_user_edit() -> io::Result<()> {
+    for (provenance, interrupted) in [
+        (Provenance::Editor, false),
+        (Provenance::Stock, false),
+        (Provenance::Editor, true),
+        (Provenance::Stock, true),
+    ] {
+        for pen in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let old = install(dir.path(), provenance, interrupted)?;
+            let observed = if pen {
+                with_pen(old.clone())
+            } else {
+                old.clone()
+            };
+            let mut j = open(dir.path())?;
+            let versions = j.log().versions();
+            let expected = j.log().archived_ink("", INK).unwrap();
+            let edit = ink::native_changes(Some(&old), &observed).unwrap();
+            let expected = ink::native_apply(Some(&expected), &[edit]).unwrap();
+            if interrupted {
+                let d = j.delivery(WRITER, true)?.unwrap();
+                let mut wrong = observed.clone();
+                wrong[64] ^= 1;
+                assert!(j.original_ink(&d, INK, &wrong).is_err());
+                if pen && provenance == Provenance::Stock {
+                    assert!(j.original_ink(&d, INK, &observed).is_err());
+                    assert!(j.delivery(WRITER, true)?.is_some());
+                    assert_eq!(j.ids().len(), 2);
+                    continue;
+                }
+                let prior = j.original_ink(&d, INK, &observed)?;
+                j.finish_install(&d, Some(prior), || Ok(()))?;
+            }
+            j.capture(WRITER, [Ok((INK.into(), observed.clone()))], || Ok(()))?;
+            assert_eq!(j.ids().len(), 2 + usize::from(pen));
+            assert!(j.log().versions().starts_with(&versions));
+            assert_eq!(j.log().archived_ink("", INK).unwrap(), expected);
+            assert_eq!(expected.page().len(), if pen { 683 } else { 604 });
+            assert!(j.pending_keys().is_empty());
+            drop(j);
+            let mut j = open(dir.path())?;
+            assert!(j.needs_install(WRITER));
+            j.capture(WRITER, [Ok((INK.into(), observed.clone()))], || Ok(()))?;
+            assert_eq!(j.ids().len(), 2 + usize::from(pen));
+            if pen {
+                assert!(j.delivery(WRITER, false)?.is_none());
+                j.confirm(&j.inventory())?;
+            }
+            let d = j.delivery(WRITER, false)?.unwrap();
+            assert_eq!(d.keys, [INK]);
+            assert_eq!(j.read(&d.parent, INK)?, Some(observed));
+            assert_eq!(j.read(&d.source, INK)?.unwrap(), expected.page());
+            j.stage_delivery(&d)?;
+            j.finish_delivery(&d, || Ok(()))?;
+            drop(j);
+            let mut j = open(dir.path())?;
+            j.capture(WRITER, [Ok((INK.into(), expected.page().to_vec()))], || {
+                Ok(())
+            })?;
+            assert!(!j.needs_install(WRITER));
+            assert!(j.delivery(WRITER, false)?.is_none());
+            assert_eq!(j.ids().len(), 2 + usize::from(pen));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_observation_and_native_resave_do_not_request_a_correction() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let old = install(dir.path(), Provenance::Editor, false)?;
+    let mut j = open(dir.path())?;
+    let head = j.head(WRITER);
+    let lost_race = j.capture(WRITER, [Ok((INK.into(), old))], || Err(stale()));
+    assert_eq!(lost_race.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(j.head(WRITER), head);
+    drop(j);
+    let mut j = open(dir.path())?;
+    assert!(!j.needs_install(WRITER));
+    // The native reader's own save uses a different ordering and dictionary.
+    let native = include_bytes!("../../../../../fixtures/format-origin-reopened.rm");
+    let projected = j.read("", INK)?.unwrap();
+    assert_eq!(native.len(), projected.len());
+    assert_ne!(native.as_slice(), projected);
+    j.capture(WRITER, [Ok((INK.into(), native.to_vec()))], || Ok(()))?;
+    assert_eq!(j.ids().len(), 2);
+    assert!(!j.needs_install(WRITER));
+    assert!(j.delivery(WRITER, false)?.is_none());
+    assert_eq!(j.read(&j.head(WRITER).unwrap(), INK)?.unwrap(), native);
+    Ok(())
+}
+
+#[test]
+fn native_resave_before_correction_does_not_publish_old_formatting() -> io::Result<()> {
+    let native = include_bytes!("../../../../../fixtures/format-origin-reopened.rm");
+    for pen in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let old = install(dir.path(), Provenance::Editor, false)?;
+        let mut j = open(dir.path())?;
+        j.capture(WRITER, [Ok((INK.into(), old))], || Ok(()))?;
+        assert!(j.needs_install(WRITER));
+        drop(j);
+        let mut j = open(dir.path())?;
+        let mut after = native.to_vec();
+        if pen {
+            after = with_pen(after);
+        }
+        let before = j.log().archived_ink("", INK).unwrap();
+        let delta = ink::native_changes(Some(native), &after).unwrap();
+        let expected = ink::native_apply(Some(&before), &[delta]).unwrap();
+        j.capture(WRITER, [Ok((INK.into(), after.clone()))], || Ok(()))?;
+        assert_eq!(j.ids().len(), 2 + usize::from(pen));
+        assert_eq!(j.log().archived_ink("", INK).unwrap(), expected);
+        assert_eq!(j.read(&j.head(WRITER).unwrap(), INK)?.unwrap(), after);
+        assert_eq!(j.needs_install(WRITER), pen);
+    }
+    Ok(())
+}
+
+const METADATA: &[u8] = br#"{"type":"DocumentType","visibleName":"Book","parent":""}"#;
+
+fn publish_metadata(j: &mut Journal) -> io::Result<()> {
+    let mut batch = Batch::default();
+    batch
+        .put("metadata".into(), None, Some(METADATA.to_vec()))
+        .map_err(io::Error::other)?;
+    j.publish("edit", batch)?;
+    j.confirm(&j.inventory())
+}
+
+#[test]
+fn later_metadata_requires_a_fresh_proof_then_finishes_both_installs() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let old = install(dir.path(), Provenance::Stock, true)?;
+    let mut j = open(dir.path())?;
+    let d = j.delivery(WRITER, true)?.unwrap();
+    let proof = j.original_ink(&d, INK, &old)?;
+    publish_metadata(&mut j)?;
+    let error = j.finish_install(&d, Some(proof), || panic!("stale cleanup"));
+    assert_eq!(error.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    drop(j);
+    let mut j = open(dir.path())?;
+    assert!(j.delivery(WRITER, true)?.as_ref() == Some(&d));
+    // A larger set paired with the original tag cannot authorize a
+    // resume even if the caller and pending receipt agree with each other.
+    let mut wrong_selection = d.clone();
+    wrong_selection.selection.have = j.inventory().have;
+    j.state.copies.get_mut(WRITER).unwrap().pending = Some(wrong_selection.clone());
+    assert!(j.original_ink(&wrong_selection, INK, &old).is_err());
+    j.state.copies.get_mut(WRITER).unwrap().pending = Some(d.clone());
+    let mut wrong = old.clone();
+    wrong[64] ^= 1;
+    assert!(j.original_ink(&d, INK, &wrong).is_err());
+    assert!(j.original_ink(&d, INK, &with_pen(old.clone())).is_err());
+    let fresh = j.original_ink(&d, INK, &old)?;
+    j.finish_install(&d, Some(fresh), || Ok(()))?;
+    drop(j);
+    let mut j = open(dir.path())?;
+    assert!(j.delivery(WRITER, true)?.is_none());
+    j.capture(WRITER, [Ok((INK.into(), old.clone()))], || Ok(()))?;
+    assert_eq!(j.ids().len(), 3);
+    let next = j.delivery(WRITER, false)?.unwrap();
+    assert_eq!(next.keys, [INK, "metadata"]);
+    assert_ne!(next.source, d.source);
+    assert_eq!(j.read(&next.parent, INK)?, Some(old));
+    assert_eq!(j.read(&next.parent, "metadata")?, None);
+    assert_eq!(j.read(&next.source, "metadata")?.unwrap(), METADATA);
+    assert_eq!(j.read(&next.source, INK)?.unwrap().len(), 604);
+    j.stage_delivery(&next)?;
+    j.finish_delivery(&next, || Ok(()))?;
+    drop(j);
+    let mut j = open(dir.path())?;
+    assert!(!j.needs_install(WRITER));
+    assert!(j.delivery(WRITER, false)?.is_none());
+    assert!(!j.unpublished(WRITER));
+    assert_eq!(j.ids().len(), 3);
+    assert_eq!(
+        j.read(&j.head(WRITER).unwrap(), "metadata")?.unwrap(),
+        METADATA
+    );
+    // A real later save must still have a usable base after the old
+    // inventory tag is no longer pinned by either installation.
+    let pen = with_pen(j.read("", INK)?.unwrap());
+    j.capture(WRITER, [Ok((INK.into(), pen.clone()))], || Ok(()))?;
+    assert_eq!(j.ids().len(), 4);
+    assert!(j.unpublished(WRITER));
+    assert_eq!(j.read(&j.head(WRITER).unwrap(), INK)?, Some(pen));
+    j.confirm(&j.inventory())?;
+    assert!(!j.unpublished(WRITER));
+    Ok(())
+}
+
+#[test]
+fn later_edits_on_another_page_preserve_the_interrupted_editor_pen() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let old = install(dir.path(), Provenance::Editor, true)?;
+    let pen = with_pen(old.clone());
+    let mut j = open(dir.path())?;
+    let d = j.delivery(WRITER, true)?.unwrap();
+    let page = "22222222-2222-2222-2222-222222222222";
+    let key = format!("{page}/ink");
+    let blank = ink::empty_page(page).unwrap();
+    let mut batch = Batch::default();
+    batch
+        .put(key.clone(), None, Some(blank.clone()))
+        .map_err(io::Error::other)?;
+    j.publish("edit", batch)?;
+    assert!(j.original_ink(&d, INK, &pen).is_err());
+    j.confirm(&j.inventory())?;
+    let fresh = j.original_ink(&d, INK, &pen)?;
+    j.finish_install(&d, Some(fresh), || Ok(()))?;
+    drop(j);
+    let mut j = open(dir.path())?;
+    let signed = j.log().archived_ink("", INK).unwrap();
+    let edit = ink::native_changes(Some(&old), &pen).unwrap();
+    let expected = ink::native_apply(Some(&signed), &[edit]).unwrap();
+    j.capture(WRITER, [Ok((INK.into(), pen.clone()))], || Ok(()))?;
+    assert_eq!(j.ids().len(), 4);
+    assert_eq!(j.log().archived_ink("", INK).unwrap(), expected);
+    assert_eq!(j.read("", &key)?, Some(blank));
+    assert!(j.delivery(WRITER, false)?.is_none());
+    j.confirm(&j.inventory())?;
+    let next = j.delivery(WRITER, false)?.unwrap();
+    assert_eq!(next.keys, [INK, &key]);
+    assert_eq!(j.read(&next.parent, INK)?, Some(pen));
+    j.stage_delivery(&next)?;
+    j.finish_delivery(&next, || Ok(()))?;
+    drop(j);
+    let j = open(dir.path())?;
+    assert!(!j.needs_install(WRITER));
+    assert!(!j.unpublished(WRITER));
+    Ok(())
+}
+
+#[test]
+fn mixed_install_keeps_every_proven_old_page_and_leaves_exact_targets_alone() -> io::Result<()> {
+    for source in [Provenance::Editor, Provenance::Stock] {
+        mixed_install(source)?;
+    }
+    Ok(())
+}
+
+fn mixed_install(provenance: Provenance) -> io::Result<()> {
+    const SECOND: &str = "22222222-2222-2222-2222-222222222222/ink";
+    const THIRD: &str = "33333333-3333-3333-3333-333333333333/ink";
+    let old = prior_page();
+    let saves = previous_saves()?;
+    let dir = tempfile::tempdir()?;
+    let mut j = open(dir.path())?;
+    j.receive(&saves[0], &Objects::new())?;
+    let first = j.read("", INK)?.unwrap();
+    let mut initial = Batch::default();
+    initial
+        .put(SECOND.into(), None, Some(first.clone()))
+        .map_err(io::Error::other)?;
+    j.publish("edit", initial)?;
+    j.confirm(&j.inventory())?;
+    j.attach(WRITER, provenance, Some(&j.inventory().tag))?;
+    j.receive(&saves[1], &Objects::new())?;
+    let saved = include_bytes!("../../../../../fixtures/format-origin-reopened.rm");
+    let blank = ink::empty_page(THIRD.strip_suffix("/ink").unwrap()).unwrap();
+    let mut changes = Batch::default();
+    changes
+        .put(SECOND.into(), Some(first), Some(saved.to_vec()))
+        .map_err(io::Error::other)?;
+    changes
+        .put(THIRD.into(), None, Some(blank.clone()))
+        .map_err(io::Error::other)?;
+    changes
+        .put("metadata".into(), None, Some(METADATA.to_vec()))
+        .map_err(io::Error::other)?;
+    j.publish("edit", changes)?;
+    j.confirm(&j.inventory())?;
+    let d = j.delivery(WRITER, false)?.unwrap();
+    assert_eq!(d.keys, [INK, SECOND, THIRD, "metadata"]);
+    assert_eq!(
+        j.log()
+            .archived_ink("", SECOND)
+            .unwrap()
+            .prior_projection()
+            .unwrap(),
+        old
+    );
+    j.stage_delivery(&d)?;
+    drop(j);
+    let mut j = open(dir.path())?;
+    assert!(j.original_ink(&d, INK, &with_pen(old.clone())).is_err());
+    let first = j.original_ink(&d, INK, &old)?;
+    assert_eq!(first.key(), INK);
+    let duplicate = j.original_ink(&d, INK, &old)?;
+    let rejected = j.finish_installs(&d, vec![first, duplicate], || panic!("duplicate proof"));
+    assert_eq!(rejected.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert!(j.delivery(WRITER, true)?.as_ref() == Some(&d));
+    let pages = [SECOND, INK].map(|key| j.original_ink(&d, key, &old).unwrap());
+    j.finish_installs(&d, pages.into(), || Ok(()))?;
+    drop(j);
+    let mut j = open(dir.path())?;
+    let next = j.delivery(WRITER, false)?.unwrap();
+    assert_eq!(next.keys, [INK, SECOND]);
+    for key in [INK, SECOND] {
+        assert_eq!(j.read(&next.parent, key)?.unwrap(), old);
+        assert_eq!(j.read(&next.source, key)?.unwrap().len(), 604);
+    }
+    assert_eq!(j.read(&next.parent, THIRD)?, Some(blank));
+    assert_eq!(j.read(&next.parent, "metadata")?.unwrap(), METADATA);
+    j.stage_delivery(&next)?;
+    j.finish_delivery(&next, || Ok(()))?;
+    drop(j);
+    let j = open(dir.path())?;
+    assert!(!j.needs_install(WRITER));
+    assert!(!j.unpublished(WRITER));
+    assert_eq!(j.ids().len(), 4);
+    Ok(())
+}
+
+#[test]
+fn later_page_or_paper_edits_keep_the_prior_install_pending() -> io::Result<()> {
+    let overlay = br#"{"shapes":[],"tombstones":{"stale":{"ts":1,"actor":"a"}}}"#;
+    let content = br#"{"fileType":"notebook","pages":["11111111-1111-1111-1111-111111111111"]}"#;
+    let photo = include_bytes!("../../../../../fixtures/test-photo.png");
+    for (key, replacement) in [
+        (INK, None),
+        (
+            "11111111-1111-1111-1111-111111111111/overlay",
+            Some(overlay.as_slice()),
+        ),
+        (
+            "11111111-1111-1111-1111-111111111111/photo.png",
+            Some(photo.as_slice()),
+        ),
+        ("content", Some(content.as_slice())),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let old = install(dir.path(), Provenance::Stock, true)?;
+        let mut j = open(dir.path())?;
+        let d = j.delivery(WRITER, true)?.unwrap();
+        let before = j.read("", key)?;
+        let after = replacement
+            .map(<[u8]>::to_vec)
+            .unwrap_or_else(|| with_pen(before.clone().unwrap()));
+        let mut batch = Batch::default();
+        batch
+            .put(key.into(), before, Some(after))
+            .map_err(io::Error::other)?;
+        j.publish("edit", batch)?;
+        j.confirm(&j.inventory())?;
+        drop(j);
+        let j = open(dir.path())?;
+        assert!(j.fully_confirmed());
+        assert!(j.original_ink(&d, INK, &old).is_err(), "{key}");
+        assert!(j.delivery(WRITER, true)?.as_ref() == Some(&d));
+    }
+    Ok(())
+}
+
+#[test]
+fn correcting_the_old_page_preserves_unrelated_physical_metadata() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let old = install(dir.path(), Provenance::Editor, false)?;
+    let mut j = open(dir.path())?;
+    publish_metadata(&mut j)?;
+    let d = j.delivery(WRITER, false)?.unwrap();
+    assert_eq!(d.keys, ["metadata"]);
+    j.stage_delivery(&d)?;
+    j.finish_delivery(&d, || Ok(()))?;
+    let mut physical = METADATA.to_vec();
+    physical.push(b'\n');
+    j.capture(
+        WRITER,
+        [
+            Ok((INK.into(), old)),
+            Ok(("metadata".into(), physical.clone())),
+        ],
+        || Ok(()),
+    )?;
+    assert_eq!(j.ids().len(), 3);
+    drop(j);
+    let mut j = open(dir.path())?;
+    let d = j.delivery(WRITER, false)?.unwrap();
+    assert_eq!(d.keys, [INK]);
+    j.stage_delivery(&d)?;
+    j.finish_delivery(&d, || Ok(()))?;
+    assert_eq!(
+        j.read(&j.head(WRITER).unwrap(), "metadata")?,
+        Some(physical)
+    );
+    assert!(!j.needs_install(WRITER));
+    assert!(j.delivery(WRITER, false)?.is_none());
+    Ok(())
+}

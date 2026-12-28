@@ -51,7 +51,7 @@ mkdir -m 700 "$archive"
   --paired-account-sha256 "$account_sha256" > paired.json
 ```
 
-Keep `paired.json` on your computer for upgrades. From the checkout, run `bun apps/cli/src/cli.ts setup --paired-profile paired.json`. Setup verifies the snapshots, installed companion, firmware and encrypted directory before switching. A failed check restarts the previous service if it was running.
+Keep `paired.json` on your computer for recovery. From the checkout, run `bun apps/cli/src/cli.ts setup --paired-profile paired.json`. Setup verifies the snapshots, installed companion, firmware and encrypted directory before switching. A failed check restarts the previous service if it was running.
 
 Run `bun apps/cli/src/cli.ts doctor` to check for pending edits and unreadable files. Weft can’t save edits to a PDF or EPUB larger than 128 MiB. Back up the original and its annotations separately. Other notebooks still sync with Weft.
 
@@ -59,7 +59,19 @@ An unreadable or oversized file in the reMarkable copy can pause the entire reMa
 
 The editor keeps its usual files. reMarkable sync uses the working copy. The companion records edits from each in the same encrypted history. It waits for reMarkable sync to finish a pass before updating that copy.
 
-Run `bun apps/cli/src/cli.ts setup --weft-only` to stop sending changes to reMarkable Cloud. Both local copies stay on the tablet. Switch to Weft alone before updating the companion, reconnecting a tablet or changing its key. Once the update finishes, reuse the original `paired.json` to resume paired sync.
+### Update a running paired companion
+
+Connect the Paper Pro over USB, close the notebook and leave the tablet awake. From a current source checkout with Bun and GitHub CLI installed, replace `tablet-vMAJOR.MINOR.PATCH` with a published stable tablet release that supports `--check-installed-pairing`. The installed companion can predate this check.
+
+```sh
+bun apps/cli/src/cli.ts setup --update-paired --release tablet-vMAJOR.MINOR.PATCH --no-auto-reinstall
+```
+
+The updater verifies the release and checks the existing pairing locally without contacting the sync relay. It keeps both profiles on the tablet, preserves the save delay and leaves the Weft-only companion in place. If it cannot identify an active pairing, run `bun apps/cli/src/cli.ts doctor` and check the installation before retrying.
+
+The updater rejects releases older than either recorded version on the active paired deployment or the Weft-only installation. A fresh pairing has no paired release record until its first in-place update. Switching deployments does not carry over that record.
+
+Run `bun apps/cli/src/cli.ts setup --weft-only` to stop sending changes to reMarkable Cloud. Both local copies stay on the tablet. Switch to Weft alone before updating the Weft-only companion, reconnecting a tablet or changing its key. Reuse the original `paired.json` to resume paired sync.
 
 ### Run on a local copy
 

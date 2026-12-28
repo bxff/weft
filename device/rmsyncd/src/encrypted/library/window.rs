@@ -28,6 +28,14 @@ impl Window {
         }
     }
 
+    // A survey from before registration cannot authorize this new writer.
+    // Coalesce a batch into the next ordinary survey, retaining every hold.
+    pub(super) fn registered(&mut self, scope: &str) {
+        if self.enabled == Some(true) && !self.status.contains_key(scope) {
+            self.checked = None;
+        }
+    }
+
     pub fn tablet_only(&self, scope: &str) -> bool {
         self.may_defer() && matches!(self.status.get(scope), Some(Some(State::Tablet)))
     }
@@ -57,6 +65,46 @@ impl Window {
             }
         }
     }
+}
+
+#[test]
+fn registration_expires_only_an_unknown_scope_without_granting_access() {
+    let mut window = Window::default();
+    let now = Instant::now();
+    window.connected(true);
+    window.checked = Some(now);
+    window.status.insert("held".into(), Some(State::Tablet));
+    window.status.insert("online".into(), None);
+    for scope in ["held", "online"] {
+        window.registered(scope);
+        assert_eq!(window.checked, Some(now));
+    }
+    window.registered("first");
+    window.registered("second");
+    assert_eq!(window.checked, None);
+    assert!(window.held("held") && window.held("first") && window.held("second"));
+    assert!(window.available("online"));
+    // A partial reply cannot release other writers or force a second
+    // survey for a known hold.
+    window.record(
+        ["first"],
+        Report {
+            free: true,
+            limit: 0,
+            paused: false,
+            capacity: false,
+            status: vec![],
+            checks: vec![],
+        },
+    );
+    window.checked = Some(now);
+    window.registered("first");
+    assert!(window.available("first") && window.held("second") && window.held("held"));
+    assert_eq!(window.checked, Some(now));
+    window.connected(false);
+    window.checked = Some(now);
+    window.registered("third");
+    assert_eq!(window.checked, Some(now));
 }
 
 pub(super) fn opened(meta: &serde_json::Value) -> u64 {

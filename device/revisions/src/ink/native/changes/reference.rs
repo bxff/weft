@@ -63,3 +63,107 @@ fn archived_comparator_and_migration_decisions() {
         "516093304b1286a8eb0addf53c9be3cb7140d499a1eaad5e5f59536a2a46760e"
     );
 }
+
+// The signed page stays byte-exact until the reader saves it. After
+// the first native save the opening style is a one-clock deletion.
+#[test]
+fn archived_format_origins() {
+    let raw = include_bytes!("../../../../../../fixtures/format-origin.rm");
+    let reopened = include_bytes!("../../../../../../fixtures/format-origin-reopened.rm");
+    fn rows(bytes: &[u8]) -> &[u8] {
+        let mut rest = bytes.strip_prefix(HEADER).unwrap();
+        loop {
+            let frame = read_block(&mut rest).unwrap();
+            if frame.header[3] == 7 {
+                let mut root = frame.payload.strip_prefix(&[0x1f, 0, 0]).unwrap();
+                let mut paragraph = sub(&mut root, 0x2c).unwrap();
+                return sub(&mut paragraph, 0x1c).unwrap();
+            }
+        }
+    }
+    let original = native_changes(None, raw).unwrap();
+    let cp = native_apply(None, std::slice::from_ref(&original)).expect("replay full page");
+    assert_eq!(original.original().unwrap(), raw);
+    assert_eq!(rows(cp.page()), rows(raw));
+    assert!(cp.max_clock() >= 301);
+    assert_eq!(cp, native_apply(Some(&cp), &[]).unwrap());
+    assert_eq!(cp, native_apply(Some(&cp), &[original]).unwrap());
+    let save = native_changes(Some(raw), reopened).unwrap();
+    let next = native_apply(Some(&cp), &[save]).expect("follow native writer");
+    assert_eq!(rows(next.page()), rows(reopened));
+    assert!(next.max_clock() >= 301);
+    assert_eq!(next, native_apply(Some(&next), &[]).unwrap());
+    for (left, right) in [(&cp, &next), (&next, &cp)] {
+        let after = native_merge(left, right).unwrap();
+        assert_eq!(after, next);
+    }
+}
+
+#[test]
+fn a_checkpoint_cannot_invent_a_formatting_witness() {
+    let raw = include_bytes!("../../../../../../fixtures/format-origin.rm");
+    let saved = include_bytes!("../../../../../../fixtures/format-origin-reopened.rm");
+    let first = native_changes(None, raw).unwrap();
+    let rewrite = native_changes(Some(raw), saved).unwrap();
+    let cp = native_apply(None, &[first, rewrite]).unwrap();
+    assert!(!cp.needs_original_replay());
+    let CheckpointRules::Formatting(_, rows) = &cp.rules else {
+        panic!("missing omitted row");
+    };
+    assert_eq!(rows.len(), 1);
+    let marker = rows[0].to_vec();
+    assert_eq!(&marker[..8], &[0x2f, 2, 0xad, 2, 0x3f, 1, 0xad, 2]);
+    for (index, value) in [
+        (1, 0),                // no real writer
+        (1, 1),                // no adjacent deletion in this column
+        (5, 2),                // a future reference to the same writer
+        (6, 0xac),             // an earlier clock
+        (6, 0xae),             // a clock beyond the authenticated high-water mark
+        (marker.len() - 4, 1), // an opening command
+    ] {
+        let mut altered = cp.clone();
+        let CheckpointRules::Formatting(_, rows) = &mut altered.rules else {
+            unreachable!()
+        };
+        rows[0][index] = value;
+        assert!(altered.needs_original_replay(), "marker byte {index}");
+        assert!(native_apply(Some(&altered), &[]).is_none());
+    }
+    for bytes in [Vec::new(), marker[..marker.len() - 1].to_vec(), vec![0; 65]] {
+        let mut altered = cp.clone();
+        let CheckpointRules::Formatting(_, rows) = &mut altered.rules else {
+            unreachable!()
+        };
+        rows[0] = bytes.into();
+        assert!(altered.needs_original_replay());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reproduce_prior_installed_formatting_bytes() {
+    let mut raw = include_bytes!("../../../../../../fixtures/format-origin.rm").to_vec();
+    raw[0x17e..0x184].copy_from_slice(&[0, 0, 0x4f, 1, 0xad, 2]);
+    let saved = include_bytes!("../../../../../../fixtures/format-origin-reopened.rm");
+    let first = native_apply(None, &[native_changes(None, &raw).unwrap()]).unwrap();
+    assert!(first.prior_projection().is_none());
+    let page = native_apply(Some(&first), &[native_changes(Some(&raw), saved).unwrap()]).unwrap();
+    let old: NativeCheckpoint = postcard::from_bytes(include_bytes!(
+        "../../../../../../fixtures/format-origin-v1.postcard"
+    ))
+    .unwrap();
+    assert_ne!(page.page(), old.page());
+    let prior = page.prior_projection().expect("previous physical spelling");
+    assert_eq!(prior.as_slice(), old.page());
+    assert_eq!(
+        hex::encode(Sha256::digest(&prior)),
+        "7a5cd9bbd98c43ed1ca91a55a76240de5a61497f48864c716fb979142af086c2"
+    );
+    assert!(old.prior_projection().is_none());
+    let mut bad = page.clone();
+    let CheckpointRules::Formatting(_, rows) = &mut bad.rules else {
+        panic!("missing row")
+    };
+    rows[0][1] = 0;
+    assert!(bad.prior_projection().is_none());
+}

@@ -1,7 +1,7 @@
 //! Produce disposable checkpoints on idle. Neither a checkpoint nor a failed
 //! attempt can acknowledge a save or change the tablet's installed selection.
 use super::*;
-use log::{Log, Objects};
+use log::{Log, Objects, PublicationSummary};
 use std::{sync::MutexGuard, time::Instant};
 
 const INTERVAL: usize = 256;
@@ -13,6 +13,8 @@ pub(super) struct Progress {
     inspected: usize,
     pending_bytes: u64,
     latest: Option<String>,
+    // An inventory ID is only a hint to check an existing summary at idle.
+    pub(super) advertised: Option<String>,
     failed: Option<(String, Instant)>,
 }
 
@@ -26,15 +28,21 @@ impl Progress {
     }
 
     fn due(&self, j: &Journal) -> bool {
-        if !j.log().can_checkpoint() {
-            return false;
-        }
+        j.log().can_checkpoint()
+            && (self.interval_due(j)
+                || self.advertised.is_some()
+                    && self.advertised != self.latest
+                    && j.log().revised_projection())
+    }
+
+    fn interval_due(&self, j: &Journal) -> bool {
         let new = j.ids().len().saturating_sub(self.count);
         new >= INTERVAL
             || new > 0 && self.pending_bytes + j.edit_bytes(self.inspected, &[]) >= EDIT_BYTES
     }
 
     fn record(&mut self, id: String, count: usize, inspected: usize, pending_bytes: u64) {
+        self.advertised = None;
         self.latest = Some(id);
         self.count = count;
         self.inspected = inspected;
@@ -43,7 +51,7 @@ impl Progress {
 }
 
 impl Feed {
-    async fn summary(&self, id: &str, vault: Vault) -> io::Result<(Vec<Have>, String, usize)> {
+    async fn summary(&self, id: &str, vault: Vault) -> io::Result<PublicationSummary> {
         let mut log = Log::new(vault);
         let get = |id: &str| self.client.get(format!("{}/objects/{id}", self.url));
         let bytes = self.request(get(id), 4 << 20).await?;
@@ -60,8 +68,8 @@ impl Feed {
             objects.insert(piece, data);
         }
         tokio::task::spawn_blocking(move || {
-            log.resume(&id, &objects).map_err(io::Error::other)?;
-            Ok((log.have(), log.tag(), log.versions().len()))
+            log.summary_for_publication(&id, &objects)
+                .map_err(io::Error::other)
         })
         .await
         .map_err(io::Error::other)?
@@ -112,7 +120,12 @@ impl Relay {
             .publish_checkpoint(disk, &tag, count, generation, vault)
             .await;
         self.checkpoint.failed = result.is_err().then(|| (tag, Instant::now()));
-        result
+        // A peer won the publish race. Leave its receipt alone and
+        // reconsider on the next ordinary exchange, with the same backoff.
+        match result {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            result => result,
+        }
     }
 
     async fn publish_checkpoint(
@@ -127,6 +140,8 @@ impl Relay {
             j.require_agreement()?;
             if j.ids().len() != count
                 || self.feed.generation.load(Ordering::Acquire) != generation
+                || !j.fully_confirmed()
+                || j.awaiting_key()
                 || j.interrupted()
                 || j.confirmed_head().as_deref() != Some(tag)
             {
@@ -140,6 +155,8 @@ impl Relay {
         }
         // After a restart, or after a browser publishes, verify the most
         // recent checkpoint before deciding how many saves still need one.
+        self.checkpoint.advertised = inventory.checkpoints.first().cloned();
+        let mut refused = None;
         for id in inventory.checkpoints.iter().take(2) {
             if Some(id) == self.checkpoint.latest.as_ref() {
                 break;
@@ -148,7 +165,19 @@ impl Relay {
                 // Thinning can expire the manifest between inventory and
                 // download. Try the newest remaining entry in that inventory.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                result => result?,
+                Ok(PublicationSummary::Obsolete(selection)) => {
+                    // A missing latest manifest may already have been
+                    // replaced. The fallback is only useful for accounting.
+                    if Some(id) != inventory.checkpoints.first()
+                        || !self.agreement.verified(tag, generation)
+                    {
+                        return Ok(());
+                    }
+                    refused = Some((selection, format!("{tag}:{id}")));
+                    break;
+                }
+                Ok(PublicationSummary::Current { have, tag, count }) => (have, tag, count),
+                Err(error) => return Err(error),
             };
             let j = lock(disk)?;
             current(&j)?;
@@ -170,24 +199,42 @@ impl Relay {
         let snapshot = {
             let j = lock(disk)?;
             current(&j)?;
+            // A disappeared object or a new inventory is not proof that a
+            // small book needs a new checkpoint. Only a verified refusal
+            // may advance the normal count/size schedule.
+            if refused.is_none() && !self.checkpoint.interval_due(&j) {
+                self.checkpoint.advertised = None;
+                return Ok(());
+            }
             j.log().clone()
         };
-        let (info, objects) =
-            tokio::task::spawn_blocking(move || snapshot.checkpoint(&crate::random()?, generation))
-                .await
-                .map_err(io::Error::other)?
-                .map_err(io::Error::other)?;
+        let (proof, guard) = refused.unzip();
+        let (info, objects) = tokio::task::spawn_blocking(move || {
+            // Compare the refused selection on the one snapshot we already
+            // need to seal, outside the journal lock, before any upload.
+            if let Some(selection) = proof {
+                selection.check(&snapshot)?;
+            }
+            snapshot.checkpoint(&crate::random()?, generation)
+        })
+        .await
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
         for (id, bytes) in objects {
             current(&*lock(disk)?)?;
             self.feed.stage_object(&id, bytes, generation).await?;
         }
         current(&*lock(disk)?)?;
-        let req = self
+        let mut req = self
             .feed
             .client
             .post(format!("{}/checkpoints", self.feed.url))
             .header("content-type", "application/json")
             .body(serde_json::to_vec(&info)?);
+        if let Some(guard) = guard {
+            // The save tag alone cannot detect a concurrent replacement.
+            req = req.header("if-match", guard);
+        }
         let reply = self.feed.write(req, 1024, None).await?;
         if serde_json::from_slice::<serde_json::Value>(&reply)?["ok"] != true {
             return Err(invalid());

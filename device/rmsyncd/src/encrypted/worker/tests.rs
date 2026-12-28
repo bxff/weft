@@ -119,6 +119,10 @@ impl Fixture {
     }
 
     async fn step(&mut self, worker: &mut Worker) -> io::Result<()> {
+        self.poll(worker, None).await
+    }
+
+    async fn poll(&mut self, worker: &mut Worker, root: Option<&relay::Signal>) -> io::Result<()> {
         let copy = Local {
             state: &self.state,
             writer: Some(&self.writer),
@@ -126,7 +130,7 @@ impl Fixture {
             wake: &self.signal.wake,
             deliver: true,
         };
-        worker.advance(&mut self.book, copy, &self.signal).await
+        worker.poll(&mut self.book, copy, &self.signal, root).await
     }
 
     fn interrupted(&self) -> io::Result<()> {
@@ -170,6 +174,41 @@ async fn privacy_and_free_changes_interrupt_idle_work_without_queuing_retries() 
             .await
             .unwrap();
     }
+    Ok(())
+}
+
+fn notified(signal: &relay::Signal) -> bool {
+    let waiting = signal.received.notified();
+    tokio::pin!(waiting);
+    waiting.as_mut().enable()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registered_paused_writer_records_ink_without_waking_discovery() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let mut worker = Worker::default();
+    let root = relay::Signal::new(&f.book.journal.lock().unwrap());
+    f.step(&mut worker).await?;
+    f.signal.pause(true);
+    let before = f.signal.report_state();
+    let length = f.book.journal.lock().unwrap().ids().len();
+    fs::write(f.page(), DIVERGED)?;
+    f.poll(&mut worker, Some(&root)).await?;
+    assert_eq!(f.signal.report_state(), before);
+    assert_eq!(f.book.journal.lock().unwrap().ids().len(), length + 1);
+    assert!(
+        !notified(&root),
+        "A Free hold is not a failed first publication"
+    );
+    // A missed status sample must still be delivered without another save.
+    {
+        let _busy = f.book.journal.lock().unwrap();
+        assert!(!f.signal.sample(&f.book.journal));
+    }
+    f.poll(&mut worker, Some(&root)).await?;
+    assert!(notified(&root));
+    f.poll(&mut worker, Some(&root)).await?;
+    assert!(!notified(&root));
     Ok(())
 }
 
@@ -733,6 +772,52 @@ async fn confirming_an_exact_local_echo_also_installs_an_independent_peer_edit()
     assert!(fs::read(f.page())? == f.projection);
     assert!(FileStamp::from_metadata(&path.symlink_metadata()?).unwrap() == before);
     assert!(!f.book.journal.lock().unwrap().needs_install(&f.writer));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_receipt_cannot_release_the_capture_wake_or_hide_another_status_event() -> io::Result<()>
+{
+    let mut f = Fixture::new()?;
+    let mut worker = Worker::default();
+    let root = relay::Signal::new(&f.book.journal.lock().unwrap());
+    f.step(&mut worker).await?;
+    f.signal.pause(true);
+    fs::write(f.page(), DIVERGED)?;
+    f.step(&mut worker).await?;
+    {
+        let mut log = f.book.journal.lock().unwrap();
+        f.signal.wait_for_capture(Some(&log));
+        let before = log.progress();
+        let count = log.ids().len();
+        let inventory = log.inventory();
+        log.confirm(&inventory)?;
+        assert!(log.progress() > before);
+        assert_eq!(log.ids().len(), count);
+        assert!(!f.signal.registration_changed(&log, &f.book.library));
+    }
+    for _ in 0..8 {
+        f.poll(&mut worker, Some(&root)).await?;
+        assert!(!notified(&root));
+    }
+    // Another writer may have posted a wake already. Never drain it.
+    root.received.notify_one();
+    f.poll(&mut worker, Some(&root)).await?;
+    assert!(notified(&root));
+    fs::write(
+        f.state.store.xochitl_dir.join(format!("{DOC}.pagedata")),
+        b"Blank\n",
+    )?;
+    f.poll(&mut worker, Some(&root)).await?;
+    assert!(notified(&root));
+    let count = f.book.journal.lock().unwrap().ids().len();
+    fs::write(
+        f.state.store.xochitl_dir.join(format!("{DOC}.pagedata")),
+        b"Another\n",
+    )?;
+    f.poll(&mut worker, Some(&root)).await?;
+    assert!(f.book.journal.lock().unwrap().ids().len() > count);
+    assert!(!notified(&root));
     Ok(())
 }
 

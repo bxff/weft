@@ -19,6 +19,7 @@ import { json, Stream } from './stream'
 import { startCloud } from '../../apps/cloud/src/server'
 import { CloudStore } from '../../apps/cloud/src/store'
 import { verifiedFixture } from '../../apps/cloud/test/relay-fixture'
+import { identity, manifest } from '../../apps/cloud/test/pack-fixture'
 import { testDatabase } from '../../apps/cloud/test/postgres'
 import init, { Blobs, ClientLog, EditSet, missing_ranges, PreviousLog, Vault } from '../target/revisions/weft_revisions.js'
 
@@ -637,7 +638,7 @@ for (const listed of [true, false]) test('an offline tablet open preserves a con
         } finally { browser.close() }
     }), 60_000)
 
-test('registration continues for another notebook while a first page waits for its photo', () =>
+test('registration continues for formatted text and an offline pen across restart while a photo is missing', () =>
     trial(async ({ tablet, peer, sync }) => {
         const root = peer()
         const from = await root.publish([['directory', encode([])]])
@@ -653,19 +654,53 @@ test('registration continues for another notebook while a first page waits for i
             waitingScope = readdirSync(path).find(s => /^[a-f0-9]{32}$/.test(s) && records(join(path, s)) > 0) ?? ''
             return !!waitingScope
         })
-        const other = tablet.document([[page, blank(page)]])
-        const listed = async (doc: string) => {
+        const formatted = await Bun.file('fixtures/format-origin.rm').bytes()
+        const text = tablet.document([[page, formatted]])
+        const first = blank(page), second = pen(first, 20, page).ink
+        const other = tablet.document([[page, first]])
+        const listed = (doc: string) => root.entries().find(e => e.document === doc)
+        await tablet.until('independent listings', async () => {
             await root.pull()
-            return root.entries().some(e => e.document === doc)
-        }
-        await tablet.until('independent listing', () => listed(other))
-        expect(await listed(waiting)).toBe(false)
+            return !!listed(text) && !!listed(other)
+        })
+        expect(listed(waiting)).toBeUndefined()
+        const textKey = listed(text)!.book!, penKey = listed(other)!.book!
+        const textBook = peer(textKey), penBook = peer(penKey)
+        expect(await textBook.pull()).toEqual([textKey.revision])
+        expect(textBook.log.pending()).toEqual([])
+        expect(bytes(textBook.read(page + '/ink'))).toEqual(bytes(formatted))
+        expect(await penBook.pull()).toEqual([penKey.revision])
+
+        // Reopen the incomplete registration alongside an unrelated offline pen.
+        await tablet.stop()
+        writeFileSync(join(tablet.live, other, page + '.rm'), second)
+        tablet.start()
+        await tablet.until('independent pen after restart', async () => (await penBook.pull()).length === 2)
+        await root.pull()
+        expect(listed(waiting)).toBeUndefined()
+        const edits = penBook.log.versions()
+        expect(penBook.log.changed(edits[1]!)).toEqual([page + '/ink'])
+        expect(bytes(penBook.read(page + '/ink', penKey.revision))).toEqual(bytes(first))
+        expect(bytes(penBook.read(page + '/ink'))).toEqual(bytes(second))
+        expect(readFileSync(join(tablet.live, text, page + '.rm'))).toEqual(bytes(formatted))
         expect(await peer({ library: waitingScope, key: secret() }).pull()).toHaveLength(0)
         writeFileSync(join(tablet.live, waiting, page, filename), photo)
-        await tablet.until('completed listing', () => listed(waiting))
-        const book = peer(root.entries().find(e => e.document === waiting)!.book!)
+        await tablet.until('completed listing', async () => {
+            await root.pull()
+            return !!listed(waiting)
+        })
+        expect(listed(text)!.book).toEqual(textKey)
+        expect(listed(other)!.book).toEqual(penKey)
+        expect(await textBook.pull()).toEqual([textKey.revision])
+        expect(await penBook.pull()).toEqual(edits)
+        const key = listed(waiting)!.book!
+        expect(key.library).toBe(waitingScope)
+        const book = peer(key)
         const versions = await book.pull()
         expect(versions).toHaveLength(2)
+        expect(versions[0]).toBe(key.revision)
+        expect(book.log.changed(versions[1]!)).toEqual([page + '/' + filename])
+        expect(book.read(page + '/' + filename, versions[0])).toBeUndefined()
         expect(bytes(book.read(page + '/ink', versions[0]))).toEqual(bytes(ink))
         expect(bytes(book.read(page + '/ink'))).toEqual(bytes(ink))
         expect(bytes(book.read(page + '/' + filename))).toEqual(bytes(photo))
@@ -939,6 +974,52 @@ test('a fresh profile restores native pages inside the original folder and valid
         expect(bytes(await Bun.file(pageFile).bytes())).toEqual(bytes(ink))
     }), 60_000)
 
+test('Free checks a new registration before sending its next pen save without waiting for idle', () =>
+    trial(async ({ tablet, cloud, peer, sync, intercept }) => {
+        const root = peer()
+        const from = await root.publish([['directory', encode([])]])
+        // Keep the author table stable for the exact-byte assertion.
+        const page = crypto.randomUUID(), author = page
+        const first = pen(blank(page), 10, author).ink
+        const doc = tablet.document([[page, first]])
+        const path = join(tablet.live, doc, page + '.rm')
+        const waiting = crypto.randomUUID()
+        tablet.document([[waiting, withImage(waiting).ink]])
+        let release!: () => void
+        const held = new Promise<void>(resolve => { release = resolve })
+        let checks = 0, uploads = 0
+        intercept(async request => {
+            if (request.url.endsWith('/append') && !request.url.endsWith('/' + root.key.library + '/append')) uploads++
+            const response = await cloud.fetch(request)
+            if (request.url.endsWith('/window')) {
+                checks++
+                await held
+            }
+            return response
+        })
+        tablet.start({ directory: { ...root.key, from }, sync })
+        const second = pen(first, 20, author).ink
+        try {
+            await tablet.until('healthy registration', async () => {
+                await root.pull()
+                return root.entries().some(entry => entry.document === doc)
+            })
+            writeFileSync(path, second)
+            await tablet.until('fresh policy for registered book', () => checks > 0, 3500)
+            await Bun.sleep(400)
+            expect(uploads).toBe(1) // No writer may use the missing or in-flight grant.
+        } finally { release() }
+        const book = peer(root.entries().find(entry => entry.document === doc)!.book!)
+        await tablet.until('first pen after registration', async () => (await book.pull()).length === 2, 4000)
+        const third = pen(second, 30, author).ink
+        writeFileSync(path, third)
+        await tablet.until('second pen without another survey', async () => (await book.pull()).length === 3, 4000)
+        expect(marks(book.read(page + '/ink')).sort((a, b) => a - b)).toEqual([10, 20, 30])
+        expect(readFileSync(path)).toEqual(bytes(third))
+        expect(checks).toBe(1)
+        expect(uploads).toBe(3)
+    }, true), 30_000)
+
 test('Free keeps a deferred notebook on the tablet and returns it alongside verified history', () =>
     trial(async ({ tablet, peer, sync, snapshot }) => {
         const root = peer(), prior = peer()
@@ -1035,30 +1116,46 @@ test('a restored writer counter cannot conceal a second signed save or stop anot
         expect(marks(await Bun.file(local).bytes())).toEqual([25])
     }), 60_000)
 
+async function checkpointBook(root: Peer, book: Peer, document: string, page: string, ink?: Uint8Array, edits = 4) {
+    const metadata = { type: 'DocumentType', visibleName: 'Checkpoint', parent: '' }
+    const content = { formatVersion: 2, fileType: 'notebook', cPages: {
+        uuids: [], pages: [{ id: page, idx: { value: 'aa', timestamp: '0:1' } }],
+    } }
+    const files: [string, Uint8Array][] = [
+        ['document', Buffer.from(document)], ['metadata', encode(metadata)], ['content', encode(content)],
+    ]
+    if (ink) files.push([page + '/ink', ink])
+    const revision = await book.publish(files)
+    // These inline content edits exceed the 1 MiB threshold before 256
+    // saves. Generic api/* test keys have no native file destination.
+    for (let i = 0; i < edits; i++) {
+        const extraMetadata = Object.fromEntries(Array.from({ length: 12 }, (_, n) =>
+            ['field-' + n, Buffer.from(crypto.getRandomValues(new Uint8Array(24 << 10))).toString('base64')]))
+        await book.publish([['content', encode({ ...content, extraMetadata })]])
+    }
+    const before = await book.inventory()
+    const from = await root.publish([['directory', encode([{
+        document, metadata: JSON.stringify(metadata), book: { ...book.key, revision, kind: 'notebook' },
+    }])]])
+    return { before, from }
+}
+
+async function openCheckpoint(fresh: Peer, id: string) {
+    const manifest = await (await fresh.call('objects/' + id)).bytes()
+    fresh.objects.add(id, manifest)
+    const pieces = fresh.log.checkpoint_objects(id, manifest)
+    for (const piece of pieces) fresh.objects.add(piece, await (await fresh.call('objects/' + piece)).bytes())
+    fresh.log.resume(id, fresh.objects)
+    return pieces
+}
+
 test('idle tablets compare the same saves and publish a reusable checkpoint only once', () =>
     trial(async ({ cloud, tablet, peer, sync, intercept }) => {
         const root = peer(), book = peer()
         const document = crypto.randomUUID(), page = crypto.randomUUID()
         const ink = pen(blank(page), 45, page).ink
-        const metadata = { type: 'DocumentType', visibleName: 'Checkpoint', parent: '' }
-        const content = { formatVersion: 2, fileType: 'notebook', cPages: {
-            uuids: [], pages: [{ id: page, idx: { value: 'aa', timestamp: '0:1' } }],
-        } }
-        const revision = await book.publish([
-            ['document', Buffer.from(document)], ['metadata', encode(metadata)], ['content', encode(content)], [page + '/ink', ink],
-        ])
-        // Each value stays inline. Four batches exceed the 1 MiB edit
-        // threshold without hitting the independent 256-save threshold.
-        for (let i = 0; i < 4; i++) {
-            await book.publish(Array.from({ length: 10 }, (_, n) =>
-                ['api/field-' + n, crypto.getRandomValues(new Uint8Array(30 << 10))]))
-        }
-        const before = await book.inventory()
-        const report = JSON.parse(book.log.agreement(secret(), before.generation))
-        await book.call('agreement', report)
-        const from = await root.publish([['directory', encode([{
-            document, metadata: JSON.stringify(metadata), book: { ...book.key, revision, kind: 'notebook' },
-        }])]])
+        const { before, from } = await checkpointBook(root, book, document, page, ink)
+        await book.call('agreement', JSON.parse(book.log.agreement(secret(), before.generation)))
         let reports = '', checkpoints = 0, published = '', reopened = false, expired = false
         const retired = 'ee'.repeat(32)
         intercept(async req => {
@@ -1089,11 +1186,7 @@ test('idle tablets compare the same saves and publish a reusable checkpoint only
         expect(after.checkpoints).toHaveLength(1)
         published = after.checkpoints[0]!
         const fresh = peer(book.key)
-        const manifest = await (await fresh.call('objects/' + published)).bytes()
-        fresh.objects.add(published, manifest)
-        for (const id of fresh.log.checkpoint_objects(published, manifest))
-            fresh.objects.add(id, await (await fresh.call('objects/' + id)).bytes())
-        fresh.log.resume(published, fresh.objects)
+        await openCheckpoint(fresh, published)
         expect(fresh.log.tag()).toBe(before.tag)
         expect(fresh.log.state_hash()).toBe(book.log.state_hash())
         expect(marks(fresh.read(page + '/ink'))).toEqual([45])
@@ -1104,7 +1197,153 @@ test('idle tablets compare the same saves and publish a reusable checkpoint only
         expect(expired).toBe(true)
         await Bun.sleep(350)
         expect(checkpoints).toBe(1)
+        expect(marks(readFileSync(join(tablet.live, document, page + '.rm')))).toEqual([45])
     }), 105_000)
+
+// Frozen prior-reader saves of format-origin.rm (right origin 1:301)
+// followed by format-origin-reopened.rm. The old signed checkpoint
+// projects 637 bytes. Replaying those same two saves yields 604.
+for (const scenario of ['small', 'large', 'concurrent'] as const)
+test(`idle tablets replace an obsolete formatting checkpoint once with ${scenario} history`, () =>
+    trial(async ({ cloud, tablet, peer, sync, intercept }) => {
+        const edits = scenario === 'large' ? 4 : 0
+        const old = JSON.parse(readFileSync(new URL('./previous-format.fixture.json', import.meta.url), 'utf8')) as {
+            saves: unknown[]; checkpoint: string; parts: Record<string, string>
+        }
+        const root = peer(), book = peer({ library: '3d'.repeat(16), key: '3e'.repeat(32) })
+        const document = crypto.randomUUID(), page = '11111111-1111-1111-1111-111111111111'
+        const ink = page + '/ink'
+        const rejected = peer(book.key)
+        for (const [id, data] of Object.entries(old.parts)) rejected.objects.add(id, Buffer.from(data, 'base64'))
+        expect(() => rejected.log.resume(old.checkpoint, rejected.objects)).toThrow('Read the original saves for this version')
+        expect(rejected.log.versions()).toHaveLength(0)
+        await book.call('append', { saves: old.saves })
+        expect(await book.pull()).toHaveLength(2)
+        const want = JSON.parse(book.log.have())
+        const originals = async () => (await (await book.call('read', { want })).json() as { saves: unknown[] }).saves
+        const rows = await originals()
+        expect(rows).toHaveLength(2)
+        expect(rows).toEqual(expect.arrayContaining(old.saves))
+        const projected = bytes(book.read(ink))
+        expect(projected).toHaveLength(604)
+
+        const { before, from } = await checkpointBook(root, book, document, page, undefined, edits)
+        expect(book.log.count()).toBe(3 + edits)
+        // A lone tablet also needs to recover. The small book has no
+        // comparison from a second device even after a successful retry.
+        if (scenario !== 'small') await book.call('agreement', JSON.parse(book.log.agreement(secret(), before.generation)))
+        // Stage the historical ciphertext on the real relay. A new transport
+        // signature leaves its original encrypted summary and receipts intact.
+        const stage = async (id: string, parts: Map<string, Uint8Array>) => {
+            const url = 'http://127.0.0.1:' + cloud.port + '/api/encrypted/v3/' + book.key.library + '/'
+            const headers = { 'x-device-token': sync.token }
+            for (const [name, body] of parts) {
+                const result = await fetch(url + 'objects/' + name, { method: 'PUT', headers, body: bytes(body) })
+                if (!result.ok) throw Error('Object staging failed with status ' + result.status)
+            }
+            const refs = [...parts.keys()].filter(key => key !== id).sort()
+            const result = await fetch(url + 'checkpoints', {
+                method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
+                body: JSON.stringify(manifest(identity(), book.key.library, id, refs)),
+            })
+            if (!result.ok) throw Error('Checkpoint publication failed with status ' + result.status)
+        }
+        await stage(old.checkpoint, new Map(Object.entries(old.parts).map(([key, data]) => [key, Buffer.from(data, 'base64')])))
+        expect((await book.inventory()).checkpoints).toEqual([old.checkpoint])
+        // A usable second candidate would otherwise suppress replacement
+        // until the next threshold. Only the stale candidate should be read.
+        const fallback = book.log.checkpoint(secret(), 0), other = JSON.parse(fallback.info()).id
+        const blobs = fallback.blobs()
+        const parts = new Map(blobs.ids().map(id => [id, blobs.take(id)]))
+        blobs.free()
+        let obsolete = 0, reused = 0, uploads = 0, published = '', reopened = false
+        let blocked = scenario !== 'concurrent', fault = false
+        const expired = 'ee'.repeat(32)
+        const attempts: [string | null, number][] = []
+        const outstanding = new Set<string>()
+        intercept(async req => {
+            const op = req.url.split('/' + book.key.library + '/')[1]
+            if (op === 'agreement' && scenario === 'small' && blocked) {
+                fault = true
+                return new Response('', { status: 409 })
+            }
+            if (op?.startsWith('objects/') && req.method === 'PUT') uploads++
+            if (op?.startsWith('objects/') && req.method === 'GET') {
+                const id = op.slice('objects/'.length)
+                if (id === old.checkpoint) obsolete++
+                if (id === expired) {
+                    fault = true
+                    return new Response('', { status: 404 })
+                }
+                if (id === other && scenario !== 'concurrent') {
+                    reused++
+                    return new Response(bytes(parts.get(id)))
+                }
+            }
+            if (op === 'checkpoints' && scenario === 'concurrent' && !attempts.length) {
+                // A different client finished its upload first. The save tag
+                // alone cannot distinguish the two publications.
+                await stage(other, parts)
+            }
+            const output = await cloud.fetch(req)
+            if (op === 'checkpoints') attempts.push([req.headers.get('if-match'), output.status])
+            if (op === 'inventory' && output.ok) {
+                const inventory = await output.json() as { checkpoints: string[] }
+                if (blocked && scenario === 'large') inventory.checkpoints.unshift(expired)
+                if (inventory.checkpoints[0] === old.checkpoint && scenario !== 'concurrent') inventory.checkpoints.push(other)
+                return Response.json(inventory)
+            }
+            if (op?.startsWith('objects/') && req.method === 'GET' && output.ok) {
+                const id = op.slice('objects/'.length)
+                if (id === published) reopened = true
+                outstanding.delete(id)
+            }
+            return output
+        })
+        tablet.start({ directory: { ...root.key, from }, sync })
+        if (blocked) {
+            await tablet.until('failed agreement or vanished latest manifest', () => fault, 45_000)
+            await Bun.sleep(1000)
+            await tablet.stop()
+            expect(uploads).toBe(0)
+            expect(attempts).toEqual([])
+            expect((await book.inventory()).checkpoints).toEqual([old.checkpoint])
+            blocked = false
+            obsolete = 0
+            tablet.start()
+        }
+        await tablet.until('replacement published from original saves', () => attempts.length > 0, 45_000)
+        expect(attempts).toEqual([[before.tag + ':' + old.checkpoint, scenario === 'concurrent' ? 412 : 200]])
+        await tablet.stop()
+        const after = await book.inventory()
+        expect(after.tag).toBe(before.tag)
+        expect(after.have).toEqual(before.have)
+        published = after.checkpoints[0]!
+        if (scenario === 'concurrent') expect(published).toBe(other)
+        else expect([old.checkpoint, other]).not.toContain(published)
+        expect(after.checkpoints).toEqual([published, old.checkpoint])
+        const fresh = peer(book.key)
+        for (const id of await openCheckpoint(fresh, published)) outstanding.add(id)
+        const replay = peer(book.key)
+        expect(await replay.pull()).toEqual(book.log.versions())
+        expect(fresh.log.versions()).toEqual(book.log.versions())
+        expect(fresh.log.state_hash()).toBe(replay.log.state_hash())
+        expect(bytes(fresh.read(ink))).toEqual(projected)
+        expect(bytes(replay.read(ink))).toEqual(projected)
+        tablet.start()
+        await tablet.until('replacement checked after restart', () => reopened && !outstanding.size, 40_000)
+        const path = join(tablet.live, document, page + '.rm')
+        expect(readFileSync(path)).toEqual(projected)
+        const next = pen(projected, 77, page).ink
+        await book.publish([[ink, next]])
+        await tablet.until('new stroke installed after restart', () => marks(readFileSync(path)).includes(77))
+        expect(readFileSync(path)).toEqual(bytes(book.read(ink)))
+        expect(obsolete).toBe(1)
+        expect(reused).toBe(0)
+        expect(attempts).toHaveLength(1)
+        expect(await originals()).toEqual(rows)
+        expect((await book.inventory()).checkpoints).toEqual([published, old.checkpoint])
+    }), 140_000)
 
 // Captured by cfc14857's Journal. Saves 0 and 1 are the original blank
 // notebook and tablet attachment. Save 2 changes the template remotely, 3

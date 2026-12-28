@@ -4,6 +4,19 @@ use crate::{native_capture::rename_new, server::AppState, store::install_new_fil
 use std::os::unix::fs::PermissionsExt;
 use weft_revisions::catalogue::{complete, document_parent};
 
+// Raised before the first native file is staged. No other Unsupported
+// error (including an agreement mismatch) can stand in for this proof.
+#[derive(Debug)]
+pub(super) struct PendingDependency;
+
+impl std::fmt::Display for PendingDependency {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A native dependency is pending")
+    }
+}
+
+impl std::error::Error for PendingDependency {}
+
 // An unavailable stock destination can wait for another scan. A broken
 // or cyclic path is never safe. Staged writes still require a live parent.
 pub(super) fn destination_ready(
@@ -223,7 +236,7 @@ impl Notebook {
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "A native dependency is pending",
+                PendingDependency,
             ));
         }
         keys.retain(|key| !opaque::opaque(key));

@@ -6,11 +6,19 @@ use crate::log::{Batch, Log, Package, WriteContext};
 use crate::Vault;
 
 const INK: &str = "11111111-1111-1111-1111-111111111111/ink";
+const PHOTO: &str = "11111111-1111-1111-1111-111111111111/de000000-0000-4000-a000-000000000001.png";
 type Result<T> = std::result::Result<T, &'static str>;
 
 fn save(log: &Log, writer: u8, old: Option<&[u8]>, page: &[u8]) -> Result<Package> {
     let mut batch = Batch::default();
     batch.put(INK.into(), old.map(<[u8]>::to_vec), Some(page.to_vec()))?;
+    if old.is_none()
+        && !crate::ink::images(page)
+            .ok_or("unreadable photo registry")?
+            .is_empty()
+    {
+        batch.put(PHOTO.into(), None, Some(photo_png()))?;
+    }
     log.prepare(
         WriteContext::new(
             &[writer; 32],
@@ -35,12 +43,20 @@ fn page(log: &Log) -> Result<Vec<u8>> {
 }
 
 pub(super) fn check(inputs: [&[u8]; 2], expected: &[u8]) -> Result<()> {
+    check_from(&Scene::shared().file(false), inputs, expected)
+}
+
+pub(super) fn check_from(input: &[u8], inputs: [&[u8]; 2], expected: &[u8]) -> Result<()> {
     let vault = Vault::new(&[61; 16], &[62; 32])?;
     let mut base = Log::new(vault.clone());
-    let input = Scene::shared().file(false);
-    let first = save(&base, 1, None, &input)?;
+    let photos = crate::ink::images(input).ok_or("missing input registry")?;
+    let asset = (!photos.is_empty()).then(photo_png);
+    let first = save(&base, 1, None, input)?;
     receive(&mut base, &first)?;
     let before = page(&base)?;
+    if before != input {
+        return Err("the initial signed save changed the original bytes");
+    }
     let make = |(i, bytes): (usize, &[u8])| {
         if native_hash(&before).ok_or("base hash")? == native_hash(bytes).ok_or("input hash")? {
             return Ok(None);
@@ -51,13 +67,16 @@ pub(super) fn check(inputs: [&[u8]; 2], expected: &[u8]) -> Result<()> {
     // A single untouched native save keeps its exact wire bytes. Even
     // when writer slots normalize alike, a no-op must not rewrite them.
     let expected = if messages.iter().all(Option::is_none) {
-        if before != input || reopen(&input)?.page() != expected {
+        if reopen(input)?.page() != expected {
             return Err("an untouched file was rewritten");
         }
-        &input
+        input
     } else {
         expected
     };
+    let saves: Vec<_> = std::iter::once(&first)
+        .chain(messages.iter().flatten())
+        .collect();
     let mut reference = None;
     for [a, b] in [[0, 1], [1, 0]] {
         let mut live = Log::new(vault.clone());
@@ -76,14 +95,27 @@ pub(super) fn check(inputs: [&[u8]; 2], expected: &[u8]) -> Result<()> {
                 receive(peer, right)?;
             }
             let state = (peer.state_hash()?, peer.tag());
+            if peer.read("", PHOTO, |_| Err("unexpected external asset"))? != asset
+                || crate::ink::images(expected).as_ref() != Some(&photos)
+            {
+                return Err("lost photo bytes or changed registry");
+            }
             if page(peer)? != expected {
                 return Err("encrypted history changed the page");
             }
             if reference.get_or_insert(state.clone()) != &state {
                 return Err("delivery order changed the state or version");
             }
-            for retry in messages.iter().flatten() {
-                receive(peer, retry)?;
+            if !peer.pending().is_empty()
+                || peer.versions().len() != saves.len()
+                || saves.iter().any(|s| !peer.contains(&s.save.commitment))
+            {
+                return Err("signed saves do not match the delivered observations");
+            }
+            for retry in &saves {
+                if peer.receive(&retry.save, &retry.objects)? {
+                    return Err("duplicate delivery counted as a new save");
+                }
             }
             if state != (peer.state_hash()?, peer.tag()) || page(peer)? != expected {
                 return Err("duplicate delivery changed the result");

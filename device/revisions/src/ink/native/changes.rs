@@ -184,6 +184,10 @@ enum CheckpointRules {
     Reserved,
     Original,
     Moves(Vec<MoveEvidence>),
+    // A native save can omit a rejected formatting command. Keep
+    // that one row per conversion outside the installable bytes.
+    // Earlier tags keep their original encoding.
+    Formatting(Vec<MoveEvidence>, Vec<serde_bytes::ByteBuf>),
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -283,7 +287,7 @@ impl NativeCheckpoint {
         // genuine scene choice should raise a notice in History.
         let mut chosen = None;
         for record in &self.conversions {
-            let Some(source) = Source::read(record, true, Some(&NO_MOVES)) else {
+            let Some(source) = Source::read(record, true, Some((&NO_MOVES, &[]))) else {
                 return true;
             };
             let migration = source.migration;
@@ -305,35 +309,79 @@ impl NativeCheckpoint {
         } else {
             &self.conversions
         };
-        let frames = match &self.rules {
+        let (moves, omitted) = match &self.rules {
             CheckpointRules::Reserved => return None,
             CheckpointRules::Original => {
                 require(records.iter().all(|r| r.evidence.winners.is_empty()))?;
-                None
+                (None, None)
             }
-            CheckpointRules::Moves(groups) => {
-                require(groups.len() == records.len())?;
-                Some(groups)
+            CheckpointRules::Moves(groups) => (Some(groups), None),
+            CheckpointRules::Formatting(groups, rows) => {
+                require(rows.len() == records.len() && rows.iter().any(|row| !row.is_empty()))?;
+                (Some(groups), Some(rows))
             }
         };
-        Some(
-            records
-                .iter()
-                .enumerate()
-                .map(move |(i, r)| (r, true, Some(frames.map_or(&NO_MOVES, |groups| &groups[i])))),
-        )
+        require(moves.is_none_or(|v| v.len() == records.len()))?;
+        Some(records.iter().enumerate().map(move |(i, r)| {
+            let m = moves.map_or(&NO_MOVES, |groups| &groups[i]);
+            let row = omitted.map_or(&[][..], |rows| rows[i].as_ref());
+            (r, true, Some((m, row)))
+        }))
     }
 
-    // Before move witnesses, an erased placement could lose its original.
-    // Refetch those signed inputs. Other older summaries remain usable.
-    pub(crate) fn needs_move_replay(&self) -> bool {
-        match self.rules {
-            CheckpointRules::Original => self.inputs().is_none_or(|mut rows| {
-                rows.any(|(r, _, _)| without_erased_placements(&r.bytes).is_none())
-            }),
-            CheckpointRules::Moves(_) => native_apply(Some(self), &[]).as_ref() != Some(self),
-            CheckpointRules::Reserved => true,
-        }
+    // Recognize an installed file written before the formatter was
+    // corrected. Only the verified selection can supply the omitted row.
+    // This spelling is never an alternative history or agreement hash.
+    #[cfg(unix)]
+    pub(crate) fn prior_projection(&self) -> Option<Vec<u8>> {
+        require(self.has_omitted_format() && native_apply(Some(self), &[]).as_ref() == Some(self))?;
+        let sources = self
+            .inputs()?
+            .map(|(r, initial, frames)| Source::read(r, initial, frames))
+            .collect::<Option<Vec<_>>>()?;
+        let bytes = materialize::prior_page(&sources)?;
+        (bytes != self.page()).then_some(bytes)
+    }
+
+    pub(crate) fn has_omitted_format(&self) -> bool {
+        matches!(self.rules, CheckpointRules::Formatting(..))
+    }
+
+    // Checkpoint envelopes before the move and text extensions didn't
+    // carry all the evidence needed to resume a merge. This is only an
+    // idle-work hint, never permission to accept or replace a page.
+    #[cfg(any(target_arch = "wasm32", all(unix, feature = "relay")))]
+    pub(crate) fn extended_evidence(&self) -> bool {
+        matches!(self.rules, CheckpointRules::Moves(_) | CheckpointRules::Formatting(..))
+            // A subsequent edit may have supplied the missing origin.
+            // The split survives even though the omitted row is live again.
+            || self.view.evidence.text.has_split()
+            || self.conversions.iter().any(|r| r.evidence.text.has_split())
+    }
+
+    // V1 forgot which placement an erase retired. Its native bytes can
+    // still be read, but only the original saves can reconstruct the link.
+    pub(crate) fn predates_move_evidence(&self) -> bool {
+        matches!(self.rules, CheckpointRules::Original)
+            && std::iter::once(&self.view)
+                .chain(&self.conversions)
+                .any(|r| {
+                    !r.evidence.winners.is_empty() || without_erased_placements(&r.bytes).is_none()
+                })
+            && native_hash(self.page()).is_some()
+    }
+
+    // Refetch the signed inputs of a summary that cannot establish
+    // whether an erased placement or a formatting marker was live.
+    pub(crate) fn needs_original_replay(&self) -> bool {
+        let Some(mut inputs) = self.inputs() else {
+            return true;
+        };
+        let original = matches!(self.rules, CheckpointRules::Original);
+        inputs.any(|(r, _, _)| {
+            original && without_erased_placements(&r.bytes).is_none()
+                || r.evidence.text.check_cached_text(&r.bytes).is_none()
+        }) || !original && native_apply(Some(self), &[]).as_ref() != Some(self)
     }
 }
 
@@ -469,7 +517,8 @@ enum Include {
 
 // The last component is absent for a signed edit and present for a
 // checkpoint, even when that checkpoint contains no hidden movements.
-type Input<'a> = (&'a Records, bool, Option<&'a MoveEvidence>);
+type Witnesses<'a> = (&'a MoveEvidence, &'a [u8]);
+type Input<'a> = (&'a Records, bool, Option<Witnesses<'a>>);
 
 struct Source<'a> {
     records: &'a Records,
@@ -478,11 +527,13 @@ struct Source<'a> {
     initial: bool,
     checkpoint: bool,
     moves: &'a MoveEvidence,
+    omitted: &'a [u8],
 }
 
 impl<'a> Source<'a> {
-    fn read(records: &'a Records, initial: bool, frames: Option<&'a MoveEvidence>) -> Option<Self> {
+    fn read(records: &'a Records, initial: bool, frames: Option<Witnesses<'a>>) -> Option<Self> {
         let checkpoint = frames.is_some();
+        let (moves, omitted) = frames.unwrap_or((&NO_MOVES, &[]));
         let names = authors(&records.bytes)?;
         let mut data = records.bytes.strip_prefix(HEADER)?;
         let mut migration = None;
@@ -513,7 +564,8 @@ impl<'a> Source<'a> {
             migration: migration.unwrap_or_default(),
             initial,
             checkpoint,
-            moves: frames.unwrap_or(&NO_MOVES),
+            moves,
+            omitted,
         })
     }
 }
@@ -1252,8 +1304,11 @@ fn combine<'a>(
         require(seen.len() <= MAX_RECORDS)?;
         budget = budget
             .checked_sub(records.bytes.len())?
-            .checked_sub(checkpoint.map_or(0, |m| m.hidden.len()))?;
-        if let Some(m) = checkpoint {
+            .checked_sub(checkpoint.map_or(0, |(m, _)| m.hidden.len()))?;
+        if let Some((m, row)) = checkpoint {
+            // Three bounded IDs, one deletion length and one format field.
+            require(row.len() <= 64)?;
+            budget = budget.checked_sub(row.len())?;
             require(m.retired.len() <= MAX_RECORDS && m.hidden.len() <= MAX_BYTES)?;
             budget = budget.checked_sub(m.retired.len() * size_of::<Move>())?;
             if let Some(keys) = &m.plain {
@@ -1269,9 +1324,11 @@ fn combine<'a>(
     }
     let mut conversions = Vec::new();
     let mut frames = Vec::new();
+    let mut omitted = Vec::new();
     for sources in groups.into_values() {
         require(sources.iter().any(|s| s.initial))?;
-        let (page, hidden) = materialize::join(&sources, usage)?;
+        let (page, hidden, row) = materialize::join(&sources, usage)?;
+        omitted.push(serde_bytes::ByteBuf::from(row));
         conversions.push(page);
         frames.push(hidden);
     }
@@ -1281,12 +1338,15 @@ fn combine<'a>(
         let sources = conversions
             .iter()
             .zip(&frames)
-            .map(|(r, hidden)| Source::read(r, true, Some(hidden)))
+            .zip(&omitted)
+            .map(|((r, hidden), row)| Source::read(r, true, Some((hidden, row))))
             .collect::<Option<Vec<_>>>()?;
         materialize::join(&sources, usage)?.0
     };
     Some(NativeCheckpoint {
-        rules: if frames.iter().any(|m| m.plain.is_some())
+        rules: if omitted.iter().any(|row| !row.is_empty()) {
+            CheckpointRules::Formatting(frames, omitted)
+        } else if frames.iter().any(|m| m.plain.is_some())
             || !view.evidence.winners.is_empty()
             || conversions.iter().any(|r| !r.evidence.winners.is_empty())
         {
