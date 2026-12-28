@@ -4,7 +4,7 @@
  * baselines are unrounded. Editing swaps to the TipTap DOM (isEditing).
  */
 
-import { useMemo } from 'react'
+import { memo, useMemo } from 'react'
 
 /** Content bounds (ink) of the rendered lines, including empty lines'
  *  vertical extent. What the selection indicator hugs. */
@@ -31,13 +31,20 @@ import {
     graphemePaintSpans,
     layoutText,
     type LayoutParagraph,
+    type MeasureFn,
+    type StyleMetrics,
     metricsFor,
     penPositions,
+    svgTextParts,
 } from './text-metrics'
 import { nativeListMarker, nativeListProperty } from './native-list'
 import { richTextToLines, styleForNodeKind, type RichLine } from './device-text-richtext'
 import { DEVICE_TEXT_INK } from './device-text-style'
 import { nativeFontProfile } from './native-font-profile'
+import stockMarkerBounds from './stock-marker-bounds.generated.json'
+
+const markerBounds: Record<string, { left: number; right: number }> | undefined =
+    nativeFontProfile ? nativeFontProfile.numberedMarkerBounds : stockMarkerBounds
 
 interface SvgRun {
     /** One x per single-unit glyph, or one x for an entire shaped cluster. */
@@ -99,6 +106,31 @@ function toParagraph(line: RichLine): LayoutParagraph {
     }
 }
 
+// Advance numbering once per paragraph, including resets on non-list
+// paragraphs. Hit testing and the SVG must agree on the first marker pen.
+export function listMarker(
+    counters: number[], m: StyleMetrics, depth: number | undefined, measure: MeasureFn,
+): SvgLine['marker'] {
+    const text = nativeListMarker(counters, m.marker?.glyph, depth)
+    if (!text || !m.marker) return
+    if (m.marker.glyph !== '#') return { text, x: m.marker.xInk }
+    const pens = penPositions(text, m, undefined, measure)
+    let x = Math.round(m.indentInk - MARKER_RIGHT_GAP_INK - pens.end)
+    const bounds = markerBounds
+    if (bounds && pens.units.every(char => bounds[char])) {
+        let left = Infinity
+        let right = 0
+        for (const [index, char] of pens.units.entries()) {
+            const glyph = bounds[char]!
+            const pen = pens.xs[index]!
+            left = Math.min(left, pen + glyph.left)
+            right = Math.max(right, Math.ceil(pen) + glyph.right)
+        }
+        x = m.indentInk - 18 - Math.round(right - left)
+    }
+    return { text, x, xs: bounds ? pens.xs.map(pen => x + pen) : undefined }
+}
+
 export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[] {
     const lines = richTextToLines(richText)
     const paragraphs = lines.map(toParagraph)
@@ -113,7 +145,7 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
         const m = metricsFor(style, sizeCode, indentLevel)
         const xStart = m.indentInk > 0 ? m.indentInk : DEVICE_TEXT_LEFT_MARGIN_INK
         const full = line.text
-        const marker = nativeListMarker(counters, m.marker?.glyph, line.listDepth)
+        const marker = listMarker(counters, m, line.listDepth, measure)
         const paintSpans = graphemePaintSpans(spans)
         para.lineStarts.forEach((start, li) => {
             const end =
@@ -158,7 +190,7 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
                 y,
                 top: y - para.baselineOffsetInk,
                 bottom: y - para.baselineOffsetInk + para.lineStrideInk,
-                startX: m.checkbox?.xInk ?? m.marker?.xInk ?? xStart,
+                startX: li === 0 ? m.checkbox?.xInk ?? marker?.x ?? xStart : xStart,
                 endX: Math.max(lastGlyphEnd, xStart),
                 emInk: m.emInk,
                 weight: m.css.fontWeight ?? 400,
@@ -168,32 +200,13 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
             }
             if (li === 0) {
                 if (m.checkbox) sl.checkbox = { x: m.checkbox.xInk, checked: m.checkbox.checked }
-                else if (marker && m.marker) {
-                    if (style !== 10 && style !== 11) {
-                        // bullets/indent markers are start-anchored
-                        sl.marker = { text: marker, x: m.marker.xInk }
-                    } else {
-                        // numbered: right-aligned at indent - MARKER_RIGHT_GAP, x rounded to integer ink
-                        const pens = penPositions(marker, m, undefined, measure)
-                        let x = Math.round(m.indentInk - MARKER_RIGHT_GAP_INK - pens.end)
-                        const bounds = nativeFontProfile?.numberedMarkerBounds
-                        if (bounds && pens.units.every(char => bounds[char])) {
-                            let left = Infinity
-                            let right = 0
-                            for (const [index, char] of pens.units.entries()) {
-                                const glyph = bounds[char]!
-                                const pen = pens.xs[index]!
-                                left = Math.min(left, pen + glyph.left)
-                                right = Math.max(right, Math.ceil(pen) + glyph.right)
-                            }
-                            x = m.indentInk - 18 - Math.round(right - left)
-                        }
-                        sl.marker = { text: marker, x, xs: bounds ? pens.xs.map(pen => x + pen) : undefined }
-                    }
-                }
+                else if (marker) sl.marker = marker
             }
-            if (m.strike && lastGlyphEnd > xStart) {
-                sl.strike = { x0: xStart, x1: lastGlyphEnd }
+            // The stock text painter ends a checked rule at the last
+            // whole ink unit. Leave the fractional caret position intact.
+            if (m.strike) {
+                const x1 = nativeFontProfile ? lastGlyphEnd : Math.floor(lastGlyphEnd)
+                if (x1 > xStart) sl.strike = { x0: xStart, x1 }
             }
             out.push(sl)
         })
@@ -251,59 +264,57 @@ function Checkbox({ x, top, size, checked }: { x: number; top: number; size: num
     )
 }
 
+function textElements(line: SvgLine, marker?: SvgLine['marker']) {
+    const runs = marker ? [{ text: marker.text, xs: marker.xs ?? [marker.x] }] : line.runs
+    return svgTextParts(runs, line.emInk).map(({ text, x, scale, run }, index) => (
+        <text
+            key={index}
+            x={x}
+            transform={scale === 1 ? undefined : 'scale(' + scale + ' 1)'}
+            y={marker ? line.y + MARKER_BASELINE_DROP_INK : line.y}
+            fontSize={line.emInk}
+            fontFamily={line.family}
+            fontWeight={marker ? undefined : run.bold ? 700 : line.weight}
+            fontStyle={run.italic ? 'italic' : undefined}
+            fill={DEVICE_TEXT_INK}
+            xmlSpace={marker ? undefined : 'preserve'}
+            style={marker ? undefined : { whiteSpace: 'pre' }}
+        >
+            {text}
+        </text>
+    ))
+}
+
 /** Inner SVG content in ink units. Mount inside an <svg> or, scaled by
  *  RM_SCALE, inside tldraw's SVGContainer. Must share the ink strokes' SVG
  *  pipeline: on a separate layer, pixel snapping shifts text against ink
  *  during camera motion. */
-export function DeviceTextSvgContent({
+export const DeviceTextSvgContent = memo(function DeviceTextSvgContent({
     richText,
     widthInk,
     layoutGen,
+    band,
+    exporting,
 }: {
     richText: TLRichText
     widthInk: number
     layoutGen: number
+    band?: { top: number; bottom: number }
+    exporting?: boolean
 }) {
     const lines = useMemo(() => notesPaintLines(richText, widthInk, layoutGen), [richText, widthInk, layoutGen])
     return (
         // geometricPrecision: glyph outlines must scale like the ink paths.
         // The default hint-snaps glyphs to the device-pixel grid, re-quantizing
         // at every zoom step so text jitters against ink while zooming.
-        <g textRendering="geometricPrecision">
-            {lines.map((l, i) => (
+        // The native raster hides this group on the live canvas. It is
+        // absent from SDK exports, where the text itself must be visible.
+        <g textRendering="geometricPrecision" style={exporting ? { opacity: 1 } : undefined}>
+            {lines.map((l, i) => band && (l.bottom < band.top || l.top > band.bottom) ? null : (
                 <g key={i}>
-                    {l.marker && (
-                        <text
-                            x={l.marker.xs?.join(' ') ?? l.marker.x}
-                            y={l.y + MARKER_BASELINE_DROP_INK}
-                            fontSize={l.emInk}
-                            fontFamily={l.family}
-                            fill={DEVICE_TEXT_INK}
-                        >
-                            {l.marker.text}
-                        </text>
-                    )}
+                    {l.marker && textElements(l, l.marker)}
                     {l.checkbox && <Checkbox x={l.checkbox.x} {...checkboxBounds(l)} checked={l.checkbox.checked} />}
-                    {l.runs.map((r, j) =>
-                        r.text ? (
-                            <text
-                                key={j}
-                                x={r.xs.join(' ')}
-                                y={l.y}
-                                fontSize={l.emInk}
-                                fontFamily={l.family}
-                                fontWeight={r.bold ? 700 : l.weight}
-                                fontStyle={r.italic ? 'italic' : undefined}
-                                fill={DEVICE_TEXT_INK}
-                                // x-list is per glyph: collapsing whitespace
-                                // would shift every later glyph one slot left
-                                xmlSpace="preserve"
-                                style={{ whiteSpace: 'pre' }}
-                            >
-                                {r.text}
-                            </text>
-                        ) : null,
-                    )}
+                    {textElements(l)}
                     {l.strike && (
                         <line
                             x1={l.strike.x0}
@@ -318,4 +329,4 @@ export function DeviceTextSvgContent({
             ))}
         </g>
     )
-}
+})

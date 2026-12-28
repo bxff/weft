@@ -124,19 +124,25 @@ function checkColumn(bytes: Uint8Array, screen: Buffer, stock: ReturnType<typeof
         const current = observed.map(r => clean(r.runs.map(t => t.text).join('')))
         assert.equal(current.join(''), clean(words))
         if (JSON.stringify(current) !== JSON.stringify(expected.map(r => clean(r.text)))) wrap.push(i + 1)
-        else if (expected.length === 1) {
-            // This ASCII control emits a Td for every pen, including spaces.
-            // Subtract the row origin to isolate advances from indentation.
-            const pens = line.runs.flatMap(r => r.xs)
-            assert.equal(pens.length, ref.pens.length)
-            const a = advances[ref.em] ??= { count: 0, peak: 0, total: 0 }
+        else expected.forEach((row, k) => {
+            // Each stock line restarts its pen. The separator at a soft
+            // wrap is retained by the editor but has no printed PDF pen.
+            const actual = observed[k]!
+            const value = actual.runs.map(r => r.text).join('')
+            const xs = actual.runs.flatMap(r => r.xs)
+            assert.equal(xs.length, value.length)
+            assert.equal(value.trimEnd().replace(/\s+/g, ' '), row.text)
+            const pens = xs.slice(0, value.trimEnd().length)
+            assert.deepEqual([pens.length, pens[0], actual.emInk], [row.pens.length, row.x, row.em])
+            baseline = Math.max(baseline, Math.abs(row.y - actual.y))
+            const a = advances[row.em] ??= { count: 0, peak: 0, total: 0 }
             pens.forEach((x, j) => {
-                const d = Math.abs(x - pens[0]! - ref.pens[j]!)
+                const d = Math.abs(x - pens[0]! - row.pens[j]!)
                 a.count++
                 a.peak = Math.max(a.peak, d)
                 a.total += d
             })
-        }
+        })
         const marker = line.checkbox ? line.checkbox.checked ? '☑' : '☐' : line.marker?.text ?? ''
         const markerX = line.checkbox?.x ?? line.marker?.x
         assert.equal(line.family, expectedFamily(ref.em, nativeFontProfile))
@@ -178,13 +184,14 @@ function gaps(rgb: Buffer) {
     })
 }
 
-assert.deepEqual(process.argv.slice(2), [], 'Usage: bun apps/web/bench/tablet-typed.ts')
+const strict = process.argv[2] === '--strict'
+assert.deepEqual(process.argv.slice(2), strict ? ['--strict'] : [], 'Usage: bun apps/web/bench/tablet-typed.ts [--strict]')
 checked('stock.pdf', manifest.pdfSha256)
 const { roots, paths } = stockColumns()
 // Report this separately from immutable replay so an old checkout can
 // diagnose exactly which application rows still disagree with the stock UI.
 const styleDifferences: { name: string; rows: number[] }[] = []
-let totalCells = 0
+let totalCells = 0, totalPens = 0
 const input = checked('probe.rmdoc', manifest.archiveSha256)
 await inArchive(new Blob([Uint8Array.from(input)]), new AbortController().signal, async archive => {
     const content = [...archive.names].find(path => path.endsWith('.content'))!
@@ -205,8 +212,17 @@ await inArchive(new Blob([Uint8Array.from(input)]), new AbortController().signal
             const pixels = compare(stock, frame, rootCrop).grid
             console.log(JSON.stringify({ name, layout, pixels }))
             if (layout.style.length) styleDifferences.push({ name, rows: layout.style })
-            assert(layout.wrap.every(row => name === 'depth' && row === 12 || name === 'override' && row === 8))
-            assert(layout.baseline < (layout.wrap.length ? 76.02 : 0.02) && layout.markerOffset <= 7)
+            if (nativeFontProfile && !strict) {
+                assert(layout.wrap.every(row => name === 'depth' && row === 12 || name === 'override' && row === 8))
+                assert(layout.baseline < (layout.wrap.length ? 76.02 : 0.02) && layout.markerOffset <= 7)
+            } else {
+                assert.deepEqual(layout.wrap, [])
+                assert(layout.baseline < 0.02 && layout.markerOffset < 0.001)
+                for (const stats of Object.values(layout.advances)) {
+                    assert(stats.peak < 0.001)
+                    totalPens += stats.count
+                }
+            }
             assert(pixels.iou > 0.75 && pixels.mae < 2 && pixels.shifted > 15000)
             assert.equal(pixels.miss + pixels.extra, 0)
             continue
@@ -259,6 +275,7 @@ await inArchive(new Blob([Uint8Array.from(input)]), new AbortController().signal
     }
 })
 assert.equal(totalCells, 78)
+if (!nativeFontProfile || strict) assert.equal(totalPens, 1461)
 assert.deepEqual(styleDifferences, [], 'Marker, size, strike or origin disagrees with the stock typed page')
 // The editor module starts a maintenance timer. This CLI has finished its awaited reads.
 process.exit(0)

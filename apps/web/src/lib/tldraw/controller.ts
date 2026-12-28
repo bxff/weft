@@ -98,6 +98,7 @@ import {
     DEVICE_TEXT_LEFT_MARGIN_INK,
 } from './text-metrics'
 import { computeAnchorOffsets } from './text-anchor-layout'
+import { listMarker } from './device-text-svg'
 import { PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT, LEGACY_NOTEBOOK_HEIGHT, LEGACY_NOTEBOOK_WIDTH,
     PDF_INK_PER_PT, notebookPaper, notebookWidth } from '@weft/rm-ink/sheet'
 import { drawableRect, pdfHighlightRecord, type PdfHighlightShape } from './PdfHighlightShapeUtil'
@@ -2308,9 +2309,11 @@ export class StudioController {
         // per-LINE hit boxes (shape-space px): the shape is clickable on its
         // text and nowhere else — empty typed lines must not eat ink clicks
         const lines: { x: number; y: number; w: number; h: number }[] = []
+        const counters: number[] = []
         paragraphs.forEach((p, pi) => {
             const para = layout.paras[pi]!
             const m = metricsFor(p.style, p.sizeCode, p.indentLevel)
+            const marker = listMarker(counters, m, listDepthForParagraph(p), measure)
             const full = p.spans.map((s) => s.text).join('')
             para.lineStarts.forEach((start, li) => {
                 const end =
@@ -2318,7 +2321,7 @@ export class StudioController {
                 const lineText = full.slice(start, end).trimEnd()
                 // Empty checklist rows still have an editable marker. Blank
                 // body text remains transparent to ink selection.
-                const markerX = li === 0 ? m.checkbox?.xInk ?? m.marker?.xInk : undefined
+                const markerX = li === 0 ? m.checkbox?.xInk ?? marker?.x : undefined
                 if (!lineText && markerX === undefined) return
                 const leftInk =
                     markerX !== undefined

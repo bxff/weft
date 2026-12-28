@@ -9,10 +9,36 @@ import { imageFaces, imageFrame } from './tldraw/image-texture'
 import { PDF_INK_PER_PT, notebookPaper, notebookWidth } from '@weft/rm-ink/sheet'
 import { paragraphsToRichText } from './tldraw/device-text-richtext'
 import { buildSvgLines, checkboxBounds } from './tldraw/device-text-svg'
-import { MARKER_BASELINE_DROP_INK, nativeTextFontSpecs } from './tldraw/text-metrics'
+import { MARKER_BASELINE_DROP_INK, nativeTextFontSpecs, svgTextParts } from './tldraw/text-metrics'
+import { nativeFontProfile } from './tldraw/native-font-profile'
 import { computeAnchorOffsets } from './tldraw/text-anchor-layout'
 
 type Context = CanvasRenderingContext2D
+
+type CoverLine = ReturnType<typeof buildSvgLines>[number]
+
+function paintText(ctx: Context, line: CoverLine, marker?: CoverLine['marker']) {
+    const { family, emInk } = line
+    const y = marker ? line.y + MARKER_BASELINE_DROP_INK : line.y
+    // A staged profile paints counters with its natural shaping.
+    const runs = marker
+        ? [{ text: marker.text, xs: nativeFontProfile ? [marker.x] : marker.xs ?? [marker.x] }]
+        : line.runs
+    let previous: typeof runs[number] | undefined
+    for (const { run, x, text, scale } of svgTextParts(runs, emInk)) {
+        if (run !== previous) {
+            const style = marker ? '' : (run.italic ? 'italic ' : '') + (run.bold ? 700 : line.weight) + ' '
+            ctx.font = style + emInk + 'px ' + family
+            previous = run
+        }
+        // SVG x positions already compensate for the local horizontal
+        // scale. A single position can represent an entire grapheme.
+        if (scale !== 1) { ctx.save(); ctx.scale(scale, 1) }
+        if (x.includes(' ')) x.split(' ').forEach((pen, i) => ctx.fillText(text[i]!, Number(pen), y))
+        else ctx.fillText(text, Number(x), y)
+        if (scale !== 1) ctx.restore()
+    }
+}
 
 // Use the same measured lines and individual glyph positions as device-text.
 // Keep the preview out of the editor's live layout and undo caches.
@@ -27,22 +53,15 @@ async function textLayout(doc: RmDocument) {
         ctx.translate(text.posX, text.posY)
         ctx.fillStyle = ctx.strokeStyle = '#000'
         for (const line of lines) {
-            const { y, family, emInk, marker, checkbox, strike } = line
-            if (marker) {
-                ctx.font = emInk + 'px ' + family
-                ctx.fillText(marker.text, marker.x, y + MARKER_BASELINE_DROP_INK)
-            }
+            const { y, marker, checkbox, strike } = line
+            if (marker) paintText(ctx, line, marker)
             if (checkbox) {
                 const { top, size } = checkboxBounds(line)
                 ctx.lineWidth = 2.5
                 if (checkbox.checked) ctx.fillRect(checkbox.x, top, size, size)
                 else ctx.strokeRect(checkbox.x, top, size, size)
             }
-            for (const run of line.runs) {
-                ctx.font = (run.italic ? 'italic ' : '') + (run.bold ? 700 : line.weight) + ' ' + emInk + 'px ' + family
-                if (run.xs.length === 1) ctx.fillText(run.text, run.xs[0]!, y)
-                else run.xs.forEach((x, i) => ctx.fillText(run.text[i]!, x, y))
-            }
+            paintText(ctx, line)
             if (strike) ctx.fillRect(strike.x0, y - 10, strike.x1 - strike.x0, 1.6)
         }
         ctx.restore()
