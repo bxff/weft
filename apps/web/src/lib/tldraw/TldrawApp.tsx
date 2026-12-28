@@ -1,6 +1,7 @@
 import { hasUnresolvedLayer } from '@weft/sync-engine'
 import { downloadBytes } from '../download'
 import { PaperProInk } from './PaperProInk'
+import { PaperProPreview } from './PaperProPreview'
 import { DeviceTextDraft } from './DeviceTextDraft'
 import { DetachedActions } from './DetachedActions'
 
@@ -96,6 +97,7 @@ import {
     XBoxToolbarItem,
     useActions,
     useCurrentTranslation,
+    useDialogs,
     useEditor,
     useTranslation,
     useReadonly,
@@ -403,8 +405,9 @@ function NativeDownload({ download }: { download: () => void }) {
 
 /** The default main menu plus a "Download .rm" item: the native reMarkable v6
  *  page file, alongside tldraw's PNG/SVG/JSON exports. */
-function weftMainMenu(controller: StudioController, pageId: string, target?: HTMLElement, templates?: boolean) {
-    return function WeftMainMenu() {
+function weftMainMenu(controller: StudioController, notebook: NotebookPage, pageId: string, target?: HTMLElement, templates?: boolean) {
+    return function WeftMainMenu({ template }: { template?: string | undefined }) {
+        const { addDialog } = useDialogs()
         const editor = useEditor()
         const [, setLayersOpen] = useNotebookPanel('layers')
         const [, setTemplatesOpen] = useNotebookPanel('template')
@@ -430,6 +433,11 @@ function weftMainMenu(controller: StudioController, pageId: string, target?: HTM
                     <TldrawUiMenuContextProvider type="menu" sourceId="main-menu">
                         <TldrawUiMenuGroup id="weft-document">
                             <TldrawUiMenuSubmenu id="weft-file" label="File">
+                                <TldrawUiMenuItem id="paper-pro-preview" label="Paper Pro preview" readonlyOk
+                                    onSelect={() => void addDialog({
+                                        id: 'paper-pro-preview',
+                                        component: () => <PaperProPreview {...{ controller, notebook, template }} />,
+                                    })} />
                                 <NativeDownload download={async () => {
                                     const bytes = await controller.exportRmBytes()
                                     if (bytes) downloadBytes(bytes, `${pageId}.rm`, 'application/octet-stream')
@@ -754,8 +762,8 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
     }, [controller, editor, notebook, onController, failed])
 
     const canChangeTemplate = !!notebook.templates && !('readOnly' in notebook.templates && notebook.templates.readOnly)
-    const WeftMainMenu = useMemo(() => weftMainMenu(controller, pageId, menuTarget, canChangeTemplate),
-        [controller, pageId, menuTarget, canChangeTemplate])
+    const WeftMainMenu = useMemo(() => weftMainMenu(controller, notebook, pageId, menuTarget, canChangeTemplate),
+        [controller, notebook, pageId, menuTarget, canChangeTemplate])
 
     const components = useMemo(
         () => ({
@@ -781,7 +789,7 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
         [controller, preview],
     )
 
-    const { image, panel } = useTemplates(notebook.templates, canvasPage)
+    const { image, savedImage, panel } = useTemplates(notebook.templates, canvasPage)
     const underlay = useMemo(() => canvasPage && { geo: canvasPage, visiblePdf: notebook.paper?.data, template: image },
         [canvasPage, notebook, image])
     const splitOrder = useValue('split layer order', () => controller.splitGroupOrder.get(), [controller])
@@ -871,7 +879,7 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
                 >
                     {/* SDK layout slots unmount in focus mode. Notebook actions
                         and save status stay accessible through our header. */}
-                    {!preview && !pageBlocked && <><WeftMainMenu />{dock}</>}
+                    {!preview && !pageBlocked && <><WeftMainMenu template={savedImage} />{dock}</>}
                     {preview && textNotice && <div className="wf-dock">{textNotice}</div>}
                 </Tldraw>
             </CanvasPageContext.Provider>

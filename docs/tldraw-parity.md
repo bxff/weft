@@ -2,6 +2,18 @@
 
 Weft saves two related representations. The browser reloads editable tldraw records, including their relationships, from the page overlay. The stock notebook app reads native lines, text and image placements. A standalone `.rm` download contains the page. It cannot restore Weft's overlay, a source PDF or separate photo files. Editing a stroke on the tablet can change or detach its browser object. Reattachment is explicit.
 
+## Check a saved page before sending it
+
+Open **Editor menu → File → Paper Pro preview**. The dialog waits for pending edits to save, parses the same native bytes as **Download .rm**, then draws visible layers in native order. It uses the open notebook's photo files, template and PDF background. Those files remain separate from the page download. Close the dialog to keep editing the original shapes. Open it again to see later edits.
+
+The preview shows the writable page, including space below the first screen. **Actual pixels** displays each rendered pixel at one CSS pixel. A notice identifies pages reduced to stay within 8 million pixels and 8,192 pixels per side. Missing or unsupported photos and approximate older pen tools also get notices. Browser-only opacity does not hide native marks here.
+
+This is Weft's local Paper Pro model. It cannot predict panel reflectance or every font, brush and zoom difference on a particular tablet. The independent stock measurements below use saved captures. The [preview checks](../e2e/paper-pro-preview.spec.ts) compare every RGBA byte with a separate render of the File download in the same model. They cover blank pages, a fully faded rectangle, rotation, overlapping patterned and dotted ink, a fresh profile and a scrolling PDF. The [mixed page controls](../e2e/shape-opacity.spec.ts) check native text and highlighter pixels with a normal photo and a restricted one.
+
+```sh
+bunx playwright test e2e/paper-pro-preview.spec.ts e2e/shape-opacity.spec.ts --browser=all --workers=1
+```
+
 ## Paths and bindings
 
 This matrix uses the installed tldraw 5.7.0 schema and shape utilities. The native column describes the marks sent to the tablet. It does not imply a stock shape tool, a particular display response, or an exhaustive pixel test.
@@ -376,6 +388,8 @@ An unfamiliar image registry rectangle can hide part of the original file even w
 
 [Browser regressions](../e2e/shape-opacity.spec.ts) import a synthetic archive with a registry crop, inspect the clipboard selection and reopen in a fresh profile. They compare the original vertices and registry bytes in both native downloads. These tests and the [remote photo check](../e2e/photo-refresh.spec.ts) passed in Chromium, Firefox and WebKit. They do not establish on-device photo color accuracy.
 
+With `WEFT_TEST_PAGE_READER` set to the absolute path of a stock reader and writer, these cases also check the rewritten image and text. Across 51 generated preview and opacity downloads in three engines, the offline 3.29.1-1831 reader kept 3,948 live lines and their custom tags. All 18 photo and text observations kept their UVs, indices, registry flags and text spans. In six downloads the largest corner shift was 0.00000763 native units. The counts include repeated opens. This test checks page records only. It cannot verify photo pixels on the physical display.
+
 ## Moving stock pen marks
 
 The tablet's native v2 Fineliner can declare minimum version 2. On a translation, Weft adds the page displacement directly to the native samples and rounds once to the format's float32 coordinates. The editor's compressed relative path previously moved points by slightly different amounts, up to 0.0585 native units on the disposable pen stroke. A move replaces the live placement and retains its original move ID. Speed, direction, pressure, thickness, color, tag bytes, layer and ordering stay intact. The same rule applies to an unchanged stroke moved by its parent group, including a child translated along a rotated parent's axis. A new path, rotation or resize still needs new geometry. Unknown line headers now survive a baked move, but the meaning of unknown fields is unverified.
@@ -458,7 +472,7 @@ These eight stock pages contain native ink. Rich records and task semantics requ
 
 All 78 cells had under 5% missing and under 5% extra foreground beyond a two-pixel tolerance for each independent stock output. The SDK had 74,303 foreground pixels, the sampled screen 68,573 and the rendered PDF 68,767. Screen totals were 62 missing, 17 extra and 61,414 missing after displacement. PDF totals were 53 missing, 15 extra and 62,243 missing after displacement. The highest screen miss rate was 4/124 on the final mono ordered-list marker. A few misses in the first list column touch the left crop edge. The screen's maximum cell extra rate was 0.25%, the PDF's was 0.29%. The mask is less sensitive to light colors, and RGB mean absolute errors include white margins. The weakest whole-sheet overlap is the direction sample. Its 61.33% SDK vs same-grid model overlap also shows a substantial difference without resampling.
 
-**A smaller arrow gap survives the aggregate tolerance.** Counting empty columns through each rotated shaft gives `[118, 10, 10, 0]` in the SDK and `[112, 4, 4, 0]` in both stock outputs, for six spaces, two empty paragraphs, one hard break and one empty paragraph. The archived centerline gaps are 118.155, 10.585 and 10.585 SDK pixels. Round ends consume 6.173 pixels in total at this zoom, predicting both physical measurements within one pixel. All four cleared controls are continuous in all outputs. A correction should allow for the native cap radius at **newly cut** endpoints, with tests for oblique crossings, rounded corners, dashes and short remnants. Preserve real endpoints, arrowheads and underlying content.
+**The archived arrows have a smaller gap despite passing the aggregate tolerance.** Counting empty columns through each rotated shaft gives `[118, 10, 10, 0]` in the SDK and `[112, 4, 4, 0]` in both stock outputs, for six spaces, two empty paragraphs, one hard break and one empty paragraph. The archived centerline gaps are 118.155, 10.585 and 10.585 SDK pixels. Round ends consume 6.173 pixels in total at this zoom, predicting both physical measurements within one pixel. All four cleared controls are continuous in all outputs. The [current mask](../apps/web/src/lib/tldraw/label-mask.ts) compensates for the cap radius at newly cut endpoints. The [regressions](../apps/web/src/lib/tldraw/label-mask.test.ts) exercise oblique crossings, rounded corners, dashes and short remnants. The figures here remain measurements of the original physical controls.
 
 The independent native-resolution model used 1,265 archived ink lines and the same unobscured rectangle as the paint replay. Of 20,560,320 pixels, 722 differed in any RGB channel. Only two exceeded a channel error of eight, at (718, 771) on the faces sheet and (742, 282) on the grouped sheet, peaking at 91 and 43. Two pixels changed the red-below-171 classification used for the native-model comparison. A one-native-pixel horizontal shift caused 49,077 red-channel errors above eight. These results concern a captured Paper Pro framebuffer. They do not measure e-ink reflectance, physical color, a monochrome RM2, browser edit behavior after reload or the effect of a future conversion change.
 
