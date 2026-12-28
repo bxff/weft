@@ -18,6 +18,8 @@ pub(crate) use retained::{
     retained_replay, retired_edit, retired_erasures,
 };
 mod scene;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(super) use scene::added_pens;
 #[cfg(unix)]
 pub(crate) use scene::{appended_to, extended_parent};
 mod text;

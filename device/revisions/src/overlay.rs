@@ -731,6 +731,21 @@ impl Shape {
         Some(())
     }
 
+    // A group or arrow can refer to a loose pen or photo without owning
+    // its rendering. Copying strokes must not select an older desktop item.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn copied_with(&self, added: &HashSet<Portable>) -> Option<()> {
+        self.projections(|id| added.contains(&id))?;
+        for field in ["inkChildren", "inkTargets"] {
+            if let Some(links) = self.data.get(field) {
+                for link in links.as_array()? {
+                    added.contains(&reference(&link["item"])?).then_some(())?;
+                }
+            }
+        }
+        Some(())
+    }
+
     pub(crate) fn projections(&self, mut check: impl FnMut(([u8; 16], u64)) -> bool) -> Option<()> {
         for part in self.data["rendered"].as_array()? {
             part["partKey"].as_str()?;

@@ -195,8 +195,8 @@ fn desktop_photos(page: &[u8]) -> Option<Vec<crate::codec::Block<'_>>> {
     Some(photos)
 }
 
-/// The editor cannot publish image moves, deletions, reorders or copies.
-/// Compare the physical registry and placements, including their erases.
+/// A Mac draft only edits ink. When writing to stock, preserve its current
+/// image registry and placements byte for byte, including their erases.
 #[cfg(any(test, target_arch = "wasm32"))]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn desktop_photos_unchanged(base: &[u8], next: &[u8]) -> bool {
@@ -233,26 +233,47 @@ pub fn desktop_reconcile(before: &[u8], after: &[u8], data: &[u8]) -> Option<Vec
     Some(result)
 }
 
-// A complete branch must replay exactly. An omitted prior stroke is not
-// permission to erase it. Nor can a replacement migration hide older ink.
+// A move followed by an erase leaves two tombstones in a file. Only the
+// checkpoint remembers which move won. In that case require the complete
+// canonical file (including both tombstones) and reproduce the exact
+// checkpoint by replaying that file against the agreed ancestor. A missing
+// mark, implicit erase or hidden rival cannot substitute for that proof.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn desktop_matches(
+    base: &[u8],
+    parent: &NativeCheckpoint,
+    next: &[u8],
+    replay: &NativeCheckpoint,
+) -> Option<()> {
+    require(!replay.selected_conversion())?;
+    let file = native_apply(None, &[snapshot_changes(None, next)?])?;
+    if replay.normalized_hash() != file.normalized_hash() {
+        require(replay.page() == file.page())?;
+        let edit = snapshot_changes(Some(base), file.page())?;
+        require(native_apply(Some(parent), &[edit])? == *replay)?;
+    }
+    Some(())
+}
+
 #[cfg(any(test, target_arch = "wasm32"))]
 fn desktop_branch(base: &[u8], next: &[u8], parent: &NativeCheckpoint) -> Option<NativeChange> {
     let edit = snapshot_changes(Some(base), next)?;
-    require(desktop_photos_unchanged(base, next) && images(base)? == images(next)?)?;
     let replay = native_apply(Some(parent), std::slice::from_ref(&edit))?;
-    require(!replay.selected_conversion() && replay.normalized_hash() == native_hash(next)?)?;
+    desktop_matches(base, parent, next, &replay)?;
     Some(edit)
 }
 
-/// Check the native transition. The Mac host separately verifies each
-/// referenced file against the retained SHA-256 and current desktop index.
+/// Check a stock return. Stock can change both placements and the set of
+/// photos. The host verifies the files against the current index and checks
+/// every surviving name against the retained digest before calling this.
 #[cfg(any(test, target_arch = "wasm32"))]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn desktop_edit(base: &[u8], next: &[u8]) -> bool {
+pub fn desktop_received(base: &[u8], next: &[u8]) -> bool {
     fn verify(base: &[u8], next: &[u8]) -> Option<()> {
+        desktop_photos(next)?;
+        images(next)?;
         if base.is_empty() {
             let initial = snapshot_changes(None, next)?;
-            require(desktop_photos(next)?.is_empty() && images(next)?.is_empty())?;
             let replay = native_apply(None, &[initial])?;
             return require(!replay.selected_conversion());
         }
@@ -261,6 +282,41 @@ pub fn desktop_edit(base: &[u8], next: &[u8]) -> bool {
         native::DesktopOrder::read(next)?.preserves(&native::DesktopOrder::read(base)?)
     }
     verify(base, next).is_some()
+}
+
+/// A local pen edit must leave the stock photo records unchanged.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn desktop_edit(base: &[u8], next: &[u8]) -> bool {
+    let original = if base.is_empty() { HEADER } else { base };
+    desktop_photos_unchanged(original, next)
+        && images(original).is_some_and(|names| images(next).as_ref() == Some(&names))
+        && desktop_received(base, next)
+}
+
+/// Explicitly copy additions out of an older, unbound Mac draft. Every
+/// projection must belong to a new pen, never to the desktop drawing.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn desktop_can_copy(base: &[u8], draft: &[u8], overlay: &[u8]) -> bool {
+    let Some(added) = native::added_pens(base, draft) else {
+        return false;
+    };
+    if !overlay.is_empty() {
+        use crate::overlay::{reconcile_overlay, Overlay};
+        let Some(local) = Overlay::read(Some(overlay)) else {
+            return false;
+        };
+        if local
+            .shapes
+            .iter()
+            .any(|shape| shape.copied_with(&added).is_none())
+            || reconcile_overlay(draft, draft, overlay).as_deref() != Some(overlay)
+        {
+            return false;
+        }
+    }
+    desktop_edit(base, draft)
 }
 
 /// Describe visible differences for review only. A line is shared when
@@ -291,13 +347,21 @@ pub fn desktop_differences(draft: &[u8], desktop: &[u8]) -> Option<Vec<u32>> {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn desktop_merge(base: &[u8], draft: &[u8], live: &[u8]) -> Option<Vec<u8>> {
     let parent = native_apply(None, &[snapshot_changes(None, base)?])?;
+    require(desktop_photos_unchanged(base, draft) && images(base)? == images(draft)?)?;
     let local = desktop_branch(base, draft, &parent)?;
     let remote = desktop_branch(base, live, &parent)?;
     let replay = native_apply(Some(&parent), &[local, remote])?;
-    require(!replay.selected_conversion())?;
-    let merged = merge_scene(base, draft, live, false, &images(base)?)?;
-    require(desktop_photos(live)? == desktop_photos(&merged)?)?;
-    require(replay.normalized_hash() == native_hash(&merged)?)?;
+    // A photo moved even before this fork still has a native origin link.
+    // Identity replay can renumber that photo's slots. Always materialize
+    // photos in the desktop's slot table, then check against native replay.
+    let photos = images(live)?;
+    let merged = if desktop_photos(live)?.is_empty() {
+        merge_scene(base, draft, live, false, &photos)?
+    } else {
+        native::merge(base, draft, live, native::Origin::Writer, &photos)?
+    };
+    require(desktop_photos_unchanged(live, &merged) && images(&merged)? == photos)?;
+    desktop_matches(base, &parent, &merged, &replay)?;
     let order = native::DesktopOrder::read(&merged)?;
     let ancestor = native::DesktopOrder::read(base)?;
     for branch in [draft, live] {
