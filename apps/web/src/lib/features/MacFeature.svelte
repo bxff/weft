@@ -29,14 +29,16 @@
     <div class="stage">
         <img class="library" src={library} width="1728" height="1590" loading="lazy"
             alt="Notebooks and PDFs from the reMarkable desktop app open in Weft in Safari." />
-        <img class="source" src={desktop} width="256" height="256" loading="lazy" alt="" />
+        <div class="source">
+            <img src={desktop} width="1024" height="1024" loading="lazy" alt="" />
+        </div>
     </div>
     <div class="copy">
         <h2 id="mac-heading">Try Weft without Developer Mode</h2>
         <p>
-            Start with a notebook or PDF from the reMarkable desktop app.
-            You can try the editor in your browser without a Weft account
-            or any changes to your tablet.
+            Open notebooks and PDFs from the reMarkable desktop app in your
+            browser. Weft runs locally on your Mac. You don’t need to sign in
+            to Weft or install anything on your tablet.
         </p>
         <p>
             Weft saves drafts on your Mac. To sync a page manually, quit
@@ -83,12 +85,22 @@
         box-shadow: 0 0 0 1px #18233222, 0 10px 26px -6px #20314930;
     }
     .source {
-        /* Cover the dates beside the first three rows, clear of Safari and search. */
-        width: 23.25%;
-        right: 2.5%;
-        top: 47.4%;
+        position: absolute;
+        width: 18.6%;
+        aspect-ratio: 1;
+        right: 4.8%;
+        top: 51%;
         transform: rotate(9deg);
-        filter: drop-shadow(0 0.53cqw 0.9cqw #2031492e);
+        overflow: hidden;
+        border-radius: 23%;
+        background: white;
+        box-shadow: 0 0 0 0.5px #20314926, 0 0.6cqw 1.2cqw #20314929;
+    }
+    .source img {
+        /* The Mac icon includes a transparent margin on each side. */
+        width: 125%;
+        max-width: none;
+        inset: -12.5%;
     }
     h2 {
         color: var(--gray-f);

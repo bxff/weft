@@ -68,7 +68,8 @@ test('the Mac preview opens the setup guide without requiring sign-in', async ({
     await expect(mac).toContainText('sync a page manually')
     await expect(mac).toContainText('Send page in Weft')
     await expect(mac).toContainText('Check sync')
-    await expect(mac).toContainText('without a Weft account')
+    await expect(mac).toContainText('Weft runs locally on your Mac')
+    await expect(mac).toContainText('You don’t need to sign in to Weft')
     await expect(mac).toContainText('reMarkable desktop app')
     const installer = await request.get('/mac.sh')
     expect(installer.ok()).toBe(true)
@@ -83,6 +84,8 @@ test('the Mac preview opens the setup guide without requiring sign-in', async ({
     await expect(page.getByRole('heading', { name: 'Open your first notebook' })).toBeVisible()
     await expect(page.locator('main pre code').first()).toHaveText('curl -fsSL https://weft.page/mac.sh | sh')
     const guide = page.locator('main')
+    await expect(guide).toContainText('without signing in to Weft')
+    await expect(guide).toContainText('your existing reMarkable account')
     await expect(guide).toContainText('~/Applications')
     await expect(guide).toContainText('Running it again opens the same app')
     await expect(guide).toContainText(/Swift 6.*curl -fsSL/s)
@@ -134,18 +137,19 @@ for (const [width, height, dpr] of [
             await expect(preview).toBeInViewport()
             const shot = mac.getByRole('img', { name: /Weft in Safari/ })
             await expect.poll(() => shot.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
-            await expect.poll(() => mac.locator('img[alt=""]').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(256)
+            await expect.poll(() => mac.locator('img[alt=""]').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1024)
             await page.evaluate(() => document.fonts.ready)
             const clipped = await shot.evaluate(img => {
                 const stage = img.parentElement!
                 const frame = stage.getBoundingClientRect()
                 const bounds = img.getBoundingClientRect()
-                const source = stage.querySelector('img[alt=""]')!
+                const source = stage.querySelector('img[alt=""]')!.parentElement!
                 const icon = source.getBoundingClientRect()
                 // Keep Safari, the library controls and the notebook names visible.
                 return bounds.width >= frame.width * 0.85 &&
                     !stage.querySelector('svg') && getComputedStyle(source).transform !== 'none' &&
-                    icon.width > frame.width * 0.2 && icon.top > bounds.top + bounds.height * 0.25 &&
+                    icon.width > frame.width * 0.2 && icon.top > bounds.top + bounds.height * 0.27 &&
+                    getComputedStyle(source).overflow === 'hidden' &&
                     icon.left > bounds.left + bounds.width * 0.7 && icon.left < bounds.right &&
                     icon.right > bounds.right && icon.right < frame.right && icon.bottom < frame.bottom &&
                     bounds.top > frame.top && bounds.bottom > frame.bottom &&
