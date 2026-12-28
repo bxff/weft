@@ -1,6 +1,6 @@
 import { beforeAll, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
+import { crdtId, crdtIdEquals, Pen, PenColor, RmDocument, ROOT_ID } from '../../packages/rm-format/src/index'
 import init, { new_catalogue } from '../../device/target/revisions/weft_revisions.js'
 import { Collection, selectedPages, type Host } from './collect'
 
@@ -58,6 +58,250 @@ function fixture() {
 const stock = (file: string) => new Uint8Array(readFileSync(new URL('./stock/' + file, import.meta.url)))
 const left = 'c9bc3729-0744-4bf9-9ed4-2137204920d7'
 const right = '0b739d44-36a3-44be-a25b-d79ee4d871b7'
+const middle = '53a20a9f-5d7a-4f7b-b537-482267e3aa39'
+const recipe = { format: 'weft.page-action/1', tag: 'Compare drafts', title: 'Draft comparison', layout: 'layers' } as const
+const record = (value: unknown) => Buffer.from(JSON.stringify(value) + '\n')
+const approve = (bytes: Uint8Array) => ({ bytes, approved: new Bun.CryptoHasher('sha256').update(bytes).digest('hex') })
+
+function comparison(ids = [b, a]) {
+    const f = fixture()
+    const doc = catalogue()
+    doc.pageTags.push(...ids.map(p => page(p, recipe.tag)))
+    f.source.content = encode(doc)
+    const offer = approve(record(recipe))
+    f.collect.observe(profile, true, library, document, offer)
+    return { ...f, offer }
+}
+
+test('an unapproved or malformed replacement disarms even a pending built-in review', async () => {
+    const { host, collect, arm, reads, issued } = fixture()
+    const valid = record(recipe)
+    const invalid = [
+        approve(new Uint8Array()), approve(new Uint8Array(257)), approve(new Uint8Array([0xff])),
+        approve(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), valid])), approve(valid.subarray(0, -1)),
+        approve(Buffer.from('{"title":"Earlier",' + valid.toString().slice(1))),
+        approve(Buffer.from(' ' + valid.toString())), approve(record(null)), approve(record([])),
+        { bytes: valid, approved: 'f'.repeat(64) },
+        { ...approve(valid), bytes: record({ ...recipe, layout: 'pages' }) },
+        ...[{ format: 'weft.page-action/2' }, { layout: 'run' }, { command: 'create' }, { tag: 'COLLect' },
+            { tag: 'a'.repeat(33) }, { tag: 'Page  1' }, { tag: 'X\n' }, { tag: ' T' }, { title: 'T ' },
+            { title: '../Draft' }, { title: 'X\u202e' }, { title: 1 }, { title: '' }, { tag: null },
+        ].map(o => approve(record({ ...recipe, ...o }))),
+    ]
+    for (const bad of invalid) {
+        arm()
+        const pending = (await collect.review(host))!
+        collect.observe(profile, true, library, document, bad)
+        await expect(pending.confirm()).rejects.toThrow()
+        expect(await collect.review(host)).toBeUndefined()
+    }
+    expect(reads).toEqual([])
+    expect(issued).toEqual([])
+})
+
+test('a reviewed pages action can select its own exact tag and cannot change after approval', async () => {
+    const { collect, host, source, issued, reads, third } = fixture()
+    const doc = catalogue()
+    doc.pageTags.push(page(b, 'Reading 2'), page(a, 'Reading 2 '), page(c, 'reading 2'))
+    source.content = encode(doc)
+    const action = { tag: 'Reading 2', title: 'Later', layout: 'pages' } as const
+    const offer = approve(record({ format: recipe.format, ...action }))
+    collect.observe(profile, true, library, document, offer)
+    offer.bytes.fill(0)
+    const review = (await collect.review(host))!
+    expect(review.action).toEqual(action)
+    expect(review.positions).toEqual([2])
+    expect([review, review.positions, review.action].every(Object.isFrozen)).toBe(true)
+    expect(() => Object.assign(review.action, { title: 'Other choice' })).toThrow()
+    expect(reads).toEqual([])
+    await review.confirm()
+    expect(reads).toEqual([b])
+    expect(issued).toEqual([[third]])
+})
+
+test('only two distinct matching pages can be compared and no read begins without approval', async () => {
+    for (const ids of [[], [b], [c, b, a], [a, a], [b, id()]]) {
+        const { host, collect, reads, issued } = comparison(ids)
+        if (ids.length === 2) await expect(collect.review(host)).rejects.toThrow()
+        else expect(await collect.review(host)).toBeUndefined()
+        expect(reads).toEqual([])
+        expect(issued).toEqual([])
+    }
+})
+
+test('overlapping groups produce only the two requested visible drawings in notebook order and a new Notes layer', async () => {
+    const { host, collect, reads, issued, offer } = comparison()
+    expect(offer.bytes).toEqual(new Uint8Array(readFileSync(new URL('./compare.json', import.meta.url))))
+    const originals = [stock(left + '.rm'), stock(middle + '.rm')]
+    host.read = async (_, selected) => {
+        reads.push(selected)
+        expect(selected === a || selected === b).toBe(true)
+        return { ink: originals[selected === a ? 0 : 1]! }
+    }
+    const review = (await collect.review(host))!
+    expect(review.positions).toEqual([1, 2])
+    expect(review.action).toEqual({ tag: recipe.tag, title: recipe.title, layout: recipe.layout })
+    expect(reads).toEqual([])
+    await review.confirm()
+    await expect(review.confirm()).rejects.toThrow()
+    expect(reads).toEqual([a, b])
+    expect(issued).toHaveLength(1)
+    expect(issued[0]).toHaveLength(1)
+    const result = issued[0]![0]!
+    const doc = RmDocument.parse(result, { strictFraming: true })
+    expect(doc.serialize()).toEqual(result)
+    const layers = doc.layers()
+    expect(layers.map(l => [l.label, l.visible])).toEqual([['Page 1', true], ['Page 2', false], ['Notes', true]])
+    expect(doc.tree().get(layers[2]!.nodeId)!.children.entries()).toEqual([])
+    const authors = (page: RmDocument) => [...page.blocks.find(b => b.type === 'authorIds')!.authors.values()]
+    expect(authors(doc)).toHaveLength(1)
+    for (const [i, bytes] of originals.entries()) {
+        const original = RmDocument.parse(bytes)
+        expect(authors(original)).not.toContain(authors(doc)[0]!)
+        const lines = (page: RmDocument, n: number) => page.tree().get(page.layers()[n]!.nodeId)!
+            .children.entries().map(([, line]) => ({ ...line, timestamp: null }))
+        expect(lines(doc, i)).toHaveLength(4)
+        expect(lines(doc, i)).toEqual(lines(original, 0))
+    }
+    expect(originals).toEqual([stock(left + '.rm'), stock(middle + '.rm')])
+})
+
+test('comparison refuses missing, hidden, nested, moved or deleted strokes before preparing the first page', async () => {
+    const change = (edit: (doc: RmDocument) => void) => {
+        const doc = RmDocument.parse(stock(left + '.rm'))
+        edit(doc)
+        return doc.serialize()
+    }
+    const line = (doc: RmDocument) => doc.blocks.find(b => b.type === 'sceneLineItem')!
+    const bad = [
+        RmDocument.empty(id()).serialize(),
+        change(doc => { doc.setLayerVisible(doc.defaultLayerId()!, false, { authorUuid: id() }) }),
+        change(doc => { doc.setLayerVisible(ROOT_ID, false, { authorUuid: id() }) }),
+        change(doc => { line(doc).line!.moveId = crdtId(0, 82) }),
+        change(doc => { line(doc).parentId = ROOT_ID }),
+        change(doc => { doc.tombstone(line(doc).itemId) }),
+        change(doc => { doc.blocks.push({ ...line(doc), type: 'sceneTombstoneItem', version: { min: 0, current: 1 },
+            itemId: crdtId(0, 84), deletedLength: 1 }) }),
+        change(doc => { doc.blocks.push({ ...line(doc) }) }),
+        change(doc => {
+            const parent = doc.defaultLayerId()!
+            const inner = doc.createLayer('Nested', { authorUuid: id() })
+            for (const block of doc.blocks) {
+                if (block.type === 'sceneTree' && crdtIdEquals(block.treeId, inner)) block.parentId = parent
+                if (block.type === 'sceneGroupItem' && block.nodeId && crdtIdEquals(block.nodeId, inner)) block.parentId = parent
+            }
+            line(doc).parentId = inner
+        }),
+    ]
+    for (const ink of bad) {
+        const { host, collect, first } = comparison()
+        let prepared = false
+        host.read = async (_, selected) => ({ ink: selected === a ? first : ink })
+        host.prepare = async () => { prepared = true; return 'unexpected' }
+        const review = (await collect.review(host))!
+        await expect(review.confirm()).rejects.toThrow()
+        expect(prepared).toBe(false)
+    }
+})
+
+test('fractional v1 points survive whole-page copies but cannot be re-encoded as v2 layers', async () => {
+    const doc = RmDocument.parse(ink())
+    const row = doc.blocks.find(b => b.type === 'sceneLineItem')!
+    row.version = { min: 0, current: 1 }
+    Object.assign(row.line!.points[0]!, { speed: 12.5, direction: 123.75, width: 28.75, pressure: 201.5 })
+    const legacy = doc.serialize()
+    const reread = RmDocument.parse(legacy, { strictFraming: true })
+    expect(reread.serialize()).toEqual(legacy)
+    expect(reread.blocks.find(b => b.type === 'sceneLineItem')!.line!.points[0]!.width).toBe(28.75)
+    const copy = fixture()
+    copy.host.read = async () => ({ ink: legacy })
+    await (await copy.collect.review(copy.host))!.confirm()
+    expect(copy.issued).toEqual([[legacy, legacy]])
+
+    const { host, collect, first } = comparison()
+    let prepared = false
+    host.read = async (_, selected) => ({ ink: selected === a ? first : legacy })
+    host.prepare = async () => { prepared = true; return 'unexpected' }
+    await expect((await collect.review(host))!.confirm()).rejects.toThrow(/cannot be compared/)
+    expect(prepared).toBe(false)
+})
+
+test('the layer limits count lines per page and points across both pages, inclusively', async () => {
+    const drawing = (count: number, length: number) => {
+        const doc = RmDocument.parse(ink())
+        const line = doc.blocks.find(b => b.type === 'sceneLineItem')!.line!
+        line.points = Array(length).fill(line.points[0])
+        doc.appendLines(Array(count - 1).fill(line), { authorUuid: id() })
+        return doc.serialize()
+    }
+    for (const [count, length, extra, valid] of [[1024, 32, 0, true], [1025, 1, 0, false], [1, 32768, 1, false]] as const) {
+        const { host, collect, issued } = comparison()
+        const first = drawing(count, length), second = drawing(count, length + extra)
+        host.read = async (_, selected) => ({ ink: selected === a ? first : second })
+        const review = (await collect.review(host))!
+        if (valid) {
+            await expect(review.confirm()).resolves.toBe('Created')
+            expect(issued).toHaveLength(1)
+        } else {
+            await expect(review.confirm()).rejects.toThrow(/cannot be compared/)
+            expect(issued).toEqual([])
+        }
+    }
+})
+
+test('replacement, expiry, offline reads, newer selections and ambiguous comparison imports never replay', async () => {
+    for (const phase of ['rollback', 'expire', 'read', 'selection', 'replace', 'lost']) {
+        const { collect, host, source, offer, expire, arm } = comparison([c, a])
+        let sent = 0
+        host.prepare = async (_, ready) => {
+            if (phase === 'selection') source.content = encode(catalogue())
+            if (phase === 'replace') arm()
+            return ready(async () => { sent++; throw Error('Reply lost') })
+        }
+        const review = (await collect.review(host))!
+        expect(review.positions).toEqual([1, 3])
+        if (phase === 'rollback') {
+            collect.observe('unknown', true, library, document, offer)
+            expect(await collect.review(host)).toBeUndefined()
+            collect.observe(profile, true, library, document, offer)
+        }
+        if (phase === 'expire') expire()
+        if (phase === 'read') host.read = async () => { throw Error('Disconnected') }
+        await expect(review.confirm()).rejects.toThrow()
+        await expect(review.confirm()).rejects.toThrow()
+        expect(sent).toBe(phase === 'lost' ? 1 : 0)
+        if (phase === 'rollback') expect((await collect.review(host))?.positions).toEqual([1, 3])
+    }
+})
+
+test('a tag reorder preserves both groups but invalidates the pending approval', async () => {
+    const { collect, host, source, issued, offer } = comparison()
+    const review = (await collect.review(host))!
+    const changed = JSON.parse(source.content.toString())
+    changed.pageTags.reverse()
+    source.content = encode(changed)
+    expect(selectedPages(source.content).map(p => p.position)).toEqual([1, 3])
+    expect(selectedPages(source.content, recipe.tag).map(p => p.position)).toEqual([1, 2])
+    await expect(review.confirm()).rejects.toThrow()
+    expect(issued).toEqual([])
+    collect.observe(profile, true, library, document, offer)
+    const fresh = (await collect.review(host))!
+    expect(fresh.positions).toEqual(review.positions)
+    await fresh.confirm()
+    expect(issued).toHaveLength(1)
+})
+
+test('reusing a mutable content buffer cannot silently replace the reviewed group', async () => {
+    const { collect, host, source, issued } = comparison()
+    const review = (await collect.review(host))!
+    const original = JSON.parse(source.content.toString())
+    original.pageTags.find((t: {name: string}) => t.name === recipe.tag).pageId = c
+    source.content.set(encode(original))
+    expect(selectedPages(source.content, recipe.tag).map(p => p.position)).toEqual([1, 3])
+    expect(review.positions).toEqual([1, 2])
+    await expect(review.confirm()).rejects.toThrow()
+    expect(issued).toEqual([])
+})
 
 test('the same selection survived opposite tag orders in two untouched Xochitl saves', async () => {
     for (const [version, order] of [['3.27.1.0', [left, right]], ['3.29.1.0', [right, left]]] as const) {

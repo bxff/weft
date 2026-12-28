@@ -13,6 +13,7 @@ import {
     createRootText, crdtId, insertText, ParagraphStyle, Pen, PenColor, RmDocument, setParagraphStyle,
 } from '../../packages/rm-format/src/index'
 import { visitBlockIds } from '../../packages/rm-format/src/blocks'
+import { approvedAction } from './actions'
 import { Collection, selectedPages, type Host } from './collect'
 
 const id = () => crypto.randomUUID()
@@ -22,14 +23,33 @@ const catalogue = (name: string, pages: string[]) => decode(new_catalogue(encode
     name, parent: '', createdTime: Date.now(), pages: pages.map(id => ({ id })),
 })))
 
-function mark(x: number, previous = RmDocument.empty(id()).serialize()) {
+function mark(x: number, previous = RmDocument.empty(id()).serialize(), notes = false) {
     const doc = RmDocument.parse(previous)
+    const parentId = notes ? doc.layers().find(l => l.label === 'Notes')?.nodeId : doc.defaultLayerId()
+    assert(parentId)
     doc.appendLine({
         kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK, timestamp: crdtId(0, 0),
         moveId: null, thicknessScale: 2, startingLength: 0,
         points: [x, x + 12].map(x => ({ x, y: 120, speed: 0, width: 72, direction: 0, pressure: 158 })),
-    }, { authorUuid: id() })
+    }, { authorUuid: id(), parentId })
     return doc.serialize()
+}
+
+function verifyComparison(ink: Uint8Array, original: Uint8Array[], edited: boolean) {
+    const doc = RmDocument.parse(ink, { strictFraming: true })
+    const layers = doc.layers()
+    assert.deepEqual(layers.map(l => [l.label, l.visible]), [['Page 1', true], ['Page 2', false], ['Notes', true]])
+    const strokes = (page: RmDocument, i: number) => page.tree().get(page.layers()[i]!.nodeId)!
+        .children.entries().map(([, line]) => {
+            assert(line.kind === 'line')
+            return { ...line, timestamp: null }
+        })
+    for (const i of [0, 1]) {
+        const expected = strokes(RmDocument.parse(original[i]!), 0)
+        assert.equal(expected.length, 4)
+        assert.deepEqual(strokes(doc, i), expected)
+    }
+    assert.equal(strokes(doc, 2).length, edited ? 1 : 0)
 }
 
 // Only the later, multi-author edit can be re-indexed on capture. Preserve
@@ -56,10 +76,14 @@ function editedAsExpected(expected: Uint8Array, observed: Uint8Array) {
     return Buffer.from(observed).equals(doc.serialize())
 }
 
-// The guide has file tags only. Its page can never become a match just
-// because a user wants the labels available in the stock picker.
-const guideLabels = ['Collect', 'Compare drafts']
-function guidePage() {
+// This pin belongs to the operator. A different recipe needs a new review.
+const comparisonOffer = () => ({
+    bytes: readFileSync(new URL('./compare.json', import.meta.url)),
+    approved: 'a721e30eac691799322ea75edfbbdcf3be29fdc365af7c86a0b74fbd95ff8109',
+})
+
+// Only file tags. The guide's own page must never become a selection.
+function guidePage(collect: string, compare: string) {
     const authorUuid = id()
     const doc = RmDocument.empty(authorUuid)
     createRootText(doc)
@@ -68,11 +92,11 @@ function guidePage() {
         '',
         'Open Page overview in Fieldwork. Hold one page, then tap the others you want.',
         '',
-        'Choose More, then Tag. Pick Collect and close the menu.',
+        'Choose More, then Tag. Pick ' + collect + ' and close the menu.',
         '',
-        'Tap Collect above the thumbnails to see your pages. They stay in this notebook.',
+        'Tap ' + collect + ' above the thumbnails to see your pages. They stay in this notebook.',
         '',
-        'Compare drafts gives you a second group to filter. Both work offline.',
+        compare + ' gives you a second group to filter. Both work offline.',
         '',
         'Only the separate Weft lab can create a copy after review. A tag alone never sends your pages.',
     ].join('\n'), { authorUuid })
@@ -105,9 +129,9 @@ async function archive(folder: string, doc: string, pages: string[]) {
     return file
 }
 
-type Scenario = 'synthetic' | '3.29.1.0' | '3.28.0.172'
+type Scenario = 'synthetic' | '3.29.1.0' | '3.28.0.172' | 'both-actions'
 
-// The two stock saves have the same three page IDs. Read only known
+// The stock saves have the same three page IDs. Read only known
 // members of the test fixture. No external paths, uploads or live accounts.
 async function fieldwork(version: Exclude<Scenario, 'synthetic'>) {
     const source = 'b25a8505-9751-4fd5-98f9-8817eef2271b'
@@ -116,10 +140,12 @@ async function fieldwork(version: Exclude<Scenario, 'synthetic'>) {
         '53a20a9f-5d7a-4f7b-b537-482267e3aa39',
         '0b739d44-36a3-44be-a25b-d79ee4d871b7',
     ]
-    if (version === '3.28.0.172') {
-        const bytes = readFileSync(new URL('./stock/3.28.0.172.rmdoc', import.meta.url))
-        assert.equal(new Bun.CryptoHasher('sha256').update(bytes).digest('hex'),
-            '150de031306c3a51528d23913124c8c30ed942129ff21dda0394d84fe26440e6')
+    if (version !== '3.29.1.0') {
+        const bytes = readFileSync(new URL('./stock/' + version + '.rmdoc', import.meta.url))
+        const expected = version === '3.28.0.172'
+            ? '150de031306c3a51528d23913124c8c30ed942129ff21dda0394d84fe26440e6'
+            : '30ddde0a8888ef508a625f739716a708481562f24974ef3b72cc003f1579f90a'
+        assert.equal(new Bun.CryptoHasher('sha256').update(bytes).digest('hex'), expected)
         return inArchive(new Blob([bytes]), new AbortController().signal, async zip => {
             const ink = pages.map(p => source + '/' + p + '.rm')
             assert.deepEqual(zip.names, new Set([source + '.metadata', source + '.content', ...ink]))
@@ -136,7 +162,7 @@ async function fieldwork(version: Exclude<Scenario, 'synthetic'>) {
     return { source, pages, content, metadata: sample('Fieldwork.metadata'), marks: pages.map(p => sample(p + '.rm')) }
 }
 
-async function exercise(root: string, daemon: string, scenario: Scenario) {
+async function exercise(root: string, daemon: string, scenario: Scenario, samples?: Map<string, Blob>) {
     const live = join(root, 'store'), templates = join(root, 'templates'), config = join(root, 'profile')
     mkdirSync(live)
     mkdirSync(templates)
@@ -191,7 +217,13 @@ async function exercise(root: string, daemon: string, scenario: Scenario) {
             return library.list(true).find(item => item.document === source && !item.availability)
         }
 
-        const destination = id(), title = 'Collected pages'
+        const compare = scenario === 'both-actions'
+        const offer = compare ? comparisonOffer() : undefined
+        const action = approvedAction(offer)
+        assert(action)
+        const destination = id(), title = action.title
+        assert.equal(title, compare ? 'Draft comparison' : 'Collected pages')
+        const exact: Uint8Array[] = compare ? [] : [marks[0]!, marks[2]!]
         const unsupported = async () => { throw Error('Unexpected media') }
         let attempts = 0
         const host: Host = {
@@ -216,6 +248,11 @@ async function exercise(root: string, daemon: string, scenario: Scenario) {
                 } finally { book.close() }
             },
             async prepare(copies, ready) {
+                if (compare) {
+                    assert.equal(copies.length, 1)
+                    verifyComparison(copies[0]!, marks, false)
+                    exact.push(new Uint8Array(copies[0]!))
+                }
                 const file = await detached(root, title, copies)
                 return inArchive(file, new AbortController().signal, archive => ready(async () => {
                     assert(!library.list().some(e => e.document === destination))
@@ -232,7 +269,7 @@ async function exercise(root: string, daemon: string, scenario: Scenario) {
         if (capture) {
             writeFileSync(folder + '.content', capture.content)
             writeFileSync(folder + '.metadata', capture.metadata)
-            console.log('Replaying the unmodified Fieldwork save from emulated Xochitl', scenario)
+            console.log('Replaying the unmodified Fieldwork save from emulated Xochitl', compare ? '3.28.0.172, both groups' : scenario)
         } else {
             content.tags = [{ name: 'Collect', timestamp: Date.now() }]
             localSave()
@@ -250,10 +287,12 @@ async function exercise(root: string, daemon: string, scenario: Scenario) {
         child = start()
         await until('source listing', async () => !!await current())
         await until('page tags', async () => selectedPages((await host.snapshot()).content).length === 2)
-        owner.observe('lab-a/tags-v2', true, library.id, source)
+        assert.deepEqual(selectedPages((await host.snapshot()).content).map(p => p.position), [1, 3])
+        owner.observe('lab-a/tags-v2', true, library.id, source, offer)
         const review = await owner.review(host)
-        assert.deepEqual(review?.positions, [1, 3])
         assert(review)
+        assert.deepEqual(review.positions, compare ? [1, 2] : [1, 3])
+        assert.deepEqual(review.action, { title, tag: compare ? 'Compare drafts' : 'Collect', layout: compare ? 'layers' : 'pages' })
         assert.equal(attempts, 0)
         await assert.rejects(review.confirm(), /Injected loss of reply/)
         await assert.rejects(review.confirm(), /Unavailable/)
@@ -263,16 +302,15 @@ async function exercise(root: string, daemon: string, scenario: Scenario) {
         const target = join(live, destination)
         await until('new local notebook', () => existsSync(target + '.metadata') &&
             existsSync(target + '.content') && existsSync(target) &&
-            readdirSync(target).filter(name => name.endsWith('.rm')).length === 2)
+            readdirSync(target).filter(name => name.endsWith('.rm')).length === exact.length)
         await stop()
         const saved = readFileSync(target + '.content')
         const fresh = document_pages(saved)
-        assert.equal(fresh.length, 2)
-        assert.equal(new Set([...pages, ...fresh]).size, 5)
+        assert.equal(fresh.length, compare ? 1 : 2)
+        assert.equal(new Set([...pages, ...fresh]).size, pages.length + fresh.length)
         assert.deepEqual(decode(saved).pageTags ?? [], [])
         assert.deepEqual(decode(saved).tags, [])
         const copied = fresh.map(p => join(target, p + '.rm'))
-        const exact = [marks[0]!, marks[2]!]
         const verifySource = () => {
             pages.forEach((p, i) => assert(readFileSync(join(folder, p + '.rm')).equals(marks[i]!)))
             const savedContent = readFileSync(folder + '.content')
@@ -289,15 +327,17 @@ async function exercise(root: string, daemon: string, scenario: Scenario) {
             copied.forEach((path, i) => {
                 const actual = readFileSync(path)
                 assert(edited && !i ? editedAsExpected(exact[i]!, actual) : actual.equals(exact[i]!))
+                if (compare) verifyComparison(actual, marks, edited)
             })
         }
         verifyDisk()
         const withGuide = scenario === '3.28.0.172'
-        const unedited = withGuide && process.argv.includes('--samples') ? await archive(live, destination, fresh) : undefined
-        console.log('Only pages 1 and 3 materialized in order under new IDs. Source unchanged. One attempt despite lost reply.')
+        if (samples && (withGuide || compare)) samples.set(title, await archive(live, destination, fresh))
+        console.log(compare ? 'Pages 1 and 2 on separate layers with empty Notes.' : 'Only pages 1 and 3 materialized in order under new IDs.',
+            'Source unchanged. One attempt despite lost reply.')
 
         // No optional service left. A normal pen edit to the copy still syncs.
-        exact[0] = mark(400, exact[0])
+        exact[0] = mark(400, exact[0], compare)
         writeFileSync(copied[0]!, exact[0])
         const copyMeta = decode(readFileSync(target + '.metadata'))
         writeFileSync(target + '.metadata', encode({ ...copyMeta, lastModified: String(Date.now()) }))
@@ -329,7 +369,10 @@ async function exercise(root: string, daemon: string, scenario: Scenario) {
         verifyDisk(true)
         console.log('Fresh SDK client verified every page. A later edit synced to the copy alone.')
         if (withGuide) {
-            const guide = id(), name = 'Action guide', page = guidePage()
+            const other = approvedAction(comparisonOffer())
+            assert(other)
+            const guideLabels = [action.tag, other.tag]
+            const guide = id(), name = 'Action guide', page = guidePage(action.tag, other.tag)
             const file = await detached(root, name, [page], guideLabels)
             await inArchive(file, new AbortController().signal, archive => library.importBook(name, '', guide, file, {
                 type: 'rmdoc', archive: { ...archive, pdfSheets: unsupported }, imageSize: unsupported,
@@ -345,16 +388,11 @@ async function exercise(root: string, daemon: string, scenario: Scenario) {
             assert.equal(new Set([...pages, ...fresh, ...ids]).size, 6)
             assert.deepEqual(decode(raw).tags.map((t: { name: string }) => t.name).sort(), guideLabels)
             assert.deepEqual(selectedPages(raw), [])
+            assert.deepEqual(selectedPages(raw, 'Compare drafts'), [])
             assert(readFileSync(join(dir, ids[0]! + '.rm')).equals(page))
             verifySource()
             console.log('Guide arrived with both file tags, zero selected pages and unchanged text.')
-            if (unedited) {
-                const savedGuide = await archive(live, guide, ids)
-                const output = mkdtempSync(join(tmpdir(), 'weft-synthetic-notebooks-'))
-                await Bun.write(join(output, name + '.rmdoc'), savedGuide)
-                await Bun.write(join(output, title + '.rmdoc'), unedited)
-                console.log('Disposable notebook fixtures', output)
-            }
+            if (samples) samples.set(name, await archive(live, guide, ids))
         }
     } finally {
         await stop()
@@ -367,9 +405,19 @@ if (import.meta.main) {
     const daemon = resolve(process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd')
     assert(existsSync(daemon), 'Build the local companion first')
     await init({ module_or_path: await Bun.file(new URL('../../device/target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
-    for (const scenario of ['synthetic', '3.29.1.0', '3.28.0.172'] as const) {
+    const samples = process.argv.includes('--samples') ? new Map<string, Blob>() : undefined
+    for (const scenario of ['synthetic', '3.29.1.0', '3.28.0.172', 'both-actions'] as const) {
         const root = mkdtempSync(join(tmpdir(), 'weft-collect-'))
-        try { await exercise(root, daemon, scenario) }
+        try { await exercise(root, daemon, scenario, samples) }
         finally { rmSync(root, { recursive: true, force: true }) }
+    }
+    if (samples) {
+        const output = mkdtempSync(join(tmpdir(), 'weft-synthetic-notebooks-'))
+        for (const name of ['Action guide', 'Collected pages', 'Draft comparison']) {
+            const file = samples.get(name)
+            assert(file)
+            await Bun.write(join(output, name + '.rmdoc'), file)
+        }
+        console.log('Disposable notebook fixtures', output)
     }
 }

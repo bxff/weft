@@ -3,9 +3,11 @@
 import { RmDocument, Pen, PenColor, isEndMarker, type RmBlock } from '../../packages/rm-format/src/index'
 import { document_pages } from '../../device/target/revisions/weft_revisions.js'
 import { inspectInk } from '../../device/revisions/import-book'
+import { approvedAction, compareDrafts, type Action, type Offer } from './actions'
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const decoder = new TextDecoder('utf-8', { fatal: true })
+const maxContent = 256 << 10
 const maxPage = 2 << 20
 
 function check(condition: unknown): asserts condition {
@@ -14,8 +16,8 @@ function check(condition: unknown): asserts condition {
 
 // No case folding, fuzzy matching or interpreting tag text as a command.
 // Native metadata is a data format, not a guaranteed firmware API.
-export function selectedPages(bytes: Uint8Array) {
-    check(bytes.byteLength > 0 && bytes.byteLength <= 256 << 10)
+export function selectedPages(bytes: Uint8Array, name = 'Collect') {
+    check(bytes.byteLength > 0 && bytes.byteLength <= maxContent)
     const doc = JSON.parse(decoder.decode(bytes))
     check(doc?.fileType === 'notebook' && doc.formatVersion === 2 && doc.orientation === 'portrait')
     check(Array.isArray(doc.cPages?.pages) && doc.cPages.pages.length <= 512)
@@ -29,7 +31,7 @@ export function selectedPages(bytes: Uint8Array) {
         check(tag && typeof tag.name === 'string' && typeof tag.pageId === 'string' &&
             Object.keys(tag).every(key => ['name', 'pageId', 'timestamp'].includes(key)) &&
             (tag.timestamp === undefined || Number.isSafeInteger(tag.timestamp) && tag.timestamp >= 0))
-        if (tag.name !== 'Collect') continue
+        if (tag.name !== name) continue
         check(ids.includes(tag.pageId) && !chosen.has(tag.pageId))
         chosen.add(tag.pageId)
     }
@@ -94,6 +96,7 @@ function standalone(bytes: Uint8Array) {
     check(inspectInk(bytes, 'loose') === bytes)
     const verified = doc.serialize()
     check(verified.length === bytes.length && verified.every((b, i) => b === bytes[i]))
+    return doc
 }
 
 export interface Snapshot {
@@ -112,7 +115,7 @@ export interface Host {
     prepare(pages: Uint8Array[], ready: (issue: () => Promise<string>) => Promise<string>): Promise<string>
 }
 
-type Session = { library: string; document: string; expires: number; reviewing: boolean }
+type Session = { library: string; document: string; action: Action; expires: number; reviewing: boolean }
 
 // One owner observation can produce at most one review and one send attempt.
 // In-memory only. Restart begins disarmed. Re-arm requires an explicit operator.
@@ -120,11 +123,12 @@ export class Collection {
     private session?: Session
     constructor(private now = () => performance.now()) {}
 
-    observe(profile: string, unlocked: boolean, library: string, document: string) {
+    observe(profile: string, unlocked: boolean, library: string, document: string, offer?: Offer) {
         this.revoke()
         if ((profile === 'lab-a/tags-v2' || profile === 'lab-b/tags-v2') && unlocked === true &&
             /^[0-9a-f]{32}$/.test(library) && uuid.test(document)) {
-            this.session = { library, document, expires: this.now() + 60_000, reviewing: false }
+            const action = approvedAction(offer)
+            if (action) this.session = { library, document, action, expires: this.now() + 60_000, reviewing: false }
         }
     }
 
@@ -141,28 +145,37 @@ export class Collection {
             active()
             check(snapshot.library === ticket.library && snapshot.document === ticket.document &&
                 typeof snapshot.revision === 'string' && snapshot.revision.length > 0)
-            const pages = selectedPages(snapshot.content)
-            return { revision: snapshot.revision, pages, content: new Uint8Array(snapshot.content) }
+            const bytes = snapshot.content
+            check(bytes instanceof Uint8Array && bytes.byteLength <= maxContent)
+            const content = new Uint8Array(bytes)
+            return { revision: snapshot.revision, pages: selectedPages(content, ticket.action.tag), content }
         }
         const initial = await read()
         active()
-        if (!initial.pages.length) return
+        const compare = ticket.action.layout === 'layers'
+        if (!initial.pages.length || compare && initial.pages.length !== 2) return
+        const positions = Object.freeze(initial.pages.map(page => page.position))
         let spent = false
-        return {
-            positions: Object.freeze(initial.pages.map(page => page.position)),
+        return Object.freeze({
+            action: ticket.action, positions,
             confirm: async () => {
                 check(!spent)
                 spent = true
                 const copies: Uint8Array[] = []
+                const drafts: RmDocument[] = []
                 let size = 0
                 for (const { id } of initial.pages) {
                     active()
                     const { ink, overlay } = await host.read(initial.revision, id)
                     active()
-                    check(overlay === undefined && (size += ink.length) <= 8 << 20)
-                    standalone(ink)
-                    copies.push(new Uint8Array(ink))
+                    check(overlay === undefined && ink.length <= maxPage && (size += ink.length) <= 8 << 20)
+                    const copy = new Uint8Array(ink)
+                    const page = standalone(copy)
+                    if (compare) drafts.push(page)
+                    else copies.push(copy)
                 }
+                if (compare) copies.push(compareDrafts(drafts, positions))
+                active()
                 return host.prepare(copies, async issue => {
                     const fresh = await read()
                     active()
@@ -172,6 +185,6 @@ export class Collection {
                     return issue()
                 })
             },
-        }
+        })
     }
 }
