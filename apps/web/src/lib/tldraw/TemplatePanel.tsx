@@ -69,7 +69,8 @@ export function useTemplates(source: Source | undefined, geo: PageGeometry | nul
     const selected = preview ?? current
     const sheet = options?.find(s => s.name === selected)
     const image = useMemo(() => imageFor(sheet, geo), [sheet, geo])
-    return { image, panel: source && <TemplatePanel {...{ options, current, image, selected, sheet, setPreview }} pick={source.pick} /> }
+    const savedImage = selected === current ? image : imageFor(options?.find(s => s.name === current), geo)
+    return { image, savedImage, panel: source && <TemplatePanel {...{ options, current, image, selected, sheet, setPreview }} pick={source.pick} /> }
 }
 
 function TemplatePanel({ options, current, image, selected, sheet, setPreview, pick }: {

@@ -6,7 +6,7 @@ import { RM_SCALE } from '../packages/rm-ink/src/pen'
 import { pageText } from '../packages/sync-engine/src/page-text'
 import { applyOps } from '../packages/sync-engine/src/apply-ops'
 import { button, createItem, createLibrary, test } from './notebook'
-import { debugEditor, download, downloadProjection, freshEditor, openEditor, profile, syncEditor, type Debug, type ShapeId } from './projection'
+import { debugEditor, download, downloadProjection, freshEditor, openEditor, paperProPreview, profile, syncEditor, type Debug, type ShapeId } from './projection'
 
 test.use({ ...profile, trace: 'off', screenshot: 'off', video: 'off' })
 
@@ -177,6 +177,26 @@ function nativePlacement(bytes: Buffer) {
     return images[0]!
 }
 
+async function checkPhotoPreview(page: Page, restricted: boolean) {
+    const { dialog, canvas } = await paperProPreview(page)
+    const warning = dialog.getByText(/unsupported photo was omitted/)
+    if (restricted) await expect(warning).toBeVisible()
+    else await expect(warning).toHaveCount(0)
+    const painted = await canvas.evaluate((el: HTMLCanvasElement) => {
+        const ctx = el.getContext('2d')!
+        const visible = (x: number, y: number, w: number, h: number) =>
+            ctx.getImageData(el.width / 2 + x, y, w, h).data.some(value => value < 240)
+        return {
+            photo: visible(55, 275, 190, 190),
+            highlighter: visible(-240, 426, 40, 8),
+            column: visible(-el.width / 2, 0, el.width, 260),
+        }
+    })
+    expect(painted).toEqual({ photo: !restricted, highlighter: true, column: true })
+    await dialog.getByTestId('dialog.close').click()
+    await expect(dialog).toBeHidden()
+}
+
 test('a drawing preference cannot fade a native highlighter, photo or root column across pages', async ({ page }) => {
     await createLibrary(page)
     await page.getByLabel('Import files').setInputFiles({ name: 'Layers.rmdoc', buffer: nativeBook(), mimeType: 'application/zip' })
@@ -195,6 +215,7 @@ test('a drawing preference cannot fade a native highlighter, photo or root colum
     const photo = nativePlacement(bytes)
     expect(saved).toHaveLength(1)
     expect(saved[0]!.argb).toBe(0x8012ab45)
+    await checkPhotoPreview(page, false)
     await page.evaluate(() => {
         const editor = (window as unknown as Debug).editor
         editor.updateShapes(editor.getCurrentPageShapes().map(s => ({ id: s.id, type: s.type, opacity: 0 })))
@@ -218,8 +239,21 @@ test('a drawing preference cannot fade a native highlighter, photo or root colum
     expect(moved.imageX).toBeCloseTo(before.imageX + 32)
     const opacity = () => page.evaluate(id => (window as unknown as Debug).editor.getShape(id as ShapeId)!.opacity, id)
     expect(await opacity()).toEqual(0.25)
-    const { bytes: afterMove, strokes: shifted } = await downloadProjection(page)
+    const { bytes: afterMove, strokes: shifted, resaved } = await downloadProjection(page)
     const movedPhoto = nativePlacement(afterMove)
+    if (resaved) {
+        // Stock rebuilds the XY rectangle in float32 on save. Check its
+        // four positions separately from the exact UVs and triangle slots.
+        const photo = nativePlacement(resaved)
+        expect(photo.indices).toEqual(movedPhoto.indices)
+        expect(photo.filename).toEqual(movedPhoto.filename)
+        expect(photo.vertices).toHaveLength(16)
+        for (let i = 0; i < 16; i += 4) {
+            const a = photo.vertices, b = movedPhoto.vertices
+            expect(Math.hypot(a[i]! - b[i]!, a[i + 1]! - b[i + 1]!)).toBeLessThanOrEqual(0.01)
+            expect(a.slice(i + 2, i + 4)).toEqual(b.slice(i + 2, i + 4))
+        }
+    }
     expect(movedPhoto.filename).toBe(photo.filename)
     for (const [i, v] of photo.vertices.entries()) {
         expect(movedPhoto.vertices[i]).toBeCloseTo(v + (i % 4 ? 0 : 32 / RM_SCALE), 3)
@@ -279,6 +313,7 @@ test('a native registry crop never exposes the full photo to clipboard or export
         await expect(p.getByRole('img', { name: 'Unsupported native photo' })).toBeVisible()
         await expect(p.locator('[data-shape-type=image] img')).toHaveCount(0)
         await debugEditor(p)
+        await checkPhotoPreview(p, true)
         const info = await p.evaluate(() => {
             const editor = (window as unknown as Debug).editor
             const shape = editor.getCurrentPageShapes().find(s => s.type === 'image')!
@@ -286,11 +321,13 @@ test('a native registry crop never exposes the full photo to clipboard or export
             return { locked: shape.isLocked, asset: shape.props.assetId, files: content?.assets.length }
         })
         expect(info).toEqual({ locked: true, asset: null, files: 0 })
-        const { bytes } = await downloadProjection(p)
-        const doc = RmDocument.parse(bytes, { strictFraming: true })
-        const entry = doc.blocks.find(b => b.type === 'sceneImageInfo')!.images[0]!
-        expect(Array.from(entry.flags.value)).toEqual(Array.from(crop))
-        expect(nativePlacement(bytes).vertices).toEqual([50, 270, 0, 0, 250, 270, 1, 0, 250, 470, 1, 1, 50, 470, 0, 1])
+        const { bytes, resaved } = await downloadProjection(p)
+        for (const data of resaved ? [bytes, resaved] : [bytes]) {
+            const doc = RmDocument.parse(data, { strictFraming: true })
+            const entry = doc.blocks.find(b => b.type === 'sceneImageInfo')!.images[0]!
+            expect(Array.from(entry.flags.value)).toEqual(Array.from(crop))
+            expect(nativePlacement(data).vertices).toEqual([50, 270, 0, 0, 250, 270, 1, 0, 250, 470, 1, 1, 50, 470, 0, 1])
+        }
     }
     await openEditor(page, 'Restricted')
     await check(page)

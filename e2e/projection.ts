@@ -53,6 +53,16 @@ export async function openEditor(page: Page, name: string) {
     })
 }
 
+export async function paperProPreview(page: Page) {
+    await page.getByTestId('main-menu.button').click()
+    await page.getByRole('menuitem', { name: 'File', exact: true }).hover()
+    await page.getByRole('menuitem', { name: 'Paper Pro preview', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Paper Pro preview' })
+    const canvas = dialog.getByRole('img', { name: 'Saved Paper Pro page' })
+    await expect(canvas).toBeVisible()
+    return { dialog, canvas }
+}
+
 export async function download(page: Page) {
     return (await downloadProjection(page)).strokes
 }

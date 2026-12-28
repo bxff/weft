@@ -3,8 +3,8 @@ import { progressivePaperProInk, readViewerInkArgb, supportsPaperProInk, viewerG
     type NativeStroke } from '@weft/rm-ink/paper-pro'
 import { getStyleFn, penColorRgb, penToBrush } from '@weft/rm-ink/pure'
 import { requireTextLayout } from '@weft/sync-engine'
-import type { CoverRenderer } from '../../../../device/revisions/client'
-import { NotebookPdf, whileOpen } from './pdf-render'
+import type { CoverRenderer, PageSource } from '../../../../device/revisions/client'
+import { NotebookPdf, whileOpen, type PaperImage } from './pdf-render'
 import { imageFaces, imageFrame } from './tldraw/image-texture'
 import { PDF_INK_PER_PT, notebookPaper, notebookWidth } from '@weft/rm-ink/sheet'
 import { paragraphsToRichText } from './tldraw/device-text-richtext'
@@ -93,6 +93,7 @@ async function photo(ctx: Context, item: Photo, read: Parameters<CoverRenderer>[
             if (texture.flipY) ctx.transform(1, 0, 0, -1, 0, 1)
             ctx.drawImage(bitmap, 0, 0, 1, 1)
         }
+        return true
     } finally { bitmap.close(); ctx.restore() }
 }
 
@@ -111,12 +112,38 @@ function legacyInk(ctx: Context, line: Line) {
     ctx.stroke()
 }
 
+interface Preview {
+    canvas: HTMLCanvasElement
+    width: number
+    height: number
+    paper?: PaperImage | undefined
+    template?: string | undefined
+    notes: Set<string>
+}
+
+export async function renderPaperProPreview(doc: RmDocument, target: Preview, read: Parameters<CoverRenderer>[1], signal: AbortSignal) {
+    const { canvas, width, height, notes } = target
+    // Bound the working set for a scrolling notebook or oversized PDF.
+    const scale = Math.min(1, 8192 / width, 8192 / height, Math.sqrt(8_000_000 / (width * height)))
+    if (!(width * scale >= 1 && height * scale >= 1)) throw Error('Invalid preview dimensions')
+    if (scale < 1) notes.add('Scaled down to fit a large page.')
+    const round = scale < 1 ? Math.floor : Math.ceil
+    canvas.width = round(width * scale)
+    canvas.height = round(height * scale)
+    await renderPage({ doc }, read, signal, undefined, target)
+}
+
+export const renderCover: CoverRenderer = (page, read, signal, fits) => renderPage(page, read, signal, fits)
+
 // tldraw saves its projected shapes as native strokes. Paint the resolved
 // native tree once, in document order, including text-anchored placements.
-export const renderCover: CoverRenderer = async ({ doc, source, landscape = false }, read, signal, fits) => {
+async function renderPage(
+    { doc, source, landscape = false }: { doc: RmDocument; source?: PageSource | undefined; landscape?: boolean },
+    read: Parameters<CoverRenderer>[1], signal: AbortSignal, fits?: Parameters<CoverRenderer>[3], target?: Preview,
+) {
     const pdf = new NotebookPdf()
     const close = () => pdf.close()
-    const canvas = document.createElement('canvas')
+    const canvas = target?.canvas ?? document.createElement('canvas')
     signal.addEventListener('abort', close, { once: true })
     try {
         signal.throwIfAborted()
@@ -153,28 +180,33 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
         visit(tree.root)
         if (fits && !await fits(items.flatMap(({ item }) =>
             item.kind === 'image' && !item.unsupportedAsset && item.filename && imageFrame(item) ? [item.filename] : []))) return
-        const paper = source?.fileIndex != null
+        const paper = target ? target.paper : source?.fileIndex != null
             ? await pdf.render(source.pdfId!, source.fileIndex, () => read('pdf'), signal, true) : undefined
-        if (!text && !items.length && (!paper || paper.blank)) return
-        const w = paper ? paper.w * PDF_INK_PER_PT : notebookWidth(pro, landscape)
+        if (!target && !text && !items.length && (!paper || paper.blank)) return
+        const w = target?.width ?? (paper ? paper.w * PDF_INK_PER_PT : notebookWidth(pro, landscape))
         const h = paper ? paper.h * PDF_INK_PER_PT : 0
         // Supersample fine handwriting, then cache only the card-sized PNG.
         const width = paper || landscape ? 384 : 288
         const height = paper ? 512 : landscape ? 288 : 384
-        canvas.width = width * 2
-        canvas.height = height * 2
+        if (!target) {
+            canvas.width = width * 2
+            canvas.height = height * 2
+        }
         const ctx = canvas.getContext('2d', { willReadFrequently: true })!
-        const scale = Math.min(canvas.width / w, canvas.height / h)
+        const scale = Math.min(canvas.width / w, canvas.height / (target?.height ?? h), target ? 1 : Infinity)
         const x = canvas.width / 2
         ctx.fillStyle = '#fff'
         ctx.fillRect(0, 0, canvas.width, canvas.height)
         ctx.setTransform(scale, 0, 0, scale, x, 0)
-        if (paper && !paper.blank) {
+        const image = paper ? !paper.blank && paper.data : target?.template
+        if (image) {
             const background = new Image()
-            background.src = paper.data
+            background.src = image
             await whileOpen(background.decode(), signal)
             signal.throwIfAborted()
-            ctx.drawImage(background, -w / 2, 0, w, h)
+            if (!paper) ctx.globalAlpha = 0.9
+            ctx.drawImage(background, -w / 2, 0, w, paper ? h : target!.height)
+            ctx.globalAlpha = 1
         }
         text?.(ctx)
 
@@ -203,8 +235,14 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
             await flush()
             ctx.save()
             ctx.translate(dx, dy)
-            if (item.kind === 'image') await whileOpen(photo(ctx, item, read, signal), signal)
-            if (item.kind === 'line') legacyInk(ctx, item)
+            if (item.kind === 'image') {
+                const painted = await whileOpen(photo(ctx, item, read, signal), signal)
+                if (!painted) target?.notes.add('A missing or unsupported photo was omitted.')
+            }
+            if (item.kind === 'line') {
+                target?.notes.add('Some older pen marks are approximate or unavailable.')
+                legacyInk(ctx, item)
+            }
             if (item.kind === 'glyphRange') {
                 const [r, g, b, a] = viewerGlyphColor(item.color, argb)
                 ctx.globalCompositeOperation = 'darken'
@@ -215,6 +253,7 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
         }
         await flush()
         signal.throwIfAborted()
+        if (target) return
         const small = document.createElement('canvas')
         small.width = width
         small.height = height
@@ -229,6 +268,6 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
     } finally {
         close()
         signal.removeEventListener('abort', close)
-        canvas.width = 0
+        if (!target) canvas.width = 0
     }
 }
