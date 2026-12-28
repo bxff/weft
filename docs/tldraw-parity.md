@@ -36,6 +36,14 @@ The [browser cases](../e2e/bound-arrow-history.spec.ts) use the SDK for precise 
 
 Run `bun --no-env-file test apps/web/src/lib/tldraw/arrow-replay.test.ts` and `bunx playwright test e2e/bound-arrow-history.spec.ts e2e/editor-bindings.spec.ts --browser=all --workers=1` after a web build.
 
+### Small geometry and reload controls
+
+A nonzero elbow leg still determines the direction of its head, even below the SDK point-equality tolerance. A collapsed round cap paints at the resolved tip. Narrow fills and hatches get a finer clipped pass where the ordinary nib cannot fit. A wire unit is a quarter of a native pixel. Shapes narrower than the smallest usable nib and shapes beyond the scan budget can still differ. Label masks cut through the bent shaft using the label’s actual shape. The headless reader continues to check earlier revisions against their original ink.
+
+The SDK nudges coincident line handles on creation. When opening an accepted drawing, Weft restores the actual handle positions. A completed empty brush and a damaged point stream take different paths so a failed decode cannot erase an accepted stroke. Group rotation and translation preserve local segment lengths for speed rounding. Undo can allocate new native timestamps while restoring every pen sample.
+
+[Geometry controls](../e2e/geometry-controls.spec.ts) and [narrow hatch controls](../e2e/narrow-pattern.spec.ts) exercise actual SDK paint, File download, editing and a separate profile. The nine cases passed across Chromium, Firefox and WebKit. A saved stock reader and writer retained 2,031 live lines in all 33 downloads. This is a file check. The browser comparisons use the Paper Pro model and include deliberately shifted crops as negative controls.
+
 ## How to check the paths
 
 Run from the root after the normal frozen install, with Chromium and the local PostgreSQL test binary available.
