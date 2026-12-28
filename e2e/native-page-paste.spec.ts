@@ -125,14 +125,19 @@ test('a real .rm file drag uses the drop point, active layer, native stroke samp
     checkInk(await download(page))
 })
 
-test('choose a notebook page offline, keep repeated photos and strokes, and preserve the destination text', async ({ page, context, browser }) => {
-    test.setTimeout(150_000)
+async function openWithColumn(page: Page) {
     const key = await createLibrary(page)
     await page.getByLabel('Import files').setInputFiles({
         name: 'Destination.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(fixturePage({ text: 'My column' })),
     })
     await openNotebook(page, 'Destination')
     await canvas(page).click()
+    return key
+}
+
+test('choose a notebook page offline, keep repeated photos and strokes, and preserve the destination text', async ({ page, context, browser }) => {
+    test.setTimeout(150_000)
+    const key = await openWithColumn(page)
     await page.waitForFunction(() => !!navigator.serviceWorker.controller)
     await context.setOffline(true)
     await page.reload()
@@ -208,6 +213,23 @@ test('choose a notebook page offline, keep repeated photos and strokes, and pres
                 ? [editor.getAsset(s.props.assetId)?.props.src] : [])
         })).toEqual(Array(2).fill('data:image/png;base64,' + png.toString('base64')))
     } finally { await peer.close() }
+})
+
+test('one visible page pastes text and ink immediately without changing the text column', async ({ page }) => {
+    await openWithColumn(page)
+    const single = fixtureBook([fixturePage({ text: 'New note' })], { template: 'Lines' })
+    await Promise.all([uploaded(page), paste(page, 'Note.rmdoc', single)])
+    await expect(label(page)).toHaveText('New note')
+    await expect(dialog(page)).toHaveCount(0)
+    await expect(page.getByText(/^Pasted text in an editable box.*Kept the current paper template/)).toBeVisible()
+    expect((await state(page)).strokes).toBe(2)
+    await page.keyboard.press('ControlOrMeta+z')
+    await expect(label(page)).toHaveCount(0)
+    expect((await state(page)).strokes).toBe(1)
+    await page.keyboard.press('ControlOrMeta+Shift+z')
+    await expect(label(page)).toHaveText('New note')
+    const doc = await download(page)
+    expect(linearizeRootText(doc.tree().rootText!).map(p => p.spans.map(s => s.text).join(''))).toEqual(['My column'])
 })
 
 test('hidden layers need explicit consent and mixed or incomplete files leave undo alone', async ({ page }) => {

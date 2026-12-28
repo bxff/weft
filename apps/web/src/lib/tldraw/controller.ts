@@ -2915,6 +2915,7 @@ export class StudioController {
                     content = batch.content
                     images = batch.images
                     lines = batch.lines
+                    if (batch.notice) prepared.notice = batch.notice
                 } else if (prepared.type === 'photos') {
                     const batch = await prepareClipboardFiles(editor, prepared.files, this.getPageGeometry().w)
                     content = batch.content

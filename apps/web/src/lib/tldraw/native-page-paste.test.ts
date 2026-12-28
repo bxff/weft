@@ -52,6 +52,18 @@ test('stage complete native lines with fresh IDs without touching the editor', a
     expect(second.content.rootShapeIds).not.toEqual(first.content.rootShapeIds)
     expect(editor.store.has(shape!.id)).toBe(false)
     expect(first.content.assets).toEqual([])
+    expect(first.notice).toBeUndefined()
+})
+
+test('a single visible page with text or a template pastes directly with a notice', async () => {
+    const typed = file(fixturePage({ text: 'Paste me' }))
+    const batch = (await prepareNativePage(editor, typed, signal, direct))!
+    expect(batch.content.shapes.map(s => s.type)).toEqual(['text', 'draw'])
+    expect(batch.notice).toContain('editable box')
+    expect(batch.notice).not.toContain('template')
+    const lined = book(fixtureBook([fixturePage()], { template: 'Lines' }))
+    const ink = (await prepareNativePage(editor, lined, signal, direct))!
+    expect(ink.notice).toBe('Kept the current paper template.')
 })
 
 test('pre-existing v6 tablet pages load the live strokes and exclude old erasures', async () => {

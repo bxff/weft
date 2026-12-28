@@ -72,7 +72,9 @@ export async function prepareNativePage(editor: Editor, file: File, signal: Abor
     signal.throwIfAborted()
     const options = sources.map(describePage)
     const first = options[0]!
-    const review = options.length > 1 || first.text || first.anchored || first.template || first.nested || first.hidden || first.layers > 1
+    // Only interrupt paste for a page choice, hidden marks or a change
+    // to the structure of the marks. Text never replaces the native column.
+    const review = options.length > 1 || first.anchored || first.nested || first.hidden || first.layers > 1
     const index = review ? await choose(options) : 0
     if (index === undefined) return
     signal.throwIfAborted()
@@ -167,5 +169,9 @@ export async function prepareNativePage(editor: Editor, file: File, signal: Abor
     const content: TLContent = {
         shapes, rootShapeIds: shapes.map(shape => shape.id), assets: [], bindings: [], schema: editor.store.schema.serialize(),
     }
-    return { content, lines, images: [...photos.values()] }
+    const notice = review ? undefined : [
+        info.text && 'Pasted text in an editable box. It may wrap differently and appears as ink on the tablet.',
+        info.template && 'Kept the current paper template.',
+    ].filter(Boolean).join(' ') || undefined
+    return { content, lines, images: [...photos.values()], notice }
 }
