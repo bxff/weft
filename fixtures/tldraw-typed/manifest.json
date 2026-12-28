@@ -1,0 +1,170 @@
+{
+  "archiveSha256": "34467aa242e820771d6d7a54618d90ac33193b0ae13a60b9ca0d90db29375de1",
+  "pdfSha256": "768312376e5d4badd3322cf17e20c954cdec30273e0b795a01bc2a52aedab575",
+  "pages": [
+    {
+      "name": "depth",
+      "sha256": "1ce01a88078fdc3139a29420031971f6c427c8b5ac63788bc5c4a8067eabbe5b",
+      "deviceSha256": "1ce01a88078fdc3139a29420031971f6c427c8b5ac63788bc5c4a8067eabbe5b",
+      "screenSha256": "6b7e8e1278a637e45925e3c480610d1dedebaaec9d5f90a86e399d962d017274",
+      "crop": null
+    },
+    {
+      "name": "kinds",
+      "sha256": "67d8b57e784f467798bb71f37e8ed62652bec05a47dbf90c40cca68f4acfa370",
+      "deviceSha256": "67d8b57e784f467798bb71f37e8ed62652bec05a47dbf90c40cca68f4acfa370",
+      "screenSha256": "c413dc1afebbbcabd49d0988a22f72400d3e89d45932f359ec34064cdd25ce2f",
+      "crop": null
+    },
+    {
+      "name": "counters",
+      "sha256": "403b56eade725b77e527213653d398a9729164fe0bc019491678448147e05a1d",
+      "deviceSha256": "403b56eade725b77e527213653d398a9729164fe0bc019491678448147e05a1d",
+      "screenSha256": "2a54a2da28bafb54cd9ec5cc0144c08ac23e1821c7770e2e010234d7b17a2f08",
+      "crop": null
+    },
+    {
+      "name": "override",
+      "sha256": "19e239a2cea6fbc004ff4a8c96d366fc8550ef76a89a930c6ef02a3fd910d250",
+      "deviceSha256": "19e239a2cea6fbc004ff4a8c96d366fc8550ef76a89a930c6ef02a3fd910d250",
+      "screenSha256": "e8ddc339b90c79fb15a0ed48461ec4f30de85cac509de749127209bf9b4a9a2c",
+      "crop": null
+    },
+    {
+      "name": "fonts",
+      "sha256": "3bf417e74ec580be11f23b7b2c1c4d10a88b8b0aa534c8d9d72e1f891cba79fc",
+      "deviceSha256": "3bf417e74ec580be11f23b7b2c1c4d10a88b8b0aa534c8d9d72e1f891cba79fc",
+      "screenSha256": "0f3e8ed253797b8b098eaf8698620669b59bd24d005f3ac92c61055e5a91ca1b",
+      "crop": {
+        "width": 700,
+        "height": 620,
+        "x": 350,
+        "y": -82.5,
+        "scale": 0.7964601769911505,
+        "rows": 4,
+        "columns": 4,
+        "sha256": "6f77852b3b2e18ba9baf976c5f203416c07a94182e9e19678d9233537422d828",
+        "cameraSha256": "428df91cc8ebd962dd1330f37206ab8297bcf9f58e0c1df8828c0cb2e1137d0b"
+      }
+    },
+    {
+      "name": "lists",
+      "sha256": "72744b0ba8536c02b38fe9beeb7195d6cde57aa4b5cb926d782bed4e717c0f4f",
+      "deviceSha256": "72744b0ba8536c02b38fe9beeb7195d6cde57aa4b5cb926d782bed4e717c0f4f",
+      "screenSha256": "82e48eb50e2065475686d19182d5c5855c7d38bce22958c81c0292727efd0ee6",
+      "crop": {
+        "width": 700,
+        "height": 440,
+        "x": 350,
+        "y": -105.5,
+        "scale": 0.7964601769911505,
+        "rows": 11,
+        "columns": 4,
+        "sha256": "e06d93aa3dbfb65ac3816d6a8d8828e2a69008658a6b0c48e5fb399bf7fcad47",
+        "cameraSha256": "86e4cc372f4774cc0101a498faa16e7bcd60a4738f1b277875b3d6b717cc1f87"
+      }
+    },
+    {
+      "name": "direction",
+      "sha256": "9ed0748f6a7435cfd95be94047be57f6755712848eebcf90880aecc9aac7f650",
+      "deviceSha256": "9ed0748f6a7435cfd95be94047be57f6755712848eebcf90880aecc9aac7f650",
+      "screenSha256": "f727053f1ee6e936b546ce3d0d675aca0e755cb8e91e99c775ac9a1b166abf14",
+      "crop": {
+        "width": 525,
+        "height": 75,
+        "x": 262,
+        "y": -125.5,
+        "scale": 0.7964601769911505,
+        "rows": 1,
+        "columns": 1,
+        "sha256": "e5900f9d07c4a6f4b925702ad9d7af246328c2c5e92715927c83fe909a6d5cf9",
+        "cameraSha256": "187ce178c6a48695d2c1618e9ea07d4d4d664f84c235c9579ab26dd986812d1e"
+      }
+    },
+    {
+      "name": "group",
+      "sha256": "484b5afd886478a404d43a696452928713f781fa2b8654b9bac50498454b77cf",
+      "deviceSha256": "484b5afd886478a404d43a696452928713f781fa2b8654b9bac50498454b77cf",
+      "screenSha256": "609df25f25776c4c68e804cc48a81a25ed701688319d46d054833baa23ced3ca",
+      "crop": {
+        "width": 700,
+        "height": 650,
+        "x": 350,
+        "y": -90.5,
+        "scale": 0.7964601769911505,
+        "rows": 2,
+        "columns": 2,
+        "sha256": "b9c7457c9fc2287c6c7d17249ea696c5a2f15ff29e233a28b9f53bb193712dd9",
+        "cameraSha256": "f3f1757bf36a4cea69433a4517133fb2572e3ebfcff9e9f744018e059f4e8246"
+      }
+    },
+    {
+      "name": "blanks",
+      "sha256": "0305c00adc7b7f8546f176ea8050da42ccba09b8100a8e2e0ef6edfeb19d740f",
+      "deviceSha256": "0305c00adc7b7f8546f176ea8050da42ccba09b8100a8e2e0ef6edfeb19d740f",
+      "screenSha256": "5584de0fe8c493acc1ef24ccbbb046b9b7d8140030a2adc712f6a45e1f692300",
+      "crop": {
+        "width": 540,
+        "height": 480,
+        "x": 270,
+        "y": -90.5,
+        "scale": 0.7964601769911505,
+        "rows": 4,
+        "columns": 1,
+        "sha256": "1f954a798e342bab5796f1becc9a8d24d1194c89ee936bc83e837764ae9741d4",
+        "cameraSha256": "d7a193714e7f7eb250cf04074d762f6155d4be9062e3778e0c22a71031dfd8fa"
+      }
+    },
+    {
+      "name": "cleared",
+      "sha256": "1ad3151e6b9cc017e7b8eadf5dbcf560c18ae48a544c4986e633c6e42cb4654f",
+      "deviceSha256": "1ad3151e6b9cc017e7b8eadf5dbcf560c18ae48a544c4986e633c6e42cb4654f",
+      "screenSha256": "01a3eda4a0adfff002334a7c2d30245bac8b5c9b641c2ecc33c2b0eb6c91ef07",
+      "crop": {
+        "width": 540,
+        "height": 480,
+        "x": 270,
+        "y": -90.5,
+        "scale": 0.7964601769911505,
+        "rows": 4,
+        "columns": 1,
+        "sha256": "ae8f85dbb513770aee4a612ba297eff5c53c3c781d31d9cb00deece14d70a4c0",
+        "cameraSha256": "d7a193714e7f7eb250cf04074d762f6155d4be9062e3778e0c22a71031dfd8fa"
+      }
+    },
+    {
+      "name": "clip",
+      "sha256": "aeb38e4f558fac4d35c3d2afabbbb46e50c9fc1e872ca987e83e0b0bab1e0285",
+      "deviceSha256": "aeb38e4f558fac4d35c3d2afabbbb46e50c9fc1e872ca987e83e0b0bab1e0285",
+      "screenSha256": "52294f47a826c03d0d83bf48158caaf2d4ff22438a49150ecb46952b9b8cb8e8",
+      "crop": {
+        "width": 670,
+        "height": 525,
+        "x": 335,
+        "y": -100.5,
+        "scale": 0.7964601769911505,
+        "rows": 2,
+        "columns": 2,
+        "sha256": "4abb7ee17bdbf07af08b7d5d7c8c411c3cc678e5d163cb2bf1e49351cab005ee",
+        "cameraSha256": "74aac057c83b0baaa3aabcc3f54e8fab64b9152843501ad26b087a8672a9c377"
+      }
+    },
+    {
+      "name": "controls",
+      "sha256": "8028becddce93694dcaf47d511eb8a1527ba8ffa22b1eddad87d7cabc8384e13",
+      "deviceSha256": "8028becddce93694dcaf47d511eb8a1527ba8ffa22b1eddad87d7cabc8384e13",
+      "screenSha256": "39c29c7254a21d97c077bc119f8dec5b80ea06b2a0b82664729b8f3ed0149bf2",
+      "crop": {
+        "width": 250,
+        "height": 181,
+        "x": 125,
+        "y": -125.5,
+        "scale": 0.7964601769911505,
+        "rows": 1,
+        "columns": 1,
+        "sha256": "31d9847f972d89574f20ebd88aff5c62a379cc7de797c640aa1ea8223d3be8e2",
+        "cameraSha256": "dd8843139941025ed70d19c3e34d3c4ba64894e768e845a793831d814ddc44ca"
+      }
+    }
+  ]
+}
