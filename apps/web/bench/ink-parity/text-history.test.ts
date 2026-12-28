@@ -371,6 +371,11 @@ test("a broken save or missing editor scene fails before a refresh can repair it
   expect(inspect()).toBeUndefined();
 });
 
+test("staged letter forms preserve the original text clocks across breaks and styles", () => {
+  const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "staged-text.ts")]);
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+});
+
 test("text CLI gets feedback from both editing and layout and replays without probes", async () => {
   const cli = (...args: string[]) => Bun.spawnSync([process.execPath, join(import.meta.dir, "explore.ts"), ...args], {
     env: { ...process.env, WEFT_INK_FONT_PROFILE: undefined },

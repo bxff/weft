@@ -240,6 +240,14 @@ const PROFILE_ADVANCE_TABLE: Record<number, string> = {
     32: 'sans32', 36: 'med36', 46: 'serif46', 64: 'serif64',
 }
 
+// Source text and its character clocks always retain their original spelling.
+function metricKey(unit: string) {
+    if (unit === '\u00a0') return ' '
+    if (unit === 'ﬁ') return 'fi'
+    if (unit === 'ﬂ') return 'fl'
+    return unit.length < 2 ? unit : unit.replaceAll('\u00ad', '').normalize('NFC')
+}
+
 /** Glyph advance in ink units using the selected font profile. */
 export function glyphAdvanceInk(
     ch: string,
@@ -256,12 +264,15 @@ export function glyphAdvanceInk(
         const key = !bold && !italic ? PROFILE_ADVANCE_TABLE[m.emInk]
             : m.emInk === 32 && !(bold && italic) ? italic ? 'ital32' : 'bold32' : undefined
         const hinted = key === undefined ? undefined : nativeFontProfile.advances[key]?.[ch]
-        const design = nativeFontProfile.staticAdvances[font]?.[ch]
+        const table = nativeFontProfile.staticAdvances[font]
+        const latin = nativeFontProfile.latinKerning?.[font]
+        const design = table?.[ch] ?? (latin && table?.[metricKey(ch)])
         if (design !== undefined) {
-            // The stock faces have 1000 design units per em. Quantize each
-            // glyph before advancing the pen, as in the FreeType 26.6 layout.
-            const units = Math.round(design * 1000)
-            const scale = Math.floor((m.emInk * 64 * 65536 + 500) / 1000)
+            // Earlier stock bundles used 1000 design units per em. Quantize
+            // each glyph before advancing the pen, as in the 26.6 layout.
+            const em = latin?.unitsPerEm ?? 1000
+            const units = Math.round(design * em)
+            const scale = Math.floor((m.emInk * 64 * 65536 + Math.floor(em / 2)) / em)
             return Math.floor((units * scale + 32) / 65536) / 64
         }
         if (hinted !== undefined) return hinted * m.emInk
@@ -278,36 +289,48 @@ export function glyphAdvanceInk(
 }
 
 function pairKernInk(
-    table: Record<string, number> | undefined,
+    face: string | undefined,
     previous: string,
     next: string,
     emInk: number,
 ): number {
-    const pair = previous && table?.[(previous === '\u00a0' ? ' ' : previous) + (next === '\u00a0' ? ' ' : next)]
+    if (!previous || !next || !face || !nativeFontProfile) return 0
+    const table = nativeFontProfile.latinKerning?.[face]
+    const pairs = nativeFontProfile.kerning[face]
+    const a = table ? metricKey(previous) : previous === '\u00a0' ? ' ' : previous
+    const b = table ? metricKey(next) : next === '\u00a0' ? ' ' : next
+    const l = table?.left[a], r = table?.right[b]
+    const single = a.length === 1 && b.length === 1
+    const pair = single && pairs && (Object.hasOwn(pairs, a + b) || (a <= '~' && b <= '~'))
+        ? pairs[a + b] : l === undefined || r === undefined ? 0 : table?.values[l]?.[r]
     return pair ? Math.round(pair * emInk * 64 / 1000) / 64 : 0
 }
 
 /** Pen positions for a run: x offset of each glyph (from pen start) plus the
  *  final pen. Uses the same metrics as the wrapping pass. */
-export function penPositions(
-    text: string,
-    m: StyleMetrics,
-    span?: SpanStyle,
-    measure?: MeasureFn,
-    lineOffset = 0,
-): { xs: number[]; units: string[]; end: number } {
+export function penPositions(text: string, m: StyleMetrics, span?: SpanStyle, measure?: MeasureFn, lineOffset = 0) {
+    return positionUnits(paintUnits(text, m, span), m, span, measure, lineOffset)
+}
+
+function positionUnits(
+    shaped: string | string[], m: StyleMetrics, span: SpanStyle | undefined,
+    measure: MeasureFn | undefined, lineOffset: number, after = '', next = '',
+) {
     const xs: number[] = []
     const units: string[] = []
     let pen = 0
-    let previous = ''
-    const kerning = nativeFontProfile?.kerning[spanFontKey(m, span)]
-    for (const ch of paintUnits(text)) {
+    const kerning = nativeFontProfile ? spanFontKey(m, span) : undefined
+    const latin = kerning && nativeFontProfile?.latinKerning?.[kerning]
+    for (let i = 0; i < shaped.length; i++) {
+        const ch = shaped[i]!
         units.push(ch)
-        pen += pairKernInk(kerning, previous, ch, m.emInk)
+        pen += pairKernInk(kerning, shaped[i - 1] ?? '', latin && ch === '\u00ad' ? shaped[i + 1] ?? after : ch, m.emInk)
         xs.push(pen)
         pen += ch === '\t' ? tabAdvance(lineOffset + pen) : glyphAdvanceInk(ch, m, span, measure)
-        previous = ch
     }
+    // The font shapes a word before the line is cut. The pair adjustment
+    // belongs to the last glyph of this row, even at a soft wrap.
+    if (latin && after) pen += pairKernInk(kerning, units.at(-1) ?? '', after === '\u00ad' ? next : after, m.emInk)
     return { xs, units, end: pen }
 }
 
@@ -352,13 +375,29 @@ function* wrapUnits(text: string): Iterable<{ index: number; segment: string }> 
 
 /** Shape a grapheme as one unit while preserving its source UTF-16 range.
  * No Segmenter: retain legacy glyph metrics and overflow on unknown wraps. */
-function paintUnits(text: string): Iterable<string> {
-    if (/^[ -~]*$/.test(text) || typeof Intl.Segmenter !== 'function') return text
-    return shapedUnits(text)
-}
-
-function* shapedUnits(text: string): Iterable<string> {
-    for (const { segment } of wrapUnits(text)) yield segment
+function paintUnits(text: string, m: StyleMetrics, span?: SpanStyle) {
+    const chars = /^[ -~]*$/.test(text) ? text : typeof Intl.Segmenter !== 'function'
+        ? Array.from(text) : Array.from(wrapUnits(text), part => part.segment)
+    if (!nativeFontProfile) return chars
+    const face = spanFontKey(m, span)
+    const table = nativeFontProfile.staticAdvances[face]
+    if (!table || !nativeFontProfile.latinKerning?.[face]) return chars
+    // The staged Latin substitutions consume two or three letters. A soft
+    // hyphen inside a joined glyph has a clock but no separate glyph.
+    const out: string[] = []
+    for (let i = 0; i < chars.length;) {
+        let key = chars[i]!, end = i + 1
+        for (let j = end; key.length < 3 && j < chars.length; j++) {
+            if (chars[j] === '\u00ad') j++
+            if (!/^[A-Za-z]$/.test(chars[j] ?? '')) break
+            key += chars[j]
+            if (Object.hasOwn(table, key)) end = j + 1
+        }
+        const part = chars.slice(i, end)
+        out.push(typeof part === 'string' ? part : part.join(''))
+        i = end
+    }
+    return out
 }
 
 type TextSpan = TextParagraph['spans'][number]
@@ -398,7 +437,8 @@ export function* positionedRows(
     const paint = graphemePaintSpans(spans)
     const length = paint.reduce((n, s) => n + s.text.length, 0)
     const left = m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK
-    let part = 0, base = 0
+    let part = 0, base = 0, unit = 0
+    let shaped: string | string[] | undefined
     for (const [i, from] of starts.entries()) {
         const to = starts[i + 1] ?? length
         let pen = left
@@ -406,12 +446,16 @@ export function* positionedRows(
         for (let at = from; at < to;) {
             const s = paint[part]!
             const end = Math.min(base + s.text.length, to)
-            const text = s.text.slice(at - base, end - base)
             const span = { bold: s.bold, italic: s.italic }
-            const pp = penPositions(text, m, span, measure, pen - left)
+            // Shape each span once. Across a break the next unit may be
+            // a ligature instead of the single letter at the cut.
+            shaped ??= paintUnits(s.text, m, span)
+            const first = unit
+            while (at < end) at += shaped[unit++]!.length
+            const pp = positionUnits(shaped.slice(first, unit), m, span, measure, pen - left, shaped[unit], shaped[unit + 1])
             // A discretionary dash has its own advance. A literal '-' here
             // would kern against the preceding letter.
-            if (end === to && text.endsWith('\u00ad')) {
+            if (end === to && pp.units.at(-1) === '\u00ad') {
                 pp.units[pp.units.length - 1] = '-'
                 pp.end += glyphAdvanceInk('-', m, span, measure)
             }
@@ -432,17 +476,19 @@ export function* positionedRows(
                 }
             })
             pen += pp.end
-            at = end
             if (end === base + s.text.length) {
                 part++
                 base = end
+                unit = 0
+                shaped = undefined
             }
         }
         yield { i, from, to, runs, penEnd: pen }
     }
 }
 
-/** An interior UTF-16 clock uses the next grapheme boundary. A paragraph
+/** An interior UTF-16 clock uses the next grapheme boundary. A Latin
+ * ligature instead has a caret for each component on the 26.6 grid. A paragraph
  * made only of spaces retains their advances. On a soft wrap or after text
  * the last tab or the final run of spaces stops at the right margin. */
 export function caretXs(runs: readonly GlyphRun[], penEnd: number, width: number, softWrap = false): number[] {
@@ -451,7 +497,11 @@ export function caretXs(runs: readonly GlyphRun[], penEnd: number, width: number
     for (let i = runs.length - 1; i >= 0; i--) {
         const { text, xs: positions } = runs[i]!
         if (positions.length === 1 && text.length > 1) {
-            for (let j = 1; j < text.length; j++) xs.push(xs.at(-1)!)
+            const start = positions[0]!, end = xs.at(-1)!
+            const joined = /^[A-Za-z](?:\u00ad?[A-Za-z]){1,2}$/.test(text)
+            for (let j = text.length - 1; j > 0; j--) {
+                xs.push(joined ? start + Math.trunc((end - start) * 64 * j / text.length) / 64 : end)
+            }
         }
         for (let j = positions.length - 1; j >= 0; j--) {
             if (xs.length === trailing + 1 && text[j] === ' ') trailing++
@@ -498,10 +548,12 @@ function wrapParagraph(
         tabStop = false
     }
     for (const span of graphemePaintSpans(spans)) {
-        const kerning = nativeFontProfile?.kerning[spanFontKey(m, span)]
-        const spanEnd = at + span.text.length
+        const kerning = nativeFontProfile ? spanFontKey(m, span) : undefined
+        const latin = kerning && nativeFontProfile?.latinKerning?.[kerning]
+        const shaped = paintUnits(span.text, m, span)
         let previous = ''
-        for (const char of paintUnits(span.text)) {
+        for (let j = 0; j < shaped.length; j++) {
+            const char = shaped[j]!
             const index = at
             at += char.length
             // A tab commits the whitespace before it. When a tab passes
@@ -512,13 +564,14 @@ function wrapParagraph(
                 previous = ''
                 breakAfterTab = false
             }
-            const kern = pairKernInk(kerning, previous, char, m.emInk)
+            const following = shaped[j + 1] ?? ''
+            const kern = pairKernInk(kerning, previous, latin && char === '\u00ad' ? following : char, m.emInk)
             const advance = char === '\t' ? tabAdvance(pen) : glyphAdvanceInk(char, m, span, measure)
             // A discretionary hyphen costs space only at the end of a row.
             const dash = char === '\u00ad' ? glyphAdvanceInk('-', m, span, measure) : 0
             // Qt shapes the word before it tests the break. The last
             // letter can kern against the following letter across the cut.
-            const trailing = kerning && at < spanEnd ? pairKernInk(kerning, char, text[at]!, m.emInk) : 0
+            const trailing = pairKernInk(kerning, char, latin && following === '\u00ad' ? shaped[j + 2] ?? '' : following, m.emInk)
             previous = char
             let next = pen + kern + advance
             // Without a grapheme segmenter, leave a non-ASCII paragraph intact.
@@ -552,14 +605,16 @@ function wrapParagraph(
             // Always let the first grapheme through, however wide it is.
             if (wordsOnlyFrom === undefined && char !== '\u200b' && index > start &&
                 next + trailing + dash > availInk && (visible || pen + kern > availInk)) {
-                finish(index, visible, visible + kern > availInk)
+                // A row of leading spaces has zero painted width, even
+                // when the final space kerns against the next word.
+                finish(index, latin && visible ? visible + kern : visible, visible + kern > availInk)
                 next = advance
             }
             pen = visible = next
             tabStop = false
             if (dash || breaks?.has(at)) {
                 candidate = at
-                candidateWidth = visible + dash
+                candidateWidth = visible + dash + (latin ? trailing : 0)
                 candidateOverflows = visible + trailing > availInk
                 word = 0
             }

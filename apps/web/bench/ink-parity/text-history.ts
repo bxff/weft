@@ -25,6 +25,8 @@ import type { Scene } from "./scenes";
 
 const authorUuid = "38471522-7735-4acc-807c-faaef91e3b19";
 const measure = canvasMeasure();
+// Distances between successive baselines in the Paper Pro's paired PDF exports.
+const rowStrides = new Map([[32, 45.546875], [36, 43], [46, 55], [64, 76]]);
 const index = (n: number, length: number) =>
   Math.max(0, Math.min(length - 1, n < 0 ? length + n : n));
 const missing = crdtId(1, 12345678);
@@ -209,8 +211,8 @@ function paintedOrigin(doc: RmDocument, lines: ReturnType<typeof buildSvgLines>)
     const last = lines[i + 1]?.source.paragraph !== line.source.paragraph;
     const length = line.source.to - line.source.from;
     if (at < length || (last && at === length)) {
-      // A cluster has one SVG x. An interior clock snaps forward to the
-      // next valid caret, including at the end of this row.
+      // Distinct letters painted at one origin share the glyph advance.
+      // A clock within one grapheme instead snaps to its far edge.
       const xs = new Map<number, number>();
       let row = "";
       for (const r of line.runs) {
@@ -218,7 +220,17 @@ function paintedOrigin(doc: RmDocument, lines: ReturnType<typeof buildSvgLines>)
         row += r.text;
       }
       xs.set(length, line.source.penEnd);
+      const clock = at;
       while (at < length && !xs.has(at)) at++;
+      if (clock < at) {
+        let start = clock - 1;
+        while (!xs.has(start) && start > 0) start--;
+        if (/^[A-Za-z\u00ad]+$/.test(row.slice(start, at))) {
+          const left = xs.get(start)!;
+          const advance = (xs.get(at)! - left) * 64;
+          return origin(left + Math.floor(advance * (clock - start) / (at - start)) / 64, line.y);
+        }
+      }
       const trim = row.endsWith("\t") ? row.length - 1 : row.replace(/ +$/, "").length;
       let x = xs.get(at)!;
       if ((!last || trim) && at > trim) x = Math.min(x, Math.max(xs.get(trim)!, text.width - DEVICE_TEXT_RIGHT_MARGIN_INK));
@@ -278,9 +290,16 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
     const str = content([source]);
     const m = metricsFor(source.style, source.sizeCode, source.indentLevel);
     const x = m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK;
+    const stride = rowStrides.get(m.emInk);
+    if (p.lineStrideInk !== stride) return { mode: "line height", paragraph: i, expected: stride, actual: p.lineStrideInk };
     // The stock reader switches to word wrapping after an oversized
     // first row. Only a fitting row leaves the same incoming wrap mode.
     const cut = p.lineStarts[1];
+    if (cut !== undefined && !nativeFontProfile && /^[A-Za-z0-9 ]+$/.test(str)) {
+      const unwrapped = layoutText([source], Infinity, measure).paras[0]!.lineWidthsInk[0]!;
+      if (unwrapped <= Math.max(1, width - x - DEVICE_TEXT_RIGHT_MARGIN_INK))
+        return { mode: "unnecessary wrap", paragraph: i, width, unwrapped };
+    }
     if (cut !== undefined && p.wordsOnlyFrom !== cut && sameBreaks(str, cut)) {
       let skip = cut;
       const spans = source.spans.flatMap(span => {
@@ -312,6 +331,9 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
         return { mode: "list marker", row, marker: line.marker, checkbox: line.checkbox };
       if (line.runs.map(r => r.text).join("") !== str.slice(from, to).replace(/\u00ad$/, "-"))
         return { mode: "glyphs", row };
+      if (source.spans.length === 1 && /^[A-Za-z0-9 ]*[A-Za-z0-9\u00ad]$/.test(str.slice(from, to)) &&
+          line.source.penEnd !== line.endX)
+        return { mode: "painted width", row, expected: line.endX, actual: line.source.penEnd };
       if (line.y !== y || line.top !== y - p.baselineOffsetInk || line.bottom !== line.top + p.lineStrideInk ||
         line.emInk !== m.emInk || line.endX !== x + p.lineWidthsInk[j]!)
         return { mode: "line box", row, width, expected: [x + p.lineWidthsInk[j]!, y], actual: [line.endX, line.y] };

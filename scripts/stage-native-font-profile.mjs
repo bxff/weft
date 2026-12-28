@@ -72,10 +72,10 @@ const fonts = names.map((slot) => {
     return [slot, data]
 })
 
-function markerBounds(data) {
-    const require = createRequire(new URL('../apps/web/package.json', import.meta.url))
-    const { parse } = require('opentype.js')
-    const font = parse(Uint8Array.from(data).buffer)
+const require = createRequire(new URL('../apps/web/package.json', import.meta.url))
+const { parse } = require('opentype.js')
+
+function markerBounds(font) {
     const units = font.unitsPerEm
     const scale = Math.floor((32 * 64 * 65536 + Math.floor(units / 2)) / units)
     const inFixedInk = (units) => Math.floor((Math.trunc(units) * scale + 32768) / 65536)
@@ -87,17 +87,65 @@ function markerBounds(data) {
     }))
 }
 
-const numberedMarkerBounds = markerBounds(fonts[0][1])
+// Older bundles contain only single ASCII advances and pairs. Read the
+// additional metrics from the actual face, including the result of GSUB.
+// A single letter, a joined glyph and its neighbours can all kern differently.
+function extendLatin(font, widths) {
+    const glyphs = new Map()
+    for (let code = 32; code <= 0x17f; code++) {
+        const ch = String.fromCharCode(code)
+        if (code > 126 && !/\p{Script=Latin}/u.test(ch)) continue
+        const glyph = font.charToGlyph(ch)
+        if (glyph.index) glyphs.set(ch, glyph)
+    }
+    for (const { sub, by } of font.substitution.getLigatures('liga', 'latn')) {
+        const sequence = sub.map(id => String.fromCharCode(font.glyphs.get(id).unicode)).join('')
+        if (/^[A-Za-z]{2,3}$/.test(sequence)) glyphs.set(sequence, font.glyphs.get(by))
+    }
+    for (const [key, glyph] of glyphs) widths[key] ??= glyph.advanceWidth / font.unitsPerEm
+
+    // Two glyphs share a class only when every possible neighbour gives
+    // the same adjustment. This avoids duplicating whole rows for accents.
+    const entries = [...glyphs.values()]
+    const matrix = entries.map(a => entries.map(b => font.getKerningValue(a, b) * 1000 / font.unitsPerEm))
+    function group(rows) {
+        const classes = new Map()
+        const keep = []
+        const index = {}
+        for (const [i, key] of [...glyphs.keys()].entries()) {
+            const signature = rows[i].join(',')
+            if (!classes.has(signature)) {
+                classes.set(signature, keep.length)
+                keep.push(i)
+            }
+            index[key] = classes.get(signature)
+        }
+        return { index, keep }
+    }
+    const a = group(matrix)
+    const b = group(entries.map((_, i) => matrix.map(row => row[i])))
+    return { unitsPerEm: font.unitsPerEm, left: a.index, right: b.index, values: a.keep.map(i => b.keep.map(j => matrix[i][j])) }
+}
+
+const { advances, staticAdvances, kerning } = profile
+const latinKerning = {}
+const keys = [...staticKeys, ...italicKeys]
+let numberedMarkerBounds
+for (const [i, [, data]] of fonts.entries()) {
+    const font = parse(Uint8Array.from(data).buffer)
+    if (i === 0) numberedMarkerBounds = markerBounds(font)
+    const key = keys[i]
+    if (staticAdvances[key]) latinKerning[key] = extendLatin(font, staticAdvances[key])
+}
 const root = overrideRoot ? resolve(overrideRoot) : dirname(dirname(fileURLToPath(import.meta.url)))
 const manifest = join(root, 'apps/web/src/lib/tldraw/native-font-profile.generated.json')
 const stylesheet = join(root, 'apps/web/src/native-font-profile.generated.css')
-const { advances, staticAdvances, kerning } = profile
 if (mode === '--geometry-only') {
     if (existsSync(join(root, 'apps/web/static/fonts/native-profile'))) {
         throw new Error('The geometry-only build checkout already contains staged native font assets')
     }
     writeFileSync(stylesheet, '/* Geometry-only native profile. The editor paints using Noto. */\n')
-    writeFileSync(manifest, JSON.stringify({ geometryOnly: true, advances, staticAdvances, kerning, numberedMarkerBounds }) + '\n')
+    writeFileSync(manifest, JSON.stringify({ geometryOnly: true, advances, staticAdvances, kerning, latinKerning, numberedMarkerBounds }) + '\n')
     process.exit(0)
 }
 const fontsDir = join(root, 'apps/web/static/fonts/native-profile', expected)
@@ -113,6 +161,6 @@ writeFileSync(stylesheet, faces.map(
 // Write the enabling manifest last. The default checked-in value is null.
 writeFileSync(manifest,
     JSON.stringify({
-        advances, staticAdvances, kerning, numberedMarkerBounds,
+        advances, staticAdvances, kerning, latinKerning, numberedMarkerBounds,
         ...(raster && { notesRaster: { fontBase, wasmUrl: fontBase + wasmFile, faces: names } }),
     }) + '\n')

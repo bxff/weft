@@ -13,6 +13,12 @@ type NativeFontProfile = {
     advances: GlyphTable
     staticAdvances: GlyphTable
     kerning: GlyphTable
+    latinKerning?: Record<string, {
+        unitsPerEm: number
+        left: Record<string, number>
+        right: Record<string, number>
+        values: number[][]
+    }>
 }
 
 export const nativeFontProfile = staged as NativeFontProfile | null
