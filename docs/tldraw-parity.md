@@ -44,6 +44,27 @@ The SDK nudges coincident line handles on creation. When opening an accepted dra
 
 [Geometry controls](../e2e/geometry-controls.spec.ts) and [narrow hatch controls](../e2e/narrow-pattern.spec.ts) exercise actual SDK paint, File download, editing and a separate profile. The nine cases passed across Chromium, Firefox and WebKit. A saved stock reader and writer retained 2,031 live lines in all 33 downloads. This is a file check. The browser comparisons use the Paper Pro model and include deliberately shifted crops as negative controls.
 
+## How to reproduce the coverage
+
+The [SDK inventory](tldraw-options.md) comes from the installed 5.7.0 shape utilities, validators, UI declarations, and Weft overrides. The inventory tests pin the shape, asset, binding and style choices so a changed SDK cannot silently change the denominator.
+
+```sh
+bun --no-env-file apps/web/bench/sdk/tables.ts --check docs/tldraw-options.md
+bun --no-env-file test apps/web/bench/sdk/inventory.test.ts apps/web/bench/fuzz/cases.test.ts apps/web/src/lib/tldraw/projection-pairs.test.ts --timeout 30000
+bun --no-env-file apps/web/bench/projection-fuzz.ts --seed 10000 --count 256 --steps 12 --out /tmp/weft-failure.json
+bun --no-env-file apps/web/bench/projection-fuzz.ts --replay apps/web/bench/fuzz/coincident-line.json
+```
+
+| Check | Cases | What passing means |
+| --- | --- | --- |
+| Pairwise persistence | 529 geos and 169 each of lines, arrows, draw and highlight | The schedule covers 7,123 distinct pairs of choices within the five specified factor sets. It checks the overlay, native ownership and reloaded geometry. Some triples never occur. |
+| Seeded edit sequences | Each seed independently selects shape properties and a sequence of style, resize, move, rotation, opacity, refresh and reopen actions | The real SDK editor, controller and offline session run against a synthetic journal. Native bytes and overlay JSON round-trip. Each changed edit also goes through Undo and Redo. A fresh editor must preserve pose, properties and ordered paint. |
+| Fresh run on this revision | Seeds 10000–10255 with 12 actions each | All 256 passed with 2,151 history checks, 630 reopens and 401 refreshes. This run is separate from the development sweep. |
+
+The fuzzer exercises a single unbound, unlabelled shape per case. It has no browser layout, loaded font faces, real relay or tablet. The browser and stock controls below address those separately. A failure exits nonzero. A repeatable failure is reduced with at most 100 attempts. The tool prints the case or exclusively creates the requested output file. Reuse the saved JSON with `--replay`.
+
+An earlier development sweep ran 2,400 eight-action and 7,600 twelve-action seeds. Seed 147 exposed the coincident-handle mutation and reduced to one edit. The checked-in replay covers it. After the fix, 9,999 sequences finished. Seed 4740 with 12 actions reached the 131,072-block history limit on Undo after rotating a dense pattern. The last saved page stayed intact. The tool reports capacity refusals once with their full input, counts them as failures and skips reduction.
+
 ## How to check the paths
 
 Run from the root after the normal frozen install, with Chromium and the local PostgreSQL test binary available.
