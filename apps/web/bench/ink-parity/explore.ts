@@ -2,6 +2,7 @@ import { parseArgs } from "node:util";
 import { join, resolve } from "node:path";
 import { coverage, functionSummary, instrument, record, resetHits } from "./feedback";
 import type { Scene } from "./scenes";
+import type { NativeRasterRegion } from "@weft/rm-ink/paper-pro";
 import type { TextScene } from "./text-scenes";
 
 const { values } = parseArgs({
@@ -89,7 +90,7 @@ const replay = values.replay === undefined || textMode ? undefined : readCase(in
 if (values.replay === undefined) instrument(textMode);
 const { Pen } = await import("@weft/rm-format");
 const { explorer, shrink } = await import("./scenes");
-const { rasterizePaperProInk, progressivePaperProInk, supportsPaperProInk } = await import("@weft/rm-ink/paper-pro");
+const { rasterizePaperProInk, progressivePaperProInk, retainPaperProInk, supportsPaperProInk } = await import("@weft/rm-ink/paper-pro");
 if (replay?.strokes.some(({ line, argb }) => !supportsPaperProInk(line.tool, line.color, argb)))
   throw Error("Unsupported replay stroke");
 const { compiledInk } = await import("@weft/rm-ink/paper-pro/compiled");
@@ -104,22 +105,56 @@ function check({ strokes, camera }: Scene) {
   const expected = rasterizePaperProInk(strokes, camera);
   const middle = height >> 1;
   if (expected.length !== width * height * 4) throw Error("Missing reference pixels");
-  function compare(mode: string, ref: Uint8ClampedArray, out: Uint8ClampedArray, top = 0) {
-    const offset = top * width * 4;
-    for (let i = 0; i < out.length; i++) {
-      if (out[i] !== ref[offset + i]) {
-        const pixel = (offset + i) >> 2;
-        return {
-          mode,
-          x: pixel % width,
-          y: Math.floor(pixel / width),
-          channel: i % 4,
-          actual: out[i],
-          expected: ref[offset + i],
+  function compare(mode: string, ref: Uint8ClampedArray, out: Uint8ClampedArray, region?: NativeRasterRegion) {
+    const { left, top, right, bottom } = region ?? { left: 0, top: 0, right: width, bottom: height };
+    const stride = (right - left) * 4;
+    if (out.length !== stride * (bottom - top)) throw Error("Missing pixels for " + mode);
+    for (let y = top; y < bottom; y++) {
+      const dst = (y - top) * stride, src = (y * width + left) * 4;
+      for (let i = 0; i < stride; i++) {
+        if (out[dst + i] !== ref[src + i]) return {
+          mode, x: left + (i >> 2), y, channel: i % 4,
+          actual: out[dst + i], expected: ref[src + i],
         };
       }
     }
   }
+  // Text edits can invalidate a rectangle without changing the ink. Capture
+  // from a partial paint, expand to the whole page and reuse on new backing.
+  const left = Math.abs(camera.x) % Math.ceil(width / 3);
+  const top = Math.abs(camera.y) % Math.ceil(height / 3);
+  const first = { left, top, right: width, bottom: height };
+  const second = {
+    left: Math.abs(camera.y) % Math.ceil(width / 3),
+    top: Math.abs(camera.x) % Math.ceil(height / 3),
+    right: width - left, bottom: height - top,
+  };
+  const retained = retainPaperProInk(strokes, camera);
+  function crop(mode: string, ref: Uint8ClampedArray, backing: Uint8ClampedArray, region: NativeRasterRegion) {
+    const painted = retained(backing, region);
+    // The notes worker presents frame.data, ignoring the return value.
+    return compare(mode, ref, painted, region) ??
+      (painted === backing ? undefined : compare(mode + "-backing", ref, backing, region));
+  }
+  const patchSize = (width - left) * (height - top) * 4;
+  const captured = crop("capture", expected, new Uint8ClampedArray(patchSize).fill(255), first)
+    ?? compare("retained", expected, retained());
+  if (captured) return captured;
+  // Vary both coordinates to detect a wrong stride through translucent ink.
+  function background({ left, top, right, bottom }: NativeRasterRegion) {
+    const stride = right - left;
+    const pixels = new Uint8ClampedArray(stride * (bottom - top) * 4);
+    for (let i = 0; i < pixels.length; i += 4) {
+      pixels[i] = (left + (i >> 2) % stride) & 255;
+      pixels[i + 1] = (top + Math.floor((i >> 2) / stride)) & 255;
+      pixels[i + 2] = 128;
+      pixels[i + 3] = 255;
+    }
+    return pixels;
+  }
+  const changed = rasterizePaperProInk(strokes, camera, background({ left: 0, top: 0, right: width, bottom: height }));
+  const repaint = crop("repaint", changed, background(second), second);
+  if (repaint) return repaint;
   if (strokes.length > 1) {
     // Cover previews read a new opaque RGBA buffer between native batches.
     // With no intervening paint, every split must preserve the ordered result.
@@ -149,7 +184,7 @@ function check({ strokes, camera }: Scene) {
       const pixels = new Uint32Array(expected.buffer, expected.byteOffset, width * height);
       for (let i = 0; i < pixels.length; i++) if (pixels[i] === 0xffffffff) pixels[i] = 0;
     }
-    const issue = compare(mode, expected, out, top);
+    const issue = compare(mode, expected, out, { left: 0, top, right: width, bottom: end });
     if (issue) return issue;
   }
 

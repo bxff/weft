@@ -262,6 +262,40 @@ test("a broken worker produces a reduced replay with the original seed", async (
   }
 }, 30000);
 
+test("ink and text replays catch a cache painting a copy of the new backing", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ink-repaint-"));
+  const preload = join(dir, "discard.ts");
+  try {
+    await Bun.write(preload, `
+      Bun.plugin({
+        name: "discard-repaint",
+        setup(build) {
+          build.onLoad({ filter: /\\/rm-ink\\/src\\/paper-pro\\/index\\.ts$/ }, async ({ path }) => ({
+            loader: "ts",
+            contents: (await Bun.file(path).text()).replace("retainPaperProInk,", "") +
+              'import { retainPaperProInk as retain } from "./rasterize";' +
+              'export function retainPaperProInk(...args) {' +
+              ' const paint = retain(...args); let used = false;' +
+              ' return (buf, rect) => { if (used && rect?.left && rect.top) return paint(buf.slice(), rect);' +
+              ' used = true; return paint(buf, rect); }; }',
+          }));
+        },
+      });`);
+    const broken = (...args: string[]) => Bun.spawnSync([process.execPath, "--preload", preload, command, ...args]);
+    for (const mode of ["ink", "text"]) {
+      const file = join(dir, mode + ".json");
+      const trial = broken(...(mode === "text" ? ["--text"] : []), "--seed", "9", "--runs", "32", "--out", file);
+      expect(trial.exitCode, trial.stderr.toString()).toBe(1);
+      const replay = broken("--replay", file);
+      expect(replay.exitCode, replay.stderr.toString()).toBe(1);
+      expect(JSON.parse(replay.stderr.toString().split("\n")[0]!)).toMatchObject({ mode: "repaint-backing", seed: 9 });
+      expect(run("--replay", file).code).toBe(0);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);
+
 test("the guided explorer finds and reduces a discarded alpha plane", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ink-progressive-"));
   const file = join(dir, "failure.json"), preload = join(dir, "discard.ts");

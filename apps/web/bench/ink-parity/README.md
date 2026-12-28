@@ -149,6 +149,8 @@ Use `--fresh` to draw every scene from scratch with the same checks. This gives 
 
 The explorer compares the full reference image with the worker output, first in one pass and then in two bands. The sheet check also tests transparency. A highlighter uses maximum coverage within a single stroke, so tracing the same loop twice within that stroke must give the same pixels. This catches a missing join even when the worker shares the reference implementation.
 
+A text edit can change the background under a stroke. The explorer starts the ink cache with a cropped view, paints the whole page and reuses the cache over a second crop with a different background. It checks each result against a fresh full render, including at every step in `--text` mode. A failure reports coordinates in the full image.
+
 Chromium compares the retained canvas with a fresh software render after loading, panning one row, zooming, returning, removing and restoring the last stroke, and reversing the stroke order. Each state gets its own expected pixels. Anchored pencils take the worker path. `gpuScenes` counts the drawings that reached WebGL.
 
 On the first mismatch the command exits with an error. It removes strokes and points while preserving the failing check and reports the camera, pixel, channel and values. `--out` writes the reduced drawing only on failure. Without it, the drawing goes to stderr. Replay the file without coverage hooks, including WebGL when the saved failure used it.
