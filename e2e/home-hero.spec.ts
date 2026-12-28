@@ -65,12 +65,11 @@ test('the Mac preview opens the setup guide without requiring sign-in', async ({
     const mac = page.getByRole('region', { name: 'Try Weft without Developer Mode' })
     await expect(mac).toBeInViewport()
     await expect(mac).toContainText('Run in Terminal on your Mac')
-    await expect(mac).toContainText('sync a page manually')
-    await expect(mac).toContainText('Send page in Weft')
-    await expect(mac).toContainText('Check sync')
-    await expect(mac).toContainText('Weft runs locally on your Mac')
-    await expect(mac).toContainText('You don’t need to sign in to Weft')
-    await expect(mac).toContainText('reMarkable desktop app')
+    await expect(mac).toContainText('same notebooks and PDFs that the official reMarkable desktop app')
+    await expect(mac).toContainText('Weft saves a draft on your Mac')
+    await expect(mac).toContainText('Send page writes your edits back to the same file')
+    await expect(mac).toContainText('You don’t need a Weft account')
+    await expect(mac).toContainText('Check sync in the reMarkable app to update that page on your tablet')
     const installer = await request.get('/mac.sh')
     expect(installer.ok()).toBe(true)
     const script = await installer.text()
@@ -147,7 +146,7 @@ for (const [width, height, dpr] of [
                 const icon = source.getBoundingClientRect()
                 // Keep Safari, the library controls and the notebook names visible.
                 return bounds.width >= frame.width * 0.85 &&
-                    !stage.querySelector('svg') && getComputedStyle(source).transform !== 'none' &&
+                    stage.querySelectorAll('svg[aria-hidden="true"] path').length === 5 && getComputedStyle(source).transform !== 'none' &&
                     icon.width > frame.width * 0.2 && icon.top > bounds.top + bounds.height * 0.27 &&
                     getComputedStyle(source).overflow === 'hidden' &&
                     icon.left > bounds.left + bounds.width * 0.7 && icon.left < bounds.right &&

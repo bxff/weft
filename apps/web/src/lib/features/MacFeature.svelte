@@ -25,10 +25,18 @@
     }
 </script>
 
-<section id="mac" aria-labelledby="mac-heading">
+<section class="wf-feature" id="mac" aria-labelledby="mac-heading">
     <div class="stage">
         <img class="library" src={library} width="1728" height="1590" loading="lazy"
             alt="Notebooks and PDFs from the reMarkable desktop app open in Weft in Safari." />
+        <svg class="arrows" viewBox="0 0 760 475" aria-hidden="true" fill="none"
+            stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M555 278L497 270m9-5-9 5 7 7"/>
+            <path d="M549 316H513m8-5-8 5 8 5"/>
+            <path d="M548 354L487 361m7-7-7 7 9 4"/>
+            <path d="M553 377L513 406m4-9-4 9 10-1"/>
+            <path d="M568 388L513 451m2-10-2 10 10-3"/>
+        </svg>
         <div class="source">
             <img src={desktop} width="1024" height="1024" loading="lazy" alt="" />
         </div>
@@ -36,14 +44,15 @@
     <div class="copy">
         <h2 id="mac-heading">Try Weft without Developer Mode</h2>
         <p>
-            Open notebooks and PDFs from the reMarkable desktop app in your
-            browser. Weft runs locally on your Mac. You don’t need to sign in
-            to Weft or install anything on your tablet.
+            Weft opens the same notebooks and PDFs that the official reMarkable
+            desktop app downloads to your Mac. You don’t need a Weft account
+            or any new software on your tablet.
         </p>
         <p>
-            Weft saves drafts on your Mac. To sync a page manually, quit
-            reMarkable, click <strong>Send page</strong> in Weft, then reopen
-            reMarkable and choose <strong>Check sync</strong>.
+            Draw in your browser. Weft saves a draft on your Mac.
+            <strong>Send page</strong> writes your edits back to the same file.
+            Run <strong>Check sync</strong> in the reMarkable app to update
+            that page on your tablet.
         </p>
         {#if !base}
             <p class="requirements">
@@ -62,33 +71,27 @@
 </section>
 
 <style>
-    section {
-        display: grid;
-        align-items: center;
-        gap: 1rem;
-        margin-block: clamp(2.5rem, 5vw, 4.5rem);
-        scroll-margin-top: 12vh;
-    }
-    .stage {
-        position: relative;
-        container-type: inline-size;
-        overflow: hidden;
-        aspect-ratio: 1.6;
-        background: linear-gradient(to right, #b5c5d9, #dbe5f1 49%, #f4f8fc 84%, var(--gray-0));
-    }
+    .stage { overflow: hidden; }
     img { position: absolute; height: auto; }
     .library {
-        width: 86%;
-        left: 7%;
+        width: 86.95%;
+        left: 3.4%;
         top: 11%;
         border-radius: 1.2% 1.2% 0 0;
         box-shadow: 0 0 0 1px #18233222, 0 10px 26px -6px #20314930;
+    }
+    .arrows {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        color: #252525;
+        pointer-events: none;
     }
     .source {
         position: absolute;
         width: 18.6%;
         aspect-ratio: 1;
-        right: 4.8%;
+        right: 8%;
         top: 51%;
         transform: rotate(9deg);
         overflow: hidden;
@@ -102,14 +105,7 @@
         max-width: none;
         inset: -12.5%;
     }
-    h2 {
-        color: var(--gray-f);
-        font-size: clamp(1.25rem, 2vw, 1.625rem);
-        line-height: 1.25;
-        margin-bottom: 0.5rem;
-        text-wrap: balance;
-    }
-    p { margin-bottom: 1rem; }
+    h2 { text-wrap: balance; }
     strong { font-weight: 500; color: var(--gray-f); white-space: nowrap; }
     .instruction { margin-bottom: 0.4rem; font-size: 0.9rem; }
     .requirements { font-size: 0.85rem; margin-bottom: 0.6rem; }
@@ -144,8 +140,4 @@
         cursor: pointer;
     }
     button:hover, button:focus-visible { color: var(--gray-f); }
-    @media (min-width: 800px) {
-        section { grid-template-columns: 61% 39%; gap: 0; }
-        .copy { padding-right: 5%; }
-    }
 </style>

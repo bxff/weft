@@ -37,7 +37,7 @@
     })
 </script>
 
-<section id="sync" aria-labelledby="sync-heading">
+<section class="wf-feature reverse" id="sync" aria-labelledby="sync-heading">
     <div class="stage" bind:this={stage}>
         <div class="diagram">{@html syncDiagram}</div>
         <button class="playback" type="button"
@@ -64,20 +64,9 @@
 </section>
 
 <style>
-    section {
-        display: grid;
-        align-items: center;
-        gap: 1rem;
-        margin-block: clamp(2.5rem, 5vw, 4.5rem);
-        scroll-margin-top: 12vh;
-    }
-    .stage {
-        container-type: inline-size;
-        position: relative;
-        display: grid;
-        align-items: center;
-        aspect-ratio: 1.6;
-        background: linear-gradient(to left, #b5c5d9, #dbe5f1 49%, #f4f8fc 84%, var(--gray-0));
+    .stage { display: grid; align-items: center; }
+    @media (max-width: 799px) {
+        .stage { --figure-ratio: 1.85; }
     }
     .playback {
         position: absolute;
@@ -94,22 +83,6 @@
     @media (hover: hover) {
         .stage:not(:hover, :focus-within) .playback { opacity: 0; }
     }
-    h2 {
-        color: var(--gray-f);
-        font-size: clamp(1.25rem, 2vw, 1.625rem);
-        line-height: 1.25;
-        margin-bottom: 0.5rem;
-    }
-    p { margin-bottom: 1rem; }
-    @media (min-width: 800px) {
-        section { grid-template-columns: 39% 61%; gap: 0; }
-        .copy { order: -1; padding-left: 5%; }
-    }
-    @media (max-width: 597px), (min-width: 800px) and (max-width: 958px) {
-        /* Match the neighbouring MCP illustration on narrow screens. */
-        .stage { aspect-ratio: auto; }
-        .diagram :global(svg) { min-height: calc(55cqw + 44px + clamp(26px, 8cqw, 34px)); }
-    }
     .diagram :global(svg) {
         display: block;
         width: 93%;
@@ -118,6 +91,6 @@
         color: var(--gray-e);
     }
     @container (max-width: 440px) {
-        .diagram :global(svg) { width: 100%; margin-left: 0; font-size: 17px; }
+        .diagram :global(svg) { width: 96%; margin-left: 2%; font-size: 17px; }
     }
 </style>

@@ -42,7 +42,7 @@ test('the first share paint is light without running the app', async ({ browser,
     } finally { await page.close() }
 })
 
-for (const width of [320, 390, 900, 1100, 1440]) {
+for (const width of [320, 390, 799, 800, 900, 1100, 1440]) {
     test(`homepage copy and artwork share their left and right edges at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 900 })
         await page.goto('/')
@@ -57,6 +57,46 @@ for (const width of [320, 390, 900, 1100, 1440]) {
             expect(copy.x).toBeCloseTo(artwork.x, 0)
             expect(copy.width).toBeCloseTo(artwork.width, 0)
         }
+        const panels = await page.locator('#mac, #sync, #mcp, #paste').evaluateAll(nodes => nodes.map(el => {
+            const stage = el.querySelector('.stage')!
+            return {
+                id: el.id, bounds: el.getBoundingClientRect().toJSON(), stage: stage.getBoundingClientRect().toJSON(),
+                text: el.querySelector('.copy p')!.getBoundingClientRect().toJSON(),
+                background: getComputedStyle(stage).backgroundImage,
+            }
+        }))
+        expect(panels.map(p => p.id)).toEqual(['mac', 'sync', 'mcp', 'paste'])
+        for (const [i, panel] of panels.entries()) {
+            expect(Math.min(panel.stage.left, panel.text.left)).toBeCloseTo(artwork.x, 0)
+            expect(Math.max(panel.stage.right, panel.text.right)).toBeCloseTo(artwork.x + artwork.width, 0)
+            if (i) {
+                const gap = panel.bounds.top - panels[i - 1]!.bounds.bottom
+                expect(gap).toBeGreaterThanOrEqual(23)
+                expect(gap).toBeLessThanOrEqual(41)
+            }
+        }
+        if (width < 800) {
+            expect(new Set(panels.map(p => p.background)).size).toBe(1)
+            expect(panels[0]!.background).not.toBe('none')
+            const sync = panels[1]!.stage
+            expect(sync.height).toBeLessThan(sync.width * 0.58)
+            const sample = (await page.locator('#paste .example').boundingBox())!
+            const paste = panels[3]!.stage
+            expect(sample.x).toBeGreaterThan(paste.left)
+            expect(sample.x + sample.width).toBeLessThan(paste.right)
+            expect(sample.y + sample.height).toBeLessThan(paste.bottom - 9)
+        }
+        // Measure the bezel itself, allowing for the transparent pixels in the cutout.
+        const device = (await page.locator('#mcp .device').boundingBox())!
+        const safari = (await page.locator('#mac img.library').boundingBox())!
+        for (const [bezel, edge] of [[175, 0], [2069, 1]] as const) {
+            const x = device.x + device.width * bezel / 2233
+            expect(Math.abs(x - (safari.x + safari.width * edge))).toBeLessThan(1)
+            if (width >= 800) {
+                const heroEdge = artwork.x + artwork.width * (edge ? 2381 : 90) / 4320
+                expect(Math.abs(x - heroEdge)).toBeLessThan(1)
+            }
+        }
         const feature = page.locator('#mcp')
         const stage = (await feature.locator('.stage').boundingBox())!
         const prompt = (await feature.getByRole('button', { name: /Replay the drawing/ }).boundingBox())!
@@ -67,12 +107,12 @@ for (const width of [320, 390, 900, 1100, 1440]) {
         expect(stage.x).toBeCloseTo(artwork.x, 0)
         expect(prompt.x).toBeGreaterThan(stage.x)
         expect(prompt.x + prompt.width).toBeLessThanOrEqual(stage.x + stage.width)
-        if (width < 800) {
-            expect(copy.y).toBeGreaterThanOrEqual(stage.y + stage.height)
-            expect(prompt.y).toBeGreaterThan(stage.y + stage.width * 0.55)
-        } else {
-            expect(copy.x).toBeGreaterThanOrEqual(stage.x + stage.width - 1)
-        }
+        // The drawing switches to an overlaid prompt based on the illustration
+        // width. A 799px stacked illustration is wider than the one at 800px.
+        if (stage.width <= 565) expect(prompt.y).toBeGreaterThan(stage.y + stage.width * 0.55)
+        else expect(prompt.y + prompt.height).toBeCloseTo(stage.y + stage.height * 0.815, 0)
+        if (width < 800) expect(copy.y).toBeGreaterThanOrEqual(stage.y + stage.height)
+        else expect(copy.x).toBeGreaterThanOrEqual(stage.x + stage.width - 1)
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
     })
 }

@@ -76,7 +76,7 @@
     }
 </script>
 
-<section id="paste" aria-labelledby="paste-heading">
+<section class="wf-feature reverse" id="paste" aria-labelledby="paste-heading">
     <div class="stage">
         <div class="paper" bind:this={paper}>
             <svg bind:this={diagram} viewBox="0 0 600 300" role="img" aria-labelledby="paste-title" aria-describedby="paste-desc">
@@ -159,18 +159,8 @@
         src: url('/fonts/ShantellSans.ttf') format('truetype');
         font-display: swap;
     }
-    section {
-        display: grid;
-        align-items: center;
-        gap: 1rem;
-        margin-block: clamp(2.5rem, 5vw, 4.5rem);
-        scroll-margin-top: 12vh;
-    }
-    .stage {
-        container-type: inline-size;
-        position: relative;
-        aspect-ratio: 1.6;
-        background: linear-gradient(to left, #b5c5d9, #dbe5f1 49%, #f4f8fc 84%, var(--gray-0));
+    @media (max-width: 472px) {
+        .stage { --figure-ratio: 1.48; }
     }
     .paper {
         position: absolute;
@@ -246,20 +236,9 @@
         cursor: pointer;
     }
     .example button:hover { background: #353535; }
-    h2 {
-        color: var(--gray-f);
-        font-size: clamp(1.25rem, 2vw, 1.625rem);
-        line-height: 1.25;
-        margin-bottom: 0.5rem;
-    }
-    p { margin-bottom: 1rem; }
-    @media (min-width: 800px) {
-        section { grid-template-columns: 39% 61%; gap: 0; }
-        .copy { order: -1; padding-left: 5%; }
-    }
     @container (max-width: 440px) {
-        .paper { left: 2%; width: 96%; top: 3%; }
-        .example { bottom: 2%; gap: 2.5cqw; border-radius: 9px; }
+        .paper { left: 5%; width: 90%; top: 8%; }
+        .example { bottom: 8%; gap: 2.5cqw; border-radius: 9px; }
         code { font-size: 3.45cqw; }
         .example button { padding: .85em; }
         .example button :global(svg) { display: none; }

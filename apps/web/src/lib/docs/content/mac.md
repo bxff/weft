@@ -3,9 +3,9 @@ title: Try Weft on Mac
 description: Edit a page from the reMarkable desktop app in your browser. Keep the draft on your Mac or send it back to your tablet.
 ---
 
-Try Weft runs locally on your Mac. You can open the notebooks and PDFs you’ve downloaded in the reMarkable desktop app without signing in to Weft or enabling Developer Mode on your tablet. Your drafts stay on your Mac.
+Weft opens the same files the official reMarkable desktop app downloads to your Mac. If you’ve already downloaded a notebook or PDF, you can edit it in your browser without signing in to Weft, importing it again or turning on Developer Mode.
 
-**Sync is manual.** The original stays untouched until you choose **Send page**. The reMarkable desktop app uses your existing reMarkable account to sync that page with your tablet.
+**Sync is manual.** Your edits start as a draft on your Mac. When you choose **Send page**, Weft updates that page in the desktop app’s local copy. The official app uses your existing reMarkable account to sync the change back to the same page on your tablet.
 
 ## Open your first notebook
 

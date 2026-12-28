@@ -4,6 +4,7 @@
     import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
+    import '$lib/features/home-features.css'
     import MacFeature from '$lib/features/MacFeature.svelte'
     import SyncFeature from '$lib/features/SyncFeature.svelte'
     import McpFeature from '$lib/features/McpFeature.svelte'
