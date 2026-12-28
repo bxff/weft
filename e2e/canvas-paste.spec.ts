@@ -256,7 +256,7 @@ test('a batch of photos is one undo step and both placements survive a reload', 
 
 test('an unsupported file rejects the whole batch with feedback', async ({ page }) => {
     await pasteFiles(page, [png, { name: 'doc.pdf', type: 'application/pdf', base64: 'JVBERg==' }])
-    await expect(page.getByText(/Couldn’t paste these files/)).toBeVisible()
+    await expect(page.getByText(/^Couldn’t paste these files/)).toBeVisible()
     await expect(page.locator('.tl-shape')).toHaveCount(0)
 })
 

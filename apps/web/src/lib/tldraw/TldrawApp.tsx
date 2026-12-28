@@ -391,7 +391,7 @@ function weftMainMenu(controller: StudioController, pageId: string, target?: HTM
         const editor = useEditor()
         const { addToast } = useToasts()
         useLayoutEffect(() => {
-            controller.pasteNotice = title => addToast({ title })
+            controller.pasteNotice = (title, severity) => addToast({ title, ...(severity && { severity, id: 'weft-paste-error' }) })
             return () => { controller.pasteNotice = undefined }
         }, [addToast])
         const [, setLayersOpen] = useNotebookPanel('layers')
