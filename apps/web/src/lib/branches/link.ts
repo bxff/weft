@@ -3,6 +3,21 @@ import type { ShareKey, StoredLink } from '../../../../../device/revisions/branc
 
 export type Invitation = Pick<ShareKey, 'stream' | 'token' | 'key'> & { startPage?: string }
 
+// The first embed catalogue stored only a numeric marker. Accept it
+// exclusively as a one-save, single-page picture.
+export function embedPresentation(data: Record<string, unknown>, pages: readonly string[], saves: number) {
+    const legacy = data.weftEmbed === 1
+    const mode = legacy ? 'snapshot' : data.weftEmbed
+    const scope = legacy ? 'page' : data.weftScope
+    const start = legacy ? pages[0] : data.weftStart
+    if (legacy && (data.weftScope !== undefined || data.weftStart !== undefined) ||
+        mode !== 'snapshot' && mode !== 'live' && mode !== 'edit' ||
+        mode === 'snapshot' && saves !== 1 ||
+        scope !== 'page' && scope !== 'all' || scope === 'page' && pages.length !== 1 ||
+        typeof start !== 'string' || !pages.includes(start)) return
+    return { mode, scope, start } as const
+}
+
 // Never take a relay address from a link or a guest's saved account settings.
 // A self-host override generates a link to that installation's own shell.
 export function shareUrl(invitation: Invitation, relay: string, app = location.origin,
@@ -21,13 +36,17 @@ export function shareUrl(invitation: Invitation, relay: string, app = location.o
 export function shareLinks(link: StoredLink, relay: string, app = location.origin,
     configured = import.meta.env.PUBLIC_CLOUD_URL || app) {
     const { focus, stream, token, key } = link
-    const start = focus && !focus.only && focus.total > 1 ? { startPage: focus.id } : {}
+    const start = focus && !focus.embed && !focus.only && focus.total > 1 ? { startPage: focus.id } : {}
     const url = shareUrl({ stream, token, key, ...start }, relay, app, configured)
-    if (link.role !== 'view' || link.snapshot === undefined || !focus?.only || !focus.embed) return { url }
+    if (!focus?.embed || (focus.embed === 'edit') !== (link.role === 'edit') ||
+        (focus.embed === 'snapshot') !== (link.snapshot !== undefined)) return { url }
     const frame = new URL(url)
-    frame.search = '?embed'
+    const edit = link.role === 'edit'
+    frame.search = edit ? '?embed=edit' : '?embed'
     const src = frame.href.replaceAll('&', '&amp;').replaceAll('"', '&quot;')
-    const embed = `<iframe title="Weft page preview" src="${src}" width="100%" height="620" style="border:0" loading="lazy" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin"></iframe>`
+    const title = `Weft ${focus.only ? 'page' : 'notebook'} ${edit ? 'editor' : 'preview'}`
+    const permissions = edit ? ' allow-downloads' : ''
+    const embed = `<iframe title="${title}" src="${src}" width="100%" height="620" style="border:0" loading="lazy" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin${permissions}"></iframe>`
     return { url, embed }
 }
 

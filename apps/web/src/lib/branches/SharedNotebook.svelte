@@ -1,7 +1,7 @@
 <script lang="ts">
     import { syncUpdate } from '../../../../../device/revisions/offline'
     import { onMount, untrack } from 'svelte'
-    import { Cloud, Eye, Pencil } from '@lucide/svelte'
+    import { ChevronLeft, ChevronRight, Cloud, Eye, Pencil } from '@lucide/svelte'
     import type { ShareKey } from '../../../../../device/revisions/branches'
     import type { Notebook } from '../../../../../device/revisions/client'
     import type { NotebookPage } from '../tldraw/controller'
@@ -9,6 +9,7 @@
     import { NotebookPdf } from '../pdf-render'
     import NotebookHeader from '../components/NotebookHeader.svelte'
     import { pageView } from './page'
+    import { embedPresentation } from './link'
     import GuestDownloads from './GuestDownloads.svelte'
     import { downloadBytes } from '../download'
     import { recoverOnDenial, type GuestRecovery, type GuestEdit } from '../../../../../device/revisions/guest-recovery'
@@ -16,7 +17,7 @@
     let props: {
         book: Notebook
         share: ShareKey
-        embed: boolean
+        embed: ShareKey['role'] | undefined
         startPage?: string
         signal: AbortSignal
         failed: (reason: 'denied' | 'open' | 'embed', copies?: GuestRecovery) => void
@@ -27,6 +28,8 @@
     const { book, share, embed, startPage, signal, failed } = untrack(() => ({ ...props }))
     const viewer = $derived(share.role === 'view')
     let fitPage = $state(false)
+    let live = $state(false)
+    let scope: 'page' | 'all' | undefined
     const pdf = new NotebookPdf()
     const tools: NonNullable<NotebookPage['tools']> = {}
     const edited = new Map<string, GuestEdit>()
@@ -72,15 +75,27 @@
     async function read(id?: string, tip = viewer && displayed || book.editorTip()) {
         const epoch = copiesEpoch
         const nav = await book.navigation(tip)
-        if (embed) {
-            // A query flag cannot turn a regular share into a page embed.
-            // Require the single, authenticated print and no other files.
+        if (embed || !displayed && !id) {
+            // Presentation hints come from the shared, verified catalogue.
+            // Query parameters alone can never change the grant or scope.
             const content = await book.read(tip, 'content')
             if (signal.aborted) return
-            const keys = book.main.keys(tip)
-            if (!viewer || nav.pages.length !== 1 || book.main.log.count() !== 1 ||
-                keys.length !== 2 || !keys.includes('pdf') || !content ||
-                JSON.parse(new TextDecoder().decode(content)).weftEmbed !== 1) return failed('embed')
+            if (!content) throw Error('Missing catalogue')
+            const data = JSON.parse(new TextDecoder().decode(content))
+            const presentation = embedPresentation(data, nav.pages, book.main.log.count())
+            if (embed) {
+                if (!presentation || share.role !== embed) return failed('embed')
+                const { mode, scope: nextScope } = presentation
+                if (scope && (scope !== nextScope || live !== (mode === 'live')) ||
+                    scope === 'page' && pages[0] !== nav.pages[0]) return failed('embed')
+                if (viewer) {
+                    const keys = book.main.keys(tip)
+                    if (mode === 'edit' || keys.length !== 2 || !keys.includes('pdf')) return failed('embed')
+                } else if (mode !== 'edit' || data.fileType !== 'notebook') return failed('embed')
+                scope = nextScope
+                live = mode === 'live'
+            }
+            if (presentation && !displayed && !id) id = presentation.start
         }
         const selected = id && nav.pages.includes(id) ? id : nav.pages[0]
         if (!selected) throw Error('No shared pages')
@@ -92,7 +107,7 @@
         const view = await pageView(selected, journal, load, pdf, active, viewer,
             () => load('templates'))
         if (signal.aborted || blocked) return
-        if (embed && !view.paper) return failed('embed')
+        if (embed === 'view' && !view.paper) return failed('embed')
         view.assetFingerprint = name => book.fileFingerprint(version, selected + '/' + name)
         const draft = viewer ? undefined : book.localText(selected)
         // A link change or pagehide may clear copies before the local read
@@ -212,7 +227,7 @@
             // editor head. Replace their immutable preview directly.
             const target = viewer ? book.editorTip() : book.editorUpdate()
             if (target && target !== previous) {
-                if (embed) return failed('embed')
+                if (embed === 'view' && !live) return failed('embed')
                 if (!viewer && editor?.idleNotebook()?.localRevision !== previous) return
                 busy = true
                 try {
@@ -227,7 +242,7 @@
                 } finally { busy = false }
             }
             if (!signal.aborted && (viewer || editor?.idleNotebook()?.localRevision === displayed))
-                status = embed ? navigator.onLine ? '' : 'Offline.' : 'Synced.'
+                status = embed === 'view' ? navigator.onLine ? '' : 'Offline.' : 'Synced.'
         } catch (cause) {
             if (signal.aborted) return
             const code = (cause as { status?: number })?.status
@@ -262,21 +277,33 @@
     })
 </script>
 
-{#if embed}
+{#if embed === 'view'}
     <main class="wf-notebook fixed inset-0 flex flex-col overflow-hidden rounded-lg border border-gray-3 bg-gray-0">
         <header class="flex flex-wrap items-center gap-2 border-b border-gray-3 bg-gray-1 px-3 py-1 text-sm">
-            <Eye size={15} aria-hidden="true" /><span class="font-medium">Fixed preview</span>
+            <Eye size={15} aria-hidden="true" /><span class="font-medium">View only</span>
+            <span class="text-xs text-gray-8">{live ? 'Updates when the owner syncs' : 'Later edits aren’t shown'}</span>
             <span aria-live="polite">{status}</span>
             {#if ready}
-                <button class="wf-path-button ml-auto text-blue" onclick={() => fitPage = !fitPage}>
-                    {fitPage ? 'Fit width' : 'Fit page'}
-                </button>
+                <div class="ml-auto flex items-center gap-1">
+                    {#if pages.length > 1}
+                        <button class="wf-editor-icon" aria-label="Previous page" disabled={busy || !index}
+                            onclick={() => jump(index - 1)}><ChevronLeft size={16} /></button>
+                        <span aria-live="polite">{index + 1} / {pages.length}</span>
+                        <button class="wf-editor-icon" aria-label="Next page" disabled={busy || index === pages.length - 1}
+                            onclick={() => jump(index + 1)}><ChevronRight size={16} /></button>
+                    {/if}
+                    <button class="wf-path-button text-blue" onclick={() => fitPage = !fitPage}>
+                        {fitPage ? 'Fit width' : 'Fit page'}
+                    </button>
+                </div>
             {/if}
         </header>
         <div class="min-h-0 flex-1 overflow-auto">
             {#if canvas?.paper}
-                <img src={canvas.paper.data} alt="Shared notebook page" class="w-full object-contain" class:h-full={fitPage}
-                    onload={() => canvas?.ready?.()} onerror={() => failed('open')} />
+                {#key canvas}
+                    <img src={canvas.paper.data} alt="Shared notebook page" class="w-full object-contain" class:h-full={fitPage}
+                        onload={() => canvas?.ready?.()} onerror={() => failed('open')} />
+                {/key}
             {:else}
                 <p class="p-4 text-center" role="status">Opening this page…</p>
             {/if}
@@ -310,8 +337,12 @@
             {#if viewer}<Eye size={15} />View only{:else}<Pencil size={15} />Can edit{/if}
         </span>
         {#if canvas}
-            <NotebookHeader {pages} {names} {index} title={viewer ? 'Shared notebook' : 'Shared branch'} busy={busy || !ready || blocked}
-                notebook={false} {jump} />
+            {#if embed === 'edit' && pages.length === 1}
+                <span class="truncate text-sm">Shared branch</span>
+            {:else}
+                <NotebookHeader {pages} {names} {index} title={viewer ? 'Shared notebook' : 'Shared branch'} busy={busy || !ready || blocked}
+                    notebook={false} {jump} />
+            {/if}
             <button class="wf-editor-icon" disabled={busy || !ready || blocked} aria-label="Sync" onclick={() => schedule(0)}>
                 <Cloud size={17} />
             </button>

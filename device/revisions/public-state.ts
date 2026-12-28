@@ -1,7 +1,8 @@
 import { document_pages, guest_assets, guest_ink, new_catalogue, valid_asset_filename, valid_image } from '../target/revisions/weft_revisions.js'
 import { isPageOverlay } from '../../packages/sync-engine/src/types'
-import type { Frozen, ShareSelection } from './branches'
+import type { Frozen, PagePrinter, ShareSelection } from './branches'
 import type { Stream } from './stream'
+import type { PrintedSheet } from '../../apps/web/src/lib/printed-pdf'
 
 const decoder = new TextDecoder('utf-8', { fatal: true })
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
@@ -63,19 +64,49 @@ async function templates(output: Snapshot, names: Set<string>, filesByName?: Rec
     return selected
 }
 
+function viewPageId(source: Frozen, audience: Frozen, id: string) {
+    // A new public name per grant, stable across reorders. This domain
+    // is separate from branch addresses and stream keys.
+    const alias = source.stream.log.revision_key('view page/' + audience.stream.scope + '/' + id)
+    return [alias.slice(0, 8), alias.slice(8, 12), alias.slice(12, 16),
+        alias.slice(16, 20), alias.slice(20, 32)].join('-')
+}
+
+async function previousCatalogue(source: Frozen, audience?: Frozen, focus?: ShareSelection) {
+    if (!audience?.stream.log.count()) return
+    const bytes = await read(audience, 'content')
+    if (!bytes) reject('catalogue')
+    const previous = decode(bytes)
+    // Verify the original scope before reading any page. Losing the
+    // selection must never turn an embed into an ordinary whole-book link.
+    if (previous.weftEmbed !== focus?.embed || focus?.embed &&
+        previous.weftScope !== (focus.only ? 'page' : 'all')) reject('catalogue')
+    if (focus?.only && focus.embed) {
+        const pages = document_pages(bytes)
+        const expected = focus.embed === 'live' ? viewPageId(source, audience, focus.id) : focus.id
+        if (pages.length !== 1 || pages[0] !== expected || previous.weftStart !== expected) reject('catalogue')
+    }
+    return previous
+}
+
 async function catalogue(source: Frozen, output: Snapshot, inspect = false, audience?: Frozen, load?: ReadTemplates,
     focus?: ShareSelection) {
+    const previous = await previousCatalogue(source, audience, focus)
     const bytes = await read(source, 'content')
     if (!bytes) reject('catalogue')
     const all = document_pages(bytes)
-    if (focus && (all.length !== focus.total || all[focus.number - 1] !== focus.id)) reject('catalogue')
+    // Only the initial consent refers to a displayed page number. Subsequent
+    // owner syncs follow the selected identity even when page order changes.
+    if (previous && focus?.embed) {
+        if (focus.only && !all.includes(focus.id)) reject('catalogue')
+    } else if (focus && (all.length !== focus.total || all[focus.number - 1] !== focus.id)) reject('catalogue')
     const ids = focus?.only ? [focus.id] : all
     const content = decode(bytes)
     // An EPUB is a private source. Only its verified paper can be
     // published, with a PDF catalogue and no reference to the archive.
     const book = content.fileType === 'epub'
     const pdf = content.fileType === 'pdf' || book
-    if (pdf && focus?.print) reject('embed')
+    if (pdf && focus?.embed) reject('embed')
     if (book && inspect) reject('source')
     if (pdf && !focus?.only && book !== !!hash(source, 'epub')) reject('source')
     if (!pdf && (content.fileType && content.fileType !== 'notebook' || content.formatVersion !== 2 ||
@@ -115,16 +146,19 @@ async function catalogue(source: Frozen, output: Snapshot, inspect = false, audi
     const wanted = new Set(names.filter(name => name !== 'Blank'))
     const filesByName = wanted.size ? await load?.() : undefined
     const available = filesByName && filesByName.length <= 4 << 20 ? decode(filesByName) : undefined
-    if (focus?.print) {
+    if (focus?.embed && focus.embed !== 'edit') {
         // Only the local printer sees this file. Repeating templates need
         // the measured page geometry before they can be rasterized.
-        const name = names[0]!
-        if (name === 'Blank') return { ids, sparse: false }
-        const template = available && Object.hasOwn(available, name) && available[name]
-        if (!Array.isArray(template)) reject('embed')
-        return { ids, sparse: false, template }
+        const backgrounds = names.map(name => {
+            if (name === 'Blank') return
+            const template = available && Object.hasOwn(available, name) && available[name]
+            if (!Array.isArray(template)) reject('embed')
+            return template
+        })
+        return { ids, sparse: false, backgrounds, author: previous?.cPages.uuids[0].first as string | undefined }
     }
     const paper = await templates(output, wanted, available)
+    if (focus?.embed && paper.size !== wanted.size) reject('embed')
     const pages = ids.map((id, i) => ({
         id, fileIndex: pdf && indexes[i]! >= 0 ? indexes[i] : undefined,
         template: paper.get(names[i]!) ?? 'Blank',
@@ -135,13 +169,17 @@ async function catalogue(source: Frozen, output: Snapshot, inspect = false, audi
         // new_catalogue ordinarily uses the first page as an initial author.
         // The audience needs a stable, independent author even after that
         // page is moved or removed. No private registry enters this file.
-        const previous = await read(audience, 'content')
-        visible.cPages.uuids[0].first = previous ? decode(previous).cPages.uuids[0].first : crypto.randomUUID()
+        visible.cPages.uuids[0].first = previous ? previous.cPages.uuids[0].first : crypto.randomUUID()
     }
     for (const key of ['customZoomCenterX', 'customZoomCenterY', 'customZoomPageWidth', 'customZoomPageHeight', 'customZoomScale']) {
         if (pdf && Number.isFinite(content[key])) visible[key] = content[key]
     }
     if (focus?.only && !pdfPages) visible.orientation = orientation
+    if (focus?.embed === 'edit') {
+        visible.weftEmbed = 'edit'
+        visible.weftStart = ids.includes(focus.id) ? focus.id : ids[0]
+        visible.weftScope = focus.only ? 'page' : 'all'
+    }
     output.set('content', encode(visible))
     return { ids, sparse: pdf }
 }
@@ -160,7 +198,7 @@ async function image(source: Frozen, page: string, name: string) {
 }
 
 async function page(source: Frozen, id: string, output?: Snapshot, sparse = false, privateMerge = false,
-    preview: boolean | 'embed' = false) {
+    preview: boolean | 'embed' | 'editor' = false) {
     const raw = await read(source, id + '/ink')
     let ink: Uint8Array | undefined
     let recovered = false
@@ -169,7 +207,7 @@ async function page(source: Frozen, id: string, output?: Snapshot, sparse = fals
         catch {
             // Fresh IDs are only safe on a frozen view. Editors and guest
             // validation must still address the original native placements.
-            if (!preview || !output) reject('ink')
+            if (!preview || preview === 'editor' || !output) reject('ink')
             try { ink = source.stream.log.preview_ink(source.version, id + '/ink') }
             catch { reject('ink') }
             recovered = true
@@ -193,7 +231,8 @@ async function page(source: Frozen, id: string, output?: Snapshot, sparse = fals
                 if (!ink || !safeOverlay(view, ink)) reject('shape')
                 // Shape and group opacity lives in the browser overlay. The
                 // native ink alone could make an invisible label readable.
-                translucent = preview === 'embed' && view.shapes.some(s => s.opacity !== undefined && s.opacity !== 1)
+                translucent = (preview === 'embed' || preview === 'editor') &&
+                    view.shapes.some(s => s.opacity !== undefined && s.opacity !== 1)
                 output?.set(id + '/overlay', encode(view))
             }
         } catch { reject(recovered ? 'recovered' : 'shape') }
@@ -205,19 +244,34 @@ async function page(source: Frozen, id: string, output?: Snapshot, sparse = fals
 /** Construct only a new visible notebook, never a filtered private history.
  * Read every resource from the same immutable source. */
 export async function publicState(source: Frozen, audience?: Frozen, load?: ReadTemplates, preview = false,
-    focus?: ShareSelection): Promise<Snapshot> {
-    if (focus?.only && !preview || focus?.print && !focus.only) reject('source')
+    focus?: ShareSelection, printer?: PagePrinter): Promise<Snapshot> {
+    if (focus?.embed ? preview !== (focus.embed === 'snapshot') : focus?.only && !preview) reject('source')
     if (audience && (!audience.stream.connection.shared || audience.stream.connection.guest)) reject('source')
     const output: Snapshot = new Map()
-    const { ids, sparse, template } = await catalogue(source, output, false, audience, load, focus)
+    const { ids, sparse, backgrounds, author } = await catalogue(source, output, false, audience, load, focus)
+    if (backgrounds && focus) return printPages(source, audience, ids, backgrounds, focus, printer, author)
+    const editing = focus?.embed === 'edit'
     for (const id of ids) {
-        const assets = await page(source, id, output, sparse, false, focus?.print ? 'embed' : preview)
+        const assets = await page(source, id, output, sparse, false, editing ? 'editor' : preview)
         if (sparse && !output.has('pdf') && !output.has(id + '/ink')) {
             // A PDF can omit its blank ink file. Its standalone notebook cannot.
             const { RmDocument } = await import('../../packages/rm-format/src/index')
             output.set(id + '/ink', RmDocument.empty(id).serialize())
         }
-        for (const name of assets) output.set(id + '/' + name, await image(source, id, name))
+        if (editing) {
+            const { editorInk } = await import('../../apps/web/src/lib/branches/embed-assets')
+            output.set(id + '/ink', editorInk(output.get(id + '/ink')!))
+        }
+        for (const name of assets) {
+            const bytes = await image(source, id, name)
+            const key = id + '/' + name
+            if (editing) {
+                const { editorPhoto } = await import('../../apps/web/src/lib/branches/embed-assets')
+                const visible = await editorPhoto(name, bytes).catch(() => undefined)
+                if (!visible || !valid_image(name, visible)) reject('image')
+                output.set(key, visible)
+            } else output.set(key, bytes)
+        }
         // Retain only tombstones the audience has already seen. A guest's
         // undo may restore one of those IDs after an owner round trip. The
         // owner's private deletion history stays outside the publication.
@@ -232,17 +286,42 @@ export async function publicState(source: Frozen, audience?: Frozen, load?: Read
             }
         }
     }
-    if (!focus?.print) return output
-    // The normal projection can include original photos (including EXIF),
-    // actor IDs and editable shapes. Keep it local. The fresh share receives
-    // only the painted pixels and a new, anonymous one-sheet catalogue.
-    const ink = output.get(focus.id + '/ink')
-    if (!ink) reject('ink')
+    return output
+}
+
+// Viewers never receive the editable projection. Keep each source sheet
+// local, including its photo files, and release it before painting the next.
+async function printPages(source: Frozen, audience: Frozen | undefined, ids: string[],
+    backgrounds: (unknown[] | undefined)[], focus: ShareSelection, printer?: PagePrinter, author?: string): Promise<Snapshot> {
+    if (!ids.length || ids.length > 650) reject('embed')
+    if (!printer) reject('embed')
+    const sheets: PrintedSheet[] = []
+    let bytes = 0
+    for (const [i, id] of ids.entries()) {
+        const local: Snapshot = new Map()
+        const assets = await page(source, id, local, false, false, 'embed')
+        const ink = local.get(id + '/ink')
+        if (!ink) reject('ink')
+        for (const name of assets) local.set(id + '/' + name, await image(source, id, name))
+        try {
+            const sheet = await printer(ink, async name => assets.has(name) ? local.get(id + '/' + name) : undefined,
+                source.stream.signal, backgrounds[i])
+            if ((bytes += sheet.jpeg.length) > 128 << 20) reject('embed')
+            sheets.push(sheet)
+        } catch { reject('embed') }
+    }
     try {
-        const pdf = await focus.print(ink, async name => output.get(focus.id + '/' + name), source.stream.signal, template)
+        const { printedPdf } = await import('../../apps/web/src/lib/printed-pdf')
+        const pages = ids.map((id, fileIndex) => ({
+            id: focus.embed === 'live' && audience ? viewPageId(source, audience, id) : crypto.randomUUID(), fileIndex,
+        }))
         const [, sheet] = decode(new_catalogue(encode({ name: 'Shared', parent: '', createdTime: 0,
-            pages: [{ id: crypto.randomUUID(), fileIndex: 0 }], pdfPages: 1, orientation: 'portrait' })))
-        return new Map([['content', encode({ ...sheet, weftEmbed: 1 })], ['pdf', pdf]])
+            pages, pdfPages: pages.length, orientation: 'portrait' })))
+        if (author) sheet.cPages.uuids[0].first = author
+        const first = pages[ids.indexOf(focus.id)] ?? pages[0]!
+        return new Map([['content', encode({ ...sheet, weftEmbed: focus.embed, weftStart: first.id,
+            weftScope: focus.only ? 'page' : 'all' })],
+            ['pdf', printedPdf(sheets)]])
     } catch { reject('embed') }
 }
 

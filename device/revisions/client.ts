@@ -3462,6 +3462,22 @@ export class Notebook {
             }
             photos.set(op.assetUuid, { filename: op.filename, bytes })
         }
+        if (photos.size && stream.connection.guest === 'edit') {
+            // Every editor can read earlier saves. Strip source metadata
+            // before the first save, including through the companion URL.
+            const content = await stream.read(parent, 'content')
+            if (!content) throw Error('Missing shared catalogue')
+            if (decode(content).weftEmbed === 'edit') {
+                const { editorPhoto, fullPhoto } = await import('../../apps/web/src/lib/branches/embed-assets')
+                if (typeof edit !== 'string' && edit.some(op => op.type === 'insert-image' && !fullPhoto(op.vertices)))
+                    throw Error('Cannot share a cropped photo')
+                for (const image of photos.values()) {
+                    const bytes = await editorPhoto(image.filename, image.bytes)
+                    if (!bytes || !valid_image(image.filename, bytes)) throw Error('Invalid shared photo')
+                    image.bytes = bytes
+                }
+            }
+        }
         const originalPage=inkOnly && !photos.size ? raw : extendedPage(base, raw)
         // The first attempt owns this freshly parsed page. IndexedDB can retry
         // the allocation after another tab writes, so never reuse a mutated draft.

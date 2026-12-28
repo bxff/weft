@@ -4,7 +4,7 @@ import { progressivePaperProInk, readViewerInkArgb, supportsPaperProInk, viewerG
 import { getStyleFn, penColorRgb, penToBrush } from '@weft/rm-ink/pure'
 import { hasUnresolvedLayer, requireTextLayout } from '@weft/sync-engine'
 import type { CoverRenderer } from '../../../../device/revisions/client'
-import type { PagePrinter } from '../../../../device/revisions/branches'
+import type { PrintedSheet } from './printed-pdf'
 import { NotebookPdf, whileOpen } from './pdf-render'
 import { imageFaces, imageFrame } from './tldraw/image-texture'
 import { PDF_INK_PER_PT, notebookPaper, notebookWidth } from '@weft/rm-ink/sheet'
@@ -112,18 +112,21 @@ function sheetHeight(items: Mark[], bottom = 0) {
 
 export const renderCover: CoverRenderer = (page, read, signal, fits) => renderPage(page, read, signal, fits)
 
-export const printNotebookPage: PagePrinter = async (ink, read, signal, template) => {
+export async function printNotebookPage(ink: Uint8Array, read: Parameters<CoverRenderer>[1], signal: AbortSignal, template?: unknown[]) {
     const doc = RmDocument.parse(ink, { readOnly: true })
     if (hasUnresolvedLayer(doc)) throw Error('Unresolved layer')
-    const pdf = await renderPage({ doc, source: undefined }, read, signal, undefined, { template })
-    if (!pdf) throw Error('Cannot print page')
-    return pdf
+    return renderPage({ doc, source: undefined }, read, signal, undefined, { template })
 }
 
 // tldraw saves its projected shapes as native strokes. Paint the resolved
 // native tree once, in document order, including text-anchored placements.
+function renderPage(page: Page, read: Parameters<CoverRenderer>[1], signal: AbortSignal,
+    fits?: Parameters<CoverRenderer>[3]): Promise<Uint8Array | undefined>
+function renderPage(page: Page, read: Parameters<CoverRenderer>[1], signal: AbortSignal,
+    fits: undefined, print: { template: unknown[] | undefined }): Promise<PrintedSheet>
 async function renderPage({ doc, source, landscape = false }: Page, read: Parameters<CoverRenderer>[1],
-    signal: AbortSignal, fits?: Parameters<CoverRenderer>[3], print?: { template: unknown[] | undefined }) {
+    signal: AbortSignal, fits?: Parameters<CoverRenderer>[3], print?: { template: unknown[] | undefined }):
+    Promise<PrintedSheet | Uint8Array | undefined> {
     const pdf = new NotebookPdf()
     const close = () => pdf.close()
     const canvas = document.createElement('canvas')
@@ -246,10 +249,10 @@ async function renderPage({ doc, source, landscape = false }: Page, read: Parame
         await flush()
         signal.throwIfAborted()
         if (print) {
-            const { printSheet, printedPdf } = await import('./printed-pdf')
+            const { printSheet } = await import('./printed-pdf')
             const sheet = await printSheet(canvas, w / 2, h / 2)
             signal.throwIfAborted()
-            return printedPdf([sheet])
+            return sheet
         }
         const small = document.createElement('canvas')
         small.width = width

@@ -56,21 +56,31 @@ Open the branch menu to compare pages.
 
 Choose **Share** on the page you want someone to see first. Anyone with the link can open it without an account or password. Choose **Share from** to use a different branch.
 
-- **View only** shares a fixed preview. Choose **This page only** or **All pages**, then **Create view link**. For an earlier version, open it in **History** first. Revoke a preview to replace it. Older live view links still show new edits until you revoke them.
+- **View only** shares the version you select. Later edits stay private. Choose **This page only** or **All pages**, then **Create view link**. For an earlier version, open it in **History** first. Revoke a preview to replace it. Older live view links still show new edits until you revoke them.
 - **Can edit** shares all pages of a branch. On Main, **Create edit link** makes a branch called **Shared edits**. Guests can see later edits, draw and erase on existing pages, and use up to 64 MiB of your storage. Open the branch to sync their edits. Review changes before merging into Main.
 
 For a PDF or book, **This page only** uses a picture of the selected background. Sharing all pages includes the PDF. The original EPUB stays private. Ordinary links can include native ink and photos with embedded metadata. Guests see available notebook templates as images. Page names, unused templates, other notebooks and private history stay private. Revoking a link stops future access. People can keep copies they saved.
 
-### Embed a notebook page in Braid
+### Embed a notebook in Braid
 
-1. Open the saved page in a Weft notebook. Choose **Share → View only → Embed this page → Create embed**. A notebook or branch has one view link at a time. If one already exists, replacing it requires revoking access for its readers.
-2. Choose **Copy embed**. In a [Braid wiki you can edit](https://braid.org/editing), paste the HTML on its own line with a blank line above and below. A bare URL makes a link. For a site that blocks frames, use **Copy link**.
+Open the page you want people to see first and choose **Share → Embed**. Use **Share from** to select a branch if needed. PDF and EPUB documents support ordinary links only.
 
-The code contains the full view link, including its key. The host, readers and anyone with access to the wiki source or its history can use it without a Weft account. Only paste it where you want to share that page. Weft sends a fixed picture of the page, including visible photos as pixels. Original files, photo metadata and other pages stay private. PDF and EPUB documents support ordinary links only.
+1. Choose **View only** or **Can edit**.
+2. Choose the current page (for example, **Page 2 only**) or **All pages**. With **All pages**, people can turn pages. If you allow updates or editing, they also get new pages you add to the shared notebook or branch.
+3. For **View only**, choose **This version only** to keep the pages as they look now, or **Include later edits** to refresh them when you sync that notebook or branch in Weft on the web. Sharing from **History** always uses the selected version.
+4. Choose **Create embed** or **Create editable embed**, then **Copy embed**. In a [Braid wiki you can edit](https://braid.org/editing), paste the HTML on its own line with a blank line above and below. If the host blocks frames, use **Copy link**. A bare URL makes a link. An HTTPS wiki needs a Weft site reachable over HTTPS.
 
-Very long pages, missing images or templates, and transparent shapes can prevent printing. If the wiki uses HTTPS, the Weft site must also be reachable over HTTPS.
+**Anyone with the code gets the link and its key**, including the host and anyone who can read the wiki source or its history. No Weft account is required. In an editable embed they can all make changes. Use a view-only embed on a public wiki unless you want anyone to edit.
 
-Renaming or moving the notebook keeps the same preview. To show a later edit, **Revoke view link**, create a new embed and replace the code. Opening a preview requires a connection. An open page can remain visible offline until Weft checks access again. Revoking the link cannot erase saved copies.
+**View only** sends pictures of the shared pages. Visible photos appear as pixels. The original files, photo metadata, page names and private notebook history stay private. Very long pages, missing images or templates, hidden layers and transparent shapes can prevent sharing.
+
+**Can edit** opens Weft’s guest editor on a branch. Sharing from Main creates a **Shared edits** branch. Guests can work with existing objects, draw, erase and add text and shapes. They receive editable content, including the identifiers and edit times needed to combine changes. They can move objects and see what is underneath. Weft re-encodes photos and refuses cropped originals. Use **View only** if a page contains something editors should not be able to uncover. Guest tools exclude external links, videos and nested embeds.
+
+Open the shared branch to sync guest edits. Choose **Branches → Review changes** to decide what to merge into Main. Merging closes the branch’s links. Older Weft clients may need an update to manage branches with active editable or updating embeds.
+
+Each source has one link per permission. An embed and its **Copy link** share the same access. To change what is shared, choose **Share → Embed**, select the permission, **Revoke embed**, then create and paste the replacement. Renaming or moving a notebook keeps the same embed. A one-page embed follows its original page when you reorder pages.
+
+Opening an embed requires a connection. An open page can stay visible offline. Editors can keep working locally while offline, subject to browser storage. Once access is revoked they cannot send those unsynced edits. Revocation stops future access when Weft checks again. Anyone who had access may have kept copies, including earlier versions shared through the link.
 
 ## When edits overlap
 

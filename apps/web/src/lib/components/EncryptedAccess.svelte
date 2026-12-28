@@ -564,6 +564,8 @@
                     ? 'A guest edited an earlier page or PDF. Revoke the edit link in Branches → Share to keep those edits separate.'
                     : issue === 'edit'
                     ? 'A public edit failed verification. Revoke the edit link in Branches → Share to keep it separate.'
+                    : issue === 'page'
+                    ? 'The shared page was removed. Revoke its embed in Share.'
                     : 'Sharing paused. Check this branch for unsupported pages or hidden layers.'
                 return branch
             })
@@ -576,6 +578,18 @@
         }
         const held = local ? await book.replayEditor() : await book.exchangeEditor(undefined, signal)
         if (!current()) return
+        if (!local && !branch && !view.journal.source) {
+            // Only a signed-in, unlocked owner can update a live image.
+            // Keep the private notebook usable if printing fails.
+            try { await (await branchManager()).publishMain(signal) }
+            catch (cause) {
+                const issue = (cause as { sharing?: string }).sharing
+                if (issue) sharingIssue = issue === 'page'
+                    ? 'The shared page was removed. Revoke its embed in Share.'
+                    : 'Embed updates paused. Check the shared pages and try syncing again.'
+            }
+            if (!current()) return
+        }
         const target = book.editorUpdate()
         if (local && !target) return
         if (target) verification = 'checking'
@@ -1329,7 +1343,7 @@
         const book = session!.book
         const [{ Branches }, log] = await Promise.all([import('../../../../../device/revisions/branches'), book.branchLog()])
         if (!access.current() || session?.book !== book) throw Error('Page closed')
-        return branches ??= new Branches(log)
+        return branches ??= new Branches(log, async (...args) => (await import('../cover-render')).printNotebookPage(...args))
     }
 
     async function openBranch(id?: string) {

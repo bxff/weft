@@ -22,8 +22,16 @@ try {
     const files = guest.keys().sort()
     const content = await guest.read('', 'content')
     const pdf = await guest.read('', 'pdf')
-    if (!content || !pdf) throw Error('Missing printed preview')
-    const bytes = Buffer.concat([content, pdf])
+    if (!content || role === 'view' && !pdf) throw Error('Incomplete share')
+    let privateData = false
+    // A modified reader can inspect every save it received, not only the
+    // materialization currently selected in the UI.
+    for (const version of guest.log.versions()) {
+        for (const name of guest.keys(version)) {
+            const bytes = Buffer.from((await guest.read(version, name))!)
+            if (privateValues.some((value: string) => name.includes(value) || bytes.includes(value))) privateData = true
+        }
+    }
     const request = async (path: string, body?: Uint8Array<ArrayBuffer>) => {
         const res = await fetch(origin + '/api/' + path, {
             method: body ? 'PUT' : 'GET', headers: { authorization: 'Bearer ' + token },
@@ -34,11 +42,12 @@ try {
     }
     const object = crypto.getRandomValues(new Uint8Array(90))
     console.log(JSON.stringify({
-        role, files, saves: guest.log.count(), pages: document_pages(content).length,
-        sheets: Buffer.from(pdf).toString('latin1').match(/\/Type\s*\/Page\b/g)?.length,
-        privateData: privateValues.some((value: string) => bytes.includes(value)),
+        role, files: files.map(key => key.replace(/^[^/]+\//, '').replace(/^.+\.(png|jpg|jpeg)$/, 'photo')).sort(),
+        saves: guest.log.count(), pages: document_pages(content).length,
+        sheets: pdf && Buffer.from(pdf).toString('latin1').match(/\/Type\s*\/Page\b/g)?.length,
+        privateData,
         listGrants: await request('shares'),
         directory: await request('encrypted/v3/' + library + '/inventory'),
-        write: await request('encrypted/v3/' + stream + '/objects/' + Bun.SHA256.hash(object, 'hex'), object),
+        write: await request('encrypted/v3/' + (role === 'edit' ? library : stream) + '/objects/' + Bun.SHA256.hash(object, 'hex'), object),
     }))
 } finally { guest.close() }

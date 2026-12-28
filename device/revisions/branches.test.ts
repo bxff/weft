@@ -67,7 +67,7 @@ class SnapshotStream {
     }
 }
 
-function fixture() {
+function fixture(liveView = false) {
     const main = new SnapshotStream(key(), initial()), catalogue = new SnapshotStream()
     const streams = new Map<string, SnapshotStream>([[main.scope, main], [catalogue.scope, catalogue]])
     const accepted: { action: string; decisions: Resolution[]; guard: Guard }[] = []
@@ -115,8 +115,9 @@ function fixture() {
             return Response.json({ ok: true })
         }
         if (data?.list === true) return Response.json({ grants: Array.from(grants.values()) })
-        expect(Object.keys(data).sort()).toEqual(['pending', 'role', ...data.role === 'view' ? ['snapshot'] : [], 'stream', 'tokenHash'])
-        if (data.role === 'view') expect(data.snapshot).toBeTrue()
+        const snapshot = data.role === 'view' && !liveView
+        expect(Object.keys(data).sort()).toEqual(['pending', 'role', ...snapshot ? ['snapshot'] : [], 'stream', 'tokenHash'])
+        if (snapshot) expect(data.snapshot).toBeTrue()
         grants.set(data.stream, { stream: data.stream, generation: 1, role: data.role })
         return Response.json(grants.get(data.stream))
     }
@@ -141,28 +142,94 @@ test('an empty prior catalogue means Main only, private draft metadata defaults 
     }
 })
 
-test('only a fixed single page can opt in to embedding and old owner records stay ordinary links', async () => {
+test('explicit embed selection survives reopening while old owner records stay ordinary links', async () => {
     const { branches, main, catalogue, adapter, grants } = fixture()
     const old = { id: page, number: 1, total: 1, only: true }
-    const focus = { ...old, print: async () => text('printed') }
-    await expect(branches.share('view', main.version(), { ...focus, only: false })).rejects.toMatchObject({ status: 412 })
+    const focus = { ...old, embed: 'snapshot' as const }
+    await expect(branches.share('view', main.version(), { ...focus, embed: 'edit' })).rejects.toMatchObject({ status: 412 })
     await expect(branches.share('edit', main.version(), focus)).rejects.toMatchObject({ status: 412 })
     expect(grants.size).toBe(0)
     const invitation = await branches.share('view', main.version(), focus)
-    expect(invitation.focus).toEqual({ ...old, embed: true })
+    expect(invitation.focus).toEqual(focus)
     const reopen = new Branches(adapter)
     expect(await reopen.link('view')).toEqual(invitation)
+    expect((await reopen.directory()).mainEmbed).toBe('snapshot')
     const save = (value: unknown) => catalogue.commit(new Map([['preview/main', encode({
         format: 1, link: { ...invitation, focus: value },
     })]]))
+    await save({ ...old, embed: true })
+    expect((await reopen.link('view')).focus).toEqual(focus)
     await save({ ...old, embed: true, only: false })
     await expect(reopen.directory()).rejects.toThrow('Invalid branch directory')
     await save({ ...old, embed: 'true' })
     await expect(reopen.directory()).rejects.toThrow('Invalid branch directory')
     await save(old)
     expect((await reopen.link('view')).focus).toEqual(old)
+    expect((await reopen.directory()).mainEmbed).toBeUndefined()
     await save(undefined)
     expect((await reopen.link('view')).focus).toBeUndefined()
+    await reopen.create('Independent copy')
+    await reopen.share('view', undefined, focus)
+    expect((await reopen.list())[0]?.viewEmbed).toBe('snapshot')
+    await reopen.revoke('view')
+    expect((await reopen.list())[0]?.viewEmbed).toBeUndefined()
+})
+
+test('mutable embeds cannot fall back to legacy directory records or lose a page binding', async () => {
+    const { branches, catalogue } = fixture()
+    const focus = { id: page, number: 1, total: 1, only: true, embed: 'live' }
+    const link = { stream: key(), token: 'weft_share_' + key() + key(), key: key() + key(),
+        role: 'view', generation: 1, focus, lifetime: key() + key() }
+    const save = (record: unknown) => catalogue.commit(new Map([['preview/main', encode(record)]]))
+    await save({ format: 2, link })
+    expect((await branches.directory()).mainEmbed).toBe('live')
+    for (const invalid of [
+        { format: 1, link }, { format: 2, link: { ...link, lifetime: undefined } },
+        { format: 2, link: { ...link, focus: { ...focus, only: false } } },
+        { format: 2, link: { ...link, focus: { ...focus, embed: 'edit' } } },
+        { format: 2, link: { ...link, snapshot: 123 } },
+    ]) {
+        await save(invalid)
+        await expect(branches.directory()).rejects.toThrow('Invalid branch directory')
+    }
+    await save({ format: 2, link: { ...link, lifetime: undefined, focus: { ...focus, only: false } } })
+    expect((await branches.directory()).mainPreviewPage).toBeUndefined()
+    const draft = { name: 'Recovered', base: 'base', stream: key(), key: key() + key() }
+    const old = { stream: key(), key: key() + key() }
+    const pending = { ...old, binding: { page, lifetime: link.lifetime } }
+    for (const [format, retained, valid] of [[1, old, true], [2, pending, true], [1, pending, false],
+        [2, { ...old, binding: { page } }, false], [2, old, false]] as const) {
+        await catalogue.commit(new Map([['branch/' + draft.stream, encode({ ...draft, format, retained: [retained] })]]))
+        if (valid) expect((await branches.list())[0]?.retained).toBe(1)
+        else await expect(branches.list()).rejects.toThrow('Invalid branch directory')
+    }
+})
+
+test('an open Main discovers a live embed created by another owner session and retries failed updates', async () => {
+    const { branches, main, catalogue, adapter, streams } = fixture(true)
+    const signal = AbortSignal.timeout(5000)
+    await branches.publishMain(signal)
+    await branches.publishMain(signal)
+    expect(catalogue.exchanges).toBe(1)
+    const other = new Branches(adapter)
+    const invitation = await other.share('view', main.version(), { id: page, number: 1, total: 1, only: false, embed: 'live' })
+    const audience = streams.get(invitation.stream)!
+    const first = audience.version()
+    await main.commit(new Map([[ink, text('later')]]))
+    const publish = adapter.project
+    adapter.project = async () => { throw Error('Interrupted while publishing') }
+    await expect(branches.publishMain(signal)).rejects.toMatchObject({ sharing: 'embed' })
+    expect(audience.version()).toBe(first)
+    adapter.project = publish
+    await branches.publishMain(signal)
+    const second = audience.version()
+    expect(second).not.toBe(first)
+    await branches.publishMain(signal)
+    expect(audience.version()).toBe(second)
+    await other.revoke('view')
+    await main.commit(new Map([[ink, text('private')]]))
+    await branches.publishMain(signal)
+    expect(audience.version()).toBe(second)
 })
 
 test('create freezes a selected Main version and branch lifecycle never rewrites Main', async () => {

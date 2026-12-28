@@ -39,12 +39,21 @@ async function imported(target: Stream, source: Frozen, guest = false) {
     }
 }
 
-async function receive(shared: Stream, branch: Stream) {
+const receive: BranchLog['receive'] = async (shared, branch, binding) => {
     const input = snapshot(shared), local = snapshot(branch)
     const projection = branch.log.last_projection(shared.log)
     if (!projection) throw Error('Missing owner publication')
     const updates = branch.log.guest_edits(shared.log, input.version)
     if (!updates.length) return
+    if (binding) {
+        // A delayed save (including a retry after revocation) must never
+        // land on a replacement page that happens to use the same ID.
+        await branch.originals()
+        const content = await shared.read(projection, 'content')
+        const pages = content && document_pages(content)
+        if (pages?.length !== 1 || pages[0] !== binding.page ||
+            branch.log.page_lifetime(binding.page) !== binding.lifetime) throw separate()
+    }
     // Check every guest save against the view that produced it, including
     // edits later overwritten by other writers. Private History retains them.
     const assets = new Map<string, string>()
@@ -180,10 +189,11 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
             const { target, proposal } = await proposed(plan, action, choices, true)
             await target.guarded(proposal, guard)
         },
-        async project(source, shared, previewVersion, focus) {
+        async project(source, shared, previewVersion, focus, print) {
             const branch = source.stream
             if (!shared.connection.shared || shared.connection.guest || !allowed.has(branch) ||
-                (previewVersion === undefined ? branch === main : !previewVersion || shared.log.count() !== 0))
+                (previewVersion === undefined ? branch === main && focus?.embed !== 'live' :
+                    !previewVersion || shared.log.count() !== 0))
                 throw Error('Invalid publication')
             const prior = sent.get(shared)
             const audience = snapshot(shared)
@@ -199,16 +209,16 @@ export function ownerBranches(main: Stream, catalogue: Stream, current: () => St
                 return
             }
             const selected = previewVersion === undefined ? source : snapshot(branch, previewVersion)
-            const state = await publicState(selected, audience, paper?.read, previewVersion !== undefined, focus)
+            const state = await publicState(selected, audience, paper?.read, previewVersion !== undefined, focus, print)
             const updates = new Map<string, Uint8Array | null>(state)
             for (const key of shared.keys(audience.version)) if (!state.has(key)) updates.set(key, null)
             const batch = (await shared.edits(updates, audience.version))()
-            // A new page can reuse both an ID and the original blank bytes.
-            // Refresh the signed lifetime receipt even when pixels match.
-            if (batch.is_empty() && branch.log.current_projection(shared.log)) batch.free()
+            // A viewer need not learn about an unrelated private removal.
+            // Editors may need a new receipt even when the pixels match.
+            if (batch.is_empty() && (focus?.embed === 'live' || branch.log.current_projection(shared.log))) batch.free()
             else {
-                // Only a live audience needs the private page-lifetime
-                // receipt and clock used to import subsequent guest edits.
+                // Authenticate every mutable publication, including a live
+                // view. Only a verified owner projection can be refreshed.
                 if (previewVersion === undefined) branch.log.projection(batch)
                 const proposal = await shared.propose(batch, 'project', audience.version)
                 const trial = await shared.simulate(proposal)

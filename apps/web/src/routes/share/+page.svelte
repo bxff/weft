@@ -18,7 +18,8 @@
     let relay = ''
     // Keep the presentation fixed across hash changes after the router
     // removes the query and fragment. The grant still decides access.
-    const embed = typeof location !== 'undefined' && new URLSearchParams(location.search).has('embed')
+    const query = typeof location !== 'undefined' ? new URLSearchParams(location.search) : undefined
+    const embed = query?.has('embed') ? query.get('embed') === 'edit' ? 'edit' : 'view' : undefined
     let message = $state('')
     let retry = $state(false)
     let recovery = $state.raw<GuestRecovery>([])
@@ -43,7 +44,7 @@
         if (!retry) invitation = undefined
         message = reason === 'denied' ? 'This link no longer gives access. Ask the owner for a new link.'
             : reason === 'update' ? syncUpdate
-            : reason === 'embed' ? 'This link isn’t a page embed. Ask the owner for the embed code.'
+            : reason === 'embed' ? 'This link isn’t an embed. Ask the owner for the embed code.'
             : reason === 'invalid' ? 'This link is incomplete. Open the original link from the owner.'
             : 'Couldn’t open this notebook. Check your connection and try again.'
     }
@@ -61,12 +62,12 @@
         try {
             // The address bar has already been scrubbed. Fetch only app code
             // in parallel with verification. No notebook is opened on denial.
-            if (!embed) void loadNotebookEditor().catch(() => {})
+            if (embed !== 'view') void loadNotebookEditor().catch(() => {})
             const shell = import('$lib/branches/SharedNotebook.svelte')
             const access = import('../../../../../device/revisions/client')
             const [client, { default: Editor }] = await Promise.all([access, shell])
             current.signal.throwIfAborted()
-            const { book, share } = await client.Notebook.openInvitation(relay, request, current.signal, embed ? 'view' : undefined)
+            const { book, share } = await client.Notebook.openInvitation(relay, request, current.signal, embed)
             if (active !== current) return book.close()
             session = { book, share, startPage: request.startPage, signal: current.signal, Editor }
         } catch (cause) {
