@@ -936,6 +936,7 @@ function applyLocalOps(
                             const line = { ...block.line, points, moveId: block.line.moveId ?? id }
                             const moved = append(line, block.parentId)
                             moved.version = block.version
+                            if (block.headerExtension) moved.headerExtension = block.headerExtension
                             moved.extraData = block.extraData
                             moved.extraValueData = block.extraValueData
                             items.erase(id)

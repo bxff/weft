@@ -386,6 +386,24 @@ describe('transform-ink', () => {
         expect(Number.isFinite(rp.line!.thicknessScale)).toBe(true)
     })
 
+    test('a baked move retains the unknown header and trailing fields of the source line', () => {
+        const { doc } = produce([shapeOp('seed', 1, 1)])
+        const first = doc.blocks.find(b => b.type === 'sceneLineItem')
+        if (!first?.line) throw Error('Missing seed ink')
+        first.headerExtension = Uint8Array.of(0x14, 1)
+        first.extraData = Uint8Array.of(0x74, 1, 2, 3, 4)
+        first.extraValueData = Uint8Array.of(0x74, 5, 6, 7, 8)
+        const ref = { authorUuid: AUTHOR, clock: first.itemId.part2 }
+        const points = first.line.points.map(p => ({ ...p, x: p.x * 2 }))
+        applyOps(doc, { shapes: [] }, [{ type: 'transform-ink', items: [{ ref, points }] }], { authorUuid: AUTHOR })
+        const parsed = RmDocument.parse(doc.serialize(), { strictFraming: true })
+        const moved = parsed.blocks.filter(b => b.type === 'sceneLineItem').find(b => !b.deletedLength)
+        expect(moved?.line?.moveId).toEqual(first.itemId)
+        expect(moved?.headerExtension).toEqual(Uint8Array.of(0x14, 1))
+        expect(moved?.extraData).toEqual(Uint8Array.of(0x74, 1, 2, 3, 4))
+        expect(moved?.extraValueData).toEqual(Uint8Array.of(0x74, 5, 6, 7, 8))
+    })
+
     test('a transform of a dead/unknown item is a safe no-op', () => {
         const p = produce([
             {
