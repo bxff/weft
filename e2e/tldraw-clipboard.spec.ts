@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { expect, type Page } from '@playwright/test'
 import { button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
-import { directoryId, notebookAppend } from './v3'
+import { directoryId, notebookAppend, tabletFixture } from './v3'
 
 const png = readFileSync('fixtures/test-photo.png').toString('base64')
 const browserDrawing = readFileSync('fixtures/tldraw-browser.html', 'utf8')
@@ -204,9 +204,69 @@ async function checkImageBindings(page: Page) {
             arrows: editor.getBindingsToShape(s, 'arrow').length,
         }] : [])
     })
+    expect(restored).toHaveLength(2)
     expect(restored).toContainEqual({ grouped: true, flip: [true, false], angle: expect.closeTo(0.32, 4), arrows: 0 })
     expect(restored).toContainEqual({ grouped: false, flip: [false, true], angle: expect.closeTo(0, 4), arrows: 1 })
 }
+
+test('re-attach restores the exact arrow target when two pasted photos share bytes', async ({ page, baseURL }) => {
+    test.setTimeout(120_000)
+    await createLibrary(page)
+    const tablet = await tabletFixture(page, baseURL!)
+    await page.goto('/library')
+    await createItem(page, 'Photos')
+    await openNotebook(page, 'Photos')
+    await canvas(page).click()
+    await paste(page, nestedDrawing)
+    await expect(shape(page, 'image')).toHaveCount(2)
+    await checkImageBindings(page)
+    const exchange = async () => {
+        const sync = button(page, 'Sync')
+        await sync.click()
+        await expect(sync).toBeEnabled()
+        await expect(page.getByRole('alert')).toHaveCount(0)
+    }
+    const close = async () => {
+        await exchange()
+        await button(page, 'Close').click()
+        await expect(button(page, 'Photos')).toBeVisible()
+    }
+    await close()
+    const target = await tablet('erase-photo-arrow')
+    await page.reload()
+    await openNotebook(page, 'Photos')
+    await exchange()
+    const actions = page.getByTestId('detached-actions')
+    await expect(actions).toBeVisible()
+    await button(page, 'Re-attach').click()
+    await button(page, 'Cancel').click()
+    await expect(actions).toBeVisible()
+    await button(page, 'Re-attach').click()
+    await button(page, 'Apply replacement').click()
+    await expect(actions).toHaveCount(0)
+    await checkImageBindings(page)
+    await close()
+    expect(await tablet('photo-arrow-target')).toBe(target)
+    await openNotebook(page, 'Photos')
+    await checkImageBindings(page)
+    const arrowHeight = async () => page.evaluate(() => {
+        const editor = (window as unknown as { editor: Editor }).editor
+        const image = editor.getCurrentPageShapes().find(s => s.type === 'image' && s.props.flipY)!
+        const [link] = editor.getBindingsToShape(image, 'arrow')
+        return editor.getShapePageBounds(link!.fromId)!.h
+    })
+    const before = await arrowHeight()
+    await page.evaluate(() => {
+        const editor = (window as unknown as { editor: Editor }).editor
+        const target = editor.getCurrentPageShapes().find(s => s.type === 'image' && s.props.flipY)!
+        editor.updateShape({ id: target.id, type: 'image', y: target.y + 210 })
+    })
+    expect(Math.abs(await arrowHeight() - before)).toBeGreaterThan(40)
+    await close()
+    await openNotebook(page, 'Photos')
+    await checkImageBindings(page)
+    expect(Math.abs(await arrowHeight() - before)).toBeGreaterThan(40)
+})
 
 test('undo restores a shared image deleted before the first save, even after reopening', async ({ page }) => {
     await openDiagram(page)

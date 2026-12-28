@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
-import { createShapeId, Mat, TextShapeUtil, toRichText, type Editor, type TLArrowShape } from 'tldraw'
+import { createShapeId, Mat, TextShapeUtil, toRichText, type Editor, type TLArrowShape, type TLShapeId } from 'tldraw'
 import type { OverlayShape } from '@weft/sync-engine'
-import { arrowRecordProps, unpackArrowProps } from './arrow-persistence'
+import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
 import { StudioController } from './controller'
 
 test('an unbound end retains only its untouched link to a detached target', () => {
@@ -29,6 +29,25 @@ test('an unbound end retains only its untouched link to a detached target', () =
     prior.rotation = 1.5 * Math.PI
     expect(links()).toEqual([link])
     expect(links(props.start, 1, true, 0)).toEqual([])
+})
+
+test('a detached arrow never binds to a photo that reused the old editor ID', () => {
+    const arrow = createShapeId('arrow'), old = createShapeId('photo'), actual = createShapeId('reopened')
+    const props = { weftArrowLinks: [{ toId: old, props: {
+        terminal: 'end', normalizedAnchor: { x: 0.25, y: 0.5 }, isPrecise: true, isExact: true, snap: 'edge',
+    } }] }
+    const created: TLShapeId[] = []
+    const editor = {
+        getShape: (id: TLShapeId) => id === arrow ? { id, type: 'arrow', meta: { detached: true } }
+            : { id, type: 'image', meta: { rmBrush: 'rm-image' } },
+        getCurrentPageShapeIds: () => new Set([old, actual, arrow]),
+        getBindingsFromShape: () => [], canBindShapes: () => true,
+        createBinding: ({ toId }: { toId: TLShapeId }) => created.push(toId),
+    } as unknown as Editor
+    restoreArrowLinks(editor, arrow, props, new Map([[old, undefined]]))
+    expect(created).toEqual([])
+    restoreArrowLinks(editor, arrow, props, new Map([[old, actual]]))
+    expect(created).toEqual([actual])
 })
 
 test('a native label change updates the visible text once and replay preserves its derived index', () => {
