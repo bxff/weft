@@ -77,13 +77,13 @@ import {
     type SceneItem,
     type Image,
     type Text,
+    type TextParagraph,
 } from '@weft/rm-format'
 import {
     nodeKindForParagraph,
     paragraphsToRichText,
     richTextToLines,
     styleForNodeKind,
-    isNativeIndentedPlain,
     listDepthForParagraph,
     type RichLine,
 } from './device-text-richtext'
@@ -107,7 +107,8 @@ import { canvasGroups, displayStack, validIndex } from './canvas-order'
 import { extractPlainText, projectionKeys, projectionRevision, RETRY_TEXT_PROJECTION, ShapeInkProjector } from './shape-projection'
 import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts'
 import { atom, getPointsFromDrawSegments, react } from 'tldraw'
-import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
+import { MAX_LIST_DEPTH, nativeListProperty } from './native-list'
+import { linearizeRootText, bytesToUuidLE, encodeStyleExtra, parseStyleExtra } from '@weft/rm-format'
 
 type InitialInk = [CrdtId, SceneItem][]
 
@@ -2315,9 +2316,10 @@ export class StudioController {
                 const end =
                     li + 1 < para.lineStarts.length ? para.lineStarts[li + 1]! : full.length
                 const lineText = full.slice(start, end).trimEnd()
-                if (!lineText) return
-                // plain paragraphs render inset by the device text pad
-                const markerX = m.checkbox?.xInk ?? m.marker?.xInk
+                // Empty checklist rows still have an editable marker. Blank
+                // body text remains transparent to ink selection.
+                const markerX = li === 0 ? m.checkbox?.xInk ?? m.marker?.xInk : undefined
+                if (!lineText && markerX === undefined) return
                 const leftInk =
                     markerX !== undefined
                         ? Math.min(markerX, m.indentInk)
@@ -2468,12 +2470,14 @@ export class StudioController {
             const before = this.session.document
             requireTextLayout(before)
             const current = before.rootTextBlock
+            let restore: Pick<TextParagraph, 'style' | 'sizeCode' | 'indentLevel'>[] | undefined
             if ('from' in command) {
                 const inverse = this.textHistory.inverse(command.from, richText, before)
                 if (!inverse) return false
                 const { deleteKeys, inserts } = inverse
                 if (deleteKeys.length || inserts.length) stage({ type: 'edit-root-text', deleteKeys, inserts })
                 if (!inverse.formatted) return false
+                restore = inverse.styles
             } else {
                 const { base } = command
                 if (base ? base.state !== this.textHistory.observe(before) : !!current) {
@@ -2491,7 +2495,7 @@ export class StudioController {
                     () => (positions ?? this.rootTextPositions()).map(p => p.key))
                 if (edit) stage({ type: 'edit-root-text', ...edit })
             }
-            this.stageDeviceFormatting(requireTextLayout(this.session.document), lines, stage)
+            this.stageDeviceFormatting(requireTextLayout(this.session.document), lines, stage, restore)
             return false
         }).catch((error: unknown) => {
             // The session already rolled back this draft's staged operations.
@@ -2545,12 +2549,18 @@ export class StudioController {
         after: Text | undefined,
         lines: RichLine[],
         stage: (edit: Extract<LocalOp, { type: 'edit-root-text' }>) => void,
+        restore?: Pick<TextParagraph, 'style' | 'sizeCode' | 'indentLevel'>[],
     ) {
         if (!after) throw new Error('Missing native text')
         const paras = linearizeRootText(after)
         // TipTap displays one empty paragraph for a native column with no items.
-        if (!paras.length && lines.length === 1 && !lines[0]!.text) return
-        if (paras.length !== lines.length) throw new PageTextError(422, 'Weft couldn’t save this paragraph layout.')
+        if (!paras.length && lines.length === 1 && !lines[0]!.text) {
+            if (lines[0]!.listDepth !== undefined) throw new PageTextError(422, 'Add text to the first list item or remove its marker.')
+            return
+        }
+        if (paras.length !== lines.length || restore && restore.length !== lines.length) {
+            throw new PageTextError(422, 'Weft couldn’t save this paragraph layout.')
+        }
         const anchors: string[] = [crdtIdKey(END_MARKER)]
         for (const c of rootTextCharPositions(after)) {
             if (c.offset === -1 && !c.deleted) anchors.push(crdtIdKey(c.id))
@@ -2567,47 +2577,29 @@ export class StudioController {
         const styles: NonNullable<Extract<LocalOp, { type: 'edit-root-text' }>['styles']> = []
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i]!
-            const old = line.deviceStyle ?? paras[i]!.style
             const prior = paras[i]!
             const priorKind = nodeKindForParagraph(prior)
-            const bullet = line.kind === 'bullet' || line.kind === 'bullet2'
-            const priorDepth = listDepthForParagraph(prior, priorKind)
-            const sameStyle = priorKind === line.kind && (!bullet || priorDepth === line.listDepth)
-            const nativeList = (priorKind === 'bullet' || priorKind === 'bullet2') &&
-                isNativeIndentedPlain(prior.style, prior.indentLevel)
-            const deeperBullet = bullet && (line.listDepth ?? 0) >= 2
-            const write = (sameStyle && nativeList) || deeperBullet
-                ? { value: nativeList ? prior.style : 1 }
-                : styleForNodeKind(line.kind, old)
+            const depth = line.listDepth
+            if (depth !== undefined && depth > MAX_LIST_DEPTH) {
+                throw new PageTextError(422, 'Use at most sixteen list levels on this page.')
+            }
+            const same = priorKind === line.kind && listDepthForParagraph(prior, priorKind) === depth
+            const original = restore?.[i] ?? (same ? prior : undefined)
+            const write = original ? { value: original.style, extra: original.sizeCode ? encodeStyleExtra({ size: original.sizeCode }) : undefined }
+                : styleForNodeKind(line.kind, line.deviceStyle)
+            const indent = original ? original.indentLevel : nativeListProperty(write.value, depth, prior.indentLevel)
             const extra = write.extra ? [...write.extra] : undefined
-            // Numbered lists ignore a carried bullet depth, but leaving it on
-            // an explicitly unlisted paragraph would turn it back into a bullet.
-            const unlisting = line.kind === 'paragraph' && priorDepth !== undefined &&
-                prior.indentLevel !== undefined
-            const indent = bullet && !sameStyle
-                ? deeperBullet ? line.listDepth : null
-                : unlisting ? null : undefined
-            // Omit an unspecified indent so a local JSON draft keeps it
-            // unspecified. A null fourth slot deliberately clears indentation.
-            const styleEdit = (key: string): (typeof styles)[number] =>
-                indent === undefined ? [key, write.value, extra] : [key, write.value, extra, indent]
-            if (!sameStyle) styles.push(styleEdit(anchors[i]!))
-            // Reconcile this paragraph's shadow anchors. Fires independent of
-            // the kind-diff above, since the device can disagree with our
-            // anchor read while our model looks self-consistent.
+            const size = original ? original.sizeCode : parseStyleExtra(write.extra).get(2)
+            const set = (key: string) => styles.push([key, write.value, extra, indent ?? null])
+            if (prior.style !== write.value || prior.sizeCode !== size || prior.indentLevel !== indent) set(anchors[i]!)
+
+            // A shadow must match the final live opener, including an explicit
+            // depth of zero. The native writer keeps each row's opaque suffix.
             for (const key of shadowsByPara.get(i) ?? []) {
                 const cur = after.styles.get(key)
-                // compare VALUE and the style EXTRA (size/indent): H2/H3 are
-                // value 1 + a size extra, so a shadow already at value 1
-                // (plain) still needs the extra or it renders as plain.
-                const curExtra = cur?.extra
-                const expected = paragraphStyleWriteExtra(curExtra, write.extra, indent)
-                const differs =
-                    !cur ||
-                    cur.value !== write.value ||
-                    (curExtra?.length ?? 0) !== (expected?.length ?? 0) ||
-                    (expected?.some((b, j) => b !== curExtra![j]) ?? false)
-                if (differs) styles.push(styleEdit(key))
+                const props = parseStyleExtra(cur?.extra)
+                if (cur?.value !== write.value || (props.get(2) ?? 0) !== (size ?? 0)
+                    || props.get(3) !== indent) set(key)
             }
         }
         if (styles.length) stage({ type: 'edit-root-text', styles })

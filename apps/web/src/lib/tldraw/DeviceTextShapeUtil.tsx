@@ -25,7 +25,8 @@ import {
 import { RM_SCALE } from '@weft/rm-ink'
 import { canProjectSimpleEditor } from './device-text-ascii-edit'
 import { DEVICE_TEXT_INK, ensureDeviceTextStyles } from './device-text-style'
-import { buildSvgLines, DeviceTextSvgContent, svgContentBounds } from './device-text-svg'
+import { buildSvgLines, checkboxBounds, DeviceTextSvgContent, notesPaintLines, svgContentBounds } from './device-text-svg'
+import { toggleDeviceTask } from './device-text-richtext'
 import { BODY_FAMILY, BODY_PX } from './text-metrics'
 import { useInteracting } from './use-interacting'
 
@@ -150,6 +151,33 @@ export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
                 x: initial.x,
                 y: initial.y,
             })
+        }
+    }
+
+    /** The static column is SVG. Use its exact box bounds and the same
+     * history and native save path as editing the corresponding input. */
+    override onClick(shape: DeviceTextShape) {
+        const handlers = editHandlers.get(this.editor)
+        const { inputs } = this.editor
+        if (!handlers?.canEdit() || this.editor.getIsReadonly() || this.editor.getEditingShapeId() || shape.isLocked ||
+            inputs.getShiftKey() || inputs.getAltKey() || inputs.getCtrlKey() || inputs.getMetaKey()) return
+        const pt = this.editor.getPointInShapeSpace(shape, inputs.getCurrentPagePoint())
+        const x = pt.x / RM_SCALE, y = pt.y / RM_SCALE
+        const generation = typeof shape.meta.layoutGen === 'number' ? shape.meta.layoutGen : 0
+        const lines = notesPaintLines(shape.props.richText, shape.props.w / RM_SCALE, generation)
+        let index = 0
+        for (const line of lines) {
+            if (!line.checkbox) continue
+            const { top, size } = checkboxBounds(line)
+            const left = line.checkbox.x
+            if (x >= left && x < left + size && y >= top && y < top + size) {
+                const richText = toggleDeviceTask(shape.props.richText, index)
+                if (!richText) return
+                handlers.start()
+                handlers.commit(richText)
+                return { id: shape.id, type: shape.type, props: { richText } }
+            }
+            index++
         }
     }
 

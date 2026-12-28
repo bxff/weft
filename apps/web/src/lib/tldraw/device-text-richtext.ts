@@ -3,9 +3,11 @@
  * rich text machinery, restricted to what the device can express:
  *   legacy HEADING(2) or size 1 <-> heading level 1 (XL serif)
  *   size 3                     <-> heading level 2 (large serif)
- *   size 2                     <-> heading level 3 (medium bold sans)
+ *   legacy BOLD(3) or size 2    <-> heading level 3 (medium bold sans)
  *   BULLET(4)                  <-> bulletList > listItem
  *   BULLET2(5)                 <-> a bulletList NESTED in the previous item
+ *   CHECKBOX(6/7)              <-> taskItem, unchecked / checked
+ *   CHECKBOX2(8/9)             <-> an indented taskItem
  *   NUMBERED(10)               <-> orderedList > listItem
  *   NUMBERED2(11)              <-> an orderedList NESTED (device: "a.")
  *   everything else            <-> paragraph
@@ -16,16 +18,14 @@
  * property suppresses list rendering on the device, so headings never come
  * from list styles.
  *
- * Every paragraph node carries the rm style it came from on a `deviceStyle`
- * attr (data-device-style): BOLD(3) / CHECKBOX(6) / CHECKED(7) / CHECKBOX2(8)
- * / CHECKED2(9) have no TipTap node, so the attr styles them (CSS in
- * device-text-style.ts) and preserves the style code across edits that
- * don't change the paragraph's kind.
+ * deviceStyle retains the imported code even when an explicit size or
+ * list property overrides it. Use the current node and task state for edits.
  */
 
 import type { TextParagraph } from '@weft/rm-format'
 import { encodeStyleExtra } from '@weft/rm-format'
 import type { TLRichText } from 'tldraw'
+import { nativeList } from './native-list'
 
 type Mark = { type: string }
 type TextNode = { type: 'text'; text: string; marks?: Mark[] }
@@ -42,20 +42,20 @@ export type NodeKind =
     | 'heading3'
     | 'bullet'
     | 'bullet2'
+    | 'task'
+    | 'task2'
+    | 'checked'
+    | 'checked2'
     | 'ordered'
     | 'ordered2'
 
-/** Indent is an unsigned 32-bit property on the native wire. */
+/** The packed list property is unsigned. Depth offsets are checked separately. */
 export function parseDeviceIndent(value: unknown): number | undefined {
     if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) {
         return undefined
     }
     const n = Number(value)
     return Number.isInteger(n) && n >= 0 && n <= 0xffffffff ? n : undefined
-}
-
-export function isNativeIndentedPlain(style: number | null, indent?: number): indent is number {
-    return (style === 0 || style === 1) && indent !== undefined && indent >= 0
 }
 
 export function nodeKindForParagraph(p: {
@@ -67,24 +67,13 @@ export function nodeKindForParagraph(p: {
     if (p.sizeCode === 1) return 'heading1'
     if (p.sizeCode === 3) return 'heading2'
     if (p.sizeCode === 2) return 'heading3'
-    if (p.style === 2) return 'heading1'
-    if (p.style === 4) return 'bullet'
-    if (p.style === 5) return 'bullet2'
-    if (p.style === 10) return 'ordered'
-    if (p.style === 11) return 'ordered2'
-    // plain + indent property renders as a bullet at that depth
-    if (isNativeIndentedPlain(p.style, p.indentLevel)) {
-        return p.indentLevel > 0 ? 'bullet2' : 'bullet'
-    }
-    return 'paragraph'
+    const list = nativeList(p.style, p.indentLevel)
+    if (list) return listKind(list.type, list.depth, list.checked)
+    return p.style === 2 ? 'heading1' : p.style === 3 ? 'heading3' : 'paragraph'
 }
 
 export function listDepthForParagraph(p: TextParagraph, kind = nodeKindForParagraph(p)): number | undefined {
-    if (kind === 'bullet' || kind === 'bullet2') {
-        return isNativeIndentedPlain(p.style, p.indentLevel) ? p.indentLevel : kind === 'bullet2' ? 1 : 0
-    }
-    if (kind === 'ordered' || kind === 'ordered2') return kind === 'ordered2' ? 1 : 0
-    return undefined
+    if (listForKind(kind)) return nativeList(p.style, p.indentLevel)?.depth
 }
 
 /** Back-compat shim for callers that only have a style code. */
@@ -98,7 +87,7 @@ export interface StyleWrite {
 }
 
 /** The style a node kind writes back. Callers must SKIP the write when the
- *  paragraph's kind is unchanged, so BOLD/CHECKBOX/CHECKED and
+ *  paragraph's effective style is unchanged so noncanonical styles and
  *  device-authored size/indent extras survive untouched edits. */
 export function styleForNodeKind(kind: NodeKind, oldStyle: number | null): StyleWrite {
     if (kind === 'heading1') return { value: 2 } // legacy heading = XL serif
@@ -107,14 +96,19 @@ export function styleForNodeKind(kind: NodeKind, oldStyle: number | null): Style
         return { value: 1, ...(extra ? { extra } : {}) }
     }
     if (kind === 'heading3') {
+        if (oldStyle === 3) return { value: 3 }
         const extra = encodeStyleExtra({ size: 2 })
         return { value: 1, ...(extra ? { extra } : {}) }
     }
     if (kind === 'bullet') return { value: 4 }
     if (kind === 'bullet2') return { value: 5 }
+    if (kind === 'task') return { value: 6 }
+    if (kind === 'checked') return { value: 7 }
+    if (kind === 'task2') return { value: 8 }
+    if (kind === 'checked2') return { value: 9 }
     if (kind === 'ordered') return { value: 10 }
     if (kind === 'ordered2') return { value: 11 }
-    if (oldStyle !== null && nodeKindForStyle(oldStyle) === 'paragraph') return { value: oldStyle }
+    // Unwrapping a paragraph must not revive a previous marker or heading.
     return { value: 1 }
 }
 
@@ -145,55 +139,80 @@ function paragraphNode(p: TextParagraph): Node {
 
 const headingLevel = { heading1: 1, heading2: 2, heading3: 3 } as const
 
+export type DeviceList = 'taskList' | 'orderedList' | 'bulletList'
+
+export function listKind(type: DeviceList, depth: number, checked = false): NodeKind {
+    if (type === 'orderedList') return depth ? 'ordered2' : 'ordered'
+    if (type === 'bulletList') return depth ? 'bullet2' : 'bullet'
+    return checked ? depth ? 'checked2' : 'checked' : depth ? 'task2' : 'task'
+}
+
+export function listForKind(kind: NodeKind): DeviceList | undefined {
+    if (kind === 'task' || kind === 'task2' || kind === 'checked' || kind === 'checked2') return 'taskList'
+    if (kind === 'ordered' || kind === 'ordered2') return 'orderedList'
+    if (kind === 'bullet' || kind === 'bullet2') return 'bulletList'
+}
+
 export function paragraphsToRichText(paragraphs: TextParagraph[]): TLRichText {
-    const content: Node[] = []
-    let list: Node | null = null
-    const parents: { depth: number; item: Node }[] = []
-    for (const p of paragraphs) {
+    return deviceBlocksToRichText(paragraphs.map(p => {
         const kind = nodeKindForParagraph(p)
-        const depth = listDepthForParagraph(p, kind)
-        if (depth !== undefined) {
-            const type = kind.startsWith('ordered') ? 'orderedList' : 'bulletList'
-            if (!list || list.type !== type) {
-                list = { type, content: [] }
-                content.push(list)
-                parents.length = 0
-            }
-            // Native paragraphs can jump levels without specifying a parent.
-            // Keep the missing levels as an offset, not empty list items.
+        const block = paragraphNode(p)
+        if (kind === 'heading1' || kind === 'heading2' || kind === 'heading3') {
+            block.type = 'heading'
+            block.attrs = { level: headingLevel[kind], deviceStyle: p.style }
+        }
+        return { kind, depth: listDepthForParagraph(p, kind), block }
+    }))
+}
+
+export function deviceBlocksToRichText(rows: { kind: NodeKind; depth: number | undefined; block: Node }[]): TLRichText {
+    const content: Node[] = []
+    const parents: { depth: number; item: Node }[] = []
+    for (const { kind, depth, block } of rows) {
+        const type = listForKind(kind)
+        if (type && depth !== undefined) {
+            const task = type === 'taskList'
+            // Lists can change family at any depth. Only extend the last
+            // compatible run, otherwise alternating child types reorder.
             while (parents.length && parents.at(-1)!.depth >= depth) parents.pop()
-            const parent = parents.at(-1)?.item
-            let target = list
-            if (parent) {
-                const parentContents = parent.content as Node[]
-                target = parentContents.find((n) => n.type === type) ?? { type, content: [] }
-                if (!parentContents.includes(target)) parentContents.push(target)
+            const siblings = (parents.at(-1)?.item.content ?? content) as Node[]
+            let target = siblings.at(-1)
+            if (target?.type !== type) {
+                target = { type, content: [] }
+                siblings.push(target)
             }
-            const listDepthOffset = depth - parents.length
+            const offset = depth - parents.length
             const item: Node = {
-                type: 'listItem',
-                ...(listDepthOffset ? { attrs: { deviceListDepthOffset: listDepthOffset } } : {}),
-                content: [paragraphNode(p)],
+                type: task ? 'taskItem' : 'listItem',
+                ...((offset || task) && { attrs: {
+                    ...(offset && { deviceListDepthOffset: offset }),
+                    ...(task && { checked: kind === 'checked' || kind === 'checked2' }),
+                } }),
+                content: [block],
             }
             target.content!.push(item)
             parents.push({ depth, item })
             continue
         }
-        list = null
         parents.length = 0
-        if (kind === 'heading1' || kind === 'heading2' || kind === 'heading3') {
-            const inner = spanNodes(p)
-            content.push({
-                type: 'heading',
-                attrs: { level: headingLevel[kind], deviceStyle: p.style },
-                ...(inner.length ? { content: inner } : {}),
-            })
-        } else {
-            content.push(paragraphNode(p))
-        }
+        content.push(block)
     }
     if (content.length === 0) content.push({ type: 'paragraph', attrs: { deviceStyle: 1 } })
     return { type: 'doc', content } as unknown as TLRichText
+}
+
+/** Toggle exactly one saved task in document order. The projected
+ * column has one task item per native paragraph, including blank rows. */
+export function toggleDeviceTask(richText: TLRichText, index: number) {
+    const next = structuredClone(richText)
+    const visit = (node: Node): boolean => {
+        if (node.type === 'taskItem' && index-- === 0) {
+            node.attrs = { ...node.attrs, checked: !node.attrs?.checked }
+            return true
+        }
+        return (node.content as Node[] | undefined)?.some(visit) ?? false
+    }
+    return visit(next as Node) ? next : undefined
 }
 
 export interface RichSegment {
@@ -209,7 +228,7 @@ export interface RichLine {
     segments: RichSegment[]
     /** the rm style this line's node was created from (data-device-style). */
     deviceStyle: number | null
-    /** device indent property (style extra 3), if the paragraph carried it. */
+    /** Raw native list property (style extra 3), if present. */
     indentLevel?: number
     listDepth?: number
 }
@@ -228,11 +247,7 @@ function segmentsOf(node: Node): RichSegment[] {
         }
         for (const c of (n as Node).content ?? []) walk(c)
     }
-    // walk only the node's own inline content (not nested lists)
-    for (const c of node.content ?? []) {
-        if ((c as Node).type === 'bulletList' || (c as Node).type === 'orderedList') continue
-        walk(c)
-    }
+    for (const c of node.content ?? []) if (!isList(c.type)) walk(c)
     return out
 }
 
@@ -241,6 +256,10 @@ function deviceStyleOf(node: Node): number | null {
     if (typeof v === 'number') return v
     if (typeof v === 'string' && v !== '') return Number(v)
     return null
+}
+
+function isList(type: string): type is DeviceList {
+    return type === 'bulletList' || type === 'orderedList' || type === 'taskList'
 }
 
 /** Flatten a TipTap doc back to one line per rm paragraph. */
@@ -259,46 +278,28 @@ export function richTextToLines(rt: TLRichText): RichLine[] {
             ...(listDepth !== undefined ? { listDepth } : {}),
         })
     }
-    const walkList = (listNode: Node, ordered: boolean, depth: number) => {
-        const flatKind: NodeKind = ordered ? 'ordered' : 'bullet'
-        const nestedKind: NodeKind = ordered ? 'ordered2' : 'bullet2'
-        for (const item of (listNode.content ?? []) as Node[]) {
-            if (item.type !== 'listItem') continue
-            let pushedOwn = false
+    const walkList = (list: Node, depth: number, inheritedOffset: number) => {
+        if (!isList(list.type)) return
+        for (const item of (list.content ?? []) as Node[]) {
+            if (item.type !== 'listItem' && item.type !== 'taskItem') continue
+            const offset = Math.max(inheritedOffset, parseDeviceIndent(item.attrs?.deviceListDepthOffset) ?? 0)
+            const level = depth + offset
+            const kind = listKind(list.type, level, item.attrs?.checked === true)
+            // TipTap permits several paragraphs in one item. Each needs a
+            // native opener, including empty rows and checked continuations.
+            if (!item.content?.length) pushBlock({ type: 'paragraph' }, kind, level)
             for (const child of (item.content ?? []) as Node[]) {
-                if (child.type === 'bulletList' || child.type === 'orderedList') {
-                    walkList(child, child.type === 'orderedList', depth + 1)
-                    continue
-                }
-                const style = deviceStyleOf(child)
-                // Format conversion chooses the new list kind, not the old orphan layout.
-                const offset = ordered === (style === 10 || style === 11)
-                    ? parseDeviceIndent(item.attrs?.deviceListDepthOffset) ?? 0
-                    : 0
-                const listDepth = depth + offset
-                pushBlock(child, listDepth > 0 ? nestedKind : flatKind, listDepth)
-                pushedOwn = true
-            }
-            if (!pushedOwn && !(item.content ?? []).length) {
-                lines.push({
-                    text: '',
-                    kind: depth > 0 ? nestedKind : flatKind,
-                    listDepth: depth,
-                    segments: [],
-                    deviceStyle: null,
-                })
+                if (isList(child.type)) walkList(child, depth + 1, offset)
+                else pushBlock(child, kind, level)
             }
         }
     }
     for (const node of (doc.content ?? []) as Node[]) {
-        if (node.type === 'bulletList' || node.type === 'orderedList') {
-            walkList(node, node.type === 'orderedList', 0)
-        } else if (node.type === 'heading') {
-            const level = (node.attrs?.level as number) ?? 1
+        if (isList(node.type)) walkList(node, 0, 0)
+        else if (node.type === 'heading') {
+            const level = node.attrs?.level
             pushBlock(node, level === 2 ? 'heading2' : level === 3 ? 'heading3' : 'heading1')
-        } else {
-            pushBlock(node, 'paragraph')
-        }
+        } else pushBlock(node, 'paragraph')
     }
     return lines
 }

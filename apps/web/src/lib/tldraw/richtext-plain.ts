@@ -78,7 +78,7 @@ const attributeDefaults = new Map<string, Record<string, unknown>>([
     ['paragraph', { deviceIndent: null, deviceStyle: null }],
     ['heading', { deviceIndent: null, deviceStyle: null, level: 1 }],
     ['listItem', { deviceListDepthOffset: null }],
-    ['taskItem', { checked: false }],
+    ['taskItem', { checked: false, deviceListDepthOffset: null }],
     ['orderedList', { start: 1, type: null }],
     ['link', { href: null, target: '_blank', rel: 'noopener noreferrer nofollow', class: null, title: null }],
 ])

@@ -1,7 +1,6 @@
 /**
- * Device paragraphs <-> TipTap doc mapping: structure (heading/bullets with
- * nesting), inline marks, and deviceStyle attr preservation for styles the
- * editor has no node for (BOLD/CHECKBOX/CHECKED).
+ * Device paragraphs and TipTap blocks preserve headings, mixed lists,
+ * checkbox state, inline marks and legacy paragraph styles.
  */
 import { describe, expect, test } from 'bun:test'
 import type { TextParagraph } from '@weft/rm-format'
@@ -83,14 +82,13 @@ describe('paragraphsToRichText / richTextToLines round-trip', () => {
         ])
     })
 
-    test('BOLD/CHECKBOX/CHECKED styles ride the attr and survive kind-stable edits', () => {
-        for (const style of [3, 6, 7]) {
+    test('BOLD and tasks retain the source code and an editable checked state', () => {
+        for (const [style, kind] of [[3, 'heading3'], [6, 'task'], [7, 'checked'], [8, 'task2'], [9, 'checked2']] as const) {
             const lines = richTextToLines(paragraphsToRichText([para(style, 'x')]))
-            expect(lines[0]!.kind).toBe('paragraph')
+            expect(lines[0]!.kind).toBe(kind)
             expect(lines[0]!.deviceStyle).toBe(style)
-            // the commit rule: kind unchanged -> style unchanged
-            expect(styleForNodeKind('paragraph', lines[0]!.deviceStyle).value).toBe(style)
-            // kind changed to heading -> heading style
+            expect(styleForNodeKind(kind, lines[0]!.deviceStyle).value).toBe(style)
+            // Switching to the largest heading also clears the list state.
             expect(styleForNodeKind('heading1', lines[0]!.deviceStyle).value).toBe(2)
         }
     })
@@ -139,11 +137,8 @@ describe('paragraphsToRichText / richTextToLines round-trip', () => {
             const lines = richTextToLines(paragraphsToRichText([sized(size)]))
             expect(lines[0]!.kind).toBe(kind)
         }
-        // adjacent checkbox levels ride the attr (8/9 render via CSS)
-        for (const style of [8, 9]) {
-            const lines = richTextToLines(paragraphsToRichText([para(style, 'x')]))
-            expect(lines[0]!.kind).toBe('paragraph')
-            expect(lines[0]!.deviceStyle).toBe(style)
+        for (const style of [3, 6, 7, 8, 9, 19, 100000]) {
+            expect(styleForNodeKind('paragraph', style).value).toBe(1)
         }
     })
 

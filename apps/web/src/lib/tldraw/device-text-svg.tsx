@@ -34,7 +34,8 @@ import {
     metricsFor,
     penPositions,
 } from './text-metrics'
-import { isNativeIndentedPlain, richTextToLines, styleForNodeKind, type RichLine } from './device-text-richtext'
+import { nativeListMarker, nativeListProperty } from './native-list'
+import { richTextToLines, styleForNodeKind, type RichLine } from './device-text-richtext'
 import { DEVICE_TEXT_INK } from './device-text-style'
 import { nativeFontProfile } from './native-font-profile'
 
@@ -69,29 +70,16 @@ interface SvgLine {
 }
 
 /** device checkbox geometry (relative to marker x / baseline):
- *  26.667-ink square from baseline-24.917 to baseline+1.75. */
+ *  26.667-ink square beginning 8.667 units below the line top. */
 const CHECKBOX_SIZE_INK = 80 / 3
 const CHECKBOX_LINE_TOP_INK = 26 / 3
-const CHECKBOX_BASELINE_TOP_INK = -24.916667
 
-export function checkboxBounds(line: Pick<SvgLine, 'y' | 'top'>) {
-    return {
-        top: nativeFontProfile ? line.top + CHECKBOX_LINE_TOP_INK : line.y + CHECKBOX_BASELINE_TOP_INK,
-        size: nativeFontProfile ? CHECKBOX_SIZE_INK : 26.666667,
-    }
+export function checkboxBounds(line: Pick<SvgLine, 'top'>) {
+    return { top: line.top + CHECKBOX_LINE_TOP_INK, size: CHECKBOX_SIZE_INK }
 }
 /** strike line: 1.59375 wide, 9.864583 above the baseline. */
 const STRIKE_RISE_INK = 9.864583
 const STRIKE_WIDTH_INK = 1.59375
-
-/** Resolve the effective style code (paragraph kinds carry it in deviceStyle). */
-function effectiveStyle(line: RichLine): number {
-    if (line.deviceStyle !== null && (line.kind === 'paragraph' ||
-        (line.kind === 'bullet2' && isNativeIndentedPlain(line.deviceStyle, line.indentLevel)))) {
-        return line.deviceStyle
-    }
-    return styleForNodeKind(line.kind, line.deviceStyle).value
-}
 
 /** Heading size codes: h2 = 3 (large serif), h3 = 2 (medium bold sans);
  *  h1 = legacy HEADING style, no size code. */
@@ -102,32 +90,13 @@ function effectiveSizeCode(line: RichLine): number | undefined {
 }
 
 function toParagraph(line: RichLine): LayoutParagraph {
+    const style = styleForNodeKind(line.kind, line.deviceStyle).value
     return {
-        style: effectiveStyle(line),
+        style,
         sizeCode: effectiveSizeCode(line),
-        indentLevel: line.indentLevel,
+        indentLevel: nativeListProperty(style, line.listDepth),
         spans: line.segments,
     }
-}
-
-function markerText(
-    style: number,
-    counters: { l1: number; l2: number },
-    markerGlyph?: string,
-): string | undefined {
-    if (markerGlyph && style !== 10 && style !== 11) return markerGlyph
-    if (style === 4) return '•'
-    if (style === 5) return '◦'
-    if (style === 10) {
-        counters.l1 += 1
-        counters.l2 = 0
-        return `${counters.l1}.`
-    }
-    if (style === 11) {
-        counters.l2 += 1
-        return `${String.fromCharCode(96 + Math.min(counters.l2, 26))}.`
-    }
-    return undefined
 }
 
 export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[] {
@@ -136,7 +105,7 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
     const measure = canvasMeasure()
     const layout = layoutText(paragraphs, widthInk, measure)
     const out: SvgLine[] = []
-    const counters = { l1: 0, l2: 0 }
+    const counters: number[] = []
     lines.forEach((line, i) => {
         const para = layout.paras[i]
         if (!para) return
@@ -144,7 +113,7 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
         const m = metricsFor(style, sizeCode, indentLevel)
         const xStart = m.indentInk > 0 ? m.indentInk : DEVICE_TEXT_LEFT_MARGIN_INK
         const full = line.text
-        const marker = markerText(style, counters, m.marker?.glyph)
+        const marker = nativeListMarker(counters, m.marker?.glyph, line.listDepth)
         const paintSpans = graphemePaintSpans(spans)
         para.lineStarts.forEach((start, li) => {
             const end =

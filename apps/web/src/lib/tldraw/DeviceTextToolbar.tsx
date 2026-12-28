@@ -1,5 +1,5 @@
 /**
- * Toolbar for native typed text: H1/H2/H3, bullet and numbered lists,
+ * Toolbar for native typed text: H1/H2/H3, bullets, numbers, tasks,
  * bold, and italic. Uses tldraw's DefaultRichTextToolbar shell.
  */
 
@@ -12,6 +12,7 @@ import {
     useEditor,
     useValue,
 } from 'tldraw'
+import { deviceSelection, formatDeviceRows } from './device-text-commands'
 import { toggleDeviceMark } from './device-text-extensions'
 
 function Buttons() {
@@ -29,11 +30,12 @@ function Buttons() {
         }
     }, [textEditor])
     if (!textEditor) return null
+    const { active } = deviceSelection(textEditor.state)
     const heading = (level: 1 | 2 | 3) => ({
         name: `heading${level}`,
         text: `H${level}`,
         isActive: textEditor.isActive('heading', { level }),
-        run: () => textEditor.chain().focus().toggleHeading({ level }).run(),
+        run: () => formatDeviceRows(textEditor, level),
     })
     const items: {
         name: string
@@ -48,14 +50,20 @@ function Buttons() {
         {
             name: 'bulletList',
             icon: 'bulletList',
-            isActive: textEditor.isActive('bulletList'),
-            run: () => textEditor.chain().focus().toggleBulletList().run(),
+            isActive: active === 'bulletList',
+            run: () => formatDeviceRows(textEditor, 'bulletList'),
         },
         {
             name: 'orderedList',
             text: '1.',
-            isActive: textEditor.isActive('orderedList'),
-            run: () => textEditor.chain().focus().toggleOrderedList().run(),
+            isActive: active === 'orderedList',
+            run: () => formatDeviceRows(textEditor, 'orderedList'),
+        },
+        {
+            name: 'taskList',
+            text: '☑',
+            isActive: active === 'taskList',
+            run: () => formatDeviceRows(textEditor, 'taskList'),
         },
         {
             name: 'bold',
