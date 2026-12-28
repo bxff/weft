@@ -27,8 +27,10 @@
 
 <section class="wf-feature" id="mac" aria-labelledby="mac-heading">
     <div class="stage">
-        <img class="library" src={library} width="1728" height="1590" loading="lazy"
-            alt="Notebooks and PDFs from the reMarkable desktop app open in Weft in Safari." />
+        <div class="window">
+            <img class="library" src={library} width="1728" height="1590" loading="lazy"
+                alt="Notebooks and PDFs from the reMarkable desktop app open in Weft in Safari." />
+        </div>
         <svg class="arrows" viewBox="0 0 760 475" aria-hidden="true" fill="none"
             stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round">
             <path d="M555 278L497 270m9-5-9 5 7 7"/>
@@ -68,12 +70,21 @@
 <style>
     .stage { overflow: hidden; }
     img { position: absolute; height: auto; }
-    .library {
+    .window {
+        position: absolute;
         width: 86.95%;
         left: 3.4%;
         top: 11%;
-        border-radius: 1.2% 1.2% 0 0;
-        box-shadow: 0 0 0 1px #18233222, 0 10px 26px -6px #20314930;
+        bottom: 0;
+        overflow: hidden;
+        border-radius: 1.2cqw 1.2cqw 0 0;
+        box-shadow: 0 10px 26px -6px #20314930;
+    }
+    .library {
+        /* Crop the thin rim captured around the Safari window. */
+        inset: -2px;
+        width: calc(100% + 4px);
+        max-width: none;
     }
     .arrows {
         position: absolute;
