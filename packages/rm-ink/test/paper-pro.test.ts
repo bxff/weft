@@ -182,6 +182,32 @@ for (const [name, tool, expected] of pens) {
 }
 
 const marker = stroke(Pen.MARKER_2);
+test("a closed highlighter uses the last nib width at the join", () => {
+  // The same triangle on Paper Pro, first narrowing and then widening.
+  // The opening edge stays put. Only the feather at the join changes.
+  const triangle = (first: number, last: number) => {
+    const { line } = stroke(Pen.HIGHLIGHTER_2, PenColor.YELLOW);
+    const sample = (x: number, y: number, width: number) =>
+      ({ x, y, width, pressure: 128, direction: 64, speed: 40 });
+    line.points = [
+      sample(-274, 500, first), sample(-244, 500, 32),
+      sample(-274, 530, 32), sample(-274, 500, last),
+    ];
+    const view = { width: 64, height: 64, x: 290, y: -484, scale: 1, landscape: true };
+    const pixels = rasterizePaperProInk([{ line }], view);
+    return (x: number, y: number) => {
+      const offset = ((y + 16) * view.width + x + 16) * 4;
+      return Array.from(pixels.slice(offset, offset + 4));
+    };
+  };
+  const narrowing = triangle(64, 8);
+  expect([-5, -4, -3, -2].map((y) => narrowing(-1, y))).toEqual([
+    [255, 251, 230, 255], [255, 247, 199, 255], [255, 243, 170, 255], [255, 239, 139, 255],
+  ]);
+  const widening = triangle(8, 64);
+  for (const x of [-5, -4, -3, -2]) expect(widening(x, -1)).toEqual([255, 237, 117, 255]);
+});
+
 const highlighter = stroke(Pen.HIGHLIGHTER_2, PenColor.YELLOW, true);
 
 test("Paper Pro Marker under Highlighter", () => {

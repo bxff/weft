@@ -99,7 +99,13 @@ export function highlighterStrokeSpans(
       // Include the corner where the end meets the start in the same coverage mask.
       if (firstSection && previousSection && previous &&
           previous.x === points[0]!.x && previous.y === points[0]!.y) {
-        quad(previousSection, firstSection, true);
+        // Keep the opening edge's positions. Both edges of the closing
+        // join use the final sample's radius and signed distances.
+        const radius = previous.radius;
+        quad(previousSection, [
+          [firstSection[0][0], firstSection[0][1], radius, radius],
+          [firstSection[1][0], firstSection[1][1], radius, -radius],
+        ], true);
       }
       for (const [y, row] of rows) {
         const left = row.findIndex((alpha) => alpha > 0);

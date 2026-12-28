@@ -577,8 +577,13 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
     }
 #ifdef WEFT_ROW_COMMANDS
     if (active && v->brush == HIGHLIGHT) {
-        if (first.x == prev.x && first.y == prev.y)
+        if (first.x == prev.x && first.y == prev.y) {
+            // The closing join uses the opening edge's positions and the final radius.
+            firstEdge.l.u = firstEdge.r.u = prev.r;
+            firstEdge.l.v = prev.r;
+            firstEdge.r.v = -prev.r;
             quad(v, prevEdge, firstEdge, 1);
+        }
         return;
     }
     if (active && !endsOnly) {
