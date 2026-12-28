@@ -1,5 +1,5 @@
 import { paperProTileBounds, paperProTileSize, strokeCos, strokeSin } from '@weft/rm-ink/paper-pro'
-import { orderedOps, gpuGrain, exactDivision } from './ordered-ops'
+import { orderedOps, grainMeshSpacing, exactDivision } from './ordered-ops'
 import { Pen } from '@weft/rm-format'
 import { type NativeStroke, type NativeCamera } from '@weft/rm-ink/paper-pro'
 
@@ -60,6 +60,7 @@ precision highp float;
 precision highp int;
 precision highp usampler2D;
 uniform usampler2D grainGrid;
+uniform int tileHeight;
 uniform vec2 tile;
 uniform vec2 origin;
 uniform vec2 viewport;
@@ -122,7 +123,7 @@ void main(){
     vec2 start=upper?a:b, end=upper?b:c, anchor=upper?a:c;
     vec4 initial=upper?va:vc;
     int first=int(floor(start.y+.5)),last=int(floor(end.y-.5));
-    if(brush==0){first=max(first,0);last=min(last,1079);}
+    if(brush==0){first=max(first,0);last=min(last,tileHeight-1);}
     if(xy.y<float(first)||xy.y>float(last)||start.y==end.y)discard;
     for(int pass=0;pass<2;pass++){
     vec4 vary;
@@ -200,9 +201,10 @@ void main(){
 export function grainPlan(scene: NativeStroke[]) {
     const mesh = new Uint8Array(scene.length + 1)
     const strokes: NativeStroke[] = []
-    const bounds: { id: number; l: number; t: number; r: number; b: number }[] = []
+    const bounds: { id: number; spacing: number; l: number; t: number; r: number; b: number }[] = []
     for (const [i, stroke] of scene.entries()) {
-        if (!gpuGrain(stroke)) continue
+        const spacing = grainMeshSpacing(stroke)
+        if (!spacing) continue
         let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity
         for (const p of stroke.line.points) {
             const radius = Math.abs(p.width) / 8
@@ -214,7 +216,7 @@ export function grainPlan(scene: NativeStroke[]) {
         // The axes are tile edges at every scale. Avoid allocating these meshes.
         if ((l <= 0 && r >= 0) || (t <= 0 && b >= 0)) continue
         strokes.push(stroke)
-        bounds.push({ id: i + 1, l, t, r, b })
+        bounds.push({ id: i + 1, spacing, l, t, r, b })
     }
     let scale: number | undefined
     let previousLandscape = false
@@ -226,9 +228,13 @@ export function grainPlan(scene: NativeStroke[]) {
             scale = next
             previousLandscape = landscape
             const { width, height } = paperProTileSize({ landscape })
-            for (const { id, l, t, r, b } of bounds) {
+            // Two distinct samples can round to the same float32 tile position.
+            // Send those segments to the native scanner before normalizing their direction.
+            const maxRoundingDistance = Math.SQRT2 * Math.max(width, height) * 2 ** -23
+            for (const { id, spacing, l, t, r, b } of bounds) {
                 // Allow for the pencil's extra 0.375 px radius and float32 rounding.
                 const inside = Number(
+                    spacing * scale > maxRoundingDistance &&
                     Math.floor((l * scale - 1) / width) === Math.floor((r * scale + 1) / width) &&
                     Math.floor((t * scale - 1) / height) === Math.floor((b * scale + 1) / height),
                 )
@@ -276,6 +282,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
     gl.uniform1i(gl.getUniformLocation(program, 'palette'), 4)
     const directGrain = gl.getUniformLocation(program, 'directGrain')
     const tile = gl.getUniformLocation(program, 'tile')
+    const tileHeight = gl.getUniformLocation(program, 'tileHeight')
     type Bounds = ReturnType<typeof paperProTileBounds>
     type Projection = { texture: WebGLTexture; key: string; used: number }
     type Chunk = {
@@ -575,6 +582,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             gl.uniform2f(origin, v.x, v.y)
             gl.enable(gl.SCISSOR_TEST)
             const { width, height } = paperProTileSize(v)
+            gl.uniform1i(tileHeight, height)
             // A turn can keep the same tile origin and change the strokes it contains.
             const projection = v.scale + ',' + width + ',' + height + ','
             for (let ty = Math.floor(-v.y / height) * height; ty < v.height - v.y; ty += height)

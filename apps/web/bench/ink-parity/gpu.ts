@@ -3,7 +3,7 @@ import { strictEqual } from "node:assert";
 import { join } from "node:path";
 import { openInkBrowser } from "./browser";
 import type { NativeCamera } from "@weft/rm-ink/paper-pro";
-import { END_MARKER, Pen, PenColor, RmDocument } from "@weft/rm-format";
+import { END_MARKER, PaperProPen, Pen, PenColor, RmDocument } from "@weft/rm-format";
 import type { Render } from "./gpu-render";
 import { generatedCases, generatedBounds, generatedCamera } from "./generated";
 import { fixtures, upstream } from "./upstream";
@@ -24,15 +24,15 @@ try {
 
   const authorUuid = "88d9ec19-979a-4d44-8056-bfd889d42f93";
   const sample = { width: 64, speed: 60, pressure: 190, direction: 0 };
-  async function turn(name: string, paths: [number, number][][], view: NativeCamera) {
-    const marker = RmDocument.empty(authorUuid);
-    marker.appendLines(paths.map(points => ({
-      kind: "line" as const, tool: Pen.MARKER_2, color: PenColor.BLACK, thicknessScale: 2,
+  async function turn(name: string, paths: [number, number][][], view: NativeCamera, tool = Pen.MARKER_2) {
+    const doc = RmDocument.empty(authorUuid);
+    doc.appendLines(paths.map(points => ({
+      kind: "line" as const, tool, color: PenColor.BLACK, thicknessScale: 2,
       startingLength: 0, moveId: null, timestamp: END_MARKER,
       points: points.map(([x, y]) => ({ ...sample, x, y })),
     })), { authorUuid });
     const turned = { ...view, landscape: !view.landscape };
-    await zoom(name, marker.serialize(), [view, { ...view, y: view.y - 1 }, turned, { ...turned, y: turned.y + 1 }, view]);
+    await zoom(name, doc.serialize(), [view, { ...view, y: view.y - 1 }, turned, { ...turned, y: turned.y + 1 }, view]);
   }
   // At 2× the portrait seam crosses x = 810. An unclipped mesh paints
   // black at (66,77) where the clipped triangles leave white.
@@ -47,6 +47,24 @@ try {
   await turn("Retained rows across a horizontal seam", [
     [[118, 747], [156, 832], [183, 785], [230, 868]],
   ], { width: 196, height: 152, scale: 1, x: -90, y: -738 });
+  await turn("Pencil at the lower edge of each tile", [
+    [[80, 799], [140, 799]], [[160, 809], [220, 809]],
+    [[80, 1069], [140, 1069]], [[160, 1079], [220, 1079]],
+  ], { width: 180, height: 320, scale: 1, x: -60, y: -777 }, PaperProPen.PENCIL_2);
+
+  // The first two x coordinates round to the same float32 only in the landscape tile.
+  const projected = RmDocument.empty(authorUuid);
+  for (const [i, tool] of [Pen.MARKER_2, Pen.PAINTBRUSH_2].entries()) {
+    const start = { ...sample, x: -7000, y: 5000 + i * 4096, width: 1024, speed: 640, pressure: 40 };
+    const next = { ...start, x: start.x + 1 / 64, width: 8192, speed: 16, pressure: 230 };
+    projected.appendLine({
+      kind: "line", tool, color: PenColor.BLACK, thicknessScale: 2, startingLength: 13.25,
+      moveId: null, timestamp: END_MARKER, points: [start, next, { ...next, x: -2000 }],
+    }, { authorUuid });
+  }
+  const crop = { width: 64, height: 50, x: 50, y: 0, scale: 1 / 256 };
+  await zoom("Coincident projected samples", projected.serialize(), [crop, { ...crop, landscape: true }, crop]);
+
   const focus: Record<string, [number, number]> = {
     "boundaries-1": [610, 200],
     "boundaries-2": [76, 845],

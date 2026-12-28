@@ -38,24 +38,27 @@ function retainedBrush(tool: Pen) {
     }
 }
 
-export function gpuGrain(s: NativeStroke) {
+// Zero keeps the entire stroke on the native row path.
+export function grainMeshSpacing(s: NativeStroke) {
     const { line } = s
-    if (![PaperProPen.MECHANICAL_PENCIL_2, Pen.MARKER_2, PaperProPen.PENCIL_2].includes(line.tool)) return false
+    if (![PaperProPen.MECHANICAL_PENCIL_2, Pen.MARKER_2, PaperProPen.PENCIL_2].includes(line.tool)) return 0
     const pts = line.points
-    if (pts.length < 2 || (pts[0]!.x === pts.at(-1)!.x && pts[0]!.y === pts.at(-1)!.y)) return false
-    let lastX = 0,
+    if (pts.length < 2 || (pts[0]!.x === pts.at(-1)!.x && pts[0]!.y === pts.at(-1)!.y)) return 0
+    let spacing = Infinity,
+        lastX = 0,
         lastY = 0,
         lastLen = 0
     for (let i = 1; i < pts.length; i++) {
         const dx = pts[i]!.x - pts[i - 1]!.x,
             dy = pts[i]!.y - pts[i - 1]!.y,
             len = Math.hypot(dx, dy)
-        if (len < 0.01 || (lastLen && dx * lastX + dy * lastY < 0.965 * len * lastLen)) return false
+        if (len < 0.01 || (lastLen && dx * lastX + dy * lastY < 0.965 * len * lastLen)) return 0
+        spacing = Math.min(spacing, len)
         lastX = dx
         lastY = dy
         lastLen = len
     }
-    return true
+    return spacing
 }
 export const exactDivision = `// Correct a hardware float quotient using the exact low word of its mantissa remainder.
 float exactDiv(float a,float b){
