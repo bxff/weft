@@ -972,11 +972,18 @@ test('branch approval waits for native photos in both previews', async ({ page }
     await expect(button(page, 'Sync')).toBeEnabled()
     await click(page, 'Branches')
     const hold = await page.evaluateHandle(size => {
-        const read = FileReader.prototype.readAsDataURL
+        const create = URL.createObjectURL
+        const photos = new Set<string>()
+        URL.createObjectURL = blob => {
+            const url = create(blob)
+            if (blob instanceof Blob && blob.size === size && blob.type === 'image/png') photos.add(url)
+            return url
+        }
         const pending: (() => void)[] = []
-        FileReader.prototype.readAsDataURL = function (blob) {
-            if (blob.size === size && blob.type === 'image/png') pending.push(() => read.call(this, blob))
-            else read.call(this, blob)
+        const decode = HTMLImageElement.prototype.decode
+        HTMLImageElement.prototype.decode = function () {
+            if (this.isConnected || !photos.delete(this.src)) return decode.call(this)
+            return new Promise<void>(resolve => pending.push(() => resolve(decode.call(this))))
         }
         return { count: () => pending.length, next: () => pending.shift()!() }
     }, png.byteLength)

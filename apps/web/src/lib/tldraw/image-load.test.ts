@@ -1,15 +1,21 @@
-import { expect, test } from 'bun:test'
-import { ImageLoads, imageDataUrl } from './image-load'
+import { expect, spyOn, test } from 'bun:test'
+import { resolveObjectURL } from 'node:buffer'
+import { ImageLoads, PENDING_PHOTO, imageObjectUrl, nativeSource, preparePhoto } from './image-load'
 
 function page() {
     const images = new ImageLoads<string>()
     const state = { displayed: undefined as string | undefined, reads: 0, fingerprints: 0, errors: 0 }
+    let src: string | undefined
     function load(hash: string | undefined, read: (signal: AbortSignal) => Promise<string>, refresh = true) {
         return images.load('id', 'photo.png', refresh, {
-            displayed: state.displayed,
+            displayed: state.displayed && src,
             fingerprint: () => { state.fingerprints++; return hash },
             read: signal => { state.reads++; return read(signal) },
-            display: url => { state.displayed = url },
+            display: token => {
+                src = token
+                state.displayed = token ? images.resolve('id', 'photo.png', token) ?? undefined : undefined
+                return true
+            },
             failed: () => { state.errors++ },
         })
     }
@@ -103,12 +109,189 @@ test('a late A or B completion cannot replace restored A or a different page', a
     expect(other.state.displayed).toBe('other page')
 })
 
-test('a cancelled local read cannot enter Blob or FileReader conversion', async () => {
+test('a cancelled local read cannot allocate a display URL', async () => {
     let resolve!: (bytes: Uint8Array) => void
     const stop = new AbortController()
     const read = () => new Promise<Uint8Array>(finish => { resolve = finish })
-    const request = imageDataUrl(read, 'photo.png', stop.signal)
+    const request = imageObjectUrl(read, 'photo.png', stop.signal, false)
     stop.abort()
     resolve(Uint8Array.of(1, 2, 3))
     await expect(request).rejects.toMatchObject({ name: 'AbortError' })
+})
+
+test('only the current controller, ID, filename and token can resolve a live photo', async () => {
+    const images = new ImageLoads<string>()
+    let displayed: string | undefined
+    const filename = 'test.JPEG'
+    const releases = spyOn(URL, 'revokeObjectURL')
+    let errors = 0
+    const load = (stamp: string, install = true, refresh = false) => images.load('a', filename, refresh, {
+        displayed, fingerprint: () => stamp,
+        read: signal => imageObjectUrl(async () => Uint8Array.of(9, 8, 7).subarray(1), filename, signal, false),
+        display: token => {
+            if (token && !install) return false
+            displayed = token
+            return true
+        },
+        failed: () => { errors++ },
+    })
+    try {
+        await load('one')
+        const first = displayed!
+        const url = images.resolve('a', filename, first)!
+        expect(nativeSource(first)).toBe(true)
+        expect(first).not.toContain(url)
+        expect(resolveObjectURL(url)?.type).toBe('image/jpeg')
+        expect(new Uint8Array(await resolveObjectURL(url)!.arrayBuffer())).toEqual(Uint8Array.of(8, 7))
+        expect(images.resolve('b', filename, first)).toBeNull()
+        expect(images.resolve('a', 'different.png', first)).toBeNull()
+        expect(images.resolve('a', filename, PENDING_PHOTO)).toBeNull()
+        expect(new ImageLoads<string>().resolve('a', filename, first)).toBeNull()
+        await load('one', true, true)
+        expect(displayed).toBe(first)
+        expect(releases).not.toHaveBeenCalled()
+
+        await load('two', true, true)
+        expect(images.resolve('a', filename, first)).toBeNull()
+        expect(resolveObjectURL(url)).toBeUndefined()
+        const second = images.resolve('a', filename, displayed!)!
+        expect(second).not.toBe(url)
+        images.forget('a')
+        images.forget('a')
+        expect(resolveObjectURL(second)).toBeUndefined()
+        expect(releases).toHaveBeenCalledTimes(2)
+
+        // Undo restores the old record, not a live resource.
+        displayed = first
+        await load('two')
+        expect(displayed).not.toBe(first)
+        expect(images.resolve('a', filename, displayed!)).toStartWith('blob:')
+        await load('three', false, true)
+        expect(displayed).toBeUndefined()
+        expect([...images.entries()]).toHaveLength(0)
+        expect(releases).toHaveBeenCalledTimes(4)
+        await load('four')
+        images.clear()
+        images.clear()
+        expect(releases).toHaveBeenCalledTimes(5)
+        expect(errors).toBe(0)
+    } finally {
+        images.clear()
+        releases.mockRestore()
+    }
+})
+
+test('paste reads bytes while validating dimensions and only reuses the exact committed file', async () => {
+    const prior = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap')
+    const closes: string[] = []
+    const file = new File(['abc'], 'sample.png', { type: 'image/png' })
+    const bitmap = Promise.withResolvers<void>()
+    const started = Promise.withResolvers<void>()
+    const read = spyOn(file, 'arrayBuffer')
+    Object.defineProperty(globalThis, 'createImageBitmap', { configurable: true, value: async (f: File) => {
+        started.resolve()
+        await bitmap.promise
+        return { width: 20, height: 40, close: () => closes.push(f.name) }
+    } })
+    try {
+        const waiting = preparePhoto(file, 'id.png')
+        await started.promise
+        expect(read).toHaveBeenCalledTimes(1)
+        bitmap.resolve()
+        const { photo, width, height } = await waiting
+        expect([width, height]).toEqual([20, 40])
+        expect(closes).toEqual(['sample.png'])
+        const hash = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+        expect(photo.fingerprint).toBe(hash)
+        let reads = 0
+        for (const [name, digest, match] of [
+            ['id.png', hash, true], ['other.png', hash, false],
+            ['id.png', '0'.repeat(64), false], ['id.png', undefined, false],
+        ] as const) {
+            const stop = new AbortController()
+            const resource = await imageObjectUrl(async () => {
+                reads++
+                return new TextEncoder().encode('new')
+            }, name, stop.signal, false, digest, photo)
+            try { expect(await resolveObjectURL(resource)?.text()).toBe(match ? 'abc' : 'new') }
+            finally { stop.abort() }
+        }
+        expect(reads).toBe(3)
+        read.mockRejectedValueOnce(Error('file gone'))
+        await expect(preparePhoto(file, 'again.png')).rejects.toThrow('file gone')
+        expect(closes).toHaveLength(2)
+    } finally {
+        bitmap.resolve()
+        read.mockRestore()
+        if (prior) Object.defineProperty(globalThis, 'createImageBitmap', prior)
+        else Reflect.deleteProperty(globalThis, 'createImageBitmap')
+    }
+})
+
+test('failed and superseded full previews release their URLs once, including during decode', async () => {
+    const prior = Object.getOwnPropertyDescriptor(globalThis, 'Image')
+    const releases = spyOn(URL, 'revokeObjectURL')
+    try {
+        for (const stage of ['failure', 'aborted', 'ready']) {
+            const started = Promise.withResolvers<string>()
+            const decoded = Promise.withResolvers<void>()
+            const stop = new AbortController()
+            Object.defineProperty(globalThis, 'Image', { configurable: true, value: class {
+                src = ''
+                decode() { started.resolve(this.src); return decoded.promise }
+                removeAttribute(name: string) { if (name === 'src') decoded.reject(stop.signal.reason) }
+            } })
+            const pending = imageObjectUrl(async () => Uint8Array.of(1), 'page.png', stop.signal, true)
+            const url = await started.promise
+            expect(resolveObjectURL(url)).toBeDefined()
+            if (stage === 'failure') {
+                decoded.reject(Error('corrupt'))
+                await expect(pending).rejects.toThrow('corrupt')
+                expect(resolveObjectURL(url)).toBeUndefined()
+            } else if (stage === 'aborted') {
+                stop.abort()
+                await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+            } else {
+                decoded.resolve()
+                expect(await pending).toBe(url)
+                expect(resolveObjectURL(url)).toBeDefined()
+            }
+            stop.abort()
+            expect(resolveObjectURL(url)).toBeUndefined()
+        }
+        expect(releases).toHaveBeenCalledTimes(3)
+    } finally {
+        releases.mockRestore()
+        if (prior) Object.defineProperty(globalThis, 'Image', prior)
+        else Reflect.deleteProperty(globalThis, 'Image')
+    }
+})
+
+test('clipboard drafts expire on mismatch, failed reload, deletion and teardown', async () => {
+    for (const digest of ['match', 'other', undefined]) {
+        const loads = new ImageLoads<string>(), token = 'asset:weft/draft'
+        const file = new Blob(['original'], { type: 'image/png' })
+        loads.stage('id', 'photo.png', token, file, 'match')
+        const first = loads.resolve('id', 'photo.png', token)!
+        let reads = 0, errors = 0
+        expect(await resolveObjectURL(first)?.text()).toBe('original')
+        expect(loads.resolve('other', 'photo.png', token)).toBeNull()
+        expect(loads.resolve('id', 'replacement.png', token)).toBeNull()
+        await loads.load('id', 'photo.png', true, {
+            displayed: token,
+            fingerprint: () => digest,
+            read: async () => { reads++; throw Error('offline') },
+            display: value => { expect(value).toBeUndefined(); return true },
+            failed: () => { errors++ },
+        })
+        expect([reads, errors]).toEqual(digest === 'match' ? [0, 0] : [1, 1])
+        expect(!!resolveObjectURL(first)).toBe(digest === 'match')
+        loads.forget('id')
+        expect(resolveObjectURL(first)).toBeUndefined()
+        loads.stage('id', 'photo.png', token, file, 'match')
+        const restored = loads.resolve('id', 'photo.png', token)!
+        expect(restored).not.toBe(first)
+        loads.clear()
+        expect(resolveObjectURL(restored)).toBeUndefined()
+    }
 })

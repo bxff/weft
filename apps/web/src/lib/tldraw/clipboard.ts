@@ -1,6 +1,7 @@
 import { RM_SCALE } from '@weft/rm-ink'
+import { photoDigest, photoToken } from './image-load'
 import {
-    AssetRecordType, createShapeId, FileHelpers, getIndices, isPageId,
+    AssetRecordType, createShapeId, getIndices, isPageId,
     type Editor, type TLAssetId, type TLContent, type TLImageAsset, type TLImageShape,
 } from 'tldraw'
 
@@ -59,6 +60,7 @@ export type ClipboardImage = {
     asset: TLImageAsset
     assetUuid: string
     file: Uint8Array
+    draft: { blob: Blob; token: string; fingerprint: string | undefined }
 }
 
 const maxBytes = 20 * 1024 * 1024
@@ -74,19 +76,24 @@ async function readImage({ src, mimeType, isAnimated }: Pick<TLImageAsset['props
     const binary = atob(src.slice(prefix.length))
     const file = new Uint8Array(binary.length)
     for (let i = 0; i < binary.length; i++) file[i] = binary.charCodeAt(i)
+    return prepareImage(file, mimeType)
+}
 
+async function prepareImage(file: Uint8Array<ArrayBuffer>, mimeType: string): Promise<ClipboardImage> {
     const assetUuid = crypto.randomUUID()
     const name = assetUuid + (mimeType === 'image/jpeg' ? '.jpg' : '.png')
     const { valid_image } = await import('../../../../../device/target/revisions/weft_revisions.js')
     if (!valid_image(name, file)) throw Error('Invalid image')
-    const bitmap = await createImageBitmap(new Blob([file], { type: mimeType }))
+    const blob = new Blob([file], { type: mimeType })
+    const [bitmap, fingerprint] = await Promise.all([createImageBitmap(blob), photoDigest(file.buffer)])
     const { width: w, height: h } = bitmap
     bitmap.close()
+    const token = photoToken()
     return {
-        assetUuid, file,
+        assetUuid, file, draft: { blob, token, fingerprint },
         asset: {
             type: 'image', typeName: 'asset', id: AssetRecordType.createId(assetUuid), meta: {},
-            props: { name, mimeType, src, w, h, isAnimated: false },
+            props: { name, mimeType, src: token, w, h, isAnimated: false },
         },
     }
 }
@@ -98,16 +105,21 @@ export async function prepareClipboardImages(content: TLContent, missingPhoto: s
         shape.type === 'image' && shape.props.assetId ? [shape.props.assetId] : []))
     if (ids.size !== content.assets.length) throw Error('Missing or unused assets')
     const images = new Map<TLAssetId, ClipboardImage>()
+    const placeholders = new Set<ClipboardImage>()
     for (const asset of content.assets) {
         if (asset.typeName !== 'asset' || asset.type !== 'image' || !ids.delete(asset.id)) throw Error('Unsupported asset')
-        images.set(asset.id, await readImage(asset.props))
+        const image = await readImage(asset.props)
+        // Check the legacy placeholder against the incoming source before
+        // the private display token replaces it in the editor.
+        if (asset.props.src === missingPhoto) placeholders.add(image)
+        images.set(asset.id, image)
     }
     const shapes = content.shapes.map(shape => {
         if (shape.type !== 'image') return shape
         const image = shape.props.assetId && images.get(shape.props.assetId)
         if (!image || shape.props.crop || shape.opacity !== 1 || shape.props.url ||
             shape.meta.detached || shape.meta.weftReadOnlyNative || shape.meta.weftImageMesh ||
-            (shape.meta.rmBrush && image.asset.props.src === missingPhoto)) {
+            (shape.meta.rmBrush && placeholders.has(image))) {
             throw Error('Unsupported image placement')
         }
         return imagePlacement(shape, image)
@@ -137,8 +149,7 @@ export async function prepareClipboardFiles(editor: Editor, files: Blob[], paper
     const parentId = editor.getCurrentPageId()
     let x = 0, y = 0, row = 0
     for (const file of files) {
-        const src = await FileHelpers.blobToDataUrl(file)
-        const image = await readImage({ src, mimeType: file.type, isAnimated: false })
+        const image = await prepareImage(new Uint8Array(await file.arrayBuffer()), file.type)
         const { w, h } = image.asset.props
         const scale = Math.min(1, 900 / Math.max(w, h)) * RM_SCALE
         if (x && x + w * scale > paperWidth) { y += row + 16; x = 0; row = 0 }
