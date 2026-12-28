@@ -373,7 +373,7 @@ pub(super) fn merge<'a>(
     let mut result = live.clone();
     let mut touched = HashSet::new();
     result.structure(&base, &local, table, observed, &mut touched)?;
-    let mut new = result.merge_items(&base, &local, &live, origin)?;
+    let mut new = result.merge_items(&base, &local, &live, origin, &mut touched)?;
     result.follow_erases(&base, &local, &live, origin)?;
     result.images(&base, &local, &live, &new, verified, (observed, table))?;
     result.keep_edited_layers(&base, &local, &live, &mut touched)?;
@@ -724,6 +724,7 @@ impl<'a> Page<'a> {
         local: &Self,
         live: &Self,
         origin: Origin,
+        touched: &mut HashSet<Key>,
     ) -> Option<Vec<Key>> {
         let before = base.input_ranges(&[&local.items, &live.items])?;
         let current = live.input_ranges(&[&base.items, &local.items])?;
@@ -793,6 +794,9 @@ impl<'a> Page<'a> {
                                 .is_some_and(|old| old.header[3] == 5 && old.links.deleted == 1)
                         })))
             {
+                if let Some(Value::Group(node)) = local.items.get(&left).map(|row| row.value) {
+                    touched.insert(node);
+                }
                 gaps.insert(id);
             } else {
                 self.order.push(Record::Item(id));
@@ -829,15 +833,16 @@ impl<'a> Page<'a> {
             let mut origins = a.into_iter().chain([b]);
             require(
                 origins.clone().all(|x| {
-                    // A group or a compact erase is a boundary only at its
-                    // explicit ID. It must be the same record on both sides.
+                    // A group occupies one slot on either side of a move.
+                    // A compact erase is a boundary only at its first ID
+                    // on the right, never at an implicit predecessor.
                     let paint = matches!(x.header[3], 5 | 15);
-                    let stable = x.links.id == right
-                        && (matches!(x.value, Value::Group(_))
-                            || (paint && matches!(x.value, Value::Empty)))
-                        && base.items.get(&right) == Some(x)
-                        && live.items.get(&right) == Some(x)
-                        && self.items.get(&right) == Some(x);
+                    let id = x.links.id;
+                    let stable = (matches!(x.value, Value::Group(_))
+                        || (id == right && paint && matches!(x.value, Value::Empty)))
+                        && base.items.get(&id) == Some(x)
+                        && live.items.get(&id) == Some(x)
+                        && self.items.get(&id) == Some(x);
                     x.parent == added.parent && ((paint && x.links.deleted <= 1) || stable)
                 }) && (b.links.left == left || a.is_some_and(|a| a.links.right == right))
                     && origins.any(|x| {

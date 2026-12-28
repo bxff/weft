@@ -904,6 +904,65 @@ test('concurrent drags keep ink and photos on either side of a nested group', ()
     }
 })
 
+test('three-way import accepts an unchanged group to the left of a moved pen', () => {
+    const doc = RmDocument.empty(owner)
+    const group = addInkGroup(doc, owner)
+    doc.appendLine(line(0), { authorUuid: owner, parentId: group.nodeId })
+    const prior = doc.appendLine(line(1), { authorUuid: owner })
+    const { base, local, head } = branches(doc)
+    const next = local.insertLineAt({ ...line(2), moveId: prior.itemId }, { authorUuid: tablet, beforeIndex: 1 })
+    expect(next.leftId).toEqual(prior.leftId)
+    expect(next.rightId).toEqual(prior.itemId)
+    local.tombstone(prior.itemId)
+    head.appendLine(line(3), { authorUuid: relay })
+
+    for (const observed of [false, true]) for (const [a, b] of [[local, head], [head, local]] as const) {
+        const bytes = resolve(base, a, b, observed)
+        expect(bytes).toBeDefined()
+        const page = RmDocument.parse(bytes!)
+        const authors = page.authorTable()
+        const marks = [...page.tree().walk()].flatMap(([id, mark]) => mark.kind === 'line'
+            ? [[authors.get(id.part1), mark.points[0]!.x, mark.moveId?.part2]] : [])
+        expect(marks).toEqual([[owner, 0, undefined], [tablet, 2, prior.itemId.part2], [relay, 3, undefined]])
+    }
+    const link = (d: RmDocument) => d.blocks.filter(b => b.type === 'sceneGroupItem').at(-1)!
+    link(head).rightId = prior.itemId
+    expect(resolve(base, local, head)).toBeUndefined()
+    // Equal membership records alone cannot establish a missing group.
+    for (const page of [doc, local, head]) {
+        link(page).rightId = crdtId(0, 0)
+        link(page).nodeId = crdtId(1, 999)
+    }
+    expect(resolve(doc.serialize(), local, head)).toBeUndefined()
+})
+
+test('moving the last pen above a group leaves the append gap for another writer', () => {
+    const a = '00000000-0000-4000-8000-000000000001'
+    const b = 'ffffffff-0000-4000-8000-000000000001'
+    for (const [writer, peer] of [[a, b], [b, a]] as const) {
+        const doc = RmDocument.empty(owner)
+        const group = addInkGroup(doc, owner)
+        doc.appendLine(line(0), { authorUuid: owner, parentId: group.nodeId })
+        const prior = doc.appendLine(line(1), { authorUuid: owner })
+        const { base, local, head } = branches(doc)
+        head.appendLine(line(4), { authorUuid: peer })
+        let ref = new RefResolver(local).toRef(prior.itemId)!
+        for (const x of [2, 3]) {
+            applyOps(local, { shapes: [] }, [{ type: 'transform-ink', items: [{ ref, points: line(x).points }] }],
+                { authorUuid: writer })
+            local.normalizeLayout()
+            const result = replay(base, [local, head], undefined, true)
+            expect(result.pending).toEqual([])
+            for (const page of [result.page!, RmDocument.parse(result.checkpoint!)]) {
+                const xs = [...page.tree().walk()].flatMap(([, mark]) => mark.kind === 'line' ? [mark.points[0]!.x] : [])
+                expect(xs).toEqual([0, x, 4])
+            }
+            const moved = live(local).find(item => item.line!.points[0]!.x === x)!
+            ref = new RefResolver(local).toRef(moved.itemId)!
+        }
+    }
+})
+
 test('an unrelated group sharing a gap cannot reorder a directly linked run', () => {
     for (const side of ['before', 'after'] as const) {
         const doc = RmDocument.empty(owner)

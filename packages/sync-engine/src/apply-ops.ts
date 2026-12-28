@@ -400,10 +400,12 @@ function paintOrder(doc: RmDocument) {
         // that slot survives writer sorting even if the file order changes.
         const gap = run.findIndex((b, i) => !b || (i > 0 && !linked(run[i - 1]!, b) && !siblings(run[i - 1]!, b, i)))
         const chain = gap === -1
-        // An unknown first gap (for example a compact erase) cannot
-        // prove a predecessor. Use the successor for the entire layer
-        // so two adjacent moves never claim the same gap.
-        const forced = chain && anchored
+        // A terminal group gives a linked run a fixed right bound. If the
+        // last item can move, keep the final gap free for concurrent appends.
+        // Use one direction per layer so adjacent moves never share a gap.
+        const fixedEnd = chain && run.at(-1)?.type === 'sceneGroupItem' &&
+            run.every((b, i) => !i || linked(run[i - 1]!, b!))
+        const forced = chain && anchored && !fixedEnd
         if (forced) slots.set(crdtIdKey(first.itemId), null)
         else {
             after.add(crdtIdKey(parentId))
