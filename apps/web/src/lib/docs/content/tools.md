@@ -25,7 +25,7 @@ The copy keeps the page’s native records. Store any linked images and the orig
 
 ### Back up over USB
 
-Use [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) for native USB backups. Run `bunx @bxff/weft@0.1.16` for commands or `bunx @bxff/weft@0.1.16 restore --help` for restore options.
+Use [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) for native USB backups. Run `bunx @bxff/weft@0.1.16 --help` for commands or `bunx @bxff/weft@0.1.16 restore --help` for restore options.
 
 Turn on the USB web interface on your tablet. Choose a new backup folder.
 

@@ -7,6 +7,18 @@ function run(...args: string[]) {
     return Bun.spawnSync([process.execPath, cli, 'setup', ...args])
 }
 
+test.each(['setup', 'doctor', 'uninstall'])('%s help exits before opening a tablet connection', command => {
+    for (const flag of ['-h', '--help']) {
+        const result = Bun.spawnSync([process.execPath, cli, command, '--dry-run', flag])
+        expect(result.exitCode).toBe(0)
+        expect(result.stderr.toString()).toBe('')
+        const output = result.stdout.toString()
+        expect(output).toStartWith(`Usage: weft ${command} `)
+        expect(output).not.toContain('ssh ')
+        if (command === 'setup') expect(output).toContain('--release TAG --no-auto-reinstall')
+    }
+})
+
 test('a password that looks like an option stays a value and is redacted', () => {
     const result = run('--dry-run', '--password=--no-auto-reinstall')
     expect(result.exitCode).toBe(0)

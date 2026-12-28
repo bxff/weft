@@ -26,12 +26,21 @@ try {
         join(scratch, archives[0]),
     ], consumer)
     const bin = join(consumer, 'node_modules/.bin/weft')
+    const readme = readFileSync(join(consumer, 'node_modules/@bxff/weft/README.md'), 'utf8')
+    assert.match(readme, /weft tool get_brushes/)
+    const brushes = JSON.parse(run(bin, ['tool', 'get_brushes'], consumer))
+    assert.ok(brushes.brushes.some(item => item.brush === 'fineliner'))
     const help = run(bin, ['--help'], consumer)
     assert.match(help, /usage: weft <setup\b/)
     for (const subcommand of ['doctor', 'uninstall', 'backup', 'restore', 'verify-native-capture']) {
         assert.ok(help.includes(subcommand))
     }
     assert.doesNotMatch(help, /restore-notebook|restore-duplicate/)
+    assert.match(help, /weft setup --help/)
+    const setupHelp = run(bin, ['setup', '--help'], consumer)
+    assert.match(setupHelp, /weft setup --release TAG --no-auto-reinstall/)
+    assert.match(setupHelp, /weft setup --companion PATH/)
+    assert.match(setupHelp, /weft setup --paired-profile FILE --release TAG/)
     assert.match(run(bin, ['mcp', '--help'], consumer), /Read-only by default/)
     const tools = JSON.parse(run(bin, ['tool', '--write'], consumer))
     assert.ok(tools.some(t => t.name === 'apply_ops' && t.inputSchema.properties.ops))
