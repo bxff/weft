@@ -19,8 +19,14 @@ async function archive(directory) {
     for (const path of files.sort()) {
         const name = 'payload/' + path.slice(directory.length + 1)
         const bytes = await readFile(path)
-        const websiteKey = process.env.PUBLIC_TLDRAW_LICENSE_KEY
-        if (websiteKey && bytes.includes(websiteKey)) throw Error('Website configuration in the local client')
+        // Only the editor bundle is licensed to include the public SDK key.
+        // The library, launcher and all other assets get no site configuration.
+        const editor = name.startsWith('payload/mac-editor/assets/') && name.endsWith('.js')
+        for (const value of [process.env.PUBLIC_CLERK_PUBLISHABLE_KEY, process.env.PUBLIC_TLDRAW_LICENSE_KEY]) {
+            if (!value || !bytes.includes(value)) continue
+            if (!editor || value !== process.env.WEFT_MAC_TLDRAW_LICENSE_KEY)
+                throw Error('Website configuration in the local client')
+        }
         await zip.add(name, new Uint8ArrayReader(bytes))
     }
     return zip.close()
@@ -36,7 +42,7 @@ export async function buildCompanion(stage) {
         copy('../../device/target/revisions/weft_revisions_bg.wasm', 'weft_revisions_bg.wasm'),
         writeFile(join(directory, 'start.mjs'), "import { runMac } from './mac.mjs'\nawait runMac(process.argv.slice(2))\n"),
         copy('../cli/LICENSE', 'weft-license.txt'),
-        copy('node_modules/tldraw/LICENSE.md', 'tldraw-license.md'),
+        copy('static/licenses/tldraw.md', 'tldraw-license.md'),
     ])
     execFileSync('bun', ['build', '../cli/src/mac.ts', '--target=node', '--minify',
         '--outfile=' + join(directory, 'mac.mjs')], { cwd, stdio: 'inherit' })

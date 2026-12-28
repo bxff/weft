@@ -16,7 +16,6 @@ const locales = join(root, '../node_modules/@tldraw/assets/translations')
 const languages = JSON.parse(await readFile(join(locales, 'languages.json'), 'utf8'))
 const license = process.env.WEFT_MAC_TLDRAW_LICENSE_KEY?.trim() || ''
 if (process.env.WEFT_MAC_TLDRAW_LICENSE_KEY && !license) throw Error('Empty Mac SDK license.')
-if (license && license === process.env.PUBLIC_TLDRAW_LICENSE_KEY) throw Error('Use a separate Mac SDK license.')
 const wasm = 'weft_revisions_bg.wasm'
 
 async function client(editor) {
@@ -44,8 +43,10 @@ async function client(editor) {
                 if (id === '\0weft-mac-profile') return 'export default null'
             },
             generateBundle(_, bundle) {
+                let includesKey = false
                 for (const file of Object.values(bundle)) {
                     if (file.type !== 'chunk') continue
+                    if (license && file.code.includes(license)) includesKey = true
                     for (const id of Object.keys(file.modules)) {
                         if (id.includes('native-font-profile.generated') || id.includes('/src/routes/'))
                             throw Error('Website data in the Mac application — ' + id)
@@ -53,6 +54,8 @@ async function client(editor) {
                             throw Error('The Mac library must stay separate from the editor')
                     }
                 }
+                if (license && includesKey !== editor)
+                    throw Error('Only the editor bundle should contain the configured tldraw key')
             },
         }],
     })

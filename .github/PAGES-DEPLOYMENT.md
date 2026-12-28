@@ -21,7 +21,7 @@ Wrangler OAuth session or an account-wide global API key in Actions.
 | `CLOUDFLARE_PAGES_PRODUCTION_BRANCH` | Variable | Production branch shown in **Pages → Settings**, not necessarily the GitHub branch |
 | `PUBLIC_CLOUD_URL` | Variable | Public relay origin |
 | `PUBLIC_CLERK_PUBLISHABLE_KEY` | Variable | Browser-facing Clerk key, never the Clerk secret key |
-| `PUBLIC_TLDRAW_LICENSE_KEY` | Secret | tldraw key licensed for the production hostname; included in the client build |
+| `PUBLIC_TLDRAW_LICENSE_KEY` | Secret | Public SDK key for Weft, including the website and the Mac companion |
 | `CLOUDFLARE_API_TOKEN` | Secret | Dedicated Pages deployment token, used only for the upload |
 
 The existing Pages project can keep its production branch name even if
@@ -53,13 +53,18 @@ local files and drafts. The editor port serves static files from the
 installed bundle, including the fonts, translations and WebAssembly. A
 fresh browser can open a downloaded notebook with the network off.
 
-Before releasing either the ZIP or the npm package, confirm that the
-[tldraw license](https://tldraw.dev/community/license) permits distribution
-of this editor on loopback. Configure the public SDK key approved for that
-use as the repository Actions secret `WEFT_MAC_TLDRAW_LICENSE_KEY`. Both
-release jobs require it. The key ships in the JavaScript that runs on the
-Mac. Never set it to a private credential or copy the website key into it.
-Internal development builds can use the SDK's normal localhost behavior.
+The website and the Mac companion use Weft’s public [tldraw SDK
+key](https://tldraw.dev/sdk-features/license-key). Both production jobs
+read `PUBLIC_TLDRAW_LICENSE_KEY` from `pages-production`. The Mac build
+receives it explicitly as `WEFT_MAC_TLDRAW_LICENSE_KEY` so that a local
+development build never picks up a website key by accident. The editor
+runs the SDK’s own validation. The library and launcher have no key.
+
+Keep the [license terms](https://github.com/tldraw/tldraw/blob/v5.7.0/LICENSE.md)
+in `apps/web/static/licenses/tldraw.md` in sync with the pinned SDK. The
+ZIP and npm package include that file. For a self-hosted redistribution,
+check the agreement for the intended use. The SDK’s localhost behavior
+alone does not grant a production license.
 
 To stage the homepage and command together from the repository root, run
 `PUBLIC_WEFT_MAC_PREVIEW=http://localhost:5280 bun run --cwd apps/web build`
