@@ -4,6 +4,7 @@ import { constants } from 'node:fs'
 import { lstat, mkdir, open, realpath, rename } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { isDeepStrictEqual, promisify } from 'node:util'
+import { RmDocument } from '../../../packages/rm-format/src/index'
 import { compareVersion } from '../../../packages/sync-engine/src/ops'
 import { isPageOverlay, type OverlayDocument, type OverlayShape } from '../../../packages/sync-engine/src/types'
 import { desktop_differences, desktop_edit, desktop_merge, desktop_reconcile, document_pages, reconcile_overlay } from '../../../device/target/revisions/weft_revisions.js'
@@ -16,7 +17,7 @@ const unsafe = 'Cannot safely access this page. Check the local files and try ag
 const waiting = 'Open reMarkable, run Check sync, then quit the app and refresh Weft.'
 export const maxDraftBytes = 112 * 1024 * 1024
 type Draft = { base: string; ink: string; overlay: string }
-type Stored = Draft & { format?: 2; ancestor?: string }
+type Stored = Draft & { format?: 2; ancestor?: string; blank?: string }
 const hash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 export type Sheet = { root: string; home: string; doc: string; page: string }
 
@@ -48,6 +49,7 @@ function decode(body: Buffer): Stored {
     if ('format' in draft || 'ancestor' in draft) {
         check(draft.format === 2 && hash(draft.ancestor) && typeof draft.id === 'string' && uuid.test(draft.id), damaged)
     }
+    if ('blank' in draft) check(draft.format === 2 && draft.ancestor === digest('') && hash(draft.blank), damaged)
     return draft
 }
 
@@ -148,6 +150,13 @@ async function saved(sheet: Sheet) {
         const sent = delivery?.record
         return { ...(delivery?.delivered ?? draft), dir, raw, sent, version: sent ? digest(version + sent.archive) : version }
     } catch { throw new LibraryError(damaged) }
+}
+
+export async function detachedDraft(sheet: Sheet) {
+    const draft = await saved(sheet)
+    if (!draft || draft.sent) return
+    const { ink, overlay, version } = draft
+    return { ink, overlay, version }
 }
 
 type Saved = NonNullable<Awaited<ReturnType<typeof saved>>>
@@ -295,8 +304,11 @@ async function describe(paper: MacPaper, draft?: Saved) {
                 state = 'draft'
                 ink = draft.ink
                 overlay = draft.overlay
-            } else if (prior?.length && paper.ink.length && paper.indexed) {
-                const joined = desktop_merge(prior, Buffer.from(draft.ink, 'base64'), paper.ink)
+            } else if (prior && paper.ink.length && paper.indexed) {
+                // A missing stock file has no native authors or layers. Only
+                // use the exact editor seed retained at the first verified save.
+                const base = prior.length ? prior : draft.blank && await retained(draft.dir, draft.blank)
+                const joined = base && desktop_merge(base, Buffer.from(draft.ink, 'base64'), paper.ink)
                 if (joined) {
                     const bytes = Buffer.from(joined)
                     const shapes = rebound(draft, bytes)
@@ -332,18 +344,23 @@ async function publish(dir: string, name: string, body: Buffer) {
 
 async function retain(dir: string, paper: MacPaper) {
     check(paper.native && paper.native.hash === digest(paper.ink))
-    const name = paper.native.hash + '.rm'
-    const path = join(dir, name)
-    try { check((await read(path)).equals(paper.ink), damaged) }
-    catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-        await publish(dir, name, paper.ink)
-    }
-    return paper.native.hash
+    return retainBytes(dir, paper.ink)
 }
 
-function encode(draft: Draft, ancestor: string) {
-    const body = Buffer.from(JSON.stringify({ ...draft, format: 2, ancestor, id: randomUUID() }))
+async function retainBytes(dir: string, bytes: Buffer) {
+    const hash = digest(bytes)
+    const name = hash + '.rm'
+    const path = join(dir, name)
+    try { check((await read(path)).equals(bytes), damaged) }
+    catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        await publish(dir, name, bytes)
+    }
+    return hash
+}
+
+function encode(draft: Draft, ancestor: string, blank?: string) {
+    const body = Buffer.from(JSON.stringify({ ...draft, format: 2, ancestor, blank, id: randomUUID() }))
     check(body.length <= maxDraftBytes, 'This draft is too large to save.')
     return body
 }
@@ -441,6 +458,7 @@ export async function saveSheet(sheet: Sheet, version: string, value: Draft, ope
     validate(draft)
     return change(sheet, version, async (dir, active) => {
         let ancestor = active?.ancestor
+        let blank = active?.blank
         // Only a first save, rebase or generation change needs the desktop
         // snapshot. Keep ordinary pen-up independent of the PDF and index.
         if (!ancestor || active?.sent || active?.base !== draft.base) {
@@ -458,14 +476,22 @@ export async function saveSheet(sheet: Sheet, version: string, value: Draft, ope
                 await write(join(dir, randomUUID() + '.json'), active.raw)
             } else preflight({ ink: paper.ink.toString('base64'), overlay: '' }, draft)
             ancestor = await retain(dir, paper)
+            blank = undefined
+            if (!active && !paper.ink.length && paper.indexed) {
+                // Match the editor's deterministic first page. Preserve the
+                // separate zero-byte predecessor for crash recovery.
+                const seed = Buffer.from(RmDocument.empty(sheet.page).serialize())
+                if (desktop_edit(seed, Buffer.from(draft.ink, 'base64'))) blank = await retainBytes(dir, seed)
+            }
         } else {
             // A damaged ancestor must not let this save replace the last
             // readable draft, even if a previously opened tab is still live.
             check(await retained(dir, ancestor), damaged)
+            if (blank) check(await retained(dir, blank), damaged)
             preflight(active, draft)
         }
         // A -> B -> A must still invalidate stale tabs and old delivery receipts.
-        const body = encode(draft, ancestor)
+        const body = encode(draft, ancestor, blank)
         await publish(dir, 'draft.json', body)
         return { version: digest(body) }
     })

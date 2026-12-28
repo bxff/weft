@@ -7,7 +7,7 @@ import init, { desktop_edit, desktop_merge, merge_scene } from '../../../device/
 import { RmDocument, Pen, PenColor, END_MARKER } from '../../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../../packages/rm-ink/src/points'
 import { applyOps } from '../../../packages/sync-engine/src/apply-ops'
-import { archiveSheet, openSheet, saveSheet, sendSheet, type Sheet } from '../src/mac-drafts'
+import { archiveSheet, detachedDraft, openSheet, saveSheet, sendSheet, type Sheet } from '../src/mac-drafts'
 import { readPaper, type MacPaper } from '../src/mac-library'
 import { index } from './mac-index'
 import { otherPng, png, scene, stroke } from './mac-scene'
@@ -1049,3 +1049,55 @@ test('a verified native erase and an explicit detached release both retire only 
         expect(await openSheet(sheet)).toMatchObject({ state: 'draft', ink: bytes.toString('base64'), overlay: encode() })
     })
 })
+
+test('two first drawings share a verified blank seed and survive send', () => desktop(async ({ sheet, ink, sync }) => {
+    const seed = Buffer.from(RmDocument.empty(sheet.page).serialize())
+    const first = draw(seed), local = draw(first), remote = draw(seed)
+    expect(await detachedDraft(sheet)).toBeUndefined()
+    await save(sheet, first)
+    const { version } = await save(sheet, local)
+    await mkdir(dirname(ink))
+    await writeFile(ink, remote)
+    expect((await openSheet(sheet)).state).toBe('conflict')
+    await sync()
+    const merged = await openSheet(sheet)
+    expect(merged.merged).toBe(true)
+    expect(lines(Buffer.from(merged.ink, 'base64'))).toEqual(new Map([...lines(local), ...lines(remote)]))
+    await sendSheet(sheet, version, exchange, merged.base)
+    expect(await detachedDraft(sheet)).toBeUndefined()
+    expect(await readFile(ink)).toEqual(Buffer.from(merged.ink, 'base64'))
+}, true))
+
+test('a blank origin requires an intact seed and compatible native generation', () => desktop(async ({ sheet, ink, sync }) => {
+    const seed = Buffer.from(RmDocument.empty(sheet.page).serialize())
+    const local = draw(seed)
+    const { version } = await save(sheet, local)
+    await mkdir(dirname(ink))
+    await writeFile(ink, draw(original))
+    await sync()
+    expect((await openSheet(sheet)).state).toBe('conflict')
+    await writeFile(ink, draw(seed))
+    await sync()
+    await writeFile(join(store(sheet), hash(seed) + '.rm'), original)
+    expect((await openSheet(sheet)).state).toBe('conflict')
+    await unlink(ink)
+    expect(await detachedDraft(sheet)).toEqual({ ink: local.toString('base64'), overlay: '', version })
+}, true))
+
+test('an unrelated notebook page can be added without detaching a draft', () => desktop(async ({ sheet, sync }) => {
+    const path = join(sheet.root, sheet.doc + '.content')
+    const layout = JSON.parse(await readFile(path, 'utf8'))
+    const update = async () => {
+        await writeFile(path, JSON.stringify({ ...layout, pageCount: layout.cPages.pages.length }))
+        await sync()
+    }
+    await update()
+    const local = draw(original)
+    await save(sheet, local)
+    layout.cPages.pages.push({ id: randomUUID(), idx: { value: 'bb' } })
+    await update()
+    expect((await openSheet(sheet)).ink).toBe(local.toString('base64'))
+    layout.cPages.pages[0].generation = 2
+    await update()
+    expect((await openSheet(sheet)).state).toBe('conflict')
+}))

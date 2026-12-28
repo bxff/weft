@@ -368,7 +368,7 @@ async function photos(s: Snapshot, doc: string, page: string, ink?: Buffer) {
 
 export const pageAddress = (root: string, doc: string, page: string) => digest(JSON.stringify([root, doc, page]))
 
-// Exclude only listing and reading state. Unknown fields, page generation
+// Exclude listing and reading state. Unknown fields, page generation
 // stamps, PDF redirection, layout, templates and the photo payloads remain bound.
 function scope(root: string, doc: string, page: string, metadata: Buffer, layout: ReturnType<typeof object>,
     sidecar: string | undefined, pdf: string | undefined, photos: Map<string, string>) {
@@ -377,6 +377,16 @@ function scope(root: string, doc: string, page: string, metadata: Buffer, layout
     delete layout.lastOpenedPage
     delete layout.lastOpened
     if (layout.cPages) delete layout.cPages.lastOpened
+    // sheet() already proved this page is live and unique. Plain v2
+    // notebooks identify it by UUID. Sibling edits cannot change its
+    // paper unless a positional template or PDF mapping is involved.
+    if (layout.formatVersion === 2 && layout.fileType === 'notebook' && !pdf && !sidecar &&
+        layout.redirectionPageMap === undefined && layout.pages === undefined &&
+        (layout.pageCount === undefined || layout.pageCount === layout.cPages.pages.length)) {
+        const pages = layout.cPages.pages
+        if (layout.pageCount === pages.length) layout.pageCount = 1
+        layout.cPages.pages = pages.filter((entry: { id: string }) => entry.id === page)
+    }
     return digest(JSON.stringify([root, doc, page, meta, layout, sidecar, pdf, [...photos]], (_, value) => {
         if (typeof value === 'number') requireFile(Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value)))
         if (!value || typeof value !== 'object' || Array.isArray(value)) return value
