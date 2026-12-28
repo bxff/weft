@@ -25,7 +25,10 @@ async function paste(page: Page, name: string, data: Uint8Array, mixed = false) 
         if (extra) add('photo.png', extra, 'image/png')
         add(name, bytes, 'application/octet-stream')
         files.setData('text/plain', name)
-        document.dispatchEvent(new ClipboardEvent('paste', { clipboardData: files, bubbles: true, cancelable: true }))
+        const event = new ClipboardEvent('paste', { clipboardData: files, bubbles: true, cancelable: true })
+        // Firefox constructs an empty DataTransfer even with clipboardData in the initializer.
+        if (!event.clipboardData?.files.length) Object.defineProperty(event, 'clipboardData', { value: files })
+        document.dispatchEvent(event)
     }, { name, bytes: Buffer.from(data).toString('base64'), extra: mixed && png.toString('base64') })
 }
 
@@ -300,4 +303,57 @@ test('pasted text stays editable and anchored ink keeps its page position when t
     const saved = await download(page)
     expect(saved.anchoredGroups()).toHaveLength(0)
     expect(checkInk(saved)).toEqual(placed)
+})
+
+test('a photo that loses precision at the destination cancels the whole paste and leaves the next save working', async ({ page }) => {
+    await open(page)
+    const doc = RmDocument.parse(fixturePage({ photos: true }))
+    const first = doc.blocks.find(b => b.type === 'sceneImageItem')!
+    const photo = first.image!
+    doc.blocks.splice(0, doc.blocks.length, ...doc.blocks.filter(b =>
+        b.type !== 'sceneLineItem' && (b.type !== 'sceneImageItem' || b === first)))
+    first.leftId = { part1: 0, part2: 0 }
+    await state(page)
+    await page.evaluate(scale => {
+        const { editor } = window as unknown as { editor: Editor }
+        const v = editor.getViewportScreenBounds()
+        editor.setCamera({ x: v.w / 6 - 200 * scale, y: v.h / 6 - 300 * scale, z: 3 }, { immediate: true })
+    }, RM_SCALE)
+    // Valid near the origin. After translation, float32 loses the right angle.
+    photo.vertices = [0, 0, 0, 0, 0.0006, 0.0008, 1, 0, -79.9994, 60.0008, 1, 1, -80, 60, 0, 1]
+    const book = fixtureBook([doc.serialize()], { photoPage: 0 })
+    await paste(page, 'Narrow.rmdoc', book)
+    await expect(page.getByText(/photo .*this position/)).toBeVisible({ timeout: 10000 })
+    await expect(photos(page)).toHaveCount(0)
+    expect((await state(page)).strokes).toBe(0)
+    await Promise.all([uploaded(page), paste(page, 'Valid.rm', fixturePage())])
+    checkInk(await download(page))
+    await page.keyboard.press('ControlOrMeta+z')
+    await expect.poll(() => state(page)).toMatchObject({ strokes: 0 })
+})
+
+test('a cropped photo blocks only its page and switching pages resets hidden-layer consent', async ({ page }) => {
+    await open(page)
+    const doc = RmDocument.parse(fixturePage({ photos: true }))
+    const entry = doc.blocks.find(b => b.type === 'sceneImageInfo')!.images[0]!
+    entry.flags = { ...entry.flags, value: Uint8Array.of(17, 1, 36, 0, 0, 0, 0, 52, 0, 0, 0, 0,
+        68, 20, 0, 0, 0, 84, 30, 0, 0, 0) }
+    const book = fixtureBook([doc.serialize(), fixturePage({ hidden: true })], { photoPage: 0 })
+    await paste(page, 'Two pages.rmdoc', book)
+    const picker = dialog(page)
+    const select = picker.getByRole('combobox')
+    const apply = picker.getByRole('button', { name: 'Paste page' })
+    await expect(picker).toContainText('cropped or unsupported')
+    await expect(picker).not.toContainText('Import')
+    await expect(apply).toBeDisabled()
+    await select.selectOption('1')
+    await picker.getByRole('checkbox').check()
+    await select.selectOption('0')
+    await expect(apply).toBeDisabled()
+    await select.selectOption('1')
+    await expect(apply).toBeDisabled()
+    await picker.getByRole('checkbox').check()
+    await Promise.all([uploaded(page), apply.click()])
+    await expect(photos(page)).toHaveCount(0)
+    expect((await state(page)).strokes).toBe(2)
 })

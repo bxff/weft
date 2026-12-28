@@ -110,7 +110,7 @@ import { canvasGroups, displayStack, validIndex } from './canvas-order'
 import { extractPlainText, projectionKeys, projectionRevision, RETRY_TEXT_PROJECTION, ShapeInkProjector } from './shape-projection'
 import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts'
 import { atom, getPointsFromDrawSegments, react } from 'tldraw'
-import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
+import { imageCorners, linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
 
 type InitialInk = [CrdtId, SceneItem][]
 
@@ -2893,6 +2893,7 @@ export class StudioController {
         const point = input.point ?? (input.type === 'tldraw' ? undefined : editor.getViewportPageBounds().center)
         let images: ClipboardImage[] = []
         let pageMark: string | undefined
+        const pagePhotos: TLShapeId[] = []
         try {
             const prepared = input.type === 'tldraw' ? { type: 'diagram' as const, content: input.content }
                 : await prepareCanvasPaste(editor, input, !!notebook.sharedEditor)
@@ -2962,6 +2963,7 @@ export class StudioController {
                     for (const shape of content.shapes) {
                         const created = editor.getShape(shape.id)
                         if (!created) throw Error('Incomplete page paste')
+                        if (created.type === 'image') pagePhotos.push(created.id)
                         const source = lines.get(shape.id)
                         if (source && created.type === 'draw') this.pastedLines.set(created.props.segments, source)
                     }
@@ -2969,6 +2971,13 @@ export class StudioController {
             }
             if (!current()) return
             if (!input.point) this.keepPasteOnPaper(selected)
+            // Translation can collapse an edge after native float32 rounding.
+            // Check the actual destination while the whole paste can roll back.
+            for (const id of pagePhotos) {
+                const op = this.projectImageMove(id)
+                if (op?.type !== 'insert-image' || !imageCorners(op.vertices, [0, 1, 2, 2, 3, 0]))
+                    throw new CanvasPasteError('A photo can’t be saved at this position. The page was not pasted.')
+            }
             if ('notice' in prepared && prepared.notice) this.pasteNotice?.(prepared.notice)
         } catch (error) {
             if (!current()) return

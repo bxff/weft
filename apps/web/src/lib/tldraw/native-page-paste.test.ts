@@ -1,14 +1,16 @@
 import { beforeAll, expect, test } from 'bun:test'
+import type { JSONContent } from '@tiptap/core'
 import {
-    createTLStore, DrawShapeUtil, ImageShapeUtil, PageRecordType, TextShapeUtil, type Editor,
+    createTLStore, DrawShapeUtil, getSchema, getTipTapDefaultExtensions, ImageShapeUtil, PageRecordType, TextShapeUtil, type Editor,
 } from 'tldraw'
-import { crdtIdEquals, END_MARKER, Pen, RmDocument, type TextParagraph } from '@weft/rm-format'
+import { crdtIdEquals, encodeStyleExtra, END_MARKER, linearizeRootText, Pen, RmDocument, setParagraphStyle, type TextParagraph } from '@weft/rm-format'
 import { argb, fixtureBook, fixturePage, sample } from '../../../../../fixtures/native-paste'
 import init from '../../../../../device/target/revisions/weft_revisions.js'
 import { CanvasPasteError, nativePaste, prepareCanvasPaste } from './canvas-paste'
 import { StudioController } from './controller'
 import { canvasParagraphs, describePage, readNativePages } from './native-page-file'
 import { prepareNativePage } from './native-page-paste'
+import { textFromNode } from './richtext-plain'
 
 beforeAll(async () => {
     const url = new URL('../../../../../device/target/revisions/weft_revisions_bg.wasm', import.meta.url)
@@ -82,7 +84,7 @@ test('use live page order and review text, templates and hidden layers before an
     const pages = await readNativePages(input, signal)
     expect(pages.map(describePage)).toEqual([
         { strokes: 0, photos: 0, text: false, hidden: false, layers: 1, template: 'Lines', anchored: false },
-        { strokes: 2, photos: 0, text: true, hidden: true, layers: 2, template: 'Lines', anchored: false },
+        { strokes: 2, photos: 0, text: true, textNotice: 'Checkboxes become [ ] or [x] text.', hidden: true, layers: 2, template: 'Lines', anchored: false },
     ])
     expect(await prepareNativePage(editor, input, signal, async () => undefined)).toBeUndefined()
     await expect(prepareNativePage(editor, input, signal, async () => 0)).rejects.toThrow(/no marks/)
@@ -93,14 +95,53 @@ test('use live page order and review text, templates and hidden layers before an
     await expect(prepareNativePage(limited, input, signal, async () => 1)).rejects.toThrow(/too many marks/)
 })
 
-test('convert task markers and paragraph bold without losing inline emphasis', () => {
+test('keep H3 and emphasis, and only literalize real task markers', () => {
     const paragraph = (style: number): TextParagraph => ({
-        style, startId: { part1: 0, part2: 0 }, spans: [{ text: 'Plan', bold: false, italic: true }],
+        style, startId: END_MARKER, spans: [{ text: 'Plan', bold: false, italic: true }],
     })
-    const rows = canvasParagraphs([3, 6, 7, 8, 9].map(paragraph))
-    expect(rows[0]!.spans).toEqual([{ text: 'Plan', bold: true, italic: true }])
-    expect(rows.slice(1).map(p => p.spans.map(s => s.text).join(''))).toEqual(['[ ] Plan', '[x] Plan', '    [ ] Plan', '    [x] Plan'])
+    const rich = canvasParagraphs([3, 6, 7, 8, 9].map(paragraph))
+    expect(rich.content[0]).toMatchObject({
+        type: 'heading', attrs: { level: 3 }, content: [{ text: 'Plan', marks: [{ type: 'italic' }] }],
+    })
+    expect(textFromNode(rich).split('\n')).toEqual(['Plan', '[ ] Plan', '[x] Plan', '    [ ] Plan', '    [x] Plan'])
     expect(() => canvasParagraphs([paragraph(23)])).toThrow(CanvasPasteError)
+})
+
+test('packed zero, hierarchy, task bits and size overrides project into one valid SDK text box', async () => {
+    const doc = RmDocument.parse(fixturePage({ text: 'Parent\nNumber\nDeep\nBullet\nDone\nTitle' }))
+    const rows = linearizeRootText(doc.rootTextBlock!.text)
+    const authorUuid = crypto.randomUUID()
+    const properties = [0, 0x21, 0x22, 1, 0x110, 0x111]
+    rows.forEach((p, i) => setParagraphStyle(doc, p.startId, i ? 1 : 7, {
+        authorUuid, indent: properties[i]!, extra: i === 5 ? encodeStyleExtra({ size: 3 }) : undefined,
+    }))
+    const batch = (await prepareNativePage(editor, file(doc.serialize()), signal, direct))!
+    const shape = batch.content.shapes[0]!
+    if (shape.type !== 'text') throw Error('Missing text')
+    const rich = shape.props.richText
+    getSchema(getTipTapDefaultExtensions()).nodeFromJSON(rich).check()
+    expect(textFromNode(rich)).toBe('Parent\nNumber\nDeep\nBullet\n[x] Done\nTitle')
+    const blocks = (rich.content[0] as JSONContent).content![0]!.content!
+    expect(blocks.map(n => n.type)).toEqual(['paragraph', 'orderedList', 'bulletList'])
+    expect(blocks[1]!.content![0]!.content![1]!.type).toBe('orderedList')
+    expect(rich.content.at(-1)).toMatchObject({ type: 'heading', attrs: { level: 2 } })
+    expect(batch.notice).toContain('Checkboxes')
+    expect(batch.notice).toContain('numbering')
+})
+
+test('a marker alone counts as text, and a hidden task code never creates a task warning', async () => {
+    const doc = RmDocument.parse(fixturePage({ text: '\n' }))
+    const authorUuid = crypto.randomUUID()
+    setParagraphStyle(doc, END_MARKER, 1, { authorUuid, indent: 0 })
+    expect(describePage({ ink: doc.serialize() }).text).toBe(true)
+    const batch = (await prepareNativePage(editor, file(doc.serialize()), signal, direct))!
+    const shape = batch.content.shapes[0]!
+    if (shape.type !== 'text') throw Error('Missing text')
+    expect(textFromNode(shape.props.richText)).toBe('• \n')
+    expect(batch.notice).toContain('typed markers')
+    expect(batch.notice).not.toContain('Checkboxes')
+    setParagraphStyle(doc, END_MARKER, 7, { authorUuid, indent: 0x110, extra: encodeStyleExtra({ size: 1 }) })
+    expect(describePage({ ink: doc.serialize() }).text).toBe(false)
 })
 
 test('invalid, oversized, incomplete and printed books never reach the editor or start a partial paste', async () => {

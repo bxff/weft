@@ -35,8 +35,8 @@ test('the paste example keeps both arrows attached during a drag and keyboard ed
     const initial = (await draft.boundingBox())!
     const x = initial.x + initial.width / 2
     const y = initial.y + initial.height / 2
-    const endpoints = () => feature.locator('g[marker-end] > path').evaluateAll(paths =>
-        paths.map((path, i) => {
+    const endpoints = () => feature.evaluate(region =>
+        Array.from(region.querySelectorAll('g[marker-end] > path'), (path, i) => {
             const line = path as SVGPathElement
             const end = line.getPointAtLength(i ? 0 : line.getTotalLength())
             return Math.round(end.matrixTransform(line.getScreenCTM()!).y)

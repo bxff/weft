@@ -40,13 +40,15 @@ function PagePicker({ pages, finish }: PageChoice) {
                 {pages.length > 1 && <select aria-label="Page to paste" value={index} style={{ ...control, maxWidth: '100%' }}
                     onChange={event => { select(Number(event.target.value)); setReveal(false) }}>
                     {pages.map((option, i) => <option key={i} value={i}>
-                        Page {i + 1} of {pages.length}{!option.strokes && !option.photos && !option.text && ' · Empty'}
+                        Page {i + 1} of {pages.length}{option.unavailable ? ' · Unavailable'
+                            : !option.strokes && !option.photos && !option.text && ' · Empty'}
                     </option>)}
                 </select>}
                 <span aria-live="polite">{!empty && summary(page)}</span>
             </div>
-            {empty && <span>This page has no marks or text to paste.</span>}
+            {empty && <span>{page.unavailable ?? 'This page has no marks or text to paste.'}</span>}
             {page.text && <span>Typed text becomes an editable text box. It may wrap differently and appears as ink on the tablet. Your text column stays intact.</span>}
+            {page.textNotice && <span>{page.textNotice}</span>}
             {page.anchored && <span>Marks keep their positions as separate objects and won’t follow edits to the text.</span>}
             {page.nested && !page.anchored && <span>Marks in nested groups become separate objects.</span>}
             {page.layers > 1 && <span>All {page.layers} layers will be combined on the active layer.</span>}

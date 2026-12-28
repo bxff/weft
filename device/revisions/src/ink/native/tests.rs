@@ -2867,6 +2867,7 @@ fn a_cut_is_not_proven_by_a_nearby_new_stroke() {
         "offset",
         "sample",
         "pen",
+        "speed",
         "pressure",
         "direction",
         "stamp",
@@ -2881,6 +2882,8 @@ fn a_cut_is_not_proven_by_a_nearby_new_stroke() {
             "offset" => part[21..25].copy_from_slice(&1f32.to_le_bytes()),
             "sample" => part[34..38].copy_from_slice(&10f32.to_le_bytes()),
             "pen" => part[7] = 1,
+            // In the old speed range (0..=543), but impossible here.
+            "speed" => part[38..40].copy_from_slice(&1u16.to_le_bytes()),
             "pressure" => part[43] = 0,
             "direction" => part[42] = 45,
             "stamp" => stamp = id,

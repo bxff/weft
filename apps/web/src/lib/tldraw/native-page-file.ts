@@ -5,14 +5,21 @@ import { document_pages } from '../../../../../device/target/revisions/weft_revi
 import { inArchive } from '../book-archive'
 import { imageSize } from '../image-size'
 import { CanvasPasteError } from './canvas-paste'
+import type { JSONContent } from '@tiptap/core'
+import type { TLRichText } from 'tldraw'
+import { paragraphsToRichText } from './device-text-richtext'
+import { nativeList, nativeListMarker } from './native-list'
+import { nativeBulletGlyph } from './text-metrics'
 
 export type PageOption = {
     strokes: number
     photos: number
     text: boolean
+    textNotice?: string
     layers: number
     hidden: boolean
     anchored: boolean
+    unavailable?: string
     nested?: boolean
     template?: string
 }
@@ -23,20 +30,80 @@ type PageSource = {
     photo?: (name: string) => { bytes: Uint8Array; width: number; height: number } | undefined
 }
 
-export function canvasParagraphs(paragraphs: TextParagraph[]) {
-    // Canvas text has no native task control or paragraph-wide bold style.
-    return paragraphs.map(p => {
-        if (p.sizeCode && p.sizeCode > 3 || p.style < 0 || p.style > 11 || (p.indentLevel ?? 0) > 32) {
+// The picker and the actual paste must agree even for an empty list item.
+// Property 2 wins over the packed property 3, which wins over legacy styles.
+function* canvasRows(paragraphs: TextParagraph[]) {
+    const counters: number[] = []
+    let parents = 0
+    for (const p of paragraphs) {
+        const unsupported = (p.sizeCode ?? 0) > 3 || p.style < 0 || p.style > 11
+        const visible = p.spans.some(s => s.text.trim())
+        const list = p.sizeCode ? undefined : nativeList(p.style, p.indentLevel)
+        const depth = list?.depth ?? 0
+        const level = Math.min(parents, depth)
+        const number = nativeListMarker(counters, list?.type === 'orderedList' ? '#' : undefined, depth)
+        // A task is text on the canvas. An orphan cannot acquire fake
+        // parents, and the ordinary text projector skips empty markers.
+        let prefix = ''
+        if (list && (list.type === 'taskList' || level < depth || !visible)) {
+            const label = list.type === 'taskList' ? (list.checked ? '[x]' : '[ ]') : number ?? nativeBulletGlyph(depth)
+            prefix = '    '.repeat(depth - level + Number(level > 0)) + label + ' '
+        }
+        yield { p, unsupported, visible, list, level, prefix, start: counters[depth] }
+        parents = level + Number(!!list && !prefix)
+    }
+}
+
+function describeText(paragraphs: TextParagraph[]) {
+    let text = false, tasks = false, literal = false, nested = false
+    for (const { unsupported, visible, list, prefix } of canvasRows(paragraphs)) {
+        text ||= unsupported || visible || !!list
+        if (!list) continue
+        if (list.type === 'taskList') tasks = true
+        else if (prefix) literal = true
+        else if (list.depth) nested = true
+    }
+    const textNotice = [
+        tasks && 'Checkboxes become [ ] or [x] text.',
+        literal && 'Some list items use typed markers.',
+        nested && 'Nested lists use canvas markers and numbering.',
+    ].filter(Boolean).join(' ')
+    return { text, ...(textNotice && { textNotice }) }
+}
+
+export function canvasParagraphs(paragraphs: TextParagraph[]): TLRichText {
+    const content: JSONContent[] = []
+    const parents = [content]
+    for (const { p, unsupported, list, level, prefix, start } of canvasRows(paragraphs)) {
+        if (unsupported) {
             throw new CanvasPasteError('This page uses unsupported text formatting. Open the notebook with Import instead.')
         }
-        if (p.sizeCode) return p
-        if (p.style === 3) return { ...p, style: 1, spans: p.spans.map(s => ({ ...s, bold: true })) }
-        if (p.style >= 6 && p.style <= 9) {
-            const text = (p.style >= 8 ? '    ' : '') + (p.style % 2 ? '[x] ' : '[ ] ')
-            return { ...p, style: 1, indentLevel: undefined, spans: [{ text, bold: false, italic: false }, ...p.spans] }
+        // Feed only the effective heading and original inline spans to the
+        // column converter. Never copy hidden column metadata into labels.
+        const legacy = list ? undefined : p.style === 2 ? 1 : p.style === 3 ? 2 : undefined
+        const sizeCode = p.sizeCode || legacy
+        const spans = prefix ? [{ text: prefix, bold: false, italic: false }, ...p.spans] : p.spans
+        const block = paragraphsToRichText([{ startId: p.startId, style: 1, sizeCode, spans }]).content[0] as JSONContent
+        delete block.attrs?.deviceStyle
+        if (!sizeCode) delete block.attrs
+        parents.length = level + 1
+        const siblings = parents[level]!
+        if (!list || prefix) {
+            siblings.push(block)
+            continue
         }
-        return p
-    })
+        // An intervening bullet or task restarts the stock counter even
+        // when it belongs to the preceding child, so split the ordered run.
+        let run = siblings.at(-1)
+        if (run?.type !== list.type || (start && (run.attrs?.start ?? 1) + run.content!.length !== start)) {
+            run = { type: list.type, content: [], ...(start && start > 1 && { attrs: { start } }) }
+            siblings.push(run)
+        }
+        const children = [block]
+        run.content!.push({ type: 'listItem', content: children })
+        parents.push(children)
+    }
+    return { type: 'doc', content }
 }
 
 export function describePage({ ink, template }: PageSource): PageOption {
@@ -51,17 +118,16 @@ export function describePage({ ink, template }: PageSource): PageOption {
             // the entire texture. Copying the whole photo would reveal it.
             const flags = tree.imageRegistry.get(bytesToUuidLE(item.uuid.value))?.flags.value
             if (flags?.length !== 2 || flags[0] !== 17 || flags[1] !== 0)
-                throw new CanvasPasteError('This page has a cropped or unsupported photo. Open it with Import instead.')
+                throw new CanvasPasteError('This page has a cropped or unsupported photo. Remove it from a copy of the page before pasting.')
             photos++
         } else if (item.kind === 'group') {
             groups++
             hidden ||= item.visible?.value === false
         } else throw new CanvasPasteError('This page contains marks Weft can’t paste. Open it with Import instead.')
     }
-    const text = !!tree.rootText && linearizeRootText(tree.rootText).some(p =>
-        p.spans.some(s => s.text.trim()) || p.style >= 4)
+    const text = describeText(tree.rootText ? linearizeRootText(tree.rootText) : [])
     const layers = doc.layers().length
-    return { strokes, photos, text, hidden, layers, ...groups > layers && { nested: true },
+    return { strokes, photos, ...text, hidden, layers, ...groups > layers && { nested: true },
         anchored: doc.anchoredGroups().length > 0, ...template && template !== 'Blank' && { template } }
 }
 

@@ -126,18 +126,31 @@ fn distance(a: &[u8], b: &[u8]) -> f64 {
     (x - u).hypot(y - v)
 }
 
-// At a cut the reader interpolates the brush samples. A new speed,
-// width or pressure outside that interval is not a piece of this line.
-fn cut(a: &[u8], b: &[u8], sample: &[u8]) -> Option<f64> {
-    // Direction wraps at 256. A constant direction must stay constant.
-    require(a[12] != b[12] || a[12] == sample[12])?;
-    for ((x, y), value) in brush(a).into_iter().zip(brush(b)).zip(brush(sample)) {
-        require((x.min(y)..=x.max(y)).contains(&value))?;
-    }
+// A cut either retains its corresponding endpoint's whole brush sample
+// or interpolates it at the cut location. Range checks alone accept an
+// independent pen inside a gap when speeds differ along the segment.
+fn cut(a: &[u8], b: &[u8], sample: &[u8], first: bool) -> Option<f64> {
     let ((x, y), (u, v), (cx, cy)) = (xy(a), xy(b), xy(sample));
     let off = distance(a, sample);
     let t = off / distance(a, b);
     require(t <= 1.000001 && (cx - x - t * (u - x)).hypot(cy - y - t * (v - y)) <= EPS)?;
+    if sample[8..] != (if first { a } else { b })[8..] {
+        // Allow one integer step for interpolation and sample quantization.
+        for ((lo, hi), value) in brush(a).into_iter().zip(brush(b)).zip(brush(sample)) {
+            let estimate = lo as f64 + t * (hi as f64 - lo as f64);
+            require(
+                (lo.min(hi)..=lo.max(hi)).contains(&value) && (estimate - value as f64).abs() <= 1.,
+            )?;
+        }
+        // Direction is circular. Constant directions must remain exact.
+        let delta = b[12].wrapping_sub(a[12]) as i8;
+        let error = (a[12] as f64 + t * delta as f64 - sample[12] as f64).abs();
+        require(if delta == 0 {
+            sample[12] == a[12]
+        } else {
+            error.min((256. - error).abs()) <= 1.
+        })?;
+    }
     Some(off)
 }
 
@@ -173,14 +186,14 @@ fn matches_split(original: &Item, pieces: &[&Item]) -> Option<()> {
             start += distance(&samples[at], &samples[at + 1]);
             at += 1;
         }
-        let begin = start + cut(&samples[at], &samples[at + 1], first)?;
+        let begin = start + cut(&samples[at], &samples[at + 1], first, true)?;
         require(begin > end && (begin - offset).abs() <= EPS)?;
         for point in inside {
             require(point == samples.get(at + 1)?)?;
             start += distance(&samples[at], point);
             at += 1;
         }
-        end = start + cut(&samples[at], samples.get(at + 1)?, last)?;
+        end = start + cut(&samples[at], samples.get(at + 1)?, last, false)?;
         require(end > begin)?;
         if j + 1 == pieces.len() {
             require(samples.get(at + 1..) == Some(std::slice::from_ref(last)))?;

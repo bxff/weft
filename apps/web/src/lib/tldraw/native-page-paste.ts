@@ -10,17 +10,17 @@ import { readViewerInkArgb } from '@weft/rm-ink/paper-pro'
 import { RefResolver } from '@weft/sync-engine'
 import { CanvasPasteError } from './canvas-paste'
 import { clipboardImage, imagePlacement, type ClipboardImage } from './clipboard'
-import { paragraphsToRichText } from './device-text-richtext'
 import { imageFrame } from './image-texture'
 import { canvasParagraphs, describePage, readNativePages, type PageOption } from './native-page-file'
 import { computeAnchorOffsets } from './text-anchor-layout'
-import { BODY_PX, DEVICE_TEXT_LEFT_MARGIN_INK, DEVICE_TEXT_RIGHT_MARGIN_INK, nativeTextFontSpecs } from './text-metrics'
+import { nativeList } from './native-list'
+import { BODY_PX, DEVICE_TEXT_LEFT_MARGIN_INK, DEVICE_TEXT_RIGHT_MARGIN_INK, metricsFor, nativeTextFontSpecs } from './text-metrics'
 
 export type PastedLine = { line: Line; x: number; y: number }
 export type PageChoice = { pages: PageOption[]; finish(index?: number): void }
 
 const unsupportedInk = 'This page uses a pen or stroke format Weft can’t paste. Open it with Import instead.'
-const unsupportedPhoto = 'This page contains an unsupported photo placement. Open it with Import instead.'
+const unsupportedPhoto = 'This page contains an unsupported photo placement. Remove the photo from a copy of the page before pasting.'
 const emptyPage = 'This page has no marks or text to paste.'
 
 function fits(value: number, max: number) {
@@ -70,7 +70,15 @@ export async function prepareNativePage(editor: Editor, file: File, signal: Abor
     choose: (pages: PageOption[]) => Promise<number | undefined>) {
     const sources = await readNativePages(file, signal)
     signal.throwIfAborted()
-    const options = sources.map(describePage)
+    const options = sources.map((source): PageOption => {
+        try {
+            return describePage(source)
+        } catch (error) {
+            if (sources.length === 1 || !(error instanceof CanvasPasteError)) throw error
+            return { strokes: 0, photos: 0, text: false, layers: 0, hidden: false, anchored: false,
+                unavailable: error.message }
+        }
+    })
     const first = options[0]!
     // Only interrupt paste for a page choice, hidden marks or a change
     // to the structure of the marks. Text never replaces the native column.
@@ -80,6 +88,7 @@ export async function prepareNativePage(editor: Editor, file: File, signal: Abor
     signal.throwIfAborted()
     const page = sources[index]!
     const info = options[index]!
+    if (info.unavailable) throw new CanvasPasteError(info.unavailable)
     const count = info.photos + info.strokes + Number(info.text)
     if (!count) throw new CanvasPasteError(emptyPage)
     if (count + editor.getCurrentPageShapeIds().size > editor.options.maxShapesPerPage)
@@ -102,6 +111,13 @@ export async function prepareNativePage(editor: Editor, file: File, signal: Abor
     if (text) {
         const paragraphs = linearizeRootText(text)
         if (info.anchored) {
+            // Older column layout treats a packed code as a plain indent.
+            // Do not place anchored marks against the wrong line wrapping.
+            for (const p of paragraphs) {
+                const list = !p.sizeCode && nativeList(p.style, p.indentLevel)
+                if (list && metricsFor(p.style, p.sizeCode, p.indentLevel).indentInk !== 52 + 48 * list.depth)
+                    throw new CanvasPasteError('Cannot position marks on this list safely. Open the notebook with Import instead.')
+            }
             await Promise.all([...nativeTextFontSpecs(paragraphs)].map(spec => document.fonts.load(spec)))
             signal.throwIfAborted()
         }
@@ -109,7 +125,7 @@ export async function prepareNativePage(editor: Editor, file: File, signal: Abor
             const width = text.width - DEVICE_TEXT_LEFT_MARGIN_INK - DEVICE_TEXT_RIGHT_MARGIN_INK
             if (!(width > 0) || ![width, text.posX, text.posY].every(Number.isFinite))
                 throw new CanvasPasteError('This text column has an unsupported layout.')
-            const richText = paragraphsToRichText(canvasParagraphs(paragraphs))
+            const richText = canvasParagraphs(paragraphs)
             const scale = BODY_PX / 24 // SDK medium text is 24 px before scaling.
             shapes.push({
                 ...base(), type: 'text', x: (text.posX + DEVICE_TEXT_LEFT_MARGIN_INK) * RM_SCALE,
@@ -171,6 +187,7 @@ export async function prepareNativePage(editor: Editor, file: File, signal: Abor
     }
     const notice = review ? undefined : [
         info.text && 'Pasted text in an editable box. It may wrap differently and appears as ink on the tablet.',
+        info.textNotice,
         info.template && 'Kept the current paper template.',
     ].filter(Boolean).join(' ') || undefined
     return { content, lines, images: [...photos.values()], notice }
