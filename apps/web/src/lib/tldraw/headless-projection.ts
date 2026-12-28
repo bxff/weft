@@ -5,7 +5,7 @@ import {
 } from 'tldraw'
 import type { LocalOp } from '@weft/sync-engine'
 import { glyphClusters, measureText, textToGlyphParts, wrappedLineCount } from '@weft/rm-ink'
-import { projectionFamily, projectionRevision, ShapeInkProjector, STROKE_SIZES } from './shape-projection'
+import { legacyProjections, projectionFamily, projectionRevision, ShapeInkProjector, STROKE_SIZES } from './shape-projection'
 import type { ProjectionFamily } from './projection-fonts'
 
 export interface ProjectableObject {
@@ -139,9 +139,9 @@ export function createHeadlessProjector(readFont: (family: ProjectionFamily) => 
         // Verify accepted pages with the original fill passes and label cuts.
         // Edits always project with current ink.
         let renderRevision = projectionRevision(shape.type, transform, shape.props)
-        let legacyProjection: true | 'v10' | 'v11' | 'v12' | 'v15' | undefined
+        let legacyProjection: typeof legacyProjections[number] | undefined
         if (verifyRevision !== undefined && verifyRevision !== renderRevision) {
-            legacyProjection = ([true, 'v10', 'v11', 'v12', 'v15'] as const).find(mode =>
+            legacyProjection = legacyProjections.find(mode =>
                 verifyRevision === projectionRevision(shape.type, transform, shape.props, undefined, mode))
             if (legacyProjection) renderRevision = verifyRevision
         }

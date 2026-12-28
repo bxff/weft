@@ -12,7 +12,7 @@ const tooLarge = () => RangeError('This fill needs too many native strokes. Redu
  * 45 degrees this is a staggered grid. Clip each dash before transforming
  * back so flipping, translating or rotating never slides the pattern. */
 function* pattern(contours: Xy[][], scale: number, radius: number, rule: 'nonzero' | 'evenodd',
-    reach = 0): Generator<Xy[]> {
+    reach = 0, outline = 0): Generator<Xy[]> {
     let top = Infinity, bottom = -Infinity, points = 0
     const rotated = contours.map(line => line.map(p => {
         const x = (p.x - p.y) * Math.SQRT1_2, y = (p.x + p.y) * Math.SQRT1_2
@@ -29,10 +29,12 @@ function* pattern(contours: Xy[][], scale: number, radius: number, rule: 'nonzer
     // Where a full-width dash cannot fit anywhere, sweep a finer nib
     // across its capsule. Each center must clear both the shape boundary
     // and the rounded ends of the original dash. Bound the extra scans.
-    const steps = Math.min(6, Math.ceil(reach / (2 * radius)))
+    // A tiny arrowhead may expose only the tip of a capsule. Overlap
+    // the finer passes there, skipping segments hidden under its outline.
+    const steps = Math.min(6, Math.ceil(reach / (outline ? radius : 2 * radius)))
     const scans = (last - first + 1) * (2 * steps + 1)
     if (steps && (scans > budget || scans * points > 16_000_000)) return
-    const spans = insetScanlines(rotated, radius, rule)
+    const spans = insetScanlines(rotated, Math.max(radius, outline / 2 - radius), rule)
     for (let i = first; i <= last; i++) for (let k = -steps; k <= steps; k++) {
         const offset = steps ? k * reach / steps : 0
         const half = pitch / 6 + Math.sqrt(Math.max(0, reach * reach - offset * offset))
@@ -86,7 +88,7 @@ export function fillWidth(extent: number) {
 
 export function shapeFill(
     contours: Xy[][], fill: string, color: string, scale: number, toRm: (p: Xy) => Xy,
-    rule: 'nonzero' | 'evenodd' = 'evenodd', layout?: 'x' | 'y' | 'legacy' | 'narrow', finePattern = false,
+    rule: 'nonzero' | 'evenodd' = 'evenodd', layout?: 'x' | 'y' | 'legacy' | 'narrow' | { headWidth: number }, finePattern = false,
 ): GlyphPart[] {
     if (fill === 'none' || !contours.length) return []
     const gridAxis = layout === 'x' || layout === 'y' ? layout : undefined
@@ -157,7 +159,18 @@ export function shapeFill(
             const fine = Math.max(1, Math.floor(extent / (3 * unit)))
             const radius = fine * unit / 2 + 0.01 * RM_SCALE
             add(pattern(contours, scale, radius, rule, 1.25 * scale / 2 - radius), fine, argb)
-        } else add(pattern(contours, scale, dash * RM_SCALE / 8, rule), dash, argb)
+        } else {
+            const before = parts.length
+            add(pattern(contours, scale, dash * RM_SCALE / 8, rule), dash, argb)
+            // A small head can straddle two tiles without containing a
+            // single full-width dash. Sweep the clipped capsules only if
+            // the ordinary pass left this entire head unpatterned.
+            if (typeof layout === 'object' && before > 0 && parts.length === before && dash > 1) {
+                const fine = Math.max(1, Math.floor(dash / 3))
+                const radius = fine * unit / 2 + 0.01 * RM_SCALE
+                add(pattern(contours, scale, radius, rule, 1.25 * scale / 2 - radius, layout.headWidth), fine, argb, 'detail')
+            }
+        }
     }
     return parts
 }
