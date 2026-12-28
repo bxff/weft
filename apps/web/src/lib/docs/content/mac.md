@@ -41,7 +41,7 @@ After you click **Refresh page** in Weft, **Seen by reMarkable** means the deskt
 
 ## Bring tablet edits into Weft
 
-Close the notebook on your tablet and let it sync. On your Mac, run **Check sync** in reMarkable. In Weft, choose **Refresh** in the library or **Refresh page** if the page is already open.
+Close the notebook on your tablet and let it sync. On your Mac, run **Check sync** in reMarkable. When you return to the Weft library, it checks for changes. If the page is already open, choose **Refresh page**.
 
 ## What you get with full Weft
 
@@ -61,7 +61,11 @@ Before you [connect your tablet](/docs#connect-your-tablet), send any drafts you
 
 **Combined draft.** If the tablet and your Mac both changed the same page, Weft checks the original drawing saved with your draft. When the changes fit together, you can review both sets of strokes and erasures in one draft. The desktop copy stays unchanged until you confirm **Send page**.
 
-**Two copies.** Weft couldn’t verify a safe combination. Choose **View desktop copy** or **View Mac draft** to compare them in the editor. An unsent draft opens first, including its locally saved shapes. Both views are read-only. Older drafts may lack a saved original, so Weft hides backgrounds and photos it can’t verify. If you choose **Keep desktop copy** and confirm, Weft archives the local draft and you can edit the desktop page again.
+**Two copies.** Your unsent draft opens first. On a long page, Weft brings the last edited shape into view so you can find it without scrolling. Switch between **View desktop copy** and **View Mac draft** to compare them. Both views are read-only during review. Weft leaves out any photo or background it can’t verify.
+
+Some older drafts have no saved original. If the draft contains the entire desktop drawing plus new strokes, check the background in **View desktop copy**. Choose **Copy draft strokes** if offered, then **Create local draft**. Weft keeps the old draft and brings the added strokes and their shapes onto the page you reviewed. You can edit the result before sending it.
+
+To continue with the desktop page alone, choose **Keep desktop copy**, then **Archive draft**. The earlier draft stays in the [page folder](#where-your-edits-live).
 
 **Not saved.** Keep the tab open. Choose **Download recovery file** before reloading or quitting. This keeps the native drawing, editable shapes and the versions they came from together in a JSON file. **Download unsaved drawing** exports the drawing alone. If another tab saved first, **Reload saved page** replaces the edits in this tab with the saved copy.
 
@@ -71,13 +75,13 @@ Before you [connect your tablet](/docs#connect-your-tablet), send any drafts you
 
 - **Send page is unavailable.** Finish **Check sync** in reMarkable, quit the app and refresh the page in Weft. If Weft still can’t verify the page, the draft stays on your Mac.
 - **The drawing only appears on your Mac.** Check that the notebook still [syncs through reMarkable](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription).
-- **The page opens read-only.** You can send ink edits over existing photos if the photos and their placements are unchanged and verified. Existing photos are locked to protect their original placement. Adding, moving or deleting photos is unsupported. EPUBs, older pages and pages with missing backgrounds may open read-only. Some paper templates are unavailable.
+- **The page opens read-only.** You can draw over a photo. Use reMarkable to add, move or delete the photo itself, then refresh the page in Weft. If a photo is missing, let the desktop app finish downloading it. EPUBs, older pages and pages with missing backgrounds may open read-only. Some paper templates are unavailable.
 
 ## Where your edits live
 
 In Finder, press **⇧⌘G** and paste `~/Library/Application Support/Weft/Mac/`. Back up this folder to keep your drafts, editable shapes and original drawings. An exported `.rm` file contains the drawing alone.
 
-If you’re recovering a page, keep the entire page folder. `draft.json` contains your draft and its editable shapes. New drafts reference a saved original named by its SHA-256 hash. During a send, `original.rm` records the desktop drawing before the exchange and `exchange.rm` holds the drawing Weft replaced. A combined send also keeps the reviewed result in `delivery.json`. These can differ if the page changed during a send. A blank page may have neither file.
+If you’re recovering a page, keep the entire page folder. `draft.json` contains your draft and its editable shapes. The `.rm` file named by its SHA-256 hash is the original drawing Weft uses to combine edits. A completed send keeps the drawing it replaced in `exchange.rm`. A combined send also saves the result in `delivery.json`. Blank pages may have no previous drawing. Keep older `original.rm` files and archived drafts with the folder.
 
 ## Troubleshooting
 

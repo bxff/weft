@@ -49,3 +49,27 @@ export function scene(lines = 2, extra = 1, photo = true) {
     return { base, next, local, remote, writer, tablet, authorUuid, marks, name,
         overlay: Buffer.from(JSON.stringify(shapes)).toString('base64') }
 }
+
+// Replacing a label in one unsent draft leaves its first set of
+// placements in the file. The final glyphs can still point back to them.
+export function redrawnLabel(base: Buffer) {
+    const local = RmDocument.parse(base)
+    const writer = randomUUID()
+    const shapes = { shapes: [] }
+    function write(text: string, sizes: number[], revision: number) {
+        let n = 0
+        applyOps(local, shapes, [{
+            type: 'upsert-shape',
+            shape: { shapeId: 'shape:label', kind: 'text', x: -408, y: 2190, rotation: 0,
+                props: { richText: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] } },
+                renderRevision: text, version: { ts: revision, actor: 'a' } },
+            parts: sizes.map((size, i) => ({
+                partKey: 'glyph:' + i,
+                strokes: Array.from({ length: size }, () => ({ points: stroke(revision * 50 + n++).points.map(p => ({ ...p, y: p.y + 2600 })), color: 'black' as const })),
+            })),
+        }], { authorUuid: writer })
+    }
+    write('OLD', [7, 7, 7], 1)
+    write('Hello', [5, 5, 2, 2, 2], 2)
+    return { next: Buffer.from(local.serialize()), overlay: Buffer.from(JSON.stringify(shapes)).toString('base64'), writer }
+}

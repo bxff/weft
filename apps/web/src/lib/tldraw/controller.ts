@@ -209,6 +209,7 @@ export interface NotebookPage {
         saved?: Pick<TLInstance, 'stylesForNextShape' | 'opacityForNextShape' | 'isToolLocked'> & { tool: string }
     } | undefined
     camera?: import('./page-camera').PageCamera | undefined
+    initialFocus?: { x: number; y: number } | undefined
     templates?: {
         current: string
         readOnly?: boolean

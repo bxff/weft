@@ -1,5 +1,5 @@
 import { mountCanvas } from './editor'
-import { listen, protocol, request } from './frame-port'
+import { listen, mountedMode, protocol, request } from './frame-port'
 
 // The packaged editor pins its exact companion. The older website entry
 // still accepts the ephemeral loopback port of an already installed client.
@@ -18,15 +18,20 @@ export function receivePage(host: HTMLElement, menu: HTMLElement, origin?: strin
             if (message.op === 'flush' && editor) return editor.flush()
             if (message.op !== 'open' || opened) throw Error('Reopen this page on your Mac.')
             opened = true
+            let complete = true
             editor = await mountCanvas(host, {
                 ...message.sheet, signal, menuTarget: menu,
                 asset: (name, active) => request(port, { op: 'photo', name }, active ?? signal),
                 async save(ink, overlay) { await request(port, { op: 'save', ink, overlay }, signal) },
-                status(value) { port.postMessage({ op: 'status', value }) },
+                status(value) {
+                    if (typeof value === 'object') complete = false
+                    port.postMessage({ op: 'status', value })
+                },
             })
             // Confirm the actual mounted mode after journal fallback and
             // validation of all projected marks and required photos.
-            return Uint8Array.of(editor.readOnly ? 0 : 1)
+            if (!complete) return Uint8Array.of(mountedMode.partial)
+            return Uint8Array.of(editor.readOnly ? mountedMode.preview : mountedMode.editable)
         })
     }
     window.addEventListener('message', connect, { signal })

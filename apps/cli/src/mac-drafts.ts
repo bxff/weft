@@ -7,7 +7,7 @@ import { isDeepStrictEqual, promisify } from 'node:util'
 import { RmDocument } from '../../../packages/rm-format/src/index'
 import { compareVersion } from '../../../packages/sync-engine/src/ops'
 import { isPageOverlay, type OverlayDocument, type OverlayShape } from '../../../packages/sync-engine/src/types'
-import { desktop_differences, desktop_edit, desktop_merge, desktop_reconcile, document_pages, reconcile_overlay } from '../../../device/target/revisions/weft_revisions.js'
+import { desktop_can_copy, desktop_differences, desktop_edit, desktop_merge, desktop_received, desktop_reconcile, document_pages, reconcile_overlay } from '../../../device/target/revisions/weft_revisions.js'
 import { LibraryError, pageAddress, readPaper, uuid, type MacPaper } from './mac-library'
 
 const digest = (s: Buffer | string) => createHash('sha256').update(s).digest('hex')
@@ -17,7 +17,7 @@ const unsafe = 'Cannot safely access this page. Check the local files and try ag
 const waiting = 'Open reMarkable, run Check sync, then quit the app and refresh Weft.'
 export const maxDraftBytes = 112 * 1024 * 1024
 type Draft = { base: string; ink: string; overlay: string }
-type Stored = Draft & { format?: 2; ancestor?: string; blank?: string }
+type Stored = Draft & { format?: 2; ancestor?: string; blank?: string; photos?: [string, string][] }
 const hash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 export type Sheet = { root: string; home: string; doc: string; page: string }
 
@@ -49,12 +49,24 @@ function decode(body: Buffer): Stored {
     if ('format' in draft || 'ancestor' in draft) {
         check(draft.format === 2 && hash(draft.ancestor) && typeof draft.id === 'string' && uuid.test(draft.id), damaged)
     }
+    if ('photos' in draft) check(draft.format === 2 && Array.isArray(draft.photos) && draft.photos.length <= 256 &&
+        draft.photos.every((p: unknown) => Array.isArray(p) && p.length === 2 && typeof p[0] === 'string' && hash(p[1])), damaged)
     if ('blank' in draft) check(draft.format === 2 && draft.ancestor === digest('') && hash(draft.blank), damaged)
     return draft
 }
 
-function baseOf(paper: MacPaper, ancestor = paper.native?.hash) {
-    return paper.native && ancestor ? digest(JSON.stringify(['mac-draft/2', paper.native.scope, ancestor])) : undefined
+function baseOf(paper: MacPaper, ancestor = paper.native?.hash, photos = paper.native?.photos.entries()) {
+    return paper.native && ancestor && photos ?
+        digest(JSON.stringify(['mac-draft/2', paper.native.scope, ancestor, [...photos]])) : undefined
+}
+
+// The index authenticates today's photo files. An insertion or erasure can
+// change the set of files. A surviving name must still mean the same bytes.
+function samePaper(paper: MacPaper, draft: Stored) {
+    const live = paper.native?.photos
+    const photos = draft.photos ?? []
+    return !!live && !!draft.ancestor && draft.base === baseOf(paper, draft.ancestor, photos.values()) &&
+        photos.every(([name, hash]) => !live.has(name) || live.get(name) === hash)
 }
 
 async function directory(path: string) {
@@ -95,8 +107,7 @@ type Handoff = {
     archive: string
     previous: string | null
     delivery?: string
-    context: string
-    receipt: string
+    context?: string // Legacy handoffs used a whole-document revision.
     outcome: 'prepared' | 'installed' | 'disputed'
 }
 const disputed = 'The page changed during handoff. Keep reMarkable closed. Review the saved copies in Weft’s Mac folder.'
@@ -115,7 +126,7 @@ async function handoff(dir: string, version: string, draft: Stored) {
         const archive = join(dir, record.archive)
         try {
             await directory(archive)
-            check(hash(record.context) && hash(record.receipt) && (record.previous === null || hash(record.previous)), damaged)
+            check(record.previous === null || hash(record.previous), damaged)
             // The reviewed merge may differ from the original draft. Keep
             // both, and acknowledge only the exact bytes staged for exchange.
             let delivered = draft
@@ -124,6 +135,8 @@ async function handoff(dir: string, version: string, draft: Stored) {
                 check(hash(record.delivery) && digest(bytes) === record.delivery, damaged)
                 delivered = decode(bytes)
             }
+            if (delivered.ancestor) check(delivered.ancestor === (record.previous ?? digest('')), damaged)
+            else check(hash(record.context), damaged)
             const slot = await read(join(archive, 'exchange.rm')).catch(error => {
                 if (error.code !== 'ENOENT') throw error
             })
@@ -156,7 +169,7 @@ export async function detachedDraft(sheet: Sheet) {
     const draft = await saved(sheet)
     if (!draft || draft.sent) return
     const { ink, overlay, version } = draft
-    return { ink, overlay, version }
+    return { ink, overlay, version, focus: draftFocus(overlayOf(overlay)) }
 }
 
 type Saved = NonNullable<Awaited<ReturnType<typeof saved>>>
@@ -195,16 +208,18 @@ function recordHandoff(dir: string, record: Handoff, outcome: Handoff['outcome']
     return publish(dir, 'handoff.json', Buffer.from(JSON.stringify({ ...record, outcome })))
 }
 
-async function canRecover(paper: MacPaper, draft: Saved) {
-    const receipt = draft.sent
-    if (!receipt || draft.ink !== paper.ink.toString('base64')) return false
-    if (receipt.context === paper.context && (receipt.receipt === paper.receipt || paper.indexed)) return true
-    // Stock can index the exchange and update reading state before the
-    // first restart. handoff() already checked the displaced slot and
-    // exact delivery. Require independent proof of this v2 predecessor.
-    const ancestor = draft.ancestor
-    return !!ancestor && paper.indexed && draft.base === baseOf(paper, ancestor) &&
-        ancestor === (receipt.previous ?? digest('')) && !!await retained(draft.dir, ancestor)
+// The desktop app may index our page, then receive another edit before
+// Weft next runs. Recovery uses the same continuation as normal pickup.
+async function pickup(paper: MacPaper, draft: Saved, current: string) {
+    const sent = draft.sent!
+    if (sent.outcome === 'disputed') return
+    const same = draft.ancestor ? samePaper(paper, draft) : sent.context === paper.context
+    if (!same) return
+    // handoff() matched the displaced file to the original. A stale
+    // desktop index cannot acknowledge a send or supply another edit.
+    if (sent.outcome === 'prepared' && draft.ancestor && !await retained(draft.dir, draft.ancestor)) return
+    if (current === draft.ink) return draft.overlay
+    if (paper.indexed && desktop_received(Buffer.from(draft.ink, 'base64'), paper.ink)) return rebound(draft, paper.ink)
 }
 
 export async function openSheet(sheet: Sheet, readOnly = false, opened?: (paper: MacPaper) => void) {
@@ -216,17 +231,14 @@ export async function openSheet(sheet: Sheet, readOnly = false, opened?: (paper:
         return paper
     }
     if (!readOnly && draft?.sent?.outcome === 'prepared') {
-        // Finish a crashed handoff once. A later pickup can legitimately
-        // change metadata, so do not compare it to the pre-swap page forever.
         return change(sheet, draft.version, async (dir, active) => {
             check(active?.sent, changed)
-            const paper = await load()
-            if (active.sent.outcome === 'prepared') {
-                const outcome = await canRecover(paper, active) ? 'installed' : 'disputed'
-                await recordHandoff(dir, active.sent, outcome)
-                active.sent.outcome = outcome
+            const view = await describe(await load(), active)
+            // An incomplete index is transient. Recheck it next time.
+            if (active.sent.outcome === 'prepared' && (view.state === 'received' || view.state === 'waiting')) {
+                await recordHandoff(dir, active.sent, 'installed')
             }
-            return describe(paper, active)
+            return view
         })
     }
     return describe(await load(), draft)
@@ -254,23 +266,50 @@ async function original(paper: MacPaper, draft: Saved) {
         if (draft.base === paper.revision && paper.native?.photos.size === 0) return paper.ink
         return
     }
-    if (draft.base === baseOf(paper, draft.ancestor)) return retained(draft.dir, draft.ancestor)
+    if (samePaper(paper, draft)) return retained(draft.dir, draft.ancestor)
 }
 
-function comparison(paper: MacPaper, draft: Saved, prior?: Buffer) {
+function overlayOf(value: string): OverlayDocument {
+    return value ? JSON.parse(Buffer.from(value, 'base64').toString()) : { shapes: [] }
+}
+
+// Reject a copied shape that the next edit would treat as already erased.
+function liveVersions(page: OverlayDocument) {
+    return page.shapes.every(shape => {
+        const deleted = page.tombstones?.[shape.shapeId]
+        return !deleted || compareVersion(shape.version, deleted) > 0
+    })
+}
+
+// Point both sides of a review at the same place on a long page. A
+// group-local position from an older draft isn't a page coordinate.
+function draftFocus(overlay: OverlayDocument) {
+    let latest: OverlayShape | undefined
+    for (const shape of overlay.shapes) {
+        if (shape.state !== 'live' || shape.parentId && shape.coordinateSpace !== 'page') continue
+        if (!latest || compareVersion(shape.version, latest.version) > 0) latest = shape
+    }
+    return latest && { x: latest.x, y: latest.y }
+}
+
+function comparison(paper: MacPaper, draft: Saved, overlay: OverlayDocument, prior?: Buffer) {
     const ink = Buffer.from(draft.ink, 'base64')
     const strokes = desktop_differences(ink, paper.ink)
-    const shapes = draft.overlay ? JSON.parse(Buffer.from(draft.overlay, 'base64').toString()).shapes.filter(
-        (shape: { state: string }) => shape.state === 'live').length as number : 0
+    const shapes = overlay.shapes.filter(shape => shape.state === 'live').length
     const sameScope = !!draft.ancestor && draft.base === baseOf(paper, draft.ancestor)
     const reason = !draft.ancestor ? 'This older draft has no saved original to compare with the desktop.' :
+        paper.ambiguousTemplate ? 'The desktop app has not finished updating this page’s background.' :
         !paper.native ? 'A desktop photo could not be verified.' :
         !sameScope ? 'The notebook, page background or photo files have changed.' :
         !paper.indexed ? 'Run Check sync in reMarkable and refresh to compare the indexed page.' :
         !prior ? 'The saved original could not be verified.' :
         'Weft could not safely combine these edits.'
+    // A blank page can be indexed. A nonblank template isn't shown here.
+    const desktopReady = paper.indexed && !!paper.native && (!paper.template || /^blank$/i.test(paper.template))
     return {
-        reason, shapes, local: strokes?.[0], desktop: strokes?.[1],
+        reason, shapes, local: strokes?.[0], desktop: strokes?.[1], desktopReady,
+        canCopy: desktopReady && !draft.ancestor && !draft.sent && !!paper.ink.length && liveVersions(overlay) &&
+            desktop_can_copy(paper.ink, ink, Buffer.from(draft.overlay, 'base64')),
         // A matching scope includes the source, page generation and every
         // referenced photo hash. A legacy draft does not have that proof.
         bound: sameScope && paper.indexed && !!prior && desktop_edit(prior, ink),
@@ -279,36 +318,36 @@ function comparison(paper: MacPaper, draft: Saved, prior?: Buffer) {
 
 async function describe(paper: MacPaper, draft?: Saved) {
     let ink = paper.ink.toString('base64'), overlay = '', merged = false
+    let base = baseOf(paper) ?? paper.revision
     let prior: Buffer | undefined
     let state: 'original' | 'received' | 'waiting' | 'draft' | 'conflict' | 'review' = 'original'
     if (draft) {
         const sent = draft.sent
         state = 'conflict'
-        if (sent?.outcome === 'disputed' || (sent?.outcome === 'prepared' && !await canRecover(paper, draft))) {
-            state = 'review'
-        } else if (sent) {
-            const same = draft.ancestor ? draft.base === baseOf(paper, draft.ancestor) : sent.context === paper.context
-            if (same && draft.ink === ink) {
+        if (sent) {
+            const shapes = await pickup(paper, draft, ink)
+            if (shapes !== undefined) {
+                overlay = shapes
                 state = paper.indexed ? 'received' : 'waiting'
-                overlay = draft.overlay
-            } else if (same && paper.indexed && desktop_edit(Buffer.from(draft.ink, 'base64'), paper.ink)) {
-                const shapes = rebound(draft, paper.ink)
-                if (shapes !== undefined) {
-                    overlay = shapes
-                    state = 'received'
-                }
-            }
+            } else if (sent.outcome !== 'installed') state = 'review'
         } else {
             prior = await original(paper, draft)
             if (prior?.equals(paper.ink)) {
+                state = draft.ink !== ink ? 'draft' : paper.indexed ? 'received' : 'waiting'
+                ink = draft.ink
+                overlay = draft.overlay
+            } else if (prior && !paper.indexed && draft.base === baseOf(paper, draft.ancestor)) {
+                // Stock wrote the page before its index. Keep editing our own
+                // branch until the desktop confirms what actually arrived.
                 state = 'draft'
+                base = draft.base
                 ink = draft.ink
                 overlay = draft.overlay
             } else if (prior && paper.ink.length && paper.indexed) {
                 // A missing stock file has no native authors or layers. Only
                 // use the exact editor seed retained at the first verified save.
-                const base = prior.length ? prior : draft.blank && await retained(draft.dir, draft.blank)
-                const joined = base && desktop_merge(base, Buffer.from(draft.ink, 'base64'), paper.ink)
+                const originalInk = prior.length ? prior : draft.blank && await retained(draft.dir, draft.blank)
+                const joined = originalInk && desktop_merge(originalInk, Buffer.from(draft.ink, 'base64'), paper.ink)
                 if (joined) {
                     const bytes = Buffer.from(joined)
                     const shapes = rebound(draft, bytes)
@@ -324,14 +363,16 @@ async function describe(paper: MacPaper, draft?: Saved) {
     }
     const separate = state === 'conflict' || state === 'review'
     if (separate && draft?.sent) prior = await original(paper, draft)
+    const local = draft && (separate || !draft.sent) ? overlayOf(separate ? draft.overlay : overlay) : undefined
     return {
-        state, indexed: paper.indexed, base: baseOf(paper) ?? paper.revision, version: draft?.version ?? '',
+        focus: local && draftFocus(local),
+        state, indexed: paper.indexed, base, version: draft?.version ?? '',
         content: paper.content.toString('base64'), template: paper.template, pdfHash: paper.pdfHash,
-        ink, overlay, merged, missingAssets: !paper.native,
+        ink, overlay, merged, missingAssets: !paper.native, ambiguousTemplate: paper.ambiguousTemplate,
         other: separate ? draft?.ink : undefined,
         otherOverlay: separate ? draft?.overlay : undefined,
         unsent: separate && !draft?.sent,
-        comparison: separate && draft ? comparison(paper, draft, prior) : undefined,
+        comparison: separate && draft && local ? comparison(paper, draft, local, prior) : undefined,
     }
 }
 
@@ -343,12 +384,13 @@ async function publish(dir: string, name: string, body: Buffer) {
 }
 
 async function retain(dir: string, paper: MacPaper) {
-    check(paper.native && paper.native.hash === digest(paper.ink))
-    return retainBytes(dir, paper.ink)
+    check(paper.native)
+    return retainBytes(dir, paper.ink, paper.native.hash)
 }
 
-async function retainBytes(dir: string, bytes: Buffer) {
+async function retainBytes(dir: string, bytes: Buffer, expected?: string) {
     const hash = digest(bytes)
+    check(expected === undefined || hash === expected)
     const name = hash + '.rm'
     const path = join(dir, name)
     try { check((await read(path)).equals(bytes), damaged) }
@@ -359,8 +401,8 @@ async function retainBytes(dir: string, bytes: Buffer) {
     return hash
 }
 
-function encode(draft: Draft, ancestor: string, blank?: string) {
-    const body = Buffer.from(JSON.stringify({ ...draft, format: 2, ancestor, blank, id: randomUUID() }))
+function encode(draft: Draft, ancestor: string, photos?: Stored['photos'], blank?: string) {
+    const body = Buffer.from(JSON.stringify({ ...draft, format: 2, ancestor, photos, blank, id: randomUUID() }))
     check(body.length <= maxDraftBytes, 'This draft is too large to save.')
     return body
 }
@@ -385,15 +427,10 @@ function validTransition(before: OverlayShape, after: OverlayShape) {
 }
 
 function overlayStep(previous: Pick<Draft, 'ink' | 'overlay'>, proposed: Draft, ink: Buffer, message: string) {
-    const overlay = (value: string): OverlayDocument =>
-        value ? JSON.parse(Buffer.from(value, 'base64').toString()) : { shapes: [] }
-    const prior = overlay(previous.overlay)
-    const next = overlay(proposed.overlay)
+    const prior = overlayOf(previous.overlay)
+    const next = overlayOf(proposed.overlay)
+    check(liveVersions(next), message)
     const shapes = new Map(next.shapes.map(shape => [shape.shapeId, shape]))
-    for (const shape of next.shapes) {
-        const deleted = next.tombstones?.[shape.shapeId]
-        check(!deleted || compareVersion(shape.version, deleted) > 0, message)
-    }
     // Native paint order can remint a placement without changing the
     // browser edit clock. Accept only a result derived from these pages.
     let projection: { shapes: Map<string, OverlayShape>; tombstones: OverlayDocument['tombstones'] } | undefined
@@ -451,6 +488,7 @@ function preflight(previous: Pick<Draft, 'ink' | 'overlay'>, proposed: Draft) {
         const shapes = Buffer.from(proposed.overlay, 'base64')
         check(Buffer.from(reconcile_overlay(ink, ink, shapes) ?? []).equals(shapes), message)
     }
+    return ink
 }
 
 export async function saveSheet(sheet: Sheet, version: string, value: Draft, opened?: MacPaper) {
@@ -459,6 +497,9 @@ export async function saveSheet(sheet: Sheet, version: string, value: Draft, ope
     return change(sheet, version, async (dir, active) => {
         let ancestor = active?.ancestor
         let blank = active?.blank
+        let photos = active?.photos
+        let indexed = opened?.indexed
+        let currentInk: Buffer
         // Only a first save, rebase or generation change needs the desktop
         // snapshot. Keep ordinary pen-up independent of the PDF and index.
         if (!ancestor || active?.sent || active?.base !== draft.base) {
@@ -468,14 +509,15 @@ export async function saveSheet(sheet: Sheet, version: string, value: Draft, ope
             const paper = opened && baseOf(opened) === draft.base ? opened :
                 await readPaper(sheet.root, sheet.doc, sheet.page)
             check(paper.native?.address === pageAddress(sheet.root, sheet.doc, sheet.page) && baseOf(paper) === draft.base, changed)
+            indexed = paper.indexed
             if (active) {
                 const current = await describe(paper, active)
-                if (active.sent) check(active.sent.outcome === 'installed' && current.state === 'received', changed)
-                else check(current.state === 'draft' || current.state === 'received', changed)
-                preflight(current, draft)
+                check(current.state === 'draft' || current.state === 'received' || current.state === 'waiting', changed)
+                currentInk = preflight(current, draft)
                 await write(join(dir, randomUUID() + '.json'), active.raw)
-            } else preflight({ ink: paper.ink.toString('base64'), overlay: '' }, draft)
+            } else currentInk = preflight({ ink: paper.ink.toString('base64'), overlay: '' }, draft)
             ancestor = await retain(dir, paper)
+            photos = [...paper.native.photos]
             blank = undefined
             if (!active && !paper.ink.length && paper.indexed) {
                 // Match the editor's deterministic first page. Preserve the
@@ -488,24 +530,46 @@ export async function saveSheet(sheet: Sheet, version: string, value: Draft, ope
             // readable draft, even if a previously opened tab is still live.
             check(await retained(dir, ancestor), damaged)
             if (blank) check(await retained(dir, blank), damaged)
-            preflight(active, draft)
+            currentInk = preflight(active, draft)
         }
         // A -> B -> A must still invalidate stale tabs and old delivery receipts.
-        const body = encode(draft, ancestor, blank)
+        const body = encode(draft, ancestor, photos, blank)
         await publish(dir, 'draft.json', body)
-        return { version: digest(body) }
+        // An opacity or release edit can change only the Weft overlay.
+        const state = digest(currentInk) !== ancestor ? 'draft' : indexed ? 'received' : 'waiting'
+        return { version: digest(body), state } as const
     })
 }
 
-export async function archiveSheet(sheet: Sheet, version: string, reviewedBase?: string) {
+export async function resolveDraft(sheet: Sheet, version: string, reviewedBase: string, action: 'archive' | 'copy') {
     await change(sheet, version, async (dir, draft) => {
         check(draft, changed)
         check(draft.sent?.outcome !== 'disputed', disputed)
         check(draft.sent?.outcome !== 'prepared', changed)
-        const view = await describe(await readPaper(sheet.root, sheet.doc, sheet.page), draft)
-        check(view.state === 'conflict' && (!reviewedBase || reviewedBase === view.base), changed)
-        await rename(join(dir, 'draft.json'), join(dir, randomUUID() + '.json'))
-        await syncDirectory(dir)
+        const paper = await readPaper(sheet.root, sheet.doc, sheet.page)
+        check(paper.native, 'A desktop photo is unavailable. Run Check sync in reMarkable and refresh.')
+        check(paper.indexed, 'The desktop page is unavailable. Run Check sync in reMarkable and refresh.')
+        check(reviewedBase === baseOf(paper), changed)
+        const view = await describe(paper, draft)
+        check(view.state === 'conflict', changed)
+        // Verify replay here so opening the local copy never incurs an
+        // extra native replay just to offer the desktop comparison.
+        check(view.comparison?.desktopReady && document_pages(paper.content).includes(sheet.page) &&
+            (!paper.ink.length || desktop_edit(paper.ink, paper.ink)),
+            'The full desktop page could not be verified. Run Check sync in reMarkable and refresh.')
+        const backup = randomUUID() + '.json'
+        if (action === 'copy') {
+            // This is a new edit on the reviewed desktop page. Keep the
+            // earlier draft intact even if publishing the new one fails.
+            check(view.comparison.canCopy, changed)
+            const body = encode({ base: reviewedBase, ink: draft.ink, overlay: draft.overlay },
+                await retain(dir, paper), [...paper.native.photos])
+            await publish(dir, backup, draft.raw)
+            await publish(dir, 'draft.json', body)
+        } else {
+            await rename(join(dir, 'draft.json'), join(dir, backup))
+            await syncDirectory(dir)
+        }
     })
 }
 
@@ -535,11 +599,6 @@ function exchange(slot: string, file: string, replace: boolean) {
     return desktop(slot, file, replace ? '2' : '4')
 }
 
-function ready(paper: MacPaper, base: string) {
-    check(paper.indexed, waiting)
-    check(paper.revision === base, 'The original changed in reMarkable. Refresh to review both copies.')
-}
-
 export async function sendSheet(sheet: Sheet, version: string, install = exchange, reviewedBase?: string) {
     const { root, doc, page } = sheet
     await change(sheet, version, async (dir, draft) => {
@@ -548,9 +607,12 @@ export async function sendSheet(sheet: Sheet, version: string, install = exchang
         const paper = await readPaper(root, doc, page)
         check(paper.indexed, waiting)
         const view = await describe(paper, draft)
-        const expected = reviewedBase ?? (draft.ancestor ? draft.base : draft.base === paper.revision ? view.base : undefined)
-        check(view.state === 'draft' && view.base === expected, 'The original changed in reMarkable. Refresh to review both copies.')
-        check(paper.context && paper.receipt)
+        // The desktop may have synced since this tab opened. Include a
+        // verified continuation of the draft's base in this very send.
+        const expected = reviewedBase ?? draft.base
+        check(view.state === 'draft' && (expected === view.base || expected === draft.base),
+            'The original changed in reMarkable. Refresh to review both copies.')
+        check(paper.native)
         const ink = Buffer.from(view.ink, 'base64')
         check(!paper.ink.equals(ink), 'This drawing is already on the Mac.')
         // Recheck the native page map, including older notebooks without fileType.
@@ -564,19 +626,19 @@ export async function sendSheet(sheet: Sheet, version: string, install = exchang
         if (install === exchange) await desktop()
         const target = join(root, doc, page + '.rm')
         const record: Handoff = {
-            version, archive: randomUUID(), previous: paper.ink.length ? digest(paper.ink) : null,
-            context: paper.context, receipt: paper.receipt, outcome: 'prepared',
+            version, archive: randomUUID(), previous: paper.ink.length ? paper.native.hash : null,
+            outcome: 'prepared',
         }
         const archive = join(dir, record.archive)
         await mkdir(archive, { mode: 0o700 })
         const slot = join(archive, 'exchange.rm')
         await write(slot, ink)
         if (view.merged || !draft.ancestor) {
-            const delivered = encode({ base: view.base, ink: view.ink, overlay: view.overlay }, await retain(dir, paper))
+            const delivered = encode({ base: view.base, ink: view.ink, overlay: view.overlay },
+                await retain(dir, paper), [...paper.native.photos])
             await write(join(archive, 'delivery.json'), delivered)
             record.delivery = digest(delivered)
         }
-        if (paper.ink.length) await write(join(archive, 'original.rm'), paper.ink)
         await syncDirectory(archive)
         await syncDirectory(dir)
         try { await mkdir(dirname(target), { mode: 0o700 }) }
@@ -585,14 +647,16 @@ export async function sendSheet(sheet: Sheet, version: string, install = exchang
         check((await read(slot)).equals(ink))
         await recordHandoff(dir, record, 'prepared')
         const before = await readPaper(root, doc, page)
-        ready(before, paper.revision)
-        check(before.context === record.context && before.receipt === record.receipt, waiting)
+        check(before.indexed, waiting)
+        check(baseOf(before) === view.base, changed)
         await install(slot, target, !!paper.ink.length)
         try {
             await syncDirectory(dirname(target))
             await syncDirectory(archive)
             const after = await readPaper(root, doc, page)
-            check(after.context === before.context && after.receipt === before.receipt && after.ink.equals(ink))
+            // Only the native file may change. Filing, reading state and
+            // another notebook’s index entry are independent of this send.
+            check(baseOf(after, paper.native.hash) === view.base && after.ink.equals(ink))
             check((await handoff(dir, version, draft))?.record.outcome === 'prepared')
         } catch {
             await recordHandoff(dir, record, 'disputed')

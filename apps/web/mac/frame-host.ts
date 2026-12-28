@@ -1,6 +1,6 @@
 import { valid_asset_filename } from '../../../device/target/revisions/weft_revisions.js'
 import type { PageInput, Sheet } from './page'
-import { listen, protocol, request } from './frame-port'
+import { listen, mountedMode, protocol, request } from './frame-port'
 
 export async function connectEditor(host: HTMLElement, origin: string, sheet: Sheet, input: PageInput) {
     const stop = new AbortController()
@@ -77,9 +77,11 @@ export async function connectEditor(host: HTMLElement, origin: string, sheet: Sh
         const result = await request(port1, { op: 'open', sheet }, signal)
         signal.throwIfAborted()
         mounted = true
-        editable = !sheet.readOnly && result instanceof Uint8Array && result.length === 1 && result[0] === 1
+        const mode = result instanceof Uint8Array && result.length === 1 ? result[0] : undefined
+        editable = !sheet.readOnly && mode === mountedMode.editable
         return {
             editable,
+            previewComplete: !!sheet.readOnly && mode === mountedMode.preview,
             async flush() { await request(port1, { op: 'flush' }, signal) },
             dispose() { stop.abort() },
         }

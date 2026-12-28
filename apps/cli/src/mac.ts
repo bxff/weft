@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { initSync } from '../../../device/target/revisions/weft_revisions.js'
 import { catalogue, libraries, LibraryError, readAsset, readPaper, uuid, type MacPaper } from './mac-library'
-import { archiveSheet, check, detachedDraft, maxDraftBytes, openSheet, saveSheet, sendSheet } from './mac-drafts'
+import { check, detachedDraft, maxDraftBytes, openSheet, resolveDraft, saveSheet, sendSheet } from './mac-drafts'
 
 const cli = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../dist/' : './', import.meta.url))
 const types: Record<string, string> = {
@@ -97,31 +97,19 @@ export async function startMac(home: string, readOnly: boolean) {
     initSync({ module: await readFile(join(cli, 'weft_revisions_bg.wasm')) })
     const key = randomBytes(32).toString('hex')
     const roots = new Map<string, string>()
-    const opened = new Map<string, { base: string; photos?: Map<string, string>; pdfHash?: string }>()
-    // First save can arrive after desktop sync has already changed the
-    // drawing. Keep the exact page this tab saw, never a browser-supplied
-    // predecessor. Fall back to a fresh matching read after eviction.
-    const recent = new Map<string, MacPaper>()
-    function openedAt<T>(map: Map<string, T>, id: string) {
-        const value = map.get(id)
-        if (value) {
-            map.delete(id)
-            map.set(id, value)
-        }
-        return value
-    }
-    function remember(id: string, base: string, paper: MacPaper) {
+    // One receipt per exact opening. Keep the source for first-save races
+    // within a smaller budget. An evicted source needs a fresh matching read.
+    type Opening = { photos: Map<string, string> | undefined; pdfHash: string | undefined; paper: MacPaper | undefined }
+    const opened = new Map<string, Opening>()
+    function remember(id: string, paper: MacPaper) {
         opened.delete(id)
-        opened.set(id, { base, photos: paper.native?.photos, pdfHash: paper.pdfHash })
+        opened.set(id, { photos: paper.native?.photos, pdfHash: paper.pdfHash, paper: readOnly ? undefined : paper })
         if (opened.size > 256) opened.delete(opened.keys().next().value!)
-        if (readOnly) return
-        recent.delete(id)
-        recent.set(id, paper)
-        if (recent.size > 8) recent.delete(recent.keys().next().value!)
-        let bytes = 0
-        for (const [key, item] of [...recent].reverse()) {
-            bytes += item.ink.length + item.content.length
-            if (bytes > 72 * 1024 * 1024) recent.delete(key)
+        let count = 0, bytes = 0
+        for (const entry of [...opened.values()].reverse()) {
+            if (!entry.paper) continue
+            bytes += entry.paper.ink.length + entry.paper.content.length
+            if (++count > 8 || bytes > 72 * 1024 * 1024) entry.paper = undefined
         }
     }
     async function api(action: string, req: IncomingMessage) {
@@ -161,17 +149,19 @@ export async function startMac(home: string, readOnly: boolean) {
                 if (!document_pages(content).includes(page)) throw error
                 return { ...draft, state: 'detached', content: content.toString('base64') }
             }
-            remember(opening(result.base), result.base, paper)
+            remember(opening(result.base), paper)
             return result
         }
         check(typeof data.base === 'string', 'Reopen the page first.')
         const id = opening(data.base)
-        const current = openedAt(opened, id)
+        const current = opened.get(id)
         check(current, 'Reopen the page first.')
+        opened.delete(id)
+        opened.set(id, current)
         if (action === 'asset') {
             const pdf = data.name === 'pdf'
             const expected = pdf ? current.pdfHash : current.photos?.get(data.name!)
-            check(expected && (pdf ? expected === data.pdfHash : data.base === current.base),
+            check(expected && (!pdf || expected === data.pdfHash),
                 'The page changed. Refresh before loading its background.')
             const bytes = await readAsset(root, doc, page, data.name!)
             check(createHash('sha256').update(bytes).digest('hex') === expected,
@@ -181,16 +171,15 @@ export async function startMac(home: string, readOnly: boolean) {
         check(!readOnly && typeof version === 'string', 'This session is read-only.')
         switch (action) {
             case 'save':
-                check(data.base === current.base, 'The page changed. Refresh before saving.')
-                return saveSheet(sheet, version, { base: data.base!, ink: data.ink!, overlay: data.overlay! }, openedAt(recent, id))
+                return saveSheet(sheet, version, { base: data.base, ink: data.ink!, overlay: data.overlay! }, current.paper)
             case 'archive':
-                check(data.base === current.base, 'Refresh before archiving the draft.')
-                await archiveSheet(sheet, version, current.base)
+            case 'copy':
+                check(data.confirm === (action === 'copy' ? 'copy-strokes' : 'archive-draft'), 'Confirm the desktop copy first.')
+                await resolveDraft(sheet, version, data.base, action)
                 return {}
             case 'send':
                 check(data.confirm === 'send-page', 'Confirm the page before sending it.')
-                check(data.base === current.base, 'Refresh before sending this page.')
-                await sendSheet(sheet, version, undefined, current.base)
+                await sendSheet(sheet, version, undefined, data.base)
                 return {}
             default: throw new LibraryError('Unknown action.')
         }

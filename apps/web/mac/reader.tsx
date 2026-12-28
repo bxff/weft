@@ -7,6 +7,7 @@ import { call, decode, encode, explain, type Item, type Paper } from './api'
 type Editor = Awaited<ReturnType<typeof import('./page').mountPage>>
 type Recovery = Pick<Paper, 'base' | 'version' | 'ink' | 'overlay'> & { doc: string; page: string }
 type Props = { doc: Item; profile: string; readOnly: boolean; close(): void }
+const confirmations = { copy: 'copy-strokes', send: 'send-page', archive: 'archive-draft' }
 const labels = {
     detached: 'Draft only', original: 'On this Mac', draft: 'Draft on this Mac', received: 'Seen by reMarkable',
     waiting: 'Waiting for reMarkable', conflict: 'Two copies', review: 'Review handoff',
@@ -24,7 +25,7 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
     const [pages, setPages] = useState<string[]>([])
     const [page, setPage] = useState('')
     const [data, setData] = useState<Paper>()
-    const [mode, setMode] = useState<'send' | 'archive' | 'reload'>('send')
+    const [mode, setMode] = useState<keyof typeof confirmations | 'reload'>('send')
     const [unsaved, setUnsaved] = useState<Recovery>()
     const [local, setLocal] = useState(false)
     const [loading, setLoading] = useState(true)
@@ -36,6 +37,8 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
     const conflict = data?.state === 'conflict'
     const review = data?.state === 'review'
     const comparison = data?.comparison
+    const canResolve = !readOnly && conflict && !local && !loading && !error &&
+        comparison?.desktopReady && editor.current?.previewComplete
 
     function dispose() {
         current.current?.abort()
@@ -64,7 +67,14 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
             if (!next || !ids.includes(next)) throw Error('This page is no longer in the document. Select another page.')
             const address = { ...book, page: next }
             const paper = await call<Paper>('page', address, signal)
-            if (document.content !== paper.content) throw Error('The page list changed. Refresh the notebook.')
+            if (document.content !== paper.content) {
+                // Use one snapshot for both the selector and drawing. A
+                // reading-position update shouldn't interrupt opening.
+                const currentIds = await module.pageIds(decode(paper.content))
+                signal.throwIfAborted()
+                setPages(currentIds)
+                if (!currentIds.includes(next)) throw Error('This page is no longer in the document. Select another page.')
+            }
             signal.throwIfAborted()
             version.current = paper.version
             const preview = !!paper.other && (view === 'local' || (!view && !!paper.unsent))
@@ -75,16 +85,17 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
             async function persist(ink: Uint8Array, overlay: Uint8Array) {
                 if (paper.state === 'detached') throw Error('This draft is read only.')
                 const next = { ...address, base: paper.base, version: version.current, ink: encode(ink), overlay: encode(overlay) }
-                let saved: string
+                let saved: { version: string; state: 'draft' | 'received' | 'waiting' }
                 try {
-                    saved = (await call<{ version: string }>('save', next, signal)).version
+                    saved = await call<typeof saved>('save', next, signal)
                 } catch (reason) {
                     signal.throwIfAborted()
                     // A dropped response can hide a successful write. Only
                     // acknowledge the exact ink, overlay and desktop base.
                     const latest = await call<Paper>('page', address, signal).catch(() => undefined)
                     signal.throwIfAborted()
-                    if (!latest?.version || latest.state !== 'draft' || latest.base !== next.base ||
+                    if (!latest?.version || !(latest.state === 'draft' || latest.state === 'received' || latest.state === 'waiting') ||
+                        latest.base !== next.base ||
                         latest.ink !== next.ink || latest.overlay !== next.overlay) {
                         // A rejected save may be the only copy of an
                         // editable shape. Retain its exact failed request
@@ -93,17 +104,17 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
                         setUnsaved({ doc, page, base, version, ink, overlay })
                         throw reason
                     }
-                    saved = latest.version
+                    saved = { version: latest.version, state: latest.state }
                 }
                 signal.throwIfAborted()
-                version.current = saved
+                version.current = saved.version
                 drawing.current = ink
                 setUnsaved(undefined)
-                setData(prev => !prev || prev.state === 'detached' ? prev : { ...prev, state: 'draft', version: saved })
+                setData(prev => !prev || prev.state === 'detached' ? prev : { ...prev, ...saved })
             }
             const mounted = await module.mountPage(host.current!, {
                 doc: doc.id, page: next, content: decode(paper.content), ink: drawing.current,
-                overlay: decode(preview ? paper.otherOverlay! : paper.overlay), detached,
+                overlay: decode(preview ? paper.otherOverlay! : paper.overlay), detached, focus: paper.focus,
                 disconnected() {
                     if (signal.aborted) return
                     editor.current = undefined
@@ -111,7 +122,7 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
                     setError('Editor disconnected. Refresh the page to reopen your draft.')
                 },
                 pdf, pdfHash: paper.pdfHash,
-                readOnly: readOnly || detached || paper.missingAssets || ['conflict', 'review', 'waiting'].includes(paper.state), signal,
+                readOnly: readOnly || detached || paper.missingAssets || ['conflict', 'review'].includes(paper.state), signal,
                 asset: (name, active) => detached ? Promise.resolve(undefined) :
                     call<Uint8Array>('asset', { ...address, base: paper.base!, name, pdfHash: paper.pdfHash || '' }, active || signal),
                 async save(ink, overlay) {
@@ -167,7 +178,7 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
         } catch (reason) { setError(explain(reason)) }
         finally { setLeaving(false) }
     }
-    function ask(action: 'send' | 'archive' | 'reload') {
+    function ask(action: typeof mode) {
         setMode(action)
         confirm.current?.showModal()
     }
@@ -176,7 +187,8 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
         if (mode === 'reload') return void show(page)
         void finish(async () => {
             if (!data || data.state === 'detached' || !editor.current || (mode === 'send' && !editor.current.editable)) return
-            await call(mode, { ...selected, base: data.base, version: version.current, confirm: 'send-page' })
+            if (mode !== 'send' && !canResolve) return
+            await call(mode, { ...selected, base: data.base, version: version.current, confirm: confirmations[mode] })
             void show(page)
         })
     }
@@ -241,13 +253,19 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
                 {local ? 'View desktop copy' : 'View Mac draft'}
             </button>
             <button className="mac-link" onClick={() => downloadBytes(decode(data!.other!), page + '.rm')}>Download draft</button>
-            {!readOnly && conflict && !local && <button className="mac-link" disabled={leaving || loading || !editor.current} onClick={() => ask('archive')}>Keep desktop copy</button>}
+            {!readOnly && conflict && !local && <>
+                {comparison.canCopy && <button className="mac-link" disabled={leaving || !canResolve} onClick={() => ask('copy')}>Copy draft strokes</button>}
+                <button className="mac-link" disabled={leaving || !canResolve} onClick={() => ask('archive')}>Keep desktop copy</button>
+            </>}
+            {!readOnly && conflict && !local && !loading && !error && !comparison.desktopReady &&
+                <span> Review the full, synced desktop page before archiving the draft.</span>}
         </div>}
         {data?.merged && data.state === 'draft' &&
             <p className="mac-notice">This draft includes the desktop edits. Review the combined drawing before sending.</p>}
         {!local && data?.missingAssets &&
             <p className="mac-notice">Read only. A photo could not be verified. Run Check sync in reMarkable and refresh.</p>}
-        {!readOnly && data && !data.missingAssets && !data.indexed && !conflict && !review && data.state !== 'waiting' && doc.kind !== 'epub' &&
+        {!local && data?.ambiguousTemplate && <p className="mac-notice">The page background is still updating. Run Check sync in reMarkable and refresh.</p>}
+        {!readOnly && data && !data.missingAssets && !data.ambiguousTemplate && !data.indexed && !conflict && !review && data.state !== 'waiting' && doc.kind !== 'epub' &&
             <p className="mac-notice">Sending is unavailable. Run Check sync in reMarkable and refresh to check again.</p>}
         {data?.state === 'waiting' && <p className="mac-notice">
             Open reMarkable and choose <b>Settings → Cloud → Check sync</b>. Refresh this page to check local pickup.
@@ -256,14 +274,19 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
         {!local && data?.template && !/^blank$/i.test(data.template) && <p className="mac-notice">Paper template “{data.template}” isn’t shown in this view.</p>}
         <div className="mac-canvas" ref={host} inert={leaving || loading || !!unsaved}></div>
         <dialog className="mac-panel" ref={confirm} aria-labelledby="confirm-title">
-            <h2 id="confirm-title">{mode === 'reload' ? 'Reload the saved page?' : mode === 'send' ? 'Send page ' + (index + 1) + ' to reMarkable?' : 'Keep the desktop copy?'}</h2>
+            <h2 id="confirm-title">{mode === 'reload' ? 'Reload the saved page?' : mode === 'send' ? 'Send page ' + (index + 1) + ' to reMarkable?' : mode === 'copy' ? 'Copy the extra strokes?' : 'Keep the desktop copy?'}</h2>
             {mode === 'reload' ? <p>This will discard unsaved changes in this tab. Files you downloaded stay on your Mac. Only the recovery file keeps the editable shapes.</p> : mode === 'send' ? <>
-                <p>Quit the reMarkable desktop app with <b>⌘Q</b>. Weft will replace this page’s drawing in <b>{doc.name}</b> and keep the original on this Mac.</p>
+                <p>Quit the reMarkable desktop app with <b>⌘Q</b>. Weft will combine your edits with the latest drawing in <b>{doc.name}</b> and keep the original on this Mac.</p>
                 <p>Reopen reMarkable and choose <b>Settings → Cloud → Check sync</b>. The app handles delivery to the tablet.</p>
-            </> : <p>Weft will archive your earlier draft locally. The page in reMarkable stays as it is.</p>}
+            </> : mode === 'copy' ? <p>Weft will add the draft’s {comparison?.local === 1 ? 'extra stroke' : String(comparison?.local) + ' extra strokes'} to a new draft on this page.
+                The earlier draft stays on your Mac. The page in reMarkable stays unchanged until you choose <b>Send page</b>.</p> :
+                <p>{!data?.ink && 'The desktop page has no native drawing. '}
+                Weft will archive your earlier draft locally. The page in reMarkable stays as it is.</p>}
             <div className="mac-actions">
                 <button className="mac-light" onClick={() => confirm.current?.close()}>Cancel</button>
-                <button className="mac-primary" onClick={apply}>{mode === 'reload' ? 'Discard my changes' : mode === 'send' ? 'Send page' : 'Archive draft'}</button>
+                <button className="mac-primary" disabled={(mode === 'archive' || mode === 'copy') && !canResolve} onClick={apply}>
+                    {mode === 'reload' ? 'Discard my changes' : mode === 'send' ? 'Send page' : mode === 'copy' ? 'Create local draft' : 'Archive draft'}
+                </button>
             </div>
         </dialog>
     </main>

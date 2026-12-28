@@ -20,12 +20,13 @@ export type PageInput = {
     status: NotebookPage['status']
     readOnly?: boolean
     detached?: boolean
+    focus?: NotebookPage['initialFocus']
     disconnected?: () => void
 }
 
 // Only these values may cross the browser frame boundary. The desktop
 // document index, local API session and PDF file stay in the parent.
-export type Sheet = Pick<PageInput, 'page' | 'ink' | 'overlay' | 'readOnly'> & {
+export type Sheet = Pick<PageInput, 'page' | 'ink' | 'overlay' | 'readOnly' | 'focus'> & {
     source: NotebookPage['journal']['source']
     paper: NotebookPage['paper']
     legacy?: Uint8Array
@@ -109,5 +110,5 @@ export async function preparePage(input: PageInput): Promise<Sheet> {
 export async function mountPage(host: HTMLElement, input: PageInput) {
     const sheet = await preparePage(input)
     input.signal.throwIfAborted()
-    return connectEditor(host, localPeer(), sheet, input)
+    return connectEditor(host, localPeer(), { ...sheet, focus: input.focus }, input)
 }

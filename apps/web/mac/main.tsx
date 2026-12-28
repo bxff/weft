@@ -40,29 +40,45 @@ function Library() {
     const [error, setError] = useState('')
     const scroll = useRef(0)
     const firstLibrary = useRef(true)
+    const generation = useRef(0)
 
-    async function refresh(preferred = profile) {
-        setBusy(true)
-        setError('')
+    async function refresh(preferred = profile, background = false) {
+        const request = ++generation.current
+        if (!background) setBusy(true)
         try {
             const { ids, readOnly } = await call<{ ids: string[]; readOnly: boolean }>('profiles')
             // Auto-open a sole library only at first discovery. If the desktop
             // account changes, leave the new one closed until explicitly chosen.
             const selected = ids.includes(preferred) ? preferred : ids.length === 1 && firstLibrary.current ? ids[0]! : ''
+            const entries = selected ? await call<Item[]>('library', { profile: selected }) : []
+            if (generation.current !== request) return
+            setError('')
             if (ids.length) firstLibrary.current = false
             if (!selected) setQuery('')
             setProfiles(ids)
             setReadOnly(readOnly)
             setProfile(selected)
-            const entries = selected ? await call<Item[]>('library', { profile: selected }) : []
-            if (!entries.some(item => item.id === folder && item.kind === 'folder')) setFolder('')
+            setFolder(current => entries.some(item => item.id === current && item.kind === 'folder') ? current : '')
             setItems(entries)
         } catch (reason) {
+            if (generation.current !== request) return
             setItems([])
             setError(explain(reason))
-        } finally { setBusy(false) }
+        } finally {
+            if (!background) setBusy(false)
+        }
     }
     useEffect(() => { void refresh() }, [])
+    useEffect(() => {
+        // Coming back from Check sync should surface a move or download.
+        // Keep the list in place and leave any open editor alone.
+        if (doc || busy) return
+        const resume = () => { void refresh(profile, true) }
+        window.addEventListener('focus', resume)
+        return () => {
+            window.removeEventListener('focus', resume)
+        }
+    }, [doc, busy, profile])
     useEffect(() => {
         if (!doc) window.scrollTo(0, scroll.current)
     }, [doc])
@@ -114,6 +130,7 @@ function Library() {
                     return <li key={item.id}>
                         <button onClick={() => {
                             if (item.kind === 'folder') return go(item.id)
+                            ++generation.current
                             scroll.current = window.scrollY
                             setDoc(item)
                         }}>

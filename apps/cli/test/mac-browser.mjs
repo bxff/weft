@@ -5,14 +5,14 @@ import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { chromium, webkit, expect as playwrightExpect } from '@playwright/test'
 import { colorPagesPdf } from '../../../e2e/pdf-fixture.ts'
 import { checkEditor } from './mac-static.mjs'
 import { index } from './mac-index.ts'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { buildCompanion } from '../../web/scripts/package-mac.mjs'
-import init, { desktop_edit, reconcile_overlay } from '../../../device/target/revisions/weft_revisions.js'
+import init, { desktop_differences, desktop_edit, reconcile_overlay } from '../../../device/target/revisions/weft_revisions.js'
 
 const expect = playwrightExpect.configure({ timeout: 15_000 })
 const folder = randomUUID(), doc = randomUUID(), note = randomUUID(), print = randomUUID()
@@ -121,6 +121,11 @@ async function visit(browser, readOnly, run, expected = []) {
         // before context.route. Count each request at the browser instead.
         context.on('request', request => {
             if (request.url() === origin + '/api/save') saves++
+            if (request.url() === origin + '/api/copy') {
+                assert.equal(run, recoverPhotoDraft)
+                assert.equal(request.postDataJSON().confirm, 'copy-strokes')
+                saves++
+            }
         })
         context.on('response', response => {
             if (response.status() >= 400) failures.push([response.status(), new URL(response.url()).pathname])
@@ -198,7 +203,8 @@ async function visit(browser, readOnly, run, expected = []) {
         }
         await run(page, url, restart)
         assert.deepEqual(failures, expected)
-        assert.equal(saves > 0, !readOnly && run !== reviewLegacyDraft && run !== incompletePages)
+        if (run === recoverPhotoDraft) assert.equal(saves, 1)
+        else assert.equal(saves > 0, !readOnly && run !== reviewLegacyDraft && run !== incompletePages)
     } finally {
         try { await context?.close() }
         finally { await session.stop() }
@@ -318,6 +324,106 @@ async function download(page, name) {
     return (await readFile(await file.path())).toString('base64')
 }
 
+// Reproduce the demo from the local CLI. Move the notebook, select a pen,
+// and append to the desktop page before the new index has reached disk.
+// Keep writing into the pending Mac draft, then load both edits together.
+async function desktopPickup(page, _url, restart) {
+    const path = join(library, photo, sheet + '.rm')
+    const content = join(library, photo + '.content'), meta = join(library, photo + '.metadata')
+    const layout = JSON.parse(await readFile(content, 'utf8'))
+    layout.extraMetadata = { LastPen: 'Ballpointv2' }
+    layout.tags = [{ name: 'Demo', timestamp: 100 }]
+    const bytes = Buffer.from(scene.remote, 'base64')
+    await writeFile(path, bytes)
+    await writeFile(meta, JSON.stringify({ ...JSON.parse(await readFile(meta, 'utf8')), parent: folder }))
+    await writeFile(content, JSON.stringify(layout))
+    // Returning from reMarkable should refresh the active library without
+    // requiring a button press, even though the new page index is pending.
+    await expect(button(page, /Native photo/)).toBeVisible()
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect(button(page, /Native photo/)).toHaveCount(0)
+    const open = async () => {
+        await button(page, /Fieldwork/).click()
+        await button(page, /Native photo/).click()
+        await expect(label(page)).toHaveText('I')
+        await expect(editor(page).getByTestId('tools.draw')).toBeVisible()
+        await expect(editor(page).locator('[data-shape-type="image"] img').first()).toBeVisible()
+        await expect(page.getByText('Two copies')).toHaveCount(0)
+    }
+    await open()
+    await expect(button(page, 'Send page')).toBeDisabled()
+    await editor(page).getByTestId('tools.draw').click()
+    const [saved] = await Promise.all([page.waitForResponse('**/api/save'), stroke(page, 540)])
+    assert.equal(saved.status(), 200)
+    const pending = Buffer.from(saved.request().postDataJSON().ink, 'base64')
+    assert.deepEqual(await readFile(path), bytes)
+    await index(library, files)
+    await restart()
+    await open()
+    await expect(button(page, 'Send page')).toBeEnabled()
+    const joined = Buffer.from(await download(page, 'Download draft'), 'base64')
+    assert.deepEqual(Array.from(desktop_differences(joined, pending)), [1, 0])
+    assert.deepEqual(Array.from(desktop_differences(joined, bytes)), [39, 0])
+    assert(desktop_edit(bytes, joined))
+    assert.deepEqual(await readFile(path), bytes)
+}
+
+// A legacy draft from before the companion stored a page ancestor.
+// Copying is a local edit on the reviewed paper, never an automatic send.
+const recoveredPage = join(home, 'Library/Application Support/Weft/Mac',
+    createHash('sha256').update(library).digest('hex'), photo, sheet)
+async function recoverPhotoDraft(page, _url, restart) {
+    const dir = recoveredPage
+    async function visibleEdit() {
+        const text = label(page)
+        await expect(text).toHaveText('Hello')
+        // A culled shape has a DOM node too. The actual glyphs must be on
+        // screen and outside the floating toolbars without a pan or zoom.
+        await expect.poll(() => text.evaluate(shape => {
+            const range = document.createRange()
+            range.selectNodeContents(shape)
+            const bounds = range.getBoundingClientRect()
+            const x = bounds.left + bounds.width / 2, y = bounds.top + bounds.height / 2
+            const hit = document.elementFromPoint(x, y)
+            return bounds.width > 1 && bounds.height > 1 && bounds.y >= 0 && bounds.bottom <= innerHeight &&
+                !!hit && !hit.closest('button, [role="toolbar"], .tlui-toolbar')
+        })).toBe(true)
+    }
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, 'draft.json')
+    const legacy = Buffer.from(JSON.stringify({ base: 'f'.repeat(64), ink: scene.revised.next, overlay: scene.revised.overlay }))
+    await writeFile(path, legacy)
+    await button(page, /Native photo/).click()
+    await expect(page.getByText('Unsent Mac draft')).toBeVisible()
+    await visibleEdit()
+    await expect(page.getByText(/16 strokes only in the draft/)).toBeVisible()
+    await expect(button(page, 'Copy draft strokes')).toHaveCount(0)
+    await button(page, 'View desktop copy').click()
+    await expect(label(page)).toHaveCount(0)
+    // The desktop comparison opens at the same location far below
+    // the photo. Fit all to inspect the top of the page as well.
+    await canvas(page).click({ position: { x: 250, y: 160 } })
+    await page.keyboard.press('Shift+1')
+    await expect(editor(page).locator('[data-shape-type="image"] img').first()).toBeVisible()
+    await button(page, 'View Mac draft').click()
+    await visibleEdit()
+    await button(page, 'View desktop copy').click()
+    await button(page, 'Copy draft strokes').click()
+    await button(page, 'Cancel').click()
+    assert.deepEqual(await readFile(path), legacy)
+    await button(page, 'Copy draft strokes').click()
+    await button(page, 'Create local draft').click()
+    await expect(button(page, 'Send page')).toBeEnabled()
+    await visibleEdit()
+    await restart()
+    await button(page, /Native photo/).click()
+    await visibleEdit()
+    await expect(editor(page).getByTestId('tools.draw')).toBeVisible()
+    assert.equal(await download(page, 'Download draft'), scene.revised.next)
+    assert.deepEqual(await readFile(join(library, photo, sheet + '.rm')), Buffer.from(scene.base, 'base64'))
+    assert([...(await snapshot(dir)).values()].some(data => data.equals(legacy)))
+}
+
 // The first page this browser opens has native ink and a photo plus a
 // previously saved label. The editor receives the page but cannot read
 // the local library, access the parent document or call its API.
@@ -332,7 +438,8 @@ async function photoDraft(page, url, restart) {
         return response.json()
     }
     const address = { doc: photo, page: sheet, profile: (await call('profiles')).ids[0] }
-    const { base, version } = await call('page', address)
+    const { base, version, state } = await call('page', address)
+    assert.equal(state, 'original')
     await call('save', { ...address, base, version, ink: scene.next, overlay: scene.overlay })
     async function open() {
         await button(page, /Native photo/).click()
@@ -554,6 +661,35 @@ async function checkRecoveredLabel(page, url, profile, recovered) {
     }
 }
 
+// A desktop preview can mount without its photo or PDF. It can also
+// become stale while the user considers the confirmation dialog.
+async function reviewDesktop(page, asset, warning) {
+    const keep = button(page, 'Keep desktop copy')
+    await page.route('**/api/asset', route => route.abort(), { times: 1 })
+    await button(page, 'View desktop copy').click()
+    await expect(page.getByRole('alert')).toContainText(warning)
+    await expect(button(page, 'Refresh page')).toBeEnabled()
+    await expect(keep).toBeDisabled()
+    await button(page, 'View Mac draft').click()
+    await expect(label(page)).toBeVisible()
+    await button(page, 'View desktop copy').click()
+    await expect(keep).toBeEnabled()
+    await keep.click()
+    if (asset.endsWith('.pdf')) await expect(page.getByRole('dialog')).toContainText('no native drawing')
+    const parked = join(home, randomUUID())
+    await rename(asset, parked)
+    try {
+        const url = new URL('/api/archive', page.url()).href
+        await page.route(url, route => route.continue(), { times: 1 })
+        const [response] = await Promise.all([page.waitForResponse(url), button(page, 'Archive draft').click()])
+        assert.equal(response.status(), 409)
+        await expect(page.getByRole('alert')).toContainText('refresh', { ignoreCase: true })
+        await expect(keep).toBeDisabled()
+        await button(page, 'View Mac draft').click()
+        await expect(label(page)).toBeVisible()
+    } finally { await rename(parked, asset) }
+}
+
 // Exercise the shape actually produced by the previous CLI, with no
 // retained ancestor. A later PDF remapping cannot become its background.
 async function reviewLegacyDraft(page, _url, restart) {
@@ -588,10 +724,12 @@ async function reviewLegacyDraft(page, _url, restart) {
         }
         await openBook(page)
         await local()
+        await reviewDesktop(page, pdf, 'PDF background')
+        await local()
         await button(page, 'View desktop copy').click()
         await printed(page, note, [0, 0, 1])
         await expect(label(page)).toHaveCount(0)
-        await expect(button(page, 'Keep desktop copy')).toBeVisible()
+        await expect(button(page, 'Keep desktop copy')).toBeEnabled()
         await button(page, 'View Mac draft').click()
         await local()
         await restart()
@@ -703,12 +841,12 @@ async function recoverPages(page, url) {
 // complete review. Even a rejected SDK batch still has an exact download.
 async function incompletePages(page, url) {
     const { origin, hash } = new URL(url)
-    async function call(action, body = {}) {
+    async function call(action, body = {}, expected = 200) {
         const response = await fetch(origin + '/api/' + action, {
             method: 'POST', body: JSON.stringify(body),
             headers: { origin, authorization: 'Bearer ' + hash.slice(1), 'content-type': 'application/json' },
         })
-        assert.equal(response.status, 200)
+        assert.equal(response.status, expected)
         return response.json()
     }
     const profile = (await call('profiles')).ids[0]
@@ -791,8 +929,8 @@ async function incompletePages(page, url) {
             assert.deepEqual(await readFile(path), stored)
         }
         if (mode !== 'pdf') {
-            const { ink, overlay, id } = JSON.parse(stored)
-            const legacy = JSON.stringify({ ink, overlay, id, base: 'f'.repeat(64) })
+            const { ink, overlay, id: draftId } = JSON.parse(stored)
+            const legacy = JSON.stringify({ ink, overlay, id: draftId, base: 'f'.repeat(64) })
             await writeFile(path, legacy)
             const loads = []
             const track = request => { if (request.url() === origin + '/api/asset') loads.push(request) }
@@ -815,6 +953,7 @@ async function incompletePages(page, url) {
             page.off('request', track)
             assert.equal(loads.length, 0)
             assert.equal(await download(page, 'Download draft'), ink)
+            if (mode === 'photo') await reviewDesktop(page, join(library, id, sheet, data.name), 'load an image')
             if (mode === 'capacity') {
                 await button(page, 'View desktop copy').click()
                 await expect(page.getByText('Desktop copy', { exact: true })).toBeVisible()
@@ -823,6 +962,27 @@ async function incompletePages(page, url) {
                 assert.equal(await download(page, 'Download drawing'), data.remote)
             }
             assert.equal(await readFile(path, 'utf8'), legacy)
+            if (mode === 'photo') {
+                // Restoring the verified photo permits a fresh review.
+                // The explicit choice still keeps the exact editable file.
+                await button(page, 'View desktop copy').click()
+                const reviewed = await call('page', address)
+                for (const confirm of [undefined, 'send-page', 'archive-draft']) {
+                    await call('copy', { ...address, version: reviewed.version, base: reviewed.base, confirm }, 409)
+                    assert.equal(await readFile(path, 'utf8'), legacy)
+                }
+                for (const confirm of [undefined, 'send-page', 'copy-strokes']) {
+                    await call('archive', { ...address, version: reviewed.version, base: reviewed.base, confirm }, 409)
+                    assert.equal(await readFile(path, 'utf8'), legacy)
+                }
+                await button(page, 'Keep desktop copy').click()
+                await page.route(origin + '/api/archive', route => route.continue(), { times: 1 })
+                await button(page, 'Archive draft').click()
+                await expect(page.getByRole('status')).toHaveText('On this Mac')
+                const saved = await snapshot(dirname(path))
+                assert(!saved.has(path))
+                assert([...saved.values()].some(bytes => bytes.equals(Buffer.from(legacy))))
+            }
             await button(page, 'Back to library').click()
             await expect(button(page, name)).toBeVisible()
         }
@@ -879,14 +1039,21 @@ try {
     assert.deepEqual(await snapshot(home), saved, 'Read-only navigation must not change drafts or desktop files')
     await browser.close()
     browser = await launch()
+    await visit(browser, false, recoverPhotoDraft)
+    // The two scenarios share a read-only source but start with different
+    // edits. Leave the entire recovery folder intact outside the next run.
+    await rename(recoveredPage, join(home, 'recovered'))
     await visit(browser, false, photoDraft)
     await visit(browser, false, offline)
     await visit(browser, false, interrupted, [['failed', '/api/save']])
     await visit(browser, false, recoverSave, [['failed', '/api/save'], [409, '/api/save']])
     assert.deepEqual(await snapshot(library), original)
-    await visit(browser, false, reviewLegacyDraft)
+    await visit(browser, false, reviewLegacyDraft, [['failed', '/api/asset'], [409, '/api/archive']])
     await visit(browser, true, recoverPages, [[409, '/api/document'], ['failed', '/api/asset']])
-    await visit(browser, false, incompletePages, [['failed', '/api/asset'], ['failed', '/api/asset']])
+    await visit(browser, false, incompletePages, [
+        ['failed', '/api/asset'], ['failed', '/api/asset'], [409, '/api/archive'], ['failed', '/api/asset'],
+    ])
+    await visit(browser, false, desktopPickup)
     await visit(browser, true, changedAccount)
     console.log('Mac companion browser test passed')
 } finally {

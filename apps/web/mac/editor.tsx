@@ -124,6 +124,7 @@ function notebookPage(input: Sheet & Actions): NotebookPage {
     }
     return {
         journal: { ...journal, source }, paper, lockNativePhotos: true, requireFullPreview: true,
+        initialFocus: input.focus,
         preview: journal.doc.readOnly || hasUnresolvedLayer(journal.doc),
         current: () => !signal.aborted,
         async asset(name, request) {

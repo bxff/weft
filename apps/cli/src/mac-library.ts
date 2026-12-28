@@ -3,7 +3,7 @@ import { constants, type BigIntStats } from 'node:fs'
 import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
-import { guest_assets, valid_image } from '../../../device/target/revisions/weft_revisions.js'
+import { desktop_pen_setting, document_pages, guest_assets, page_index, valid_image } from '../../../device/target/revisions/weft_revisions.js'
 
 export type MacItem = {
     id: string
@@ -18,10 +18,10 @@ export type MacPaper = {
     revision: string
     native?: { address: string; scope: string; hash: string; photos: Map<string, string> }
     context?: string
-    receipt?: string
     indexed: boolean
     hasPdf: boolean
     template?: string
+    ambiguousTemplate?: true
     pdfHash?: string
 }
 
@@ -213,26 +213,37 @@ export async function catalogue(root: string): Promise<MacItem[]> {
     })
 }
 
+type Register = { value?: unknown; timestamp?: string }
+type PageRow = Record<string, unknown> & { id: string; idx?: Register; template?: Register; deleted?: Register; redir?: Register }
+
 // Page order and PDF redirection are resolved by the Rust catalogue. Independently
 // check membership here so a stale selection cannot read a retired page or photo.
-function sheet(c: ReturnType<typeof object>, page: string, data?: Buffer) {
+function sheet(c: ReturnType<typeof object>, page: string) {
     const v2 = c.formatVersion === 2
     requireFile(v2 || ((c.formatVersion == null || c.formatVersion === 1) && c.cPages == null))
     const raw = v2 ? c.cPages?.pages : c.pages
     requireFile(Array.isArray(raw) && raw.length <= 4096)
-    const pages: { id: string; idx?: { value: string }; template?: { value: string }; deleted?: { value: number } }[] =
-        v2 ? raw : raw.map(id => ({ id }))
-    const current = pages.filter(p => p.deleted === undefined || p.deleted?.value === 0)
-    const match = current.find(p => p.id === page)
-    requireFile(match && pages.filter(p => p.id.toLowerCase() === page.toLowerCase()).length === 1,
+    const pages: PageRow[] = v2 ? raw : raw.map(id => ({ id }))
+    const match = pages.find(p => p.id === page)
+    requireFile(match && (match.deleted === undefined || match.deleted?.value === 0) &&
+        pages.filter(p => p.id.toLowerCase() === page.toLowerCase()).length === 1,
         'This page is no longer in the document. Refresh the library.')
-    const template = match.template?.value
-    if (typeof template === 'string' && template) return template
+    return match
+}
+
+// No template is different from an ambiguous positional sidecar. Use the
+// editor's actual live order, including tied positions and retired pages.
+function paperTemplate(row: PageRow, content: Buffer, data?: Buffer) {
+    if (row.template !== undefined) {
+        const name = row.template?.value
+        return typeof name === 'string' && name ? name : null
+    }
     if (!data) return
-    const names = decoder.decode(data).replace(/\r?\n$/, '').split(/\r?\n/)
-    if (names.length !== current.length) return
-    if (v2) current.sort((a, b) => a.idx!.value < b.idx!.value ? -1 : a.idx!.value > b.idx!.value ? 1 : 0)
-    return names[current.indexOf(match)] || undefined
+    try {
+        const pages = document_pages(content)
+        const names = decoder.decode(data).replace(/\r?\n$/, '').split(/\r?\n/)
+        return names.length === pages.length ? names[pages.indexOf(row.id)] || null : null
+    } catch { return null }
 }
 
 async function selected<T>(root: string, doc: string, page: string | undefined,
@@ -368,26 +379,71 @@ async function photos(s: Snapshot, doc: string, page: string, ink?: Buffer) {
 
 export const pageAddress = (root: string, doc: string, page: string) => digest(JSON.stringify([root, doc, page]))
 
-// Exclude listing and reading state. Unknown fields, page generation
-// stamps, PDF redirection, layout, templates and the photo payloads remain bound.
-function scope(root: string, doc: string, page: string, metadata: Buffer, layout: ReturnType<typeof object>,
-    sidecar: string | undefined, pdf: string | undefined, photos: Map<string, string>) {
-    const meta = object(metadata)
-    for (const key of ['lastModified', 'version', 'lastOpened', 'lastOpenedPage', 'visibleName', 'new', 'pinned']) delete meta[key]
-    delete layout.lastOpenedPage
-    delete layout.lastOpened
-    if (layout.cPages) delete layout.cPages.lastOpened
-    // sheet() already proved this page is live and unique. Plain v2
-    // notebooks identify it by UUID. Sibling edits cannot change its
-    // paper unless a positional template or PDF mapping is involved.
-    if (layout.formatVersion === 2 && layout.fileType === 'notebook' && !pdf && !sidecar &&
-        layout.redirectionPageMap === undefined && layout.pages === undefined &&
-        (layout.pageCount === undefined || layout.pageCount === layout.cPages.pages.length)) {
-        const pages = layout.cPages.pages
-        if (layout.pageCount === pages.length) layout.pageCount = 1
-        layout.cPages.pages = pages.filter((entry: { id: string }) => entry.id === page)
+// Author slots belong to one catalogue. Resolve selected register clocks by
+// UUID, just like catalogue::structure. Leave an ambiguous table bound as-is.
+function bindAuthors(group: ReturnType<typeof object>, row: PageRow) {
+    const table = group.uuids === undefined ? [] : group.uuids
+    if (!Array.isArray(table)) return false
+    const owners = new Map<number, string>()
+    const names = new Set<string>()
+    for (const entry of table) {
+        if (!entry || typeof entry.first !== 'string' || !uuid.test(entry.first) || Object.keys(entry).length !== 2 ||
+            !Number.isInteger(entry.second) || entry.second < 1 || entry.second > 65535 ||
+            owners.has(entry.second) || names.has(entry.first.toLowerCase())) return false
+        owners.set(entry.second, entry.first)
+        names.add(entry.first.toLowerCase())
     }
-    return digest(JSON.stringify([root, doc, page, meta, layout, sidecar, pdf, [...photos]], (_, value) => {
+    const resolved: [Register, string][] = []
+    for (const field of [group.original, row.idx, row.template, row.deleted, row.redir]) {
+        if (field?.timestamp === undefined) continue
+        const stamp = typeof field.timestamp === 'string' && /^(\d+):(\d+)$/.exec(field.timestamp)
+        if (!stamp) return false
+        const slot = Number(stamp[1]), clock = Number(stamp[2])
+        if (field.timestamp !== slot + ':' + clock || clock >= 2 ** 48) return false
+        if (!slot) continue
+        const owner = owners.get(slot)
+        if (!owner) return false
+        resolved.push([field, owner + ':' + clock])
+    }
+    for (const [field, stamp] of resolved) field.timestamp = stamp
+    delete group.uuids
+    return true
+}
+
+// Bind only the selected sheet. The index still authenticates all raw inputs,
+// including filing and view state that cannot affect this drawing.
+function scope(address: string, metadata: Buffer, layout: ReturnType<typeof object>, row: PageRow,
+    template: string | undefined | { ambiguous: string }, pdf: string | undefined) {
+    const meta = object(metadata)
+    for (const key of ['lastModified', 'version', 'lastOpened', 'lastOpenedPage', 'visibleName', 'new', 'pinned',
+        'parent', 'modified', 'metadatamodified', 'synced', 'deleted', 'tags']) delete meta[key]
+    for (const key of ['lastOpenedPage', 'lastOpened', 'pageCount', 'coverPageNumber', 'tags', 'pageTags', 'sizeInBytes'])
+        delete layout[key]
+    if (layout.extraMetadata && typeof layout.extraMetadata === 'object' && !Array.isArray(layout.extraMetadata)) {
+        const extra = layout.extraMetadata
+        for (const key of Object.keys(extra)) if (typeof extra[key] === 'string' && desktop_pen_setting(key)) delete extra[key]
+        if (!Object.keys(extra).length) delete layout.extraMetadata
+    }
+    let authorsResolved = true
+    if (layout.formatVersion === 2) {
+        const group = layout.cPages
+        group.pages = [row]
+        delete group.lastOpened
+        for (const key of ['modifed', 'verticalScroll', 'scrollTime']) delete row[key]
+        // Source pages keep their position stamp as well as their redirection.
+        if (layout.fileType === 'notebook') delete row.idx
+        else if (row.idx) delete row.idx.value
+        if (row.template) {
+            // The resolved name is bound below. Keep any generation stamp.
+            delete row.template.value
+            if (!Object.keys(row.template).length) delete row.template
+        }
+        authorsResolved = bindAuthors(group, row)
+    }
+    if (typeof template === 'string' && /^blank$/i.test(template)) template = undefined
+    // A literal UUID:clock in unverified input could otherwise equal our
+    // normalized register even when the original author table was absent.
+    return digest(JSON.stringify([address, meta, authorsResolved ? layout : [layout], template, pdf], (_, value) => {
         if (typeof value === 'number') requireFile(Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value)))
         if (!value || typeof value !== 'object' || Array.isArray(value)) return value
         return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
@@ -411,7 +467,8 @@ export async function readPaper(root: string, doc: string, page?: string): Promi
         const data = await s.file(sidecar, MiB)
         const layout = object(content)
         const kind = documentKind(layout.fileType)
-        const template = sheet(layout, page, data)
+        const row = sheet(layout, page)
+        const template = paperTemplate(row, content, data)
         const hasFolder = await s.folder(doc)
         if (hasFolder) await s.absent(key + '.remote')
         const ink = hasFolder ? await s.file(key, 64 * MiB) : undefined
@@ -432,7 +489,7 @@ export async function readPaper(root: string, doc: string, page?: string): Promi
             if (error instanceof LibraryError && error.message === changed) throw error
             return undefined
         })
-        const indexed = !!valid && !!assets && (kind === 'pdf' ? hasPdf : notebook) &&
+        const indexed = template !== null && !!valid && !!assets && (kind === 'pdf' ? hasPdf : notebook) &&
             verified(tree, [
                 [pdf, paper, hash],
                 [epub, undefined, undefined],
@@ -447,14 +504,23 @@ export async function readPaper(root: string, doc: string, page?: string): Promi
         // Keep the original hashes for legacy draft and handoff receipts.
         const bindings = assets && assets.hashes.size ? [[...assets.hashes]] : []
         const context = digest(JSON.stringify([...inputs, sidecarHash, hash, ...bindings]))
+        const address = pageAddress(s.root, doc, page)
+        layout.fileType = kind
+        if (layout.formatVersion !== 2) {
+            // v1 source files use positional redirects. Keep the actual PDF
+            // page even when a sibling is inserted ahead of this sheet.
+            delete layout.pages
+            layout.redirectionPageMap = kind === 'notebook' ? undefined : page_index(content, page)
+        }
         const native = assets && {
-            address: pageAddress(s.root, doc, page),
-            scope: scope(s.root, doc, page, metadata, layout, sidecarHash, hash, assets.hashes),
+            address, scope: scope(address, metadata, layout, row, template === null ? { ambiguous: sidecarHash ?? contentHash } : template,
+                hash),
             hash: inkHash ?? digest(''), photos: assets.hashes,
         }
         return {
-            content, ink: ink ?? Buffer.alloc(0), revision, native, indexed, context, receipt: tree && digest(tree),
+            content, ink: ink ?? Buffer.alloc(0), revision, ...(native && { native }), indexed, context,
             hasPdf, ...(hash && { pdfHash: hash }), ...(template && { template }),
+            ...(template === null && { ambiguousTemplate: true as const }),
         }
     })
 }
