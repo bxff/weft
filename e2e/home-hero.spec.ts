@@ -151,14 +151,14 @@ for (const [width, height, dpr] of [
             await expect.poll(() => shot.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
             await expect.poll(() => mac.locator('img[alt=""]').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1024)
             await page.evaluate(() => document.fonts.ready)
-            const clipped = await shot.evaluate(img => {
+            const { clipped, gutterDifference } = await shot.evaluate(img => {
                 const stage = img.parentElement!
                 const frame = stage.getBoundingClientRect()
                 const bounds = img.getBoundingClientRect()
                 const source = stage.querySelector('img[alt=""]')!.parentElement!
                 const icon = source.getBoundingClientRect()
                 // Keep Safari, the library controls and the notebook names visible.
-                return bounds.width >= frame.width * 0.85 &&
+                const clipped = bounds.width >= frame.width * 0.85 &&
                     stage.querySelectorAll('svg[aria-hidden="true"] path').length === 5 && getComputedStyle(source).transform !== 'none' &&
                     icon.width > frame.width * 0.2 && icon.top > bounds.top + bounds.height * 0.27 &&
                     getComputedStyle(source).overflow === 'hidden' &&
@@ -167,8 +167,11 @@ for (const [width, height, dpr] of [
                     bounds.top > frame.top && bounds.bottom > frame.bottom &&
                     bounds.left >= frame.left && bounds.right <= frame.right &&
                     getComputedStyle(stage).overflow === 'hidden'
+                const gutterDifference = (bounds.left - frame.left) - (frame.right - bounds.right)
+                return { clipped, gutterDifference }
             })
             expect(clipped).toBe(true)
+            if (width < 800) expect(Math.abs(gutterDifference)).toBeLessThan(1)
             expect(await mac.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
             const demo = page.getByRole('link', { name: 'Demo →', exact: true })
             await expect(demo).toBeVisible()

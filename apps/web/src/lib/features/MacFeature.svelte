@@ -67,6 +67,10 @@
 
 <style>
     .stage { overflow: hidden; }
+    @media (width < 800px) {
+        /* Center the 86.95% window and shift its annotations by the same amount. */
+        .stage > * { translate: 3.125cqw; }
+    }
     img { position: absolute; height: auto; }
     .library {
         width: 86.95%;
