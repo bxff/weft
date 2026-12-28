@@ -1,6 +1,15 @@
 import { PaperProPen, Pen, type Line } from "@weft/rm-format";
 import { multiplyAdd } from "./pencil-fill";
 
+const portrait = { width: 810, height: 1080 } as const;
+const landscape = { width: 1080, height: 810 } as const;
+
+// A crop of a landscape frame can be taller than it is wide. Keep the
+// original tile lattice when clipping, panning or replaying a dirty strip.
+export function paperProTileSize(camera: { landscape?: boolean | undefined }) {
+  return camera.landscape ? landscape : portrait;
+}
+
 // The tablet selects tiles using the pen setting before it reads the
 // recorded sample widths. A wide nib alone cannot enter the next tile.
 const widths: Partial<Record<Pen, number>> = {

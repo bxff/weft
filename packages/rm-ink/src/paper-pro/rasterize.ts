@@ -1,4 +1,5 @@
 import { PAPER_PRO_PERMUTATION } from "./permutation";
+import { paperProTileSize } from "./stroke-bounds";
 import { PaperProPen, Pen, PenColor, type Line } from "@weft/rm-format";
 import { finelinerStrokeSpans } from "./fineliner-stroke";
 import { highlighterStrokeSpans } from "./highlighter-stroke";
@@ -14,6 +15,7 @@ export type NativeCamera = {
   height: number;
   scale: number;
   rasterScale?: number;
+  landscape?: boolean;
   x: number;
   y: number;
   shaderGrid?: ShaderGrid;
@@ -77,8 +79,7 @@ function* layers(
   const grid = camera.shaderGrid ?? {
     x: camera.x,
     y: camera.y,
-    width: 810,
-    height: 1080,
+    ...paperProTileSize(camera),
   };
   for (const { line, argb } of strokes) {
     const brush = brushForTool[line.tool];

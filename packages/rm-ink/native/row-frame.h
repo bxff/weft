@@ -2,7 +2,7 @@
 typedef struct { double left,top,right,bottom, length, maxW;
     uint32_t offset,count,brush,id; } Stroke;
 API uint32_t event_frame(const Stroke *strokes,unsigned count,int width,int height,int x,int y,double scale,
-        uint32_t *first,uint32_t *last,Word *output,unsigned limit){
+        uint32_t *first,uint32_t *last,Word *output,unsigned limit,int landscape){
     unsigned total=((width+31)/32)*height;
     for(unsigned k=0;k<total;k++)first[k]=0;
     heads=first;tails=last;pool=output;capacity=limit;used=0;
@@ -14,7 +14,7 @@ API uint32_t event_frame(const Stroke *strokes,unsigned count,int width,int heig
         double margin=s->maxW*scale/8.+2.;
         if(r< -margin||l>width+margin||b< -margin||t>height+margin)continue;
         strokeID=s->id;
-        paint(0,width,height,x,y,scale,brush,(const Point*)(uintptr_t)s->offset,s->count,s->length,0,1,l,t,r,b,0,0,0);
+        paint(0,width,height,x,y,scale,brush,(const Point*)(uintptr_t)s->offset,s->count,s->length,0,1,l,t,r,b,0,0,0,landscape);
     }
     return used;
 }

@@ -33,6 +33,7 @@ type Writer = {
         opacity: number,
         anchorX: number,
         anchorY: number,
+        landscape: number,
     ): void
 }
 
@@ -112,6 +113,7 @@ export function compiledInk(module: WebAssembly.Module) {
         sheet?: { foreground?: number | undefined },
     ): Uint8ClampedArray<ArrayBuffer> | undefined => {
         const { width, height, x, y, scale } = camera
+        const landscape = Number(camera.landscape === true)
         if (
             !Number.isInteger(width) ||
             !Number.isInteger(height) ||
@@ -197,6 +199,7 @@ export function compiledInk(module: WebAssembly.Module) {
                 opacity,
                 (line.grainOrigin?.dx ?? 0) * scale,
                 (line.grainOrigin?.dy ?? 0) * scale,
+                landscape,
             )
         }
         if (sheet && !transparent)

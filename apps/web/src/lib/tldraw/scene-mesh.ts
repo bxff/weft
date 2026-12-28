@@ -1,4 +1,4 @@
-import { paperProTileBounds, strokeCos, strokeSin } from '@weft/rm-ink/paper-pro'
+import { paperProTileBounds, paperProTileSize, strokeCos, strokeSin } from '@weft/rm-ink/paper-pro'
 import { orderedOps, gpuGrain, exactDivision } from './ordered-ops'
 import { Pen } from '@weft/rm-format'
 import { type NativeStroke, type NativeCamera } from '@weft/rm-ink/paper-pro'
@@ -193,7 +193,7 @@ void main(){
     discard;
 }`
 
-// The native scanner clips and retriangulates at every 810 x 1080 tile
+// The native scanner clips and retriangulates at every page tile
 // before interpolation. Scissoring a mesh after interpolation can change
 // a grain decision by a full pixel. Tile origins move with the page, so
 // the same stroke IDs stay on the mesh throughout a pan.
@@ -217,17 +217,20 @@ export function grainPlan(scene: NativeStroke[]) {
         bounds.push({ id: i + 1, l, t, r, b })
     }
     let scale: number | undefined
+    let previousLandscape = false
     return {
         scene, strokes, mesh,
-        update(next: number) {
-            if (next === scale) return false
+        update(next: number, landscape = false) {
+            if (next === scale && landscape === previousLandscape) return false
             let changed = scale === undefined
             scale = next
+            previousLandscape = landscape
+            const { width, height } = paperProTileSize({ landscape })
             for (const { id, l, t, r, b } of bounds) {
                 // Allow for the pencil's extra 0.375 px radius and float32 rounding.
                 const inside = Number(
-                    Math.floor((l * scale - 1) / 810) === Math.floor((r * scale + 1) / 810) &&
-                    Math.floor((t * scale - 1) / 1080) === Math.floor((b * scale + 1) / 1080),
+                    Math.floor((l * scale - 1) / width) === Math.floor((r * scale + 1) / width) &&
+                    Math.floor((t * scale - 1) / height) === Math.floor((b * scale + 1) / height),
                 )
                 if (mesh[id] !== inside) {
                     mesh[id] = inside
@@ -337,8 +340,8 @@ export function meshSurface(canvas: HTMLCanvasElement) {
     let allocated = false
     let needsCompositing = true
     let plan = grainPlan([])
-    function prepareRows(scale: number) {
-        if (plan.update(scale)) needsCompositing = ops.loadRows(plan.scene, plan.mesh)
+    function prepareRows(scale: number, landscape?: boolean) {
+        if (plan.update(scale, landscape)) needsCompositing = ops.loadRows(plan.scene, plan.mesh)
     }
     function newProjection(rows: number): Projection {
         const texture = gl!.createTexture()
@@ -370,14 +373,14 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             gl.deleteProgram(program)
             gl.getExtension('WEBGL_lose_context')?.loseContext()
         },
-        load(scene: NativeStroke[], scale?: number) {
+        load(scene: NativeStroke[], scale?: number, landscape?: boolean) {
             measure(scene)
             const old = new Map(chunks.map((c) => [c.firstId, c]))
             chunks = []
             const ids = new Map(scene.map((s, i) => [s, i + 1]))
             ops.loadPalette(scene)
             plan = grainPlan(scene)
-            if (scale !== undefined) prepareRows(scale)
+            if (scale !== undefined) prepareRows(scale, landscape)
             const { strokes } = plan
             for (let base = 0; base < strokes.length; base += 48) {
                 const vertices: number[] = [],
@@ -557,7 +560,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             )
                 throw RangeError('Ink exceeds retained scan range')
             frame++
-            prepareRows(v.scale)
+            prepareRows(v.scale, v.landscape)
             // With grain meshes alone, each surviving fragment replaces the last one.
             // Resolve its palette entry on the mesh and skip the viewport-wide pass.
             if (needsCompositing) ops.begin(v)
@@ -571,15 +574,18 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             gl.uniform2f(viewport, v.width, v.height)
             gl.uniform2f(origin, v.x, v.y)
             gl.enable(gl.SCISSOR_TEST)
-            for (let ty = Math.floor(-v.y / 1080) * 1080; ty < v.height - v.y; ty += 1080)
-                for (let tx = Math.floor(-v.x / 810) * 810; tx < v.width - v.x; tx += 810) {
-                    gl.scissor(tx + v.x, v.height - (ty + v.y + 1080), 810, 1080)
+            const { width, height } = paperProTileSize(v)
+            // A turn can keep the same tile origin and change the strokes it contains.
+            const projection = v.scale + ',' + width + ',' + height + ','
+            for (let ty = Math.floor(-v.y / height) * height; ty < v.height - v.y; ty += height)
+                for (let tx = Math.floor(-v.x / width) * width; tx < v.width - v.x; tx += width) {
+                    gl.scissor(tx + v.x, v.height - (ty + v.y + height), width, height)
                     gl.uniform2f(tile, tx, ty)
                     for (const c of chunks) {
                         const l = Math.max(tx, -v.x),
-                            r = Math.min(tx + 810, v.width - v.x),
+                            r = Math.min(tx + width, v.width - v.x),
                             t = Math.max(ty, -v.y),
-                            b = Math.min(ty + 1080, v.height - v.y)
+                            b = Math.min(ty + height, v.height - v.y)
                         if (
                             c.right * v.scale < l - 2 ||
                             c.left * v.scale > r + 2 ||
@@ -589,7 +595,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                         )
                             continue
                         gl.activeTexture(gl.TEXTURE2)
-                        const key = v.scale + ',' + tx + ',' + ty
+                        const key = projection + tx + ',' + ty
                         let slot = c.projections.find((p) => p.key === key)
                         if (!slot) {
                             slot = c.projections.reduce((a, b) => (a.used <= b.used ? a : b))
@@ -612,11 +618,11 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                             for (let si = 0; si < c.lines.length; si++) {
                                 const { line } = c.lines[si]!,
                                     e = c.bounds[si]!
-                                // A projection is cached by tile and scale, independent of the viewport.
+                                // The projection covers the complete tile even on a cropped viewport.
                                 const include =
                                     plan.mesh[c.ids[si]!] === 1 &&
-                                    tx + 810 > e.left * v.scale &&
-                                    ty + 1080 > e.top * v.scale &&
+                                    tx + width > e.left * v.scale &&
+                                    ty + height > e.top * v.scale &&
                                     tx < e.right * v.scale &&
                                     ty < e.bottom * v.scale
 

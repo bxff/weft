@@ -2,7 +2,7 @@ import { strokeCos, strokeSin } from "./stroke-angle";
 import { Pen, type Line, type Point } from "@weft/rm-format";
 import { multiplyAdd, pencilValueNoise } from "./pencil-fill";
 import type { PencilCamera } from "./pencil-stroke";
-import { nominalStrokeBounds } from "./stroke-bounds";
+import { nominalStrokeBounds, paperProTileSize } from "./stroke-bounds";
 import {
   rasterizeQuad,
   type RasterSpan,
@@ -56,8 +56,7 @@ export function grainStrokeSpans(
 ): RasterSpan[] {
   if (line.points.length < 2) return [];
   const spans: RasterSpan[] = [];
-  const width = 810;
-  const height = 1080;
+  const { width, height } = paperProTileSize(camera);
   const originX = Math.round(camera.x);
   const originY = Math.round(camera.y);
   const scale = f32(camera.scale);

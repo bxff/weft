@@ -2,6 +2,7 @@ import { PaperProPen, Pen, PenColor } from '@weft/rm-format'
 import {
     PAPER_PRO_PERMUTATION,
     paperProTileBounds,
+    paperProTileSize,
     strokeCos,
     strokeSin,
     type NativeCamera,
@@ -12,7 +13,10 @@ import binary from './retained-ops.wasm?url&inline'
 type Core = {
     memory: WebAssembly.Memory
     heap(): number
-    event_frame: (...args: number[]) => number
+    event_frame(
+        header: number, count: number, width: number, height: number, x: number, y: number, scale: number,
+        first: number, tail: number, pool: number, limit: number, landscape: number,
+    ): number
 }
 function core() {
     const bytes = Uint8Array.from(atob(binary.slice(binary.indexOf(',') + 1)), (c) => c.charCodeAt(0))
@@ -109,7 +113,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
     precision highp float;precision highp int;precision highp usampler2D;
     ${exactDivision}
     uniform sampler2D grainIds; uniform usampler2D grain;uniform usampler2D palette;uniform usampler2D firstOp;uniform usampler2D commands;
-    uniform int height;uniform ivec2 camera;uniform float invScale;out vec4 outputColor;
+    uniform int height;uniform ivec2 camera;uniform ivec2 tileSize;uniform float invScale;out vec4 outputColor;
     uvec4 entry(uint offset){return texelFetch(palette,ivec2(offset&255u,offset>>8),0);}
     uvec4 getWord(uint offset){return texelFetch(commands,ivec2(offset&1023u,offset>>10),0);}
     uvec3 div255(uvec3 a){return (a+((a+257u)>>8))>>8;}
@@ -142,7 +146,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
     }
     void main(){
         ivec2 px=ivec2(gl_FragCoord.x,float(height)-gl_FragCoord.y),pos=px-camera;
-        ivec2 tile=((pos%ivec2(810,1080))+ivec2(810,1080))%ivec2(810,1080);
+        ivec2 tile=((pos%tileSize)+tileSize)%tileSize;
         uint node=texelFetch(firstOp,ivec2(px.x/32,px.y),0).r,pending=0u,best=0u;
         uvec3 bits=uvec3(round(texelFetch(grainIds,ivec2(gl_FragCoord.xy),0).rgb*255.));
         uint lastId=(bits.r<<16)|(bits.g<<8)|bits.b;
@@ -213,6 +217,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
     }
     const height = gl.getUniformLocation(resolve, 'height'),
         camera = gl.getUniformLocation(resolve, 'camera'),
+        tileSize = gl.getUniformLocation(resolve, 'tileSize'),
         invScale = gl.getUniformLocation(resolve, 'invScale')
     const texels = new Uint8Array(256 * 256 * 2),
         p = PAPER_PRO_PERMUTATION
@@ -260,6 +265,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                 tail,
                 pool,
                 limit,
+                Number(v.landscape === true),
             )
         }
         // Extra rows must fit the existing WASM buffer and GPU texture.
@@ -432,6 +438,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
         finish(v: NativeCamera) {
             const bins = Math.ceil(v.width / 32)
             const vertical = reusable && Number.isInteger(v.y) && previous?.scale === v.scale &&
+                !!previous.landscape === !!v.landscape &&
                 previous.x === v.x && previous.width === v.width && previous.height === v.height &&
                 Math.abs(previous.y - v.y) <= pad
             const covered = vertical && v.y <= firstY && v.y - v.height >= lastY
@@ -463,6 +470,8 @@ export function orderedOps(gl: WebGL2RenderingContext) {
             )
             gl.uniform1i(height, h)
             gl.uniform2i(camera, v.x, v.y)
+            const tile = paperProTileSize(v)
+            gl.uniform2i(tileSize, tile.width, tile.height)
             gl.uniform1f(invScale, 1 / Math.fround(v.scale))
             gl.drawArrays(gl.TRIANGLES, 0, 3)
         },

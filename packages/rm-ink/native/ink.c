@@ -4,8 +4,7 @@
 #include <stdint.h>
 #define API __attribute__((visibility("default")))
 #define PI 3.14159265358979323846
-#define TW 810
-#define TH 1080
+enum { TILE_SHORT = 810, TILE_LONG = 1080 };
 #define FLOOR(x) __builtin_floorf(x)
 #define CEIL(x) __builtin_ceilf(x)
 #define ABS(x) __builtin_fabsf(x)
@@ -47,6 +46,7 @@ typedef struct {
     float forceLow, forceHigh, radius;
     uint8_t *alpha;
     unsigned opacity;
+    int tileW, tileH;
 #ifndef WEFT_ROW_COMMANDS
     float paperX, paperY;
     int fractional;
@@ -206,7 +206,7 @@ static inline __attribute__((always_inline)) void half(View *view, Vertex start,
     int first = (int)FLOOR(start.y + 0.5f), last = (int)FLOOR(end.y - 0.5f);
     if (brush == PENCIL) {
         first = MAX(0, first);
-        last = MIN(TH - 1, last);
+        last = MIN(view->tileH - 1, last);
     }
     if (first > last || last + view->ty < 0 || first + view->ty >= view->h)
         return;
@@ -222,10 +222,10 @@ static inline __attribute__((always_inline)) void half(View *view, Vertex start,
         rx = edge_x(first + 0.5f - anchor.y, right.x, anchor.x);
     }
     for (int y = first; y <= last; y++) {
-        if ((unsigned)y < TH && (unsigned)(y + view->ty) < (unsigned)view->h) {
+        if ((unsigned)y < (unsigned)view->tileH && (unsigned)(y + view->ty) < (unsigned)view->h) {
             int x0 = MAX(0, (int)(l.x + 0.5f));
             int x1 = (int)(rx - 0.5f);
-            x1 = MIN(TW - 1, x1);
+            x1 = MIN(view->tileW - 1, x1);
             x1 = MIN(x1, view->w - 1 - view->tx);
             Vertex v = at(l, across, x0 + 0.5f - l.x);
 #ifdef WEFT_ROW_COMMANDS
@@ -307,7 +307,7 @@ static void clip(View *view, Vertex a, Vertex b, Vertex c, int stage) {
         return;
     }
     int axis = stage / 2, upper = stage & 1;
-    float bound = upper ? (axis ? TH : TW) : 0;
+    float bound = upper ? (axis ? view->tileH : view->tileW) : 0;
     if (coord(b, axis) < coord(a, axis))
         swap(&a, &b);
     if (coord(a, axis) <= coord(c, axis))
@@ -341,20 +341,20 @@ static void clip(View *view, Vertex a, Vertex b, Vertex c, int stage) {
     } else if (!upper && bound < z)
         clip(view, intersect(c, a, axis, bound), intersect(c, b, axis, bound), c, stage + 1);
 }
-static inline int inside(Vertex v) {
-    return v.x >= 0 && v.x <= TW && v.y >= 0 && v.y <= TH;
+static inline int inside(const View *view, Vertex v) {
+    return v.x >= 0 && v.x <= view->tileW && v.y >= 0 && v.y <= view->tileH;
 }
 static inline void emit(View *v, Vertex a, Vertex b, Vertex c) {
 #ifdef WEFT_ROW_COMMANDS
     // A native scan can round onto either neighbouring pixel at a boundary.
-    int l=MAX(0,-v->tx)-2,t=MAX(0,-v->ty)-2,r=MIN(TW,v->w-v->tx)+2,end=MIN(TH,v->h-v->ty)+2;
+    int l=MAX(0,-v->tx)-2,t=MAX(0,-v->ty)-2,r=MIN(v->tileW,v->w-v->tx)+2,end=MIN(v->tileH,v->h-v->ty)+2;
     if((a.x<l&&b.x<l&&c.x<l)||(a.x>r&&b.x>r&&c.x>r)||(a.y<t&&b.y<t&&c.y<t)||(a.y>end&&b.y>end&&c.y>end))return;
 #endif
     if (
 #ifdef WEFT_ROW_COMMANDS
         v->brush != SHADER &&
 #endif
-        !(inside(a) && inside(b) && inside(c)))
+        !(inside(v, a) && inside(v, b) && inside(v, c)))
         clip(v, a, b, c, 0);
     else
         triangle(v, a, b, c);
@@ -601,18 +601,21 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
 }
 API void paint(uint32_t *pixels, int w, int h, int ox, int oy, double scale, int brush, const Point *points,
                int count, double length, uint32_t color, int precise, int left, int top, int right,
-               int bottom, int transparent, uint8_t *alpha, unsigned opacity
+               int bottom, int transparent, uint8_t *alpha, unsigned opacity,
 #ifndef WEFT_ROW_COMMANDS
-               , double anchorX, double anchorY
+               double anchorX, double anchorY,
 #endif
-               ) {
+               int landscape) {
     View v = {pixels, color, w, h, 0, 0, ox, oy, scale, brush, transparent};
     v.alpha = alpha;
     v.opacity = opacity;
-    int firstX = ox + (int)__builtin_floor((MAX(0, left) - (double)ox) / TW) * TW;
-    int firstY = oy + (int)__builtin_floor((MAX(0, top) - (double)oy) / TH) * TH;
-    for (v.ty = firstY; v.ty < MIN(h, bottom); v.ty += TH)
-        for (v.tx = firstX; v.tx < MIN(w, right); v.tx += TW) {
+    // Worker strips and cropped regions inherit the page's tile orientation.
+    v.tileW = landscape ? TILE_LONG : TILE_SHORT;
+    v.tileH = landscape ? TILE_SHORT : TILE_LONG;
+    int firstX = ox + (int)__builtin_floor((MAX(0, left) - (double)ox) / v.tileW) * v.tileW;
+    int firstY = oy + (int)__builtin_floor((MAX(0, top) - (double)oy) / v.tileH) * v.tileH;
+    for (v.ty = firstY; v.ty < MIN(h, bottom); v.ty += v.tileH)
+        for (v.tx = firstX; v.tx < MIN(w, right); v.tx += v.tileW) {
 #ifndef WEFT_ROW_COMMANDS
             // Only the paper follows the anchor. Round once in tile coordinates,
             // independently of the worker band or screen origin.

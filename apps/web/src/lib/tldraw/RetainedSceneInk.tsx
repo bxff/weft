@@ -91,10 +91,10 @@ export function RetainedSceneInk({
             onFallback()
         }
 
-        function prepare(scale: number) {
+        function prepare(view: ReturnType<typeof viewportCamera>) {
             mesh ??= meshSurface(surface)
             if (loaded !== strokes) {
-                mesh.load(strokes, scale)
+                mesh.load(strokes, view.scale, view.landscape)
                 loaded = strokes
             }
             return mesh
@@ -113,7 +113,7 @@ export function RetainedSceneInk({
                 return
             }
             try {
-                prepare(view.scale)
+                prepare(view)
                 const gl = surface.getContext('webgl2')
                 if (!gl || gl.isContextLost() || gl.getError() !== gl.NO_ERROR) {
                     throw Error('Unable to prepare ink geometry')
@@ -135,7 +135,7 @@ export function RetainedSceneInk({
             if (loaded === strokes && previous === camera) return
             const resized = surface.width !== view.width || surface.height !== view.height
             try {
-                const currentMesh = prepare(view.scale)
+                const currentMesh = prepare(view)
                 if (resized) {
                     surface.width = view.width
                     surface.height = view.height

@@ -1,5 +1,5 @@
 import type { Line } from "@weft/rm-format";
-import { nominalStrokeBounds } from "./stroke-bounds";
+import { nominalStrokeBounds, paperProTileSize } from "./stroke-bounds";
 import { multiplyAdd } from "./pencil-fill";
 import type { PencilCamera } from "./pencil-stroke";
 import {
@@ -16,8 +16,7 @@ export function highlighterStrokeSpans(
   camera: PencilCamera,
 ): RasterSpan[] {
   const spans: RasterSpan[] = [];
-  const width = 810;
-  const height = 1080;
+  const { width, height } = paperProTileSize(camera);
   const originX = Math.round(camera.x);
   const originY = Math.round(camera.y);
   const bounds = nominalStrokeBounds(line, camera);

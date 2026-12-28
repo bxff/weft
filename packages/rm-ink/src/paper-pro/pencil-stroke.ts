@@ -1,7 +1,7 @@
 import { strokeCos, strokeSin } from "./stroke-angle";
 import type { NativeStroke } from "./rasterize";
 import type { Line } from "@weft/rm-format";
-import { nominalStrokeBounds } from "./stroke-bounds";
+import { nominalStrokeBounds, paperProTileSize } from "./stroke-bounds";
 import {
   multiplyAdd,
   pencilPressureThreshold,
@@ -16,6 +16,7 @@ import {
 } from "./stroke-scanline";
 
 export interface PencilCamera {
+  landscape?: boolean | undefined;
   width: number;
   height: number;
   scale: number;
@@ -30,8 +31,7 @@ export function pencilStrokeSpans(
   table: Uint8Array,
 ): RasterSpan[] {
   if (line.points.length === 0) return [];
-  const width = 810;
-  const height = 1080;
+  const { width, height } = paperProTileSize(camera);
   const originX = Math.round(camera.x);
   const originY = Math.round(camera.y);
   const { left, top, right, bottom } = nominalStrokeBounds(line, camera);

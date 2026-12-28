@@ -17,7 +17,9 @@ export function paperProViewRaster(editor: Editor, pixelRatio: number, width: nu
     const converted = paperProRasterScale(z * pixelRatio)
     const value = meta.weftNativeRaster
     const exact = value && typeof value === 'object' && !Array.isArray(value) ? value : undefined
-    const landscape = exact?.landscape === true && width === 2154 && height === 1632
+    // Opening a saved notebook does not require imported camera metadata.
+    // Use the native panel dimensions, never the aspect ratio of a crop.
+    const landscape = width === 2154 && height === 1632 && exact?.landscape !== false
     if (!exact || exact.zoom !== z || exact.pixelRatio !== pixelRatio || typeof exact.scale !== 'number' ||
         !Number.isFinite(exact.scale) || exact.scale <= 0 ||
         Math.abs(exact.scale - converted) > Number.EPSILON * converted) return { scale:converted, landscape }

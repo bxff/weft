@@ -22,22 +22,31 @@ try {
     }
   }
 
-  // At 2× this segment crosses x = 810 in raster space. The old mesh
-  // painted black at (66,77) where the clipped triangles left white.
   const authorUuid = "88d9ec19-979a-4d44-8056-bfd889d42f93";
-  const marker = RmDocument.empty(authorUuid);
   const sample = { width: 64, speed: 60, pressure: 190, direction: 0 };
-  marker.appendLines([{
-    kind: "line", tool: Pen.MARKER_2, color: PenColor.BLACK, thicknessScale: 2,
-    startingLength: 0, moveId: null, timestamp: END_MARKER,
-    points: [
-      { ...sample, x: 408.3570861816406, y: 82.31582641601562 },
-      { ...sample, x: 401.6429138183594, y: 117.68417358398438 },
-    ],
-  }], { authorUuid });
-  await zoom("Marker at the second tile", marker.serialize(), [
-    { width: 140, height: 140, scale: 2, rasterScale: 2, x: -740, y: -130 },
-  ]);
+  async function turn(name: string, paths: [number, number][][], view: NativeCamera) {
+    const marker = RmDocument.empty(authorUuid);
+    marker.appendLines(paths.map(points => ({
+      kind: "line" as const, tool: Pen.MARKER_2, color: PenColor.BLACK, thicknessScale: 2,
+      startingLength: 0, moveId: null, timestamp: END_MARKER,
+      points: points.map(([x, y]) => ({ ...sample, x, y })),
+    })), { authorUuid });
+    const turned = { ...view, landscape: !view.landscape };
+    await zoom(name, marker.serialize(), [view, { ...view, y: view.y - 1 }, turned, { ...turned, y: turned.y + 1 }, view]);
+  }
+  // At 2× the portrait seam crosses x = 810. An unclipped mesh paints
+  // black at (66,77) where the clipped triangles leave white.
+  await turn("Marker at the second tile", [
+    [[408.3570861816406, 82.31582641601562], [401.6429138183594, 117.68417358398438]],
+  ], { width: 140, height: 140, scale: 2, rasterScale: 2, x: -740, y: -130, landscape: true });
+  // Both strokes stay on the mesh. Only the landscape tile at (0,0) contains both.
+  await turn("Retained tile with a shared origin", [
+    [[770, 140], [778, 180]], [[845, 140], [853, 180]],
+  ], { width: 196, height: 152, scale: 1, x: -730, y: -110 });
+  // Reversing direction keeps the stroke on the row path in both orientations.
+  await turn("Retained rows across a horizontal seam", [
+    [[118, 747], [156, 832], [183, 785], [230, 868]],
+  ], { width: 196, height: 152, scale: 1, x: -90, y: -738 });
   const focus: Record<string, [number, number]> = {
     "boundaries-1": [610, 200],
     "boundaries-2": [76, 845],
@@ -52,7 +61,7 @@ try {
     }));
     await zoom(name, input, views);
   }
-  console.log("WebGL matched the reference on the marker and 31 generated pages at six zooms.");
+  console.log("WebGL matched the reference through page turns and on 31 generated pages at six zooms.");
 
   let mesh = 0,
     worker = 0;

@@ -2,7 +2,7 @@ import { strokeCos, strokeSin } from "./stroke-angle";
 import type { Line, Point } from "@weft/rm-format";
 import { multiplyAdd } from "./pencil-fill";
 import type { PencilCamera } from "./pencil-stroke";
-import { nominalStrokeBounds } from "./stroke-bounds";
+import { nominalStrokeBounds, paperProTileSize } from "./stroke-bounds";
 import {
   clipTileTriangle,
   quadTriangles,
@@ -203,8 +203,7 @@ export function solidStrokeSpans(
 ): RasterSpan[] {
   if (line.points.length < 2) return [];
   const spans: RasterSpan[] = [];
-  const width = 810;
-  const height = 1080;
+  const { width, height } = paperProTileSize(camera);
   const originX = Math.round(camera.x);
   const originY = Math.round(camera.y);
   const { left, top, right, bottom } = nominalStrokeBounds(line, camera);
