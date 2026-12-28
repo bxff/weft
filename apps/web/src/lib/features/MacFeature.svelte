@@ -1,32 +1,61 @@
 <script lang="ts">
-    import { LaptopMinimal } from '@lucide/svelte'
+    import { onDestroy } from 'svelte'
+    import { macInstall } from '$lib/mac-install'
+    import { Check, Copy } from '@lucide/svelte'
     import library from './mac-library.webp'
     import desktop from './remarkable-desktop.png'
+
+    const { origin, base } = macInstall(import.meta.env.PUBLIC_WEFT_MAC_RELEASE)
+    const command = `curl -fsSL ${origin}/mac.sh | sh`
+    let line: HTMLElement
+    let status = $state('')
+    let timer: ReturnType<typeof setTimeout>
+    onDestroy(() => clearTimeout(timer))
+
+    async function copy() {
+        try {
+            await navigator.clipboard.writeText(command)
+            status = 'Copied'
+        } catch {
+            window.getSelection()?.selectAllChildren(line)
+            status = 'Press ⌘C to copy'
+        }
+        clearTimeout(timer)
+        timer = setTimeout(() => status = '', 3000)
+    }
 </script>
 
 <section id="mac" aria-labelledby="mac-heading">
     <div class="stage">
-        <img class="source" src={desktop} width="256" height="256" loading="lazy" alt="" />
-        <svg class="arrow" viewBox="0 0 100 140" fill="none" stroke="currentColor"
-            stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M13 4C5 78 28 116 94 115 M73 96Q81 107 94 115Q82 120 71 131" />
-        </svg>
-        <img class="library" src={library} width="2000" height="1252" loading="lazy"
+        <img class="library" src={library} width="1728" height="1590" loading="lazy"
             alt="Notebooks and PDFs from the reMarkable desktop app open in Weft in Safari." />
+        <img class="source" src={desktop} width="256" height="256" loading="lazy" alt="" />
     </div>
     <div class="copy">
         <h2 id="mac-heading">Try Weft without Developer Mode</h2>
         <p>
-            Open a notebook or PDF from the reMarkable desktop app.
-            There’s nothing to install on your tablet, and you don’t need a Weft account.
+            Start with a notebook or PDF from the reMarkable desktop app.
+            You can try the editor in your browser without a Weft account
+            or any changes to your tablet.
         </p>
         <p>
-            Your drawing stays on your Mac until you send the page back.
-            This macOS preview syncs both ways, but it isn’t live.
+            Weft saves drafts on your Mac. To sync a page manually, quit
+            reMarkable, click <strong>Send page</strong> in Weft, then reopen
+            reMarkable and choose <strong>Check sync</strong>.
         </p>
-        <a class="wf-cta" href="/docs/mac">
-            <LaptopMinimal size={17} strokeWidth={1.6} aria-hidden="true" />Try Weft on Mac
-        </a>
+        {#if !base}
+            <p class="requirements">
+                The first install needs the <a class="wf-link" href="/docs/tools#build-try-weft">Xcode Command Line Tools</a> with Swift 6, Bun, Rust with rustup and Node.js 22.12 or later.
+            </p>
+        {/if}
+        <p class="instruction" role="status">{status || 'Run in Terminal on your Mac'}</p>
+        <div class="command">
+            <code bind:this={line}>{command}</code>
+            <button type="button" aria-label="Copy Mac install command" title="Copy command" onclick={copy}>
+                {#if status === 'Copied'}<Check size={16} />{:else}<Copy size={16} />{/if}
+            </button>
+        </div>
+        <a class="wf-link" href="/docs/mac">How to sync a page &rarr;</a>
     </div>
 </section>
 
@@ -40,24 +69,26 @@
     }
     .stage {
         position: relative;
+        container-type: inline-size;
         overflow: hidden;
-        aspect-ratio: 1.8;
+        aspect-ratio: 1.6;
         background: linear-gradient(to right, #b5c5d9, #dbe5f1 49%, #f4f8fc 84%, var(--gray-0));
     }
-    img, .arrow { position: absolute; height: auto; }
-    .source {
-        width: 14%;
-        left: 2%;
-        top: 12%;
-        filter: drop-shadow(0 3px 4px #20314922);
-    }
-    .arrow { width: 10%; left: 7.7%; top: 39%; color: #263448; }
+    img { position: absolute; height: auto; }
     .library {
-        width: 76%;
-        left: 20%;
-        top: 20%;
-        border-radius: 1% 1% 0 0;
+        width: 86%;
+        left: 7%;
+        top: 11%;
+        border-radius: 1.2% 1.2% 0 0;
         box-shadow: 0 0 0 1px #18233222, 0 10px 26px -6px #20314930;
+    }
+    .source {
+        /* Cover the dates beside the first three rows, clear of Safari and search. */
+        width: 23.25%;
+        right: 2.5%;
+        top: 47.4%;
+        transform: rotate(9deg);
+        filter: drop-shadow(0 0.53cqw 0.9cqw #2031492e);
     }
     h2 {
         color: var(--gray-f);
@@ -67,7 +98,40 @@
         text-wrap: balance;
     }
     p { margin-bottom: 1rem; }
-    .wf-cta { display: inline-flex; align-items: center; gap: 0.5rem; }
+    strong { font-weight: 500; color: var(--gray-f); white-space: nowrap; }
+    .instruction { margin-bottom: 0.4rem; font-size: 0.9rem; }
+    .requirements { font-size: 0.85rem; margin-bottom: 0.6rem; }
+    .command {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 0.4rem;
+        border: 1px solid var(--gray-4);
+        color: var(--gray-f);
+        padding-left: 0.75rem;
+        margin-bottom: 0.8rem;
+    }
+    code {
+        flex: 1;
+        font: inherit;
+        font-size: clamp(0.8rem, 1.1vw, 0.92rem);
+        text-wrap: balance;
+        min-width: 0;
+        line-height: 1.6;
+        -webkit-user-select: all;
+        user-select: all;
+        overflow-wrap: anywhere;
+        padding-block: 0.5rem;
+    }
+    button {
+        display: grid;
+        place-items: center;
+        width: 2.5rem;
+        height: 2.5rem;
+        color: var(--gray-b);
+        cursor: pointer;
+    }
+    button:hover, button:focus-visible { color: var(--gray-f); }
     @media (min-width: 800px) {
         section { grid-template-columns: 61% 39%; gap: 0; }
         .copy { padding-right: 5%; }

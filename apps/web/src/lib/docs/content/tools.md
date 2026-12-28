@@ -23,9 +23,25 @@ await writeFile('copy.rm', page.serialize(), { flag: 'wx' })
 
 The copy keeps the page’s native records. Store any linked images and the original PDF separately. The [codec guide](https://github.com/bxff/weft/tree/main/packages/rm-format) covers text edits, photos and older pages.
 
-### Use the Mac desktop library
+### Build Try Weft
 
-The [Mac preview](/docs/mac) opens downloaded notebooks and PDFs on localhost. After building the preview, run `node apps/cli/dist/cli.js mac --read-only` from the checkout to browse without editing or sending a page.
+For [the Mac preview](/docs/mac), install the [Xcode Command Line Tools](https://developer.apple.com/xcode/resources/) with Swift 6, [Bun](https://bun.sh/), [Rust with rustup](https://rustup.rs/) and [Node.js](https://nodejs.org/) 22.12 or later. The installer uses these tools only when it builds from source.
+
+If you prefer to build by hand, [download the preview source](https://github.com/bxff/weft/archive/b9b733dba03e45a69fde29a14085101b031fc6af.zip) and unzip it. In Terminal, open the extracted folder and run the following command.
+
+```sh
+sh apps/cli/mac/try.sh
+```
+
+This opens the library in your browser. Quit Try Weft and move `apps/cli/dist/Try Weft.app` to your Applications folder. The app includes the Node runtime from this Mac. Build a fresh copy on each Mac.
+
+To browse without saving or sending changes, run the CLI from the same checkout after building.
+
+```sh
+node apps/cli/dist/cli.js mac --read-only
+```
+
+Add `--no-open` to open the private address in another browser. Keep the address on this Mac. Leave Terminal open while you work, then press **Control-C** to stop the server.
 
 ### Back up over USB
 

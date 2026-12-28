@@ -35,19 +35,61 @@ test('the MCP example respects reduced motion and links to every published tool'
     await expect(page).toHaveURL(/\/docs\/mcp-reference#preview-and-save$/)
 })
 
-test('the Mac preview opens the setup guide without requiring sign-in', async ({ page }) => {
+for (const allowed of [true, false]) {
+    test('Mac install command with clipboard permission ' + allowed, async ({ page }) => {
+        await page.addInitScript((allowed) => {
+            Object.defineProperty(navigator, 'clipboard', { value: {
+                writeText: async (text: string) => {
+                    if (!allowed) throw new DOMException('Denied', 'NotAllowedError')
+                    document.body.dataset.copied = text
+                },
+            } })
+        }, allowed)
+        await page.goto('/#mac')
+        const mac = page.locator('#mac')
+        const command = 'curl -fsSL https://weft.page/mac.sh | sh'
+        await expect(mac.locator('code')).toHaveText(command)
+        await mac.getByRole('button', { name: 'Copy Mac install command' }).press('Enter')
+        if (allowed) {
+            await expect(mac.getByRole('status')).toHaveText('Copied', { useInnerText: true })
+            await expect(page.locator('body')).toHaveAttribute('data-copied', command)
+        } else {
+            await expect(mac.getByRole('status')).toHaveText('Press ⌘C to copy', { useInnerText: true })
+            expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(command)
+        }
+    })
+}
+
+test('the Mac preview opens the setup guide without requiring sign-in', async ({ page, request }) => {
     await page.goto('/#mac')
     const mac = page.getByRole('region', { name: 'Try Weft without Developer Mode' })
     await expect(mac).toBeInViewport()
-    await expect(mac).toContainText('macOS preview')
-    await expect(mac).toContainText('syncs both ways, but it isn’t live')
-    await expect(mac).toContainText('nothing to install on your tablet')
+    await expect(mac).toContainText('Run in Terminal on your Mac')
+    await expect(mac).toContainText('sync a page manually')
+    await expect(mac).toContainText('Send page in Weft')
+    await expect(mac).toContainText('Check sync')
+    await expect(mac).toContainText('without a Weft account')
     await expect(mac).toContainText('reMarkable desktop app')
-    await expect(mac).not.toContainText('weft mac')
-    await mac.getByRole('link', { name: 'Try Weft on Mac' }).press('Enter')
+    const installer = await request.get('/mac.sh')
+    expect(installer.ok()).toBe(true)
+    const script = await installer.text()
+    expect(script).toMatch(/^#!\/bin\/sh/)
+    expect(script).toContain('Try Weft.app')
+    expect(script).not.toContain('http://localhost:5280')
+    const ref = script.match(/ref=([0-9a-f]{40})/)?.[1]
+    expect(ref).toBeTruthy()
+    await mac.getByRole('link', { name: 'How to sync a page' }).press('Enter')
     await expect(page).toHaveURL(/\/docs\/mac$/)
-    await expect(page.getByRole('heading', { name: 'Start the Mac preview' })).toBeVisible()
-    await expect(page.getByRole('heading', { name: 'Send a drawing to your tablet' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Open your first notebook' })).toBeVisible()
+    await expect(page.locator('main pre code').first()).toHaveText('curl -fsSL https://weft.page/mac.sh | sh')
+    const guide = page.locator('main')
+    await expect(guide).toContainText('~/Applications')
+    await expect(guide).toContainText('Running it again opens the same app')
+    await expect(guide).toContainText(/Swift 6.*curl -fsSL/s)
+    await expect(page.getByRole('heading', { name: 'Send a page back to your tablet' })).toBeVisible()
+    await page.getByRole('link', { name: 'source build', exact: true }).click()
+    await expect(page.getByRole('link', { name: 'download the preview source' }))
+        .toHaveAttribute('href', `https://github.com/bxff/weft/archive/${ref}.zip`)
 })
 
 for (const [width, height, dpr] of [
@@ -87,29 +129,31 @@ for (const [width, height, dpr] of [
             await expect(page.getByRole('link', { name: 'Read the docs' })).toBeVisible()
             const mac = page.locator('#mac')
             await expect(page.locator('main section').first()).toHaveAttribute('id', 'mac')
-            const preview = mac.getByRole('link', { name: 'Try Weft on Mac' })
+            const preview = mac.getByRole('link', { name: 'How to sync a page' })
             await preview.scrollIntoViewIfNeeded()
             await expect(preview).toBeInViewport()
             const shot = mac.getByRole('img', { name: /Weft in Safari/ })
             await expect.poll(() => shot.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
             await expect.poll(() => mac.locator('img[alt=""]').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(256)
+            await page.evaluate(() => document.fonts.ready)
             const clipped = await shot.evaluate(img => {
                 const stage = img.parentElement!
                 const frame = stage.getBoundingClientRect()
                 const bounds = img.getBoundingClientRect()
-                const icon = stage.querySelector('img[alt=""]')!.getBoundingClientRect()
-                const arrow = stage.querySelector('svg')!.getBoundingClientRect()
-                // The arrow ends at y=115. The first folder in Safari is 46% down the still.
-                const tip = arrow.top + arrow.height * 115 / 140
-                const firstRow = bounds.top + bounds.height * 0.46
-                return icon.width > 0 && icon.bottom < arrow.top && arrow.width > 0 &&
-                    Math.abs(tip - firstRow) < bounds.height * 0.04 &&
-                    Math.max(icon.right, arrow.right) < bounds.left &&
+                const source = stage.querySelector('img[alt=""]')!
+                const icon = source.getBoundingClientRect()
+                // Keep Safari, the library controls and the notebook names visible.
+                return bounds.width >= frame.width * 0.85 &&
+                    !stage.querySelector('svg') && getComputedStyle(source).transform !== 'none' &&
+                    icon.width > frame.width * 0.2 && icon.top > bounds.top + bounds.height * 0.25 &&
+                    icon.left > bounds.left + bounds.width * 0.7 && icon.left < bounds.right &&
+                    icon.right > bounds.right && icon.right < frame.right && icon.bottom < frame.bottom &&
                     bounds.top > frame.top && bounds.bottom > frame.bottom &&
                     bounds.left >= frame.left && bounds.right <= frame.right &&
                     getComputedStyle(stage).overflow === 'hidden'
             })
             expect(clipped).toBe(true)
+            expect(await mac.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
             const demo = page.getByRole('link', { name: 'Demo →', exact: true })
             await expect(demo).toBeVisible()
             await expect(demo).toHaveAttribute('href', 'https://youtu.be/hZe5F_M9wms')

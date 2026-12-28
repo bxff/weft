@@ -7,7 +7,7 @@ description: Open a notebook, connect your tablet and keep a copy of your notes.
 
 You can start in the browser with a blank notebook or a PDF. Connect your reMarkable when you want to edit the same pages on your tablet.
 
-Already have notes in the reMarkable desktop app? [Open them on a Mac](/docs/mac) without installing anything on the tablet.
+Already have notes in the reMarkable desktop app? [Try Weft on Mac](/docs/mac) without installing anything on the tablet.
 
 ## Open your first notebook
 

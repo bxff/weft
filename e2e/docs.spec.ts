@@ -9,7 +9,7 @@ for (const width of [320, 1440]) {
         await expect(docs.getByRole('heading')).toHaveText(['Users', 'Developers'])
         const groups = docs.locator('section')
         await expect(groups.first().getByRole('link')).toHaveText([
-            'Getting started', 'Library and PDFs', 'Editing and sync', 'Weft on a Mac', 'Paired sync', 'Connect an agent',
+            'Getting started', 'Library and PDFs', 'Editing and sync', 'Try Weft on Mac', 'Paired sync', 'Connect an agent',
         ])
         await expect(groups.first().getByRole('link', { name: 'Connect an agent' })).toHaveAttribute('href', '/docs/mcp')
         await expect(groups.last().getByRole('link', { name: 'MCP reference' })).toHaveAttribute('href', '/docs/mcp-reference')
@@ -42,9 +42,9 @@ for (const width of [320, 1440]) {
         await expect(page).toHaveTitle('Getting started · weft')
 
         if (width === 320) await page.locator('.wf-docs-nav-trigger').press('Enter')
-        await groups.first().getByRole('link', { name: 'Weft on a Mac' }).press('Enter')
+        await groups.first().getByRole('link', { name: 'Try Weft on Mac' }).press('Enter')
         await expect(page).toHaveURL(/\/docs\/mac$/)
-        await expect(page.getByRole('heading', { name: 'Send a drawing to your tablet' })).toBeVisible()
+        await expect(page.getByRole('heading', { name: 'Send a page back to your tablet' })).toBeVisible()
         await expect(page.locator('main')).toContainText('Settings → Cloud → Check sync')
     })
 }
