@@ -4,6 +4,7 @@
  * Synchronous Rust/WASM page codec with mutable TypeScript views.
  */
 
+export { imageRectangle, matchesImageRectangle } from './image-geometry.js'
 export { imageCorners, imageMoveOrigin, withImageMoveOrigin, splitLines } from './codec.js'
 
 export {

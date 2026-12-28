@@ -40,6 +40,7 @@ import {
     layerIdToRef,
     layerKey,
     shapeOpacity,
+    validImagePlacement,
     type InkTransform,
     type ItemRef,
     type LayerRef,
@@ -110,7 +111,7 @@ import { canvasGroups, displayStack, validIndex } from './canvas-order'
 import { extractPlainText, projectionKeys, projectionRevision, RETRY_TEXT_PROJECTION, ShapeInkProjector } from './shape-projection'
 import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts'
 import { atom, getPointsFromDrawSegments, react } from 'tldraw'
-import { imageCorners, linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
+import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
 
 type InitialInk = [CrdtId, SceneItem][]
 
@@ -2981,7 +2982,7 @@ export class StudioController {
                     if (editor.getShapeAncestors(shape).some(parent => parent.opacity !== 1))
                         throw new CanvasPasteError('Paste photos outside groups with reduced opacity.')
                     const op = this.projectImageMove(shape.id)
-                    if (op?.type !== 'insert-image' || !imageCorners(op.vertices, [0, 1, 2, 2, 3, 0]))
+                    if (op?.type !== 'insert-image' || !validImagePlacement(op))
                         throw new CanvasPasteError('A photo can’t be saved at this position. Nothing was pasted.')
                     hasAltText ||= !!shape.props.altText
                     count++

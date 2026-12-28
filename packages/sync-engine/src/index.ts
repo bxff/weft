@@ -5,3 +5,4 @@ export { hasLayer, hasUnresolvedLayer, layerIdToRef, type LayerRef, type LocalOp
 export { shapeOpacity } from './ops'
 export { pageText, requireTextLayout, PageTextError, TextHistory } from './page-text'
 export { OfflineSession, type PageJournal } from './offline-session'
+export { validPlacement as validImagePlacement } from './image-publication'
