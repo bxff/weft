@@ -1,77 +1,16 @@
 // Compare two independent predictions against the same preserved stock
 // pixels. Never tune the camera or regenerate the references in this test.
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { crdtIdKey, RmDocument } from '@weft/rm-format'
-import { rasterizePaperProInk, readViewerInkArgb } from '@weft/rm-ink/paper-pro'
+import { camera, checkModel, compareRegions, digest, fixture, readInk, sampleScreen } from './tablet-pixels'
 import { inArchive } from '../src/lib/book-archive'
 import manifest from '../../../fixtures/tldraw-paint/manifest.json'
 import hashes from '../../../fixtures/tldraw-paint/screen/sha256.json'
+import changed from '../../../fixtures/tldraw-paint/changed/manifest.json'
 
 type Crop = NonNullable<typeof manifest[number]['pages'][number]['crop']>
 const dir = resolve(import.meta.dir, '../../../fixtures/tldraw-paint')
-const camera = { width: 2154, height: 1632, x: 1080, y: 12, scale: 1 }
-const digest = (data: Uint8Array) => createHash('sha256').update(data).digest('hex')
-function checked(name: string, hash: string) {
-    const data = readFileSync(resolve(dir, name))
-    assert.equal(digest(data), hash, name)
-    return data
-}
-
-function rgb(name: string, hash: string, { width, height }: { width: number; height: number }) {
-    const input = checked(name, hash)
-    assert.deepEqual([input.readUInt32BE(16), input.readUInt32BE(20)], [width, height], name)
-    const pixels = execFileSync('magick', ['png:-', '-depth', '8', 'rgb:-'], { input, maxBuffer: 16 << 20 })
-    assert.equal(pixels.length, 3 * width * height)
-    return pixels
-}
-
-// Full device resolution, including the blank margins around the marks.
-// Exclude the stock toolbar, scroll bar and page counter from all frames.
-function checkModel(bytes: Uint8Array, screen: Buffer) {
-    const doc = RmDocument.parse(bytes, { strictFraming: true })
-    const colors = new Map(doc.blocks.flatMap(block => block.type === 'sceneLineItem'
-        ? [[crdtIdKey(block.itemId), readViewerInkArgb(block.extraValueData)] as const] : []))
-    const strokes = [...doc.tree().walk()].flatMap(([id, line]) => {
-        if (line.kind !== 'line') return []
-        const argb = colors.get(crdtIdKey(id))
-        assert(argb !== undefined)
-        return [{ line, argb }]
-    })
-    const model = rasterizePaperProInk(strokes, camera)
-    let changed = 0, peak = 0, absolute = 0, shifted = 0, maskDelta = 0
-    for (let y = 36; y < 1488; y++) for (let x = 192; x < 1962; x++) {
-        const i = x + y * camera.width
-        let error = 0
-        for (let c = 0; c < 3; c++) {
-            const d = Math.abs(screen[3 * i + c]! - model[4 * i + c]!)
-            absolute += d
-            error = Math.max(error, d)
-        }
-        if (error) changed++
-        if ((screen[3 * i]! < 171) !== (model[4 * i]! < 171)) maskDelta++
-        if (Math.abs(screen[3 * i]! - model[4 * (i + 1)]!) > 8) shifted++
-        peak = Math.max(peak, error)
-    }
-    return { strokes: strokes.length, changed, peak, absolute, maskDelta, shifted }
-}
-
-// Nearest pixel at each saved browser pixel center, with no translation
-// search, filtering, screen-model data or PDF raster in this comparison.
-function sampleScreen(screen: Buffer, crop: Crop) {
-    const { width, height, x, y, scale } = crop
-    const pixels = Buffer.alloc(width * height * 3)
-    for (let v = 0; v < height; v++) for (let u = 0; u < width; u++) {
-        const i = Math.floor(camera.x + (u + 0.5 - x) / scale)
-        const j = Math.floor(camera.y + (v + 0.5 - y) / scale)
-        assert(i >= 192 && i < 1962 && j >= 36 && j < 1488)
-        for (let c = 0; c < 3; c++) pixels[3 * (u + v * width) + c] = screen[3 * (i + j * camera.width) + c]!
-    }
-    return pixels
-}
+const { checked, rgb } = fixture(dir)
 
 // Match the palette checker for the stock PDF, including the outlined edge
 // and the central 30 × 30 patch of all 78 swatches.
@@ -121,28 +60,7 @@ function palette(sdk: Buffer, actual: Buffer, screen: Buffer, { width, x, y }: C
 function compare(sdk: Buffer, screen: Buffer, crop: Crop) {
     const { width, height, name } = crop
     const actual = sampleScreen(screen, crop)
-    const dark = (p: Buffer, x: number, y: number) =>
-        x >= 0 && x < width && y >= 0 && y < height && p[3 * (x + y * width)]! < 171
-    const near = (p: Buffer, x: number, y: number) => {
-        for (let i = -2; i <= 2; i++) for (let j = -2; j <= 2; j++) if (dark(p, x + i, y + j)) return true
-        return false
-    }
-    function region(left: number, top: number, right: number, bottom: number) {
-        let both = 0, either = 0, miss = 0, extra = 0, shifted = 0, total = 0
-        for (let y = top; y < bottom; y++) for (let x = left; x < right; x++) {
-            const a = dark(sdk, x, y), b = dark(actual, x, y)
-            if (a || b) either++
-            if (a && b) both++
-            if (a && !b && !near(actual, x, y)) miss++
-            if (b && !a && !near(sdk, x, y)) extra++
-            if (a && !near(actual, x + 24, y + 18)) shifted++
-            const i = 3 * (x + y * width)
-            for (let k = i; k < i + 3; k++) total += Math.abs(sdk[k]! - actual[k]!)
-        }
-        assert(either > 0)
-        return { iou: both / either, miss, extra, shifted, mae: total / ((right - left) * (bottom - top) * 3) }
-    }
-
+    const { dark, region } = compareRegions(sdk, actual, crop)
     const grid = region(0, 0, width, height)
     const brushes = name.startsWith('brushes')
     const highlights = brushes ? region(0, 448, width, height) : undefined
@@ -197,7 +115,7 @@ for (const { book, pages, archiveSha256, devicePageSha256 } of manifest) {
             const screen = rgb('screen/' + name, frames.get(name)!, camera)
             assert(frames.delete(name))
             const sdk = rgb(name, crop.sha256, crop)
-            const model = checkModel(bytes, screen)
+            const model = checkModel(readInk(bytes), screen)
             const result = compare(sdk, screen, crop)
             console.log(JSON.stringify({ name, model, ...result }))
             // A one-native-pixel model shift must violate the peak budget.
@@ -228,3 +146,98 @@ for (const { book, pages, archiveSha256, devicePageSha256 } of manifest) {
     })
 }
 assert.equal(frames.size, 0)
+
+// Run the grid experiment against exactly the same browser crop as the
+// original palette, with the same native camera and unmodified checker.
+// USB import assigns new page IDs. Match the actual readback in page order.
+const flat = fixture(resolve(dir, 'changed'))
+const capture = (name: keyof typeof changed.sha256) => flat.rgb(name, changed.sha256[name], camera)
+const input = flat.checked('probe.rmdoc', changed.sha256['probe.rmdoc'])
+const next = [capture('palette.screen.png'), capture('tools.screen.png'), capture('recolored.screen.png')] as const
+await inArchive(new Blob([Uint8Array.from(input)]), new AbortController().signal, async archive => {
+    const content = [...archive.names].find(path => path.endsWith('.content'))!
+    const pages = JSON.parse(new TextDecoder().decode(await archive.read(content, 65536))).cPages.pages
+    assert.equal(pages.length, next.length)
+    assert.deepEqual(changed.device, changed.pages.map(p => p.sha256))
+    for (const [i, screen] of next.entries()) {
+        const bytes = await archive.read(content.slice(0, -8) + '/' + pages[i].id + '.rm', 2 << 20)
+        assert.equal(digest(bytes), changed.device[i])
+        const model = checkModel(readInk(bytes), screen)
+        console.log(JSON.stringify({ name: changed.pages[i]!.name, model }))
+        assert(model.peak <= 88 && model.absolute <= 1000 && model.over8 <= 1 && model.changed <= 500)
+        assert.equal(model.maskDelta, 0)
+        assert(model.shifted > 10000)
+    }
+})
+
+const crop = manifest[0]!.pages.find(p => p.crop?.name === 'palette.png')!.crop!
+const { grid, swatches } = compare(rgb(crop.name, crop.sha256, crop), next[0], crop)
+console.log(JSON.stringify({ name: 'grid', grid, swatches }))
+assert(grid.iou > 0.93 && grid.mae < 3 && grid.shifted > 10000)
+assert.equal(grid.miss + grid.extra, 0)
+assert(swatches)
+assert.equal(swatches.fill, 0)
+assert.equal(swatches.interior, 0)
+assert.equal(swatches.outline, 0)
+assert(swatches.mean < 2 && swatches.mae < 11 && swatches.peak < 160)
+
+const tools = flat.rgb('tools.sdk.png', changed.sha256['tools.sdk.png'], changed.tools)
+const sampled = sampleScreen(next[1], changed.tools)
+const pixels = (data: Buffer, x: number, y: number) => data.readUIntBE(3 * (x + y * changed.tools.width), 3)
+const { x, y } = changed.tools
+const peaks = [0, 0, 0, 0, 0, 0]
+const glyphs = [Infinity, Infinity]
+for (let col = 0; col < 13; col++) {
+    const px = -282 + 47 * col
+    const u = Math.floor(x + 1.25 * px)
+    for (const [row, py] of [99, 149, 191, 233, 419, 469].entries()) {
+        const expected = pixels(tools, u, Math.floor(y + 1.25 * py))
+        const actual = next[1].readUIntBE(3 * (Math.floor(camera.x + px * 226 / 144) +
+            Math.floor(camera.y + py * 226 / 144) * camera.width), 3)
+        for (const s of [0, 8, 16]) peaks[row] = Math.max(peaks[row]!, Math.abs(((expected >> s) & 255) - ((actual >> s) & 255)))
+    }
+    const ink = pixels(tools, u, Math.floor(y + 1.25 * 149))
+    for (const [row, py] of [280, 347].entries()) {
+        const v = Math.floor(y + 1.25 * py)
+        let exact = 0
+        for (let j = v - 24; j < v + 24; j++) for (let i = u - 23; i < u + 23; i++) {
+            if (pixels(tools, i, j) === ink && pixels(sampled, i, j) === ink) exact++
+        }
+        assert(exact < 800, 'Empty white-on-white cell')
+        glyphs[row] = Math.min(glyphs[row]!, exact)
+    }
+}
+console.log(JSON.stringify({ name: 'tools', peaks, glyphs }))
+assert.deepEqual(peaks, [0, 0, 0, 0, 1, 78])
+assert(glyphs[0]! >= 180 && glyphs[1]! >= 50)
+
+// Recolor the red solid-fill swatch to light violet after a browser reload.
+// Then draw one stroke on the tablet, close, and reopen. Compare the visible
+// page away from controls. The edited file carries a private device UUID.
+for (const offset of [0, 20]) {
+    const color = (frame: Buffer, col: number) => {
+        const u = Math.floor(camera.x + (-302 + col * 47 + offset) * 226 / 144)
+        const v = Math.floor(camera.y + (103 + 2 * 53) * 226 / 144)
+        return frame.readUIntBE(3 * (u + v * camera.width), 3)
+    }
+    assert.notEqual(color(next[0], 9), color(next[0], 7))
+    assert.equal(color(next[2], 9), color(next[0], 7))
+}
+const beforeClose = capture('pen-screen.png'), afterClose = capture('pen-reopened.png')
+let recolored = 0, penPixels = 0
+for (let v = 36; v < 1488; v++) for (let u = 192; u < 1962; u++) {
+    const at = 3 * (u + v * camera.width)
+    const pixel = (frame: Buffer) => frame.readUIntBE(at, 3)
+    if (pixel(next[0]) !== pixel(next[2])) {
+        assert(u >= 1265 && u <= 1337 && v >= 304 && v <= 376)
+        recolored++
+    }
+    if (pixel(next[2]) !== pixel(beforeClose)) {
+        assert(u >= 650 && u < 1490 && v >= 840 && v < 1160)
+        penPixels++
+    }
+    assert.equal(pixel(beforeClose), pixel(afterClose))
+}
+console.log(JSON.stringify({ name: 'edit', recolored, penPixels }))
+assert.equal(recolored, 4749)
+assert.equal(penPixels, 4323)
