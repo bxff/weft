@@ -1,4 +1,6 @@
 import { expect, test } from 'bun:test'
+import { imageCorners } from '@weft/rm-format'
+import { checkProjectionCapacity } from '../src/projection-capacity'
 import {
     BlockType, Pen, PenColor, type Line, ParagraphStyle, RmDocument, createRootText, insertText, insertFormatCode, RootTextWireConflict, crdtIdKey, linearizeRootText, rootTextCharPositions,
 } from '@weft/rm-format'
@@ -335,4 +337,57 @@ test('native paste, erase, Undo and a later move keep the pen colour and restore
     expect(doc.appendFrontier(above.parentId)).toEqual(above.itemId)
     const moved = RmDocument.parse(doc.serialize()).blocks.find(b => b.type === 'sceneLineItem' && b.line?.moveId)
     expect(moved?.type === 'sceneLineItem' && readViewerInkArgb(moved.extraValueData)).toBe(argb)
+})
+
+test('an unsavable image never consumes a batch or replaces an earlier pending edit', async () => {
+    const { session, journal, photos, fail } = open()
+    const vertices = [0, 0, 0, 0, 20, 0, 1, 0, 20, 10, 1, 1, 0, 10, 0, 1]
+    const insert = { type: 'insert-image' as const, assetUuid: authorUuid, filename: authorUuid + '.png', vertices }
+    const bytes = Uint8Array.of(1, 2, 3)
+    const narrow = (w: number) => [[0, 0], [1, 0], [1, 1], [0, 1]].flatMap(([u, v]) => [
+        200 + (u! - .5) * .6 * w - (v! - .5) * 80, 300 + (u! - .5) * .8 * w + (v! - .5) * 60, u!, v!,
+    ])
+    // Both are legal at the source. After centering, float32 rejects the
+    // first. The second still decodes but no longer matches its position.
+    expect(imageCorners(narrow(.001), [0, 1, 2, 2, 3, 0])).toBeNull()
+    expect(imageCorners(narrow(.01), [0, 1, 2, 2, 3, 0])).not.toBeNull()
+    for (const v of [narrow(.001), narrow(.01), vertices.map((x, i) => i % 4 === 2 ? .001 + .998 * x : x)]) {
+        const bad = { ...insert, vertices: v }
+        expect(() => checkProjectionCapacity(session.document, session.currentOverlay, [bad])).toThrow(/placement/)
+        await expect(session.insertJournalImage(bad, bytes)).rejects.toThrow(/placement/)
+        expect(journal.revision).toBe('0')
+        expect(photos).toHaveLength(0)
+    }
+    await session.insertJournalImage(insert, bytes)
+    const [id, image] = [...session.document.tree().walk()].find(([, item]) => item.kind === 'image')!
+    if (image.kind !== 'image') throw Error('Missing image')
+    const item = new RefResolver(session.document).toRef(id)!
+    const move = { type: 'move-image' as const, item, vertices: narrow(.001) }
+    const before = session.document.serialize()
+    for (const op of [move, { type: 'copy-ink' as const, item, source: { ...image, vertices: move.vertices } },
+        { type: 'restore-ink' as const, item, source: { ...image, vertices: move.vertices } }]) {
+        const batch = [stroke(1), op]
+        expect(() => checkProjectionCapacity(session.document, session.currentOverlay, batch)).toThrow(/placement/)
+        await expect(session.apply(batch)).rejects.toThrow(/placement/)
+        expect(session.pendingCount).toBe(0)
+        expect(session.document.serialize()).toEqual(before)
+    }
+    fail(true)
+    await expect(session.apply([stroke(1)])).rejects.toThrow('Storage full')
+    const draft = session.document.serialize()
+    // A second operation can move a just-created copy, whose original
+    // indices aren't in the visible scene yet.
+    const copy = { type: 'copy-ink' as const, item, source: image }
+    const next = applyOps(RmDocument.parse(draft), structuredClone(session.currentOverlay), [copy],
+        { authorUuid }).nativeIds!.get(copy)!
+    await expect(session.apply([copy, { ...move, item: next }])).rejects.toThrow(/placement/)
+    await expect(session.apply([move])).rejects.toThrow(/placement/)
+    expect(session.pendingCount).toBe(1)
+    expect(session.document.serialize()).toEqual(draft)
+    fail(false)
+    await session.savePending()
+    await session.apply([{ ...move, vertices: narrow(20) }])
+    expect(session.pendingCount).toBe(0)
+    expect(journal.revision).toBe('3')
+    expect(journal.overlay.shapes).toHaveLength(1)
 })

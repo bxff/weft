@@ -1454,7 +1454,10 @@ export class StudioController {
                 const lineSource = this.inkLineSources.get(key)
                 const lineChanged = item.kind === 'line' && live.type === 'draw' &&
                     (live.meta.rmArgb !== rmArgb || !lineSource || (lineSource !== item && !sameNativeLine(lineSource, item)))
-                if (selected?.has(existing) || this.pending.has(existing)) {
+                // Never leave an old full asset attached while a peer's
+                // registry change is waiting for the pointer to lift.
+                if ((selected?.has(existing) || this.pending.has(existing)) &&
+                    !(item.kind === 'image' && item.unsupportedAsset)) {
                     if (lineChanged || prev.dx !== off.dx || prev.dy !== off.dy || item.kind === 'image') {
                         this.pendingAnchorReflow = true
                         this.schedule()
@@ -1464,18 +1467,19 @@ export class StudioController {
                 let change: TLShapePartial | undefined
                 if (item.kind === 'image' && live.type === 'image') {
                     const frame = imageFrame(item)
-                    if (!frame) continue
-                    const readOnly = !!frame.mesh || !!this.paintColors?.opaqueImages.has(crdtIdKey(itemId))
+                    if (!frame && !item.unsupportedAsset) continue
+                    const readOnly = !!item.unsupportedAsset || !!frame?.mesh || !!this.paintColors?.opaqueImages.has(crdtIdKey(itemId))
                     const lockChanged = readOnly !== (live.meta.weftReadOnlyNative === true)
-                    const geometry = this.nativeImageGeometry(frame, off, live)
+                    const geometry = frame && this.nativeImageGeometry(frame, off, live)
                     const asset = live.props.assetId ? this.editor.getAsset(live.props.assetId) : undefined
                     // A pasted or duplicated image may still use the old asset.
                     // Rebind only the native placement to a fresh source record.
-                    const assetId = item.filename && (asset?.type !== 'image' || asset.props.name !== item.filename)
-                        ? this.createNativeImageAsset(item.filename, geometry?.w ?? live.props.w, geometry?.h ?? live.props.h)
-                        : live.props.assetId
+                    const assetId = item.unsupportedAsset ? null
+                        : item.filename && (asset?.type !== 'image' || asset.props.name !== item.filename)
+                            ? this.createNativeImageAsset(item.filename, geometry?.w ?? live.props.w, geometry?.h ?? live.props.h)
+                            : live.props.assetId
                     const uuid = bytesToUuidLE(item.uuid.value)
-                    const texture = frame.texture
+                    const texture = frame?.texture
                     const geometryChanged = geometry && (live.x !== geometry.x || live.y !== geometry.y ||
                         live.rotation !== geometry.rotation || live.props.w !== geometry.w || live.props.h !== geometry.h)
                     const previous = this.inkImageSources.get(key)
@@ -1491,7 +1495,7 @@ export class StudioController {
                         change = { id: existing, type: 'image', ...position, props: { w, h, assetId, ...texture },
                             ...(lockChanged && { isLocked: readOnly }),
                             meta: { ...live.meta, weftNativeImageUuid: uuid, weftAnchorX: off.dx, weftAnchorY: off.dy,
-                                weftImageMesh: frame.mesh, weftReadOnlyNative: readOnly,
+                                weftImageMesh: frame?.mesh ?? null, weftReadOnlyNative: readOnly,
                                 ...((sourceGeometryChanged || lockChanged) &&
                                     { weftNativeGeometry: Number(live.meta.weftNativeGeometry ?? 0) + 1 }) } }
                     }
@@ -1643,26 +1647,31 @@ export class StudioController {
         anchorOff?: { dx: number; dy: number },
     ): TLShapePartial<TLImageShape> | null {
         if (!item.filename) return null
+        if (item.unsupportedAsset && this.previewPhotos) throw Error('Incomplete photo preview')
         const filename = item.filename
         const frame = imageFrame(item)
         if (!frame) return null
         const geometry = this.nativeImageGeometry(frame, anchorOff ?? NO_ANCHOR)
         if (!geometry) return null
         const { w, h, ...position } = geometry
-        const assetId = this.createNativeImageAsset(filename, w, h)
-        // Admission is synchronous. Do not fetch assets for rejected shapes.
-        const load = () => { if (!this.disposed) return this.loadNativeImage(assetId, filename) }
-        if (this.previewPhotos) this.previewPhotos.push(load)
-        else queueMicrotask(load)
+        // A read-only shape with a full SDK asset can still be copied or
+        // downloaded. Keep the placement, but withhold unsupported pixels.
+        const assetId = item.unsupportedAsset ? null : this.createNativeImageAsset(filename, w, h)
+        if (assetId) {
+            const load = () => { if (!this.disposed) return this.loadNativeImage(assetId, filename) }
+            if (this.previewPhotos) this.previewPhotos.push(load)
+            else queueMicrotask(load)
+        }
+        const readOnly = !!item.unsupportedAsset || !!frame.mesh
         return {
             id,
             type: 'image',
             opacity: 1,
             ...position,
-            isLocked: !!frame.mesh,
+            isLocked: readOnly,
             props: { assetId, w, h, ...frame.texture },
             meta: { rmBrush: 'rm-image', weftNativeImageUuid: bytesToUuidLE(item.uuid.value),
-                weftImageMesh: frame.mesh, weftReadOnlyNative: !!frame.mesh,
+                weftImageMesh: frame.mesh, weftReadOnlyNative: readOnly,
                 weftAnchorX: anchorOff?.dx ?? 0, weftAnchorY: anchorOff?.dy ?? 0 },
         }
     }

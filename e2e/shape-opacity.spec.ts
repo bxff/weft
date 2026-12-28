@@ -120,7 +120,9 @@ test('browser opacity survives edits and reload without recoloring, hiding or re
     })
 })
 
-function nativeBook() {
+const crop = Uint8Array.of(17, 1, 36, 0, 0, 0, 0, 52, 0, 0, 0, 0, 68, 20, 0, 0, 0, 84, 30, 0, 0, 0)
+
+function nativeBook(restricted = false) {
     const authorUuid = crypto.randomUUID(), id = crypto.randomUUID()
     const first = crypto.randomUUID(), second = crypto.randomUUID()
     const doc = RmDocument.empty(authorUuid)
@@ -138,6 +140,10 @@ function nativeBook() {
         type: 'insert-image', assetUuid, filename,
         vertices: [50, 270, 0, 0, 250, 270, 1, 0, 250, 470, 1, 1, 50, 470, 0, 1],
     }], { authorUuid })
+    if (restricted) {
+        const entry = doc.blocks.find(b => b.type === 'sceneImageInfo')!.images[0]!
+        entry.flags = { ...entry.flags, value: crop }
+    }
     return zip([
         [id + '.metadata', JSON.stringify({ type: 'DocumentType' })],
         [id + '.content', JSON.stringify({ formatVersion: 1, pages: [first, second] })],
@@ -261,4 +267,35 @@ test('a drawing preference cannot fade a native highlighter, photo or root colum
     const restored = again.strokes.find(s => s.line.tool === Pen.HIGHLIGHTER_2)!
     expect(restored.argb).toBe(pen.argb)
     expect(restored.line.points).toEqual(pen.line.points)
+})
+
+test('a native registry crop never exposes the full photo to clipboard or export after reload', async ({ page, browser }) => {
+    const key = await createLibrary(page)
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Restricted.rmdoc', buffer: nativeBook(true), mimeType: 'application/zip',
+    })
+    const check = async (p: Page) => {
+        if (!await p.locator('[data-shape-type=device-text]').count()) await button(p, 'Next page').click()
+        await expect(p.getByRole('img', { name: 'Unsupported native photo' })).toBeVisible()
+        await expect(p.locator('[data-shape-type=image] img')).toHaveCount(0)
+        await debugEditor(p)
+        const info = await p.evaluate(() => {
+            const editor = (window as unknown as Debug).editor
+            const shape = editor.getCurrentPageShapes().find(s => s.type === 'image')!
+            const content = editor.getContentFromCurrentPage([shape.id])
+            return { locked: shape.isLocked, asset: shape.props.assetId, files: content?.assets.length }
+        })
+        expect(info).toEqual({ locked: true, asset: null, files: 0 })
+        const { bytes } = await downloadProjection(p)
+        const doc = RmDocument.parse(bytes, { strictFraming: true })
+        const entry = doc.blocks.find(b => b.type === 'sceneImageInfo')!.images[0]!
+        expect(Array.from(entry.flags.value)).toEqual(Array.from(crop))
+        expect(nativePlacement(bytes).vertices).toEqual([50, 270, 0, 0, 250, 270, 1, 0, 250, 470, 1, 1, 50, 470, 0, 1])
+    }
+    await openEditor(page, 'Restricted')
+    await check(page)
+    await syncEditor(page)
+    await button(page, 'Close').click()
+    await expect(button(page, 'Restricted')).toBeVisible()
+    await freshEditor(browser, key, 'Restricted', check)
 })

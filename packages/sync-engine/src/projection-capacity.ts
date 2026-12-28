@@ -1,5 +1,5 @@
 import { crdtIdKey, type RmDocument } from '@weft/rm-format'
-import { applyOps, type LocalOp } from './apply-ops'
+import { applyOps, checkImageEdits, type LocalOp } from './apply-ops'
 import type { OverlayDocument } from './types'
 import { RefResolver } from './refs'
 
@@ -17,6 +17,7 @@ const nativeRecords = nativeBytes / 256 // device/revisions/src/ink/native.rs
  * prefix), frame headers, portable references and an author registration.
  * Replaced lines leave a tombstone but shed their packed point data. */
 export function checkProjectionCapacity(doc: RmDocument, overlay: OverlayDocument, ops: LocalOp[]) {
+    checkImageEdits(doc, ops)
     const changed = new Set<string>()
     const ordered = new Set<string>()
     let incoming = 0, sources = 0, history = 0, points = 0, extra = 0

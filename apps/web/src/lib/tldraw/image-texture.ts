@@ -1,4 +1,4 @@
-import { imageCorners } from '@weft/rm-format'
+import { imageRectangle, matchesImageRectangle } from '@weft/rm-format'
 import type { TLImageShape } from 'tldraw'
 
 type Texture = Pick<TLImageShape['props'], 'flipX' | 'flipY' | 'crop'>
@@ -26,25 +26,11 @@ export function imageTexture(v: number[]): Texture | undefined {
     return { flipX, flipY, crop: full ? null : { topLeft, bottomRight } }
 }
 
-/** The tablet labels the corners by texture coordinate. Use the same
- * diagonal midpoint and edge lengths. The editor needs positive extents,
- * so express a reflected native basis through the texture's flip flags. */
 export function imageFrame({ vertices: v, indices }: ImageMesh): ImageFrame | undefined {
-    const corners = imageCorners(v, indices)
-    if (corners) {
-        const a = corners[0] * 4, b = corners[1] * 4, c = corners[2] * 4
-        const flipX = corners[1] === 0 || corners[2] === 0
-        const x = (v[b]! - v[a]!) * (flipX ? -1 : 1)
-        const y = (v[b + 1]! - v[a + 1]!) * (flipX ? -1 : 1)
-        const dx = v[c]! - v[b]!, dy = v[c + 1]! - v[b + 1]!
-        const flipY = x * dy - y * dx < 0
-        const ratio = Math.hypot(dx, dy) / Math.hypot(x, y)
-        const origin = { x: (v[a]! + v[c]! - x + y * ratio) / 2, y: (v[a + 1]! + v[c + 1]! - y - x * ratio) / 2 }
-        return {
-            origin, right: { x: origin.x + x, y: origin.y + y },
-            bottom: { x: origin.x - y * ratio, y: origin.y + x * ratio },
-            texture: { flipX, flipY, crop: null }, mesh: null,
-        }
+    const frame = imageRectangle(v, indices)
+    if (frame) {
+        const { flipX, flipY, ...points } = frame
+        return { ...points, texture: { flipX, flipY, crop: null }, mesh: null }
     }
     // Retain the actual triangles of an unfamiliar placement for read-only
     // display. Never turn an arbitrary mesh into a new rectangular photo.
@@ -135,5 +121,22 @@ export function imageVertices(source: number[], corners: Point[], texture: Textu
             if (texture.flipY !== current.flipY) vertices[i + 3] = 1 - source[i + 3]!
         }
     }
+    // Legacy meshes are display-only. Never promote a crop to a full photo.
+    if (frame.mesh || texture.crop) return vertices
+
+    // Flipping can pick a different texture edge to determine the angle.
+    const faithful = () => matchesImageRectangle(vertices, indices, corners, texture)
+    if (faithful()) return vertices
+
+    // Keep UV residuals and triangle slots. Only replace XY residuals
+    // when carrying them through the gesture loses the requested pose.
+    for (let i = 0; i < vertices.length; i += 4) {
+        const right = (vertices[i + 2]! > 0.5) !== texture.flipX
+        const bottom = (vertices[i + 3]! > 0.5) !== texture.flipY
+        const corner = corners[bottom ? (right ? 2 : 3) : (right ? 1 : 0)]!
+        vertices[i] = corner.x
+        vertices[i + 1] = corner.y
+    }
+    if (!faithful()) throw new RangeError('This photo cannot keep its position on the tablet. Resize, move or undo it.')
     return vertices
 }

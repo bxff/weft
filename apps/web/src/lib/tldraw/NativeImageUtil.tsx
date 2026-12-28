@@ -39,11 +39,22 @@ export class NativeImageUtil extends ImageShapeUtil {
     }
 
     override component(shape: TLImageShape) {
+        if (shape.meta.weftReadOnlyNative && !shape.props.assetId) {
+            const { w, h } = shape.props
+            return <HTMLContainer style={{ width: w, height: h }}>
+                <svg width={w} height={h} viewBox="0 0 180 40" role="img" aria-label="Unsupported native photo">
+                    <rect width="180" height="40" fill="#eee" />
+                    <text x="90" y="24" textAnchor="middle" fill="#333" fontSize="12">Unsupported native photo</text>
+                </svg>
+            </HTMLContainer>
+        }
         const mesh = shape.meta.weftImageMesh as ImageMesh | null
         return mesh ? <NativePreview shape={shape} mesh={mesh} /> : super.component(shape)
     }
 
     override async toSvg(shape: TLImageShape, ctx: SvgExportContext) {
+        if (shape.meta.weftReadOnlyNative && !shape.props.assetId)
+            throw Error('Cannot export a photo with unsupported native settings.')
         const mesh = shape.meta.weftImageMesh as ImageMesh | null
         if (!mesh) return super.toSvg(shape, ctx)
         const { w, h, assetId } = shape.props

@@ -292,6 +292,14 @@ The modeled page test covers 13 colors × 4 opaque fill styles × 4 quarter turn
 
 The cross-tool scene uses 13 columns, white marks over a dark control, real pen-tool input streams, two text roles and two highlighter backgrounds. It checks a fresh profile after syncing each scene. Chromium and Firefox selected the SDK's sRGB highlights. WebKit rendered its Display P3 strokes. The native custom-color field carries sRGB. Even on an sRGB screen, a stock highlighter cannot brighten black like the SDK's separate upper layer. The test checks the native blend independently for both backgrounds. See [browser coverage](../e2e/shape-paint.spec.ts), [native samples](../apps/web/src/lib/tldraw/native-paint.test.ts) and [older CLI pages](../apps/cli/test/shapes.test.ts).
 
+## Native photo placements
+
+An ordinary image keeps its asset reference, triangle indices, UV order and flips. Weft reconstructs all four corners after float32 storage and bounds positional error at 0.01 native units for a new rectangle. An extreme aspect ratio or distant placement can exceed this precision even when the source coordinates worked. Reject that operation before it enters the retry queue. Preserve earlier pending edits. The user can move or resize the image and retry.
+
+An unfamiliar image registry rectangle can hide part of the original file even with full UV coordinates. A locked placeholder identifies an unsupported placement. Weft withholds its pixels from the editor asset, clipboard, preview and rendered export. The original file remains in the notebook. Native downloads preserve the placement and registry, so a native archive is not a redacted copy. Existing nonrectangular meshes remain display-only.
+
+[Browser regressions](../e2e/shape-opacity.spec.ts) import a synthetic archive with a registry crop, inspect the clipboard selection and reopen in a fresh profile. They compare the original vertices and registry bytes in both native downloads. These tests and the [remote photo check](../e2e/photo-refresh.spec.ts) passed in Chromium, Firefox and WebKit. They do not establish on-device photo color accuracy.
+
 ## Moving stock pen marks
 
 The tablet's native v2 Fineliner can declare minimum version 2. On a translation, Weft adds the page displacement directly to the native samples and rounds once to the format's float32 coordinates. The editor's compressed relative path previously moved points by slightly different amounts, up to 0.0585 native units on the disposable pen stroke. A move replaces the live placement and retains its original move ID. Speed, direction, pressure, thickness, color, tag bytes, layer and ordering stay intact. The same rule applies to an unchanged stroke moved by its parent group, including a child translated along a rotated parent's axis. A new path, rotation or resize still needs new geometry. Unknown line headers now survive a baked move, but the meaning of unknown fields is unverified.

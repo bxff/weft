@@ -1,5 +1,5 @@
 import { assertNoOpaqueRootText, RmDocument } from '@weft/rm-format'
-import { applyOps, hasUnresolvedLayer, type ApplyResult, type InkTransform, type NativeReplacement, type LocalOp } from './apply-ops'
+import { applyOps, checkImageEdits, hasUnresolvedLayer, type ApplyResult, type InkTransform, type NativeReplacement, type LocalOp } from './apply-ops'
 import { checkText, requireTextLayout, textFits } from './page-text'
 import { itemRefKey, type ItemRef, type OverlayDocument } from './types'
 
@@ -138,6 +138,7 @@ export class OfflineSession {
     insertJournalImage(op: Extract<LocalOp, { type: 'insert-image' }>, bytes: Uint8Array) {
         return this.enqueue(() => {
             if (this.pending.length) throw Error('Save pending edits before adding a photo')
+            checkImageEdits(this.base.doc, [op])
             return this.commit([op], bytes)
         })
     }
@@ -147,6 +148,13 @@ export class OfflineSession {
     apply(ops: LocalOp[], onApplied?: () => void) {
         return this.enqueue(async () => {
             for (const op of ops) this.validate(op)
+            const doc = ops.some(op => op.type === 'move-image') ? this.document : this.base.doc
+            if (checkImageEdits(doc, ops)) {
+                // Provisional photo IDs can refer to earlier operations in
+                // the same batch. Do not mutate the retry queue during trial.
+                const trial = RmDocument.parse(doc.serialize())
+                applyOps(trial, structuredClone(this.currentOverlay), ops, { authorUuid: this.journal.authorUuid })
+            }
             this.pending.push(...ops)
             this.invalidate()
             await this.commit(this.pending, undefined, onApplied)
@@ -170,6 +178,7 @@ export class OfflineSession {
                     this.invalidate()
                 })
                 if (this.pending.length === start) return { result }
+                if (checkImageEdits(before, this.pending.slice(start))) this.current()
                 await this.commit()
                 // A concurrent tab can force a different writer at commit.
                 // Only this saved pair contains the final character IDs.

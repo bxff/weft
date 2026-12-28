@@ -230,7 +230,13 @@ export function buildTree(input: Iterable<RmBlock>, readOnly = false): SceneTree
     }
     for (const image of imageItems) {
         const uuid = image.uuid.value
-        image.filename = uuid.length === 16 ? tree.imageRegistry.get(bytesToUuidLE(uuid))?.filename.value ?? null : null
+        const entry = uuid.length === 16 ? tree.imageRegistry.get(bytesToUuidLE(uuid)) : undefined
+        image.filename = entry?.filename.value ?? null
+        // A separate registry crop can coexist with an ordinary full-UV
+        // placement. Resolve the winning flags before exposing the pixels.
+        const flags = entry?.flags.value
+        if (flags && (flags.length !== 2 || flags[0] !== 17 || flags[1] !== 0)) image.unsupportedAsset = true
+        else delete image.unsupportedAsset
     }
     return tree
 }

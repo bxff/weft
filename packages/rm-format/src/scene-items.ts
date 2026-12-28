@@ -168,6 +168,8 @@ export interface Image {
     indices: number[]
     /** Asset filename resolved from the SceneImageInfo block at tree build. */
     filename: string | null
+    /** View-only. The resolved registry may restrict which pixels can be shown. */
+    unsupportedAsset?: true
 }
 
 export type SceneItem = Line | Group | Text | GlyphRange | Image
