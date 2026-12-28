@@ -42,7 +42,7 @@
         </div>
     </div>
     <div class="copy">
-        <h2 id="mac-heading">Try Weft without installing anything on your tablet</h2>
+        <h2 id="mac-heading">Try Weft on macOS without installing anything on your tablet</h2>
         <p>
             The Mac trial opens your reMarkable desktop library locally.
             It never uploads your notes, PDFs or drafts to Weft.

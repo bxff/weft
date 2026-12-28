@@ -63,7 +63,7 @@ for (const allowed of [true, false]) {
 
 test('the Mac preview opens the setup guide without requiring sign-in', async ({ page, request }) => {
     await page.goto('/#mac')
-    const mac = page.getByRole('region', { name: 'Try Weft without installing anything on your tablet' })
+    const mac = page.getByRole('region', { name: 'Try Weft on macOS without installing anything on your tablet' })
     await expect(mac).toBeInViewport()
     await expect(mac).toContainText('Run in Terminal. Next time, type try-weft.')
     await expect(mac.getByRole('button')).toHaveCount(1)
