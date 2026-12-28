@@ -377,6 +377,7 @@ function paintOrder(doc: RmDocument) {
         let bounds: Map<string, number> | undefined
         let writers: Map<number, string> | undefined
         const siblings = (a: Origin, b: Origin, i: number) => {
+            if (a.type === 'sceneGroupItem' || b.type === 'sceneGroupItem') return false
             if (!anchored || !crdtIdEquals(a.leftId, b.leftId) || !crdtIdEquals(a.rightId, b.rightId)) return false
             // On an empty layer both origins are zero. Only accept a
             // tied initial clock from two distinct registered writers.
@@ -395,8 +396,10 @@ function paintOrder(doc: RmDocument) {
             const right = isEndMarker(a.rightId) ? run.length : bounds.get(crdtIdKey(a.rightId))
             return left !== undefined && right !== undefined && left < i - 1 && right > i
         }
-        const chain = run.every((b, i) => b && b.type !== 'sceneGroupItem' &&
-            (!i || linked(run[i - 1]!, b) || siblings(run[i - 1]!, b, i)))
+        // A nested group occupies one slot in its parent. A direct link to
+        // that slot survives writer sorting even if the file order changes.
+        const gap = run.findIndex((b, i) => !b || (i > 0 && !linked(run[i - 1]!, b) && !siblings(run[i - 1]!, b, i)))
+        const chain = gap === -1
         // An unknown first gap (for example a compact erase) cannot
         // prove a predecessor. Use the successor for the entire layer
         // so two adjacent moves never claim the same gap.
@@ -417,7 +420,7 @@ function paintOrder(doc: RmDocument) {
             // When inserting before each tombstone, keep its immediate predecessor.
             // A new copy can sit between two records that still link to each other.
             if (!forced && left && next && linked(left, next)) right = next
-            if (!left || !right || left.type === 'sceneGroupItem' || left.deletedLength > 1 || (!forced && !linked(left, right))) continue
+            if (!left || !right || left.deletedLength > 1 || (!forced && !linked(left, right))) continue
             const to = crdtIdKey(right.itemId)
             const from = crdtIdKey(left.itemId)
             // Writer sorting can move a bounded placement away from the
@@ -425,7 +428,11 @@ function paintOrder(doc: RmDocument) {
             const previous = items.get(crdtIdKey(left.leftId))
             const split = crdtIdEquals(left.rightId, right.itemId) && previous?.deletedLength === 1 &&
                 crdtIdEquals(previous.parentId, parentId) && linked(previous, right)
-            if (chain || split || rank.get(to) === rank.get(from)! + (left.deletedLength ? 0 : 1)) slots.set(forced ? to : from, forced ? left : right)
+            // A later ambiguous gap does not invalidate an earlier direct
+            // link. Only use this prefix when the layer has a known start
+            // and no compact erasures, so the two index spaces coincide.
+            if (chain || (anchored && i < gap) || split || rank.get(to) === rank.get(from)! + (left.deletedLength ? 0 : 1))
+                slots.set(forced ? to : from, forced ? left : right)
         }
     }
 

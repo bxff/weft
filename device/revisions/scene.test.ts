@@ -1,3 +1,4 @@
+import { addInkGroup } from '../../fixtures/text-group'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { flowSeeds } from '../../scripts/flow-seeds'
@@ -871,6 +872,60 @@ function addImage(doc: RmDocument, author: string, uuid: string, register = true
         indices: [0, 1, 2, 2, 3, 0],
     }, { authorUuid: author })
 }
+
+test('concurrent drags keep ink and photos on either side of a nested group', () => {
+    for (const sorted of [false, true]) for (const photo of [false, true]) {
+        const doc = RmDocument.empty(owner)
+        const bottom = photo ? addImage(doc, owner, localImage) : doc.appendLine(line(0), { authorUuid: owner })
+        const group = addInkGroup(doc, owner)
+        doc.appendLine({ ...line(0), color: PenColor.BLUE }, { authorUuid: owner, parentId: group.nodeId })
+        const top = doc.appendLine({ ...line(0), color: PenColor.RED }, { authorUuid: owner })
+        doc.appendLine({ ...line(0), color: PenColor.GREEN }, { authorUuid: owner })
+        if (sorted) doc.normalizeLayout()
+        const { base, local, head } = branches(doc)
+        const lower = new RefResolver(doc).toRef(bottom.itemId)!
+        const upper = new RefResolver(doc).toRef(top.itemId)!
+        applyOps(local, { shapes: [] }, [bottom.type === 'sceneImageItem'
+            ? { type: 'move-image', item: lower, vertices: bottom.image!.vertices.map((v, i) => i % 4 ? v : v + 1) }
+            : { type: 'transform-ink', items: [{ ref: lower, points: line(1).points, translation: { x: 1, y: 0 } }] }],
+            { authorUuid: tablet })
+        applyOps(head, { shapes: [] }, [{ type: 'transform-ink',
+            items: [{ ref: upper, points: line(2).points, translation: { x: 2, y: 0 } }] }], { authorUuid: relay })
+        const result = replay(base, [local, head], undefined, true)
+        expect(result.pending).toEqual([])
+        for (const page of [result.page!, RmDocument.parse(result.checkpoint!)]) {
+            const marks = [...page.tree().walk()].flatMap(([, item]) =>
+                item.kind === 'line' ? [[item.color, item.points[0]!.x]]
+                : item.kind === 'image' ? [[item.filename, item.vertices[0]]] : [])
+            expect(marks).toEqual([
+                [photo ? localImage + '.png' : PenColor.BLACK, 1], [PenColor.BLUE, 0], [PenColor.RED, 2], [PenColor.GREEN, 0],
+            ])
+        }
+    }
+})
+
+test('an unrelated group sharing a gap cannot reorder a directly linked run', () => {
+    for (const side of ['before', 'after'] as const) {
+        const doc = RmDocument.empty(owner)
+        const lower = doc.appendLine(line(1), { authorUuid: owner })
+        const group = addInkGroup(doc, owner)
+        doc.appendLine(line(2), { authorUuid: owner, parentId: group.nodeId })
+        const upper = doc.appendLine(line(3), { authorUuid: side === 'before' ? owner : tablet })
+        const limit = side === 'before' ? upper : doc.appendLine(line(4), { authorUuid: owner })
+        const other = addInkGroup(doc, owner)
+        doc.appendLine(line(5), { authorUuid: owner, parentId: other.nodeId })
+        doc.appendLine(line(6), { authorUuid: relay }).leftId = limit.itemId
+        const ref = new RefResolver(doc).toRef((side === 'before' ? lower : upper).itemId)!
+        doc.normalizeLayout()
+        const page = RmDocument.parse(doc.serialize())
+        const order = (d: RmDocument) => [...d.tree().walk()].flatMap(([, item]) =>
+            item.kind === 'line' ? [item.points[0]!.x] : [])
+        const expected = order(page).map(x => x === (side === 'before' ? 1 : 3) ? 9 : x)
+        applyOps(page, { shapes: [] }, [{ type: 'transform-ink', items: [{ ref, points: line(9).points }] }],
+            { authorUuid: tablet })
+        expect(order(RmDocument.parse(page.serialize()))).toEqual(expected)
+    }
+})
 
 test('unassigned timestamps stay on the original strokes and photos', () => {
     const initial = RmDocument.empty(owner)
