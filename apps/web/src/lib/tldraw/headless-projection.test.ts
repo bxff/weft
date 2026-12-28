@@ -144,3 +144,21 @@ test('old head details and label cuts are independently reproducible when both a
         expect(hash('contour:0')).toBe(shaft)
     }
 })
+
+test('dotted checks use the mounted endpoint while verifying the historical contour against its own key', () => {
+    const project = createHeadlessProjector(() => { throw Error('Unexpected font') })
+    const transform = Mat.Translate(origin.x, origin.y).rotate(origin.rotation)
+    const base = { ...GeoShapeUtil.prototype.getDefaultProps(), w: 65.36, h: 41, scale: 1.125, size: 'xl' as const,
+        geo: 'check-box' as const, dash: 'dotted' as const, fill: 'none' as const }
+    const check = { ...origin, type: 'geo' as const, props: base }
+    const key = projectionRevision('geo', transform, base, undefined, true)
+    const old = project(check, key)
+    const current = project(check)
+    expect(old.renderRevision).toBe(key)
+    expect(current.renderRevision).not.toBe(key)
+    expect(old.parts.length).toBe(current.parts.length + 1)
+    expect(old.parts.slice(0, -1)).toEqual(current.parts)
+    for (const props of [{ ...base, geo: 'rectangle' as const }, { ...base, dash: 'solid' as const }]) {
+        expect(project({ ...check, props }).renderRevision).toBe(projectionRevision('geo', transform, props, undefined, true))
+    }
+})

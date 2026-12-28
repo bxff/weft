@@ -76,7 +76,22 @@ export function splitDashRun(points: Xy[], width: number, on: number, off: numbe
     return result
 }
 
-function outline(path: PathBuilder, style: TLDefaultDashStyle, width: number, id: string): PathRun[] {
+// A short dotted segment can stop exactly at the start of a second dot.
+// SVG uses float32 coordinates and dash intervals. In double precision a
+// rounding remainder can therefore add or remove a whole round cap.
+export function dottedSegment(points: Xy[], width: number, on: number, off: number, offset: number) {
+    const runs = splitDashRun(points, width, on, off, offset, true)
+    if (points.length !== 2 || !(on > offset && offset > 0 && off > 0) || !runs.length) return runs
+    const a = points[0]!, b = points[1]!
+    if (Math.abs(Vec.Dist(a, b) - (on - offset + off)) > 1e-9) return runs
+    const f = Math.fround
+    const x = f(f(b.x) - f(a.x)), y = f(f(b.y) - f(a.y))
+    const length = f(Math.sqrt(f(f(x * x) + f(y * y))))
+    const end = f(f(on) - f(offset)) + f(off)
+    return length > end ? [runs[0]!, dot(b, width)] : [runs[0]!]
+}
+
+function outline(path: PathBuilder, style: TLDefaultDashStyle, width: number, id: string, checkDots = false): PathRun[] {
     if (style === 'none') return []
     if (style === 'draw' || style === 'solid') {
         const d = style === 'draw' ? path.toDrawD({ strokeWidth: width, randomSeed: id }) : path.toD()
@@ -92,12 +107,13 @@ function outline(path: PathBuilder, style: TLDefaultDashStyle, width: number, id
         if (!isValidElement<Segment>(child) || child.type !== 'path') throw Error('Unexpected tldraw dash run')
         const { d, strokeDasharray, strokeDashoffset } = child.props
         const [on, off] = strokeDasharray.split(' ').map(Number)
-        return flattenSvgD(d, 0.04).flatMap(points =>
-            splitDashRun(points, width, on!, off!, Number(strokeDashoffset), style === 'dotted'))
+        return flattenSvgD(d, 0.04).flatMap(points => checkDots && style === 'dotted'
+            ? dottedSegment(points, width, on!, off!, Number(strokeDashoffset))
+            : splitDashRun(points, width, on!, off!, Number(strokeDashoffset), style === 'dotted'))
     })
 }
 
-export function geometryRuns(geometry: Geometry2d, style: TLDefaultDashStyle, width: number, id: string, fill: boolean) {
+export function geometryRuns(geometry: Geometry2d, style: TLDefaultDashStyle, width: number, id: string, fill: boolean, checkDots = false) {
     const runs: PathRun[] = []
     // x-box and check-box expose several children backed by the same path.
     const seen = new Set<PathBuilder>()
@@ -114,7 +130,7 @@ export function geometryRuns(geometry: Geometry2d, style: TLDefaultDashStyle, wi
                     ? path.toDrawD({ strokeWidth: width, randomSeed: id, passes: 1, offset: 0, onlyFilled: true })
                     : path.toD({ onlyFilled: true })
                 for (const points of flattenSvgD(d, 0.12)) runs.push({ points, width })
-            } else runs.push(...outline(path, style, width, id))
+            } else runs.push(...outline(path, style, width, id, checkDots))
         } else if ((fill || style !== 'none') && node.vertices.length > 1) {
             const points = [...node.vertices]
             if (node.isClosed) points.push(points[0]!)
