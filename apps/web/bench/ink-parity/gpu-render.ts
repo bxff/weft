@@ -22,7 +22,7 @@ const render: Render = async (input, png, view, [left, top, right, bottom]) => {
   context.drawImage(image, 0, 0);
   image.close();
   const stock = context.getImageData(0, 0, canvas.width, canvas.height).data;
-  mesh.load(strokes);
+  mesh.load(strokes, view.scale, view.landscape);
   const mismatch = compare(view, stock, [left, top, right, bottom], "tablet");
   if (mismatch) throw Error(JSON.stringify(mismatch));
   return "mesh";
@@ -88,23 +88,26 @@ function explore({ strokes, camera }: Scene) {
     );
     if (mismatch) return { ...mismatch, step };
   }
-  mesh.load(strokes, camera.scale);
+  mesh.load(strokes, camera.scale, camera.landscape);
   const mismatch =
     frame("load", strokes, camera) ??
     frame("pan", strokes, { ...camera, y: camera.y - 1 }) ??
+    // The first pan fills a padded buffer. The next pan can reuse its rows.
+    frame("pan-reuse", strokes, { ...camera, y: camera.y - 2 }) ??
     frame("zoom", strokes, other) ??
+    frame("turn", strokes, { ...camera, landscape: !camera.landscape }) ??
     frame("return", strokes, camera);
   if (mismatch) return mismatch;
   if (strokes.length > 1) {
     const fewer = strokes.slice(0, -1);
-    mesh.load(fewer, camera.scale);
+    mesh.load(fewer, camera.scale, camera.landscape);
     const removed = frame("remove", fewer, camera);
     if (removed) return removed;
-    mesh.load(strokes, camera.scale);
+    mesh.load(strokes, camera.scale, camera.landscape);
     const restored = frame("restore", strokes, camera);
     if (restored) return restored;
     const reversed = strokes.slice().reverse();
-    mesh.load(reversed, camera.scale);
+    mesh.load(reversed, camera.scale, camera.landscape);
     return frame("reorder", reversed, camera);
   }
 }

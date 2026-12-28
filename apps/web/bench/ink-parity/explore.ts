@@ -36,6 +36,7 @@ function readCase(scene: Scene & Origin & { gpu?: boolean }) {
   const { camera: v, strokes } = scene;
   if (
     !v ||
+    (v.landscape !== undefined && typeof v.landscape !== "boolean") ||
     ![v.x, v.y, v.width, v.height].every(Number.isSafeInteger) ||
     v.width < 1 ||
     v.height < 2 ||
@@ -185,6 +186,21 @@ function check({ strokes, camera }: Scene) {
       for (let i = 0; i < pixels.length; i++) if (pixels[i] === 0xffffffff) pixels[i] = 0;
     }
     const issue = compare(mode, expected, out, { left: 0, top, right: width, bottom: end });
+    if (issue) return issue;
+  }
+
+  // A stationary nib can change width or pressure before it moves. Removing
+  // those earlier samples must leave the opening edge in the same place.
+  // This catches bugs that agree across the worker and the JS implementation.
+  for (const stroke of strokes) {
+    const { points, tool } = stroke.line;
+    if (tool !== Pen.PAINTBRUSH_2 && tool !== Pen.MARKER_2) continue;
+    const a = points[0]!;
+    const moving = points.findIndex(p => p.x !== a.x || p.y !== a.y);
+    if (moving < 2) continue;
+    const reduced = { ...stroke, line: { ...stroke.line, points: points.slice(moving - 1) } };
+    const issue = compare("stationary nib", rasterizePaperProInk([reduced], camera),
+      rasterizePaperProInk([stroke], camera));
     if (issue) return issue;
   }
 

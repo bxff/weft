@@ -33,10 +33,16 @@ const brushes = Array.from({ length: Pen.UNDEFINED }, (_, id) => id as Pen).flat
   return colors.length ? [{ tool, colors }] : [];
 });
 
-export function explorer(seed: number) {
+export function explorer(seed: number, mode: "viewport" | "fixture" = "viewport") {
   const { random, int, pick } = choices(seed);
   const zoom = () => pick([0.5, 0.75, 45 / 52, 1, 1, 1.375, 1.5, 2, 3, 5, 0.4 + random() * 3]);
-  const phase = () => pick([0, 0.5, 0.5 - 2 ** -12, 0.5 + 2 ** -12, random()]);
+  const phase = () => {
+    // Keep the on-device fixture stream stable. In new searches also sample
+    // the two float32 neighbours of a pixel centre.
+    const phases = [0, 0.5, 0.5 - 2 ** -12, 0.5 + 2 ** -12, random()];
+    if (mode === "viewport") phases.push(0.5 - 2 ** -25, 0.5 + 2 ** -24);
+    return pick(phases);
+  };
   const length = () => pick([0.25, 1, 4, 16, 32, 30 * random()]);
   function sample(x: number, y: number): Point {
     return {
@@ -65,7 +71,9 @@ export function explorer(seed: number) {
       const angle = pick([(int(8) * Math.PI) / 4, random() * 2 * Math.PI, Math.PI * 2 ** -int(16)]);
       const d = length();
       const next = sample(prev.x + Math.cos(angle) * d, prev.y + Math.sin(angle) * d);
-      points.push(pick([next, next, next, next, a, prev, sample(prev.x, prev.y)]));
+      const options = [next, next, next, next, a, prev, sample(prev.x, prev.y)];
+      if (mode === "viewport") options.push(sample(a.x, a.y));
+      points.push(pick(options));
     }
     const line = {
       kind: "line" as const,
@@ -87,13 +95,16 @@ export function explorer(seed: number) {
       const scale = zoom();
       const width = 97,
         height = 81;
+      const landscape = mode === "viewport" && !!int(2);
+      const [tileWidth, tileHeight] = landscape ? [1080, 810] : [810, 1080];
       const camera = {
         width,
         height,
         scale,
         rasterScale: scale,
-        x: (width >> 1) - pick([0, 810, -810, int(1200) - 600, int(1000)]),
-        y: (height >> 1) - pick([1080, 0, int(2160), int(34000)]),
+        landscape,
+        x: (width >> 1) - pick([0, tileWidth, -tileWidth, int(1200) - 600, int(1000)]),
+        y: (height >> 1) - pick([tileHeight, 0, int(2160), int(34000)]),
       };
       return { camera, strokes: Array.from({ length: 1 + int(3) }, () => stroke(camera)) };
     }
@@ -103,7 +114,7 @@ export function explorer(seed: number) {
     const points = current.line.points.slice();
     const j = int(points.length);
     const p = points[j]!;
-    switch (int(8)) {
+    switch (int(11)) {
       case 0:
         return { camera, strokes: [...strokes, stroke(camera)] };
       case 1:
@@ -129,9 +140,31 @@ export function explorer(seed: number) {
       case 4:
         points[j] = pick(points);
         break;
-      case 5:
-        points.push(points[0]!);
+      case 5: {
+        const start = points[0]!;
+        points.push(int(2) ? start : sample(start.x, start.y));
         break;
+      }
+      case 7: {
+        // The same position can be recorded at a different pressure or speed.
+        const start = points[0]!;
+        points.unshift(sample(start.x, start.y));
+        break;
+      }
+      case 8:
+        return { strokes, camera: { ...camera, landscape: !camera.landscape } };
+      case 9: {
+        // Move a nib onto a seam, including steps which survive the file
+        // round trip but collapse after projection into a native tile.
+        const axis = pick(["x", "y"] as const);
+        const offset = pick([0, 2 ** -24, -(2 ** -24), 0.5, -0.5]) / camera.scale;
+        const moved = points.map(q => ({ ...q, [axis]: Math.fround(q[axis] - p[axis] + offset) }));
+        moved.splice(j + 1, 0, { ...p, [axis]: Math.fround(offset + 2 ** -22) });
+        return {
+          strokes: strokes.map((s, k) => k === i ? { ...s, line: { ...s.line, points: moved } } : s),
+          camera: { ...camera, [axis]: (axis === "x" ? camera.width : camera.height) >> 1 },
+        };
+      }
       case 6: {
         // Force contact without choosing a particular brush pair. Randomly
         // scattered paths rarely make later brushes read a stored alpha.

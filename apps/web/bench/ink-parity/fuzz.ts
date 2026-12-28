@@ -113,7 +113,7 @@ export function endpoints(index: number) {
 // Pack fresh short paths into the test area. Translate by whole pixels so
 // fractional positions survive, and skip editor-only placement and colours.
 export function mixed(seed: number) {
-  const draw = explorer(seed);
+  const draw = explorer(seed, "fixture");
   const lines: Line[] = [];
   // Sweep offsets on both sides of the central tile boundaries. A stroke
   // can reach the next tile while all its sample centres stay in this one.

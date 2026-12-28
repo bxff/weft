@@ -60,6 +60,27 @@ test("fresh scenes reach every supported pen and colour, including taps and coin
   expect(transparent).toBe(true);
 });
 
+test("both tile grids receive closures with independently sampled nib widths", () => {
+  const draw = explorer(32789);
+  const seams = new Set<string>(), loops = new Set<string>(), held = new Set<string>();
+  for (let i = 0; i < 2048; ++i) {
+    const { camera, strokes } = draw([]);
+    const { landscape, width, height, x, y } = camera;
+    const grid = landscape ? [1080, 810] : [810, 1080];
+    if (Math.abs((width >> 1) - x) === grid[0] && (height >> 1) - y === grid[1])
+      seams.add(grid.join("x"));
+    for (const { line: { points } } of strokes) {
+      const p = points[0]!;
+      const other = points.findIndex(q => q.x !== p.x || q.y !== p.y);
+      if (other < 1) continue;
+      if (other > 1 && p.width !== points[other - 1]!.width) held.add(grid.join("x"));
+      const end = points.at(-1)!;
+      if (p.x === end.x && p.y === end.y && p.width !== end.width) loops.add(grid.join("x"));
+    }
+  }
+  for (const seen of [seams, held, loops]) expect(seen).toEqual(new Set(["1080x810", "810x1080"]));
+});
+
 test("the hardware export gives a repeatable v6 page of short paths", () => {
   const page = mixed(43);
   expect(page).toEqual(mixed(43));
