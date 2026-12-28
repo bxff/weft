@@ -37,11 +37,12 @@ test('the MCP example respects reduced motion and links to every published tool'
 
 test('the Mac preview opens the setup guide without requiring sign-in', async ({ page }) => {
     await page.goto('/#mac')
-    const mac = page.getByRole('region', { name: 'Your reMarkable notes on Mac' })
+    const mac = page.getByRole('region', { name: 'Try Weft without Developer Mode' })
     await expect(mac).toBeInViewport()
     await expect(mac).toContainText('macOS preview')
     await expect(mac).toContainText('syncs both ways, but it isn’t live')
-    await expect(mac).toContainText('Check sync')
+    await expect(mac).toContainText('nothing to install on your tablet')
+    await expect(mac).toContainText('reMarkable desktop app')
     await expect(mac).not.toContainText('weft mac')
     await mac.getByRole('link', { name: 'Try Weft on Mac' }).press('Enter')
     await expect(page).toHaveURL(/\/docs\/mac$/)
@@ -54,6 +55,7 @@ for (const [width, height, dpr] of [
     [390, 844, 2],
     [639, 900, 2],
     [640, 900, 2],
+    [900, 900, 2],
     [1440, 900, 1],
     [1440, 900, 2],
     [1440, 900, 3],
@@ -90,11 +92,20 @@ for (const [width, height, dpr] of [
             await expect(preview).toBeInViewport()
             const shot = mac.getByRole('img', { name: /Weft in Safari/ })
             await expect.poll(() => shot.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
+            await expect.poll(() => mac.locator('img[alt=""]').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(256)
             const clipped = await shot.evaluate(img => {
                 const stage = img.parentElement!
                 const frame = stage.getBoundingClientRect()
                 const bounds = img.getBoundingClientRect()
-                return bounds.top > frame.top && bounds.bottom > frame.bottom &&
+                const icon = stage.querySelector('img[alt=""]')!.getBoundingClientRect()
+                const arrow = stage.querySelector('svg')!.getBoundingClientRect()
+                // The arrow ends at y=115. The first folder in Safari is 46% down the still.
+                const tip = arrow.top + arrow.height * 115 / 140
+                const firstRow = bounds.top + bounds.height * 0.46
+                return icon.width > 0 && icon.bottom < arrow.top && arrow.width > 0 &&
+                    Math.abs(tip - firstRow) < bounds.height * 0.04 &&
+                    Math.max(icon.right, arrow.right) < bounds.left &&
+                    bounds.top > frame.top && bounds.bottom > frame.bottom &&
                     bounds.left >= frame.left && bounds.right <= frame.right &&
                     getComputedStyle(stage).overflow === 'hidden'
             })
