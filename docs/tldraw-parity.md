@@ -77,6 +77,31 @@ An almost zero-length dash can paint a complete round cap. Nine visible checkmar
 
 We checked [six new heights in both directions](../e2e/dotted-tip.spec.ts). Before the fix the native model disagreed with five of twelve visible tips in each browser. Afterward all twelve matched in Chromium, Firefox and WebKit. A second pass on the nine original affected geometry boards compared 360 cells before and after editing. The earlier 602 extra foreground pixels farther than two pixels from browser ink dropped to zero. The shifted negative control missed 520,413 foreground pixels. Geometric coverage is not an exact RGB match.
 
+### Browser screenshots and downloaded Paper Pro ink
+
+These grids exercise the mounted editor, menu download, encrypted local relay and two fresh profiles. A profile reopens the initial board, applies signed resize and rotation, then saves. A third profile rechecks the edit. Both reopens compare source records and live native lines. The comparison image is Weft's local Paper Pro renderer applied to the downloaded page at the screenshot camera. The [separate physical captures](#stock-screen-after-changing-rectangle-spacing) cover fewer cases.
+
+| Original Chromium sweep at `b8146c2f` | Boards | Cases × two stages | Foreground IoU | Stroke / fill / hatch IoU | Missing / extra foreground beyond 2 px |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 20 geometries × 6 fills × 5 dashes × 4 sizes × 4 flip combinations | 480 | 19,200 | 99.115% | 96.458% / 98.531% / 68.761% | 0 / 602 |
+| 9 start × 9 end styles × 6 fills × 5 dashes | 270 | 4,860 | 96.551% | 95.711% / 73.101% / 30.080% | 0 / 783 |
+
+IoU divides total intersection by total union. It measures footprint, not exact RGB or the share of cases passing. The support check looks two pixels in each direction. The opaque blue shapes sit over red. Nearest palette colors estimate roles on antialiased edges. Same-color roles cannot be separated. Hatch mismatch is substantial. Scale, angle and signed resize vary with the cell. Arrow size, bend and route are sampled. The 9,720 tip windows include parts of shafts and clip nearby pixels. Their foreground IoU was 96.658% with 10 missing and 864 extra pixels. They are additional views of the same cases.
+
+All 960 saved geometry stages were remeasured from PNG and native bytes, including 1,148,534 live strokes. The ordered replay manifest digest was `3bee37cf856bc5d400996a774a29236134e2c4278a8b80f60f4ea52f013d9fbc`. The first sweep asserted reloads in Playwright and retained only the two original downloads per board. Arrow reports have plan and artifact digest checks without independent geometry replay. Corruption controls rejected 26 changes, including swapped reload payloads. The four-board smoke test also exercises narrow and short cases.
+
+The nine checkbox boards above were rerun at `349f2739` with both reloads retained. The saved stock ARM reader and writer processed all 36 downloads and preserved 41,894 live line records across them, counting repeats. This checks file compatibility offline. The original arrow discrepancies were concentrated on curved dotted shafts with no visible end head. Repeating all nine no-fill dotted boards on the checkbox revision gave 132 extras and zero missing across 162 observations.
+
+```sh
+bun --no-env-file apps/web/bench/grid/controls.ts
+WEFT_SHAPE_ARTIFACTS=1 WEFT_SHAPE_COVERAGE=geo-all bunx playwright test e2e/shape-coverage.spec.ts --browser=chromium --workers=1 --output=/tmp/weft-geo
+bun --no-env-file apps/web/bench/grid/summarize.ts geo-all /tmp/weft-geo
+bun --no-env-file apps/web/bench/grid/verify-geo.ts /tmp/weft-geo > /tmp/weft-geo-evidence.json
+bun --no-env-file apps/web/bench/grid/negative-geo.ts /tmp/weft-geo
+```
+
+Use a different output directory per browser and run. The opt-in modes are `smoke`, `geo`, `geo-size`, `geo-all`, `arrow` and `arrow-all`. For a subset, pass a board name expression to Playwright with `--grep` and to the summary with `WEFT_SHAPE_MATCH`. The full geometry verifier accepts multiple directories and requires exactly one of every board. Use `--captures-only` only for archived captures that predate the reload files. Preserve originals and run negative controls on disposable copies. Set `WEFT_SHAPE_SUPPORT=1` to require zero unmatched foreground beyond two pixels or `WEFT_SHAPE_EXACT=1` to require equal RGB. The default checks persistence, visibility, bounds and shift sensitivity, and reports residuals even when they are nonzero.
+
 ## How to check the paths
 
 Run from the root after the normal frozen install, with Chromium and the local PostgreSQL test binary available.

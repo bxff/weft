@@ -273,11 +273,16 @@ for (const type of Object.keys(families) as Family[]) test('persisted pairs / ' 
                     props: { ...s.props, ...resize.props, color: colors[(colors.indexOf(s.props.color) + 1) % colors.length]! } } as Shape
             })
             const { controller, store } = sdk
+            // Clipboard transactions can supply the operation buffer to the planner.
+            const project = () => {
+                const ops: LocalOp[] = []
+                return { ops, ...controller.planShapeEdits(controller.pending, ops) }
+            }
             if (ts === 1 && (type === 'draw' || type === 'highlight')) {
                 const drafts = shapes.map(s => ({ ...s, props: { ...s.props, isComplete: false } } as Shape))
                 store.put(drafts)
                 for (const s of [...drafts].reverse()) controller.noteChange(s)
-                const waiting = controller.planShapeEdits(controller.pending)
+                const waiting = project()
                 assert.equal(waiting.ops.length, 0)
                 assert.equal(waiting.deferred.size, drafts.length)
             }
@@ -285,7 +290,7 @@ for (const type of Object.keys(families) as Family[]) test('persisted pairs / ' 
             store.put(shapes)
             // Deliberately deliver the events in the opposite order to paint.
             for (const s of [...shapes].reverse()) controller.noteChange(s, before.get(s.id))
-            const plan = controller.planShapeEdits(controller.pending)
+            const plan = project()
             assert.equal(plan.deferred.size, 0)
             assert.equal(plan.ops.length, shapes.length)
             assert(plan.ops.every((op: LocalOp) => op.type === 'upsert-shape'))
