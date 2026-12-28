@@ -333,6 +333,50 @@ async function labelEditor(page: Page, origin: string, name: string, options: {
     return { open, close, text, actions, snapshot, erase, tablet }
 }
 
+test('the last recovered box connects to both arrows immediately, without reopening', async ({ page, baseURL }) => {
+    test.setTimeout(120_000)
+    const { open, actions, tablet } = await labelEditor(page, baseURL!, 'Diagrams')
+    await tablet('edit-pasted-diagram')
+    await page.reload()
+    await open()
+    const selector = actions.getByLabel('Detached shape')
+    await expect(selector.locator('option')).toHaveCount(4)
+    for (const width of [360, 1130]) {
+        await page.setViewportSize({ width, height: 800 })
+        // The quick actions row used to cover the bottom of the selector.
+        await expect.poll(() => actions.evaluate(bar =>
+            [...bar.querySelectorAll('select, button')].every(el => {
+                const box = el.getBoundingClientRect()
+                return el.contains(document.elementFromPoint(box.left + box.width / 2, box.bottom - 3))
+            }))).toBe(true)
+    }
+    // Restoring Idea changes the left arrow's paint order. Re-attach
+    // Draft while the SDK can still have that metadata change queued.
+    for (const name of ['Source', 'arrow', 'Idea', 'Draft']) {
+        if (name !== 'Draft') {
+            const option = selector.locator('option').filter({ hasText: name })
+            await selector.selectOption({ label: (await option.innerText()).trim() })
+        } else await expect(actions).toContainText(name)
+        await button(page, 'Re-attach').click()
+        await button(page, 'Apply replacement').click()
+        await expect(page.getByRole('dialog', { name: 'Re-attach preview' })).toHaveCount(0)
+    }
+    await expect(actions).toHaveCount(0)
+    await inkState(page)
+    const growth = await page.evaluate(() => {
+        type Editor = Parameters<typeof import('../apps/web/src/lib/tldraw/ink-ownership').paperProPaint>[0]
+        const editor = (window as unknown as { editor: Editor }).editor
+        const draft = editor.getCurrentPageShapes().find(s => s.type === 'geo' && JSON.stringify(s.props).includes('Draft'))!
+        const before = new Map(editor.getBindingsToShape(draft, 'arrow').map(b =>
+            [b.fromId, editor.getShapePageBounds(b.fromId)!.h]))
+        editor.updateShape({ id: draft.id, type: 'geo', y: draft.y - 220 })
+        return editor.getBindingsToShape(draft, 'arrow').map(b =>
+            editor.getShapePageBounds(b.fromId)!.h - before.get(b.fromId)!)
+    })
+    expect(growth).toHaveLength(2)
+    for (const delta of growth) expect(delta).toBeGreaterThan(90)
+})
+
 for (const restore of [true, false]) test('review pasted diagrams from a physical tablet and ' +
     (restore ? 'recover both bindings' : 'keep only the edited ink'), async ({ page, baseURL }) => {
     test.setTimeout(150_000)

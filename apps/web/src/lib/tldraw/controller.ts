@@ -1073,14 +1073,17 @@ export class StudioController {
 
     private restoreOverlayArrowLinks(): void {
         for (const shape of this.session.currentOverlay.shapes) {
+            if (shape.kind !== 'arrow' || !shape.props || typeof shape.props !== 'object') continue
             const id = shape.shapeId as TLShapeId
+            // Restoring one endpoint can queue an SDK paint-order change.
+            // That write has no links of its own and must not block the
+            // other endpoint when its box is re-attached in the same session.
+            const edit = this.pending.get(id)
+            if (edit && !(edit.kind === 'overlay' && edit.projection === 'metadata')) continue
             // A hidden source still needs current geometry for its Re-attach preview.
-            if (shape.kind === 'arrow' && !this.pending.has(id) &&
-                shape.props && typeof shape.props === 'object') {
-                const targets = shape.inkTargets && new Map(shape.inkTargets.map(target =>
-                    [target.shapeId, this.inkShapes.get(itemRefKey(target.item))]))
-                restoreArrowLinks(this.editor, id, shape.props, targets)
-            }
+            const targets = shape.inkTargets && new Map(shape.inkTargets.map(target =>
+                [target.shapeId, this.inkShapes.get(itemRefKey(target.item))]))
+            restoreArrowLinks(this.editor, id, shape.props, targets)
         }
     }
 
