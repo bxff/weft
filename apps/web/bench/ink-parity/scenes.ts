@@ -1,5 +1,5 @@
 import { END_MARKER, PaperProPen, Pen, PenColor, type Point } from "@weft/rm-format";
-import type { NativeCamera, NativeStroke } from "@weft/rm-ink/paper-pro";
+import { supportsPaperProInk, type NativeCamera, type NativeStroke } from "@weft/rm-ink/paper-pro";
 
 export type Scene = { strokes: NativeStroke[]; camera: NativeCamera };
 export const tools = [
@@ -25,6 +25,14 @@ export function choices(seed: number) {
   return { random, int, pick };
 }
 
+// Include legacy pen aliases accepted by the renderer. Some palette
+// entries are legal only on glyph highlights, never on ink strokes.
+const palette = Array.from({ length: PenColor.LAST_COLOR }, (_, color) => color as PenColor);
+const brushes = Array.from({ length: Pen.UNDEFINED }, (_, id) => id as Pen).flatMap(tool => {
+  const colors = palette.filter(color => supportsPaperProInk(tool, color, 0x80808080));
+  return colors.length ? [{ tool, colors }] : [];
+});
+
 export function explorer(seed: number) {
   const { random, int, pick } = choices(seed);
   const zoom = () => pick([0.5, 0.75, 45 / 52, 1, 1, 1.375, 1.5, 2, 3, 5, 0.4 + random() * 3]);
@@ -42,11 +50,8 @@ export function explorer(seed: number) {
   }
 
   function stroke({ x, y, width, height, scale }: NativeCamera): NativeStroke {
-    const tool = pick(tools);
-    const color =
-      tool === Pen.HIGHLIGHTER_2
-        ? pick([PenColor.GRAY_OVERLAP, PenColor.YELLOW, PenColor.GREEN, PenColor.PINK])
-        : pick([PenColor.BLACK, PenColor.RED, PenColor.BLUE, PenColor.GRAY, PenColor.WHITE, PenColor.CYAN]);
+    const { tool, colors } = pick(brushes);
+    const color = pick(colors);
     const cx = width >> 1,
       cy = height >> 1;
     const a = sample(
@@ -54,13 +59,13 @@ export function explorer(seed: number) {
       (pick([0, cy, cy, cy, height]) - y + int(9) - 4 + phase()) / scale,
     );
     const points = [a];
-    const n = 2 + int(5);
+    const n = int(16) === 0 ? 1 : 2 + int(5);
     for (let i = 1; i < n; i++) {
       const prev = points.at(-1)!;
       const angle = pick([(int(8) * Math.PI) / 4, random() * 2 * Math.PI, Math.PI * 2 ** -int(16)]);
       const d = length();
       const next = sample(prev.x + Math.cos(angle) * d, prev.y + Math.sin(angle) * d);
-      points.push(i === 1 ? next : pick([next, next, next, a, prev, sample(prev.x, prev.y)]));
+      points.push(pick([next, next, next, next, a, prev, sample(prev.x, prev.y)]));
     }
     const line = {
       kind: "line" as const,
@@ -72,10 +77,9 @@ export function explorer(seed: number) {
       timestamp: END_MARKER,
       moveId: null,
     };
-    if ((tool === PaperProPen.PENCIL_2 || tool === PaperProPen.MECHANICAL_PENCIL_2) && int(4) === 0)
-      return { line: { ...line, grainOrigin: { dx: int(64) + phase(), dy: int(160) + phase() } } };
-    if (int(10) === 0) return { line: { ...line, color: PenColor.HIGHLIGHT }, argb: int(2 ** 32) };
-    return { line };
+    const pencil = tool === PaperProPen.PENCIL_2 || tool === PaperProPen.MECHANICAL_PENCIL_2;
+    if (pencil && int(4) === 0) Object.assign(line, { grainOrigin: { dx: int(64) + phase(), dy: int(160) + phase() } });
+    return color === PenColor.HIGHLIGHT ? { line, argb: int(8) ? int(2 ** 32) : 0 } : { line };
   }
 
   return (corpus: readonly Scene[]): Scene => {
@@ -159,7 +163,7 @@ export async function shrink(scene: Scene, fails: (candidate: Scene) => Promise<
       for (let j = scene.strokes[i]!.line.points.length - 1; j >= 0; j--) {
         const strokes = scene.strokes.slice(),
           s = strokes[i]!;
-        if (s.line.points.length <= 2) break;
+        if (s.line.points.length <= 1) break;
         strokes[i] = { ...s, line: { ...s.line, points: s.line.points.filter((_, k) => k !== j) } };
         const next = { ...scene, strokes };
         if (await fails(next)) scene = next;

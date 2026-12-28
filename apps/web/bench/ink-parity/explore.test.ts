@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RmDocument } from "@weft/rm-format";
+import { Pen, PenColor, RmDocument } from "@weft/rm-format";
+import { supportsPaperProInk } from "@weft/rm-ink/paper-pro";
 import { explorer, shrink, type Scene } from "./scenes";
 import { mixed } from "./fuzz";
 import { strokesFor } from "./strokes";
@@ -17,7 +18,7 @@ test("seeded mutations reuse parents without changing them", () => {
     expect(scene).toEqual(other(parents));
     for (const { line } of scene.strokes) {
       pens.add(line.tool);
-      expect(line.points.length).toBeGreaterThanOrEqual(2);
+      expect(line.points.length).toBeGreaterThanOrEqual(1);
       for (const point of line.points) Object.freeze(point);
       Object.freeze(line.points);
       Object.freeze(line);
@@ -26,19 +27,49 @@ test("seeded mutations reuse parents without changing them", () => {
     Object.freeze(scene.camera);
     parents.push(scene);
   }
-  expect(pens.size).toBe(9);
+  expect(pens.size).toBe(10);
+});
+
+test("fresh scenes reach every supported pen and colour, including taps and coincident samples", () => {
+  const draw = explorer(82);
+  const pairs = new Set<string>(), taps = new Set<Pen>(), repeats = new Set<Pen>();
+  let transparent = false;
+  for (let i = 0; i < 2000; i++) {
+    for (const { line: { tool, color, points }, argb } of draw([]).strokes) {
+      expect(supportsPaperProInk(tool, color, argb)).toBe(true);
+      expect(argb !== undefined).toBe(color === PenColor.HIGHLIGHT);
+      if (argb === 0) transparent = true;
+      pairs.add([tool, color].join("/"));
+      const [a, b] = points;
+      if (!b) taps.add(tool);
+      else if (a!.x === b.x && a!.y === b.y) repeats.add(tool);
+    }
+  }
+  const expected = new Set<string>(), pens = new Set<Pen>();
+  for (let pen = 0; pen < Pen.UNDEFINED; pen++) {
+    for (let color = 0; color < PenColor.LAST_COLOR; color++) {
+      if (!supportsPaperProInk(pen, color, color === PenColor.HIGHLIGHT ? 0 : undefined)) continue;
+      expected.add([pen, color].join("/"));
+      pens.add(pen);
+    }
+  }
+  expect(expected.size).toBe(140);
+  expect(pairs).toEqual(expected);
+  expect(taps).toEqual(pens);
+  expect(repeats).toEqual(pens);
+  expect(transparent).toBe(true);
 });
 
 test("the hardware export gives a repeatable v6 page of short paths", () => {
   const page = mixed(43);
   expect(page).toEqual(mixed(43));
   const strokes = strokesFor(RmDocument.parse(page));
-  expect(new Set(strokes.map((s) => s.line.tool)).size).toBe(9);
+  expect(new Set(strokes.map((s) => s.line.tool)).size).toBe(10);
   expect(strokes.some((s) => s.line.points.some((p) => p.width === 0))).toBe(true);
   expect(strokes.every((s) => s.line.points.length >= 2)).toBe(true);
 });
 
-test("reduction keeps only necessary strokes and points, including a valid two-point line", async () => {
+test("reduction keeps only necessary samples and never creates an empty stroke", async () => {
   const {
     camera,
     strokes: [s],
@@ -50,9 +81,12 @@ test("reduction keeps only necessary strokes and points, including a valid two-p
     strokes.some(({ line }) => line.points[0] === a && line.points[1] === b && line.points[2] === a),
   );
   expect(reduced.strokes.map((s) => s.line.points)).toEqual([[a!, b!, a!]]);
-  const two = await shrink(scene, async () => true);
+  const two = await shrink(scene, async ({ strokes }) => strokes.some(({ line }) => line.points.length >= 2));
   expect(two.strokes).toHaveLength(1);
   expect(two.strokes[0]!.line.points).toHaveLength(2);
+  const tap = await shrink(scene, async () => true);
+  expect(tap.strokes).toHaveLength(1);
+  expect(tap.strokes[0]!.line.points).toHaveLength(1);
   expect(long.line.points).toHaveLength(4);
 });
 
@@ -70,8 +104,26 @@ test("coverage reports unvisited outcomes at reproducible source locations", asy
     const first = run(...args);
     expect(first.code, first.err).toBe(0);
     const saved = await Bun.file(file).text();
-    const { covered, total, locations } = JSON.parse(saved);
-    expect(covered).toBe(JSON.parse(first.out).covered);
+    const { covered, total, locations, functions } = JSON.parse(saved);
+    const report = JSON.parse(first.out);
+    expect(covered).toBe(report.covered);
+    const bodies = new Set<string>();
+    let called = 0;
+    for (const { file, line, column, name, entered } of functions) {
+      expect(file).toStartWith("packages/rm-ink/src/paper-pro/");
+      expect(Math.min(line, column)).toBeGreaterThan(0);
+      expect(name.length).toBeGreaterThan(0);
+      expect(typeof entered).toBe("boolean");
+      if (entered) called++;
+      bodies.add([file, line, column].join(":"));
+    }
+    expect(bodies.size).toBe(functions.length);
+    expect(report).toMatchObject({ functionsCovered: called, functionsTotal: bodies.size });
+    expect(called).toBeLessThan(bodies.size);
+    expect(functions).toContainEqual(expect.objectContaining({ name: "(anonymous)", entered: true }));
+    expect(functions).toContainEqual(expect.objectContaining({ name: "rasterizePaperProInk", entered: true }));
+    // The compiler factory only runs during startup, before resetHits().
+    expect(functions).toContainEqual(expect.objectContaining({ name: "compiledInk", entered: false }));
     expect(covered).toBeLessThan(total);
     let visited = 0, missed = 0;
     const kinds = new Set<string>();
@@ -97,6 +149,43 @@ test("coverage reports unvisited outcomes at reproducible source locations", asy
   }
 }, 30000);
 
+test("body feedback retains a new function even when its caller takes the same branch", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ink-body-"));
+  const source = join(dir, "rm-ink/src/paper-pro/fixture.ts");
+  try {
+    await Bun.write(source, `
+      export class Pen {
+        constructor(public value = 0) {}
+        get next() { return ++this.value }
+        *values() { yield this.next }
+      }
+      export const first = (p: Pen) => p.next;
+      export const second = (p: Pen) => p.next;
+      export function run(fn: typeof first) {
+        "use strict";
+        const p = new Pen();
+        if (!fn) throw Error("unexpected");
+        return [fn(p), ...p.values(), p.value];
+      }`);
+    const driver = join(dir, "probe.ts");
+    await Bun.write(driver, `
+      import { instrument, record, resetHits } from ${JSON.stringify(join(import.meta.dir, "feedback.ts"))};
+      instrument();
+      const { run, first, second } = await import(${JSON.stringify(source)});
+      resetHits();
+      console.log(JSON.stringify([first, first, second, second].map(fn => [run(fn), record()])));
+    `);
+    const proc = Bun.spawnSync([process.execPath, driver]);
+    expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+    const results = JSON.parse(proc.stdout.toString());
+    for (const [i, novel] of [true, false, true, false].entries()) {
+      expect(results[i]).toMatchObject([[1, 2, 2], { novel, covered: 1 }]);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the CLI observes renderer branches and retains only interesting parents", () => {
   const first = run("--seed", "4", "--runs", "64");
   expect(first.code, first.err).toBe(0);
@@ -115,9 +204,18 @@ test("replay checks the saved scene and rejects empty input or budgets", async (
     file = join(dir, "case.json");
   try {
     const scene = explorer(9)([]);
+    const points = scene.strokes[0]!.line.points;
+    points.splice(1);
     await Bun.write(file, JSON.stringify(scene));
     expect(run("--replay", file)).toMatchObject({ code: 0, out: "Replay matched" });
+    const unsupported = structuredClone(scene);
+    unsupported.strokes[0]!.line.tool = Pen.ERASER;
+    await Bun.write(file, JSON.stringify(unsupported));
+    expect(run("--replay", file).err).toContain("Unsupported replay stroke");
     scene.strokes[0]!.line.points[0]!.width = -1;
+    await Bun.write(file, JSON.stringify(scene));
+    expect(run("--replay", file).code).not.toBe(0);
+    points.length = 0;
     await Bun.write(file, JSON.stringify(scene));
     expect(run("--replay", file).code).not.toBe(0);
     await Bun.write(file, JSON.stringify({ ...scene, strokes: [] }));
@@ -148,7 +246,7 @@ test("a broken worker produces a reduced replay with the original seed", async (
     const saved = await Bun.file(file).json();
     expect(saved).toMatchObject({ seed: 9, iteration: 1, gpu: false, fresh: true });
     expect(saved.strokes).toHaveLength(1);
-    expect(saved.strokes[0].line.points).toHaveLength(2);
+    expect(saved.strokes[0].line.points).toHaveLength(1);
     const replay = broken("--replay", file);
     expect(replay.exitCode).toBe(1);
     expect(JSON.parse(replay.stderr.toString().split("\n")[0]!)).toMatchObject({

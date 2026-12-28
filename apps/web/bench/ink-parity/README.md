@@ -139,11 +139,13 @@ bun run bench:ink:explore --seed 4 --runs 1000 --out /tmp/ink.json --coverage /t
 bun run bench:ink:explore --gpu --seed 35 --runs 1000 --out /tmp/ink.json
 ```
 
-The explorer varies pen samples, colour, order and zoom. It places points near viewport and tile edges. A drawing becomes a parent when a branch takes a new direction or its visit count reaches a new range (1, 2–3, 4–7, …).
+The explorer varies pen samples, colour, order and zoom. It draws from all 140 pen and colour pairs supported by the renderer, including the older fineliner. It tries single samples, repeated coordinates and points on either side of a tile edge. A drawing becomes a parent when it enters a new function, takes a new branch or reaches a new visit count range (1, 2–3, 4–7, …).
 
-`--coverage` records the file, line, column and missed outcomes for each instrumented decision. It works with `--text` and `--fresh`. For example, a missed `nullish` outcome means every sample supplied the value to the left of `??`. Try omitting that value in the generator. The report counts conditions, loop tests, short circuits and entries into switch cases, including fallthrough. It covers loaded TypeScript modules only. It cannot tell you which paths ran inside the compiled worker or the tablet firmware.
+`--coverage` records file, line and column for each instrumented function and decision. The `functions` list shows which bodies ran after setup. `locations` lists the outcomes taken and missed for conditions, loop tests, short circuits and switch cases, including fallthrough. For example, a missed `nullish` outcome means every sample supplied the value to the left of `??`. Try omitting that value in the generator.
 
-Use `--fresh` to draw every scene from scratch with the same checks. This gives rare point combinations more chances to occur. For example, `--fresh --seed 11026 --runs 1000` found a marker segment so short that adding a camera offset erased it. The worker showed the segment only when rendering part of the page. We now project each point relative to its tile and round the scaled tile bounds before adding the integer camera offset.
+The report also works with `--text` and `--fresh`. It counts the loaded TypeScript modules selected in [feedback.ts](feedback.ts). A function that ran only during startup appears as unvisited. The counters do not measure the compiled worker, GPU shaders or tablet firmware.
+
+Use `--fresh` to draw every scene from scratch with the same checks. This gives rare point combinations more chances to occur. An earlier generator found a marker segment so short that adding a camera offset erased it. The worker showed the segment only when rendering part of the page. We now project each point relative to its tile and round the scaled tile bounds before adding the integer camera offset. Keep the reduced file for replay, as the same seed can produce different drawings when the generator changes.
 
 The explorer compares the full reference image with the worker output, first in one pass and then in two bands. The sheet check also tests transparency. A highlighter uses maximum coverage within a single stroke, so tracing the same loop twice within that stroke must give the same pixels. This catches a missing join even when the worker shares the reference implementation.
 
@@ -200,7 +202,7 @@ For a separate layout engine, pass a callback to [inspectHistory](text-history.t
 
 ### Test fresh pages on a tablet
 
-Use a fresh directory for each set. This example generates nine pages. Replace the seed and page count in both commands to try a different range. Add `--mixed` to both Bun commands for a page of fresh short paths from the explorer. Each seed packs a new set of paths at whole-pixel offsets, skipping anchors, white ink and custom colours. The central row and column sample both sides of the tile boundary. Use `--endpoints` in both commands instead of the seed and page count for the boundary grids.
+Use a fresh directory for each set. This example generates nine pages. Replace the seed and page count in both commands to try a different range. Add `--mixed` to both Bun commands for a page of fresh short paths from the explorer. Each seed packs a new set of paths at whole-pixel offsets, skipping single samples, anchors, white ink and custom colours. The central row and column sample both sides of the tile boundary. Use `--endpoints` in both commands instead of the seed and page count for the boundary grids.
 
 ```sh
 bun run bench:ink:fuzz --seed 1 --pages 9 --export /tmp/ink-pages

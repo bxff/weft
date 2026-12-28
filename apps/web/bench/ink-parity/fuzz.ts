@@ -122,7 +122,7 @@ export function mixed(seed: number) {
       const x = col ? col * 69 : ((seed + 5 * (row + 10)) % 37) - 18;
       const y = 1080 + (row ? row * 82 : ((seed + 7 * (col + 9)) % 37) - 18);
       for (const { line, argb } of draw([]).strokes) {
-        if (argb !== undefined || line.grainOrigin || line.color === PenColor.WHITE) continue;
+        if (line.points.length < 2 || argb !== undefined || line.grainOrigin || line.color === PenColor.WHITE) continue;
         const dx = x - Math.round(line.points[0]!.x);
         const dy = y - Math.round(line.points[0]!.y);
         const points = line.points.map((p) => ({ ...p, x: Math.fround(p.x + dx), y: Math.fround(p.y + dy) }));

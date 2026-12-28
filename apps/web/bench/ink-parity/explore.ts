@@ -1,6 +1,6 @@
 import { parseArgs } from "node:util";
 import { join, resolve } from "node:path";
-import { coverage, instrument, record, resetHits } from "./feedback";
+import { coverage, functionSummary, instrument, record, resetHits } from "./feedback";
 import type { Scene } from "./scenes";
 import type { TextScene } from "./text-scenes";
 
@@ -54,7 +54,7 @@ function readCase(scene: Scene & Origin & { gpu?: boolean }) {
         !Number.isInteger(line.color) ||
         !Number.isFinite(line.startingLength) ||
         !Array.isArray(line.points) ||
-        line.points.length < 2 ||
+        !line.points.length ||
         line.points.some(
           (p) =>
             !Number.isFinite(p.x) ||
@@ -221,7 +221,7 @@ async function run() {
   }
   if (gpu && !gpuScenes) throw Error("No WebGL-eligible scenes");
   console.log(
-    replay ? "Replay matched" : JSON.stringify({ seed, runs, fresh: values.fresh, covered, parents: corpus.length, gpuScenes }),
+    replay ? "Replay matched" : JSON.stringify({ seed, runs, fresh: values.fresh, covered, ...functionSummary(), parents: corpus.length, gpuScenes }),
   );
 }
 async function runText(replay?: TextScene & Origin & { profile?: string }) {
@@ -280,7 +280,7 @@ async function runText(replay?: TextScene & Origin & { profile?: string }) {
     ? `Replay matched with ${declinedDeletes} declined deletion${declinedDeletes === 1 ? "" : "s"}`
     : "Replay matched";
   console.log(replay ? result : JSON.stringify({
-    seed, runs, frames, declinedDeletes, fresh: values.fresh, covered, textCovered, editCovered, parents: corpus.length, profile,
+    seed, runs, frames, declinedDeletes, fresh: values.fresh, covered, ...functionSummary(), textCovered, editCovered, parents: corpus.length, profile,
   }));
 }
 

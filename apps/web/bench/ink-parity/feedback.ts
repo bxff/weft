@@ -5,7 +5,9 @@ import { relative, resolve } from "node:path";
 
 const hits: number[] = [], buckets: number[] = [];
 const sites: { file: string; line: number; column: number; kind: string; id: number; outcomes: string[] }[] = [];
-const layout = new Set<number>(), edits = new Set<number>();
+const functions: { file: string; line: number; column: number; name: string; id: number }[] = [];
+const layout = new Set<number>(), edits = new Set<number>(), entries = new Set<number>();
+let covered = 0, textCovered = 0, editCovered = 0, functionsCovered = 0;
 
 // Return the original value, including falsey operands of ?? and &&.
 export function observe(id: number, value: unknown, nullish = false) {
@@ -18,16 +20,25 @@ export function resetHits() {
   hits.fill(0);
 }
 
+function bySource(a: { file: string; line: number; column: number }, b: typeof a) {
+  return a.file.localeCompare(b.file) || a.line - b.line || a.column - b.column;
+}
+
+export function functionSummary() {
+  return { functionsCovered, functionsTotal: functions.length };
+}
+
 export function coverage() {
   const locations = sites.map(({ id, outcomes, ...site }) => ({
     ...site,
     hit: outcomes.filter((_, i) => buckets[id + i]),
     missed: outcomes.filter((_, i) => !buckets[id + i]),
-  })).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.column - b.column || a.kind.localeCompare(b.kind));
+  })).sort((a, b) => bySource(a, b) || a.kind.localeCompare(b.kind));
   return {
     scope: "Loaded TypeScript only. Switch entries include fallthrough.",
-    covered: buckets.filter(Boolean).length,
-    total: hits.length,
+    covered,
+    total: hits.length - functions.length,
+    functions: functions.map(({ id, ...f }) => ({ ...f, entered: !!buckets[id] })).sort(bySource),
     locations,
   };
 }
@@ -56,6 +67,33 @@ export function instrument(text = false) {
           return id;
         }
         function visit(node: ts.Node) {
+          if ((ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) ||
+            ts.isConstructorDeclaration(node) || ts.isMethodDeclaration(node) ||
+            ts.isSetAccessorDeclaration(node) || ts.isGetAccessorDeclaration(node)) && node.body) {
+            const id = hits.push(0) - 1;
+            entries.add(id);
+            const pos = file.getLineAndCharacterOfPosition(node.getStart(file));
+            const parent = node.parent;
+            const label = ts.isConstructorDeclaration(node) ? "constructor" : node.name?.getText(file) ??
+              (ts.isVariableDeclaration(parent) || ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent)
+                ? parent.name.getText(file) : "(anonymous)");
+            functions.push({ file: name, line: pos.line + 1, column: pos.character + 1, name: label, id });
+            const call = "observe(" + id + ",false)";
+            if (ts.isBlock(node.body)) {
+              let at = node.body.statements.pos;
+              for (const stmt of node.body.statements) {
+                if (!ts.isExpressionStatement(stmt) || !ts.isStringLiteral(stmt.expression)) break;
+                at = stmt.end;
+              }
+              inserts.push([at, ";" + call + ";"]);
+            } else {
+              // A concise arrow must still return exactly its original value.
+              inserts.push([node.body.getStart(file), "(" + call + ",("]);
+              ts.forEachChild(node, visit);
+              inserts.push([node.body.end, "))"]);
+              return;
+            }
+          }
           let test: ts.Expression | undefined, kind: string | undefined;
           if (ts.isIfStatement(node)) { test = node.expression; kind = "if"; }
           else if (ts.isConditionalExpression(node)) { test = node.condition; kind = "?:"; }
@@ -102,6 +140,14 @@ export function record() {
   for (let i = 0; i < hits.length; i++) {
     const count = hits[i]!;
     if (!count) continue;
+    if (!buckets[i]) {
+      if (entries.has(i)) functionsCovered++;
+      else {
+        covered++;
+        if (layout.has(i)) textCovered++;
+        if (edits.has(i)) editCovered++;
+      }
+    }
     const bit = 1 << Math.min(15, 31 - Math.clz32(count));
     if (!((buckets[i] ?? 0) & bit)) {
       buckets[i] = (buckets[i] ?? 0) | bit;
@@ -109,8 +155,6 @@ export function record() {
     }
     hits[i] = 0;
   }
-  const covered = buckets.filter(Boolean).length;
   if (!covered) throw Error("No renderer branches observed");
-  const count = (ids: Set<number>) => buckets.filter((bucket, i) => bucket && ids.has(i)).length;
-  return { novel, covered, textCovered: count(layout), editCovered: count(edits) };
+  return { novel, covered, textCovered, editCovered };
 }
