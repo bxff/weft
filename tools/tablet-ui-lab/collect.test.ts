@@ -1,4 +1,5 @@
 import { beforeAll, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import init, { new_catalogue } from '../../device/target/revisions/weft_revisions.js'
 import { Collection, selectedPages, type Host } from './collect'
@@ -53,6 +54,74 @@ function fixture() {
     arm()
     return { collect, arm, expire, source, host, reads, issued, first, third }
 }
+
+const stock = (file: string) => new Uint8Array(readFileSync(new URL('./stock/' + file, import.meta.url)))
+const left = 'c9bc3729-0744-4bf9-9ed4-2137204920d7'
+const right = '0b739d44-36a3-44be-a25b-d79ee4d871b7'
+
+test('the same selection survived opposite tag orders in two untouched Xochitl saves', async () => {
+    for (const [version, order] of [['3.27.1.0', [left, right]], ['3.29.1.0', [right, left]]] as const) {
+        const { collect, host, source, reads, issued } = fixture()
+        const content = stock(version + '.content')
+        expect(JSON.parse(new TextDecoder().decode(content)).pageTags.map((t: { pageId: string }) => t.pageId)).toEqual(order)
+        host.snapshot = async () => ({ ...source, content })
+        host.read = async (_, id) => {
+            reads.push(id)
+            return { ink: stock(id + '.rm') }
+        }
+        const pending = await collect.review(host)
+        expect(pending?.positions).toEqual([1, 3])
+        expect(reads).toEqual([])
+        await pending!.confirm()
+        expect(reads).toEqual([left, right])
+        expect(issued).toEqual([[stock(left + '.rm'), stock(right + '.rm')]])
+    }
+})
+
+test('a new author header or any change in the observed stock viewport fails before preparing', async () => {
+    const raw = stock(left + '.rm')
+    const change = (edit: (doc: RmDocument) => void) => {
+        const doc = RmDocument.parse(raw)
+        edit(doc)
+        return doc.serialize()
+    }
+    const reject = async (ink: Uint8Array) => {
+        const { host, collect } = fixture()
+        let prepared = false
+        host.read = async () => ({ ink })
+        host.prepare = async () => { prepared = true; return 'unexpected' }
+        await expect((await collect.review(host))!.confirm()).rejects.toThrow()
+        expect(prepared).toBe(false)
+    }
+    const scene = (doc: RmDocument) => doc.blocks.find(block => block.type === 'sceneInfo')!
+    const authors = (doc: RmDocument) => doc.blocks.find(block => block.type === 'authorIds')!
+    for (const version of [{ min: 0, current: 0 }, { min: 0, current: 1 }, { min: 1, current: 2 }]) {
+        await reject(change(doc => { authors(doc).version = version }))
+    }
+    await reject(change(doc => { doc.blocks.push(authors(doc)) }))
+    await reject(change(doc => { doc.blocks.push(scene(doc)) }))
+    await reject(change(doc => { doc.blocks.splice(doc.blocks.indexOf(scene(doc)), 1) }))
+    await reject(change(doc => { scene(doc).version = { min: 1, current: 1 } }))
+    await reject(change(doc => { scene(doc).backgroundVisible = null }))
+    for (const id of [crdtId(0, 123), crdtId(1, 0)]) {
+        for (const key of ['currentLayer', 'backgroundVisible', 'rootDocumentVisible'] as const) {
+            await reject(change(doc => { Object.assign(scene(doc)[key]!, { timestamp: id }) }))
+        }
+        await reject(change(doc => { Object.assign(scene(doc).currentLayer, { value: id }) }))
+    }
+    await reject(change(doc => {
+        const row = scene(doc)
+        row.rootDocumentVisible = { ...row.rootDocumentVisible!, value: false }
+    }))
+    await reject(change(doc => { scene(doc).paperSize = [1872, 1404] }))
+    await reject(change(doc => { scene(doc).extraData = new Uint8Array() }))
+    await reject(change(doc => { authors(doc).extraData = new Uint8Array([0]) }))
+    const length = scene(RmDocument.parse(raw)).extraData.length
+    expect(length).toBe(111)
+    for (let i = 0; i < length; i++) {
+        await reject(change(doc => { scene(doc).extraData[i]! ^= 1 }))
+    }
+})
 
 test('live page order wins over tag and storage order, including disjoint pages', () => {
     const doc = catalogue()

@@ -1,6 +1,6 @@
 // A desktop-only experiment. Tags select pages. Only a separate, fresh
 // owner action can authorize creating a new notebook. No tablet API here.
-import { RmDocument, Pen, PenColor, type RmBlock } from '../../packages/rm-format/src/index'
+import { RmDocument, Pen, PenColor, isEndMarker, type RmBlock } from '../../packages/rm-format/src/index'
 import { document_pages } from '../../device/target/revisions/weft_revisions.js'
 import { inspectInk } from '../../device/revisions/import-book'
 
@@ -43,14 +43,38 @@ export function selectedPages(bytes: Uint8Array) {
 }
 
 const versions: Partial<Record<RmBlock['type'], number>> = {
-    authorIds: 0, migrationInfo: 1, pageInfo: 1, sceneTree: 1, treeNode: 2,
+    authorIds: 1, migrationInfo: 1, pageInfo: 1, sceneTree: 1, treeNode: 2,
     sceneInfo: 1, sceneGroupItem: 1, sceneLineItem: 2, sceneTombstoneItem: 1,
 }
+
+// The stock test pages pair a 1/1 author table with this *exact* scene
+// metadata. See scene_metadata in device/revisions/src/codec/page.rs.
+// Keep all clocks and the orientation. Round-trip alone would let arbitrary
+// trailing records through. Even another valid viewport needs a new review.
+const portrait = Buffer.from(
+    '6c280000001f00002c20000000' + '00'.repeat(32) +  // empty camera
+    '7c100000000000000000f095400000000000409d40' +     // 1404 x 1872
+    '8c01180000001f00002c100000000000000000f095400000000000409d40' +
+    '9c01090000001f000e2c0100000001', 'hex')
 
 function standalone(bytes: Uint8Array) {
     check(bytes.length > 0 && bytes.length <= maxPage)
     const doc = RmDocument.parse(bytes, { strictFraming: true })
-    check(doc.blocks.length <= 8192 && doc.blocks.every(b => {
+    check(doc.blocks.length <= 8192)
+    const tables = doc.blocks.filter(b => b.type === 'authorIds')
+    const scenes = doc.blocks.filter(b => b.type === 'sceneInfo')
+    check(tables.length === 1 && scenes.length <= 1)
+    const table = tables[0]!, scene = scenes[0]
+    const stock = table.version.current === 1
+    check(table.version.min === table.version.current)
+    if (stock) {
+        check(scene && scene.version.min === 0 && scene.version.current === 1 &&
+            scene.paperSize && scene.backgroundVisible?.value && scene.rootDocumentVisible?.value &&
+            isEndMarker(scene.currentLayer.timestamp) && isEndMarker(scene.currentLayer.value) &&
+            isEndMarker(scene.backgroundVisible.timestamp) && isEndMarker(scene.rootDocumentVisible.timestamp) &&
+            portrait.equals(scene.extraData))
+    }
+    check(doc.blocks.every(b => {
         const limit = versions[b.type]
         if (b.type === 'sceneLineItem' && b.line) {
             const { tool, color, points, thicknessScale, startingLength } = b.line
@@ -61,11 +85,11 @@ function standalone(bytes: Uint8Array) {
         }
         if (b.type === 'sceneTombstoneItem' && b.__wireType !== undefined) return false
         return limit !== undefined && b.version.current <= limit && b.version.min <= b.version.current &&
-            !b.headerExtension?.length && !b.extraData.length && !('extraValueData' in b && b.extraValueData.length)
+            !b.headerExtension?.length && (!b.extraData.length || stock && b === scene) &&
+            !('extraValueData' in b && b.extraValueData.length)
     }))
-    const scenes = doc.blocks.filter(b => b.type === 'sceneInfo')
-    const [width, height] = scenes[0]?.paperSize ?? [1404, 1872]
-    check(scenes.length <= 1 && width === 1404 && height === 1872)
+    const [width, height] = scene?.paperSize ?? [1404, 1872]
+    check(width === 1404 && height === 1872)
     check(!doc.anchoredGroups().length && doc.layers().length === 1 && doc.layers()[0]?.visible)
     check(inspectInk(bytes, 'loose') === bytes)
     const verified = doc.serialize()
