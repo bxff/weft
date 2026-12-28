@@ -158,6 +158,27 @@ WEFT_FLOW_SEED=8 bunx playwright test e2e/browser-watch.spec.ts --grep 'tab hand
 WEFT_BINDING_SEED=320 bunx playwright test e2e/editor-bindings.spec.ts --grep 'binding history seed' --workers=1
 ```
 
+### Reproduce a busy hosted directory
+
+Use the web build and Chromium above, with PostgreSQL 18 and its backup tools available. The [hosted replay](../e2e/hosted-contention.ts) creates a private relay, a synthetic Free account and a fresh browser. It reopens a cached blank page after a second writer adds ink. Cases 0 and 9 race the opened-date commit. Case 9 also advances the directory nine times during policy checks. Browser CI runs one case per shard on shards 2 through 5.
+
+```sh
+bun --no-env-file e2e/hosted-contention.ts 0
+bun --no-env-file e2e/hosted-contention.ts 9
+bun --no-env-file e2e/hosted-contention.ts --visit-races
+bun --no-env-file e2e/hosted-contention.ts --stalled-probe
+bun --no-env-file test --timeout 180000 ./device/revisions/refresh.test.ts
+bunx playwright test e2e/browser-watch.spec.ts e2e/library-reliability.spec.ts --workers=1
+```
+
+In `--visit-races`, a second writer changes the notebook twice while a hidden tab tries to confirm a visit. The relay rejects both stale proofs. The tab must confirm the original visit time on its third attempt without coming back into view.
+
+In `--stalled-probe`, a directory change triggers an early read of the open page. The read stalls until the poll expires. The next pass must finish its policy check and process pending work before spending another deadline on that page.
+
+The browser suites also hold the foreground inventory across a deadline, then verify a separate browser can read a previously closed notebook’s offline edit while that hold remains. They cover a hidden tab through four rejected activity commits and check a visible tab after a missed live event. Only the affected visible notebook should pull again after its sibling downloads a new save.
+
+The replay adds 55 ms to each browser request for encrypted data, excluding event streams. Its final JSON shows elapsed milliseconds from reopening to the cached canvas, ink in the displayed bitmap and the sync notice. It records response codes and counts requests through 850 ms of quiet. It checks requests as they arrive to catch any upload or visit started before policy succeeds, including a late reply. Check the accepted visit time and all concurrent folders, and make sure the busy run shows the new stroke before the last rejected policy check. To compare with the original failure, copy the script into a checkout of `5682543d` after building it and add `--baseline` to cases 0 and 9. That build also submits one stale visit.
+
 ### Running a local page reader
 
 CI changes the load counter in a generated file to exercise the extra reload. To check an actual editor save, set `WEFT_TEST_PAGE_READER` to the absolute path of a trusted offline adapter. It receives one generated v6 page on standard input and writes one complete v6 page to standard output after one load and no merge. It gets an empty environment. The [wrapper](../e2e/page-resave.ts) limits output to 4 MiB and runtime to 15 seconds. A reader that echoes its input fails.

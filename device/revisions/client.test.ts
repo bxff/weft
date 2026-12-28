@@ -962,6 +962,17 @@ test('a foreground visit renews Free once, even if the tab closed offline', asyn
         await book.syncEditor()
         book.close()
         const cached = await owner.open(doc, 'local')
+        // The browser can be online while the cached child still has no
+        // verified inventory. Its fallback tag is behind the other writer.
+        const before = requests
+        await owner.markOpened(doc, cached.book)
+        expect(requests).toBe(before)
+        expect(await disk.keys('visited/')).toHaveLength(1)
+        // An older marker without its paired date cannot earn a new visit.
+        await disk.delete(url + '/api/encrypted/' + cached.library + '/view')
+        await owner.resumeEdits(new AbortController().signal, cached)
+        expect(await disk.keys('visited/')).toHaveLength(0)
+        expect(opens).toBe(1)
         await owner.markOpened(doc, cached.book, true)
         cached.book.close()
         await owner.refresh()

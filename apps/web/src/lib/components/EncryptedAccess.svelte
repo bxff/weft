@@ -159,12 +159,23 @@
     // Share only an invalidation, then read values from our own library.
     let captions = $state(0)
     let searchRevision = $state(0)
-    $effect(() => library?.watchBrowserChanges(field => {
+    async function peerDownload(book: Session['book']) {
+        // A sibling can verify a download even when our live feed missed
+        // the update. Ignore unrelated Main journals. A branch may also
+        // need a change to its parent, so keep its normal reconciliation.
+        if (!branch && !await book.main.localChanged().catch(() => true)) return
+        if (document.hidden || watchedBook !== book || archivedBranch || !access.current() || access.localOnly) return
+        hint()
+        pageChanged()
+    }
+    $effect(() => library?.watchBrowserChanges((field, peer) => {
         // A hidden sibling can deliver the last edit of a tab that closed.
         if (field === 'content' || field === 'lastModified' || field === 'lastOpened') schedule(650, true)
         if (document.hidden) return
         if (field === 'directory') requestCheck(0)
-        if (field === 'content' && watchedBook && !navigator.onLine) hint()
+        const content = field === 'content' || field === 'received'
+        if (peer && field === 'received' && watchedBook) void peerDownload(watchedBook)
+        else if (content && watchedBook && !navigator.onLine) hint()
         // Another tab may have delivered our last edit. A receipt can
         // prompt a check, but only exchange() can confirm this canvas.
         if (field === 'size' && canvas && !canvas.preview && !access.localOnly && (background || awaitingReceipt())) {
@@ -172,8 +183,8 @@
             if (!background) hint()
         }
         if (canvas) return
-        if (field === sortMode || field === 'content') captions++
-        if (field === 'content' || field === 'lastModified' || field === 'size') searchRevision++
+        if (field === sortMode || content) captions++
+        if (content || field === 'lastModified' || field === 'size') searchRevision++
     }))
     const dateList = $derived([...entries.keys(), ...trash.keys()].sort().join())
     let dates = $state.raw<{ mode: Sort; values: Map<string, number> }>()
@@ -312,6 +323,9 @@
 
     let pdf = new NotebookPdf()
     let background: { stop: AbortController; task: Promise<void> } | undefined
+    let pendingPage = false, nextPageProbe = 0
+    let yieldDrain: (() => void) | undefined
+    let drainFirst = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let due = 0
     let visiblePage = $state(!document.hidden)
@@ -332,6 +346,11 @@
     function hint() {
         if (!pendingHint) requestCheck(180)
     }
+    function pageChanged() {
+        pendingPage = true
+        nextPageProbe = 0
+        yieldDrain?.()
+    }
 
     $effect(() => {
         if (!listen || !library) return
@@ -344,7 +363,11 @@
     $effect(() => {
         void watchedBranch
         if (!listen || !watchedBook) return
-        const close = watchChanges(watchedBook.events(access.scope.key), access.signal, hint, live => {
+        nextPageProbe = 0
+        const close = watchChanges(watchedBook.events(access.scope.key), access.signal, () => {
+            hint()
+            pageChanged()
+        }, live => {
             notebookLive = live
             if (!live) schedule()
         })
@@ -387,7 +410,7 @@
     })
 
     async function poll(stop: AbortSignal) {
-        let update = false, checked = false
+        let update = false, checked = false, probing = false
         // Firefox can recover connectivity after an offline reload without
         // dispatching an online event to the new document.
         connected = navigator.onLine
@@ -400,7 +423,7 @@
             // IndexedDB can abort a read. Retry this hint once, even if
             // preparing the page changed the verification state.
             const retry = verification !== 'retry'
-            try { await exchange(signal, true) }
+            try { await exchange(signal, 'local') }
             catch {
                 if (current()) {
                     verification = 'retry'
@@ -411,13 +434,31 @@
         }
         try {
             // A different browser can pause sync while this page is open.
-            if (open && await open.refresh(signal) && current()) {
+            // A hung foreground exchange can take the entire deadline. Let
+            // the outbox have one fresh, policy-checked pass before retrying.
+            const drainOnly = drainFirst && !!open
+            const foreground = !drainOnly && watchedBook && !branch && performance.now() >= nextPageProbe && session
+            probing = !!foreground
+            if (open && await open.refresh(signal, foreground ? {
+                document: foreground.document, book: foreground.book,
+                onRead: async changed => {
+                    if (!current() || session !== foreground || !watchedBook || branch) return
+                    if (changed) await exchange(signal, 'pulled')
+                    // Directory-only hints can arrive on every rejected retry.
+                    // Even an unchanged page consumed an inventory request.
+                    // A new notebook hint cancels the cooldown immediately.
+                    if (current() && session === foreground && !pendingPage && !foreground.book.editorUpdate())
+                        nextPageProbe = performance.now() + 5000
+                },
+            } : undefined) && current()) {
                 list()
                 if (!excluded) canvas?.templates?.refresh?.()
             }
+            probing = false
             if (!current() || canvas?.preview) return
-            if (!excluded && !active?.availability && canvas && session) {
-                const parent = displayed
+            drainFirst = false
+            if (!drainOnly && !excluded && !active?.availability && canvas && session) {
+                const parent = displayed, owner = session
                 try {
                     await exchange(signal)
                     if (current()) {
@@ -437,16 +478,38 @@
                         if (await open?.refresh(signal) && current()) list()
                     } else if (idle) status = code === 507
                         ? 'Waiting for storage space. Weft will retry.' : 'Sync paused. Weft will retry.'
+                } finally {
+                    if (deadline?.aborted && !stop.aborted && session === owner && open === library)
+                        drainFirst = true
                 }
             }
             if (!current()) return
             needsUpdate = update
             if (!open) return
-            const retrying = await open.resumeEdits(signal, session, true)
+            // A sibling upload may be stuck for the entire 20 s deadline.
+            // Give it a short grace period when this canvas needs another
+            // check. Navigation and the next pass keep their own lifetimes.
+            let interrupt: ReturnType<typeof setTimeout> | undefined
+            const yieldToPage = () => {
+                interrupt ??= setTimeout(() => {
+                    if (background?.stop.signal !== stop) return
+                    outgoing = true // the interrupted outbox still needs a turn
+                    background.stop.abort()
+                }, 650)
+            }
+            yieldDrain = yieldToPage
+            if (watchedBook && pendingPage) yieldToPage()
+            const retrying = await open.resumeEdits(signal, session, true).finally(() => {
+                clearTimeout(interrupt)
+                if (yieldDrain === yieldToPage) yieldDrain = undefined
+            })
             if (!current()) return
             heldEdits = open.heldEdits
             if (policy && (session || selected?.availability || [...entries.values()].some(i => i.availability))) list()
-            paused = false
+            // Draining can change policy and the listing. Recheck before
+            // exchanging the canvas and keep its outstanding send wakeup.
+            paused = drainOnly
+            if (drainOnly) requestCheck(180)
             waiting = retrying > heldEdits.paused.length + heldEdits.trash.length
         } catch (cause) {
             if (current()) {
@@ -457,7 +520,13 @@
             // A timed-out pass consumed its hint. A quiet live feed may
             // never send another one. Navigation aborts need no retry.
             if (!stop.aborted && access.current() && !access.localOnly && open === library) {
-                if (deadline?.aborted) paused = true
+                if (deadline?.aborted) {
+                    paused = true
+                    // The optional read during a directory race shares
+                    // this deadline. Skip it once to let policy and the
+                    // other notebooks finish before the next attempt.
+                    if (probing) drainFirst = true
+                }
                 if (paused && !checked && watchedBook && !needsUpdate) {
                     if (verification !== 'retry') schedule(1000)
                     verification = 'retry'
@@ -507,6 +576,7 @@
             if (!access.current() || (offline ? document.hidden || !pendingHint : document.hidden && !outgoing)) return schedule(5000)
             const sending = outgoing
             pendingHint = false
+            pendingPage = false
             outgoing = false
             const stop = new AbortController()
             const task = poll(stop.signal).finally(() => {
@@ -528,6 +598,7 @@
     function wake() {
         visiblePage = !document.hidden
         if (!visiblePage || !access.current()) return
+        nextPageProbe = 0
         connected = navigator.onLine
         captions++
         searchRevision++
@@ -548,13 +619,13 @@
             : 'Weft couldn’t merge ' + held.length + ' versions. Check History.'
     }
 
-    async function exchange(signal: AbortSignal, local = false) {
+    async function exchange(signal: AbortSignal, mode: 'sync' | 'local' | 'pulled' = 'sync') {
         const { book } = session!
         const view = canvas!
         const parent = displayed
         const current = () => !access.localOnly && !signal.aborted && access.current() && canvas === view && displayed === parent
         let sharingIssue: string | undefined
-        if (!local && branch && branches) {
+        if (mode === 'sync' && branch && branches) {
             const remote = await branches.exchange(signal).catch(cause => {
                 const issue = (cause as { sharing?: string })?.sharing
                 if (!issue) throw cause
@@ -574,10 +645,13 @@
                 return
             }
         }
-        const held = local ? await book.replayEditor() : await book.exchangeEditor(undefined, signal)
+        // A read-only pull during window contention may hand off a
+        // verified page, but only a full exchange confirms the outbox.
+        const held = mode === 'local' ? await book.replayEditor()
+            : mode === 'sync' ? await book.exchangeEditor(undefined, signal) : undefined
         if (!current()) return
         const target = book.editorUpdate()
-        if (local && !target) return
+        if (mode !== 'sync' && !target) return
         if (target) verification = 'checking'
         else editor?.imagesOnline()
         if (!editor?.idleNotebook()) {
@@ -777,6 +851,7 @@
         inspecting = branchDialog = false
         branches = branch = undefined
         receiptView = waitingForIdle = undefined
+        drainFirst = false
         verification = undefined
         session = canvas = preview = retained = undefined
         tools = {}
@@ -954,6 +1029,7 @@
                         if (canvas === view) status = 'Saved in this browser. Reopen the notebook when your tablet is online.'
                     })
                 }
+                pageChanged()
                 schedule(650, true)
             },
         }
@@ -961,6 +1037,7 @@
         pendingText = typing = pendingShapes = false
         waitingForIdle = undefined
         verification = view.preview ? undefined : 'checking'
+        nextPageProbe = 0
         canvas = view
         if (!retained) {
             recovered = []

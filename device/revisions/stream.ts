@@ -317,6 +317,13 @@ export class Stream {
     private get have(): Have[] { return JSON.parse(this.log.have()) }
     private get epochKey() { return 'v3/' + this.scope + '/changed' }
 
+    // Peer notifications carry no document ID. An unchanged local epoch
+    // can suppress a redundant wake, but never proves relay agreement.
+    async localChanged() {
+        const epoch = await this.store.get(this.epochKey)
+        return !epoch || !sameBytes(epoch, this.epoch ?? null) && !sameBytes(epoch, this.verifiedEpoch ?? null)
+    }
+
     close() {
         if (this.stop.signal.aborted) return
         this.stop.abort()

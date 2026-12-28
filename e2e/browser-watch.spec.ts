@@ -856,3 +856,76 @@ for (const seed of flowSeeds(2)) test(`tab handoff seed ${seed} keeps edits acro
         await survivor.reload()
         await check(survivor, labels.length)
     })
+
+test('a verified download does not wake hidden tabs for a redundant upload pass', async ({ page, browser, context }) => {
+    await observe(page)
+    const code = await createLibrary(page)
+    await createItem(page, 'Incoming')
+    await openNotebook(page, 'Incoming')
+    await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    const hidden = await context.newPage()
+    await observe(hidden)
+    await hidden.goto('/library')
+    await expect(button(hidden, 'Incoming')).toBeVisible()
+    await show(hidden, false)
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Incoming')
+        await quiet(hidden)
+        const before = await count(hidden, 'pulls')
+        await label(peer, 'Already on the relay')
+        await expect(page.locator('.tl-shape[data-shape-type=text]')).toHaveText('Already on the relay')
+        // The scheduled 650 ms upload would have fired by this point.
+        await quiet(page)
+        expect(await count(hidden, 'pulls')).toBe(before)
+    } finally { await peer.close() }
+})
+
+test('a visible peer refreshes a verified download even when its live feed missed the change', async ({ page, context, browser }) => {
+    await observe(page, 'wire')
+    const code = await createLibrary(page)
+    await createItem(page, 'Unrelated')
+    await createItem(page, 'Shared')
+    await openNotebook(page, 'Shared')
+    await feeds(page, 2)
+    const synced = page.getByText('Synced with Weft.', { exact: true })
+    await expect(synced).toBeVisible()
+    // The sibling polls independently, without sharing either live feed.
+    const sibling = await context.newPage()
+    await sibling.addInitScript(() => Object.defineProperty(navigator, 'locks', { value: undefined }))
+    await sibling.goto('/library')
+    await openNotebook(sibling, 'Shared')
+    await expect(sibling.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    const unrelated = await context.newPage()
+    await observe(unrelated, 'wire')
+    await unrelated.goto('/library')
+    await openNotebook(unrelated, 'Unrelated')
+    await expect(unrelated.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Shared')
+        await Promise.all([quiet(page), quiet(unrelated)])
+        // Start a fresh interval so the unrelated follower's five-second
+        // fallback does not land inside this notification check.
+        const prior = await count(unrelated, 'pulls')
+        await unrelated.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+        await expect.poll(() => count(unrelated, 'pulls')).toBeGreaterThan(prior)
+        await expect(unrelated.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+        const otherReads = await count(unrelated, 'pulls')
+        const before = await count(page, 'pulls')
+        await label(peer, 'Received elsewhere')
+        await sibling.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+        const shape = '.tl-shape[data-shape-type=text]'
+        await expect(sibling.locator(shape)).toHaveText('Received elsewhere')
+        await expect(page.locator(shape)).toHaveText('Received elsewhere', { timeout: 3500 })
+        await expect(synced).toBeVisible()
+        expect(await count(unrelated, 'pulls')).toBe(otherReads)
+        await quiet(page)
+        // A single directory and child pull, no self-triggered upload loop.
+        expect(await count(page, 'pulls') - before).toBe(2)
+    } finally { await peer.close() }
+})
