@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { readFile, realpath } from 'node:fs/promises'
+import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage } from 'node:http'
 import type { Socket } from 'node:net'
 import { homedir } from 'node:os'
@@ -39,6 +39,24 @@ async function payload(req: IncomingMessage, max: number) {
     const value = JSON.parse(Buffer.concat(parts).toString('utf8'))
     check(value && typeof value === 'object' && !Array.isArray(value))
     return value as Record<string, string>
+}
+
+// WebKit scopes the embedded editor cache to the top-level origin, port
+// included. Remember only the OS-assigned port. A fresh key protects each run.
+async function localPort(home: string) {
+    const dir = join(home, 'Library/Caches/page.weft.mac')
+    const path = join(dir, 'port')
+    try {
+        await mkdir(dir, { recursive: true, mode: 0o700 })
+        if (await realpath(dir) !== dir) return {}
+        const stat = await lstat(path).catch(() => undefined)
+        if (!stat) return { path }
+        if (stat.isFile() && stat.size <= 5) {
+            const port = Number(await readFile(path, 'utf8'))
+            if (Number.isInteger(port) && port >= 1024 && port <= 65535) return { port }
+        }
+    } catch { /* An unavailable cache should never prevent a local launch. */ }
+    return {}
 }
 
 export async function startMac(home: string, readOnly: boolean) {
@@ -160,15 +178,24 @@ export async function startMac(home: string, readOnly: boolean) {
         // A tab can disconnect mid-save. Let the disk operation finish anyway.
         await Promise.allSettled(pending)
     }
-    await new Promise<void>((resolve, reject) => {
-        server.once('error', reject)
-        server.listen(0, '127.0.0.1', () => {
+    const preferred = await localPort(home)
+    const port = await new Promise<number>((resolve, reject) => {
+        server.once('error', error => {
+            if (!preferred.port || (error as NodeJS.ErrnoException).code !== 'EADDRINUSE') return reject(error)
+            server.once('error', reject)
+            server.listen(0, '127.0.0.1')
+        })
+        server.once('listening', () => {
             const address = server.address()
             if (!address || typeof address === 'string') return reject(new Error('Could not open localhost.'))
             host = '127.0.0.1:' + address.port
-            resolve()
+            resolve(address.port)
         })
+        server.listen(preferred.port ?? 0, '127.0.0.1')
     })
+    if (preferred.path) {
+        await writeFile(preferred.path, String(port), { flag: 'wx', mode: 0o600 }).catch(() => {})
+    }
     return { server, stop, url: 'http://' + host! + '/#' + key }
 }
 

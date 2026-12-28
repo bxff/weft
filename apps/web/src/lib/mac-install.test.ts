@@ -76,6 +76,56 @@ test('start on localhost only after verifying both downloads', () => {
         expect(readdirSync(home)).toEqual(expect.arrayContaining(['bin', 'Library']))
         expect(readdirSync(home)).not.toContain('Applications')
         expect(readdirSync(home)).not.toContain('unexpected')
+        expect(readdirSync(home)).not.toContain('.local')
+        expect(readdirSync(home)).not.toContain('.zshrc')
+    } finally {
+        rmSync(home, { recursive: true, force: true })
+    }
+})
+
+test('try-weft reuses verified downloads without replacing other commands or adding duplicate shortcuts', () => {
+    const home = mkdtempSync(join(tmpdir(), 'weft trial '))
+    const bin = join(home, 'bin')
+    const profile = join(home, '.zshrc')
+    const target = join(home, '.local/bin/try-weft')
+    const cache = join(home, 'Library/Caches/page.weft.mac')
+    const checksum = (bytes: string) => createHash('sha256').update(bytes).digest('hex')
+    const raw = template.replace(/arm64; digest=[0-9a-f]{64}/, 'arm64; digest=' + checksum('node'))
+    const script = raw.replace("archive=''", "archive='" + checksum('zip') + "'")
+    const stub = (cmd: string, body: string) => writeFileSync(join(bin, cmd), '#!/bin/sh\n' + body + '\n', { mode: 0o700 })
+    const env = { HOME: home, SHELL: '/bin/zsh', PATH: bin + ':/usr/bin:/bin' }
+    const run = (input: string, path = env.PATH) => spawnSync('/bin/sh', [], {
+        input, encoding: 'utf8', timeout: 5_000, env: { ...env, PATH: path },
+    })
+    try {
+        mkdirSync(bin)
+        mkdirSync(cache, { recursive: true })
+        writeFileSync(profile, '# keep this line')
+        writeFileSync(join(home, 'template'), raw)
+        for (const bytes of ['node', 'zip']) writeFileSync(join(cache, checksum(bytes)), bytes)
+        stub('uname', 'if [ "$1" = -s ]; then echo Darwin; else echo arm64; fi')
+        stub('id', 'echo 501')
+        stub('curl', 'exit 1')
+        stub('ditto', 'mkdir "$4/payload" && cp "$HOME/template" "$4/payload/try-weft"')
+        stub('tar', 'mkdir "$4/bin" && cp "$HOME/bin/runtime" "$4/bin/node"')
+        stub('codesign', 'exit 0')
+        stub('runtime', 'echo "local session $2"')
+        expect(run(script).stdout).toContain('Next time')
+        expect(readFileSync(target, 'utf8')).toBe(script)
+        expect(run(script).status).toBe(0)
+        const rc = readFileSync(profile, 'utf8')
+        expect(rc.startsWith('# keep this line\n')).toBe(true)
+        expect(rc.match(/alias try-weft=/g)).toHaveLength(1)
+        expect(run('. "$HOME/.zshrc"\ntry-weft --read-only\n').stdout).toBe('local session --read-only\n')
+        rmSync(profile)
+        expect(run(script, home + '/.local/bin:' + env.PATH).status).toBe(0)
+        expect(readdirSync(home)).not.toContain('.zshrc')
+        writeFileSync(target, 'another tool')
+        expect(run(script).stdout).toContain('local session')
+        expect(readFileSync(target, 'utf8')).toBe('another tool')
+        expect(readdirSync(home)).not.toContain('.zshrc')
+        rmSync(join(cache, checksum('zip')))
+        expect(run(script).stderr).toContain('run the install command')
     } finally {
         rmSync(home, { recursive: true, force: true })
     }

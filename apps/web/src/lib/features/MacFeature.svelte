@@ -52,7 +52,9 @@
             Send edits back manually through the reMarkable app.
             <strong>Weft on your tablet</strong> syncs encrypted edits automatically.
         </p>
-        <p class="instruction" role="status">{status || 'Run in Terminal on your Mac'}</p>
+        <p class="instruction" role="status">
+            {#if status}{status}{:else}Run in Terminal. Next time, type <kbd>try-weft</kbd>.{/if}
+        </p>
         <div class="command">
             <code bind:this={line}>{command}</code>
             <button type="button" aria-label="Copy Mac launch command" title="Copy command" onclick={copy}>
@@ -102,6 +104,7 @@
     p { text-wrap: pretty; }
     strong { font-weight: 500; color: var(--gray-f); white-space: nowrap; }
     .instruction { margin-bottom: 0.4rem; font-size: 0.9rem; }
+    kbd { font: inherit; font-weight: 500; color: var(--gray-f); white-space: nowrap; }
     .command {
         position: relative;
         display: flex;

@@ -19,13 +19,13 @@ Your files stay on your Mac while you edit. The trial never uploads your noteboo
 curl -fsSL https://weft.page/mac.sh | sh
 ```
 
-Your browser opens the library at `127.0.0.1`, a local address on your Mac. Leave Terminal open while you work. To stop Weft, wait for your draft to save and press **Control+C** in Terminal. Run the same command next time.
+Your browser opens the library at `127.0.0.1`, a local address on your Mac. Leave Terminal open while you work. To stop Weft, wait for your draft to save and press **Control+C** in Terminal. Next time, open a new Terminal tab and type `try-weft`.
 
-The command downloads Weft and a private copy of Node.js for Apple silicon or Intel. It checks both downloads and starts a temporary web server that only this Mac can reach. It adds nothing to Applications and doesn’t change your system tools.
+The command downloads Weft and a private copy of Node.js for Apple silicon or Intel. It checks both downloads and starts a temporary web server that only this Mac can reach. It installs `~/.local/bin/try-weft` for your user account. If that directory isn’t on your path, it adds a shortcut to your Zsh or Bash profile. It doesn’t create a Mac app or run in the background.
 
 Search for your notebook and open a page. If the desktop app has downloaded notes from more than one account, choose a library first.
 
-The Terminal command needs an internet connection to start. When you open your first page, your browser downloads the editor from `weft.page`. You can keep editing offline while the local server runs and the browser has a cached copy. If the browser clears the cache, reconnect and reopen the page. Your drafts stay on disk.
+You need an internet connection to install or update the trial. The first time you open a page, your browser loads the editor from `weft.page`. After that, `try-weft` can work offline as long as the downloads and browser cache are still available. If your browser clears the editor cache, reconnect and open the page again. If macOS clears the downloads, run the install command again.
 
 ## Send a page back to your tablet
 
@@ -81,6 +81,8 @@ If you’re recovering a page, keep the entire page folder. `draft.json` contain
 
 If the library is empty, open the notebook in the reMarkable desktop app and wait for the download to finish. Then choose **Refresh** in Weft.
 
-If you closed Terminal or restarted your Mac, run the command again and use the new tab. Each session has a different private address.
+If you closed Terminal or restarted your Mac, run `try-weft`. Each launch creates a new private link. Use the new tab even if the address bar looks the same. If another session is still running, you may need to reconnect to load the editor.
 
-To remove the cached downloads, stop Weft and move `~/Library/Caches/page.weft.mac` to the Trash. Your drafts stay in the separate Application Support folder. Developers can also [build from source or run in read-only mode](/docs/tools#build-try-weft).
+To update the trial, run the install command again. If Terminal reports an existing command or can’t add the shortcut, the install command still opens the trial.
+
+To remove the trial, stop Weft and move `~/Library/Caches/page.weft.mac` to the Trash. Remove `~/.local/bin/try-weft` only if Weft installed it. If the installer added a shortcut, remove the line containing `alias try-weft=` from the profile it named. Your drafts stay in the separate Application Support folder. Developers can also [build from source or run in read-only mode](/docs/tools#build-try-weft).

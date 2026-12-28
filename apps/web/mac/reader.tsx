@@ -185,7 +185,7 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
             <span className="mac-badge" role="status">
                 {loading ? 'Opening…' : unsaved ? 'Not saved' : saving ? 'Saving…' : readOnly ? 'Read only' : data && labels[data.state]}
             </span>
-            <button aria-label="Refresh page" title="Refresh page" onClick={() => finish(() => { void show(page) })} disabled={busy || loading}>
+            <button aria-label="Refresh page" title="Refresh page" onClick={() => finish(() => { void show(pages.length ? page : undefined) })} disabled={busy || loading}>
                 <RefreshCw size={17} />
             </button>
             {!readOnly && !unsaved && data?.state === 'draft' && <button aria-label="Download draft" title="Download draft (.rm)"

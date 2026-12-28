@@ -55,6 +55,9 @@ export async function packageMac() {
     const stage = await mkdtemp(join(tmpdir(), 'weft-mac-'))
     try {
         const directory = await buildCompanion(stage, origin)
+        // A piped shell has no script file to copy. Ship the same launcher
+        // inside the verified ZIP and fill in its digest at install time.
+        await writeFile(join(directory, 'try-weft'), script)
         const bytes = await archive(directory)
         const digest = createHash('sha256').update(bytes).digest('hex')
         await writeFile('build/weft-mac-' + digest + '.zip', bytes)

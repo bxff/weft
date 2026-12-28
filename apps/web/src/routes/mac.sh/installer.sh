@@ -1,4 +1,5 @@
 #!/bin/sh
+# Weft Mac trial launcher
 # Start the browser trial on localhost. Only verified downloads are cached.
 set -eu
 umask 077
@@ -19,9 +20,46 @@ download() {
     case "$2" in
         http://localhost:*|http://127.0.0.1:*) curl -qfsS --noproxy '*' "$2" -o "$tmp/download" ;;
         *) curl -qfsSL --retry 2 --proto '=https' --proto-redir '=https' "$2" -o "$tmp/download" ;;
-    esac
-    verify "$tmp/download" "$3" || fail 'The download did not match its checksum. Weft was not started.'
+    esac || fail 'Download failed. Reconnect and run the install command on weft.page again.'
+    verify "$tmp/download" "$3" || fail 'The download did not match its checksum. Weft was not started. Run the install command on weft.page again.'
     mv "$tmp/download" "$file"
+}
+
+# Install only a per-user command. A new Terminal tab can find it even on
+# stock macOS, where ~/.local/bin is not on PATH. Never source a profile.
+install_command() {
+    bin="$HOME/.local/bin"
+    target="$bin/try-weft"
+    existing=$(command -v try-weft || :)
+    [ -z "$existing" ] || [ "$existing" = "$target" ] || return 1
+    [ ! -L "$HOME/.local" ] && [ ! -L "$bin" ] && [ ! -L "$target" ] || return 1
+    if [ -e "$target" ]; then
+        [ -f "$target" ] && grep -Fqx '# Weft Mac trial launcher' "$target" || return 1
+    fi
+    mkdir -p "$bin" || return 1
+    sed "s/^    archive=.*/    archive='$archive'/" "$tmp/payload/try-weft" > "$tmp/try-weft" || return 1
+    chmod 700 "$tmp/try-weft" && mv "$tmp/try-weft" "$target" || return 1
+    case ":$PATH:" in *":$bin:"*) return 0 ;; esac
+
+    # Expose just this command without adding other directories to PATH.
+    case "${SHELL:-/bin/zsh}" in
+        */zsh) profile="${ZDOTDIR:-$HOME}/.zshrc" ;;
+        */bash)
+            profile="$HOME/.bash_profile"
+            for rc in .bash_profile .bash_login .profile; do
+                if [ -f "$HOME/$rc" ]; then profile="$HOME/$rc"; break; fi
+            done ;;
+        *) return 1 ;;
+    esac
+    [ ! -L "$profile" ] && { [ ! -e "$profile" ] || [ -f "$profile" ]; } || return 1
+    line=$(cat <<'EOF'
+[ ! -x "$HOME/.local/bin/try-weft" ] || command -v try-weft >/dev/null || alias try-weft='~/.local/bin/try-weft'
+EOF
+)
+    if [ ! -f "$profile" ] || ! grep -Fqx "$line" "$profile"; then
+        printf '\n%s\n' "$line" >> "$profile" || return 1
+        printf 'Added a try-weft shortcut to %s.\n' "$profile"
+    fi
 }
 
 main() {
@@ -52,6 +90,15 @@ main() {
     tar -xzf "$cache/$digest" -C "$tmp" --strip-components=1 "$runtime/bin/node" "$runtime/LICENSE"
     codesign --verify --strict '-R=anchor apple generic and certificate leaf[subject.OU] = "HX7739G8FX"' "$tmp/bin/node" ||
         fail 'macOS could not verify the Node.js Foundation signature.'
+
+    case "$0" in
+        sh|*/sh)
+            if install_command; then
+                printf 'Next time, open a new Terminal tab and type try-weft.\n'
+            else
+                printf 'Could not add the try-weft shortcut. Use the install command again next time.\n' >&2
+            fi ;;
+    esac
 
     unset NODE_OPTIONS NODE_PATH
     "$tmp/bin/node" "$tmp/payload/start.mjs" "$@"

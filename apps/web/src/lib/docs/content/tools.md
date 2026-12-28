@@ -31,7 +31,7 @@ The [macOS trial](/docs/mac) runs on localhost. To look around without creating 
 curl -fsSL https://weft.page/mac.sh | sh -s -- --read-only
 ```
 
-With the Weft CLI installed, the equivalent command is `weft mac --read-only`. Add `--no-open` to print the private link instead of opening a browser. Avoid sharing that link.
+If `weft --help` lists `mac`, you can also run `weft mac --read-only`. Add `--no-open` to print the private link instead of opening a browser. Avoid sharing that link.
 
 For development, [download the source](https://github.com/bxff/weft/archive/refs/heads/main.zip) and unzip it. The checkout needs [Bun](https://bun.sh/), [Rust with rustup](https://rustup.rs/) and [Node.js](https://nodejs.org/) 22.12 or later. From the root of the checkout, run the following commands.
 

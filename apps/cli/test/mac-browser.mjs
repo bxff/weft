@@ -61,7 +61,8 @@ async function snapshot(dir) {
 }
 
 async function visit(browser, readOnly, run, expected = []) {
-    const { server, url } = await startMac(home, readOnly)
+    let session = await startMac(home, readOnly)
+    const { url } = session
     const origin = new URL(url).origin
     const failures = []
     markers.push(new URL(url).hash.slice(1))
@@ -145,12 +146,31 @@ async function visit(browser, readOnly, run, expected = []) {
         }
         if (viewport) await page.setViewportSize(viewport)
         assert(!new URL(page.url()).hash, 'The launch fragment should be cleared')
-        await run(page, url)
+        async function restart() {
+            await page.goto('about:blank')
+            // A parallel launch must never send a user to the active server.
+            const parallel = await startMac(home, readOnly)
+            try { assert.notEqual(new URL(parallel.url).origin, origin) }
+            finally { await parallel.stop() }
+            await session.stop()
+            session = await startMac(home, readOnly)
+            assert.equal(new URL(session.url).origin, origin)
+            assert.notEqual(session.url, url)
+            const stale = await fetch(origin + '/api/profiles', {
+                method: 'POST', body: '{}', headers: {
+                    origin, authorization: 'Bearer ' + new URL(url).hash.slice(1), 'content-type': 'application/json',
+                },
+            })
+            assert.equal(stale.status, 403)
+            markers.push(new URL(session.url).hash.slice(1))
+            await page.goto(session.url)
+        }
+        await run(page, url, restart)
         assert.deepEqual(failures, expected)
         assert.equal(saves > 0, !readOnly)
     } finally {
         try { await context?.close() }
-        finally { await new Promise(resolve => server.close(resolve)) }
+        finally { await session.stop() }
     }
 }
 
@@ -269,7 +289,7 @@ async function download(page, name) {
 
 // Disconnect only the website after priming the editor. The local server
 // still needs to read the PDF and commit the new drawing.
-async function offline(page) {
+async function offline(page, _url, restart) {
     await openBook(page)
     await expect(canvas(page)).toBeVisible()
     const active = () => canvas(page).evaluate(() => !!navigator.serviceWorker?.controller)
@@ -277,9 +297,9 @@ async function offline(page) {
     await expect(label(page)).toHaveText('Sample label')
     site.offline(true)
     try {
-        // Open a new localhost document with an empty in-memory editor.
-        // It must be able to start again with the website unavailable.
-        await page.reload()
+        // WebKit partitions the editor cache by the localhost origin.
+        // Restart the actual server while the editor site is unreachable.
+        await restart()
         await openBook(page)
         await expect(label(page)).toHaveText('Sample label')
         await editor(page).getByTestId('tools.draw').click()
@@ -407,7 +427,14 @@ async function recoverPages(page, url) {
     await writeFile(join(library, path), 'missing ink')
     await index(library, [...files, path])
     await unlink(join(library, path))
+    // A busy document has no initial selection. Refresh must open page one
+    // once the lock clears, even if its ink still needs to download.
+    const lock = join(library, doc + '.lock')
+    await writeFile(lock, '')
     await openBook(page)
+    await expect(page.getByRole('alert')).toContainText('busy or unavailable')
+    await unlink(lock)
+    await button(page, 'Refresh page').click()
     await expect(page.getByRole('alert')).toContainText(/download/i)
     await expect(picker(page)).toHaveValue(note)
     await button(page, 'Next page').click()
@@ -521,7 +548,7 @@ try {
     await visit(browser, false, interrupted, [['failed', '/api/save']])
     await visit(browser, false, recoverSave, [['failed', '/api/save'], [409, '/api/save']])
     assert.deepEqual(await snapshot(library), original)
-    await visit(browser, true, recoverPages, [[409, '/api/page'], [409, '/api/page'], ['failed', '/api/asset']])
+    await visit(browser, true, recoverPages, [[409, '/api/document'], [409, '/api/page'], [409, '/api/page'], ['failed', '/api/asset']])
     await visit(browser, true, changedAccount)
     assert(site.requests > 0, 'The editor must load from the static website')
     console.log('Mac companion browser test passed')
