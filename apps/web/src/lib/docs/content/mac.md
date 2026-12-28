@@ -1,29 +1,40 @@
 ---
-title: Try Weft on Mac
-description: Edit a page from the reMarkable desktop app in your browser. Keep the draft on your Mac or send it back to your tablet.
+title: Try Weft for macOS
+description: Edit the notebooks and PDFs already on your Mac and send a page back through the official reMarkable app.
 ---
 
-Weft opens the same files the official reMarkable desktop app downloads to your Mac. If you’ve already downloaded a notebook or PDF, you can edit it in your browser without signing in to Weft, importing it again or turning on Developer Mode.
+The macOS trial opens the notebooks and PDFs the official reMarkable desktop app has already downloaded. You can try the editor on your own notes without signing in to Weft or turning on Developer Mode.
 
-**Sync is manual.** Your edits start as a draft on your Mac. When you choose **Send page**, Weft updates that page in the desktop app’s local copy. The official app uses your existing reMarkable account to sync the change back to the same page on your tablet.
+**Your edits start as local drafts.** Weft downloads the editor into your browser. Your notebook, PDF and drafts stay on your Mac. Weft doesn’t upload them to its servers. If you send a page back, the official app syncs it through reMarkable Cloud using your existing reMarkable account.
+
+## What’s different on Mac?
+
+| | Try Weft for macOS | Weft on your tablet |
+|---|---|---|
+| Library | Files downloaded in the desktop app | Notebooks synced directly from the tablet |
+| Sync | Manually send or refresh a page | Edits sync automatically when connected |
+| History | Local drafts and the original drawings | Shared history, restore and branches |
+| Sharing | Drafts stay on this Mac | Share a preview or invite someone to edit a branch |
+
+For live sync, [connect your tablet to Weft](/docs#connect-your-tablet). Send any drafts you want on the tablet first. Installing Weft on the tablet won’t copy drafts from your Mac.
 
 ## Open your first notebook
 
-Open a notebook in the reMarkable app on your Mac. Once it downloads, close the notebook and choose **Settings → Cloud → Check sync**.
-
-<!-- mac-source -->
-The first install builds Weft on your Mac. Check that you have the [build tools](/docs/tools#build-try-weft) first. You’ll need the Xcode Command Line Tools with Swift 6, Bun, Rust with rustup and Node.js 22.12 or later.
-<!-- /mac-source -->
-
-Paste this command into Terminal and press Return.
+1. Open the notebook or PDF in the official reMarkable desktop app. Wait for it to download.
+2. Close the notebook and choose **Settings → Cloud → Check sync** in reMarkable.
+3. Open Terminal on your Mac, paste the command below and press Return.
 
 ```sh
 curl -fsSL https://weft.page/mac.sh | sh
 ```
 
-Your library opens in a browser tab. Search for the notebook and open a page. If the desktop app has files from more than one account, choose a library first.
+Your browser opens the library at `127.0.0.1`, a local address on your Mac. Leave Terminal open while you work. To stop Weft, wait for your draft to save and press **Control+C** in Terminal. Run the same command next time.
 
-The command installs **Try Weft** in `~/Applications`. Running it again opens the same app. You can also open it from Finder or click its Dock icon.
+The command downloads Weft and a private copy of Node.js for Apple silicon or Intel. It checks both downloads and starts a temporary web server that only this Mac can reach. It adds nothing to Applications and doesn’t change your system tools.
+
+Search for your notebook and open a page. If the desktop app has downloaded notes from more than one account, choose a library first.
+
+The Terminal command needs an internet connection to start. When you open your first page, your browser downloads the editor from `weft.page`. You can keep editing offline while the local server runs and the browser has a cached copy. If the browser clears the cache, reconnect and reopen the page. Your drafts stay on disk.
 
 ## Send a page back to your tablet
 
@@ -53,20 +64,16 @@ Close the notebook on your tablet and let it sync. On your Mac, run **Check sync
 - **The drawing only appears on your Mac.** Check that the notebook still [syncs through reMarkable](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription).
 - **The page opens read-only.** Weft can’t send EPUB pages or drawings that depend on photos. Older pages and PDFs with missing backgrounds may open read-only. Some paper templates are unavailable.
 
-For live sync and shared history, [connect your tablet directly to Weft](/docs#connect-your-tablet).
-
 ## Where your edits live
-
-Your browser connects directly to your Mac. Weft doesn’t upload this library to its servers. The desktop app syncs through reMarkable Cloud.
 
 In Finder, press **⇧⌘G** and paste `~/Library/Application Support/Weft/Mac/`. Back up this folder to keep your drafts, editable shapes and original drawings. An exported `.rm` file contains the drawing alone.
 
 If you’re recovering a page, keep the entire page folder. `draft.json` contains the editable draft. `original.rm` holds the drawing Weft first saw and `exchange.rm` holds the drawing it replaced. These can differ if the page changed during a send. A blank page may have neither file.
 
-To quit, select **Try Weft** in the Dock and press **⌘Q**. To uninstall, move the app from `~/Applications` to the Trash. Your drafts stay in the folder above.
+## Troubleshooting
 
-## Installation help
+If the library is empty, open the notebook in the reMarkable desktop app and wait for the download to finish. Then choose **Refresh** in Weft.
 
-If Terminal asks for developer tools, follow the [source build](/docs/tools#build-try-weft) instructions. You’ll also find the command for browsing in read-only mode there.
+If you closed Terminal or restarted your Mac, run the command again and use the new tab. Each session has a different private address.
 
-We tested the preview with reMarkable 3.27.2 on macOS 15.7.8. Changes to how the desktop app stores files can affect which pages Weft can open or send.
+To remove the cached downloads, stop Weft and move `~/Library/Caches/page.weft.mac` to the Trash. Your drafts stay in the separate Application Support folder. Developers can also [build from source or run in read-only mode](/docs/tools#build-try-weft).

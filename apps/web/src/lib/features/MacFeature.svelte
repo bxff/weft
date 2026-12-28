@@ -1,11 +1,11 @@
 <script lang="ts">
     import { onDestroy } from 'svelte'
-    import { macInstall } from '$lib/mac-install'
+    import { macOrigin } from '$lib/mac-install'
     import { Check, Copy } from '@lucide/svelte'
     import library from './mac-library.webp'
     import desktop from './remarkable-desktop.png'
 
-    const { origin, base } = macInstall(import.meta.env.PUBLIC_WEFT_MAC_RELEASE)
+    const origin = macOrigin(import.meta.env.PUBLIC_WEFT_MAC_PREVIEW)
     const command = `curl -fsSL ${origin}/mac.sh | sh`
     let line: HTMLElement
     let status = $state('')
@@ -44,25 +44,22 @@
     <div class="copy">
         <h2 id="mac-heading">Try Weft without Developer Mode</h2>
         <p>
-            Weft opens the same notebooks and PDFs that the official reMarkable
-            desktop app downloads to your Mac. You don’t need a Weft account
-            or any new software on your tablet.
+            Try Weft for macOS on the same notebooks and PDFs you open in the
+            official reMarkable desktop app. No Weft sign-in or tablet setup required.
         </p>
         <p>
-            Draw in your browser. Weft saves a draft on your Mac.
-            <strong>Send page</strong> writes your edits back to the same file.
-            Run <strong>Check sync</strong> in the reMarkable app to update
-            that page on your tablet.
+            Weft runs locally in your browser. It saves drafts on your Mac
+            and never uploads your notes or PDFs to its servers.
         </p>
-        {#if !base}
-            <p class="requirements">
-                The first install needs the <a class="wf-link" href="/docs/tools#build-try-weft">Xcode Command Line Tools</a> with Swift 6, Bun, Rust with rustup and Node.js 22.12 or later.
-            </p>
-        {/if}
+        <p>
+            Sync is manual. <strong>Send page</strong> updates
+            the same file on your Mac. Choose <strong>Check sync</strong> in
+            the reMarkable app to send it to your tablet via reMarkable Cloud.
+        </p>
         <p class="instruction" role="status">{status || 'Run in Terminal on your Mac'}</p>
         <div class="command">
             <code bind:this={line}>{command}</code>
-            <button type="button" aria-label="Copy Mac install command" title="Copy command" onclick={copy}>
+            <button type="button" aria-label="Copy Mac launch command" title="Copy command" onclick={copy}>
                 {#if status === 'Copied'}<Check size={16} />{:else}<Copy size={16} />{/if}
             </button>
         </div>
@@ -108,7 +105,6 @@
     h2 { text-wrap: balance; }
     strong { font-weight: 500; color: var(--gray-f); white-space: nowrap; }
     .instruction { margin-bottom: 0.4rem; font-size: 0.9rem; }
-    .requirements { font-size: 0.85rem; margin-bottom: 0.6rem; }
     .command {
         position: relative;
         display: flex;

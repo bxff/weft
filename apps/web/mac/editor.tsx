@@ -1,45 +1,16 @@
 import { createRoot, type Root } from 'react-dom/client'
-import { convertLegacyPage, HEADER_V6, RmDocument } from '@weft/rm-format'
-import { PDF_INK_PER_PT } from '@weft/rm-ink/sheet'
+import { RmDocument } from '@weft/rm-format'
 import { hasUnresolvedLayer, type PageJournal } from '@weft/sync-engine'
 import { applyOps } from '../../../packages/sync-engine/src/apply-ops'
 import { parseTextPage } from '../../../packages/sync-engine/src/page-text'
 import { sameBytes } from '../../../packages/sync-engine/src/storage'
 import { isPageOverlay } from '../../../packages/sync-engine/src/types'
-import init, {
-    document_pages, page_index, valid_asset_filename, valid_image,
-} from '../../../device/target/revisions/weft_revisions.js'
-import { NotebookPdf } from '../src/lib/pdf-render'
+import { valid_asset_filename, valid_image } from '../../../device/target/revisions/weft_revisions.js'
 import type { NotebookPage, StudioController } from '../src/lib/tldraw/controller'
-
-type PageInput = {
-    doc: string
-    page: string
-    content: Uint8Array
-    ink: Uint8Array
-    overlay: Uint8Array
-    template?: string
-    pdf?: NotebookPdf
-    pdfHash?: string
-    signal: AbortSignal
-    asset: (name: string, signal?: AbortSignal) => Promise<Uint8Array | undefined>
-    save: (ink: Uint8Array, overlay: Uint8Array) => Promise<void>
-    status: NotebookPage['status']
-    readOnly?: boolean
-    menuTarget?: HTMLElement
-}
+import { preparePage, ready, type PageInput, type Actions, type Sheet } from './page'
 
 const text = new TextDecoder('utf-8', { fatal: true })
 const imageNotice = 'Mac drafts can display existing photos. Adding or pasting a new image requires a separate photo file and isn’t supported.'
-let runtime: ReturnType<typeof init> | undefined
-
-export async function pageIds(content: Uint8Array): Promise<string[]> {
-    await (runtime ??= init().catch(error => {
-        runtime = undefined
-        throw error
-    }))
-    return document_pages(content)
-}
 
 function readOverlay(bytes: Uint8Array) {
     if (!bytes.length) return { shapes: [] }
@@ -95,7 +66,7 @@ export function draftJournal(input: Pick<PageInput, 'page' | 'ink' | 'overlay' |
 
 // Keep the original draft error visible through the controller's generic
 // failure notification and through the end of a debounced shape gesture.
-function draftStatus(input: PageInput) {
+function draftStatus(input: Actions) {
     let pending = false
     let writing = false
     let failure: { error: string } | undefined
@@ -134,56 +105,20 @@ function draftStatus(input: PageInput) {
     }
 }
 
-export async function openPage(input: PageInput): Promise<NotebookPage> {
-    const { signal, content, page } = input
-    signal.throwIfAborted()
-    if (!(await pageIds(content)).includes(page)) throw Error('The page list changed. Refresh the notebook.')
-    signal.throwIfAborted()
-    const file = JSON.parse(text.decode(content))
-    let source: NotebookPage['journal']['source']
-    let paper: NotebookPage['paper']
-    let warning: string | undefined
-    if (file.fileType === 'pdf' || file.fileType === 'epub') {
-        if (file.fileType === 'epub') warning = 'EPUBs are available for viewing only.'
-        const index = page_index(content, page)
-        const { customZoomCenterX: centerX, customZoomPageWidth: pageWidth, customZoomPageHeight: pageHeight } = file
-        const zoom = [centerX, pageWidth, pageHeight].every(Number.isFinite) && pageWidth > 0 && pageHeight > 0
-            ? { centerX, pageWidth, pageHeight } : null
-        source = { docType: file.fileType, fileIndex: index < 0 ? null : index, pdfId: input.doc, zoom }
-        if (index >= 0) {
-            const pdf = input.pdf ?? new NotebookPdf()
-            try {
-                paper = await pdf.render(input.pdfHash ?? input.doc, index, () => input.asset('pdf', signal), signal)
-            } catch {
-                signal.throwIfAborted()
-                warning = 'Read-only ink preview. The PDF background is unavailable. Open the document in reMarkable and refresh.'
-            } finally {
-                if (!input.pdf) pdf.close()
-            }
-        }
-    } else if (file.formatVersion !== 2) {
-        warning = 'This older notebook is available for viewing only.'
-    }
-    signal.throwIfAborted()
-    let ink = input.ink
-    if (ink.length && !HEADER_V6.every((v, i) => ink[i] === v)) {
-        // Follow the importer’s legacy coordinate conversion for display only.
-        // Never offer the converted bytes for a draft or a native handoff.
-        ink = convertLegacyPage(ink, {
-            authorUuid: page, landscape: file.orientation === 'landscape',
-            ...paper && { width: paper.w * PDF_INK_PER_PT, height: paper.h * PDF_INK_PER_PT },
-        })
-        warning ??= 'This older ink format is available for viewing only.'
-    }
+export async function openPage(input: PageInput) {
+    return notebookPage({ ...input, ...await preparePage(input) })
+}
+
+function notebookPage(input: Sheet & Actions): NotebookPage {
+    const { signal, source, paper } = input
     const { save, status, pendingShapes } = draftStatus(input)
     let journal: PageJournal
     try {
-        journal = draftJournal({ ...input, ink, save, readOnly: !!warning || !!input.readOnly })
+        journal = draftJournal({ ...input, save })
     } catch {
-        journal = draftJournal({ ...input, ink, save, readOnly: true })
-        warning ??= 'This page has native records that Mac drafts can only display.'
+        journal = draftJournal({ ...input, save, readOnly: true })
+        if (!input.readOnly) input.status({ error: 'This page has native records that Mac drafts can only display.' })
     }
-    if (warning) input.status({ error: warning })
     return {
         journal: { ...journal, source }, paper,
         preview: journal.doc.readOnly || hasUnresolvedLayer(journal.doc),
@@ -191,7 +126,7 @@ export async function openPage(input: PageInput): Promise<NotebookPage> {
         async asset(name, request) {
             const active = request ? AbortSignal.any([request, signal]) : signal
             active.throwIfAborted()
-            if (name === 'ink') return input.ink
+            if (name === 'ink') return input.legacy ?? input.ink
             if (name === 'overlay') return input.overlay
             if (!valid_asset_filename(name)) throw Error('Invalid photo name.')
             const data = await input.asset(name, active)
@@ -225,7 +160,7 @@ function blockImageImports(host: HTMLElement, page: NotebookPage, signal: AbortS
     }, options)
 }
 
-export async function mountPage(host: HTMLElement, input: PageInput) {
+export async function mountCanvas(host: HTMLElement, input: Sheet & Actions) {
     const stop = new AbortController()
     const signal = AbortSignal.any([stop.signal, input.signal])
     let root: Root | undefined
@@ -237,9 +172,8 @@ export async function mountPage(host: HTMLElement, input: PageInput) {
     }
     try {
         signal.throwIfAborted()
-        const [notebook, { TldrawApp }] = await Promise.all([
-            openPage({ ...input, signal }), import('../src/lib/tldraw/TldrawApp'),
-        ])
+        const [{ TldrawApp }] = await Promise.all([import('../src/lib/tldraw/TldrawApp'), ready()])
+        const notebook = notebookPage({ ...input, signal })
         signal.throwIfAborted()
         await new Promise<void>((resolve, reject) => {
             const failed = (message: string) => {

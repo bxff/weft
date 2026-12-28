@@ -82,7 +82,7 @@ function Library() {
     return <main className="mac-library">
         <header className="mac-head">
             <span className="mac-device">
-                Try <img width="37" height="37" alt="Weft" src="/icons/weft-192.png" /> on this Mac{readOnly ? ' · Read only' : ''}
+                <span>Try</span> <img width="29" height="29" alt="Weft" src="/icons/weft-192.png" /> <span>for macOS</span>{readOnly ? ' · Read only' : ''}
             </span>
             <Help />
             <button className="mac-light" disabled={busy} onClick={() => refresh()}><RefreshCw size={16} />Refresh</button>

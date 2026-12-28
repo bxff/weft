@@ -2,7 +2,7 @@
  *  in the light weft paper palette, plus a heading TOC. */
 import { Marked } from 'marked'
 import matter from 'gray-matter'
-import { macInstall } from '../mac-install'
+import { macOrigin } from '../mac-install'
 import { createHighlighter, type Highlighter } from 'shiki'
 
 const figures = import.meta.glob<string>('./content/figures/*.svg', { query: '?raw', import: 'default', eager: true })
@@ -81,10 +81,9 @@ export interface RenderedDoc {
 
 export async function renderDoc(slug: string): Promise<RenderedDoc | null> {
     let src = docs[`./content/${slug}.md`]
-    if (slug === 'mac' && src) {
-        const { origin, base } = macInstall(import.meta.env.PUBLIC_WEFT_MAC_RELEASE)
-        src = src.replace('https://weft.page/mac.sh', origin + '/mac.sh')
-        if (base) src = src.replace(/<!-- mac-source -->.*?<!-- \/mac-source -->/s, '')
+    if (src?.includes('https://weft.page/mac.sh')) {
+        const origin = macOrigin(import.meta.env.PUBLIC_WEFT_MAC_PREVIEW)
+        src = src.replaceAll('https://weft.page/mac.sh', origin + '/mac.sh')
     }
     return src ? renderMarkdownDoc(slug, src) : null
 }

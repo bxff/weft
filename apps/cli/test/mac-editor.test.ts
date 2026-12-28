@@ -3,7 +3,8 @@ import { DataStream, END_MARKER, Pen, PenColor, RmDocument } from '../../../pack
 import { OfflineSession, pageText, type LocalOp } from '../../../packages/sync-engine/src/index'
 import init from '../../../device/target/revisions/weft_revisions.js'
 import { polylineToPoints } from '../../../packages/rm-ink/src/points'
-import { draftJournal, openPage, pageIds } from '../../web/mac/editor'
+import { draftJournal, openPage } from '../../web/mac/editor'
+import { pageIds } from '../../web/mac/page'
 
 beforeAll(async () => {
     const path = new URL('../../../device/target/revisions/weft_revisions_bg.wasm', import.meta.url)
@@ -135,6 +136,11 @@ test('existing native photo bytes load on demand and an obsolete request never i
     expect(await page.asset(filename)).toEqual(data)
     await expect(page.asset(filename, cancel.signal)).rejects.toThrow()
     expect(requests).toEqual([filename, filename])
+})
+
+test('an unreadable page list gives a recovery step before opening any drawing', async () => {
+    const bad = json({ fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: page, idx: { value: 'a1' } }] } })
+    await expect(pageIds(bad)).rejects.toThrow('run Check sync and refresh')
 })
 
 test('Rust page order excludes retired IDs and a PDF note sheet never loads a printed background', async () => {

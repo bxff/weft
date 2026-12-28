@@ -1,79 +1,61 @@
 #!/bin/sh
-# Install in the current user's Applications folder. Keep drafts separate.
+# Start the browser trial on localhost. Only verified downloads are cached.
 set -eu
 umask 077
 
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 
-verify_app() {
-    [ -d "$1" ] && [ ! -L "$1" ] &&
-        [ "$(plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist")" = page.weft.preview ] &&
-        [ -x "$1/Contents/MacOS/Try Weft" ] &&
-        codesign --verify --deep --strict "$1" ||
-        fail "Cannot verify $1. Leaving it untouched."
+verify() {
+    actual=$(shasum -a 256 "$1")
+    [ "${actual%% *}" = "$2" ]
 }
 
 download() {
+    file="$cache/$3"
+    [ ! -L "$file" ] || fail 'Cannot use a linked download.'
+    [ ! -e "$file" ] || [ -f "$file" ] || fail 'Check the Weft download cache.'
+    if [ -f "$file" ] && verify "$file" "$3"; then return; fi
     printf 'Downloading %s…\n' "$1"
     case "$2" in
-        http://localhost:*|http://127.0.0.1:*) curl -qfsS --noproxy '*' "$2" -o "$tmp/download.zip" ;;
-        *) curl -qfsSL --retry 2 --proto '=https' --proto-redir '=https' "$2" -o "$tmp/download.zip" ;;
+        http://localhost:*|http://127.0.0.1:*) curl -qfsS --noproxy '*' "$2" -o "$tmp/download" ;;
+        *) curl -qfsSL --retry 2 --proto '=https' --proto-redir '=https' "$2" -o "$tmp/download" ;;
     esac
-    actual=$(shasum -a 256 "$tmp/download.zip")
-    [ "${actual%% *}" = "$3" ] || fail 'The download did not match its checksum. Nothing was installed.'
-    ditto -x -k "$tmp/download.zip" "$tmp"
-}
-
-install() {
-    base=''
-    case "$(uname -m)" in
-        arm64) sha256='' ;;
-        x86_64) sha256='' ;;
-        *) fail 'Try Weft supports Apple silicon and Intel Macs.' ;;
-    esac
-    if [ -n "$base" ]; then
-        [ -n "$sha256" ] || fail 'This preview was built for a different Mac processor.'
-        download 'Try Weft' "$base/Try-Weft-$(uname -m)-$sha256.zip" "$sha256"
-        candidate="$tmp/Try Weft.app"
-        if [ "${base%%:*}" = https ]; then
-            spctl --assess --type execute "$candidate" || fail 'macOS could not verify the downloaded application.'
-        fi
-    else
-        needs='Building this preview needs the Xcode Command Line Tools with Swift 6, Bun, Rust with rustup and Node.js 22.12 or later. See https://weft.page/docs/tools#build-try-weft'
-        for tool in bun node rustup cargo; do
-            command -v "$tool" >/dev/null || fail "$needs"
-        done
-        node -e 'const [n, m] = process.versions.node.split(".").map(Number)
-            process.exit(n > 22 || (n === 22 && m >= 12) ? 0 : 1)' || fail "$needs"
-        xcrun --find swiftc >/dev/null 2>&1 || fail "$needs"
-        ref=b9b733dba03e45a69fde29a14085101b031fc6af
-        download 'the Weft source' "https://github.com/bxff/weft/archive/$ref.zip" \
-            9bd9677ca9f043d254f938eccd63a3d66d26f1872de80be18fa1eeeffddd2f11
-        sh "$tmp/weft-$ref/apps/cli/mac/try.sh" --build-only
-        candidate="$tmp/weft-$ref/apps/cli/dist/Try Weft.app"
-    fi
-    verify_app "$candidate"
-    mv -n "$candidate" "$dir/"
-    [ ! -e "$candidate" ] || fail "Another install appeared at $app. Leaving it untouched."
+    verify "$tmp/download" "$3" || fail 'The download did not match its checksum. Weft was not started.'
+    mv "$tmp/download" "$file"
 }
 
 main() {
-    [ "$(uname -s)" = Darwin ] || fail 'Try Weft requires macOS.'
+    [ "$(uname -s)" = Darwin ] || fail 'Try Weft for macOS requires a Mac.'
     [ "$(id -u)" != 0 ] || fail 'Run this command without sudo.'
     case "${HOME:-}" in /*?*) ;; *) fail 'Run this command from your Mac user account.' ;; esac
-    dir="$HOME/Applications"
-    [ ! -L "$dir" ] || fail "Cannot install through the link at $dir."
-    app="$dir/Try Weft.app"
-    if [ ! -e "$app" ] && [ ! -L "$app" ]; then
-        mkdir -p "$dir"
-        tmp=$(mktemp -d "$dir/.try-weft.XXXXXXXX")
-        trap 'rm -rf "$tmp"' EXIT
-        install
-    fi
-    verify_app "$app"
-    printf 'Opening %s\n' "$app"
-    open "$app"
+    website='https://weft.page'
+    archive=''
+    [ "${#archive}" = 64 ] || fail 'The Mac download is missing. Try the command on weft.page.'
+    case "$(uname -m)" in
+        arm64) cpu=arm64; digest=0da7ff74ef8611328c8212f17943368713a2ad953fb7d89a8c8a0eae87c23207 ;;
+        x86_64) cpu=x64; digest=45830ba752fa0d892c6dcd640946669801293cac820a33591ded40ac075198ec ;;
+        *) fail 'Try Weft supports Apple silicon and Intel Macs.' ;;
+    esac
+
+    cache="$HOME/Library/Caches/page.weft.mac"
+    [ ! -L "$cache" ] || fail 'Cannot use a linked Weft cache.'
+    mkdir -p "$cache"
+    tmp=$(mktemp -d "$cache/run.XXXXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+
+    download 'Weft' "$website/weft-mac-$archive.zip" "$archive"
+    ditto -x -k "$cache/$archive" "$tmp"
+
+    version=v22.22.3
+    runtime="node-$version-darwin-$cpu"
+    download 'the Node.js runtime' "https://nodejs.org/dist/$version/$runtime.tar.gz" "$digest"
+    tar -xzf "$cache/$digest" -C "$tmp" --strip-components=1 "$runtime/bin/node" "$runtime/LICENSE"
+    codesign --verify --strict '-R=anchor apple generic and certificate leaf[subject.OU] = "HX7739G8FX"' "$tmp/bin/node" ||
+        fail 'macOS could not verify the Node.js Foundation signature.'
+
+    unset NODE_OPTIONS NODE_PATH
+    "$tmp/bin/node" "$tmp/payload/start.mjs" "$@"
 }
 
-# Wait for the whole script before starting a piped install.
-main </dev/null
+# A truncated pipe must not start the server.
+main "$@" </dev/null

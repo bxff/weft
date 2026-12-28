@@ -25,23 +25,24 @@ The copy keeps the page’s native records. Store any linked images and the orig
 
 ### Build Try Weft
 
-For [the Mac preview](/docs/mac), install the [Xcode Command Line Tools](https://developer.apple.com/xcode/resources/) with Swift 6, [Bun](https://bun.sh/), [Rust with rustup](https://rustup.rs/) and [Node.js](https://nodejs.org/) 22.12 or later. The installer uses these tools only when it builds from source.
-
-If you prefer to build by hand, [download the preview source](https://github.com/bxff/weft/archive/b9b733dba03e45a69fde29a14085101b031fc6af.zip) and unzip it. In Terminal, open the extracted folder and run the following command.
+The [macOS trial](/docs/mac) runs on localhost. To look around without creating drafts or sending pages, pass `--read-only`.
 
 ```sh
-sh apps/cli/mac/try.sh
+curl -fsSL https://weft.page/mac.sh | sh -s -- --read-only
 ```
 
-This opens the library in your browser. Quit Try Weft and move `apps/cli/dist/Try Weft.app` to your Applications folder. The app includes the Node runtime from this Mac. Build a fresh copy on each Mac.
+With the Weft CLI installed, the equivalent command is `weft mac --read-only`. Add `--no-open` to print the private link instead of opening a browser. Avoid sharing that link.
 
-To browse without saving or sending changes, run the CLI from the same checkout after building.
+For development, [download the source](https://github.com/bxff/weft/archive/refs/heads/main.zip) and unzip it. The checkout needs [Bun](https://bun.sh/), [Rust with rustup](https://rustup.rs/) and [Node.js](https://nodejs.org/) 22.12 or later. From the root of the checkout, run the following commands.
 
 ```sh
-node apps/cli/dist/cli.js mac --read-only
+bun install --frozen-lockfile
+sh device/revisions/build.sh
+bun run --cwd apps/cli build
+node apps/cli/dist/cli.js mac
 ```
 
-Add `--no-open` to open the private address in another browser. Keep the address on this Mac. Leave Terminal open while you work, then press **Control-C** to stop the server.
+The local server reads the desktop app’s downloaded files and writes drafts. The browser loads the editor from `https://weft.page/mac-editor` in an isolated frame. The frame receives just the selected page, its editable shapes and any rendered PDF background. The file list, full PDF and local access token stay with the local server and its tab. Only the local toolbar can send a page to the desktop app.
 
 ### Back up over USB
 

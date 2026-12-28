@@ -18,10 +18,11 @@ const types: Record<string, string> = {
     '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.txt': 'text/plain',
 }
 const limit = 'This request is too large for the Mac companion.'
-const denied = 'Reopen Try Weft or restart the Mac command to reconnect.'
+const denied = 'Run the Terminal command again to reopen Weft.'
 const csp = [
     "default-src 'none'", "connect-src 'self' blob: data:", "script-src 'self' 'wasm-unsafe-eval'",
     "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob:", "font-src 'self' data: blob:",
+    "frame-src https://weft.page/mac-editor http://localhost:*/mac-editor http://127.0.0.1:*/mac-editor",
     "worker-src 'self' blob:", "frame-ancestors 'none'", "form-action 'none'", "base-uri 'none'",
 ].join('; ')
 
@@ -189,22 +190,29 @@ export async function runMac(args: string[]) {
         return
     }
     if (process.platform !== 'darwin') throw Error('weft mac requires macOS and the reMarkable desktop app.')
-    const { stop, url } = await startMac(homedir(), !!values['read-only'])
-    console.log('Try Weft on this Mac' + (values['read-only'] ? ' · Read only' : '') + '\n')
-    console.log('Private link · Keep this address on this Mac\n' + url + '\n')
-    console.log('In reMarkable, choose Settings → Cloud → Check sync. Then refresh Weft.')
-    console.log('Press Ctrl+C to stop.')
-    if (!values['no-open']) execFile('/usr/bin/open', [url], error => {
-        if (error) console.error('Open the private address above in a browser on this Mac.')
+    console.log('Try Weft for macOS' + (values['read-only'] ? ' · Read only' : '') + '\n')
+    await serveMac(homedir(), !!values['read-only'], url => {
+        const show = () => console.log('Private link · Keep this address on this Mac\n' + url + '\n')
+        if (values['no-open']) show()
+        else execFile('/usr/bin/open', [url], error => { if (error) show() })
+        console.log('Weft is running locally. Keep Terminal open while you edit.')
+        console.log('Press Ctrl+C to stop.')
     })
-    await new Promise<void>(resolve => {
-        const quit = () => {
-            process.off('SIGINT', quit)
-            process.off('SIGTERM', quit)
-            resolve()
-        }
-        process.once('SIGINT', quit)
-        process.once('SIGTERM', quit)
-    })
-    await stop()
+}
+
+export async function serveMac(home: string, readOnly: boolean, opened: (url: string) => void) {
+    const { stop, url } = await startMac(home, readOnly)
+    const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const
+    try {
+        await new Promise<void>(resolve => {
+            function quit() {
+                for (const signal of signals) process.off(signal, quit)
+                resolve()
+            }
+            for (const signal of signals) process.once(signal, quit)
+            opened(url)
+        })
+    } finally {
+        await stop()
+    }
 }

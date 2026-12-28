@@ -2,7 +2,7 @@ import { readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
-const routes = [['/', 'index.html'], ['/library', 'library.html']]
+const routes = [['/', 'index.html'], ['/library', 'library.html'], ['/mac-editor', 'mac-editor.html']]
 const marker = (sha, route) => `<meta name="weft-build" content="${sha}:${route}">`
 
 function hasMarker(html, sha, route) {
@@ -38,6 +38,14 @@ async function request(url, mime, retries = 0) {
             return request(url, mime, retries - 1)
         }
         throw new Error(`Unexpected status/type at ${url.pathname}: ${res.status} ${res.headers.get('content-type')}`)
+    }
+    if (url.pathname === '/mac-editor' && (
+        !res.headers.get('content-security-policy')?.includes('frame-ancestors http://127.0.0.1:*') ||
+        !res.headers.get('content-security-policy')?.includes("connect-src 'self' blob: data:") ||
+        res.headers.get('referrer-policy') !== 'no-referrer'
+    )) {
+        await res.body?.cancel()
+        throw new Error('Missing Mac editor isolation headers')
     }
     const contents = await res.text()
     if (!contents.trim()) throw new Error(`Empty response at ${url.pathname}`)
@@ -110,7 +118,7 @@ if (mode === 'verify') {
             await missing.body?.cancel()
             if (missing.status !== 404) throw new Error(`Expected 404 for missing scripts, got ${missing.status}`)
             await Promise.all([...modules].map(path => request(new URL(path, origin), /^(?:text|application)\/(?:x-)?(?:javascript|ecmascript)(?:;|$)/i)))
-            console.log(`Verified / and /library on ${sha} and loaded ${modules.size} startup modules`)
+            console.log(`Verified /, /library and /mac-editor on ${sha} and loaded ${modules.size} startup modules`)
             lastError = undefined
             break
         } catch (error) {

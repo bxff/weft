@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { cp, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { request } from 'node:http'
 import { connect } from 'node:net'
@@ -78,23 +78,18 @@ export async function macPackage(consumer) {
         server.closeAllConnections()
         await new Promise(resolve => server.close(resolve))
     }
-    await launcherSession(consumer, dist, home, doc, page)
+    await launcherSession(dist, home, doc, page)
 }
 
-// Exercise the Finder launcher's process boundary in Linux CI, too. Only the
-// native app itself needs AppKit. Losing its input pipe must close the server.
-async function launcherSession(consumer, dist, home, doc, page) {
-    const cwd = join(consumer, 'Try Weft.app/Contents/Resources')
-    await mkdir(cwd, { recursive: true })
-    await cp(new URL('../mac/session.mjs', import.meta.url), join(cwd, 'session.mjs'))
-    await cp(join(dist, 'mac.js'), join(cwd, 'mac.mjs'))
-    await cp(join(dist, 'weft_revisions_bg.wasm'), join(cwd, 'weft_revisions_bg.wasm'))
-    await cp(join(dist, 'mac'), join(cwd, 'mac'), { recursive: true })
+// Terminal interrupt and hangup must drain active saves and close idle sockets.
+async function launcherSession(dist, home, doc, page) {
     const ink = await readFile(new URL('../../../fixtures/ferrari-bridge-real-page.rm', import.meta.url), 'base64')
-    const launch = () => spawn(process.execPath, ['session.mjs'], {
-        cwd, env: { HOME: home, PATH: '' }, timeout: 10_000,
+    const launch = () => spawn(process.execPath, ['--input-type=module', '-e',
+        "import { serveMac } from './mac.js'; await serveMac(process.env.HOME, false, console.log)",
+    ], {
+        cwd: dist, env: { HOME: home, PATH: '' }, timeout: 10_000,
     })
-    for (const method of ['end', 'destroy']) {
+    for (const signal of ['SIGINT', 'SIGHUP', 'SIGTERM']) {
         const child = launch()
         const closed = once(child, 'close')
         const lines = createInterface({ input: child.stdout })
@@ -121,7 +116,7 @@ async function launcherSession(consumer, dist, home, doc, page) {
             // server.close() alone waits indefinitely for that connection.
             spare = connect(+new URL(origin).port, hostname)
             await once(spare, 'connect')
-            if (method === 'end') {
+            if (signal === 'SIGINT') {
                 // Start a real save. Hold its body until closing the spare socket
                 // proves the launcher has already begun to shut down.
                 assert.equal(opened.state, 'original')
@@ -135,7 +130,7 @@ async function launcherSession(consumer, dist, home, doc, page) {
                 save.flushHeaders()
                 await ready
                 const released = once(spare, 'close')
-                child.stdin.end()
+                child.kill(signal)
                 await released
                 save.end(body)
                 const [response] = await reply
@@ -144,7 +139,7 @@ async function launcherSession(consumer, dist, home, doc, page) {
             } else {
                 assert.equal(opened.state, 'draft')
                 assert.equal(opened.ink, ink)
-                child.stdin.destroy()
+                child.kill(signal)
             }
             assert.deepEqual(await closed, [0, null])
             await assert.rejects(fetch(origin))

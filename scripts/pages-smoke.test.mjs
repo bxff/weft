@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import test from 'node:test'
+import { macEditorHeaders } from '../apps/web/src/lib/mac-editor-headers.js'
 
 test('smoke requires the right live route, SHA, entry references and JavaScript', async () => {
     const build = await mkdtemp(join(tmpdir(), 'weft-pages-smoke-'))
@@ -16,7 +17,7 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
     const shell = `<html><head><link href="${preload}" rel="modulepreload"></head><body><script>import(".${entry}")</script></body></html>`
     const cli = fileURLToPath(new URL('./pages-smoke.mjs', import.meta.url))
     const run = (...args) => promisify(execFile)(process.execPath, [cli, ...args])
-    let home, library, scenario
+    let home, library, editor, scenario
     const server = createServer((req, res) => {
         if (req.url === '/api/health') {
             if (scenario === 'restarting') {
@@ -31,6 +32,11 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
         } else if (req.url === '/') {
             res.setHeader('content-type', 'text/html; charset=utf-8')
             res.end(home.replace(/name="weft-build" content="([^"]+)"/, "content=$1 name=weft-build"))
+        } else if (req.url === '/mac-editor') {
+            res.setHeader('content-type', 'text/html; charset=utf-8')
+            if (scenario !== 'missing policy')
+                for (const [name, value] of Object.entries(macEditorHeaders)) res.setHeader(name, value)
+            res.end(scenario === 'wrong editor' ? library : editor)
         } else if (req.url === '/library') {
             res.setHeader('content-type', 'text/html; charset=utf-8')
             if (scenario === 'wrong route') res.end(home)
@@ -51,19 +57,21 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
     try {
         await writeFile(join(build, 'index.html'), shell)
         await writeFile(join(build, 'library.html'), shell)
+        await writeFile(join(build, 'mac-editor.html'), shell)
         const profile = join(build, 'fonts', 'native-profile')
         await mkdir(profile, { recursive: true })
         await writeFile(join(profile, 'synthetic.ttf'), 'simulated staged font')
         await assert.rejects(run('stamp', build, sha), /Public Pages build contains staged reMarkable font assets/)
         assert.equal(await readFile(join(build, 'index.html'), 'utf8'), shell)
         await rm(join(build, 'fonts'), { recursive: true })
-        for (const file of ['index.html.br', 'index.html.gz', 'library.html.br', 'library.html.gz', 'other.html.br']) {
+        for (const file of ['index.html.br', 'index.html.gz', 'library.html.br', 'library.html.gz', 'mac-editor.html.br', 'mac-editor.html.gz', 'other.html.br']) {
             await writeFile(join(build, file), 'pre-stamp data')
         }
         await run('stamp', build, sha)
-        assert.deepEqual((await readdir(build)).sort(), ['index.html', 'library.html', 'other.html.br'])
+        assert.deepEqual((await readdir(build)).sort(), ['index.html', 'library.html', 'mac-editor.html', 'other.html.br'])
         home = await readFile(join(build, 'index.html'), 'utf8')
         library = await readFile(join(build, 'library.html'), 'utf8')
+        editor = await readFile(join(build, 'mac-editor.html'), 'utf8')
         assert.notEqual(home, library)
         await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
         const relay = () => run('relay', `http://127.0.0.1:${server.address().port}`, '--hosted')
@@ -80,6 +88,8 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
         const verify = () => run('verify', build, sha, `http://127.0.0.1:${server.address().port}`, '--once')
         assert.match((await verify()).stdout, /loaded 2 startup modules/)
         for (const [failure, message] of [
+            ['missing policy', /Missing Mac editor isolation headers/],
+            ['wrong editor', /Wrong deployment or shell at \/mac-editor/],
             ['missing script', /Expected 404 for missing scripts/],
             ['wrong route', /Wrong deployment or shell at \/library/],
             ['stale', /Wrong deployment or shell at \/library/],

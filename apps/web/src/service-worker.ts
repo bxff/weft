@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 import { base, build, files, version } from '$service-worker'
+import { macEditorHeaders } from './lib/mac-editor-headers.js'
 import { legacyPlace } from './lib/library-link'
 
 const worker = self as unknown as ServiceWorkerGlobalScope
@@ -241,13 +242,21 @@ worker.addEventListener('fetch', (event) => {
         const hash = legacyPlace(url)
         if (hash) return event.respondWith(Response.redirect(new URL(cleanShell + hash, url)))
     }
+    // Both routes boot the public Svelte shell. An embedded editor has
+    // its own URL and receives a single sheet in memory after startup.
+    const macEditor = url.pathname === base + '/mac-editor' && !url.search
     const start = url.pathname === base + '/'
-    if (request.mode === 'navigate' && (start || url.pathname === cleanShell || url.pathname === cleanShell + '/')) {
+    if (request.mode === 'navigate' && (start || macEditor || url.pathname === cleanShell || url.pathname === cleanShell + '/')) {
         event.respondWith((async () => {
             // Keep the online home page. When the installed app starts
             // offline, boot the cached shell at its real SvelteKit route.
             const fallback = async () => {
                 const html = await cached(shell)
+                if (macEditor && html) {
+                    const headers = new Headers(html.headers)
+                    for (const [name, value] of Object.entries(macEditorHeaders)) headers.set(name, value)
+                    return new Response(html.body, { headers })
+                }
                 return start && html ? Response.redirect(new URL(cleanShell, url)) : html
             }
             try {

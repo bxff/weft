@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { expect, test } from '@playwright/test'
 import { home } from './home'
 
@@ -36,7 +37,7 @@ test('the MCP example respects reduced motion and links to every published tool'
 })
 
 for (const allowed of [true, false]) {
-    test('Mac install command with clipboard permission ' + allowed, async ({ page }) => {
+    test('Mac launch command with clipboard permission ' + allowed, async ({ page }) => {
         await page.addInitScript((allowed) => {
             Object.defineProperty(navigator, 'clipboard', { value: {
                 writeText: async (text: string) => {
@@ -49,7 +50,7 @@ for (const allowed of [true, false]) {
         const mac = page.locator('#mac')
         const command = 'curl -fsSL https://weft.page/mac.sh | sh'
         await expect(mac.locator('code')).toHaveText(command)
-        await mac.getByRole('button', { name: 'Copy Mac install command' }).press('Enter')
+        await mac.getByRole('button', { name: 'Copy Mac launch command' }).press('Enter')
         if (allowed) {
             await expect(mac.getByRole('status')).toHaveText('Copied', { useInnerText: true })
             await expect(page.locator('body')).toHaveAttribute('data-copied', command)
@@ -65,19 +66,23 @@ test('the Mac preview opens the setup guide without requiring sign-in', async ({
     const mac = page.getByRole('region', { name: 'Try Weft without Developer Mode' })
     await expect(mac).toBeInViewport()
     await expect(mac).toContainText('Run in Terminal on your Mac')
-    await expect(mac).toContainText('same notebooks and PDFs that the official reMarkable desktop app')
-    await expect(mac).toContainText('Weft saves a draft on your Mac')
-    await expect(mac).toContainText('Send page writes your edits back to the same file')
-    await expect(mac).toContainText('You don’t need a Weft account')
-    await expect(mac).toContainText('Check sync in the reMarkable app to update that page on your tablet')
+    await expect(mac).toContainText('Try Weft for macOS')
+    await expect(mac).toContainText('No Weft sign-in or tablet setup required')
+    await expect(mac).toContainText('never uploads your notes or PDFs to its servers')
+    await expect(mac).toContainText('Send page updates the same file on your Mac')
+    await expect(mac).toContainText('Check sync in the reMarkable app')
+    await expect(mac).toContainText('reMarkable Cloud')
     const installer = await request.get('/mac.sh')
     expect(installer.ok()).toBe(true)
     const script = await installer.text()
     expect(script).toMatch(/^#!\/bin\/sh/)
-    expect(script).toContain('Try Weft.app')
-    expect(script).not.toContain('http://localhost:5280')
-    const ref = script.match(/ref=([0-9a-f]{40})/)?.[1]
-    expect(ref).toBeTruthy()
+    expect(script).not.toMatch(/Xcode|xcrun|swiftc|Applications|localhost:5280|Try Weft\.app/)
+    expect(script).toContain('https://weft.page')
+    const digest = script.match(/archive='([0-9a-f]{64})'/)?.[1]
+    expect(digest).toBeTruthy()
+    const download = await request.get('/weft-mac-' + digest + '.zip')
+    expect(download.ok()).toBeTruthy()
+    expect(createHash('sha256').update(await download.body()).digest('hex')).toBe(digest)
     await mac.getByRole('link', { name: 'How to sync a page' }).press('Enter')
     await expect(page).toHaveURL(/\/docs\/mac$/)
     await expect(page.getByRole('heading', { name: 'Open your first notebook' })).toBeVisible()
@@ -85,13 +90,15 @@ test('the Mac preview opens the setup guide without requiring sign-in', async ({
     const guide = page.locator('main')
     await expect(guide).toContainText('without signing in to Weft')
     await expect(guide).toContainText('your existing reMarkable account')
-    await expect(guide).toContainText('~/Applications')
-    await expect(guide).toContainText('Running it again opens the same app')
-    await expect(guide).toContainText(/Swift 6.*curl -fsSL/s)
+    await expect(guide).toContainText('127.0.0.1')
+    await expect(guide).toContainText('Control+C')
+    await expect(guide).toContainText('Weft doesn’t upload them to its servers')
+    await expect(guide).toContainText('Shared history, restore and branches')
+    await expect(guide).not.toContainText('Xcode')
     await expect(page.getByRole('heading', { name: 'Send a page back to your tablet' })).toBeVisible()
-    await page.getByRole('link', { name: 'source build', exact: true }).click()
-    await expect(page.getByRole('link', { name: 'download the preview source' }))
-        .toHaveAttribute('href', `https://github.com/bxff/weft/archive/${ref}.zip`)
+    await page.getByRole('link', { name: 'build from source or run in read-only mode' }).click()
+    await expect(page.getByRole('link', { name: 'download the source' }))
+        .toHaveAttribute('href', 'https://github.com/bxff/weft/archive/refs/heads/main.zip')
 })
 
 for (const [width, height, dpr] of [
