@@ -71,7 +71,7 @@ jobs:
           test -z "$(git ls-files 'apps/web/static/fonts/native-profile/**')"
       - run: bun test scripts/stage-native-font-profile.test.mjs scripts/home-hero.test.mjs
       - run: bunx tsc -b --force
-      - run: bun test --timeout 180000 packages apps/web infra/deletion-witness
+      - run: bun test --timeout 180000 packages infra/deletion-witness
 
   cloud:
     strategy:
@@ -121,6 +121,8 @@ jobs:
         env:
           PUBLIC_CLOUD_URL: ""
           PUBLIC_CLERK_PUBLISHABLE_KEY: ""
+      # The web check builds the revisions WASM used by native file paste.
+      - run: bun test --timeout 180000 apps/web
       - name: Smoke test the packed npm installer
         run: npm run test:package --workspace @bxff/weft
       - run: bun test --timeout 180000 apps/cli
