@@ -102,6 +102,20 @@ bun --no-env-file apps/web/bench/grid/negative-geo.ts /tmp/weft-geo
 
 Use a different output directory per browser and run. The opt-in modes are `smoke`, `geo`, `geo-size`, `geo-all`, `arrow` and `arrow-all`. For a subset, pass a board name expression to Playwright with `--grep` and to the summary with `WEFT_SHAPE_MATCH`. The full geometry verifier accepts multiple directories and requires exactly one of every board. Use `--captures-only` only for archived captures that predate the reload files. Preserve originals and run negative controls on disposable copies. Set `WEFT_SHAPE_SUPPORT=1` to require zero unmatched foreground beyond two pixels or `WEFT_SHAPE_EXACT=1` to require equal RGB. The default checks persistence, visibility, bounds and shift sensitivity, and reports residuals even when they are nonzero.
 
+### Curved dotted arrows on Paper Pro
+
+At a bend, the SVG renderer's measured length can fall just short of the start of a dot. A tiny difference adds or removes an entire round cap. In a separate 32-arrow control the mounted 100% and 125% views disagreed on a tip even in the same browser. Weft now measures dash spacing at a fixed 100% scale and places the dots along the more precise curve. Changing camera zoom cannot affect saved strokes. Only bent dotted arcs get the new projection revision. Straight arrows, elbows and other stroke styles retain their keys.
+
+* The 100% control now matches all 32 tips in each of Chromium and Firefox, and 31 in WebKit. WebKit omits the extra-large end dot at bend 29 where the other engines and the native model show one. The test records this discrepancy explicitly. Before the change the model showed all 32 tips in every browser.
+* Repeating the no-fill dotted boards above used 18 byte-identical browser PNGs at 125%. Foreground IoU rose from 96.177% to 96.338%. Across all 162 observations the two-pixel check found zero missing and zero extra foreground pixels. The shifted negative control missed 119,970. Within the smaller tip windows two missing and seven extra pixels remain.
+* Offline replay of those 18 downloads reconstructed 3,431 live lines. Both fresh-profile copies of each board agreed with the saved stages. The saved ARM reader and writer preserved 824 live lines across the four downloads from the first board. These results do not establish physical screen parity or results for all six fills on this revision.
+
+```sh
+bunx playwright test e2e/dotted-tip.spec.ts --browser=all --workers=1
+WEFT_SHAPE_COVERAGE=arrow-all WEFT_SHAPE_ARTIFACTS=1 WEFT_SHAPE_SUPPORT=1 bunx playwright test e2e/shape-coverage.spec.ts --browser=chromium --workers=1 --grep 'arrow-pair-[0-8]-none-dotted' --output=/tmp/weft-arcs
+WEFT_SHAPE_MATCH='arrow-pair-[0-8]-none-dotted' bun --no-env-file apps/web/bench/grid/summarize.ts arrow-all /tmp/weft-arcs
+```
+
 ## How to check the paths
 
 Run from the root after the normal frozen install, with Chromium and the local PostgreSQL test binary available.

@@ -41,3 +41,37 @@ test('a dotted check mark ending at a dash boundary agrees with the mounted tip'
     expect(new Set(result.map(r => r.sdk)).size).toBe(2)
     expect(result.filter(r => r.sdk !== r.native)).toEqual([])
 })
+
+test('curved dotted arrows keep visible endpoints at normal zoom across sizes and bends', async ({ page, browserName }) => {
+    await createLibrary(page)
+    await createItem(page, 'Dotted arcs')
+    await openEditor(page, 'Dotted arcs')
+    const cells = [0, 3, 7, 15, 19, 29, 34, 42].flatMap((bend, i) =>
+        (['s', 'm', 'l', 'xl'] as const).map((size, k) => ({
+            x: -300 + 152 * k, y: 105 + i * 65, id: 'shape:curve-' + i + '-' + k, bend, size, end: { x: 126, y: 20 },
+        })))
+    await page.evaluate(cells => {
+        const { editor } = window as unknown as Debug
+        const v = editor.getViewportScreenBounds()
+        editor.setCamera({ x: v.w / 2, y: v.h / 2 - 350, z: 1 }, { immediate: true })
+        for (const { id, x, y, size, bend, end } of cells) editor.createShape({
+            id: id as ShapeId, type: 'arrow', x, y,
+            props: { start: { x: 0, y: 0 }, end, bend, size, arrowheadStart: 'none', arrowheadEnd: 'none',
+                color: 'blue', dash: 'dotted' },
+        })
+        editor.selectNone()
+    }, cells)
+    const image = await comparePaint(page, await download(page), { left: -310, top: 72, w: 620, h: 555 })
+    const marked = (data: Uint8Array | Uint8ClampedArray, i: number) => data[i + 2]! - data[i]! > 64
+    const samples = cells.map(({ x, y, end, bend, size }) => {
+        const offset = image.offset(x + end.x, y + end.y)
+        return { bend, size, sdk: marked(image.sdk, offset), native: marked(image.native, offset) }
+    })
+    console.log('Dotted arc endpoints', JSON.stringify(samples))
+    expect(new Set(samples.map(s => s.sdk)).size).toBe(2)
+    // WebKit disagrees with Chromium and Firefox at one threshold. The
+    // exported result must be identical in every browser, even there.
+    expect(samples.find(s => s.bend === 29 && s.size === 'xl')?.native).toBe(true)
+    expect(samples.filter(s => s.sdk !== s.native)).toEqual(browserName === 'webkit'
+        ? [{ bend: 29, size: 'xl', sdk: false, native: true }] : [])
+})

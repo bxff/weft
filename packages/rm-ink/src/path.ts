@@ -24,15 +24,19 @@ export interface WalkOptions {
     flatness?: number
 }
 
+// A numeric tolerance bounds deviation from the chord. Dash measurement
+// can instead bound each control against the chord at the same parameter.
+type CurveTolerance = number | { parametric: number }
+
 /** Flatten one cubic adaptively (De Casteljau, depth-capped). */
-export function flattenCubic(p0: Xy, cp1: Xy, cp2: Xy, p3: Xy, flatness = 0.5): Xy[] {
+export function flattenCubic(p0: Xy, cp1: Xy, cp2: Xy, p3: Xy, flatness: CurveTolerance = 0.5): Xy[] {
     const out: Xy[] = []
-    recurse(p0, cp1, cp2, p3, flatness * flatness, out, 0)
+    recurse(p0, cp1, cp2, p3, typeof flatness === 'number' ? flatness * flatness : flatness, out, 0)
     out.push(p3)
     return out
 }
 
-function recurse(p0: Xy, cp1: Xy, cp2: Xy, p3: Xy, flatnessSq: number, out: Xy[], depth: number): void {
+function recurse(p0: Xy, cp1: Xy, cp2: Xy, p3: Xy, limit: CurveTolerance, out: Xy[], depth: number): void {
     if (depth > 10) {
         out.push(p0)
         return
@@ -47,8 +51,13 @@ function recurse(p0: Xy, cp1: Xy, cp2: Xy, p3: Xy, flatnessSq: number, out: Xy[]
         const t = lenSq ? Math.max(0, Math.min(1, (x * dx + y * dy) / lenSq)) : 0
         return Math.hypot(x - t * dx, y - t * dy)
     }
-    const error = distance(cp1) + distance(cp2)
-    if (error * error <= flatnessSq) {
+    const flat = typeof limit === 'number'
+        ? (distance(cp1) + distance(cp2)) ** 2 <= limit
+        : Math.max(
+            Math.abs(cp1.x - (p0.x + dx / 3)), Math.abs(cp1.y - (p0.y + dy / 3)),
+            Math.abs(cp2.x - (p3.x - dx / 3)), Math.abs(cp2.y - (p3.y - dy / 3)),
+        ) <= limit.parametric
+    if (flat) {
         out.push(p0)
         return
     }
@@ -59,8 +68,8 @@ function recurse(p0: Xy, cp1: Xy, cp2: Xy, p3: Xy, flatnessSq: number, out: Xy[]
     const m012 = m(m01, m12)
     const m123 = m(m12, m23)
     const mid = m(m012, m123)
-    recurse(p0, m01, m012, mid, flatnessSq, out, depth + 1)
-    recurse(mid, m123, m23, p3, flatnessSq, out, depth + 1)
+    recurse(p0, m01, m012, mid, limit, out, depth + 1)
+    recurse(mid, m123, m23, p3, limit, out, depth + 1)
 }
 
 function interpolate(start: Xy, end: Xy, maxGap: number): Xy[] {
@@ -135,7 +144,7 @@ export function walkPathCommands(commands: PathCommand[], opts: WalkOptions = {}
  * for dash:'draw' shapes, instead of the raw sharp-cornered skeleton.
  * Unknown commands throw: the caller falls back to the skeleton path.
  */
-export function flattenSvgD(d: string, flatness = 0.5): Xy[][] {
+export function flattenSvgD(d: string, flatness: CurveTolerance = 0.5): Xy[][] {
     const tokens = d.match(/[MLQCZ]|-?\d*\.?\d+(?:e[+-]?\d+)?/gi)
     if (!tokens) return []
     const subpaths: Xy[][] = []

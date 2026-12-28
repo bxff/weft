@@ -9,7 +9,7 @@ import { flattenCubic, RM_SCALE } from '@weft/rm-ink'
 import { rasterizePaperProInk, readViewerInkArgb } from '@weft/rm-ink/paper-pro'
 import { applyOps } from '../../../../../packages/sync-engine/src/apply-ops'
 import { createHeadlessProjector } from './headless-projection'
-import { ShapeInkProjector } from './shape-projection'
+import { projectionRevision, ShapeInkProjector } from './shape-projection'
 import { geometryRuns, splitDashRun } from './vector-path'
 
 const project = createHeadlessProjector(() => { throw Error('Unexpected label') })
@@ -45,6 +45,26 @@ test('each geometry has the requested ink across all styles, axis reflections, s
     }
     expect(cases).toBe(9600)
 }, 180000)
+
+test('only dotted curves invalidate the previous arrow projection', () => {
+    const key = (kind: string, bend: number, dash: string) =>
+        projectionRevision('arrow', Mat.Translate(0, 0), { kind, bend, dash })
+    expect(key('arc', 19, 'dotted')).not.toBe('78ee6b94')
+    expect(key('arc', 0, 'dotted')).toBe('8cee947')
+    expect(key('elbow', 19, 'dotted')).toBe('be23c601')
+    expect(key('arc', 19, 'dashed')).toBe('651afadf')
+})
+
+test('parameter tolerance preserves order and endpoints for a returning arc', () => {
+    const a = { x: 0, y: 0 }, b = { x: 75, y: 10 }, c = { x: -55, y: 26 }
+    const tolerance = { parametric: 0.5 }
+    const curve = flattenCubic(a, b, c, a, tolerance)
+    expect(curve[0]).toEqual(a)
+    expect(curve.at(-1)).toEqual(a)
+    expect(curve.length).toBeGreaterThan(8)
+    expect(curve).toEqual(flattenCubic(a, c, b, a, tolerance).reverse())
+    expect(flattenCubic(a, a, a, a, tolerance)).toEqual([a, a])
+})
 
 test('dash phase survives a bend, repeats, negative offsets and exact boundaries', () => {
     const line = [{ x: 0, y: 0 }, { x: 4, y: 0 }, { x: 4, y: 0 }, { x: 4, y: 16 }]
