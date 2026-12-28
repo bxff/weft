@@ -12,6 +12,7 @@ import {
 } from '@weft/rm-format'
 import { placeNativeLine, rasterizePaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
 import { view } from './text-view'
+import { strokesFor } from './strokes'
 import { canTranslateInk } from '@weft/sync-engine'
 import { addInkGroup } from '../../../../fixtures/text-group'
 
@@ -43,6 +44,35 @@ test('both sides of a soft wrap share the same insertion position', () => {
     expect(asciiEditVerticalMove(editor, { lines }, { key: 'ArrowDown', shiftKey: true } as KeyboardEvent)).toBe(true)
     expect([state.selection.anchor, state.selection.head]).toEqual([2, 3])
     expect(caretLine(lines, state.selection)).toBe(lines[1])
+})
+
+// Two native 3.29.1.0 crossings. The group is physically stored before
+// its left origin. Switching the raw UUIDs changes which ink is on top.
+test('a nested pen and its parent use the saved display order without changing edit order', () => {
+    const low = '01010101-0000-4000-a000-000000000001'
+    const high = '03030303-0000-4000-a000-000000000001'
+    const line = (vertical: boolean): Line => ({
+        kind: 'line', tool: Pen.FINELINER_2, color: vertical ? PenColor.RED : PenColor.BLACK,
+        thicknessScale: 1, startingLength: 0, timestamp: END_MARKER, moveId: null,
+        points: [-20, 20].map(offset => ({
+            x: vertical ? 0 : offset, y: vertical ? offset : 0, width: 112, speed: 30, pressure: 220, direction: 0,
+        })),
+    })
+    for (const [pen, group, red] of [[high, low, 0], [low, high, 255]] as const) {
+        const doc = RmDocument.empty(pen)
+        const original = doc.appendLine(line(false), { authorUuid: pen })
+        const node = addInkGroup(doc, group)
+        doc.appendLine(line(true), { authorUuid: group, parentId: node.nodeId })
+        doc.normalizeLayout()
+        const bytes = doc.serialize()
+        const reopened = RmDocument.parse(bytes)
+        const edited = reopened.originsAt(original.parentId, 1)
+        const pixels = rasterizePaperProInk(strokesFor(reopened), { width: 48, height: 48, x: 24, y: 24, scale: 1 })
+        expect([...pixels.slice(4 * (24 * 48 + 24), 4 * (24 * 48 + 25))]).toEqual([red, 0, 0, 255])
+        expect(reopened.originsAt(original.parentId, 1)).toEqual(edited)
+        expect(edited.leftId).toEqual(original.itemId)
+        expect(reopened.serialize()).toEqual(bytes)
+    }
 })
 
 function anchored(tool: Pen, width: number, x: number, y: number, dx: number, dy: number) {

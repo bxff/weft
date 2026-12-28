@@ -732,6 +732,26 @@ fn projected_order(
 /// Keep each input block intact for serialization. Text runs have different
 /// overlap rules and use `sequence` directly.
 pub fn scene_sequence(source: &[Item], reject_cycles: bool) -> Result<Vec<usize>, &'static str> {
+    scene_with(source, |items| sequence(items, reject_cycles))
+}
+
+/// The tablet reads a saved scene in physical block order, even if an
+/// earlier origin is stored later. Old forward-clock projections still
+/// need their explicit constraints. Neither path changes edit priorities.
+fn display_sequence(source: &[Item]) -> Result<Vec<usize>, &'static str> {
+    scene_with(source, |items| {
+        if items.iter().any(forward) {
+            sequence(items, false)
+        } else {
+            file_sequence(items.to_vec())
+        }
+    })
+}
+
+fn scene_with(
+    source: &[Item],
+    order: impl Fn(&[Item]) -> Result<Vec<usize>, &'static str>,
+) -> Result<Vec<usize>, &'static str> {
     let mut erased = BTreeMap::<Id, u64>::new();
     for item in source.iter().filter(|item| item.len > 1) {
         let end = item
@@ -742,7 +762,7 @@ pub fn scene_sequence(source: &[Item], reject_cycles: bool) -> Result<Vec<usize>
         erased.insert(item.id, end);
     }
     if erased.is_empty() {
-        return sequence(source, reject_cycles);
+        return order(source);
     }
 
     // A long interval can contain a shorter one. Track the furthest covered
@@ -768,10 +788,7 @@ pub fn scene_sequence(source: &[Item], reject_cycles: bool) -> Result<Vec<usize>
         items.push(item);
         indices.push(index);
     }
-    Ok(sequence(&items, reject_cycles)?
-        .into_iter()
-        .map(|i| indices[i])
-        .collect())
+    Ok(order(&items)?.into_iter().map(|i| indices[i]).collect())
 }
 
 /// Browser ABI. Each row holds three (slot:16 | clock-high:16, clock-low:32)
@@ -783,6 +800,7 @@ pub fn sequence_order(
     reject_cycles: bool,
     ranked: bool,
     scene: bool,
+    display: bool,
 ) -> Result<Vec<u32>, &'static str> {
     if !items.len().is_multiple_of(7) || !authors.len().is_multiple_of(18) {
         return Err("Invalid native sequence layout");
@@ -829,6 +847,8 @@ pub fn sequence_order(
             .map(|(i, row)| (row.id, i))
             .collect();
         projected_order(&rows, &by_id, reject_cycles)?
+    } else if scene && display && !reject_cycles {
+        display_sequence(&rows)?
     } else if scene {
         scene_sequence(&rows, reject_cycles)?
     } else {
@@ -852,6 +872,24 @@ mod tests {
             right,
             len: 1,
         }
+    }
+
+    #[test]
+    fn file_display_preserves_the_earlier_clock_as_a_late_origin() {
+        let pen = item(id(3, 14), None, None);
+        let membership = item(id(1, 16), Some(pen.id), None);
+        let records = [membership, pen];
+        assert_eq!(display_sequence(&records).unwrap(), [0, 1]);
+        assert_eq!(scene_sequence(&records, true).unwrap(), [1, 0]);
+        // A compact erasure suppresses the child even when read later.
+        let erase = Item {
+            len: 3,
+            ..item(id(3, 13), None, None)
+        };
+        assert_eq!(display_sequence(&[membership, pen, erase]).unwrap(), [0, 2]);
+        // Old projections use explicit constraints instead of native arrival.
+        let forward = item(id(1, 12), Some(pen.id), None);
+        assert_eq!(display_sequence(&[forward, pen]).unwrap(), [1, 0]);
     }
 
     #[test]
@@ -1108,10 +1146,10 @@ mod tests {
         ]
         .concat();
         assert_eq!(
-            sequence_order(&source, &table, true, false, false).unwrap(),
+            sequence_order(&source, &table, true, false, false, false).unwrap(),
             [1, 0, 2]
         );
-        assert!(sequence_order(&source[1..], &table, false, false, false).is_err());
-        assert!(sequence_order(&source, &table[1..], false, false, false).is_err());
+        assert!(sequence_order(&source[1..], &table, false, false, false, false).is_err());
+        assert!(sequence_order(&source, &table[1..], false, false, false, false).is_err());
     }
 }

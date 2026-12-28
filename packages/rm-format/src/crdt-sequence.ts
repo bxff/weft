@@ -113,7 +113,7 @@ export function toposortItems<T>(
     items: readonly CrdtSequenceItem<T>[],
     authors?: AuthorMap | Precedes,
     { rejectCycles = false, scene = false }: {
-        scene?: boolean
+        scene?: boolean | 'file'
         rejectCycles?: boolean
     } = {},
 ): CrdtId[] {

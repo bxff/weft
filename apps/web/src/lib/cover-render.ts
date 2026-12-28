@@ -129,7 +129,7 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
                 colors.set(crdtIdKey(block.itemId), readViewerInkArgb(block.extraValueData, block.type === 'sceneGlyphItem' ? 10 : 8))
         }
 
-        const tree = doc.tree()
+        const tree = doc.tree('display')
         const seen = new Set<Group>()
         const items: { item: Exclude<SceneItem, Group>; dx: number; dy: number; argb: number | undefined }[] = []
         function visit(group: Group, depth = 0) {

@@ -34,7 +34,7 @@ interface Native {
     style(requireKnown?: boolean): number
     membership_wins(next: number, current: number, authorOrder: number): number
     stamp_wins(next: number, current: number, authorOrder: number): number
-    sequence_order(rejectCycles: boolean, ranked: boolean, scene: boolean): number
+    sequence_order(rejectCycles: boolean, ranked: boolean, scene: boolean, display: boolean): number
 }
 
 let instance: Native | undefined
@@ -110,8 +110,8 @@ export function stampWins(next: number, current: number, authorOrder: number): b
     return !!native().stamp_wins(next, current, authorOrder)
 }
 
-export function sequence_order(rows: Uint32Array, authors: Uint8Array, rejectCycles: boolean, ranked: boolean, scene: boolean): Uint32Array {
-    return new Uint32Array(transfer(authors, rows, api => api.sequence_order(rejectCycles, ranked, scene)).numbers)
+export function sequence_order(rows: Uint32Array, authors: Uint8Array, rejectCycles: boolean, ranked: boolean, scene: boolean | 'file'): Uint32Array {
+    return new Uint32Array(transfer(authors, rows, api => api.sequence_order(rejectCycles, ranked, !!scene, scene === 'file')).numbers)
 }
 
 /** Extract v5 pages in original page order from a combined .lines document. */

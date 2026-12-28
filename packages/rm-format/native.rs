@@ -222,10 +222,11 @@ pub fn membership_wins(next: f64, current: f64, author_order: i32) -> bool {
 }
 
 #[no_mangle]
-pub fn sequence_order(reject_cycles: bool, ranked: bool, scene: bool) -> bool {
+pub fn sequence_order(reject_cycles: bool, ranked: bool, scene: bool, display: bool) -> bool {
     run(|input, output| {
         let rows = input.numbers.iter().map(|x| *x as u32).collect::<Vec<_>>();
-        let order = order::sequence_order(&rows, &input.bytes, reject_cycles, ranked, scene)?;
+        let order =
+            order::sequence_order(&rows, &input.bytes, reject_cycles, ranked, scene, display)?;
         output.numbers.extend(order.into_iter().map(f64::from));
         Ok(())
     })

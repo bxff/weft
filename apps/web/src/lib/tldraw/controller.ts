@@ -832,7 +832,7 @@ export class StudioController {
         const current = () => !this.disposed && this.opts.notebook.current() && this.session.viewKey === view
         await yieldForPaint()
         if (!current()) return
-        const rows = [...doc.tree().walk()].filter(([, item]) => paintItem(item))
+        const rows = [...doc.tree('display').walk()].filter(([, item]) => paintItem(item))
         // Preserve the existing all-or-nothing capacity and identity rules.
         if (rows.length < 1024 || rows.length >= this.editor.options.maxShapesPerPage ||
             rows.some(([, item]) => item.kind !== 'line') || new RefResolver(doc).ambiguousAuthors ||
@@ -1154,7 +1154,7 @@ export class StudioController {
             }
         }
         const ordered: TLShapeId[] = []
-        for (const [id, item] of prepared ?? doc.tree().walk()) {
+        for (const [id, item] of prepared ?? doc.tree('display').walk()) {
             if (!paintItem(item)) continue
             const ref = refs.toRef(id)
             const owner = ref && owners.get(itemRefKey(ref))
@@ -1469,7 +1469,7 @@ export class StudioController {
         const moves: { key: string; offset: AnchorOffset; change: TLShapePartial }[] = []
         const selected = this.editor.inputs.getIsPointing() ? new Set(this.editor.getSelectedShapeIds()) : null
         const reserved = new Set(this.session.currentOverlay.shapes.map(s => s.shapeId))
-        for (const [itemId, item] of initial ?? doc.tree().walk()) {
+        for (const [itemId, item] of initial ?? doc.tree('display').walk()) {
             if (!paintItem(item)) continue
             // Empty paths and eraser gestures intentionally have no canvas shape.
             if (this.previewPhotos && item.kind === 'line' && (!item.points.length || !penToBrush(item.tool))) continue

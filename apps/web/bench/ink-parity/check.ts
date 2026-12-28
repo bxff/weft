@@ -164,7 +164,7 @@ let mismatch = 0;
 let failed = false;
 for (const { input, bounds, sample, homeCrop, differences } of cases) {
   const page = RmDocument.parse(await Bun.file(join(root, "inputs", input + ".rm")).bytes());
-  const strokes = Array.from(visibleLines(page.tree().root), line => ({ line }));
+  const strokes = Array.from(visibleLines(page.tree("display").root), line => ({ line }));
   // These fixtures are flat pages with palette colours, no text or custom colours.
   const rgba = rasterizePaperProInk(strokes, camera);
   const tablet = await loadRGB(join(root, "../../static/ink/pages", sample + "-paper-pro.png"));

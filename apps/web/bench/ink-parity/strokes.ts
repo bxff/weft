@@ -22,6 +22,6 @@ export function strokesFor(doc: RmDocument) {
       strokes.push({ line, argb: colours.get(crdtIdKey(id)) });
     }
   }
-  visit(doc.tree().root);
+  visit(doc.tree("display").root);
   return strokes;
 }
