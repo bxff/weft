@@ -416,6 +416,14 @@ pub use journal::SiblingCapture;
 #[cfg(unix)]
 pub use journal::{source_files, Delivery, Journal, Provenance, MAX_SOURCE_BYTES};
 
+// Expose the synchronous page functions of the already initialized
+// instance. Each worker retains its own memory and scratch fields.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn page_codec() -> JsValue {
+    wasm_bindgen::exports()
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn merge_scene(

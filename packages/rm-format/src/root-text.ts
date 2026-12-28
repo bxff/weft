@@ -122,11 +122,13 @@ export function displayedRootTextBlock(blocks: readonly RmBlock[], readOnly = fa
     // Actor indices above populate the dense UUID table on demand.
     numbers[0] = contents.tell()
     contents.writeBytes(table)
-    const { data, numbers: selected } = transfer(contents.getBytes(), numbers, api => api.roots())
+    const { data, numbers: selection } = transfer(contents.getBytes(), numbers, api => api.roots())
     if (data[0] === 1) {
         if (!readOnly) throw new RootTextIdentityConflict('These native text copies require a read-only preview')
         return { ...first, version }
     }
+    // Validating a long slice can reuse the scratch buffer or grow WASM memory.
+    const selected = selection.slice()
     let cursor = 0
     const next = () => selected[cursor++]!
     const posX = next(), posY = next(), legacy = next(), width = next()
