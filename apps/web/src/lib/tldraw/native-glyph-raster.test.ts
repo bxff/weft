@@ -6,6 +6,41 @@ const runtime = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0,
     1, 4, 1, 96, 0, 0, 3, 2, 1, 0,
     7, 15, 1, 11, ...new TextEncoder().encode('_initialize'), 0, 0, 10, 4, 1, 2, 0, 11)
 
+test('fractional origins preserve the glyph phase and snap each edge of a strike', async () => {
+    const point = { x: 0, y: 0 }
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'ImageData')
+    const url = 'data:application/wasm;base64,' + Buffer.from(runtime).toString('base64')
+    const paint = createGlyphRaster({ wasmUrl: url, fontUrl: () => '' })
+    const draw = (id: number, y: number) => paint({
+        rows: [], fitRows: [], boxes: [{ x: -1, y, size: 3, height: 1.59375 }],
+        textOrigin: point, camera: point, scale: 1, w: 3, h: 3, measuredGlyphPhases: {},
+        retain: { id, baseId: id - 1 },
+    })
+    try {
+        if (!original) Object.defineProperty(globalThis, 'ImageData', {
+            configurable: true, value: class {
+                data: Uint8ClampedArray
+                constructor(w: number, h: number) { this.data = new Uint8ClampedArray(w * h * 4) }
+            },
+        })
+        const red = (frame: ImageData | null) => [...frame!.data.filter((_, i) => i % 4 === 0)]
+        expect(red((await draw(1, .58)).frame)).toEqual([255,255,255, 0,0,255, 255,255,255])
+        expect((await draw(2, .58)).region).toBeNull()
+        expect(red((await draw(3, .48)).frame)).toEqual([0,0,255, 0,0,255, 255,255,255])
+        const letter = { font: 'test', em: 32, ch: 'i', y: 1 }
+        const phase = async (x: number) => (await paint({
+            rows: [], fitRows: [{ ...letter, x }], boxes: [],
+            textOrigin: point, camera: point, scale: 1, w: 6, h: 3, measuredGlyphPhases: {},
+        })).faceDelta.test
+        // A fractional column can put the pen less than 1/128 below a
+        // phase boundary. Only the value on the boundary rolls over.
+        expect(await phase(4 + 63 / 64 - 1 / 192)).toBe(48)
+        expect(await phase(4 + 63 / 64)).toBe(0)
+    } finally {
+        if (!original) Reflect.deleteProperty(globalThis, 'ImageData')
+    }
+})
+
 test('a failed speculative prime does not poison later requests for the native glyph runtime', async () => {
     let fetches = 0
     const server = Bun.serve({

@@ -41,6 +41,7 @@ import { DEVICE_TEXT_INK } from './device-text-style'
 import { nativeFontProfile } from './native-font-profile'
 
 interface SvgLine {
+    shaped?: import('./native-row-provider').NativeRow
     /** alphabetic baseline, ink units from the text top (exact, unrounded). */
     y: number
     /** line box top/bottom (ink), including empty lines. */
@@ -57,7 +58,7 @@ interface SvgLine {
     /** strike line from x0 to x1 at the device offset, if checked. */
     strike?: { x0: number; x1: number }
     /** text marker (bullets, numbers) at its device position. */
-    marker?: { text: string; x: number; xs?: number[] }
+    marker?: { text: string; x: number; xs?: number[]; baseline?: number }
     /** vector checkbox at its device position. */
     checkbox?: { x: number; checked: boolean }
 }
@@ -146,6 +147,7 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
             const { top, baseline: y, height } = lineBox(para, li)
             const lastGlyphEnd = xStart + para.lineWidthsInk[li]!
             const sl: SvgLine = {
+                ...(para.glyphRows && { shaped: para.glyphRows[li] }),
                 y,
                 top,
                 bottom: top + height,
@@ -181,6 +183,9 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
                         }
                         sl.marker = { text: marker, x, xs: bounds ? pens.xs.map(pen => x + pen) : undefined }
                     }
+                    // The list marker sits on the paragraph's own font.
+                    // A taller fallback face can lower the first text row.
+                    if (para.lineBoxes) sl.marker.baseline = para.topInk + m.baselineInk
                 }
             }
             if (m.strike && lastGlyphEnd > xStart) {
@@ -272,7 +277,7 @@ export function DeviceTextSvgContent({
                     {l.marker && (
                         <text
                             x={l.marker.xs?.join(' ') ?? l.marker.x}
-                            y={l.y + MARKER_BASELINE_DROP_INK}
+                            y={(l.marker.baseline ?? l.y) + MARKER_BASELINE_DROP_INK}
                             fontSize={l.emInk}
                             fontFamily={l.family}
                             fill={DEVICE_TEXT_INK}

@@ -1,16 +1,16 @@
 import { RM_SCALE } from '@weft/rm-ink/pure'
 import type { DeviceTextShape } from './DeviceTextShapeUtil'
-import { checkboxBounds, notesPaintLines } from './device-text-svg'
+import { checkboxBounds, notesPaintLines, STRIKE_RISE_INK, STRIKE_WIDTH_INK } from './device-text-svg'
 import { columnWidthInk, MARKER_BASELINE_DROP_INK } from './text-metrics'
 import { nativeFontProfile, PROFILE_SANS, PROFILE_SERIF, usesNativeFontFaces, type NativeNotesRaster } from './native-font-profile'
 
-type Glyph = { ch: string; font: string; em: number; x: number; y: number; marker: boolean }
+type Glyph = { glyphId?: number; ch: string; font: string; em: number; x: number; y: number; marker: boolean }
 export type NotesFacePhase = { delta: [number, number]; transform: [number, number, number, number] }
 export type NotesTextPaint = {
     textOrigin: { x: number; y: number }
     glyphs: Glyph[]
     browserGlyphs: ({ path: string; x: number; y: number } | Omit<Glyph, 'marker'>)[]
-    boxes: { x: number; y: number; size: number }[]
+    boxes: { x: number; y: number; size: number; checked?: boolean; height?: number }[]
     raster: NativeNotesRaster
 }
 
@@ -52,7 +52,7 @@ export function prepareNotesTextPaint(shape: DeviceTextShape, raster: NativeNote
     const browserGlyphs: NotesTextPaint['browserGlyphs'] = []
     const boxes: NotesTextPaint['boxes'] = []
     for (const line of lines) {
-        if (line.strike || line.checkbox?.checked) return
+        if ((line.strike || line.checkbox?.checked) && !raster.decorations) return
         const serif = line.family.includes(PROFILE_SERIF)
         if (!serif && !line.family.includes(PROFILE_SANS)) return
         const marker = line.marker
@@ -62,10 +62,16 @@ export function prepareNotesTextPaint(shape: DeviceTextShape, raster: NativeNote
             if (chars.length !== positions.length) return
             for (const [index, ch] of chars.entries()) {
                 glyphs.push({ ch, font: face(serif, 400, false), em: line.emInk,
-                    x: positions[index]!, y: line.y + MARKER_BASELINE_DROP_INK, marker: true })
+                    x: positions[index]!, y: (marker.baseline ?? line.y) + MARKER_BASELINE_DROP_INK, marker: true })
             }
         }
-        for (const run of line.runs) {
+        if (line.shaped) {
+            if (!raster.glyphIds) return
+            for (const { glyphId, font, ch, x, dy } of line.shaped.glyphs) {
+                if (!raster.faces.includes(font) || !Number.isSafeInteger(glyphId) || glyphId <= 0) return
+                glyphs.push({ glyphId, font, ch, x, y: line.y + dy, em: line.emInk, marker: false })
+            }
+        } else for (const run of line.runs) {
             const chars = run.xs.length === 1 ? [run.text] : Array.from(run.text)
             if (chars.length !== run.xs.length) return
             const font = face(serif, run.bold ? 700 : line.weight, run.italic)
@@ -79,7 +85,15 @@ export function prepareNotesTextPaint(shape: DeviceTextShape, raster: NativeNote
         }
         if (line.checkbox) {
             const { top, size } = checkboxBounds(line)
-            boxes.push({ x: line.checkbox.x, y: top, size })
+            boxes.push({ x: line.checkbox.x, y: top, size, ...(line.checkbox.checked && { checked: true }) })
+        }
+        if (line.strike) {
+            // The line ends at the last whole ink unit before the advance.
+            const width = Math.floor(line.strike.x1) - line.strike.x0
+            if (width > 0) boxes.push({
+                x: line.strike.x0, y: line.y - STRIKE_RISE_INK - STRIKE_WIDTH_INK / 2,
+                size: width, height: STRIKE_WIDTH_INK,
+            })
         }
     }
     return { textOrigin: notesTextOrigin(shape), glyphs, browserGlyphs, boxes, raster }

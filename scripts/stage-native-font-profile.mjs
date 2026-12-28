@@ -153,6 +153,11 @@ const fontBase = `/fonts/native-profile/${expected}/`
 mkdirSync(fontsDir, { recursive: true })
 for (const [slot, data] of fonts) writeFileSync(join(fontsDir, slot + '.ttf'), data)
 const wasmFile = `notes-${rasterSha}.wasm`
+// Keep old, pinned workers on the existing SVG path for checked paragraphs.
+const functions = new Set(raster && WebAssembly.validate(raster)
+    ? WebAssembly.Module.exports(new WebAssembly.Module(raster)).filter(e => e.kind === 'function').map(e => e.name)
+    : [])
+const decorations = functions.has('checked_box')
 if (raster) writeFileSync(join(fontsDir, wasmFile), raster)
 writeFileSync(stylesheet, faces.map(
     ([family,slot,style,weight]) =>
@@ -162,5 +167,5 @@ writeFileSync(stylesheet, faces.map(
 writeFileSync(manifest,
     JSON.stringify({
         advances, staticAdvances, kerning, latinKerning, numberedMarkerBounds,
-        ...(raster && { notesRaster: { fontBase, wasmUrl: fontBase + wasmFile, faces: names } }),
+        ...(raster && { notesRaster: { fontBase, wasmUrl: fontBase + wasmFile, faces: names, ...(decorations && { decorations }) } }),
     }) + '\n')

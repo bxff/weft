@@ -65,7 +65,10 @@ window.checkInkWorker = async () => {
     while (performance.now() < until) {
       await new Promise(requestAnimationFrame);
       const canvas = host.querySelector<HTMLCanvasElement>("canvas[data-camera]");
-      if (!canvas || JSON.parse(canvas.dataset.camera!).landscape !== turned.get()) continue;
+      if (!canvas) continue;
+      const camera = JSON.parse(canvas.dataset.camera!);
+      if (camera.landscape !== turned.get()) continue;
+      if (camera.height !== (turned.get() ? 1620 : 2154)) throw Error("Wrong paper height at " + step);
       const m = new DOMMatrix(canvas.style.transform);
       const { width, height } = canvas;
       const expected = rasterizePaperProInk(strokes, {

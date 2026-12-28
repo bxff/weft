@@ -76,13 +76,23 @@ def preflight(files, root, generated):
     return pages
 
 
-def package(target, generated=None):
+def package(target, generated=None, histories=False):
     if generated is None:
         examples = json.loads((ROOT / "examples.json").read_text())
         first = list(dict.fromkeys(TESTS / row["file"] for row in examples))
         files = first + sorted(set(TESTS.rglob("*.rm")) - set(first))
         if len(set(files)) != 105 or len(files) != 105:
             raise ValueError("Expected 105 distinct files")
+    elif histories:
+        # Iteration numbers can have gaps. A missing member of a pair
+        # would put every subsequent capture against the wrong reference.
+        originals = [p for p in generated.glob("*.rm") if p.stem.isdecimal()]
+        originals.sort(key=lambda p: int(p.stem))
+        if not 1 <= len(originals) <= 325 or len({int(p.stem) for p in originals}) != len(originals):
+            sys.exit("Expected 1 to 325 distinct text histories.")
+        files = [f for p in originals for f in (p, p.with_name(p.stem + "-reopened.rm"))]
+        if set(files) != set(generated.glob("*.rm")):
+            sys.exit("Expected a direct and a reopened page for every history.")
     else:
         files = list(generated.glob("*.rm"))
         if not 1 <= len(files) <= 650 or any(not p.stem.isdecimal() for p in files):
@@ -148,9 +158,9 @@ def verify(order, first, second):
 if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "--verify":
         verify(*map(Path, sys.argv[2:]))
-    elif len(sys.argv) == 4 and sys.argv[1] == "--generated":
-        package(Path(sys.argv[3]), Path(sys.argv[2]))
+    elif len(sys.argv) == 4 and sys.argv[1] in ("--generated", "--histories"):
+        package(Path(sys.argv[3]), Path(sys.argv[2]), histories=sys.argv[1] == "--histories")
     elif len(sys.argv) == 2 and not sys.argv[1].startswith("--"):
         package(Path(sys.argv[1]))
     else:
-        sys.exit("Usage: tablet.py OUTPUT.rmdoc | --generated DIR OUTPUT.rmdoc | --verify ORDER.tsv FIRST SECOND")
+        sys.exit("Usage: tablet.py OUTPUT.rmdoc | (--generated | --histories) DIR OUTPUT.rmdoc | --verify ORDER.tsv FIRST SECOND")

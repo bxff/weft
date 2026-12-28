@@ -61,6 +61,9 @@ export async function checkInkSurfaces(page: Page) {
     if (message.text() === "Ink band ready") replies++;
   });
   await page.addScriptTag({ type: "module", content: await bundle("worker-render.tsx", url(worker)) });
+  // Inline modules can still be evaluating when addScriptTag returns.
+  await page.waitForFunction(() =>
+    typeof window.checkInkWorker === "function" && typeof window.checkInkCover === "function");
   await page.evaluate(() => window.checkInkWorker());
   // The dense scene, its colour change and its turn must all finish both bands.
   if (replies !== 6) throw Error("Expected six completed ink bands, got " + replies);

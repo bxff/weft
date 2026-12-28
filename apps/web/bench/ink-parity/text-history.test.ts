@@ -1,14 +1,42 @@
 import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { Pen } from "@weft/rm-format";
+import { Pen, RmDocument } from "@weft/rm-format";
 import { compressLegacySegments } from "tldraw";
 import { rasterizePaperProInk } from "@weft/rm-ink/paper-pro";
 import { StudioController } from "../../src/lib/tldraw/controller";
 import { inspectHistory } from "./text-history";
 import { textExplorer, reduceText, validateTextScene, type Edit, type TextScene } from "./text-scenes";
 import { tools, type Scene } from "./scenes";
+
+test("a completed row leaves the next discretionary break alone", () => {
+  const history: Edit[] = [
+    { op: "type", at: 1, text: " " }, { op: "fit", at: 0, delta: 0 },
+    { op: "type", at: 1, text: "\t" }, { op: "type", at: 11, text: "w\u00ad " },
+  ];
+  expect(inspectHistory({ tool: Pen.MARKER_2, scale: 2, history }, () => undefined)).toBeUndefined();
+  const emoji: Edit[] = [
+    { op: "type", at: 0, text: "👩" }, { op: "style", at: 0, style: 0, indent: null, size: 3 },
+    { op: "column", x: -345.5, y: 0, width: 64 }, { op: "type", at: -1, text: "W\u00ad " },
+  ];
+  expect(inspectHistory({ tool: Pen.MARKER_2, scale: 1, history: emoji }, () => undefined)).toBeUndefined();
+});
+
+test("newline attachment distinguishes a painted discretionary dash from a literal one", () => {
+  const dx: number[] = [];
+  for (const ch of ["\u00ad", "-"]) {
+    const history: Edit[] = [
+      { op: "type", at: -1, text: ch + "\n" }, { op: "anchor", target: 1, type: 1, x: -468 },
+    ];
+    expect(inspectHistory({ tool: Pen.MARKER_2, scale: 0.75, history }, (_, frame) => {
+      dx.push(frame.dx - frame.doc.rootTextBlock!.text.posX);
+      return undefined;
+    })).toBeUndefined();
+  }
+  expect(dx[1]).toBe(4);
+  expect(dx[3]).toBeGreaterThan(dx[1]!);
+});
 
 test("an independent observer sees the same END attachment through terminal Enters and deletion", () => {
   const history: Edit[] = [
@@ -439,6 +467,20 @@ test("text CLI gets feedback from both editing and layout and replays without pr
   expect(result.parents).toBeGreaterThan(0);
   const dir = mkdtempSync(join(tmpdir(), "ink-reflow-"));
   try {
+    const pages = join(dir, "pages");
+    expect(JSON.parse(run("--text", "--seed", "2", "--runs", "48", "--pages", pages))).toEqual(result);
+    const cases = readdirSync(pages).filter(f => f.endsWith(".json"));
+    expect(cases.length).toBe(result.parents);
+    const first = join(pages, cases[0]!);
+    expect(run("--replay", first)).toContain("Replay matched");
+    let snapshot: Uint8Array[] = [];
+    expect(inspectHistory(JSON.parse(readFileSync(first, "utf8")), (_, { doc, saved }) => {
+      snapshot = [doc.serialize(), saved.serialize()];
+      return undefined;
+    })).toBeUndefined();
+    for (const [i, suffix] of [".rm", "-reopened.rm"].entries())
+      expect(readFileSync(first.replace(/\.json$/, suffix)).equals(snapshot[i]!)).toBe(true);
+    expect(cli("--text", "--runs", "1", "--pages", pages).exitCode).not.toBe(0);
     const file = join(dir, "case.json");
     const scene = textExplorer(7)([]);
     await Bun.write(file, JSON.stringify(scene));

@@ -1,5 +1,5 @@
 // The stock glyph and checkbox raster shared by the reference and Notes workers.
-export function createGlyphRaster({wasmUrl, fontUrl}) {
+export function createGlyphRaster({wasmUrl, fontUrl, weights}) {
   let runtime
   const slots = new Map()
   const masks = new Map()
@@ -47,6 +47,11 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
       new Uint8Array(api.memory.buffer, offset, bytes.length).set(bytes)
       const slot = api.add_font(offset, bytes.length)
       if (slot < 0) throw Error('Invalid font ' + name)
+      const weight = weights?.[name]
+      if (weight !== undefined && (!Number.isSafeInteger(weight) || weight < 1 || weight > 1000 ||
+          typeof api.set_weight !== 'function' || api.set_weight(slot, weight))) {
+        throw Error('Unsupported font weight for ' + name)
+      }
       slots.set(name, slot)
     }
     return api
@@ -59,11 +64,11 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
     // cache miss. At fit the matrix is identity, so selecting the outline
     // pass does not clear that delta. The sorted fit rows model an empty cache.
     const cacheMisses = new Set(), faceDelta = new Map()
-    for (const {ch,font,em,x,y} of data.fitRows) {
+    for (const {ch,font,em,x,y,glyphId} of data.fitRows) {
       if (x < -em || x >= w || y < 0 || y >= h + em || !ch.trim()) continue
-      const xFixed = Math.round(x*64)
+      const xFixed = Math.trunc(x*64)
       const phase = 16*Math.floor((((xFixed % 64) + 64) % 64 + 1)/16)
-      const key = [font,em,ch,phase].join('/')
+      const key = [font,em,glyphId === undefined ? ch : -glyphId,phase].join('/')
       if (cacheMisses.has(key)) continue
       cacheMisses.add(key)
       faceDelta.set(font, phase%64)
@@ -99,12 +104,14 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
         paints.push({ mask, x, y, ...bounds })
       }
     }
-    for(const {ch,font,x,y,em,glyphX,glyphY} of rows){
-      const x64=Math.round(x*64),outline=em*scale>64
+    for(const {ch,font,x,y,em,glyphX,glyphY,glyphId} of rows){
+      // Qt converts the projected origin to 26.6 by truncation. Rounding
+      // here can advance a mask by a quarter pixel on a fractional column.
+      const x64=Math.trunc(x*64),outline=em*scale>64
       const left=outline?Math.floor(x):Math.floor(x64/64)
       const phase=16*Math.floor(((x64-left*64)+1)/16)
       const baseline=outline?Math.floor(y):Math.round(Math.round(y*64)/64)
-      const idx=slots.get(font),code=ch.codePointAt(0)
+      const idx=slots.get(font),code=glyphId===undefined ? ch.codePointAt(0) : -glyphId
       function mask(tileX,tileY){
         const shift = faceDelta.get(font) ?? 0
         const key = outline ? [idx,em,code,glyphX,glyphY,left,baseline,tileX,tileY,shift].join('/') :
@@ -145,7 +152,8 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
     const full = {left:0,top:0,right:w,bottom:h}
     let bounds = full
     let baseId
-    const boxesKey = retain && data.boxes.map(box => [box.x,box.y,box.size].join('/')).join(';')
+    const boxesKey = retain && data.boxes.map(box =>
+      [box.x,box.y,box.size,box.height,box.checked].join('/')).join(';')
     if (retain && previous && previous.id === retain.baseId &&
         previous.viewport === currentViewport && previous.boxesKey === boxesKey) {
       bounds = findDamage(previous.paints, paints)
@@ -179,6 +187,21 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
       }
     }
     for (const box of data.boxes) {
+      if (box.height !== undefined) {
+        // The tablet snaps both strike edges to pixels after projection.
+        // Rounding the thickness alone produces an extra row on some lines.
+        const left = Math.max(bounds.left, Math.round(box.x))
+        const right = Math.min(bounds.right, Math.round(box.x + box.size))
+        const top = Math.max(bounds.top, Math.round(box.y))
+        const bottom = Math.min(bounds.bottom, Math.round(box.y + box.height))
+        for (let y = top; y < bottom; y++) {
+          for (let x = left; x < right; x++) {
+            const pos = ((y - bounds.top) * width + x - bounds.left) * 4
+            frame.data[pos] = frame.data[pos + 1] = frame.data[pos + 2] = 0
+          }
+        }
+        continue
+      }
       const x0 = Math.floor(box.x)
       const y0 = Math.floor(box.y)
       const bw = Math.ceil(box.x - x0 + box.size)
@@ -190,7 +213,8 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
       if (left >= right || top >= bottom) continue
       const ptr = api.alloc(bw * bh)
       try {
-        if (api.checkbox(box.x-x0,box.y-y0,box.size,ptr,bw*bh)) throw Error('Checkbox raster failed')
+        const error = (box.checked ? api.checked_box : api.checkbox)(box.x-x0,box.y-y0,box.size,ptr,bw*bh)
+        if (error) throw Error('Text decoration raster failed')
         const buf = new Uint8Array(api.memory.buffer,ptr,bw*bh)
         for (let y = top; y < bottom; y++) {
           for (let x = left; x < right; x++) {

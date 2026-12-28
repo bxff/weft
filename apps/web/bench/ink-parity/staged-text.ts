@@ -68,4 +68,40 @@ assert.deepEqual(frames, [
   wrapped, wrapped,
   [[0, 33.59375, 45.546875, 20], [-464, 267.59375]],
 ]);
+// A shaped cluster can have a different outline and baseline from the
+// single Unicode character at its start. Use deliberately distinct values.
+const { rowProvider } = await import("../../src/lib/tldraw/native-row-provider");
+const { prepareNotesTextPaint, sameNotesPaint } = await import("../../src/lib/tldraw/native-notes-text");
+const { paragraphsToRichText } = await import("../../src/lib/tldraw/device-text-richtext");
+const { RM_SCALE } = await import("@weft/rm-ink/pure");
+const { END_MARKER } = await import("@weft/rm-format");
+const config = { fontBase: "", wasmUrl: "", faces: ["test"], decorations: true as const, glyphIds: true as const };
+const shape = (style: number) => ({
+  x: 0, y: 0, opacity: 1, rotation: 0, meta: {},
+  props: { w: 500 * RM_SCALE, richText: paragraphsToRichText([
+    { startId: END_MARKER, style, spans: [span("fi")] },
+  ]) },
+}) as Parameters<typeof prepareNotesTextPaint>[0];
+rowProvider.rows = (_, m) => {
+  const x = m.indentInk || 4;
+  return [{
+    start: 0, end: 2, top: 0, height: 64, baseline: 43, advance: 22.75,
+    carets: [[0, x], [1, x + 11], [2, x + 22.75]],
+    glyphs: [{ glyphId: 37, font: "test", ch: "fi", x, dy: -3 }],
+  }];
+};
+const checked = shape(7);
+const paint = prepareNotesTextPaint(checked, config)!;
+assert.deepEqual(paint.glyphs.map(g => [g.glyphId, g.font, g.ch, g.y]), [[37, "test", "fi", 40]]);
+assert.equal(paint.boxes.length, 2);
+assert.equal(paint.boxes[0]!.checked, true);
+assert.equal(paint.boxes[1]!.size, 22);
+assert.equal(prepareNotesTextPaint(checked, { ...config, decorations: undefined }), undefined);
+assert.equal(prepareNotesTextPaint(checked, { ...config, faces: [] }), undefined);
+assert.equal(prepareNotesTextPaint(checked, { ...config, glyphIds: undefined }), undefined);
+assert(sameNotesPaint(paint, prepareNotesTextPaint(checked, config)));
+assert(!sameNotesPaint(paint, prepareNotesTextPaint(shape(6), config)));
+assert(!sameNotesPaint(paint, { ...paint, glyphs: [{ ...paint.glyphs[0]!, glyphId: 38 }] }));
+const list = prepareNotesTextPaint(shape(5), config)!;
+assert.deepEqual(list.glyphs.map(g => [g.ch, g.y]), [["◦", 34], ["fi", 40]]);
 process.exit(0);
