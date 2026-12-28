@@ -38,18 +38,6 @@ for (const width of [320, 1440]) {
         await expect(page.locator('main .wf-figure svg')).toHaveCount(2)
         await page.getByRole('link', { name: '← Blog' }).click()
         await expect(page).toHaveURL(/\/blog$/)
-        await page.getByRole('link', { name: 'One line too many' }).click()
-        await expect(page).toHaveTitle('One line too many · weft')
-        await expect(page.locator('main time')).toHaveAttribute('datetime', '2026-12-27')
-        await expect(page.locator('main .wf-figure svg title')).toHaveText([
-            'Deleting one line removes two', 'The stroke beside Z',
-        ])
-        await page.getByRole('link', { name: 'captures from the tablet' }).click()
-        await expect(page).toHaveURL(/\/docs\/ink-parity#run-the-benchmark$/)
-        const article = page.locator('main a[href="/blog/one-line-too-many"]')
-        await expect(article).toHaveText('erasing one line of text')
-        await article.click()
-        await expect(page).toHaveURL(/\/blog\/one-line-too-many$/)
         await header.getByRole('link', { name: 'Docs' }).click()
         await expect(page).toHaveTitle('Getting started · weft')
     })

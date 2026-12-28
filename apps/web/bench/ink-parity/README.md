@@ -198,7 +198,7 @@ This runs all 720 orders for each of nine pens. Within each set we compare the f
 
 For a separate layout engine, pass a callback to [inspectHistory](text-history.ts). The second argument exposes the page, the reopened copy, the source paragraphs, the painted rows and the stroke offset for that edit. Copy the inputs before returning. The next edit mutates the page. Derive your expected lines from the text and column width, then compare the line breaks, baselines and anchor positions. Reusing weft’s own line breaks would hide a shared error.
 
-- The editor and the anchor resolver both call [the line breaker](../../src/lib/tldraw/text-metrics.ts). The redraw and reopen checks can agree on a shared error. For a worked example, see [One line too many](../../src/lib/docs/content/posts/one-line-too-many.md).
+- The editor and the anchor resolver both call [the line breaker](../../src/lib/tldraw/text-metrics.ts). The redraw and reopen checks can agree on a shared error.
 - [Notebook covers](../../src/lib/cover-render.ts) also use the column layout and anchor resolver. The text explorer uses one anchored layer. It does not check nested anchor precedence, thumbnail resampling, browser font substitution, composition input or the tablet’s camera. The [CLI preview](../../../cli/src/scene.ts) reports omissions for native text and anchored groups.
 - The public ink captures above do not certify new text histories. To check a case on hardware, keep the exact input file, record the firmware, zoom and orientation, and compare two settled captures of the same region. Verify the returned page before attributing a mismatch to the renderer.
 

@@ -91,12 +91,6 @@ export async function renderMarkdownDoc(slug: string, src: string): Promise<Rend
     const md = new Marked({ gfm: true })
     md.use({
         renderer: {
-            link({ href, tokens }) {
-                // The Pages build omits the blog and redirects old links home.
-                if (import.meta.env.PUBLIC_WEFT_HIDE_BLOG === '1' && href.startsWith('/blog/'))
-                    return this.parser.parseInline(tokens)
-                return false
-            },
             image({ href }) {
                 // Only authored figures bundled at build time can become inline SVG.
                 const drawing = figures['./content/' + href.replace(/^\.\.?\//, '')]

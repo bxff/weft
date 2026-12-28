@@ -12,17 +12,16 @@ test('link crawlers see one public card without JavaScript or private URL data',
         const requested: string[] = []
         page.on('request', request => requested.push(request.url()))
         const shells = ['/', '/library', '/share', '/settings']
-        const posts = ['one-line-too-many', 'fuzzing-weft-against-xochitl', 'how-weft-talks-to-xochitl']
-        const articles = ['/docs', '/docs/sync', '/blog', ...posts.map(slug => '/blog/' + slug), '/privacy', '/terms']
+        const articles = ['/docs', '/docs/sync', '/blog', '/blog/how-weft-talks-to-xochitl', '/blog/fuzzing-weft-against-xochitl', '/privacy', '/terms']
         const scope = 'a'.repeat(32)
         const fragments: Record<string, string> = {
             '/library': scope + '/app/12345678-90ab-cdef-1234-567890abcdef',
             '/share': 'v1c.' + scope + '.weft_share_' + 'b'.repeat(64) + '.' + 'c'.repeat(64),
         }
-        const coverPaths = posts.map(slug => '/posts/' + slug)
+        const coverPaths = ['/posts/how-weft-talks-to-xochitl', '/posts/fuzzing-weft-against-xochitl']
         await page.goto('/blog')
         const covers = page.locator('main article a > img')
-        await expect(covers).toHaveCount(posts.length)
+        await expect(covers).toHaveCount(2)
         expect((await covers.evaluateAll(nodes => nodes.map(img => img.getAttribute('src')))).sort())
             .toEqual(coverPaths.map(path => path + '.png').sort())
         for (const cover of coverPaths) {
