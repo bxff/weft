@@ -114,6 +114,25 @@ bun run --cwd apps/web build
 bunx playwright test e2e/editor.spec.ts -g 'successive terminal Enters'
 ```
 
+## Forty-seven pixels in one letter
+
+We took six histories the fuzzer had kept and opened both copies of each page on a Paper Pro. We opened those same twelve files in Chromium. The two ways of making each page agreed with each other. On ten of the twelve pages weft disagreed with the tablet.
+
+One of the words we typed was `office` followed by a soft hyphen and `line`. After a few more edits, `linAV` sat at the start of a row. All 47 pixels that differed on that page were in the i.
+
+The pen for the i was at X = 1052.9784 on the screen. We keep six bits for the fraction. Multiply .9784 by 64 and you get 62.6176. We rounded to 63. Our [glyph cache](https://github.com/bxff/weft/blob/754f3de5eb7d282dc08022d751cd668f08500e45/apps/web/src/lib/tldraw/native-glyph-raster.mjs) adds one before it divides by 16 to pick one of four positions between pixels. That one extra unit tipped the letter into the next pixel. Dropping the fraction left us at 62, on the last quarter of the current pixel.
+
+We also found a bullet that followed the taller first line of Thai text down the page. On the tablet the bullet stayed on the baseline of the list font. Our local font setup had another problem. It loaded a Hebrew face at weight 100, the default built into the font. The text needed 400.
+
+After those fixes and a change to where a visible hyphen goes on a right-to-left line, both visits to all twelve pages matched in the area we measured. We used the tablet fonts and a local shaping and rasterisation build for that comparison. With the fonts we ship, all twelve pages differed.
+
+You can [save the histories and their pages](https://github.com/bxff/weft/blob/754f3de5eb7d282dc08022d751cd668f08500e45/apps/web/bench/ink-parity/README.md) at the revision we tested. We used iterations 2, 22, 25, 32, 33 and 34.
+
+```sh
+bun run bench:ink:explore --text --seed 44761 --runs 80 --pages /tmp/ink-pages
+bun run bench:ink:explore --replay /tmp/ink-pages/000002.json
+```
+
 ## The missing italics
 
 We had 60 saved examples of text formatting from a reMarkable and ten more that varied the order of the formatting marks. On each page we inserted a letter, saved, reopened, erased the letter and reopened again. We tried this near the beginning, in the middle and at the end. All 210 checks passed.
