@@ -34,7 +34,7 @@ export class ShapeInkProjector {
         private readonly transform: Mat,
         private readonly geometry: () => Geometry2d,
         private readonly source: { editor: Editor; fonts: ProjectionFontLoader }
-            | { editor?: undefined; legacyProjection?: boolean | 'v10' | 'v11' | 'v12'; label: (shape: TLShape, text: string) => { parts: GlyphPart[]; box?: { x: number; y: number; w: number; h: number } } },
+            | { editor?: undefined; legacyProjection?: boolean | 'v10' | 'v11' | 'v12' | 'v15'; label: (shape: TLShape, text: string) => { parts: GlyphPart[]; box?: { x: number; y: number; w: number; h: number } } },
     ) {}
 
     project(shape: TLShape): GlyphPart[] | null | typeof RETRY_TEXT_PROJECTION {
@@ -104,7 +104,8 @@ export class ShapeInkProjector {
                 // An invalid arrow hides its label too. It has no label box
                 // to measure, so retrying would leave old native ink forever.
                 if (shape.type === 'arrow' && !arrow) return []
-                const body = shape.type === 'note' ? [] : arrow?.body ?? geometryRuns(geometry, dash, width, shape.id, false)
+                const body = shape.type === 'note' ? [] : arrow?.body ?? geometryRuns(geometry, dash, width, shape.id, false,
+                    !previous && shape.type === 'geo' && shape.props.geo === 'check-box')
                 const heads = arrow?.heads.map(toInk) ?? []
                 const closed = arrow?.heads.filter(head => head.closed) ?? []
                 let rendered = body.map(toInk)
@@ -114,7 +115,7 @@ export class ShapeInkProjector {
                         shape.type === 'note' ? 'note' : fill, color, scale, toRm, 'evenodd',
                         (!previous || previous === 'v12') && narrowFill(shape.type, shape.props) ? 'narrow' :
                             legacy ?? fillGridAxis(shape.type, this.transform, shape.props),
-                        !previous && narrowPattern(shape.type, shape.props))
+                        (!previous || previous === 'v15') && narrowPattern(shape.type, shape.props))
                     : closed.flatMap(head => shapeFill([head.points], fill, color, scale, toRm, 'evenodd', legacy))
                         .map((part, i) => ({ ...part, partKey: 'fill:' + i }))
                 const label = extractPlainText(shape.props as { richText?: unknown; text?: string })
@@ -358,7 +359,7 @@ function narrowPattern(type: TLShape['type'], props: object) {
 }
 
 export function projectionRevision(type: TLShape['type'], t: Mat, saved: object, route?: unknown,
-    legacyProjection: boolean | 'v10' | 'v11' | 'v12' = false): string {
+    legacyProjection: boolean | 'v10' | 'v11' | 'v12' | 'v15' = false): string {
     // Ignore equivalent TipTap default attrs so hydration does not reproject glyphs.
     const props = saved as { richText?: unknown }
     const p =
@@ -375,7 +376,9 @@ export function projectionRevision(type: TLShape['type'], t: Mat, saved: object,
         // only unbound straight arrows, which retain their existing keys.
         if (!legacyProjection && type === 'arrow' &&
             (('kind' in saved && saved.kind === 'elbow') || ('bend' in saved && saved.bend))) return 14
-        if (!legacyProjection && narrowPattern(type, saved)) return 15
+        if (!legacyProjection && type === 'geo' && 'geo' in saved && saved.geo === 'check-box' &&
+            'dash' in saved && saved.dash === 'dotted') return 16
+        if ((!legacyProjection || legacyProjection === 'v15') && narrowPattern(type, saved)) return 15
         if ((!legacyProjection || legacyProjection === 'v12') && narrowFill(type, saved)) return 12
         if (!legacyProjection && masked && details) return 13
         if (legacyProjection !== true && fillGridAxis(type, t, saved)) return 10

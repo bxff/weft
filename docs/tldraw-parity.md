@@ -71,6 +71,12 @@ The fuzzer exercises a single unbound, unlabelled shape per case. It has no brow
 
 An earlier development sweep ran 2,400 eight-action and 7,600 twelve-action seeds. Seed 147 exposed the coincident-handle mutation and reduced to one edit. The checked-in replay covers it. After the fix, 9,999 sequences finished. Seed 4740 with 12 actions reached the 131,072-block history limit on Undo after rotating a dense pattern. The last saved page stayed intact. The tool reports capacity refusals once with their full input, counts them as failures and skips reduction.
 
+### Dotted check boxes
+
+An almost zero-length dash can paint a complete round cap. Nine visible checkmark tips disagreed across 160 distinguishable dotted controls. The other 32 had blue paint on a blue fill. Weft now evaluates the single-period boundary from the SVG’s float32 coordinates and separate dash intervals. Older downloads retain their original revision for ownership verification.
+
+We checked [six new heights in both directions](../e2e/dotted-tip.spec.ts). Before the fix the native model disagreed with five of twelve visible tips in each browser. Afterward all twelve matched in Chromium, Firefox and WebKit. A second pass on the nine original affected geometry boards compared 360 cells before and after editing. The earlier 602 extra foreground pixels farther than two pixels from browser ink dropped to zero. The shifted negative control missed 520,413 foreground pixels. Geometric coverage is not an exact RGB match.
+
 ## How to check the paths
 
 Run from the root after the normal frozen install, with Chromium and the local PostgreSQL test binary available.
