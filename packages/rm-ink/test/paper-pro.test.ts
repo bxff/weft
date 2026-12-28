@@ -33,6 +33,48 @@ function stroke(
   };
 }
 
+test("a folded cap on a tile boundary keeps its edge coverage", async () => {
+  const { compiledInk } = await import("../src/paper-pro/compiled-ink");
+  const paint = compiledInk(new WebAssembly.Module(await Bun.file(new URL("../native/ink.wasm", import.meta.url)).arrayBuffer()));
+  // Two-point reductions of Paper Pro framebuffer captures. An equal slope and
+  // two vertices on the same scanline exercise different tie breaks.
+  const rows = [
+    [Pen.FINELINER_1, 426, 0.25, 426.75, 0, 32.249847412109375, 426.84814453125, 36, 139],
+    [Pen.CALLIGRAPHY, 630, -31.5, 632.125, 36, 0.5, 630.625, 1, 32],
+    [Pen.FINELINER_1, 846, -16.5, 846, 36, 0.5, 846.25, 0, 147],
+    [Pen.FINELINER_2, 1170, 0.5, 1170.75, 4, -31.5, 1171, 12, 1],
+  ] as const;
+  for (const [tool, row, x1, y1, w1, x2, y2, w2, shade] of rows) {
+    const { line } = stroke(tool, PenColor.RED);
+    const point = (x: number, y: number, width: number) =>
+      ({ x, y, width, pressure: 220, direction: 0, speed: 8 });
+    line.points = [point(x1, y1, w1), point(x2, y2, w2)];
+    const view = { width: 80, height: 24, x: 40, y: 12 - row, scale: 1, landscape: true };
+    const image = rasterizePaperProInk([{ line }], view);
+    const pixel = 4 * (12 * view.width + 40);
+    expect([...image.slice(pixel, pixel + 4)]).toEqual([255, shade, shade, 255]);
+    expect(paint([{ line }], view)).toEqual(image);
+  }
+});
+
+test("the float immediately below half a pixel still covers the first scanline", () => {
+  const view = { x: 0, y: 0, width: 64, height: 32, scale: 1 };
+  for (const tool of [Pen.PENCIL_2, Pen.HIGHLIGHTER_2]) {
+    const pencil = tool === Pen.PENCIL_2;
+    const { line } = stroke(tool, pencil ? PenColor.BLACK : PenColor.YELLOW);
+    const point = (y: number) => ({ x: 32, y, width: 64, pressure: 255, speed: 40, direction: 0 });
+    for (const y of [0.5 - 2 ** -24, 0.5 - 2 ** -25, 0.5]) {
+      line.points = [point(y), point(12)];
+      const pixels = rasterizePaperProInk([{ line }], view);
+      const row = Array.from({ length: view.width }, (_, x) => pixels[x * 4 + 2]);
+      const ink = row.flatMap((blue, x) => blue === 255 ? [] : [x]);
+      if (y < 0.5) {
+        expect(ink).toEqual(Array.from({ length: pencil ? 13 : 16 }, (_, i) => i + (pencil ? 25 : 24)));
+      } else if (!pencil) expect(ink).toEqual([]);
+    }
+  }
+});
+
 test("a stationary marker or brush keeps the last nib setting before the first edge", async () => {
   const { compiledInk } = await import("../src/paper-pro/compiled-ink");
   const paint = compiledInk(new WebAssembly.Module(await Bun.file(new URL("../native/ink.wasm", import.meta.url)).arrayBuffer()));

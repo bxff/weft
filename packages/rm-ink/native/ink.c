@@ -203,7 +203,8 @@ static inline __attribute__((always_inline)) void half(View *view, Vertex start,
                                                        Vertex along, int upper, int brush) {
     if (end.y <= start.y)
         return;
-    int first = (int)FLOOR(start.y + 0.5f), last = (int)FLOOR(end.y - 0.5f);
+    // Shift both bounds down so a float just below 0.5 still paints row zero.
+    int first = (int)FLOOR(start.y - 0.5f) + 1, last = (int)FLOOR(end.y - 0.5f);
     if (brush == PENCIL) {
         first = MAX(0, first);
         last = MIN(view->tileH - 1, last);
@@ -211,7 +212,7 @@ static inline __attribute__((always_inline)) void half(View *view, Vertex start,
     if (first > last || last + view->ty < 0 || first + view->ty >= view->h)
         return;
     Vertex shortEdge = grad(start, end, end.y - start.y);
-    int longLeft = upper ? along.x < shortEdge.x : along.x >= shortEdge.x;
+    int longLeft = upper ? along.x < shortEdge.x : along.x > shortEdge.x;
     Vertex left = longLeft ? along : shortEdge, right = longLeft ? shortEdge : along;
     float dy = (upper ? last : first) + 0.5f - anchor.y;
     Vertex l = at(anchor, left, dy), r = at(anchor, right, dy);
@@ -250,10 +251,11 @@ static inline __attribute__((always_inline)) void scan(View *view, Vertex a, Ver
                                                        int brush) {
     if (b.y < a.y)
         swap(&a, &b);
+    // Match the scanline vertex order even for a folded cap.
+    if (c.y < a.y)
+        swap(&a, &c);
     if (c.y < b.y)
         swap(&b, &c);
-    if (b.y < a.y)
-        swap(&a, &b);
     if (a.y == c.y)
         return;
     Vertex along = grad(a, c, c.y - a.y);

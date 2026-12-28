@@ -126,8 +126,10 @@ export function rasterizeTriangle(
 ) {
   let [top, middle, bottom] = triangle;
   if (middle[1] < top[1]) [top, middle] = [middle, top];
+  // Swapping the two outer vertices preserves which distance reaches
+  // a folded cap when the first pair share a row.
+  if (bottom[1] < top[1]) [top, bottom] = [bottom, top];
   if (bottom[1] < middle[1]) [middle, bottom] = [bottom, middle];
-  if (middle[1] < top[1]) [top, middle] = [middle, top];
   if (top[1] === bottom[1]) return;
   // The scanline interpolates X and the varyings. Y is the independent axis.
   const componentCount = top.length - 1;
@@ -145,14 +147,16 @@ export function rasterizeTriangle(
   const long = gradient(top, bottom);
   function half(start: Vertex, end: Vertex, upper: boolean) {
     if (end[1] <= start[1]) return;
-    const firstY = Math.floor(f32(start[1] + 0.5));
+    // Use the same half-pixel shift at both ends. Adding 0.5 to the
+    // float just below 0.5 would round up and skip the tile's first row.
+    const firstY = Math.floor(f32(start[1] - 0.5)) + 1;
     const lastY = Math.floor(f32(end[1] - 0.5));
     if (firstY > lastY) return;
     const anchor = upper ? top : bottom;
     const short = gradient(start, end);
-    // A cap can fold onto itself. At equal slopes, the short edge
-    // supplies the upper half’s interpolated distance and pressure.
-    const longLeft = upper ? long[0]! < short[0]! : long[0]! >= short[0]!;
+    // A folded cap can cover the first tile column at zero span.
+    // On either half, use the short edge when the slopes tie.
+    const longLeft = upper ? long[0]! < short[0]! : long[0]! > short[0]!;
     const left = longLeft ? long : short;
     const right = longLeft ? short : long;
     const onEdge = (y: number, steps: number[]) => {

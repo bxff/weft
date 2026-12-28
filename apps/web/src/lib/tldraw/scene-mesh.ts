@@ -116,13 +116,13 @@ void main(){
     vec2 a=p0,b=p1,c=p2;
     vec4 va=v0,vb=v1,vc=v2;
     if(b.y<a.y){vec2 t=a;a=b;b=t;vec4 w=va;va=vb;vb=w;}
+    if(c.y<a.y){vec2 t=c;c=a;a=t;vec4 w=vc;vc=va;va=w;}
     if(c.y<b.y){vec2 t=c;c=b;b=t;vec4 w=vc;vc=vb;vb=w;}
-    if(b.y<a.y){vec2 t=a;a=b;b=t;vec4 w=va;va=vb;vb=w;}
     if(a.y==c.y)discard;
     bool upper=xy.y<=floor(b.y-.5);
     vec2 start=upper?a:b, end=upper?b:c, anchor=upper?a:c;
     vec4 initial=upper?va:vc;
-    int first=int(floor(start.y+.5)),last=int(floor(end.y-.5));
+    int first=int(floor(start.y-.5))+1,last=int(floor(end.y-.5));
     if(brush==0){first=max(first,0);last=min(last,tileHeight-1);}
     if(xy.y<float(first)||xy.y>float(last)||start.y==end.y)discard;
     for(int pass=0;pass<2;pass++){
@@ -130,7 +130,7 @@ void main(){
     if(pass==0){
     float longX=(c.x-a.x)/(c.y-a.y),shortX=(end.x-start.x)/(end.y-start.y);
     vec4 longV=(vc-va)/(c.y-a.y), shortV=(upper?vb-va:vc-vb)/(end.y-start.y);
-    bool longLeft=upper?longX<shortX:longX>=shortX;
+    bool longLeft=upper?longX<shortX:longX>shortX;
     float lx=longLeft?longX:shortX,rx=longLeft?shortX:longX;
     vec4 lv=longLeft?longV:shortV,rv=longLeft?shortV:longV;
     float dy=float(upper?last:first)+.5-anchor.y;
@@ -149,7 +149,7 @@ void main(){
     }else{
     float longX=exactDiv(c.x-a.x,c.y-a.y),shortX=exactDiv(end.x-start.x,end.y-start.y);
     vec4 longV=d4(vc-va,c.y-a.y), shortV=d4(upper?vb-va:vc-vb,end.y-start.y);
-    bool longLeft=upper?longX<shortX:longX>=shortX;
+    bool longLeft=upper?longX<shortX:longX>shortX;
     float lx=longLeft?longX:shortX,rx=longLeft?shortX:longX;
     vec4 lv=longLeft?longV:shortV,rv=longLeft?shortV:longV;
     float dy=float(upper?last:first)+.5-anchor.y;
