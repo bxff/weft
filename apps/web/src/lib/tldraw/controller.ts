@@ -222,7 +222,7 @@ function plainParagraph(line: RichLine) {
 
 export interface NotebookPage {
     tools?: {
-        saved?: Pick<TLInstance, 'stylesForNextShape' | 'opacityForNextShape' | 'isToolLocked'> & { tool: string }
+        saved?: Pick<TLInstance, 'stylesForNextShape' | 'isToolLocked'> & { tool: string }
     } | undefined
     camera?: import('./page-camera').PageCamera | undefined
     templates?: {
