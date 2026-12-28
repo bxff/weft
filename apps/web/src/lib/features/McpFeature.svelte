@@ -44,7 +44,7 @@
     })
 </script>
 
-<section id="mcp" aria-labelledby="mcp-heading">
+<section class="wf-feature" id="mcp" aria-labelledby="mcp-heading">
     <div class="stage">
         <div class="device">
             <img src={tablet} width="2233" height="2304" loading="lazy" alt="" />
@@ -96,26 +96,12 @@
 </section>
 
 <style>
-    section {
-        display: grid;
-        align-items: center;
-        gap: 1rem;
-        margin-block: clamp(2.5rem, 5vw, 4.5rem);
-        scroll-margin-top: 12vh;
-    }
-    .stage {
-        container-type: inline-size;
-        position: relative;
-        isolation: isolate;
-        overflow: hidden;
-        aspect-ratio: 1.6;
-        /* Reverse the home banner's light so it meets the page behind the copy. */
-        background: linear-gradient(to right, #b5c5d9, #dbe5f1 49%, #f4f8fc 84%, var(--gray-0));
-    }
+    .stage { isolation: isolate; overflow: hidden; }
     .device {
         position: absolute;
-        width: 102%;
-        left: -4.5%;
+        /* The bezel starts 175px into the 2233px cutout. Match the hero tablet. */
+        width: 102.5%;
+        left: -4.62%;
         top: -5%;
         filter: drop-shadow(2px 5px 10px rgb(31 41 55 / 14%));
     }
@@ -188,24 +174,12 @@
         .send { width: clamp(26px, 8cqw, 34px); }
         .playback { right: 15%; bottom: calc(36px + clamp(26px, 8cqw, 34px)); }
     }
-    h2 {
-        color: var(--gray-f);
-        font-size: clamp(1.25rem, 2vw, 1.625rem);
-        line-height: 1.25;
-        margin-bottom: 0.5rem;
-    }
-    p { margin-bottom: 1rem; }
     @media (max-width: 597px), (min-width: 800px) and (max-width: 958px) {
-        .stage { aspect-ratio: auto; }
+        .stage { --figure-ratio: auto; }
     }
     @media (min-width: 800px) {
-        section {
-            grid-template-columns: 61% 39%;
-            gap: 0;
-        }
         .prompt {
             gap: 3cqw;
         }
-        .copy { padding-right: 5%; }
     }
 </style>

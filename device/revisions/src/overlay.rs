@@ -1086,7 +1086,8 @@ fn clock<'a>(s: &'a Value, stamp: &str) -> &'a Value {
 /// hasn't received yet. Keep surviving ink editable as native lines when
 /// a tablet changes part of a shape. A uniform move can keep it editable
 /// when all successor lines are identified.
-#[cfg(any(test, unix))]
+#[cfg(any(test, unix, target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) -> Option<Vec<u8>> {
     reconcile_edit(current_ink, merged_ink, overlay, None)
 }

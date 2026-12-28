@@ -112,7 +112,16 @@ jobs:
           : "${PUBLIC_CLERK_PUBLISHABLE_KEY:?Configure PUBLIC_CLERK_PUBLISHABLE_KEY in pages-production}"
           : "${PUBLIC_TLDRAW_LICENSE_KEY:?Configure PUBLIC_TLDRAW_LICENSE_KEY in pages-production}"
           [[ "$WEFT_LEGACY_IMPORT" =~ ^[01]$ ]] || { echo 'WEFT_LEGACY_IMPORT must be 0 or 1'; exit 1; }
+          # A local preview package must never become the hosted installer.
+          test -z "${PUBLIC_WEFT_MAC_PREVIEW:-}"
           bun run build
+          test -s build/mac.sh
+          sh -n build/mac.sh
+          test -s build/mac-editor.html
+          grep -Fqx "    website='https://weft.page'" build/mac.sh
+          digest=$(sed -n "s/^    archive='\([a-f0-9]\{64\}\)'$/\1/p" build/mac.sh)
+          test -n "$digest"
+          echo "$digest  build/weft-mac-$digest.zip" | sha256sum --check -
           test -s build/index.html
           test -s build/library.html
           test ! -e build/_worker.js

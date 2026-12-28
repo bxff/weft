@@ -23,6 +23,27 @@ await writeFile('copy.rm', page.serialize(), { flag: 'wx' })
 
 The copy keeps the page’s native records. Store any linked images and the original PDF separately. The [codec guide](https://github.com/bxff/weft/tree/main/packages/rm-format) covers text edits, photos and older pages.
 
+### Build Try Weft
+
+The [macOS trial](/docs/mac) runs on localhost. To look around without creating drafts or sending pages, pass `--read-only`.
+
+```sh
+curl -fsSL https://weft.page/mac.sh | sh -s -- --read-only
+```
+
+If `weft --help` lists `mac`, you can also run `weft mac --read-only`. Add `--no-open` to print the private link instead of opening a browser. Avoid sharing that link.
+
+For development, [download the source](https://github.com/bxff/weft/archive/refs/heads/main.zip) and unzip it. The checkout needs [Bun](https://bun.sh/), [Rust with rustup](https://rustup.rs/) and [Node.js](https://nodejs.org/) 22.12 or later. From the root of the checkout, run the following commands.
+
+```sh
+bun install --frozen-lockfile
+sh device/revisions/build.sh
+bun run --cwd apps/cli build
+node apps/cli/dist/cli.js mac
+```
+
+The local server reads the desktop app’s downloaded files and writes drafts. The browser loads the editor from `https://weft.page/mac-editor` in an isolated frame. The frame receives just the selected page, its editable shapes and any rendered PDF background. The file list, full PDF and local access token stay with the local server and its tab. Only the local toolbar can send a page to the desktop app.
+
 ### Back up over USB
 
 Use [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) for native USB backups. Run `bunx @bxff/weft@0.1.16` for commands or `bunx @bxff/weft@0.1.16 restore --help` for restore options.

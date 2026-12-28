@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { expect, type Page } from '@playwright/test'
-import { button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
+import { button, canvas, createItem, createLibrary, expectPagePhoto, login, openNotebook, test, unlock } from './notebook'
 import { directoryId, notebookAppend, tabletFixture } from './v3'
 
 const png = readFileSync('fixtures/test-photo.png').toString('base64')
@@ -45,11 +45,7 @@ async function checkDrawing(page: Page, photo: boolean) {
     const paper = (await page.getByTestId('editor-page-border').boundingBox())!
     const target = (await boxes.filter({ hasText: 'Target' }).boundingBox())!
     expect(target.x + target.width).toBeLessThanOrEqual(paper.x + paper.width)
-    if (photo) {
-        const image = shape(page, 'image').locator('img')
-        await expect.poll(() => image.evaluate((img: HTMLImageElement, url) =>
-            img.naturalWidth === 58 && img.naturalHeight === 96 && img.src === url, 'data:image/png;base64,' + png)).toBe(true)
-    }
+    if (photo) await expectPagePhoto(page, 58, 96, 'data:image/png;base64,' + png)
 }
 
 async function drag(page: Page, type: string, dx: number, dy: number) {

@@ -4,6 +4,8 @@
     import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
+    import '$lib/features/home-features.css'
+    import MacFeature from '$lib/features/MacFeature.svelte'
     import SyncFeature from '$lib/features/SyncFeature.svelte'
     import McpFeature from '$lib/features/McpFeature.svelte'
     import PasteFeature from '$lib/features/PasteFeature.svelte'
@@ -74,7 +76,7 @@
                 {/if}
 
                 <p class="my-4">
-                    <a href="/install" class="wf-link">Set up a Paper Pro</a> or try experimental support for reMarkable 1 and 2.
+                    For live sync, <a href="/install" class="wf-link">set up a Paper Pro</a> or try experimental support for reMarkable 1 and 2.
                     Back up your notes first. Enabling Developer Mode erases the Paper Pro. The standard setup pauses reMarkable Cloud sync.
                 </p>
 
@@ -83,6 +85,7 @@
                     The code is open source if you&rsquo;d rather run it yourself.
                 </p>
 
+                <MacFeature />
                 <SyncFeature />
                 <McpFeature />
                 <PasteFeature />

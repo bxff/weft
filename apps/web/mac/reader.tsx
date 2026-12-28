@@ -1,0 +1,233 @@
+import { useEffect, useRef, useState } from 'react'
+import { ArrowLeft, ChevronLeft, ChevronRight, Download, RefreshCw } from 'lucide-react'
+import { NotebookPdf } from '../src/lib/pdf-render'
+import { downloadBytes } from '../src/lib/download'
+import { call, decode, encode, explain, type Item, type Paper } from './api'
+
+type Editor = Awaited<ReturnType<typeof import('./page').mountPage>>
+type Props = { doc: Item; profile: string; readOnly: boolean; close(): void }
+const labels = {
+    original: 'On this Mac', draft: 'Draft on this Mac', received: 'Seen by reMarkable',
+    waiting: 'Waiting for reMarkable', conflict: 'Two copies', review: 'Review handoff',
+}
+
+export function Reader({ doc, profile, readOnly, close }: Props) {
+    const host = useRef<HTMLDivElement>(null)
+    const confirm = useRef<HTMLDialogElement>(null)
+    const [pdf] = useState(() => new NotebookPdf())
+    const current = useRef<AbortController | undefined>(undefined)
+    const editor = useRef<Editor | undefined>(undefined)
+    const pending = useRef<Promise<void> | undefined>(undefined)
+    const version = useRef('')
+    const drawing = useRef<Uint8Array | undefined>(undefined)
+    const [pages, setPages] = useState<string[]>([])
+    const [page, setPage] = useState('')
+    const [data, setData] = useState<Paper>()
+    const [mode, setMode] = useState<'send' | 'archive' | 'reload'>('send')
+    const [unsaved, setUnsaved] = useState<Uint8Array>()
+    const [loading, setLoading] = useState(true)
+    const [saving, setSaving] = useState(false)
+    const [leaving, setLeaving] = useState(false)
+    const [error, setError] = useState('')
+    const selected = { profile, doc: doc.id, page }
+    const index = pages.indexOf(page)
+    const conflict = data?.state === 'conflict'
+    const review = data?.state === 'review'
+
+    function dispose() {
+        current.current?.abort()
+        editor.current = undefined
+    }
+    async function show(preferred?: string) {
+        dispose()
+        const request = current.current = new AbortController()
+        const { signal } = request
+        setError('')
+        setLoading(true)
+        setSaving(false)
+        setUnsaved(undefined)
+        setData(undefined)
+        try {
+            const book = { profile, doc: doc.id }
+            const [module, document] = await Promise.all([
+                import('./page'), call<{ content: string }>('document', book, signal),
+            ])
+            const ids = await module.pageIds(decode(document.content))
+            signal.throwIfAborted()
+            const next = preferred ?? ids[0]
+            setPages(ids)
+            setPage(next && ids.includes(next) ? next : '')
+            if (!ids.length) throw Error('There are no downloaded pages in this document.')
+            if (!next || !ids.includes(next)) throw Error('This page is no longer in the document. Select another page.')
+            const address = { ...book, page: next }
+            const paper = await call<Paper>('page', address, signal)
+            if (document.content !== paper.content) throw Error('The page list changed. Refresh the notebook.')
+            signal.throwIfAborted()
+            version.current = paper.version
+            drawing.current = decode(paper.ink)
+            setData(paper)
+            async function persist(ink: Uint8Array, overlay: Uint8Array) {
+                const next = { ...address, base: paper.base, version: version.current, ink: encode(ink), overlay: encode(overlay) }
+                let saved: string
+                try {
+                    saved = (await call<{ version: string }>('save', next, signal)).version
+                } catch (reason) {
+                    signal.throwIfAborted()
+                    // A dropped response can hide a successful write. Only
+                    // acknowledge the exact ink, overlay and desktop base.
+                    const latest = await call<Paper>('page', address, signal).catch(() => undefined)
+                    signal.throwIfAborted()
+                    if (!latest?.version || latest.state !== 'draft' || latest.base !== next.base ||
+                        latest.ink !== next.ink || latest.overlay !== next.overlay) {
+                        setUnsaved(ink)
+                        throw reason
+                    }
+                    saved = latest.version
+                }
+                signal.throwIfAborted()
+                version.current = saved
+                drawing.current = ink
+                setUnsaved(undefined)
+                setData(prev => prev && { ...prev, state: 'draft', version: saved })
+            }
+            const mounted = await module.mountPage(host.current!, {
+                doc: doc.id, page: next, content: decode(paper.content), ink: drawing.current,
+                overlay: decode(paper.overlay),
+                disconnected() {
+                    if (signal.aborted) return
+                    editor.current = undefined
+                    if (!pending.current) setSaving(false)
+                    setError('Editor disconnected. Refresh the page to reopen your draft.')
+                },
+                pdf, pdfHash: paper.pdfHash,
+                readOnly: readOnly || ['conflict', 'review', 'waiting'].includes(paper.state), signal,
+                asset: (name, active) => call<Uint8Array>('asset', { ...address, name, pdfHash: paper.pdfHash || '' }, active || signal),
+                async save(ink, overlay) {
+                    // An iframe can go away before the Mac acknowledges a save.
+                    // The parent still owns those bytes and must finish the write.
+                    const write = pending.current = persist(ink, overlay)
+                    setSaving(true)
+                    try { await write }
+                    finally {
+                        pending.current = undefined
+                        if (!signal.aborted && !editor.current) setSaving(false)
+                    }
+                },
+                status(message) {
+                    if (signal.aborted) return
+                    if (typeof message === 'object') setError(message.error)
+                    else if (message === 'saving') setError('')
+                    setSaving(message === 'saving')
+                },
+            })
+            if (signal.aborted) mounted.dispose()
+            else editor.current = mounted
+        } catch (reason) {
+            if (!signal.aborted) setError(explain(reason))
+        } finally {
+            if (!signal.aborted) setLoading(false)
+        }
+    }
+    useEffect(() => {
+        void show()
+        return () => { dispose(); pdf.close() }
+    }, [])
+
+    useEffect(() => {
+        if (!saving && !unsaved) return
+        const warn = (event: BeforeUnloadEvent) => {
+            event.preventDefault()
+            event.returnValue = true
+        }
+        window.addEventListener('beforeunload', warn)
+        return () => window.removeEventListener('beforeunload', warn)
+    }, [saving, unsaved])
+
+    async function finish(next: () => void | Promise<void>) {
+        if (leaving || unsaved) return
+        setLeaving(true)
+        try {
+            await editor.current?.flush()
+            await pending.current
+            await next()
+        } catch (reason) { setError(explain(reason)) }
+        finally { setLeaving(false) }
+    }
+    function ask(action: 'send' | 'archive' | 'reload') {
+        setMode(action)
+        confirm.current?.showModal()
+    }
+    function apply() {
+        confirm.current?.close()
+        if (mode === 'reload') return void show(page)
+        void finish(async () => {
+            if (mode === 'send' && !editor.current) return
+            await call(mode, { ...selected, version: version.current, confirm: 'send-page' })
+            void show(page)
+        })
+    }
+    const busy = leaving || !!unsaved || (saving && !editor.current)
+    return <main className="mac-reader wf-notebook">
+        <header className="mac-toolbar">
+            <button aria-label="Back to library" onClick={() => finish(() => { dispose(); close() })} disabled={busy}><ArrowLeft size={19} /></button>
+            <h1 title={doc.name}>{doc.name}</h1>
+            <div className="mac-pagination">
+                <button aria-label="Previous page" disabled={busy || loading || index <= 0}
+                    onClick={() => finish(() => { void show(pages[index - 1]) })}><ChevronLeft size={17} /></button>
+                {pages.length > 0 && <select aria-label="Page" disabled={busy || loading} value={page}
+                    onChange={e => { const id = e.target.value; void finish(() => { void show(id) }) }}>
+                    {!page && <option disabled value="">Select a page</option>}
+                    {pages.map((id, i) => <option value={id} key={id}>{i + 1} of {pages.length}</option>)}
+                </select>}
+                <button aria-label="Next page" disabled={busy || loading || index < 0 || index >= pages.length - 1}
+                    onClick={() => finish(() => { void show(pages[index + 1]) })}><ChevronRight size={17} /></button>
+            </div>
+            <span className="mac-badge" role="status">
+                {loading ? 'Opening…' : unsaved ? 'Not saved' : saving ? 'Saving…' : readOnly ? 'Read only' : data && labels[data.state]}
+            </span>
+            <button aria-label="Refresh page" title="Refresh page" onClick={() => finish(() => { void show(pages.length ? page : undefined) })} disabled={busy || loading}>
+                <RefreshCw size={17} />
+            </button>
+            {!readOnly && !unsaved && data?.state === 'draft' && <button aria-label="Download draft" title="Download draft (.rm)"
+                disabled={leaving || saving || loading} onClick={() => {
+                    if (drawing.current) downloadBytes(drawing.current, page + '.rm')
+                }}><Download size={17} /></button>}
+            {!readOnly && !unsaved && data?.state === 'draft' && <button className="mac-primary" disabled={saving || leaving || loading || !data.indexed || !editor.current}
+                onClick={() => ask('send')}>Send page</button>}
+        </header>
+        {error && <p className="mac-notice" role="alert">{error}</p>}
+        {unsaved && <div className="mac-notice">
+            Keep a copy of this drawing before you reload.
+            <button className="mac-link" onClick={() => downloadBytes(unsaved, page + '.rm')}>Download unsaved drawing</button>
+            <button className="mac-link" disabled={leaving || saving} onClick={() => ask('reload')}>Reload saved page</button>
+        </div>}
+        {review && <div className="mac-notice" role="alert">
+            Keep reMarkable closed. The page changed during handoff. Review the saved copies in
+            {' '}<code>~/Library/Application Support/Weft/Mac/</code>.
+            <button className="mac-link" onClick={() => downloadBytes(decode(data!.other!), page + '.rm')}>Download draft</button>
+        </div>}
+        {conflict && <div className="mac-notice">This is the newer desktop copy. Your earlier draft is still on this Mac.
+            <button className="mac-link" onClick={() => downloadBytes(decode(data!.other!), page + '.rm')}>Download draft</button>
+            {!readOnly && <button className="mac-link" disabled={leaving} onClick={() => ask('archive')}>Keep desktop copy</button>}
+        </div>}
+        {!readOnly && data && !data.indexed && !conflict && !review && data.state !== 'waiting' && doc.kind !== 'epub' &&
+            <p className="mac-notice">Sending is unavailable. Run Check sync in reMarkable and refresh to check again.</p>}
+        {data?.state === 'waiting' && <p className="mac-notice">
+            Open reMarkable and choose <b>Settings → Cloud → Check sync</b>. Refresh this page to check local pickup.
+        </p>}
+        {data?.state === 'received' && <p className="mac-notice">The desktop app has this drawing. Check the tablet to confirm delivery.</p>}
+        {data?.template && !/^blank$/i.test(data.template) && <p className="mac-notice">Paper template “{data.template}” isn’t shown in this view.</p>}
+        <div className="mac-canvas" ref={host} inert={leaving || loading || !!unsaved}></div>
+        <dialog className="mac-panel" ref={confirm} aria-labelledby="confirm-title">
+            <h2 id="confirm-title">{mode === 'reload' ? 'Reload the saved page?' : mode === 'send' ? 'Send page ' + (index + 1) + ' to reMarkable?' : 'Keep the desktop copy?'}</h2>
+            {mode === 'reload' ? <p>This will discard unsaved changes in this tab. Any drawing you downloaded stays on your Mac.</p> : mode === 'send' ? <>
+                <p>Quit the reMarkable desktop app with <b>⌘Q</b>. Weft will replace this page’s drawing in <b>{doc.name}</b> and keep the original on this Mac.</p>
+                <p>Reopen reMarkable and choose <b>Settings → Cloud → Check sync</b>. The app handles delivery to the tablet.</p>
+            </> : <p>Weft will archive your earlier draft locally. The page in reMarkable stays as it is.</p>}
+            <div className="mac-actions">
+                <button className="mac-light" onClick={() => confirm.current?.close()}>Cancel</button>
+                <button className="mac-primary" onClick={apply}>{mode === 'reload' ? 'Discard my changes' : mode === 'send' ? 'Send page' : 'Archive draft'}</button>
+            </div>
+        </dialog>
+    </main>
+}

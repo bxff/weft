@@ -129,13 +129,16 @@ function localPath(input: string | null): string | undefined {
 
 async function selectAction(): Promise<string[] | null> {
     for (;;) {
-        const action = await choose('weft  /  Tablet installer', [
+        const mac = process.platform === 'darwin'
+        const action = await choose(mac ? 'weft' : 'weft  /  Tablet installer', [
             { label: 'Set up Weft', detail: 'Install and link your tablet.' },
             { label: 'Back up notebooks', detail: 'Preview or save the stock USB library.' },
             { label: 'Check connection', detail: `Run the tablet checks over USB at ${usb}.` },
+            ...(mac ? [{ label: 'Open notes on this Mac', detail: 'Use the reMarkable desktop app without installing on the tablet.' }] : []),
             { label: 'Exit' },
         ])
-        if (action === null || action === 3) return null
+        if (action === null || action === (mac ? 4 : 3)) return null
+        if (action === 3) return ['mac']
         if (action === 2) return ['doctor']
         if (action === 0) {
             const next = await choose('Install on a tablet connected over USB', [

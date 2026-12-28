@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "sh ../../device/revisions/build.sh && vite dev",
     "build": "sh ../../device/revisions/build.sh && svelte-kit sync && vite build",
+    "build:mac": "node mac/build.mjs",
     "check": "sh ../../device/revisions/build.sh && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json"
   },
   "dependencies": {

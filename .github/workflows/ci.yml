@@ -33,6 +33,7 @@ jobs:
               required=false
               while IFS= read -r -d '' file; do
                 case "$file" in
+                  apps/cli/src/mac*|apps/cli/test/mac*|apps/cli/package.json) required=true; break ;;
                   apps/cli/*|README.md) ;;
                   *) required=true; break ;;
                 esac
@@ -123,6 +124,8 @@ jobs:
           PUBLIC_CLERK_PUBLISHABLE_KEY: ""
       # The web check builds the revisions WASM used by native file paste.
       - run: bun test --timeout 180000 apps/web
+      - name: Type check the Mac companion
+        run: bunx tsc -p apps/web/mac/tsconfig.json
       - name: Smoke test the packed npm installer
         run: npm run test:package --workspace @bxff/weft
       - run: bun test --timeout 180000 apps/cli
@@ -352,6 +355,28 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 30
+
+  mac-browser:
+    needs: prepare-e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: e2e-inputs
+          path: ${{ runner.temp }}
+      - run: tar -xf "$RUNNER_TEMP/e2e-inputs.tar"
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.3"
+      - run: bun install --frozen-lockfile
+      - run: bash scripts/install-ci-chromium.sh
+      - name: Edit, restart and reopen drafts with the editor site disconnected
+        run: npm run test:mac --workspace @bxff/weft
 
   # This drill builds both revisions itself. Waiting for the web artifact
   # would put two full browser builds on the same critical path.

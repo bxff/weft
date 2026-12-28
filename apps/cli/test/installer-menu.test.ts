@@ -54,6 +54,11 @@ async function select(menu: string, ...steps: [string, string][]) {
 const ptyTest = test.skipIf(process.platform === 'win32')
 const menu = 'Esc back'
 const path = 'Path to rmsyncd'
+const quit = process.platform === 'darwin' ? '5' : '4'
+
+test.skipIf(process.platform !== 'darwin')('Mac library opens without a tablet prompt', async () => {
+    expect(await select(packed, [menu, '4'])).toContain('Selection: ["mac"]')
+})
 
 ptyTest('source setup uses its own companion, and only a new tablet needs sign-in', async () => {
     const first = await select(source, [menu, '1'], [menu, '2'])
@@ -72,7 +77,7 @@ ptyTest('npm setup asks for the built companion and keeps its path as one argume
 })
 
 ptyTest('an empty companion path returns to the menu without installing', async () => {
-    const result = await select(packed, [menu, '1'], [menu, '3'], [path, '\r'], [menu, '4'])
+    const result = await select(packed, [menu, '1'], [menu, '3'], [path, '\r'], [menu, quit])
     expect(result).toContain('Selection: null')
 })
 
@@ -84,6 +89,6 @@ ptyTest('USB backup works without a companion', async () => {
 
 ptyTest('a multiline paste cannot accept a companion path or select another action', async () => {
     const pasted = '\x1b[200~/tmp/rmsyncd\r3\x1b[201~\r'
-    const result = await select(packed, [menu, '1'], [menu, '2'], [path, pasted], [menu, '4'])
+    const result = await select(packed, [menu, '1'], [menu, '2'], [path, pasted], [menu, quit])
     expect(result).toContain('Selection: null')
 })

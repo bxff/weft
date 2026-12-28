@@ -1,0 +1,4 @@
+{
+    "extends": "../tsconfig.json",
+    "include": ["./**/*.ts", "./**/*.tsx", "../.svelte-kit/ambient.d.ts", "../../cli/src/mac.ts", "../../cli/test/mac-*.test.ts"]
+}

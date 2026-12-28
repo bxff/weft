@@ -1,0 +1,39 @@
+/* All four illustrations sit above their text on narrow screens. Only
+   fade into the neighbouring text column when it is actually beside them. */
+.wf-feature {
+    display: grid;
+    align-items: center;
+    gap: 1rem;
+    margin-block: clamp(1.5rem, 3vw, 2.5rem);
+    scroll-margin-top: 12vh;
+}
+.wf-feature > .stage {
+    position: relative;
+    container-type: inline-size;
+    aspect-ratio: var(--figure-ratio, 1.6);
+    background: linear-gradient(150deg, #c5d3e4, #edf3f9);
+}
+.wf-feature > .copy { min-width: 0; }
+.wf-feature h2 {
+    color: var(--gray-f);
+    font-size: clamp(1.25rem, 2vw, 1.625rem);
+    line-height: 1.25;
+    margin-bottom: 0.5rem;
+}
+.wf-feature p { margin-bottom: 1rem; }
+
+@media (min-width: 800px) {
+    .wf-feature {
+        grid-template-columns: 61% 39%;
+        gap: 0;
+        --fade: to right;
+    }
+    .wf-feature.reverse {
+        grid-template-columns: 39% 61%;
+        --fade: to left;
+    }
+    .wf-feature.reverse > .copy { order: -1; }
+    .wf-feature > .stage {
+        background: linear-gradient(var(--fade), #b5c5d9, #dbe5f1 49%, #f4f8fc 84%, var(--gray-0));
+    }
+}

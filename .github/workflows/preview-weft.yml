@@ -92,7 +92,9 @@ jobs:
           test -s build/index.html
           test -s build/library.html
           # Only trusted ingress decides routing, headers, and service workers.
-          rm -f build/_headers build/service-worker.js{,.br,.gz}
+          # Branch previews use the installer at weft.page.
+          rm -f build/_headers build/service-worker.js{,.br,.gz} build/mac.sh{,.br,.gz} \
+            build/weft-mac-*.zip build/mac-editor.html{,.br,.gz}
       - name: Smoke-test the stripped preview build on localhost
         run: |
           set -euo pipefail

@@ -171,3 +171,39 @@ pub fn merge_scene(
         verified,
     )
 }
+
+/// The Mac companion installs exactly one native drawing. The existing page
+/// and the proposed edit must both replay, with no implicit conversion or
+/// external image files. A failed check still leaves a usable local draft.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn desktop_edit(base: &[u8], next: &[u8]) -> bool {
+    fn verify(base: &[u8], next: &[u8]) -> Option<()> {
+        let mut history = Vec::with_capacity(2);
+        let mut parent = None;
+        for page in [(!base.is_empty()).then_some(base), Some(next)]
+            .into_iter()
+            .flatten()
+        {
+            require(framed_for(page, Some(crate::codec::Reader::PaperPro326)))?;
+            require(images(page)?.is_empty())?;
+            history.push(native_changes(parent, page)?);
+            let replay = native_apply(None, &history)?;
+            require(
+                !replay.selected_conversion() && replay.normalized_hash() == native_hash(page)?,
+            )?;
+            parent = Some(page);
+        }
+        Some(())
+    }
+    verify(base, next).is_some()
+}
+
+#[test]
+fn desktop_edit_requires_a_replayable_input_and_output() {
+    let page = empty_page("7d3226c3-e7ba-4c8a-802a-9752f062c3dd").unwrap();
+    assert!(desktop_edit(&[], &page));
+    assert!(!desktop_edit(&page, &[]));
+    assert!(!desktop_edit(&page, &page[..page.len() - 1]));
+    assert!(!desktop_edit(&page[..page.len() - 1], &page));
+}

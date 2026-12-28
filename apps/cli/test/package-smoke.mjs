@@ -7,11 +7,12 @@ import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpa
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { macPackage } from './mac-package.mjs'
 
 const source = fileURLToPath(new URL('../', import.meta.url))
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'weft-package-smoke-')))
 const run = (command, args, cwd) => execFileSync(command, args, {
-    cwd, encoding: 'utf8', timeout: 30_000,
+    cwd, encoding: 'utf8', timeout: args[0] === 'pack' ? 90_000 : 30_000,
 })
 
 try {
@@ -28,10 +29,12 @@ try {
     const bin = join(consumer, 'node_modules/.bin/weft')
     const help = run(bin, ['--help'], consumer)
     assert.match(help, /usage: weft <setup\b/)
-    for (const subcommand of ['doctor', 'uninstall', 'backup', 'restore', 'verify-native-capture']) {
+    for (const subcommand of ['mac', 'doctor', 'uninstall', 'backup', 'restore', 'verify-native-capture']) {
         assert.ok(help.includes(subcommand))
     }
     assert.doesNotMatch(help, /restore-notebook|restore-duplicate/)
+    assert.match(run(bin, ['mac', '--help'], consumer), /--read-only[\s\S]*Check sync/)
+    await macPackage(consumer)
     assert.match(run(bin, ['mcp', '--help'], consumer), /Read-only by default/)
     const tools = JSON.parse(run(bin, ['tool', '--write'], consumer))
     assert.ok(tools.some(t => t.name === 'apply_ops' && t.inputSchema.properties.ops))

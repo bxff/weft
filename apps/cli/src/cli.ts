@@ -2,6 +2,7 @@
 /**
  * weft — installer & doctor for the reMarkable tablet daemon.
  *
+ *   weft mac [--read-only] [--no-open]
  *   weft backup --output NEW_FOLDER [--previous BACKUP_FOLDER] | --dry-run
  *   weft restore --before-reset --input BACKUP_FOLDER
  *   weft restore --input BACKUP_FOLDER [--dry-run | --yes] [--to-root]
@@ -36,6 +37,16 @@ if (!inputArgs.length && process.stdin.isTTY && process.stdout.isTTY) {
     else inputArgs.push(...chosen)
 }
 const [command, ...commandArgs] = inputArgs
+if (command === 'mac') {
+    try {
+        const { runMac } = await import(new URL(import.meta.url.endsWith('.ts') ? './mac.ts' : './mac.js', import.meta.url).href)
+        await runMac(commandArgs)
+    } catch (error) {
+        console.error(error instanceof Error ? error.message : 'Could not open Weft on this Mac.')
+        process.exitCode = 1
+    }
+    await exitAfterOutput()
+}
 if (command === 'mcp' || command === 'tool') {
     try {
         const { run } = await import(new URL(import.meta.url.endsWith('.ts') ? './mcp.ts' : './mcp.js', import.meta.url).href)
@@ -1210,6 +1221,7 @@ switch (command) {
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         console.log(`       ${restoreUsage} (import a stock USB backup)`)
         console.log(`       ${captureUsage} (check a held archive locally)`)
+        console.log('       weft mac [--read-only] [--no-open] (open the reMarkable desktop library on this Mac)')
         console.log('       weft mcp [--write] | weft tool [--write] [name]')
         process.exit(command && command !== '--help' && command !== '-h' ? 1 : 0)
 }
