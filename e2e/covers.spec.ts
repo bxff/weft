@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
-import { expect, type Locator, type Page } from '@playwright/test'
+import { expect, type Locator, type Page, type Request } from '@playwright/test'
 import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { applyOps } from '../packages/sync-engine/src/apply-ops'
 import { flowSeeds } from '../scripts/flow-seeds'
@@ -355,7 +355,7 @@ test('a warm offscreen book offers its cover on reconnect and counts interrupted
         await expect.poll(() => attempts.length).toBe(2)
         await expect(cover).not.toBeInViewport()
         // A new foreground probe on a third wake must respect the two dispatched PUTs.
-        await position.evaluate(element => element.remove())
+        await position.evaluate(element => (element as HTMLStyleElement).remove())
         await expect(cover).toBeInViewport()
         await wake()
         await page.waitForTimeout(1300)
@@ -920,13 +920,15 @@ test('a cold grid seeds encrypted previews for the next browser without opening 
     expect(writes).toEqual([])
 
     const original = await sheets(page)
-    const next = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+    const next = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block', viewport: { width: 1536, height: 1080 } })
     try {
-        const hits: string[] = [], reads: string[] = []
+        const covers: Request[] = [], inventories: Request[] = [], sizes: Request[] = [], reads: string[] = []
         next.on('request', request => {
             const path = new URL(request.url()).pathname
+            if (path.endsWith('/sizes') && request.method() === 'POST') sizes.push(request)
             if (!scopes.some(scope => path.includes('/' + scope + '/'))) return
-            if (path.endsWith('/cover')) hits.push(path)
+            if (path.endsWith('/cover')) covers.push(request)
+            if (path.endsWith('/inventory')) inventories.push(request)
             if (/\/(read|append|window|browser-cover)$|\/objects\//.test(path)) reads.push(path)
         })
         await login(next)
@@ -935,7 +937,18 @@ test('a cold grid seeds encrypted previews for the next browser without opening 
         await expect(images).toHaveCount(4)
         await expect.poll(async () => (await pixels(images.first()))?.marks ?? 0).toBeGreaterThan(20)
         expect(await sheets(next)).toEqual(original)
-        expect(hits).toHaveLength(4)
+        const total = async (requests: Request[]) => {
+            const lengths = await Promise.all(requests.map(async request => (await (await request.response())!.body()).length))
+            return lengths.reduce((x, y) => x + y, 0)
+        }
+        console.log('Cold grid response bodies', {
+            batches: sizes.length, sizeBytes: await total(sizes),
+            covers: covers.length, coverBytes: await total(covers),
+            inventories: inventories.length, inventoryBytes: await total(inventories),
+        })
+        expect(sizes.map(request => request.postDataJSON())).toEqual([scopes.sort()])
+        expect(covers.map(request => new URL(request.url()).pathname.split('/').at(-2)).sort()).toEqual(scopes.sort())
+        expect(inventories).toHaveLength(0)
         expect(reads).toEqual([])
     } finally { await next.close() }
 })
@@ -1310,11 +1323,19 @@ test('a failed size check for one missing sheet does not stall the other book’
 test('a held warm inventory cannot block new books in the same grid', async ({ page, baseURL }) => {
     await createLibrary(page)
     const tablet = await tabletFixture(page, baseURL!)
-    await tablet('photo')
+    const photo = await tablet('photo')
     await page.goto('/library')
     const visible = page.locator('.wf-library-cover img[src^="blob:"]')
     await expect(visible).toHaveCount(1)
-    await tablet('covers')
+    // Stay out of the library while the tablet creates then writes each
+    // book. Otherwise this tab can warm even the intermediate empty sheets.
+    await page.goto('about:blank')
+    const cold = (await tablet('covers')).split('\n')
+    const sized = new Set<string>()
+    page.on('request', request => {
+        if (request.method() === 'POST' && request.url().endsWith('/sizes'))
+            for (const scope of request.postDataJSON()) sized.add(scope)
+    })
     let release!: () => void
     const gate = new Promise<void>(resolve => { release = resolve })
     const tagged = page.waitForRequest(r => r.url().endsWith('/changes') && !!r.headers().accept?.includes('covers'))
@@ -1323,9 +1344,10 @@ test('a held warm inventory cannot block new books in the same grid', async ({ p
         await route.continue().catch(() => {})
     })
     try {
-        await page.reload()
-        await tagged
+        await page.goto('/library')
+        expect((await tagged).postDataJSON()).toEqual([[photo, expect.any(String)]])
         await expect(visible).toHaveCount(5, { timeout: 8000 })
+        expect([...sized].sort()).toEqual(cold.sort())
     } finally { release() }
 })
 

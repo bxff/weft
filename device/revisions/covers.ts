@@ -71,30 +71,49 @@ export function paperPacket(vault: Vault, value: Cover) {
     return vault.seal(Kind.Cover, marked)
 }
 
-// A cold, oversized file may still have an old encrypted thumbnail. Only
-// use a matching version. Cache a miss until a normal open or a new tag.
+const currentCover = 'application/vnd.weft.cover-v3'
+
+// A cold scratch reader needs only the current tag, not all writers and
+// checkpoints. A caller with an open book must use its own selection.
 export async function legacyCover(stream: Stream, paper = false, knownTag?: string): Promise<Cover & { obsolete?: string }> {
-    const tag = knownTag ?? (await stream.inventory()).tag
-    const blank = { tag, image: undefined }
-    const response = await stream.request(stream.path + 'cover').catch(error => {
+    let tag = knownTag
+    const headers = new Headers()
+    if (tag === undefined) {
+        const { budget, generation, shared, guest } = stream.connection
+        if (budget && generation !== undefined && !shared && !guest) {
+            headers.set('accept', currentCover)
+            headers.set('x-weft-generation', String(generation))
+        } else tag = (await stream.inventory()).tag
+    }
+    const stop = new AbortController()
+    const response = await stream.request(stream.path + 'cover', { headers, signal: stop.signal }).catch(error => {
         if (error.status !== 404) throw error
     })
-    if (!response) return blank
-    const id = response.headers.get('etag')?.match(/^"([0-9a-f]{64})"$/)?.[1]
-    if (!id || response.headers.get('x-base-revision') !== tag) {
-        await response.body?.cancel()
-        return blank
+    const id = response?.headers.get('etag')?.match(/^"([0-9a-f]{64})"$/)?.[1]
+    const base = response?.headers.get('x-base-revision')
+    // Never cache a miss under an unverified tag from a damaged reply.
+    const blank = async (): Promise<Cover> => ({ tag: tag ?? (await stream.inventory()).tag, image: undefined })
+    if (!response || !id || !base || !/^[0-9a-f]{64}$/.test(base) || tag !== undefined && base !== tag) {
+        await response?.body?.cancel()
+        return blank()
     }
-    const packet = new Uint8Array(await response.arrayBuffer())
-    if (packet.length > (4 << 20) + 57) return blank
+    // Drain a legacy response while checking its tag. Otherwise simultaneous
+    // large covers can hold every HTTP/1 connection needed for inventory.
+    const current = response.status === 200 && response.headers.get('content-type') === currentCover
+    const [bytes, view] = await Promise.all([
+        response.arrayBuffer(),
+        tag === undefined && !current ? stream.inventory(stop.signal) : undefined,
+    ]).catch(error => { stop.abort(); throw error })
+    tag ??= view?.tag
+    if (tag !== undefined && base !== tag || bytes.byteLength > (4 << 20) + 57) return blank()
     try {
-        const image = stream.vault.open(Kind.Cover, id, packet)
-        if (!validCover(image)) return blank
-        const version = rasterVersion(image, tag)
-        if (version === 'invalid') return blank
-        if (version === 'previous' && !(paper && paperRaster(image))) return { ...blank, obsolete: id }
-        return { tag, image }
-    } catch { return blank }
+        const image = stream.vault.open(Kind.Cover, id, new Uint8Array(bytes))
+        if (!validCover(image)) return blank()
+        const version = rasterVersion(image, base)
+        if (version === 'invalid') return blank()
+        if (version === 'previous' && !(paper && paperRaster(image))) return { tag: base, image: undefined, obsolete: id }
+        return { tag: base, image }
+    } catch { return blank() }
 }
 
 export function selectedPage(pages: string[], content: {

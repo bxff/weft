@@ -93,12 +93,22 @@ async function reports(req: Request, ctx: PackContext, root: string) {
   }, root);
 }
 
+const currentCover = "application/vnd.weft.cover-v3";
+
 async function covers(req: Request, ctx: PackContext, library: string, usage: Usage, browser = false) {
   const { user } = ctx;
   if (req.method === "GET") {
-    return ctx.transaction(false, async tx => {
+    const current = ctx.via !== "share" && req.headers.get("accept") === currentCover && req.headers.has("x-weft-generation");
+    return ctx.transaction(false, async (tx, _, generation) => {
       await checkStream(tx, user, library);
-      const [row] = await tx`SELECT id,tip,bytes FROM encrypted_covers WHERE user_id=${user} AND library=${library}`;
+      if (current && req.headers.get("x-weft-generation") !== String(generation)) throw changed();
+      // Only certify the private stream's current tag under the same account
+      // lock as an inventory read. Legacy callers can still read older tips.
+      const [row] = current
+        ? await tx`SELECT c.id,c.tip,c.bytes FROM encrypted_covers c JOIN pack_streams s
+            ON s.user_id=c.user_id AND s.stream=c.library AND s.revision>0 AND NOT s.shared
+            WHERE c.user_id=${user} AND c.library=${library} AND c.tip=encode(s.tag,'hex')`
+        : await tx`SELECT id,tip,bytes FROM encrypted_covers WHERE user_id=${user} AND library=${library}`;
       if (!row) throw missing();
       if (Bun.SHA256.hash(row.bytes, "hex") !== row.id) {
         await tx`DELETE FROM encrypted_covers WHERE user_id=${user} AND library=${library} AND id=${row.id}`;
@@ -107,7 +117,7 @@ async function covers(req: Request, ctx: PackContext, library: string, usage: Us
       const etag = '"' + row.id + '"';
       const hit = req.headers.get("if-none-match") === etag;
       return new Response(hit ? null : row.bytes, { status: hit ? 204 : 200,
-        headers: { etag, "x-base-revision": row.tip, "content-type": "application/octet-stream" } });
+        headers: { etag, "x-base-revision": row.tip, "content-type": current ? currentCover : "application/octet-stream" } });
     }, library);
   }
   if (req.method !== "PUT") throw missing();

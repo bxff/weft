@@ -1,6 +1,6 @@
 import { beforeAll, expect, test } from 'bun:test'
 import { crc32, deflateSync } from 'node:zlib'
-import init, { ClientLog, Vault } from '../target/revisions/weft_revisions.js'
+import init, { ClientLog, Kind, Vault } from '../target/revisions/weft_revisions.js'
 import { MemoryStorage } from '../../packages/sync-engine/src/storage'
 import { coverSlot, selectedPage, coverInput, legacyCover, paperPacket } from './covers'
 import { PreviewBudget, Stream, randomKey } from './stream'
@@ -244,7 +244,7 @@ test('distant notebook previews use one attachment request at a time and foregro
     }
 })
 
-function frame(width: number, height: number) {
+function frame(width: number, height: number, level = -1) {
     const int = (n: number) => {
         const out = Buffer.alloc(4)
         out.writeUInt32BE(n)
@@ -256,8 +256,143 @@ function frame(width: number, height: number) {
     }
     return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'),
         chunk('IHDR', Buffer.concat([int(width), int(height), Buffer.from([8, 0, 0, 0, 0])])),
-        chunk('IDAT', deflateSync(Buffer.alloc(height * (width + 1)))), chunk('IEND', Buffer.alloc(0))])
+        chunk('IDAT', deflateSync(Buffer.alloc(height * (width + 1)), { level })), chunk('IEND', Buffer.alloc(0))])
 }
+
+test('cold readers require an explicit current cover or recheck the inventory, even on a miss', async () => {
+    const tag = '12'.repeat(32), older = '13'.repeat(32)
+    const media = 'application/vnd.weft.cover-v3'
+    const stream = new Stream({
+        relay: 'http://127.0.0.1', library: 'a1'.repeat(16), key: randomKey(),
+    }, {
+        store: new MemoryStorage(), generation: 3, budget: new PreviewBudget(true),
+        token: async () => { throw Error('No network') },
+    })
+    const packet = paperPacket(stream.vault, { tag, input: 'sheet', image: frame(288, 384) })!
+    const etag = '"' + Vault.id(packet) + '"'
+    const calls: string[] = []
+    const offer = (type: string, base = tag, id = etag, status = 200) => new Response(new Uint8Array(packet), {
+        headers: { etag: id, 'x-base-revision': base, 'content-type': type }, status,
+    })
+    const inventory = (generation = 3) => Response.json({ version: 3, tag, generation, have: [], checkpoints: [] })
+    const get = (cover: Response | number | ((signal: AbortSignal) => Response), view = inventory(), known?: string) => {
+        calls.length = 0
+        stream.request = async (path, init) => {
+            calls.push(path.slice(stream.path.length))
+            if (path.endsWith('/inventory')) return view
+            const headers = new Headers(init?.headers)
+            expect(headers.get('accept')).toBe(known ? null : media)
+            expect(headers.get('x-weft-generation')).toBe(known ? null : '3')
+            if (typeof cover === 'number') throw Object.assign(Error('Rejected'), { status: cover })
+            return typeof cover === 'function' ? cover(init!.signal!) : cover
+        }
+        return legacyCover(stream, false, known)
+    }
+    try {
+        const first = await get(offer(media))
+        expect(first.image).toBeDefined()
+        expect(calls).toEqual(['cover'])
+        expect(await get(offer('application/octet-stream'))).toEqual(first)
+        expect(calls).toEqual(['cover', 'inventory'])
+        expect(await get(offer(media, tag, etag, 206))).toEqual(first)
+        expect(calls).toEqual(['cover', 'inventory'])
+        for (const bad of [404, offer('application/octet-stream', older), offer(media, 'bad'), offer(media, tag, 'weak')]) {
+            expect(await get(bad)).toEqual({ tag, image: undefined })
+            expect(calls).toEqual(['cover', 'inventory'])
+        }
+        for (const rejected of [401, 403, 409, 423, 426, 429, 503]) {
+            await expect(get(rejected)).rejects.toMatchObject({ status: rejected })
+            expect(calls).toEqual(['cover'])
+        }
+        for (const view of [inventory(4), Response.json({ version: 4 })]) {
+            let cancelled = false
+            const old = (signal: AbortSignal) => new Response(new ReadableStream({
+                start(controller) {
+                    signal.addEventListener('abort', () => { cancelled = true; controller.error(signal.reason) })
+                },
+            }), {
+                headers: { etag, 'x-base-revision': tag },
+            })
+            await expect(get(old, view)).rejects.toThrow()
+            expect(cancelled).toBe(true)
+        }
+        // The negotiation doesn't authenticate a substituted packet or
+        // let an open book switch selections to match a remote cover.
+        for (const bad of [offer(media, older), offer(media, tag, '"' + older + '"')]) {
+            expect(await get(bad)).toEqual({ tag, image: undefined })
+            expect(calls).toEqual(['cover', 'inventory'])
+        }
+        expect(await get(offer(media), inventory(), older)).toEqual({ tag: older, image: undefined })
+        expect(calls).toEqual(['cover'])
+    } finally { stream.close() }
+})
+
+test('concurrent legacy covers drain through the preview budget before inventory connections are free', async () => {
+    const budget = new PreviewBudget(true), tag = 'ad'.repeat(32)
+    const stream = new Stream({
+        relay: 'http://127.0.0.1', library: 'c1'.repeat(16), key: randomKey(),
+    }, {
+        store: new MemoryStorage(), budget, generation: 0,
+        token: async () => { throw Error('No network') },
+    })
+    const image = frame(1024, 1024, 0)
+    const packet = stream.vault.seal(Kind.Cover, image)
+    const headers = { etag: '"' + Vault.id(packet) + '"', 'x-base-revision': tag }
+    const covers: Response[] = []
+    const free = Promise.withResolvers<void>()
+    let drained = 0, waiting = 0
+    stream.request = async (path, init) => {
+        budget.request(init!.signal!)
+        if (path.endsWith('/inventory')) {
+            // With all connections occupied, waiting for inventory before
+            // consuming these bodies cannot make progress.
+            expect(covers[waiting++]!.bodyUsed).toBe(true)
+            await free.promise
+            return Response.json({ version: 3, tag, generation: 0, have: [], checkpoints: [] })
+        }
+        let offset = 0
+        const response = budget.limit(new Response(new ReadableStream({
+            pull(controller) {
+                controller.enqueue(packet.subarray(offset, offset + (64 << 10)))
+                offset += 64 << 10
+                if (offset >= packet.length) {
+                    controller.close()
+                    if (++drained === 4) free.resolve()
+                }
+            },
+        }), { headers }))
+        covers.push(response)
+        return response
+    }
+    try {
+        const results = await Promise.all(Array.from({ length: 4 }, () => legacyCover(stream)))
+        expect(drained).toBe(4)
+        expect(budget.remainingRequests).toBe(8)
+        for (const result of results) expect(Vault.id(result.image!)).toBe(Vault.id(image))
+    } finally { free.resolve(); stream.close() }
+})
+
+test('only private bounded previews with a known generation can skip inventory', async () => {
+    for (const extra of [{ generation: undefined }, { budget: undefined }, { shared: true }, { guest: 'view' as const }]) {
+        const stream = new Stream({
+            relay: 'http://127.0.0.1', library: 'b1'.repeat(16), key: randomKey(),
+        }, {
+            store: new MemoryStorage(), budget: new PreviewBudget(true), generation: 1, ...extra,
+            token: async () => { throw Error('No network') },
+        })
+        const calls: string[] = [], tag = 'ab'.repeat(32)
+        stream.request = async (path, init) => {
+            calls.push(path.slice(stream.path.length))
+            expect(new Headers(init?.headers).has('x-weft-generation')).toBe(false)
+            if (path.endsWith('/inventory')) return Response.json({ version: 3, tag, generation: 1, have: [], checkpoints: [] })
+            throw Object.assign(Error('Missing'), { status: 404 })
+        }
+        try {
+            expect(await legacyCover(stream)).toEqual({ tag, image: undefined })
+            expect(calls).toEqual(['inventory', 'cover'])
+        } finally { stream.close() }
+    }
+})
 
 test('a version change retires shifted notebook rasters, including sheets inserted in a PDF', async () => {
     const disk = new MemoryStorage()

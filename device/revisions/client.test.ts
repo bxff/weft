@@ -529,14 +529,29 @@ test('browser covers ignore old tablet packets, never renew or populate a notebo
                 const fallback = await first.fallback()
                 expect(fallback?.image).toEqual(image)
                 expect((await cold.cover(doc, signal))?.cached).toEqual(fallback!)
-                expect(requests).toEqual([endpoint + '/inventory', endpoint + '/cover'])
+                expect(requests).toEqual([endpoint + '/cover'])
             } finally { watch.mockRestore() }
+            const stop = new AbortController()
+            const pending = (await cold.cover(doc, stop.signal))!
+            const interrupted = interceptFetch(path => {
+                if (path === endpoint + '/cover') return new Response(new Uint8Array(packet), {
+                    headers: { etag: '"' + Vault.id(packet) + '"', 'x-base-revision': tip },
+                })
+                if (path === endpoint + '/inventory') return interruptedResponse({}, stop)
+            })
+            try {
+                await expect(pending.fallback()).rejects.toThrow()
+                expect(stop.signal.aborted).toBe(true)
+                expect((await cold.cover(doc, signal))?.cached?.image).toEqual(image)
+            } finally { interrupted.mockRestore() }
             const damaged = interceptFetch(url => url === endpoint + '/cover' ? new Response('damaged', {
-                headers: { etag: '"' + Vault.id(packet) + '"', 'x-base-revision': tip },
+                headers: { etag: '"' + Vault.id(packet) + '"', 'x-base-revision': 'bc'.repeat(32),
+                    'content-type': 'application/vnd.weft.cover-v3' },
             }) : undefined)
             try {
                 const ignored = await (await cold.cover(doc, signal))!.fallback()
                 expect(ignored).toEqual({ tag: tip, image: undefined })
+                expect((await cold.cover(doc, signal))?.cached).toEqual(ignored!)
             } finally { damaged.mockRestore() }
             const next = await owner.open(doc)
             try {
