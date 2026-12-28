@@ -29,6 +29,45 @@ fn flag(name: &str) -> bool {
     std::env::args().any(|a| a == name)
 }
 
+// A misspelled or incomplete migration must never start the daemon or
+// silently omit the working copy. Keep both preparation modes standalone.
+fn migration_command() -> Result<Option<bool>, ()> {
+    const OPTIONS: &[&str] = &[
+        "--prepare-paired-migration", "--editor-snapshot", "--stock-snapshot",
+        "--migration-id", "--use-frozen-archive", "--stock-working", "--paired-account-sha256",
+        "--dry-run",
+    ];
+    if !std::env::args().any(|s| OPTIONS.contains(&s.split('=').next().unwrap())) {
+        return Ok(None);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(name) = args.next() {
+        match name.as_str() {
+            "--use-frozen-archive" | "--no-dbus" | "--dry-run" => {}
+            key if key == "--xochitl-dir" || OPTIONS.contains(&key) => {
+                if !args.next().is_some_and(|v| !v.is_empty() && !v.starts_with("--")) {
+                    return Err(());
+                }
+            }
+            _ => return Err(()),
+        }
+        if !seen.insert(name) {
+            return Err(());
+        }
+    }
+    let frozen = seen.contains("--use-frozen-archive");
+    if !seen.contains("--prepare-paired-migration")
+        || (seen.contains("--dry-run")
+            && (!frozen || !seen.contains("--stock-working") || seen.contains("--paired-account-sha256")))
+        || ["--editor-snapshot", "--stock-snapshot", "--migration-id"]
+            .iter().any(|name| seen.contains(*name) == frozen)
+    {
+        return Err(());
+    }
+    Ok(Some(frozen))
+}
+
 fn stock_writer_excluded(show: &str) -> bool {
     let field = |key: &str| {
         let mut values = show.lines().filter_map(|line| {
@@ -99,6 +138,11 @@ async fn main() {
         eprintln!("Staged page uploads have been retired. Keep both local files.");
         std::process::exit(2);
     }
+    let Ok(migration) = migration_command() else {
+        eprintln!("Usage: rmsyncd --prepare-paired-migration DIRECTORY (--use-frozen-archive | --editor-snapshot DIRECTORY --stock-snapshot DIRECTORY --migration-id UUID) [--stock-working DIRECTORY [--paired-account-sha256 DIGEST]]");
+        eprintln!("Preview: rmsyncd --prepare-paired-migration DIRECTORY --use-frozen-archive --stock-working DIRECTORY --dry-run");
+        std::process::exit(2);
+    };
     let xochitl_dir = PathBuf::from(
         arg("--xochitl-dir").unwrap_or_else(|| native_capture::LIVE_ROOT.to_string()),
     );
@@ -153,44 +197,36 @@ async fn main() {
         eprintln!("The account digest requires a paired migration on the tablet.");
         std::process::exit(2);
     }
-    if flag("--prepare-paired-migration") {
-        if flag("--paired-profile")
-            || flag("--stage-native-capture")
-            || flag("--watch-native-captures")
-            || flag("--receive-native-capture")
-        {
-            eprintln!("Paired migration preparation is a separate command");
-            std::process::exit(2);
+    if let Some(frozen) = migration {
+        let output = arg("--prepare-paired-migration").unwrap();
+        let stock_working = arg("--stock-working").map(PathBuf::from);
+        if flag("--dry-run") {
+            match native_capture::migration::estimate_frozen(
+                Path::new(&output), stock_working.as_deref().unwrap(), &xochitl_dir,
+            ) {
+                Ok(report) => println!("{}", serde_json::json!(report)),
+                Err(error) => {
+                    eprintln!("paired migration preview: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
         }
-        let (Some(output), Some(editor), Some(stock), Some(id)) = (
-            arg("--prepare-paired-migration"),
-            arg("--editor-snapshot"),
-            arg("--stock-snapshot"),
-            arg("--migration-id"),
-        ) else {
-            eprintln!("Usage: rmsyncd --prepare-paired-migration DIRECTORY --editor-snapshot DIRECTORY --stock-snapshot DIRECTORY --migration-id UUID [--stock-working DIRECTORY]");
-            std::process::exit(2);
+        let prepared = if frozen {
+            native_capture::migration::seal_frozen(
+                Path::new(&output), stock_working.as_deref(), &xochitl_dir,
+            )
+        } else {
+            let editor = arg("--editor-snapshot").unwrap();
+            let stock = arg("--stock-snapshot").unwrap();
+            let id = arg("--migration-id").unwrap();
+            native_capture::migration::prepare(
+                Path::new(&output), Path::new(&editor), Path::new(&stock), &xochitl_dir, &id,
+            )
         };
-        let stock_working = arg("--stock-working");
-        if flag("--stock-working") && stock_working.is_none() {
-            eprintln!("--stock-working requires a directory");
-            std::process::exit(2);
-        }
-        match native_capture::migration::prepare(
-            Path::new(&output),
-            Path::new(&editor),
-            Path::new(&stock),
-            &xochitl_dir,
-            &id,
-        )
-        .and_then(|mut receipt| {
-            if let Some(working) = stock_working {
-                receipt.stage_stock(
-                    Path::new(&working),
-                    Path::new(&editor),
-                    Path::new(&stock),
-                    &xochitl_dir,
-                )?;
+        match prepared.and_then(|mut receipt| {
+            if let Some(working) = &stock_working {
+                receipt.stage_stock(working, &xochitl_dir)?;
             }
             #[cfg(target_os = "linux")]
             if let Some(account) = arg("--paired-account-sha256") {

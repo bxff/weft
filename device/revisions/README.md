@@ -41,15 +41,40 @@ This opt-in sends a second copy to reMarkable Cloud. Weft’s encryption covers 
 
 Use a disposable account and an encrypted directory from **Add tablet**. If you already have a paired test profile, use its `account_sha256` for the same reMarkable account. This is the SHA-256 digest of the reMarkable user ID. Keep the original libraries and backups.
 
-On the tablet, set `editor` and `stock` to separate, frozen copies of the two libraries. Set `archive` and `working` to new paths outside the libraries and the Weft installation. Choose a new UUID for `migration_id`. Create only the archive directory.
+Keep independent backups of both complete libraries. Choose a private parent on the tablet for the rollback archive and a **separate** new path for the stock working library, on the same filesystem as the editor. Keep both outside the active libraries and the Weft installation. Leave room for the stock working copy, encrypted history and future edits. Never use live files or hard links to the writers for snapshots. Avoid reserved names `migration.json` and `reconciliation.json` for the working directory. If the live directory is missing, use a different parent for the working directory when either name uses non-ASCII characters. This avoids filesystem-dependent aliases.
+
+**If you are taking new snapshots**, set `archive` to a new directory inside the private parent. Create it and its two subdirectories with mode 700. With both sources quiescent, put the entire frozen editor snapshot in `$archive/editor` and the entire frozen stock snapshot in `$archive/stock`. Include hidden files and preserve page-local image links. Verify both against the backups. Empty directories are valid for an empty library, so check that you have the right inputs. Keep these snapshots frozen for rollback.
+
+**Preview a new frozen pair** with this version of the companion. This optional check reads both snapshots twice and reports sizes and document counts. It creates no files and needs no account digest. Run it before creating a manifest or stock working directory.
+
+```sh
+/home/root/weft/rmsyncd --prepare-paired-migration "$archive" \
+  --use-frozen-archive --stock-working "$working" --dry-run
+```
+
+Look at `frozenAdditionalBytes`, `avoidedBytes` and the counts for `held` and `divergent`. Check the [space and recovery notes](../../docs/paired-sync.md#count-the-extra-bytes-before-pairing) before continuing. A preview never authorizes a later operation. Skip it when retrying a sealed archive.
+
+**Prepare the frozen pair** with this version of the companion. It verifies both snapshots again and writes a recovery manifest. It copies stock into the new working directory, leaving its old top-level `.tree` index in the archive for recovery. The official service builds its own index.
+
+```sh
+(umask 077; set -C
+  /home/root/weft/rmsyncd --prepare-paired-migration "$archive" \
+    --use-frozen-archive --stock-working "$working" \
+    --paired-account-sha256 "$account_sha256" > paired.json)
+```
+
+**If your snapshots already live elsewhere**, keep them there. Use the original command with a new private output directory and UUID. This creates a separate rollback archive and a working copy.
 
 ```sh
 mkdir -m 700 "$archive"
-/home/root/weft/rmsyncd --prepare-paired-migration "$archive" \
-  --editor-snapshot "$editor" --stock-snapshot "$stock" \
-  --migration-id "$migration_id" --stock-working "$working" \
-  --paired-account-sha256 "$account_sha256" > paired.json
+(umask 077; set -C
+  /home/root/weft/rmsyncd --prepare-paired-migration "$archive" \
+    --editor-snapshot "$editor" --stock-snapshot "$stock" \
+    --migration-id "$migration_id" --stock-working "$working" \
+    --paired-account-sha256 "$account_sha256" > paired.json)
 ```
+
+Choose one preparation method and a fresh output filename. Use the profile only if preparation succeeds. Before activation you can retry with unchanged inputs, the same archive and working paths, and another fresh output filename. A mismatch stops preparation. Keep all versions and investigate the difference. Don’t run preparation again on an active library.
 
 Keep `paired.json` on your computer for upgrades. From the checkout, run `bun apps/cli/src/cli.ts setup --paired-profile paired.json`. Setup verifies the snapshots, installed companion, firmware and encrypted directory before switching. A failed check restarts the previous service if it was running.
 
