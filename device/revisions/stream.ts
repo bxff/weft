@@ -630,7 +630,10 @@ export class Stream {
         this.sealedSinceCheckpoint = fresh.sealedSinceCheckpoint
     }
 
-    async local() {
+    async local(afterChange = false) {
+        // A load started before a committed sibling notification can
+        // still be returning its older epoch. Recheck after it finishes.
+        if (afterChange && this.loading) await this.loading
         if (this.loading) return this.loading
         const load = async () => {
             const [before, hold] = await this.store.getPair(this.epochKey, this.cache.holdKey)

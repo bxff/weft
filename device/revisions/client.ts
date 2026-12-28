@@ -1228,7 +1228,7 @@ export class Library {
     }
 
     // Changes to an individual book need not advance the directory head.
-    watchBrowserChanges(refresh: (field: BrowserField) => void) {
+    watchBrowserChanges(refresh: (field: BrowserField, sibling: boolean) => void) {
         const { store } = this.#current
         if (store instanceof BrowserStorage) return store.watch(this.id, refresh)
     }
@@ -3071,7 +3071,7 @@ export class Notebook {
     replayEditor() {
         return this.edit(async () => {
             if (this.main.connection.guest || this.main.connection.shared) throw Error('Owner access required')
-            await this.active.local()
+            await this.active.local(true)
             this.writable()
             if (this.active.log.held()) throw Error('Waiting for missing saves')
         })

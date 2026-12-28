@@ -159,12 +159,18 @@
     // Share only an invalidation, then read values from our own library.
     let captions = $state(0)
     let searchRevision = $state(0)
-    $effect(() => library?.watchBrowserChanges(field => {
+    $effect(() => library?.watchBrowserChanges((field, sibling) => {
         // A hidden sibling can deliver the last edit of a tab that closed.
         if (field === 'content' || field === 'lastModified' || field === 'lastOpened') schedule(650, true)
+        if (field === 'content' && sibling && (session || opening)) {
+            // An earlier manual or background exchange cannot confirm this
+            // edit. Also retain the hint while hidden or viewing History.
+            pendingHint = true
+            if (watchedBook) verification = 'checking'
+            queueReplay()
+        }
         if (document.hidden) return
         if (field === 'directory') requestCheck(0)
-        if (field === 'content' && watchedBook && !navigator.onLine) hint()
         // Another tab may have delivered our last edit. A receipt can
         // prompt a check, but only exchange() can confirm this canvas.
         if (field === 'size' && canvas && !canvas.preview && !access.localOnly && (background || awaitingReceipt())) {
@@ -326,6 +332,7 @@
     function requestCheck(delay: number) {
         if (!access.current() || document.hidden || access.localOnly) return
         if (watchedBook) verification = 'checking'
+        if (!navigator.onLine) queueReplay()
         pendingHint = true
         schedule(delay)
     }
@@ -356,6 +363,7 @@
             clearTimeout(timer)
             timer = undefined
             background?.stop.abort()
+            cancelReplay()
             terms?.close()
             syncDialog?.close()
             editing = undefined
@@ -373,6 +381,7 @@
     export function finishEditing() {
         clearTimeout(timer)
         background?.stop.abort()
+        cancelReplay()
         if (editor && !canvas?.preview) return editor.save()
     }
 
@@ -380,35 +389,69 @@
         journal.abort()
         clearTimeout(timer)
         background?.stop.abort()
+        cancelReplay()
         pdf.close()
         preview?.original?.book.close()
         session?.book.close()
         library?.close()
     })
 
+    // navigator.onLine can stay true for a disconnected relay. Keep the
+    // journal independent of a slow web request, even across connectivity
+    // changes. A busy editor or History retains one wakeup until it returns.
+    let replayPending = $state(false)
+    let replay: { stop: AbortController; task: Promise<void> } | undefined = $state.raw()
+    let replayRetry = false
+    const canReplay = () => !!library && !!watchedBook && !archivedBranch && visiblePage && !document.hidden &&
+        !access.localOnly && access.current() && access.signedIn()
+
+    function cancelReplay() {
+        replayPending = false
+        replay?.stop.abort()
+    }
+
+    function queueReplay() {
+        // A sibling can commit after the initial local read, before the
+        // open call returns the session. Keep that wake until first paint.
+        if (!library || !session && !opening || !access.current() || access.localOnly) return
+        replayPending = replayRetry = true
+    }
+
+    $effect(() => {
+        const ready = () => replayPending && !replay && !busy && !branchDialog && editing?.kind !== 'revise' && canReplay()
+        if (!ready()) return
+        const timer = setTimeout(() => {
+            if (!ready()) return
+            const view = canvas, parent = displayed, stop = new AbortController()
+            const retry = replayRetry
+            replayPending = replayRetry = false
+            const task = exchange(stop.signal, true).then(() => {
+                // A commit queued ahead of replay can advance the displayed
+                // parent. Recheck any remaining sibling update on that canvas.
+                if (!stop.signal.aborted && canvas === view && access.current() &&
+                    (parent !== displayed || branchDialog || !visiblePage) && watchedBook && watchedBook.editorUpdate())
+                    queueReplay()
+            }).catch(() => {
+                if (!stop.signal.aborted && canvas === view && access.current()) {
+                    verification = 'retry'
+                    if (retry) replayPending = true
+                }
+            }).finally(() => { replay = undefined })
+            replay = { stop, task }
+        }, 180)
+        return () => clearTimeout(timer)
+    })
+
     async function poll(stop: AbortSignal) {
-        let update = false, checked = false
+        let update = false, checked = false, activeFailed = false
         // Firefox can recover connectivity after an offline reload without
         // dispatching an online event to the new document.
         connected = navigator.onLine
-        const deadline = connected ? AbortSignal.timeout(20_000) : undefined
-        const signal = deadline ? AbortSignal.any([stop, deadline]) : stop
+        if (!connected) return
+        const deadline = AbortSignal.timeout(20_000)
+        const signal = AbortSignal.any([stop, deadline])
         const open = library
         const current = () => !signal.aborted && access.current() && open === library
-        if (!connected) {
-            if (!open || !watchedBook || archivedBranch || !access.signedIn()) return
-            // IndexedDB can abort a read. Retry this hint once, even if
-            // preparing the page changed the verification state.
-            const retry = verification !== 'retry'
-            try { await exchange(signal, true) }
-            catch {
-                if (current()) {
-                    verification = 'retry'
-                    if (retry) pendingHint = true
-                }
-            }
-            return
-        }
         try {
             // A different browser can pause sync while this page is open.
             if (open && await open.refresh(signal) && current()) {
@@ -425,7 +468,9 @@
                         deferred = !!session?.book.editorUpdate()
                     }
                 } catch (cause) {
-                    if (!current() || access.localOnly || !canvas || displayed !== parent) return
+                    if (!current() || access.localOnly || !canvas) return
+                    if (displayed !== parent) throw cause
+                    activeFailed = true
                     deferred = true
                     verification = 'retry'
                     const idle = editor?.idleNotebook()
@@ -446,7 +491,9 @@
             if (!current()) return
             heldEdits = open.heldEdits
             if (policy && (session || selected?.availability || [...entries.values()].some(i => i.availability))) list()
-            paused = false
+            // resumeEdits skips the active notebook. A hidden sender still
+            // owes a retry if that exchange failed, even after local replay.
+            paused = activeFailed
             waiting = retrying > heldEdits.paused.length + heldEdits.trash.length
         } catch (cause) {
             if (current()) {
@@ -457,7 +504,7 @@
             // A timed-out pass consumed its hint. A quiet live feed may
             // never send another one. Navigation aborts need no retry.
             if (!stop.aborted && access.current() && !access.localOnly && open === library) {
-                if (deadline?.aborted) paused = true
+                if (deadline.aborted) paused = true
                 if (paused && !checked && watchedBook && !needsUpdate) {
                     if (verification !== 'retry') schedule(1000)
                     verification = 'retry'
@@ -473,6 +520,7 @@
     function resumeHandoff() {
         if (!waitingForIdle || waitingForIdle !== canvas) return
         waitingForIdle = undefined
+        if (watchedBook && watchedBook.editorUpdate()) queueReplay()
         hint()
     }
     // Dismissing the page picker or finishing a rename has no canvas
@@ -501,10 +549,8 @@
             timer = undefined
             if (background) return // Its completion schedules the next pass.
             if (busy || branchDialog || editing?.kind === 'revise') return schedule(pendingHint ? 1000 : 5000)
-            // Offline, only a visible editor with a fresh hint needs the
-            // local journal. Keep the upload wakeup for reconnection.
-            const offline = !navigator.onLine
-            if (!access.current() || (offline ? document.hidden || !pendingHint : document.hidden && !outgoing)) return schedule(5000)
+            // Local replay has its own wakeup. Keep uploads queued offline.
+            if (!access.current() || !navigator.onLine || document.hidden && !outgoing) return schedule(5000)
             const sending = outgoing
             pendingHint = false
             outgoing = false
@@ -518,7 +564,7 @@
                 receiptView = undefined
                 if (receipt && receipt === canvas && !access.localOnly && awaitingReceipt()) hint()
                 const changed = outgoing
-                outgoing ||= waiting || sending && (offline || paused)
+                outgoing ||= waiting || sending && (!navigator.onLine || paused)
                 schedule(pendingHint ? 180 : changed ? 650 : interval())
             })
             background = { stop, task }
@@ -526,12 +572,14 @@
     }
 
     function wake() {
+        const hidden = !visiblePage
         visiblePage = !document.hidden
         if (!visiblePage || !access.current()) return
         connected = navigator.onLine
         captions++
         searchRevision++
         viewed()
+        if (connected && (hidden || paused || background)) queueReplay()
         requestCheck(0)
     }
 
@@ -548,11 +596,15 @@
             : 'Weft couldn’t merge ' + held.length + ' versions. Check History.'
     }
 
+    // A local read and an exchange can finish together. Install at most one
+    // projection at a time and recheck the canvas after waiting for its turn.
+    let presentation = Promise.resolve()
     async function exchange(signal: AbortSignal, local = false) {
         const { book } = session!
         const view = canvas!
         const parent = displayed
-        const current = () => !access.localOnly && !signal.aborted && access.current() && canvas === view && displayed === parent
+        const current = () => !access.localOnly && !signal.aborted && access.current() && canvas === view && displayed === parent &&
+            (!local || canReplay() && !branchDialog)
         let sharingIssue: string | undefined
         if (!local && branch && branches) {
             const remote = await branches.exchange(signal).catch(cause => {
@@ -575,84 +627,89 @@
             }
         }
         const held = local ? await book.replayEditor() : await book.exchangeEditor(undefined, signal)
-        if (!current()) return
-        const target = book.editorUpdate()
-        if (local && !target) return
-        if (target) verification = 'checking'
-        else editor?.imagesOnline()
-        if (!editor?.idleNotebook()) {
-            if (verification || status === 'saved') waitingForIdle = view
-            return
-        }
-        waitingForIdle = undefined
-        if (target) {
-            const repair = book.editorRepair
-            // Keep accepting input throughout the download. A pen stroke
-            // or an unfinished text edit defers only the local handoff.
-            const page = pages[index]!
-            const order = await book.pages(target)
-            const labels = await book.pageNames(target, order)
-            const next = order.indexOf(page)
-            const data = next < 0 ? undefined : await book.page(target, page, true)
-            const idle = editor?.idleNotebook()
+        const task = presentation.then(async () => {
             if (!current()) return
-            if (!idle || header?.picking()) {
-                waitingForIdle = view
+            const target = book.editorUpdate()
+            if (local && !target) return
+            if (target) {
+                if (!local || verification !== 'retry') verification = 'checking'
+            } else editor?.imagesOnline()
+            if (!editor?.idleNotebook()) {
+                if (verification || status === 'saved') waitingForIdle = view
                 return
             }
-            if (idle.localRevision !== parent || repair !== book.editorRepair) return
-            const foreground = busy
-            // A background handoff also replaces the header. Keep keyboard
-            // focus after a rename unless the user moved to another control.
-            const titleFocused = header?.titleFocused()
-            const focus = editor?.captureFocus()
-            busy = true
-            try {
-                const revision = await book.adoptEditor(parent, target, repair)
-                if (!access.current() || canvas !== view) return
-                if (!data || book.editorAuthor !== view.journal.authorUuid ||
-                    JSON.stringify(data.source) !== JSON.stringify(view.journal.source)) await readPage()
-                else {
-                    displayed = revision
-                    pages = order
-                    names = labels
-                    if (view.templates && data.template) view.templates.changed?.(data.template)
-                    index = next
-                    try {
-                        idle.refreshJournal(parent, { revision, ...data })
-                    } catch {
-                        // A failed projection must reopen the adopted page,
-                        // never accept another edit against the old scene.
-                        await readPage()
+            waitingForIdle = undefined
+            if (target) {
+                const repair = book.editorRepair
+                // Keep accepting input throughout the download. A pen stroke
+                // or an unfinished text edit defers only the local handoff.
+                const page = pages[index]!
+                const order = await book.pages(target)
+                const labels = await book.pageNames(target, order)
+                const next = order.indexOf(page)
+                const data = next < 0 ? undefined : await book.page(target, page, true)
+                const idle = editor?.idleNotebook()
+                if (!current()) return
+                if (!idle || header?.picking()) {
+                    waitingForIdle = view
+                    return
+                }
+                if (idle.localRevision !== parent || repair !== book.editorRepair) return
+                const foreground = busy
+                // A background handoff also replaces the header. Keep keyboard
+                // focus after a rename unless the user moved to another control.
+                const titleFocused = header?.titleFocused()
+                const focus = editor?.captureFocus()
+                busy = true
+                try {
+                    const revision = await book.adoptEditor(parent, target, repair)
+                    if (!access.current() || canvas !== view) return
+                    if (!data || book.editorAuthor !== view.journal.authorUuid ||
+                        JSON.stringify(data.source) !== JSON.stringify(view.journal.source)) await readPage()
+                    else {
+                        displayed = revision
+                        pages = order
+                        names = labels
+                        if (view.templates && data.template) view.templates.changed?.(data.template)
+                        index = next
+                        try {
+                            idle.refreshJournal(parent, { revision, ...data })
+                        } catch {
+                            // A failed projection must reopen the adopted page,
+                            // never accept another edit against the old scene.
+                            await readPage()
+                        }
                     }
-                }
-            } catch {
-                // Once the writer has adopted a replacement, the old
-                // sheet must never accept new strokes.
-                if (canvas === view && book.editorTip() !== parent) {
-                    closeBook()
-                    error = 'Couldn’t open the updated page. Reopen the document to try again.'
-                }
-                throw Error()
-            } finally {
-                busy = foreground
-                if (focus || titleFocused) {
-                    await tick()
-                    if (access.current() && canvas === view && document.activeElement === document.body) {
-                        if (titleFocused) header?.focusTitle()
-                        else focus?.restore()
+                } catch {
+                    // Once the writer has adopted a replacement, the old
+                    // sheet must never accept new strokes.
+                    if (canvas === view && book.editorTip() !== parent) {
+                        closeBook()
+                        error = 'Couldn’t open the updated page. Reopen the document to try again.'
                     }
+                    throw Error()
+                } finally {
+                    busy = foreground
+                    if (focus || titleFocused) {
+                        await tick()
+                        if (access.current() && canvas === view && document.activeElement === document.body) {
+                            if (titleFocused) header?.focusTitle()
+                            else focus?.restore()
+                        }
+                    }
+                    address()
                 }
-                address()
             }
-        }
-        if (!held || signal.aborted || !access.current() || book !== session?.book) return
-        const caughtUp = !book.editorUpdate()
-        if (!pendingHint && caughtUp) verification = undefined
-        status = book.main.disagreement
-            ? 'These saves produced different pages on two devices. Weft kept both sets of edits and will check again.'
-            : held.length ? syncStatus(held) : sharingIssue ?? syncStatus(held)
-        if (!visited && !held.length && caughtUp) viewed()
+            if (!held || signal.aborted || !access.current() || book !== session?.book) return
+            const caughtUp = !book.editorUpdate()
+            if (!pendingHint && caughtUp) verification = undefined
+            status = book.main.disagreement
+                ? 'These saves produced different pages on two devices. Weft kept both sets of edits and will check again.'
+                : held.length ? syncStatus(held) : sharingIssue ?? syncStatus(held)
+            if (!visited && !held.length && caughtUp) viewed()
+        })
+        presentation = task.catch(() => {})
+        return task
     }
 
     // Reading the encrypted page can succeed even if the editor fails to load.
@@ -767,6 +824,7 @@
     }
 
     function closeBook() {
+        cancelReplay()
         visited = false
         readyPage = undefined
         pdf.close()
@@ -1048,12 +1106,16 @@
         error = ''
         pageFiles = undefined
         saving = !!canvas && !canvas.preview
+        if (replay) {
+            replay.stop.abort()
+            queueReplay()
+        }
         try {
             background?.stop.abort()
             if (editor && saving) await editor.save()
             saving = false
             if (initial) background = undefined
-            else await background?.task
+            else await Promise.all([background?.task, replay?.task])
             if (current()) return await work()
         } catch (cause) {
             if (!current()) return
@@ -1651,7 +1713,7 @@
 
 <svelte:window onhashchange={() => { pendingLink = true; opening?.stop.abort(cancelledOpen) }}
     onfocus={wake} onpageshow={wake} onpagehide={() => visiblePage = false}
-    ononline={wake} onoffline={() => { connected = false; hint() }}
+    ononline={wake} onoffline={() => { connected = false; queueReplay(); hint() }}
     ondragover={drop} ondrop={drop} ondragleave={e => { if (!e.relatedTarget) fileTarget = '' }} />
 <svelte:document onvisibilitychange={wake} />
 

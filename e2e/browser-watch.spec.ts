@@ -8,7 +8,7 @@ test.use({ serviceWorkers: 'block', trace: 'off', video: 'off', screenshot: 'off
 type Probe = {
     active: number, opened: number, aborted: number, pulls: number, changed: number, writes: number, notebookChanges: number, unsafe: boolean,
     hold: false | 'directory' | 'inventory' | 'append', expire?: () => void, held: boolean, last: number, mock: 'none' | 'wire' | 'deny',
-    send?: (wire: string) => void, release?: () => void, unavailable?: 'directory' | 'notebook'
+    send?: (wire: string) => void, release?: () => void, failHeld?: boolean, unavailable?: 'directory' | 'notebook'
 }
 declare global { interface Window { weftWatch: Probe } }
 
@@ -44,6 +44,11 @@ async function observe(page: Page, mock: Probe['mock'] = 'none') {
                         })
                         init?.signal?.throwIfAborted()
                     } finally { probe.held = false }
+                    if (probe.failHeld) {
+                        probe.failHeld = false
+                        await response.body?.cancel()
+                        return new Response(null, { status: 503 })
+                    }
                 }
                 return response
             }
@@ -107,6 +112,25 @@ async function countOutboxWrites(page: Page) {
             if (typeof key === 'string' && key.startsWith('v3/send/') && !key.startsWith(directory))
                 this.transaction.addEventListener('complete', () => window.weftWatch.writes++)
             return add.call(this, value, key)
+        }
+    })
+}
+
+async function interruptReplay(peer: Page) {
+    await peer.evaluate(() => {
+        const get = IDBObjectStore.prototype.get
+        let interrupt = true
+        IDBObjectStore.prototype.get = function (key) {
+            const request = get.call(this, key)
+            const tx = this.transaction
+            if (tx.mode === 'readonly' && typeof key === 'string' && key.includes('/save/')) {
+                if (interrupt) {
+                    interrupt = false
+                    tx.addEventListener('abort', () => document.body.dataset.interrupted = 'yes')
+                    tx.abort()
+                } else tx.addEventListener('complete', () => document.body.dataset.replayed = 'yes')
+            }
+            return request
         }
     })
 }
@@ -280,22 +304,7 @@ test('offline siblings hand off verified edits on the open canvas without interr
 
     // Interrupt one real read. Subsequent handoffs must preserve input
     // even after the receiving tab has read the sibling's save body.
-    await peer.evaluate(() => {
-        const get = IDBObjectStore.prototype.get
-        let interrupt = true
-        IDBObjectStore.prototype.get = function (key) {
-            const request = get.call(this, key)
-            const tx = this.transaction
-            if (tx.mode === 'readonly' && typeof key === 'string' && key.includes('/save/')) {
-                if (interrupt) {
-                    interrupt = false
-                    tx.addEventListener('abort', () => document.body.dataset.interrupted = 'yes')
-                    tx.abort()
-                } else tx.addEventListener('complete', () => document.body.dataset.replayed = 'yes')
-            }
-            return request
-        }
-    })
+    await interruptReplay(peer)
     await write('Retry', 310)
     await expect(peer.locator('body')).toHaveAttribute('data-interrupted', 'yes')
     await expect(shape(peer, 'Retry')).toHaveText('Retry', { timeout: 3000 })
@@ -856,3 +865,303 @@ for (const seed of flowSeeds(2)) test(`tab handoff seed ${seed} keeps edits acro
         await survivor.reload()
         await check(survivor, labels.length)
     })
+
+async function siblingEditors(page: Page, name: string, base = true) {
+    await observe(page)
+    const code = await createLibrary(page)
+    await createItem(page, name)
+    await openNotebook(page, name)
+    if (base) await label(page, 'Base')
+    const peer = await page.context().newPage()
+    await observe(peer)
+    await peer.goto('/library')
+    await openNotebook(peer, name)
+    const synced = peer.getByText('Synced with Weft.', { exact: true })
+    await expect(synced).toBeVisible()
+    await Promise.all([quiet(page), quiet(peer)])
+    return { code, peer, synced }
+}
+
+for (const hold of ['directory', 'inventory'] as const) test(
+    `online siblings hand off local edits during a stalled ${hold} read`, async ({ page, context, browser }) => {
+        const { code, peer, synced } = await siblingEditors(page, 'Blocked')
+        const shape = (tab: Page, text: string) => tab.locator('.tl-shape[data-shape-type=text]').filter({ hasText: text })
+        await expect(shape(peer, 'Base')).toHaveText('Base')
+        for (const tab of [page, peer]) {
+            expect(await tab.evaluate(() => navigator.onLine)).toBe(true)
+            await countOutboxWrites(tab)
+        }
+        await page.evaluate(() => { window.weftWatch.unavailable = 'directory' })
+        await peer.evaluate(hold => {
+            window.weftWatch.hold = hold
+            window.dispatchEvent(new Event('focus'))
+        }, hold)
+        await held(peer)
+        const pulls = await count(peer, 'pulls')
+        if (hold === 'inventory') {
+            // A transient IndexedDB abort must retry even when the live
+            // exchange is blocked. Keep the active gesture until release.
+            await interruptReplay(peer)
+            const box = (await canvas(peer).boundingBox())!
+            await peer.mouse.move(box.x + 150, box.y + 340)
+            await peer.mouse.down()
+        }
+        await writeLabel(page, 'First', 160)
+        await expect.poll(() => count(page, 'writes')).toBeGreaterThan(0)
+        if (hold === 'inventory') {
+            await expect(peer.locator('body')).toHaveAttribute('data-interrupted', 'yes')
+            await expect(peer.locator('body')).toHaveAttribute('data-replayed', 'yes')
+            await expect(shape(peer, 'First')).toHaveCount(0)
+            await peer.mouse.up()
+        }
+        await expect(shape(peer, 'First')).toHaveText('First', { timeout: 3500 })
+        await expect(synced).toBeHidden()
+        await held(peer)
+        expect(await count(peer, 'pulls')).toBe(pulls)
+        expect(await count(peer, 'writes')).toBe(0)
+
+        const labels = ['Base', 'First', 'After failure']
+        if (hold === 'directory') {
+            // A network transition must not put local replay behind the
+            // still-pending read or require a second upload from the reader.
+            await context.setOffline(true)
+            await expect(peer.getByText('Editing offline.', { exact: true })).toBeVisible()
+            await writeLabel(page, 'Disconnected', 340)
+            await expect(shape(peer, 'Disconnected')).toHaveText('Disconnected', { timeout: 3500 })
+            await held(peer)
+            expect(await count(peer, 'pulls')).toBe(pulls)
+            labels.push('Disconnected')
+        }
+
+        // The directory is still unreachable after the blocked read. The
+        // writer can close, leaving the visible sibling to resume the outbox.
+        await peer.evaluate(() => {
+            window.weftWatch.unavailable = 'directory'
+            window.weftWatch.release!()
+        })
+        if (hold === 'directory') await context.setOffline(false)
+        await expect.poll(() => count(peer, 'pulls')).toBeGreaterThan(pulls)
+        await show(peer, false)
+        const writes = await count(page, 'writes')
+        await writeLabel(page, 'After failure', 420)
+        await expect.poll(() => count(page, 'writes')).toBeGreaterThan(writes)
+        await page.close()
+        await show(peer, true)
+        await expect(shape(peer, 'After failure')).toHaveText('After failure', { timeout: 3500 })
+        expect(await count(peer, 'writes')).toBe(0)
+        await expect(synced).toBeHidden()
+        await peer.evaluate(() => {
+            delete window.weftWatch.unavailable
+            window.dispatchEvent(new Event('focus'))
+        })
+        await expect(synced).toBeVisible({ timeout: 12_000 })
+        const fresh = await browser.newPage()
+        try {
+            await login(fresh)
+            await unlock(fresh, code)
+            await openNotebook(fresh, 'Blocked')
+            for (const text of labels)
+                await expect(shape(fresh, text)).toHaveText(text)
+            await expect(fresh.locator('.tl-shape[data-shape-type=text]')).toHaveCount(labels.length)
+        } finally { await fresh.close() }
+    })
+
+test('a sibling edit outlives an older manual check and a read-only History visit', async ({ page }) => {
+    const { peer, synced } = await siblingEditors(page, 'Earlier')
+    const shape = (text: string) => peer.locator('.tl-shape[data-shape-type=text]').filter({ hasText: text })
+    await countOutboxWrites(page)
+    await page.evaluate(() => { window.weftWatch.unavailable = 'directory' })
+
+    // Hold the manual check just after its read-only transaction observed
+    // an empty notebook outbox. The next sibling save arrives too late.
+    await peer.evaluate(() => {
+        const get = IDBObjectStore.prototype.getAllKeys
+        const root = 'v3/send/' + location.hash.slice(1).split('/')[0] + '/'
+        IDBObjectStore.prototype.getAllKeys = function (...args) {
+            const request = get.apply(this, args)
+            const range = args[0], tx = this.transaction
+            if (range instanceof IDBKeyRange && /^v3\/send\/[a-f0-9]{32}\/$/.test(range.lower) &&
+                range.lower !== root && tx.mode === 'readonly') {
+                IDBObjectStore.prototype.getAllKeys = get
+                request.addEventListener('success', () => {
+                    const done = tx.oncomplete!
+                    tx.oncomplete = event => {
+                        window.weftWatch.held = true
+                        window.weftWatch.release = () => { window.weftWatch.held = false; done.call(tx, event) }
+                    }
+                })
+            }
+            return request
+        }
+    })
+    await button(peer, 'Sync').click()
+    await held(peer)
+    await expect(peer.getByText('Working…', { exact: true })).toBeVisible()
+    await writeLabel(page, 'Late', 160)
+    await expect.poll(() => count(page, 'writes')).toBeGreaterThan(0)
+    await peer.evaluate(() => {
+        const observer = new MutationObserver(() => {
+            if (document.body.innerText.includes('Synced with Weft.')) document.body.dataset.early = 'yes'
+        })
+        observer.observe(document.body, { subtree: true, childList: true, characterData: true })
+        window.weftWatch.unavailable = 'directory'
+        window.weftWatch.release!()
+        window.weftWatch.release = () => observer.disconnect()
+    })
+    await expect(button(peer, 'Sync')).toBeEnabled()
+    await expect(shape('Late')).toHaveText('Late')
+    await expect(synced).toBeHidden()
+    await expect(peer.locator('body')).not.toHaveAttribute('data-early', 'yes')
+    await peer.evaluate(() => {
+        window.weftWatch.release!()
+        delete window.weftWatch.unavailable
+        window.dispatchEvent(new Event('focus'))
+    })
+    await expect(synced).toBeVisible({ timeout: 12_000 })
+    await button(peer, 'History').click()
+    await expect(button(peer, 'Back')).toBeEnabled()
+    await peer.evaluate(() => { window.weftWatch.unavailable = 'directory' })
+    const prior = await count(page, 'writes')
+    await writeLabel(page, 'During history', 420)
+    await expect.poll(() => count(page, 'writes')).toBeGreaterThan(prior)
+    await expect(shape('During history')).toHaveCount(0)
+    await button(peer, 'Back').click()
+    await expect(shape('During history')).toHaveText('During history')
+    await expect(synced).toBeHidden()
+})
+
+test('a local stroke finishing ahead of replay keeps the queued sibling edit', async ({ page }) => {
+    const { peer } = await siblingEditors(page, 'Concurrent', false)
+    for (const tab of [page, peer]) await tab.evaluate(() => { window.weftWatch.unavailable = 'directory' })
+    await countOutboxWrites(page)
+
+    // Leave the stroke durably committed, but hold the notification to the
+    // originating editor. Sibling replay queues behind that editor write.
+    await peer.evaluate(() => {
+        const add = IDBObjectStore.prototype.add
+        const directory = 'v3/send/' + location.hash.slice(1).split('/')[0] + '/'
+        IDBObjectStore.prototype.add = function (value, key) {
+            const request = add.call(this, value, key)
+            if (typeof key === 'string' && key.startsWith('v3/send/') && !key.startsWith(directory)) {
+                IDBObjectStore.prototype.add = add
+                const tx = this.transaction
+                request.addEventListener('success', () => {
+                    const done = tx.oncomplete!
+                    tx.oncomplete = event => {
+                        window.weftWatch.held = true
+                        window.weftWatch.release = () => done.call(tx, event)
+                    }
+                })
+            }
+            return request
+        }
+    })
+    await peer.keyboard.press('d')
+    await peer.mouse.move(520, 300)
+    await peer.mouse.down()
+    await peer.mouse.move(640, 350, { steps: 10 })
+    await peer.mouse.up()
+    await held(peer)
+    const pulls = await count(peer, 'pulls')
+    await writeLabel(page, 'Concurrent edit', 170)
+    await expect.poll(() => count(page, 'writes')).toBeGreaterThan(0)
+    // Let the scheduled directory attempt fail while the editor is busy.
+    await expect.poll(() => count(peer, 'pulls')).toBeGreaterThan(pulls)
+    const label = peer.locator('.tl-shape[data-shape-type=text]')
+    await expect(label).toHaveCount(0)
+    await peer.evaluate(() => window.weftWatch.release!())
+    await expect(label).toHaveText('Concurrent edit', { timeout: 3500 })
+    await expect(peer.locator('.tl-shape[data-shape-type=draw]')).toHaveCount(1)
+    await expect(peer.getByText('Synced with Weft.', { exact: true })).toBeHidden()
+})
+
+for (const start of ['directory', 'inventory'] as const) test(
+    `a failed poll still delivers from a hidden sender after replay during ${start}`, async ({ page }) => {
+        const { peer, synced } = await siblingEditors(page, 'Last tab', false)
+        await page.evaluate(() => { window.weftWatch.unavailable = 'directory' })
+        await countOutboxWrites(page)
+        if (start === 'inventory') await show(peer, false)
+        await peer.evaluate(start => {
+            window.weftWatch.hold = start
+            window.weftWatch.failHeld = start === 'inventory'
+        }, start)
+        await writeLabel(page, 'Rescue', 190)
+        await expect.poll(() => count(page, 'writes')).toBeGreaterThan(0)
+        await held(peer)
+        await page.close()
+        const label = peer.locator('.tl-shape[data-shape-type=text]')
+        if (start === 'inventory') {
+            await expect(label).toHaveCount(0)
+            await show(peer, true)
+        }
+        await expect(label).toHaveText('Rescue', { timeout: 3500 })
+        await expect(synced).toBeHidden()
+        await held(peer)
+        await show(peer, false)
+
+        if (start === 'directory') {
+            // Take the inventory snapshot only after replay advances the canvas.
+            await peer.evaluate(() => {
+                window.weftWatch.hold = 'inventory'
+                window.weftWatch.release!()
+            })
+            await held(peer)
+            await peer.evaluate(() => { window.weftWatch.failHeld = true })
+        }
+        // No other sender or focus events. The second attempt has the same
+        // parent throughout and cannot rely on another pending card change.
+        await peer.evaluate(() => {
+            window.weftWatch.hold = 'inventory'
+            window.weftWatch.release!()
+        })
+        await expect.poll(() => peer.evaluate(() => window.weftWatch.held && !window.weftWatch.hold),
+            { timeout: 12_000 }).toBe(true)
+        await peer.evaluate(() => { window.weftWatch.failHeld = true })
+        const root = directoryId(peer)
+        const receipt = peer.waitForResponse(response => response.ok() && notebookAppend(response.request(), root),
+            { timeout: 12_000 })
+        await peer.evaluate(() => window.weftWatch.release!())
+        await receipt
+        await show(peer, true)
+        await expect(synced).toBeVisible({ timeout: 12_000 })
+        await expect(label).toHaveText('Rescue')
+    })
+
+test('a sibling edit during initial open is replayed when the directory stays unavailable', async ({ page }) => {
+    const { peer, synced } = await siblingEditors(page, 'Opening', false)
+    await button(peer, 'Close').click()
+    const card = peer.getByRole('link', { name: 'Opening', exact: true }).and(peer.locator('.wf-library-card-link'))
+    await expect(card).toBeVisible()
+    await quiet(peer)
+    await countOutboxWrites(page)
+    await page.evaluate(() => { window.weftWatch.unavailable = 'directory' })
+    // Hold the availability read just after the editor read its journal.
+    await peer.evaluate(() => {
+        window.weftWatch.unavailable = 'directory'
+        const get = IDBObjectStore.prototype.get
+        IDBObjectStore.prototype.get = function (key) {
+            const request = get.call(this, key)
+            const tx = this.transaction
+            if (typeof key === 'string' && key.startsWith('availability/') && tx.mode === 'readonly') {
+                IDBObjectStore.prototype.get = get
+                request.addEventListener('success', () => {
+                    const done = tx.oncomplete!
+                    tx.oncomplete = event => {
+                        window.weftWatch.held = true
+                        window.weftWatch.release = () => { window.weftWatch.held = false; done.call(tx, event) }
+                    }
+                })
+            }
+            return request
+        }
+    })
+    await card.click()
+    await held(peer)
+    await writeLabel(page, 'In flight', 180)
+    await expect.poll(() => count(page, 'writes')).toBeGreaterThan(0)
+    await page.close()
+    await peer.evaluate(() => window.weftWatch.release!())
+    await expect(canvas(peer)).toBeVisible()
+    await expect(peer.locator('.tl-shape[data-shape-type=text]')).toHaveText('In flight', { timeout: 3500 })
+    await expect(synced).toBeHidden()
+})

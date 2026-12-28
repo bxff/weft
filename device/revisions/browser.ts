@@ -50,15 +50,15 @@ export class BrowserStorage extends IdbStorage {
 
     // Broadcast only invalidations, never dates, document identifiers, sizes
     // or content. Each tab reads its own unlocked, account-bound storage.
-    watch(library: string, refresh: (field: BrowserField) => void) {
+    watch(library: string, refresh: (field: BrowserField, sibling: boolean) => void) {
         let tabs: BroadcastChannel | undefined
         try {
             tabs = new BroadcastChannel('weft-cards/' + this.account + '/' + library)
-            tabs.onmessage = event => { if (fields.includes(event.data)) refresh(event.data) }
+            tabs.onmessage = event => { if (fields.includes(event.data)) refresh(event.data, true) }
         } catch { /* Focus and periodic reconciliation still work. */ }
         const changed = (field: BrowserField) => {
             tabs?.postMessage(field)
-            refresh(field)
+            refresh(field, false)
         }
         this.changed = changed
         return () => {
