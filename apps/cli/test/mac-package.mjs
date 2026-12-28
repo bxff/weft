@@ -2,8 +2,12 @@
 // This file never starts a desktop application or touches the real library.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { cp, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createInterface } from 'node:readline'
 import { request } from 'node:http'
+import { connect } from 'node:net'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -73,5 +77,82 @@ export async function macPackage(consumer) {
     } finally {
         server.closeAllConnections()
         await new Promise(resolve => server.close(resolve))
+    }
+    await launcherSession(consumer, dist, home, doc, page)
+}
+
+// Exercise the Finder launcher's process boundary in Linux CI, too. Only the
+// native app itself needs AppKit. Losing its input pipe must close the server.
+async function launcherSession(consumer, dist, home, doc, page) {
+    const cwd = join(consumer, 'Try Weft.app/Contents/Resources')
+    await mkdir(cwd, { recursive: true })
+    await cp(new URL('../mac/session.mjs', import.meta.url), join(cwd, 'session.mjs'))
+    await cp(join(dist, 'mac.js'), join(cwd, 'mac.mjs'))
+    await cp(join(dist, 'weft_revisions_bg.wasm'), join(cwd, 'weft_revisions_bg.wasm'))
+    await cp(join(dist, 'mac'), join(cwd, 'mac'), { recursive: true })
+    const ink = await readFile(new URL('../../../fixtures/ferrari-bridge-real-page.rm', import.meta.url), 'base64')
+    const launch = () => spawn(process.execPath, ['session.mjs'], {
+        cwd, env: { HOME: home, PATH: '' }, timeout: 10_000,
+    })
+    for (const method of ['end', 'destroy']) {
+        const child = launch()
+        const closed = once(child, 'close')
+        const lines = createInterface({ input: child.stdout })
+        let spare, save
+        try {
+            const [address] = await Promise.race([once(lines, 'line'), closed])
+            const { hostname, origin, hash } = new URL(address)
+            assert.equal(hostname, '127.0.0.1')
+            assert.match(hash, /^#[a-f0-9]{64}$/)
+            const headers = { origin, authorization: 'Bearer ' + hash.slice(1), 'content-type': 'application/json' }
+            const call = async (action, data) => {
+                const response = await fetch(origin + '/api/' + action, {
+                    method: 'POST', headers, body: JSON.stringify(data),
+                })
+                assert.equal(response.status, 200)
+                return response.json()
+            }
+            const { ids, readOnly } = await call('profiles', {})
+            assert.equal(readOnly, false)
+            assert.equal(ids.length, 1)
+            const id = { profile: ids[0], doc, page }
+            const opened = await call('page', id)
+            // Edge can open a connection without sending a single HTTP request.
+            // server.close() alone waits indefinitely for that connection.
+            spare = connect(+new URL(origin).port, hostname)
+            await once(spare, 'connect')
+            if (method === 'end') {
+                // Start a real save. Hold its body until closing the spare socket
+                // proves the launcher has already begun to shut down.
+                assert.equal(opened.state, 'original')
+                const body = JSON.stringify({ ...id, base: opened.base, version: opened.version, ink, overlay: '' })
+                save = request(origin + '/api/save', {
+                    method: 'POST',
+                    headers: { ...headers, expect: '100-continue', 'content-length': Buffer.byteLength(body), connection: 'close' },
+                })
+                const ready = once(save, 'continue')
+                const reply = once(save, 'response')
+                save.flushHeaders()
+                await ready
+                const released = once(spare, 'close')
+                child.stdin.end()
+                await released
+                save.end(body)
+                const [response] = await reply
+                response.resume()
+                assert.equal(response.statusCode, 200)
+            } else {
+                assert.equal(opened.state, 'draft')
+                assert.equal(opened.ink, ink)
+                child.stdin.destroy()
+            }
+            assert.deepEqual(await closed, [0, null])
+            await assert.rejects(fetch(origin))
+        } finally {
+            save?.destroy()
+            spare?.destroy()
+            lines.close()
+            if (child.exitCode === null) child.kill()
+        }
     }
 }

@@ -13,7 +13,7 @@ if (fragment) {
 const key = sessionStorage.getItem('weft.mac')
 
 export async function call<T>(action: string, data: Record<string, string> = {}, signal?: AbortSignal): Promise<T> {
-    if (!key) throw Error('Open the private address printed by weft mac.')
+    if (!key) throw Error('Reopen Try Weft or restart the Mac command to connect.')
     let response: Response
     try {
         response = await fetch('/api/' + action, {
@@ -22,7 +22,7 @@ export async function call<T>(action: string, data: Record<string, string> = {},
             body: JSON.stringify(data),
         })
     } catch {
-        throw Error('The local server stopped responding. Keep this tab open and check Terminal.')
+        throw Error('Keep this tab open. Reopen Try Weft or restart the Mac command to reconnect.')
     }
     if (!response.ok) throw Error((await response.json()).error || 'Couldn’t read the local copy.')
     return action === 'asset' ? new Uint8Array(await response.arrayBuffer()) as T : response.json()

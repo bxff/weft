@@ -90,6 +90,8 @@ async function visit(browser, readOnly, run, expected = []) {
         })
         const page = await context.newPage()
         await page.goto(url)
+        await expect(page).toHaveTitle('Try Weft on this Mac')
+        await expect(page.locator('.mac-device')).toHaveText('Try Weft on this Mac' + (readOnly ? ' · Read only' : ''))
         await expect(page.getByRole('button', { name: /Fieldwork/ })).toBeVisible()
         assert(!new URL(page.url()).hash, 'The launch fragment should be cleared')
         await run(page, url)

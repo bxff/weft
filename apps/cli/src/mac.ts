@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { readFile, realpath } from 'node:fs/promises'
 import { createServer, type IncomingMessage } from 'node:http'
+import type { Socket } from 'node:net'
 import { homedir } from 'node:os'
 import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,7 +18,7 @@ const types: Record<string, string> = {
     '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.txt': 'text/plain',
 }
 const limit = 'This request is too large for the Mac companion.'
-const denied = 'Open the address printed by weft mac to reconnect.'
+const denied = 'Reopen Try Weft or restart the Mac command to reconnect.'
 const csp = [
     "default-src 'none'", "connect-src 'self' blob: data:", "script-src 'self' 'wasm-unsafe-eval'",
     "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob:", "font-src 'self' data: blob:",
@@ -98,7 +99,14 @@ export async function startMac(home: string, readOnly: boolean) {
     }
 
     let host: string
+    const unopened = new Set<Socket>()
+    const pending = new Set<Promise<unknown>>()
     const server = createServer(async (req, res) => {
+        unopened.delete(req.socket)
+        if (!server.listening) {
+            return res.writeHead(503, { Connection: 'close', 'Content-Type': 'application/json' })
+                .end(JSON.stringify({ error: denied }))
+        }
         const path = req.url ?? ''
         res.setHeader('Content-Security-Policy', csp)
         res.setHeader('Cache-Control', 'no-store')
@@ -111,8 +119,10 @@ export async function startMac(home: string, readOnly: boolean) {
             if (req.headers.origin !== 'http://' + host || req.headers.authorization !== 'Bearer ' + key) {
                 return res.writeHead(403).end(JSON.stringify({ error: denied }))
             }
+            const operation = api(path.slice(5), req)
+            pending.add(operation)
             try {
-                const result = await api(path.slice(5), req)
+                const result = await operation
                 if (Buffer.isBuffer(result)) {
                     res.setHeader('Content-Type', 'application/octet-stream')
                     return res.end(result)
@@ -122,6 +132,8 @@ export async function startMac(home: string, readOnly: boolean) {
                 const message = error instanceof LibraryError ? error.message :
                     'Couldn’t finish this operation on the Mac. Check the files and refresh.'
                 res.writeHead(409).end(JSON.stringify({ error: message }))
+            } finally {
+                pending.delete(operation)
             }
             return
         }
@@ -135,6 +147,18 @@ export async function startMac(home: string, readOnly: boolean) {
             res.writeHead(200, { 'Content-Type': type }).end(bytes)
         } catch { res.writeHead(404).end() }
     })
+    server.on('connection', socket => {
+        unopened.add(socket)
+        socket.once('close', () => unopened.delete(socket))
+    })
+    async function stop() {
+        const closed = new Promise<void>(resolve => server.close(() => resolve()))
+        // A speculative browser connection has no HTTP request for Node to drain.
+        for (const socket of unopened) socket.destroy()
+        await closed
+        // A tab can disconnect mid-save. Let the disk operation finish anyway.
+        await Promise.allSettled(pending)
+    }
     await new Promise<void>((resolve, reject) => {
         server.once('error', reject)
         server.listen(0, '127.0.0.1', () => {
@@ -144,7 +168,7 @@ export async function startMac(home: string, readOnly: boolean) {
             resolve()
         })
     })
-    return { server, url: 'http://' + host! + '/#' + key }
+    return { server, stop, url: 'http://' + host! + '/#' + key }
 }
 
 export async function runMac(args: string[]) {
@@ -165,8 +189,8 @@ export async function runMac(args: string[]) {
         return
     }
     if (process.platform !== 'darwin') throw Error('weft mac requires macOS and the reMarkable desktop app.')
-    const { server, url } = await startMac(homedir(), !!values['read-only'])
-    console.log('Weft on this Mac' + (values['read-only'] ? ' · Read only' : '') + '\n')
+    const { stop, url } = await startMac(homedir(), !!values['read-only'])
+    console.log('Try Weft on this Mac' + (values['read-only'] ? ' · Read only' : '') + '\n')
     console.log('Private link · Keep this address on this Mac\n' + url + '\n')
     console.log('In reMarkable, choose Settings → Cloud → Check sync. Then refresh Weft.')
     console.log('Press Ctrl+C to stop.')
@@ -174,13 +198,13 @@ export async function runMac(args: string[]) {
         if (error) console.error('Open the private address above in a browser on this Mac.')
     })
     await new Promise<void>(resolve => {
-        const stop = () => server.close()
-        process.once('SIGINT', stop)
-        process.once('SIGTERM', stop)
-        server.once('close', () => {
-            process.off('SIGINT', stop)
-            process.off('SIGTERM', stop)
+        const quit = () => {
+            process.off('SIGINT', quit)
+            process.off('SIGTERM', quit)
             resolve()
-        })
+        }
+        process.once('SIGINT', quit)
+        process.once('SIGTERM', quit)
     })
+    await stop()
 }
