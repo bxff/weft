@@ -1,0 +1,133 @@
+[
+    {
+        "book": "original.rmdoc",
+        "pdf": "original.pdf",
+        "archiveSha256": "754de9f2e230d1593be0d1d602bda75cc76689cbd0b1a7e69afdb2c46172b7e7",
+        "pdfSha256": "924080f466237aa8aee68cc6ca93b7f19dca9daecf9297e877f0286976c42a99",
+        "pages": [
+            {
+                "sha256": "0fe016e32e0ab6a6013e0de1fadb291e9c031b4074ab2c697322b15bc8195c40",
+                "crop": {
+                    "name": "palette.png",
+                    "sha256": "44e0ba2b23bec6a296e31aefcf230390de1e1a89006e7fde9e4107ac8660f20e",
+                    "width": 780,
+                    "height": 438,
+                    "x": 390,
+                    "y": -75.5,
+                    "scale": 0.7964601769911505
+                }
+            },
+            {
+                "sha256": "5d9598cd22a6e10b4a124c640453d37a39e32cf5d48a840018785b9a006c9ee0",
+                "crop": {
+                    "name": "shapes.png",
+                    "sha256": "4c832ad6b3e5edc8a5ee52d118674cde0d37fa4cb3e408ed0ae4f8e1fec2f3e3",
+                    "width": 775,
+                    "height": 560,
+                    "x": 387,
+                    "y": -92.5,
+                    "scale": 0.7964601769911505
+                }
+            },
+            {
+                "sha256": "646e390e15769d42abbd4c70284cbe468468f23cab19313e7ff70245f6ed1b4f",
+                "crop": {
+                    "name": "arrows.png",
+                    "sha256": "7d8c7bbe35aabde0177cda0212a667928651d5ce0e30b8f8783f81d14f449d84",
+                    "width": 795,
+                    "height": 700,
+                    "x": 397,
+                    "y": -50.5,
+                    "scale": 0.7964601769911505
+                }
+            },
+            {
+                "sha256": "51830c43065e1dbd192124713e3a309a4d783cdfe12c351503658ba53c8407fe",
+                "crop": {
+                    "name": "brushes.png",
+                    "sha256": "449e475903ec79d00142b0a25f93bd47d457d7744f0601885d6aecbf87c91899",
+                    "width": 800,
+                    "height": 608,
+                    "x": 400,
+                    "y": -62.5,
+                    "scale": 0.7964601769911505
+                }
+            },
+            {
+                "sha256": "00a965fecf9d9fa9ab98a4aab48c5a44e935abbdf20edd6a38276fd4585b8278",
+                "crop": {
+                    "name": "resized.png",
+                    "sha256": "03c88ac03a366c180672fab1bf477f4cbfa92121a376e039b1c2ae81f22c155c",
+                    "width": 775,
+                    "height": 560,
+                    "x": 387,
+                    "y": -92.5,
+                    "scale": 0.7964601769911505
+                }
+            },
+            {
+                "sha256": "708fc93ad74abacb332803173fe2294ca1a35db44140dc7ee2ff91365fcdc3da",
+                "crop": {
+                    "name": "paths.png",
+                    "sha256": "e2104b8c81bcefe19330d676d8b3321de8bb566e3c95b942b769ebe6f7fc8cae",
+                    "width": 795,
+                    "height": 700,
+                    "x": 397,
+                    "y": -50.5,
+                    "scale": 0.7964601769911505
+                }
+            },
+            {
+                "sha256": "c252a9b0df364e8e653663aadc0e076bc47e6dab4986b7594716a8f9263fddca",
+                "crop": null
+            },
+            {
+                "sha256": "7634d825bf884026bcf46efd6d8c3773568d6f9170592a5f37dc2594de35e130",
+                "crop": null
+            },
+            {
+                "sha256": "b5bca076227fe278c7d256e5c1353491c86bb3d3cb73fd3528f3fe403222cea2",
+                "crop": null
+            },
+            {
+                "sha256": "efeca38ca8b8a8d98c7b347618c73070a859fe4236ce53b7db03b02ce7255eef",
+                "crop": null
+            }
+        ],
+        "devicePageSha256": [
+            "0fe016e32e0ab6a6013e0de1fadb291e9c031b4074ab2c697322b15bc8195c40",
+            "5d9598cd22a6e10b4a124c640453d37a39e32cf5d48a840018785b9a006c9ee0",
+            "646e390e15769d42abbd4c70284cbe468468f23cab19313e7ff70245f6ed1b4f",
+            "51830c43065e1dbd192124713e3a309a4d783cdfe12c351503658ba53c8407fe",
+            "00a965fecf9d9fa9ab98a4aab48c5a44e935abbdf20edd6a38276fd4585b8278",
+            "708fc93ad74abacb332803173fe2294ca1a35db44140dc7ee2ff91365fcdc3da",
+            "c252a9b0df364e8e653663aadc0e076bc47e6dab4986b7594716a8f9263fddca",
+            "7634d825bf884026bcf46efd6d8c3773568d6f9170592a5f37dc2594de35e130",
+            "b5bca076227fe278c7d256e5c1353491c86bb3d3cb73fd3528f3fe403222cea2",
+            "efeca38ca8b8a8d98c7b347618c73070a859fe4236ce53b7db03b02ce7255eef"
+        ]
+    },
+    {
+        "book": "revised.rmdoc",
+        "pdf": "revised.pdf",
+        "archiveSha256": "5ac687bb630e2e3240317ae0a70eec5db1965ff49e8a52ea867a91bd25f24625",
+        "pdfSha256": "a10f00de0d73289b798231c8f64f4ee3962152081bd532b37c646889af22b27e",
+        "pages": [
+            {
+                "sha256": "a8de226801fe36bc50309b63b0498154eac86504d56a4a7b4cb250fdce6ab722",
+                "crop": {
+                    "name": "brushesFixed.png",
+                    "sha256": "ac4cc9395c7758e48392d4bb6a3d05a836ad192884a37b18d990a948d4db0893",
+                    "width": 800,
+                    "height": 608,
+                    "x": 400,
+                    "y": -62.5,
+                    "scale": 0.7964601769911505
+                }
+            }
+        ],
+        "devicePageSha256": [
+            "a8de226801fe36bc50309b63b0498154eac86504d56a4a7b4cb250fdce6ab722"
+        ]
+    }
+]
