@@ -2,7 +2,9 @@ import type { MacItem } from '../../cli/src/mac-library'
 import type { openSheet } from '../../cli/src/mac-drafts'
 
 export type Item = MacItem
-export type Paper = Awaited<ReturnType<typeof openSheet>>
+type Sheet = Awaited<ReturnType<typeof openSheet>>
+export type Paper = Sheet | (Pick<Sheet, 'version' | 'content' | 'ink' | 'overlay'> &
+    Partial<Omit<Sheet, 'state' | 'base'>> & { state: 'detached'; base?: never })
 
 // The launch key never travels in an HTTP URL, referrer or page title.
 const fragment = location.hash.slice(1)

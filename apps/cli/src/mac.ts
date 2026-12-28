@@ -1,3 +1,4 @@
+import { document_pages } from '../../../device/target/revisions/weft_revisions.js'
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
@@ -9,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { initSync } from '../../../device/target/revisions/weft_revisions.js'
 import { catalogue, libraries, LibraryError, readAsset, readPaper, uuid, type MacPaper } from './mac-library'
-import { archiveSheet, check, maxDraftBytes, openSheet, saveSheet, sendSheet } from './mac-drafts'
+import { archiveSheet, check, detachedDraft, maxDraftBytes, openSheet, saveSheet, sendSheet } from './mac-drafts'
 
 const cli = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../dist/' : './', import.meta.url))
 const types: Record<string, string> = {
@@ -147,7 +148,19 @@ export async function startMac(home: string, readOnly: boolean) {
         const opening = (base: string) => [profile, doc, page, base].join('/')
         if (action === 'page') {
             let paper!: MacPaper
-            const result = await openSheet(sheet, readOnly, value => { paper = value })
+            let result: Awaited<ReturnType<typeof openSheet>>
+            try {
+                result = await openSheet(sheet, readOnly, value => { paper = value })
+            } catch (error) {
+                // A sheet may still be listed after its local ink was evicted.
+                // Never grant an opening receipt for a detached preview.
+                if (paper || !(error instanceof LibraryError)) throw error
+                const draft = await detachedDraft(sheet)
+                if (!draft) throw error
+                const { content } = await readPaper(root, doc)
+                if (!document_pages(content).includes(page)) throw error
+                return { ...draft, state: 'detached', content: content.toString('base64') }
+            }
             remember(opening(result.base), result.base, paper)
             return result
         }

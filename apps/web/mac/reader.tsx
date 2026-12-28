@@ -8,7 +8,7 @@ type Editor = Awaited<ReturnType<typeof import('./page').mountPage>>
 type Recovery = Pick<Paper, 'base' | 'version' | 'ink' | 'overlay'> & { doc: string; page: string }
 type Props = { doc: Item; profile: string; readOnly: boolean; close(): void }
 const labels = {
-    original: 'On this Mac', draft: 'Draft on this Mac', received: 'Seen by reMarkable',
+    detached: 'Draft only', original: 'On this Mac', draft: 'Draft on this Mac', received: 'Seen by reMarkable',
     waiting: 'Waiting for reMarkable', conflict: 'Two copies', review: 'Review handoff',
 }
 
@@ -67,12 +67,13 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
             if (document.content !== paper.content) throw Error('The page list changed. Refresh the notebook.')
             signal.throwIfAborted()
             version.current = paper.version
-            const preview = !!paper.other && (view === 'local' || (!view && paper.unsent))
-            const detached = preview && !paper.comparison?.bound
+            const preview = !!paper.other && (view === 'local' || (!view && !!paper.unsent))
+            const detached = paper.state === 'detached' || (preview && !paper.comparison?.bound)
             drawing.current = decode(preview ? paper.other! : paper.ink)
             setLocal(preview)
             setData(paper)
             async function persist(ink: Uint8Array, overlay: Uint8Array) {
+                if (paper.state === 'detached') throw Error('This draft is read only.')
                 const next = { ...address, base: paper.base, version: version.current, ink: encode(ink), overlay: encode(overlay) }
                 let saved: string
                 try {
@@ -98,7 +99,7 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
                 version.current = saved
                 drawing.current = ink
                 setUnsaved(undefined)
-                setData(prev => prev && { ...prev, state: 'draft', version: saved })
+                setData(prev => !prev || prev.state === 'detached' ? prev : { ...prev, state: 'draft', version: saved })
             }
             const mounted = await module.mountPage(host.current!, {
                 doc: doc.id, page: next, content: decode(paper.content), ink: drawing.current,
@@ -110,9 +111,9 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
                     setError('Editor disconnected. Refresh the page to reopen your draft.')
                 },
                 pdf, pdfHash: paper.pdfHash,
-                readOnly: readOnly || paper.missingAssets || ['conflict', 'review', 'waiting'].includes(paper.state), signal,
+                readOnly: readOnly || detached || paper.missingAssets || ['conflict', 'review', 'waiting'].includes(paper.state), signal,
                 asset: (name, active) => detached ? Promise.resolve(undefined) :
-                    call<Uint8Array>('asset', { ...address, base: paper.base, name, pdfHash: paper.pdfHash || '' }, active || signal),
+                    call<Uint8Array>('asset', { ...address, base: paper.base!, name, pdfHash: paper.pdfHash || '' }, active || signal),
                 async save(ink, overlay) {
                     // An iframe can go away before the Mac acknowledges a save.
                     // The parent still owns those bytes and must finish the write.
@@ -174,8 +175,8 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
         confirm.current?.close()
         if (mode === 'reload') return void show(page)
         void finish(async () => {
-            if (!editor.current || (mode === 'send' && !editor.current.editable)) return
-            await call(mode, { ...selected, base: data!.base, version: version.current, confirm: 'send-page' })
+            if (!data || data.state === 'detached' || !editor.current || (mode === 'send' && !editor.current.editable)) return
+            await call(mode, { ...selected, base: data.base, version: version.current, confirm: 'send-page' })
             void show(page)
         })
     }
@@ -222,6 +223,11 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
         {review && <div className="mac-notice" role="alert">
             Keep reMarkable closed. The page changed during handoff. Review the saved copies in
             {' '}<code>~/Library/Application Support/Weft/Mac/</code>.
+        </div>}
+        {data?.state === 'detached' && <div className="mac-notice" role="alert">
+            <strong>Unsent Mac draft</strong> · Read only. The desktop page is unavailable.
+            Photos and backgrounds are hidden. Download the page in reMarkable, then refresh.
+            {' '}<button className="mac-link" onClick={() => downloadBytes(decode(data.ink), page + '.rm')}>Download draft</button>
         </div>}
         {comparison && <div className="mac-notice">
             <strong>{local ? data?.unsent ? 'Unsent Mac draft' : 'Saved Mac draft' : 'Desktop copy'}</strong>
