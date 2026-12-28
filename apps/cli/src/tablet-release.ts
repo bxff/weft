@@ -69,8 +69,12 @@ async function api<T>(path: string): Promise<T> {
 
 type Release = { tag_name: string; draft: boolean; prerelease: boolean }
 
-async function requireStableRelease(tag: string): Promise<void> {
+export function checkTabletReleaseTag(tag: string): void {
     if (!TAG.test(tag)) throw Error('Use a release tag of the form tablet-vMAJOR.MINOR.PATCH.')
+}
+
+async function requireStableRelease(tag: string): Promise<void> {
+    checkTabletReleaseTag(tag)
     const release = await api<Release>(`releases/tags/${tag}`)
     if (release?.draft !== false || release?.prerelease !== false || release.tag_name !== tag) {
         throw Error('The requested tablet release is not published as stable.')
