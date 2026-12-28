@@ -25,9 +25,15 @@ pub struct OriginalInk {
     prior_hash: String,
     earlier: BTreeSet<String>,
     verified_at: String,
+    prior_format: bool,
 }
 
 impl OriginalInk {
+    /// Index proofs are local to one page, even in a grouped install.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
     /// The native index may lag the page by more than one interrupted save.
     pub fn index_hashes(&self) -> Vec<String> {
         let mut hashes = self.earlier.clone();
@@ -64,10 +70,11 @@ impl Journal {
         self.state.copies.get(writer).is_some_and(|copy| {
             copy.pending.is_some()
                 || copy.view.basis.tag != self.log.tag()
-                || held_install(writer, &copy.view)
+                || (recovery::correcting(writer, &copy.view)
+                    || held_install(writer, &copy.view)
+                        && self.log.local_markers().values().any(|&valid| valid))
                     && copy.stale.is_empty()
                     && !self.unverified_v2.contains_key(writer)
-                    && self.log.local_markers().values().any(|&valid| valid)
                     && self.unresolved().is_empty()
         })
     }
@@ -181,6 +188,15 @@ impl Journal {
         keys.extend(copy.view.files.keys().cloned());
         let mut blocked = self.unresolved();
         let mut held = BTreeSet::new();
+        if copy.view.basis.tag == *source && recovery::correcting(writer, &copy.view) {
+            // A same-selection correction cannot authorize rewriting an
+            // unrelated physical spelling. Recheck each encrypted parent.
+            for key in copy.view.files.keys() {
+                if self.prior_entry(&copy.view, key)?.is_none() {
+                    held.insert(key.clone());
+                }
+            }
+        }
         for (local, valid) in self.log.local_markers() {
             if valid
                 && !blocked.contains(local)
@@ -314,18 +330,39 @@ impl Journal {
         original: Option<OriginalInk>,
         cleanup: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
+        self.finish_installs(d, original.into_iter().collect(), cleanup)
+    }
+
+    /// After whole-install filesystem verification, retain just the old
+    /// spellings proven independently for this delivery and generation.
+    pub fn finish_installs(
+        &mut self,
+        d: &Delivery,
+        originals: Vec<OriginalInk>,
+        cleanup: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         self.require_agreement()?;
         self.verify_delivery(d)?;
-        if !d.committed {
-            let mut files = BTreeMap::new();
-            let resumed = original.is_some();
-            if let Some(proof) = original {
-                if proof.delivery != *d
-                    || self.log.tag() != proof.verified_at
-                    || !self.fully_confirmed()
-                {
+        if !originals.is_empty() {
+            if d.committed || !self.fully_confirmed() {
+                return Err(stale());
+            }
+            let tag = self.log.tag();
+            let mut seen = BTreeSet::new();
+            for proof in &originals {
+                if proof.delivery != *d || tag != proof.verified_at {
                     return Err(stale());
                 }
+                if !seen.insert(proof.key()) || originals.len() > 1 && !proof.prior_format {
+                    return Err(invalid());
+                }
+            }
+        }
+        if !d.committed {
+            let mut files = BTreeMap::new();
+            let resumed = !originals.is_empty();
+            let correcting = originals.first().is_some_and(|proof| proof.prior_format);
+            for proof in originals {
                 let chunks = self.physical_chunks(&proof.key, &proof.bytes)?;
                 files.insert(proof.key, Value::Exact(chunks));
             }
@@ -341,14 +378,17 @@ impl Journal {
                 files.insert(key.clone(), value);
             }
             let copy = self.state.copies.get_mut(&d.writer).unwrap();
-            let id = if files.is_empty() {
+            let id = if correcting {
+                recovery::prior_observation(&d.writer, &d.source)
+            } else if files.is_empty() {
                 d.source.clone()
             } else {
                 observation(&d.writer, &d.source)
             };
-            if resumed {
-                // The replica's last save can be outside the source selection.
-                // The next pen delta extends the page actually installed.
+            if resumed && !correcting {
+                // A resumed v2 install pins the authenticated save. A v3
+                // selection tag is not a durable save ID once this view
+                // advances. Preserve the last included writer save instead.
                 copy.latest = Some(d.source.clone());
             }
             copy.view = View {
@@ -600,13 +640,126 @@ impl Journal {
         Ok(())
     }
 
-    /// Resume a single-page v2 install interrupted before acknowledgment.
-    /// Authenticate the exact on-disk predecessor separately from its v3
+    // The confirmed head can advance between the physical rename and its
+    // acknowledgement. Prove the original selection is still present and
+    // that no intervening save touched this page, its paper or any assets.
+    fn verify_prior_selection(&self, d: &Delivery, key: &str, overlay: &str) -> io::Result<()> {
+        let current = self.state.receipt.as_ref().ok_or_else(stale)?;
+        if *current == d.selection {
+            return Ok(());
+        }
+        if self.selection(&d.source)? != d.selection
+            || !log::missing(&d.selection.have, &current.have)
+                .map_err(io::Error::other)?
+                .is_empty()
+            || !self.log.same_lifetime(key, &d.selection.have)
+        {
+            return Err(invalid());
+        }
+        let later = log::missing(&current.have, &d.selection.have).map_err(io::Error::other)?;
+        for (id, row) in &self.rows {
+            if !log::includes(&later, &row.writer, row.seq) {
+                continue;
+            }
+            if self.log.kind(id).ok_or_else(invalid)? == "restore" {
+                return Err(invalid());
+            }
+            for name in self.log.changed(id).map_err(io::Error::other)? {
+                let other_page = name.split_once('/').is_some_and(|(p, file)| {
+                    p != page(key) && catalogue::uuid(p) && matches!(file, "ink" | "overlay")
+                });
+                if name != "metadata" && !other_page {
+                    return Err(invalid());
+                }
+            }
+        }
+        // A matching render alone does not prove the hidden native history.
+        let signed = |pin| self.log.archived_ink(pin, key).map_err(io::Error::other);
+        if signed(&d.source)? != signed("")?
+            || self.read(&d.source, overlay)? != self.read("", overlay)?
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    // A v3 install may have completed its rename under the prior native
+    // reader, before the local delivery could be acknowledged.
+    fn prior_format_install(
+        &self,
+        d: &Delivery,
+        key: &str,
+        after: &[u8],
+        overlay: &str,
+        copy: &CopyState,
+    ) -> io::Result<OriginalInk> {
+        if !self.fully_confirmed()
+            || self.install_blocked()
+            || !matches!(copy.provenance, Provenance::Editor | Provenance::Stock)
+            || copy.view != d.previous
+            || d.parent != copy.view.id
+            || copy
+                .latest
+                .as_deref()
+                .is_some_and(|id| !self.included(id, &d.selection.have))
+            || !d.held.is_empty()
+            || matches!(copy.view.files.get(key), Some(Value::Legacy(..)))
+            || !self.pending_keys().is_empty()
+            || !self.log.same_lifetime(key, &copy.view.basis.have)
+        {
+            return Err(invalid());
+        }
+        self.verify_prior_selection(d, key, overlay)?;
+        let parent = self.read(&d.parent, key)?.ok_or_else(invalid)?;
+        let projected = self.read(&d.source, key)?.ok_or_else(invalid)?;
+        let bytes = self
+            .prior_ink(&d.source, key, &projected, after, &parent)
+            .ok_or_else(invalid)?;
+        // Only a single editor page can prove a continuation. Grouped
+        // installs accept exact old files and verified targets exclusively.
+        if bytes == parent
+            || bytes != after
+                && (copy.provenance == Provenance::Stock
+                    || d.keys.iter().any(|k| k != key && k != overlay))
+        {
+            return Err(invalid());
+        }
+        if let Some(shapes) = self.read(&d.source, overlay)? {
+            if crate::overlay::reconcile_overlay(&bytes, after, &shapes).as_ref() != Some(&shapes) {
+                return Err(invalid());
+            }
+        }
+        if bytes != after {
+            // Do not consume the pending receipt unless the next editor
+            // capture preserves the pen and the hidden formatting witness.
+            let signed = self
+                .log
+                .archived_ink(&d.source, key)
+                .map_err(io::Error::other)?;
+            let edit = ink::native_changes(Some(&bytes), after).ok_or_else(invalid)?;
+            let expected = ink::native_apply(Some(&signed), &[edit]).ok_or_else(invalid)?;
+            self.preview_pen_capture(key, &bytes, after, &d.selection.have, &expected, &expected)?;
+        }
+        Ok(OriginalInk {
+            delivery: d.clone(),
+            key: key.into(),
+            bytes,
+            prior_hash: hex::encode(Sha256::digest(parent)),
+            earlier: BTreeSet::new(),
+            verified_at: self.log.tag(),
+            prior_format: true,
+        })
+    }
+
+    /// Authenticate the exact on-disk predecessor separately from today's
     /// rendering. Never use a matching picture to infer a completed write.
     pub fn original_ink(&self, d: &Delivery, key: &str, after: &[u8]) -> io::Result<OriginalInk> {
         self.verify_continuation(d, key)?;
         let overlay = format!("{}/overlay", page(key));
         let copy = self.state.copies.get(&d.writer).ok_or_else(invalid)?;
+        if d.source == d.selection.tag {
+            return self.prior_format_install(d, key, after, &overlay, copy);
+        }
         if !self.fully_confirmed()
             || copy.provenance != Provenance::Editor
             || copy.latest.as_ref() != Some(&d.parent)
@@ -667,6 +820,7 @@ impl Journal {
             prior_hash: hex::encode(Sha256::digest(&observed)),
             earlier,
             verified_at: self.log.tag(),
+            prior_format: false,
         })
     }
 }

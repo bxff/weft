@@ -1,6 +1,80 @@
-//! Recover the locally installed spelling of a v2 journal opened by
-//! tablet 0.3.0. Signed history and the old ciphertext are read-only.
+//! Recover a previously installed physical spelling without rewriting
+//! the original signed history or ciphertext.
 use super::*;
+
+#[cfg(test)]
+mod installed;
+
+// An ordinary observation can change the physical spelling but leave the
+// selected saves untouched. Mark just the observation that proved an old
+// projection so idle polls need not decrypt or rematerialize every page.
+pub(super) fn prior_observation(writer: &str, tag: &str) -> String {
+    Vault::id(format!("weft/prior-format/3/{writer}/{tag}").as_bytes())
+}
+
+pub(super) fn correcting(writer: &str, view: &View) -> bool {
+    !view.files.is_empty() && view.id == prior_observation(writer, &view.basis.tag)
+}
+
+impl Journal {
+    // A marker only tells us to look. Match this file to the exact old
+    // output derived from its own selected saves, including hidden rows.
+    pub(super) fn prior_entry(
+        &self,
+        view: &View,
+        key: &str,
+    ) -> io::Result<Option<crate::ink::NativeCheckpoint>> {
+        if !key.ends_with("/ink") || !matches!(view.files.get(key), Some(Value::Exact(_))) {
+            return Ok(None);
+        }
+        let Ok(page) = self.log.archived_ink(&view.basis.tag, key) else {
+            return Ok(None);
+        };
+        let Some(prior) = page.prior_projection() else {
+            return Ok(None);
+        };
+        Ok(self.verify_entry(&view.id, key, &prior)?.then_some(page))
+    }
+
+    // Require the exact historical output of these signed inputs. A page
+    // that merely renders the same text is still a new observation.
+    pub(super) fn prior_ink(
+        &self,
+        pin: &str,
+        key: &str,
+        projected: &[u8],
+        observed: &[u8],
+        parent: &[u8],
+    ) -> Option<Vec<u8>> {
+        if observed.len() <= projected.len() || observed.starts_with(projected) {
+            return None;
+        }
+        // Ordinary pen saves must not trigger a second replay of the
+        // installed page. Only a larger root text frame can contain the
+        // missing formatting command. The full proof below is still required.
+        fn text_size(bytes: &[u8]) -> Option<usize> {
+            let mut rest = bytes.strip_prefix(crate::codec::HEADER)?;
+            while let Some(frame) = crate::codec::read_frame(&mut rest) {
+                if frame.header[3] == 7 {
+                    return Some(frame.payload.len());
+                }
+            }
+            None
+        }
+        if text_size(observed)? <= text_size(projected)? {
+            return None;
+        }
+        let signed = self.log.archived_ink(pin, key).ok()?;
+        if signed.page() != projected {
+            return None;
+        }
+        let prior = signed.prior_projection()?;
+        if observed != prior && crate::ink::appended_to(Some(parent), &prior, observed).is_none() {
+            return None;
+        }
+        Some(prior)
+    }
+}
 
 const CHECK: &str = ".pending-v2-pages";
 const PURPOSE: &str = "v2-pages/3";

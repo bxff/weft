@@ -455,7 +455,7 @@ impl Notebook {
         local.verify_document(&self.document)?;
         if delivery.committed {
             return self
-                .finish(local, &delivery, &changes, None)
+                .finish(local, &delivery, &changes, Vec::new())
                 .map(|_| !changes.is_empty());
         }
         if !resume {
@@ -465,10 +465,10 @@ impl Notebook {
                 }
             }
         }
-        let (cancel, original) = if resume && local.stock.is_none() {
-            self.resume_edits(&delivery, &mut changes)?
+        let (cancel, originals) = if resume {
+            self.resume_edits(&delivery, &mut changes, local.stock.is_some())?
         } else {
-            (false, None)
+            (false, Vec::new())
         };
         drop(replay);
         let install = crate::timing::INSTALL.start();
@@ -539,7 +539,7 @@ impl Notebook {
         }
         let recoverable = resume
             && !cancel
-            && original.is_none()
+            && originals.is_empty()
             && changes.iter().all(|part| {
                 part.continued.is_none()
                     && matches!(part.target_file, Target::Ink(_) | Target::Metadata(_))
@@ -789,7 +789,7 @@ impl Notebook {
                     // A crash can leave the index on either side of the
                     // rename. Compare every verified predecessor under one
                     // tree lock, without retrying a failed lock or file check.
-                    let prior = match &original {
+                    let prior = match originals.iter().find(|p| p.key() == c.key) {
                         Some(proof) => proof.index_hashes(),
                         None => c.prior.iter().chain(&c.continued).cloned().collect(),
                     };
@@ -891,7 +891,7 @@ impl Notebook {
             log.cancel_continued_ink(&delivery, c.key, &bytes)?;
             return Ok(false);
         }
-        self.finish(local, &delivery, &changes, original)?;
+        self.finish(local, &delivery, &changes, originals)?;
         if state.dbus.is_some() && !paths.is_empty() {
             crate::timing::reload_receipt();
         }
@@ -913,8 +913,9 @@ impl Notebook {
         &self,
         delivery: &Delivery,
         changes: &mut [Change],
-    ) -> io::Result<(bool, Option<OriginalInk>)> {
-        let mut original = None;
+        stock: bool,
+    ) -> io::Result<(bool, Vec<OriginalInk>)> {
+        let mut originals = Vec::new();
         let single = changes.len() == 1;
         let mut cancel = false;
         let mut ink = BTreeMap::new();
@@ -934,14 +935,22 @@ impl Notebook {
                 return Err(invalid());
             }
             let log = self.journal.lock().unwrap();
-            if let Target::Ink(page) = c.target_file {
+            if stock {
+                // A stopped stock worker cannot create an intervening pen
+                // edit. Only acknowledge the exact old file reconstructed
+                // from the signed selection, never an extension or undo.
+                if !matches!(c.target_file, Target::Ink(_)) {
+                    return Err(invalid());
+                }
+                originals.push(log.original_ink(delivery, c.key, &bytes)?);
+            } else if let Target::Ink(page) = c.target_file {
                 match log.continued_ink(delivery, c.key, &bytes) {
                     Ok(true) => (),
                     // Only a single-page delivery can be withdrawn as a unit.
                     Ok(false) if single => cancel = true,
                     Ok(false) => return Err(invalid()),
-                    Err(e) if single && e.kind() == io::ErrorKind::InvalidData => {
-                        original = Some(log.original_ink(delivery, c.key, &bytes)?);
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                        originals.push(log.original_ink(delivery, c.key, &bytes)?);
                     }
                     Err(e) => return Err(e),
                 }
@@ -951,6 +960,13 @@ impl Notebook {
             }
             c.continued = Some(std::mem::replace(&mut c.target, hash));
         }
+        // A historical spelling proves only that file's exact install.
+        // Never use it to bless an intervening change to another page.
+        if !originals.is_empty()
+            && changes.iter().filter(|c| c.continued.is_some()).count() != originals.len()
+        {
+            return Err(invalid());
+        }
         for c in changes {
             if let Target::RetireAsset(page, _) = c.target_file {
                 if let Some(hash) = ink.get(page) {
@@ -958,7 +974,7 @@ impl Notebook {
                 }
             }
         }
-        Ok((cancel, original))
+        Ok((cancel, originals))
     }
 
     fn finish(
@@ -966,7 +982,7 @@ impl Notebook {
         local: Local<'_>,
         delivery: &Delivery,
         changes: &[Change],
-        original: Option<OriginalInk>,
+        originals: Vec<OriginalInk>,
     ) -> io::Result<()> {
         let mut displaced = Vec::new();
         for c in changes {
@@ -976,7 +992,7 @@ impl Notebook {
         }
         let mut log = self.journal.lock().unwrap();
         local.verify_document(&self.document)?;
-        log.finish_install(delivery, original, || {
+        log.finish_installs(delivery, originals, || {
             #[cfg(test)]
             exit_after("committed");
             for file in displaced {
