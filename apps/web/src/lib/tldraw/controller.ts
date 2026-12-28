@@ -103,7 +103,7 @@ import { PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT, LEGACY_NOTEBOOK_HEIGHT
     PDF_INK_PER_PT, notebookPaper, notebookWidth } from '@weft/rm-ink/sheet'
 import { drawableRect, pdfHighlightRecord, type PdfHighlightShape } from './PdfHighlightShapeUtil'
 import { imageFrame, imageVertices, type ImageFrame } from './image-texture'
-import { CanvasHistory, guardHistory, isReplayingHistory } from './canvas-history'
+import { CanvasHistory, guardHistory, isReplayingHistory, replayPlacement } from './canvas-history'
 import { canvasGroups, displayStack, validIndex } from './canvas-order'
 import { extractPlainText, projectionKeys, projectionRevision, RETRY_TEXT_PROJECTION, ShapeInkProjector } from './shape-projection'
 import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts'
@@ -527,7 +527,7 @@ export class StudioController {
      *  leaks into the source:'user' listener as a fake local edit). Source is
      *  recorded at write time, so this holds regardless of delivery timing. */
     private remote(fn: () => void): void {
-        this.editor.store.mergeRemoteChanges(fn)
+        replayPlacement(this.editor, () => this.editor.store.mergeRemoteChanges(fn))
     }
 
     /** A readable detached shape displays its actual surviving native ink.
@@ -3220,6 +3220,7 @@ export class StudioController {
         const moving = new Map<TLShapeId, { paint?: PaintPosition }>()
         const layer = new Map<TLShapeId, LayerRef>()
         let changed = ordered.size > 0
+        const drawing = new Set<string>()
         for (const [id, op] of replacements) {
             op.editorId = id
             moving.set(id, op)
@@ -3235,9 +3236,14 @@ export class StudioController {
                 const id = op.shape.shapeId as TLShapeId
                 moving.set(id, op)
                 changed ||= op.shape.browserIndex !== undefined
+                if (!changed && op.parts.some(part => part.strokes.length)) drawing.add(id)
                 if (op.layer) layer.set(id, op.layer)
             }
         }
+        // A previously invisible shape has no native item to reclaim its
+        // old paint slot. Place it even when its SDK index stayed the same.
+        changed ||= drawing.size > 0 && this.session.currentOverlay.shapes.some(shape =>
+            drawing.has(shape.shapeId) && !shape.rendered.some(part => part.items.length))
         if (!changed) return false
         const doc = this.session.document
         if (ops.length === 1 && ops[0]?.type === 'upsert-shape' && !ops[0].shape.parentId &&
