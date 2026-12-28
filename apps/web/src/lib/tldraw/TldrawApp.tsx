@@ -99,7 +99,6 @@ import {
     useCurrentTranslation,
     useDialogs,
     useEditor,
-    useTranslation,
     useReadonly,
     useToasts,
     useValue,
@@ -345,14 +344,12 @@ function WeftCommandPaletteViewGroup() {
 }
 
 function WeftCommandPalette(props: TLUiCommandPaletteProps) {
-    // Keep the SDK's localized search term. The palette exposes the
-    // selection and next-shape opacity even without the panel slider.
+    // The SDK skips registration of submenus with an empty label, including
+    // their searchable children. Keep the other localized style commands.
     const { locale } = useCurrentTranslation()
-    const msg = useTranslation()
-    const opacity = msg('style-panel.opacity')
     const styles = useMemo(() => ({
-        [locale]: { 'style-panel.opacity': opacity + ' (browser only)' },
-    }), [locale, opacity])
+        [locale]: { 'style-panel.opacity': '' },
+    }), [locale])
     return (
         <DefaultCommandPalette {...props}>
             <CommandPaletteSelectionGroup />
@@ -687,12 +684,12 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
         if (!editor || !tools) return
         if (tools.saved) {
             const { tool, ...styles } = tools.saved
-            editor.updateInstanceState(styles)
+            editor.updateInstanceState({ ...styles, opacityForNextShape: 1 })
             if (tool !== 'frame' && editor.getStateDescendant(tool)) editor.setCurrentTool(tool)
         }
         return () => {
-            const { stylesForNextShape, opacityForNextShape, isToolLocked } = editor.getInstanceState()
-            tools.saved = { stylesForNextShape, opacityForNextShape, isToolLocked, tool: editor.getCurrentToolId() }
+            const { stylesForNextShape, isToolLocked } = editor.getInstanceState()
+            tools.saved = { stylesForNextShape, isToolLocked, tool: editor.getCurrentToolId() }
         }
     }, [editor, notebook])
 

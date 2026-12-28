@@ -37,14 +37,15 @@ async function warning(page: Page, visible: boolean) {
     await expect(page.getByText('Download .rm (reMarkable)')).toBeHidden()
 }
 
-async function setOpacity(page: Page, percent: number) {
+async function checkOpacityUnavailable(page: Page) {
     await page.keyboard.press('ControlOrMeta+k')
     const search = page.getByTestId('command-palette.input')
-    await search.fill('opacity ' + percent)
-    const option = page.getByTestId('command-palette.item.style-opacity-' + percent / 100)
-    await expect(option).toContainText('Opacity (browser only)')
-    await option.click()
-    if (await search.isVisible()) await page.keyboard.press('Escape')
+    await search.fill('color red')
+    await expect(page.getByTestId('command-palette.item.style-color-red')).toBeVisible()
+    await search.fill('opacity')
+    await expect(page.getByTestId('command-palette').getByText('No results', { exact: true })).toBeVisible()
+    await expect(page.locator('[data-testid^="command-palette.item.style-opacity"]')).toHaveCount(0)
+    await page.keyboard.press('Escape')
     await expect(search).toBeHidden()
 }
 
@@ -73,7 +74,14 @@ test('browser opacity survives edits and reload without recoloring, hiding or re
     expect(before.every(({ argb }) => argb !== undefined && argb >>> 24 === 255)).toBe(true)
     await warning(page, false)
     await page.evaluate(id => { (window as unknown as Debug).editor.select(id as ShapeId) }, ids[0]!)
-    await setOpacity(page, 25)
+    await checkOpacityUnavailable(page)
+    // Simulate a document from an older editor without exposing these controls.
+    await page.evaluate(id => {
+        const editor = (window as unknown as Debug).editor
+        editor.select(id as ShapeId)
+        editor.markHistoryStoppingPoint('Legacy opacity')
+        editor.setOpacityForSelectedShapes(0.25)
+    }, ids[0]!)
     expect((await state(page))[0]).toBe(0.25)
     await warning(page, true)
     await page.evaluate(({ ids, values }) => {
@@ -201,7 +209,8 @@ test('a drawing preference cannot fade a native highlighter, photo or root colum
     await createLibrary(page)
     await page.getByLabel('Import files').setInputFiles({ name: 'Layers.rmdoc', buffer: nativeBook(), mimeType: 'application/zip' })
     await openEditor(page, 'Layers')
-    await setOpacity(page, 25)
+    await checkOpacityUnavailable(page)
+    await page.evaluate(() => { (window as unknown as Debug).editor.setOpacityForNextShapes(0.25) })
     await button(page, 'Next page').click()
     const column = page.locator('[data-shape-type=device-text]')
     await expect(column).toHaveText('Native column')
@@ -209,7 +218,7 @@ test('a drawing preference cannot fade a native highlighter, photo or root colum
     await debugEditor(page)
     const before = await nativeState(page)
     expect(before.opacities).toEqual([1, 1, 1])
-    expect(before.preference).toBe(0.25)
+    expect(before.preference).toBe(1)
     expect(before.painted).toEqual([1, 1, 1])
     const { bytes, strokes: saved } = await downloadProjection(page)
     const photo = nativePlacement(bytes)
@@ -238,7 +247,7 @@ test('a drawing preference cannot fade a native highlighter, photo or root colum
     expect(moved.x).toBeCloseTo(before.x + 32)
     expect(moved.imageX).toBeCloseTo(before.imageX + 32)
     const opacity = () => page.evaluate(id => (window as unknown as Debug).editor.getShape(id as ShapeId)!.opacity, id)
-    expect(await opacity()).toEqual(0.25)
+    expect(await opacity()).toEqual(1)
     const { bytes: afterMove, strokes: shifted, resaved } = await downloadProjection(page)
     const movedPhoto = nativePlacement(afterMove)
     if (resaved) {
@@ -272,7 +281,7 @@ test('a drawing preference cannot fade a native highlighter, photo or root colum
     expect(await opacity()).toEqual(0.5)
     expect((await nativeState(page)).painted).toEqual([1, 1, 1])
     await page.evaluate(() => { (window as unknown as Debug).editor.undo() })
-    expect(await opacity()).toEqual(0.25)
+    expect(await opacity()).toEqual(1)
     expect((await nativeState(page)).painted).toEqual([1, 1, 1])
     await page.evaluate(() => { (window as unknown as Debug).editor.redo() })
     expect(await opacity()).toEqual(0.5)

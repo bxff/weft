@@ -64,7 +64,7 @@ Values come from SDK validators. The final column lists values missing from the 
 | `tldraw:spline` | `line` | line.spline | cubic, line | — |
 | `tldraw:textAlign` | `start` | text.textAlign | start, middle, end | — |
 
-The opacity presets are `0.1`, `0.25`, `0.5`, `0.75`, `1`. Weft hides the slider and labels the command palette setting as browser only.
+The opacity presets are `0.1`, `0.25`, `0.5`, `0.75`, `1`. Weft hides the slider and omits opacity commands from the command palette.
 
 ## Numeric validator probes
 

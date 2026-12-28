@@ -27,7 +27,7 @@ rows.push('', 'The binding validator accepted all ' + s.bindingCases + ' termina
     'Values come from SDK validators. The final column lists values missing from the corresponding standard picker. Some have shortcuts. A shape’s actual default can differ from the style default.')
 table(['Style ID', 'Default', 'Applies to', 'Schema values', 'Absent from picker'], Object.entries(styles).map(([k, v]) => [
     code(k), code(v.default), v.shapes.join(', '), v.values.join(', '), v.values.filter(x => !v.picker.includes(x)).join(', ') || '—']))
-rows.push('The opacity presets are ' + list(s.opacity) + '. Weft hides the slider and labels the command palette setting as browser only.',
+rows.push('The opacity presets are ' + list(s.opacity) + '. Weft hides the slider and omits opacity commands from the command palette.',
     '', '## Numeric validator probes', '', 'Test inputs were ' + list(s.probes) + '. Only tested values are reported.')
 const accepted = new Map<string, string[]>()
 for (const [k, v] of Object.entries(s.constraints)) {
