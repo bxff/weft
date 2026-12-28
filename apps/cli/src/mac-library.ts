@@ -364,10 +364,16 @@ export async function readPaper(root: string, doc: string, page?: string): Promi
         if (!ink && valid) requireFile(!tree.includes(key))
         const hash = hasPdf ? await pdfHash(join(s.root, pdf), paper) : undefined
         const sidecarHash = data && digest(data), inkHash = ink && digest(ink)
-        // EPUBs are view-only. The rendered PDF says nothing about the .epub source.
-        const indexed = !!valid && (kind === 'pdf' ? hasPdf : kind === 'notebook' && !paper) &&
+        // Older notebooks omit fileType. A local or indexed EPUB source
+        // rules out that inference, even if the rendered PDF is missing.
+        const epub = doc + '.epub'
+        const notebook = kind === 'notebook' && !paper && (layout.fileType === 'notebook' ||
+            (!await s.inspect(epub, Number.MAX_SAFE_INTEGER) && !await s.inspect(epub + '.remote', MiB)))
+        const indexed = !!valid && (kind === 'pdf' ? hasPdf : notebook) &&
             verified(tree, [
                 [pdf, paper, hash],
+                [epub, undefined, undefined],
+                [epub + '.remote', undefined, undefined],
                 [doc + '.metadata', s.stat(doc + '.metadata'), metadataHash],
                 [doc + '.content', s.stat(doc + '.content'), contentHash],
                 [sidecar, s.stat(sidecar), sidecarHash],

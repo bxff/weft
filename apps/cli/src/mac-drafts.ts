@@ -298,9 +298,9 @@ export async function sendSheet(sheet: Sheet, version: string, install = exchang
         check(paper.context && paper.receipt)
         const ink = Buffer.from(draft.ink, 'base64')
         check(!paper.ink.equals(ink), 'This drawing is already on the Mac.')
-        const kind = JSON.parse(paper.content.toString()).fileType
-        check((kind === 'pdf' || kind === 'notebook') && document_pages(paper.content).includes(page)
-            && desktop_edit(paper.ink, ink),
+        // ready() checked the desktop files. Let the native catalogue
+        // validate the page map, including older notebooks without fileType.
+        check(document_pages(paper.content).includes(page) && desktop_edit(paper.ink, ink),
             'Weft can’t send this page safely. Its draft stays on this Mac. Download the .rm file to keep a separate copy.')
         if (draft.overlay) {
             const shapes = Buffer.from(draft.overlay, 'base64')

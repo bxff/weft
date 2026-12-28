@@ -69,6 +69,36 @@ async function exchange(slot: string, target: string, replace: boolean) {
     }
 }
 
+test('notebooks with an omitted or empty file type can send verified pages', async () => {
+    for (const fileType of [undefined, '']) await desktop(async ({ sheet, ink, sync }) => {
+        const path = join(sheet.root, sheet.doc + '.content')
+        const layout = JSON.parse(await readFile(path, 'utf8'))
+        await writeFile(path, JSON.stringify({ ...layout, fileType }))
+        await sync()
+        const next = draw(original)
+        const { version } = await save(sheet, next)
+        await sendSheet(sheet, version, exchange)
+        expect(await readFile(ink)).toEqual(next)
+        await sync()
+        expect((await openSheet(sheet)).state).toBe('received')
+    })
+})
+
+test('an untyped page with an EPUB source cannot be sent as notebook ink', () => desktop(async ({ sheet, ink, sync }) => {
+    const base = join(sheet.root, sheet.doc)
+    const layout = JSON.parse(await readFile(base + '.content', 'utf8'))
+    delete layout.fileType
+    await writeFile(base + '.content', JSON.stringify(layout))
+    await sync()
+    const { version } = await save(sheet)
+    for (const ext of ['.epub', '.epub.remote']) {
+        await writeFile(base + ext, 'book')
+        await expect(sendSheet(sheet, version, exchange)).rejects.toThrow()
+        expect(await readFile(ink)).toEqual(original)
+        await unlink(base + ext)
+    }
+}))
+
 test('two windows, including an edit undone back to identical bytes, stay distinct', () => desktop(async ({ sheet, ink }) => {
     const page = await openSheet(sheet)
     expect(page.indexed).toBe(true)
