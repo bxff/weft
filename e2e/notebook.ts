@@ -13,6 +13,23 @@ export const button = (page: Page, name: string) => page.getByRole('button', { n
     .or(page.getByRole('link', { name, exact: true }).and(page.locator('.wf-library-card-link, .wf-page-arrow')))
 export const canvas = (page: Page) => page.locator('.tl-canvas')
 
+// tldraw keeps the placeholder mounted until the real photo loads. Sample
+// all images together so the temporary pair is retried, but a duplicate fails.
+export async function expectPagePhoto(page: Page, width: number, height: number, src?: string) {
+    const shape = page.locator('.tl-shape[data-shape-type=image]')
+    await expect(shape).toHaveCount(1)
+    const photo = shape.locator('img')
+    await expect.poll(() => photo.evaluateAll((nodes, expected) => nodes.map(node => {
+        const img = node as HTMLImageElement
+        return {
+            width: img.naturalWidth, height: img.naturalHeight,
+            ready: img.complete, matches: expected === undefined || img.src === expected,
+        }
+    }), src)).toEqual([{ width, height, ready: true, matches: true }])
+    await expect(photo).toBeVisible()
+    return photo
+}
+
 export async function login(page: Page) {
     await page.goto('/login')
     await page.getByTestId('selfhost-password').fill('browser-fixture')

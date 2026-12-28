@@ -1,6 +1,6 @@
 import { expect, type Page } from '@playwright/test'
 import { readFileSync } from 'node:fs'
-import { button, canvas, createItem, createLibrary, openNotebook, test } from './notebook'
+import { button, canvas, createItem, createLibrary, expectPagePhoto, openNotebook, test } from './notebook'
 import { directoryId, notebookAppend } from './v3'
 
 type Editor = Parameters<typeof import('../apps/web/src/lib/tldraw/ink-ownership').paperProPaint>[0]
@@ -203,14 +203,14 @@ for (const [name, source] of [
 test('static SVG becomes a locally stored photo with an explicit conversion notice', async ({ page }) => {
     await paste(page, svg)
     await expect(page.getByText(/^Pasted as a PNG image/)).toBeVisible()
-    const image = shape(page, 'image').locator('img')
-    await expect(image).toBeVisible()
+    await expectPagePhoto(page, 140, 80)
     await page.keyboard.press('ControlOrMeta+z')
     await expect(page.locator('.tl-shape')).toHaveCount(0)
     await page.keyboard.press('ControlOrMeta+Shift+z')
-    await expect(image).toBeVisible()
+    await expectPagePhoto(page, 140, 80)
     await page.getByLabel('Close', { exact: true }).click()
     await openNotebook(page, 'Paste')
+    const image = await expectPagePhoto(page, 140, 80)
     await expect.poll(() => image.evaluate((el: HTMLImageElement) => {
         const ctx = document.createElement('canvas').getContext('2d')!
         ctx.drawImage(el, 0, 0)

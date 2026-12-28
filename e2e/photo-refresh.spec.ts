@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { zip } from '../fixtures/archive'
 import { RmDocument } from '../packages/rm-format/src/index'
 import { applyOps } from '../packages/sync-engine/src/apply-ops'
-import { addText, createLibrary, login, openNotebook, test, unlock } from './notebook'
+import { addText, createLibrary, expectPagePhoto, login, openNotebook, test, unlock } from './notebook'
 
 test('a remote label does not decode an unchanged page photo again', async ({ page, browser }) => {
     const key = await createLibrary(page)
@@ -32,9 +32,8 @@ test('a remote label does not decode an unchanged page photo again', async ({ pa
         return () => count
     }, png.byteLength)
     await openNotebook(page, 'Picture')
-    const photo = page.locator('[data-shape-type=image] img')
-    const ready = () => photo.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 1)
-    await expect.poll(ready).toBe(true)
+    const src = 'data:image/png;base64,' + png.toString('base64')
+    await expectPagePhoto(page, 58, 96, src)
     expect(await conversions.evaluate(read => read())).toBe(1)
     const peer = await browser.newPage()
     await login(peer)
@@ -45,6 +44,6 @@ test('a remote label does not decode an unchanged page photo again', async ({ pa
     await peer.close()
     await page.bringToFront()
     await expect(page.locator('[data-shape-type=text]').filter({ hasText: 'Caption' })).toBeVisible({ timeout: 12000 })
-    await expect.poll(ready).toBe(true)
+    await expectPagePhoto(page, 58, 96, src)
     expect(await conversions.evaluate(read => read())).toBe(1)
 })
