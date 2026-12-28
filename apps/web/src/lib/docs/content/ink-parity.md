@@ -86,7 +86,7 @@ bun run bench:ink:explore --text --seed 7 --runs 128
 
 Run this from the repository root after installing the dependencies above. The fuzzer generates 128 sequences of edits. After each edit it checks the text layout and compares the ink drawn by weft’s reference renderer and browser worker. If a check fails, it removes edits and characters to isolate the problem. The [benchmark instructions](https://github.com/bxff/weft/tree/main/apps/web/bench/ink-parity#fuzz-typed-text-and-anchored-ink) explain how to replay a failure and how to try six independent edits in all 720 orders.
 
-The editor and the code that positions handwriting use the same line breaker. That once hid a bug. After erasing one line of text, the pencil stroke moved up two lines and still lined up with the text. We now check that removing the first line of a paragraph leaves the same line breaks and widths in the rest of the paragraph.
+The editor and the code that positions handwriting use the same line breaker. That once hid a bug. After [erasing one line of text](/blog/one-line-too-many), the pencil stroke moved up two lines and still lined up with the text. We now check that removing the first line of a paragraph leaves the same line breaks and widths in the rest of the paragraph.
 
 ## How we made the comparison
 

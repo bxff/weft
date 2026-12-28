@@ -40,7 +40,26 @@ function permutations() {
     })
 }
 
+// The first three lines fit five copies of 日. The twentieth wraps by itself.
+function wrapping() {
+    const accent = '#ce4828'
+    return repeat(5, row => {
+        const count = [5, 5, 5, 4, 1][row]
+        const y = 21 + row * 80
+        return `<g transform="translate(695 ${y})">
+            <path d="M-44 58H505" opacity=".36"/>
+            ${repeat(count, col => `<g transform="translate(${col * 97} 0)" stroke="${row === 4 ? accent : 'currentColor'}">
+                ${repeat(3, k => `<path d="M${3 * k} 0v49M${44 - 3 * k} 0v49M0 ${1 + k * 3}h44M0 ${21 + k * 3}h44M0 ${41 + k * 3}h44"/>`)}
+            </g>`)}
+        </g>`
+    }) + `<path d="M1083 264h44v42h-44z" stroke="${accent}" stroke-dasharray="5 5"/>
+        <path d="M1105 311v15H717v10m-5-5 5 5 5-5" stroke="${accent}"/>`
+}
+
 const articles = [
+    { slug: 'one-line-too-many', title: ['One line', 'too many'], lines: wrapping(),
+        type: { cover: [119, 129, 237], card: [144, 193, 332] },
+        ink: '#1936b0', paper: '#eaf0fb' },
     { slug: 'how-weft-talks-to-xochitl', title: ['D-Bus on the', 'reMarkable'], lines: signal(),
         inset: [32, 80], type: { cover: [105, 126, 230], card: [111, 178, 295] },
         ink: '#1a36c8', paper: '#f7f4eb' },
