@@ -30,6 +30,7 @@ import {
     MARKER_RIGHT_GAP_INK,
     type GlyphRun,
     positionedRows,
+    lineBox,
     layoutText,
     type LayoutParagraph,
     metricsFor,
@@ -142,12 +143,12 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
         const xStart = m.indentInk > 0 ? m.indentInk : DEVICE_TEXT_LEFT_MARGIN_INK
         const marker = markerText(style, counters, m.marker?.glyph)
         for (const { i: li, from, to, penEnd, runs } of positionedRows(spans, m, para.lineStarts, measure)) {
-            const y = para.firstBaselineInk + li * para.lineStrideInk
+            const { top, baseline: y, height } = lineBox(para, li)
             const lastGlyphEnd = xStart + para.lineWidthsInk[li]!
             const sl: SvgLine = {
                 y,
-                top: y - para.baselineOffsetInk,
-                bottom: y - para.baselineOffsetInk + para.lineStrideInk,
+                top,
+                bottom: top + height,
                 startX: m.checkbox?.xInk ?? m.marker?.xInk ?? xStart,
                 endX: Math.max(lastGlyphEnd, xStart),
                 emInk: m.emInk,

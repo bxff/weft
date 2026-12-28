@@ -335,7 +335,10 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
     }
     for (const [j, from] of p.lineStarts.entries()) {
       const line = lines[row++];
-      const y = p.firstBaselineInk + j * p.lineStrideInk;
+      const box = p.lineBoxes?.[j];
+      const y = box?.baseline ?? p.firstBaselineInk + j * p.lineStrideInk;
+      const top = box?.top ?? y - p.baselineOffsetInk;
+      const height = box?.height ?? p.lineStrideInk;
       const to = p.lineStarts[j + 1] ?? str.length;
       if (!line || line.source.paragraph !== i || line.source.from !== from || line.source.to !== to)
         return { mode: "wrap", row, width, expected: [i, from, to], actual: line?.source };
@@ -348,7 +351,7 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
       if (source.spans.length === 1 && /^[A-Za-z0-9 ]*[A-Za-z0-9\u00ad]$/.test(str.slice(from, to)) &&
           line.source.penEnd !== line.endX)
         return { mode: "painted width", row, expected: line.endX, actual: line.source.penEnd };
-      if (line.y !== y || line.top !== y - p.baselineOffsetInk || line.bottom !== line.top + p.lineStrideInk ||
+      if (line.y !== y || line.top !== top || line.bottom !== top + height ||
         line.emInk !== m.emInk || line.endX !== x + p.lineWidthsInk[j]!)
         return { mode: "line box", row, width, expected: [x + p.lineWidthsInk[j]!, y], actual: [line.endX, line.y] };
     }

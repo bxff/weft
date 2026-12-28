@@ -5,7 +5,7 @@ import {
     type CharPosition, type RmDocument, type Text, type TextParagraph,
 } from '@weft/rm-format'
 import {
-    canvasMeasure, caretXs, layoutText, metricsFor, PARA_STRIDE_INK, positionedRows,
+    canvasMeasure, caretXs, layoutText, lineBox, metricsFor, PARA_STRIDE_INK, positionedRows,
     type MeasureFn, type ParagraphLayout,
 } from './text-metrics'
 
@@ -24,7 +24,7 @@ function lineOf(p: ParagraphLayout, offset: number) {
 /** Line box top for a paragraph-relative position. */
 export function lineTopOf(paras: ParagraphLayout[], pIdx: number, offset: number, fallback: number) {
     const p = paras[pIdx]
-    return p ? p.topInk + lineOf(p, offset) * p.lineStrideInk : fallback
+    return p ? lineBox(p, lineOf(p, offset)).top : fallback
 }
 
 // Empty text still has a first paragraph style. There is no character
@@ -104,7 +104,7 @@ export function computeAnchorOffsets(
             const p = paras[i]!
             const offset = c?.offset ?? 0
             const row = lf ? p.lineStarts.length - 1 : lineOf(p, offset)
-            y = p.firstBaselineInk + row * p.lineStrideInk
+            y = lineBox(p, row).baseline
             if (g.anchorType === 1) {
                 let rows = pens.get(i)
                 if (!rows) {
@@ -128,8 +128,11 @@ export function computeAnchorOffsets(
             y = lastLineTopInk
             if (start) y = !raw.length ? PARA_STRIDE_INK : paras[1]?.topInk ?? paras[0]!.firstBaselineInk + PARA_STRIDE_INK
             else if (c && !end) {
-                y = lineTopOf(paras, c.paragraphIndex, c.offset, lastLineTopInk)
-                if (c.offset >= 0) y += paras[c.paragraphIndex]!.baselineOffsetInk
+                const p = paras[c.paragraphIndex]
+                if (p) {
+                    const box = lineBox(p, lineOf(p, c.offset))
+                    y = c.offset >= 0 ? box.baseline : box.top
+                }
             }
         }
         out.set(id, { dx, dy: text.posY + y })

@@ -94,6 +94,7 @@ import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-p
 import { ImageLoads, imageDataUrl } from './image-load'
 import {
     nativeTextFontSpecs,
+    lineBox,
     canvasMeasure,
     layoutText,
     metricsFor,
@@ -2380,11 +2381,12 @@ export class StudioController {
                         : m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK
                 const textStartInk = m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK
                 const wInk = textStartInk - leftInk + para.lineWidthsInk[li]!
+                const box = lineBox(para, li)
                 lines.push({
                     x: Math.round(leftInk * RM_SCALE * 100) / 100,
-                    y: Math.round((para.topInk + li * para.lineStrideInk) * RM_SCALE * 100) / 100,
+                    y: Math.round(box.top * RM_SCALE * 100) / 100,
                     w: Math.round(wInk * RM_SCALE * 100) / 100,
-                    h: Math.round(para.lineStrideInk * RM_SCALE * 100) / 100,
+                    h: Math.round(box.height * RM_SCALE * 100) / 100,
                 })
             })
         })

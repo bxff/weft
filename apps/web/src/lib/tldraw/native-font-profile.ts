@@ -6,7 +6,14 @@ export type NativeNotesRaster = {
     wasmUrl: string
     faces: string[]
 }
+// Vertical dimensions and advances in font design units. Descent is positive.
+export type FaceMetrics = { unitsPerEm: number; ascent: number; descent: number; lineGap: number }
 type NativeFontProfile = {
+    // Optional ordered coverage for independent glyphs absent from the primary face.
+    fallbackFaces?: Record<string, {
+        primary: FaceMetrics
+        faces: (FaceMetrics & { advances: Record<string, number> })[]
+    }>
     geometryOnly?: true
     notesRaster?: NativeNotesRaster
     numberedMarkerBounds?: Record<string, { left: number; right: number }>

@@ -4,7 +4,7 @@ import type { TextParagraph } from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink/pure'
 import { LineBreaker } from 'linebreak'
 import { OPEN_FONT_ADVANCES } from './noto-font-advances'
-import { nativeFontProfile, PROFILE_SANS, PROFILE_SERIF, usesNativeFontFaces } from './native-font-profile'
+import { type FaceMetrics, nativeFontProfile, PROFILE_SANS, PROFILE_SERIF, usesNativeFontFaces } from './native-font-profile'
 
 /** body paragraph baseline->baseline step. */
 export const PARA_STRIDE_INK = 69.546875
@@ -248,6 +248,30 @@ function metricKey(unit: string) {
     return unit.length < 2 ? unit : unit.replaceAll('\u00ad', '').normalize('NFC')
 }
 
+function advanceInInk(units: number, em: number, size: number) {
+    const scale = Math.floor((size * 64 * 65536 + Math.floor(em / 2)) / em)
+    return Math.floor((units * scale + 32) / 65536) / 64
+}
+
+function advanceKey(m: StyleMetrics, span?: SpanStyle) {
+    return !span?.bold && !span?.italic ? PROFILE_ADVANCE_TABLE[m.emInk]
+        : m.emInk === 32 && !(span?.bold && span.italic) ? span?.italic ? 'ital32' : 'bold32' : undefined
+}
+
+function fallbackFace(ch: string, m: StyleMetrics, span?: SpanStyle) {
+    const profile = nativeFontProfile
+    const family = profile?.fallbackFaces?.[m.fontKey]
+    if (!family || !profile || /^(?:\t|\u00ad|\u200b|\u00a0)$/.test(ch)) return
+    const face = family.faces.find(f => Object.hasOwn(f.advances, ch))
+    if (!face) return
+    const key = advanceKey(m, span)
+    const font = spanFontKey(m, span)
+    const table = profile.staticAdvances[font]
+    if (table?.[ch] !== undefined || (profile.latinKerning?.[font] && table?.[metricKey(ch)] !== undefined) ||
+        (key && profile.advances[key]?.[ch] !== undefined)) return
+    return face
+}
+
 /** Glyph advance in ink units using the selected font profile. */
 export function glyphAdvanceInk(
     ch: string,
@@ -261,8 +285,7 @@ export function glyphAdvanceInk(
     const bold = span?.bold
     const font = spanFontKey(m, span)
     if (nativeFontProfile) {
-        const key = !bold && !italic ? PROFILE_ADVANCE_TABLE[m.emInk]
-            : m.emInk === 32 && !(bold && italic) ? italic ? 'ital32' : 'bold32' : undefined
+        const key = advanceKey(m, span)
         const hinted = key === undefined ? undefined : nativeFontProfile.advances[key]?.[ch]
         const table = nativeFontProfile.staticAdvances[font]
         const latin = nativeFontProfile.latinKerning?.[font]
@@ -272,10 +295,11 @@ export function glyphAdvanceInk(
             // each glyph before advancing the pen, as in the 26.6 layout.
             const em = latin?.unitsPerEm ?? 1000
             const units = Math.round(design * em)
-            const scale = Math.floor((m.emInk * 64 * 65536 + Math.floor(em / 2)) / em)
-            return Math.floor((units * scale + 32) / 65536) / 64
+            return advanceInInk(units, em, m.emInk)
         }
         if (hinted !== undefined) return hinted * m.emInk
+        const fallback = fallbackFace(ch, m, span)
+        if (fallback) return advanceInInk(fallback.advances[ch]!, fallback.unitsPerEm, m.emInk)
     } else {
         const advance = OPEN_FONT_ADVANCES[font]?.[ch]
         if (advance !== undefined) return advance * m.emInk
@@ -338,7 +362,10 @@ function tabAdvance(pen: number): number {
     return 48 - pen % 48
 }
 
+type LineBox = { top: number; baseline: number; height: number }
 export interface ParagraphLayout {
+    /** Set only when at least one wrapped row uses another face. */
+    lineBoxes?: LineBox[]
     /** ink-unit top of the paragraph's FIRST line box, relative to text top. */
     topInk: number
     /** first line's alphabetic baseline, relative to text top. */
@@ -353,6 +380,53 @@ export interface ParagraphLayout {
     /** First offset that inherits word-only wrapping from a previous line. */
     wordsOnlyFrom?: number
     style: number
+}
+
+export function lineBox(p: ParagraphLayout, row: number): LineBox {
+    return p.lineBoxes?.[row] ?? {
+        top: p.topInk + row * p.lineStrideInk,
+        baseline: p.firstBaselineInk + row * p.lineStrideInk,
+        height: p.lineStrideInk,
+    }
+}
+
+// A taller face enlarges only the rows that use it. Preserve the paragraph's
+// original leading and baseline inset, including the fractional body leading.
+function fallbackBoxes(p: ParagraphLayout, spans: readonly TextSpan[], m: StyleMetrics) {
+    const family = nativeFontProfile?.fallbackFaces?.[m.fontKey]
+    if (!family) return
+    const used: Set<FaceMetrics>[] = []
+    let at = 0, row = 0
+    for (const span of graphemePaintSpans(spans)) {
+        for (const ch of paintUnits(span.text, m, span)) {
+            while (at >= (p.lineStarts[row + 1] ?? Infinity)) row++
+            const face = fallbackFace(ch, m, span)
+            if (face) (used[row] ??= new Set<FaceMetrics>()).add(face)
+            at += ch.length
+        }
+    }
+    if (!used.length) return
+    const metrics = (face: FaceMetrics) => {
+        const scale = (v: number) => Math.trunc(v * m.emInk * 64 / face.unitsPerEm) / 64
+        const ascent = scale(face.ascent)
+        return { ascent, descent: scale(face.descent), above: ascent + scale(face.lineGap) }
+    }
+    const base = metrics(family.primary)
+    let top = p.topInk
+    return p.lineStarts.map((_, i) => {
+        let { ascent, descent, above } = base
+        for (const face of used[i] ?? []) {
+            const f = metrics(face)
+            ascent = Math.max(ascent, f.ascent)
+            descent = Math.max(descent, f.descent)
+            above = Math.max(above, f.above)
+        }
+        const baseline = top + m.baselineInk + ascent - base.ascent
+        const height = m.lineStrideInk + Math.ceil(above + descent) - Math.ceil(base.above + base.descent)
+        const box = { top, baseline, height }
+        top += height
+        return box
+    })
 }
 
 let graphemes: Intl.Segmenter | undefined
@@ -768,19 +842,24 @@ export function layoutText(
         const firstBaseline: number = nativeFontProfile ? nativeTop + m.baselineInk
             : prevBaseline === null ? m.baselineInk : prevBaseline + paraStepInk(prevEm, m.emInk)
         const topInk = nativeFontProfile ? nativeTop : firstBaseline - m.baselineInk
-        paras.push({
+        const para: ParagraphLayout = {
             topInk,
             firstBaselineInk: firstBaseline,
             baselineOffsetInk: m.baselineInk,
             lineStrideInk: m.lineStrideInk,
             ...lines,
             style: p.style,
-        })
-        const lineOffset = (lines.lineStarts.length - 1) * m.lineStrideInk
-        const lastBaseline: number = firstBaseline + lineOffset
-        lastTop = nativeFontProfile ? topInk + lineOffset : lastBaseline - m.baselineInk
-        lastStride = m.lineStrideInk
-        prevBaseline = lastBaseline
+        }
+        const boxes = fallbackBoxes(para, p.spans, m)
+        if (boxes) {
+            para.lineBoxes = boxes
+            para.firstBaselineInk = boxes[0]!.baseline
+        }
+        paras.push(para)
+        const last = lineBox(para, lines.lineStarts.length - 1)
+        lastTop = last.top
+        lastStride = last.height
+        prevBaseline = last.baseline
         prevEm = m.emInk
     }
     return {
