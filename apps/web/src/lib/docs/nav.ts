@@ -12,6 +12,7 @@ export const docNav: { title: string; pages: DocLink[] }[] = [
             { title: 'Library and PDFs', url: '/docs/library' },
             { title: 'Editing and sync', url: '/docs/editing' },
             { title: 'Paired sync', url: '/docs/paired-sync' },
+            { title: 'Firmware updates', url: '/docs/firmware-updates' },
             { title: 'Connect an agent', url: '/docs/mcp' },
         ],
     },

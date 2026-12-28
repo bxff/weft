@@ -216,9 +216,9 @@
 
         <h2 id="firmware-updates" class="setup-step">Automatic firmware updates</h2>
         <p class="my-4">
-            A firmware update can pause Weft or restart reMarkable Cloud sync. Check the tablet’s sync settings
-            before editing. Connect over USB and run <code class="wf-icode">{weftCli} doctor</code>
-            to check the companion.
+            A firmware update can pause Weft or restart reMarkable Cloud sync. To avoid uploads to reMarkable Cloud,
+            keep Wi-Fi off on the tablet while you check sync. Connect over USB and run <code class="wf-icode">{weftCli} doctor</code>
+            to check the companion. <a class="wf-link" href="/docs/firmware-updates">Read the results and reconnect Weft</a>.
         </p>
     </main>
 

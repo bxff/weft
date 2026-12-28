@@ -19,7 +19,7 @@ In the other direction, Weft waits until reMarkable’s sync service is idle. Th
 
 ## Existing tablets
 
-[Install Weft](/install) and check that your library opens. Back up both tablet libraries and leave room for the second copy. To pause paired sync, [switch back to Weft alone](/docs/paired-sync#return-to-weft-alone). Both libraries remain on the tablet. To protect them, `weft uninstall` stays blocked even after this switch.
+[Install Weft](/install) and check that your library opens. Back up both tablet libraries and leave room for the second copy. To pause paired sync, [switch back to Weft alone](/docs/paired-sync#return-to-weft-alone). Both libraries remain on the tablet. The installer blocks `weft uninstall` while it can detect the paired setup. A [firmware update](/docs/firmware-updates#paired-sync-on-paper-pro) can remove the startup file it checks.
 
 Follow the [Paper Pro pairing instructions](https://github.com/bxff/weft/blob/main/device/revisions/README.md#try-paired-sync-on-paper-pro). Keep `paired.json` for updates. Open a notebook in the official app to check that it reached reMarkable Cloud.
 
@@ -43,4 +43,4 @@ bun apps/cli/src/cli.ts setup --weft-only
 
 Both tablet copies and any files in reMarkable Cloud stay where they are. To resume, run `bun apps/cli/src/cli.ts setup --paired-profile paired.json` with the original profile.
 
-A firmware update can pause paired sync or restart reMarkable’s service. [Check your sync settings](/install#firmware-updates) after an update.
+A firmware update can pause paired sync or restart reMarkable’s regular service. [Check sync over USB](/docs/firmware-updates) before reconnecting to Wi-Fi. If the switch to Weft alone fails, follow the [paired recovery instructions](/docs/firmware-updates#paired-sync-on-paper-pro).
