@@ -57,13 +57,15 @@ export async function download(page: Page) {
     return (await downloadProjection(page)).strokes
 }
 
-export async function downloadProjection(page: Page) {
+export async function downloadProjection(page: Page, { privatePage = false } = {}) {
     await page.getByTestId('main-menu.button').click()
     await page.getByRole('menuitem', { name: 'File', exact: true }).hover()
     const downloading = page.waitForEvent('download')
     await page.getByText('Download .rm (reMarkable)').click()
     const bytes = await readFile(await (await downloading).path())
-    await test.info().attach('Generated native page', { body: bytes, contentType: 'application/octet-stream' })
+    // A stock-edited page can contain a device author UUID. Keep private
+    // readbacks out of reports and any optional external reader.
+    if (!privatePage) await test.info().attach('Generated native page', { body: bytes, contentType: 'application/octet-stream' })
     const read = (data: Uint8Array) => {
         const doc = RmDocument.parse(data, { strictFraming: true })
         const tags = new Map(doc.blocks.flatMap(block => block.type === 'sceneLineItem'
@@ -73,7 +75,7 @@ export async function downloadProjection(page: Page) {
     }
     const strokes = read(bytes)
     // Only generated pages go through the optional, external stock file reader.
-    if (process.env.WEFT_TEST_PAGE_READER) expect(read(saveThroughReader(bytes))).toEqual(strokes)
+    if (!privatePage && process.env.WEFT_TEST_PAGE_READER) expect(read(saveThroughReader(bytes))).toEqual(strokes)
     return { bytes, strokes }
 }
 

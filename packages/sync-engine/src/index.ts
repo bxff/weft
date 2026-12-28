@@ -1,7 +1,7 @@
 export { itemRefKey, type ItemRef, type OpVersion, type OverlayDocument, type OverlayShape, type PaintPosition } from './types'
 export { layerKey, RefResolver } from './refs'
 export { reviewShapes, type ShapeChoice } from './review'
-export { hasLayer, hasUnresolvedLayer, layerIdToRef, type LayerRef, type LocalOp, type ImageMoveOp, type InkTransform, type NativeReplacement, type NativePlacement } from './apply-ops'
+export { hasLayer, hasUnresolvedLayer, knownLineEncoding, layerIdToRef, type LayerRef, type LocalOp, type ImageMoveOp, type InkTransform, type NativeReplacement, type NativePlacement } from './apply-ops'
 export { EDITOR_SHAPE_LIMIT, checkProjectionCapacity } from './projection-capacity'
 export { shapeOpacity } from './ops'
 export { pageText, requireTextLayout, PageTextError, TextHistory } from './page-text'

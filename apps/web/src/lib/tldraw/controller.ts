@@ -36,6 +36,7 @@ import {
     checkProjectionCapacity,
     hasLayer,
     itemRefKey,
+    knownLineEncoding,
     layerIdToRef,
     layerKey,
     shapeOpacity,
@@ -151,7 +152,8 @@ type OverlayEdit = {
     opacity?: { opacity: number; opacityVersion: OpVersion }
     repaint?: boolean
 }
-type InkGesture = { kind: 'ink'; before: TLDrawShape | null; layer: LayerRef | null }
+type PreviousShape = (id: TLShapeId) => TLShape | undefined
+type InkGesture = { kind: 'ink'; before: TLDrawShape | null; page: Mat | undefined; layer: LayerRef | null }
 type Gesture = OverlayEdit | { kind: 'restore' } | { kind: 'image' } | { kind: 'order' } | InkGesture
 type ShapeEdit = Gesture | { kind: 'delete'; version: OpVersion; interrupted: Gesture | undefined }
 
@@ -446,22 +448,23 @@ export class StudioController {
                     this.noteChange(record as TLShape)
                     if (record.typeName === 'binding' && record.type === 'arrow') this.queueArrow(record.fromId)
                 }
+                const previousShape: PreviousShape = id => {
+                    const record = changes.updated[id]?.[0] ?? changes.removed[id]
+                    if (record?.typeName === 'shape') return record
+                    if (!changes.added[id]) return this.editor.getShape(id)
+                }
                 for (const [before, after] of Object.values(changes.updated)) {
                     let preservedPose = false
                     if (before.typeName === 'shape' && after.typeName === 'shape' && before.parentId !== after.parentId &&
                         (after.type === 'group' || after.type === 'frame' || after.meta.rmBrush && sameNativeShapeGeometry(before, after))) {
-                        const previous = previousPageTransform(before, id => {
-                            const record = changes.updated[id]?.[0] ?? changes.removed[id]
-                            if (record?.typeName === 'shape') return record
-                            if (!changes.added[id]) return this.editor.getShape(id)
-                        })
+                        const previous = previousPageTransform(before, previousShape)
                         preservedPose = !!previous && sameTransform(previous, this.editor.getShapePageTransform(after))
                         if (after.meta.rmBrush && preservedPose) {
                             this.queueNativeOrder(after, before)
                             continue
                         }
                     }
-                    this.noteChange(after as TLShape, before as TLShape, preservedPose)
+                    this.noteChange(after as TLShape, before as TLShape, preservedPose, previousShape)
                     if (after.typeName === 'binding' && after.type === 'arrow') this.queueArrow(after.fromId)
                     if (after.typeName === 'shape') {
                         for (const binding of this.editor.getBindingsToShape(after.id, 'arrow')) {
@@ -1742,12 +1745,14 @@ export class StudioController {
         if (arrow?.type === 'arrow' && !arrow.meta.detached) this.editOverlay(id).projection = 'content'
     }
 
-    private queueInk(id: TLShapeId, before: TLDrawShape | null): void {
+    private queueInk(id: TLShapeId, before: TLDrawShape | null, previous?: PreviousShape): void {
         const edit = this.pending.get(id)
-        // A pasted stroke belongs to the layer selected at the gesture.
-        // A later group transform needs the full pose but keeps that layer.
-        if (edit?.kind !== 'ink') this.pending.set(id, { kind: 'ink', before, layer: this.activeLayer })
-        else if (!before) edit.before = null
+        // Keep the start pose across all events in the gesture, including
+        // parent-only drags, nested groups and simultaneous child changes.
+        // A new paste has no prior page pose and keeps its initial layer.
+        if (edit?.kind === 'ink') return
+        const page = before && previous ? previousPageTransform(before, previous) : undefined
+        this.pending.set(id, { kind: 'ink', before, page, layer: this.activeLayer })
     }
 
     private queueGroupMembership(parent: TLShape['parentId']): void {
@@ -1763,7 +1768,7 @@ export class StudioController {
         if (!this.pending.has(shape.id)) this.pending.set(shape.id, { kind: 'order' })
     }
 
-    private noteChange(record: TLShape, before?: TLShape, preservedPose = false): void {
+    private noteChange(record: TLShape, before?: TLShape, preservedPose = false, previous?: PreviousShape): void {
         if (record.typeName !== 'shape' || record.meta.weftReadOnlyNative === true) return
         const prior = this.pending.get(record.id)
         if (prior?.kind === 'delete') {
@@ -1793,7 +1798,7 @@ export class StudioController {
             if (record.type === 'image' && record.meta.rmBrush === 'rm-image') {
                 this.pending.set(record.id, { kind: 'image' })
             } else if (record.type === 'draw') {
-                this.queueInk(record.id, before?.type === 'draw' ? before : null)
+                this.queueInk(record.id, before?.type === 'draw' ? before : null, previous)
             }
             return
         }
@@ -1812,7 +1817,10 @@ export class StudioController {
                     if (ordered) this.queueNativeOrder(child)
                     if (moved) {
                         if (child.type === 'image') this.pending.set(id, { kind: 'image' })
-                        else this.queueInk(id, null)
+                        else {
+                            const prior = previous?.(id)
+                            this.queueInk(id, prior?.type === 'draw' ? prior : null, previous)
+                        }
                     }
                 } else if (SYNCABLE.has(child.type)) {
                     const edit = this.editOverlay(id)
@@ -3045,7 +3053,7 @@ export class StudioController {
             if (block.type === 'sceneLineItem') lines.set(crdtIdKey(block.itemId), block)
         }
         for (const shapeId of this.projectionOrder(moves)) {
-            const { before, layer } = moves.get(shapeId)!
+            const { before, page, layer } = moves.get(shapeId)!
             const shape = this.editor.getShape(shapeId)
             if (!shape || shape.type !== 'draw') continue
             const key = keyByShape.get(shapeId)
@@ -3055,19 +3063,14 @@ export class StudioController {
             const id = ref && resolver.toId(ref)
             const block = id ? moves.size > 1 ? lines.get(crdtIdKey(id)) : doc.findLineItem(id) : null
             if (key && (!block?.line || block.deletedLength > 0)) continue
-            // Portable replay can represent a plain v2 block exactly.
-            // Other native records still use the existing transform path.
-            if (key && ref && block?.line && before && before.parentId === shape.parentId && before.rotation === shape.rotation &&
-                sameNativeShapeGeometry(before, shape) && block.version.min === 0 && block.version.current === 2 &&
-                block.extraData.length === 0 && block.extraValueData.length === 0) {
-                const dx = shape.x - before.x
-                const dy = shape.y - before.y
-                if (dx !== 0 || dy !== 0) {
-                    const parent = this.editor.getShapeParentTransform(shape)
-                    const translation = {
-                        x: (parent.a * dx + parent.c * dy) / RM_SCALE,
-                        y: (parent.b * dx + parent.d * dy) / RM_SCALE,
-                    }
+            // A stock v2 stroke can have min=2 or a tag-8 color. Translate its
+            // native samples directly. Decoding the SDK's compressed relative
+            // path would introduce a different displacement at each point.
+            const xf = this.editor.getShapePageTransform(shape)
+            if (key && ref && block?.line && before && page && sameLinearTransform(page, xf) &&
+                sameNativeShapeGeometry(before, shape) && knownLineEncoding(block)) {
+                if (!sameTransform(page, xf)) {
+                    const translation = { x: (xf.e - page.e) / RM_SCALE, y: (xf.f - page.f) / RM_SCALE }
                     items.push({
                         ref,
                         editorId: shapeId,
@@ -3093,7 +3096,6 @@ export class StudioController {
                 continue
             }
             if (!rel.length) continue
-            const xf = this.editor.getShapePageTransform(shape)
             const off = key ? this.inkShapeOff.get(key) : restore && shapeAnchor(shape)
             const wScale = (Math.abs(sx) + Math.abs(sy)) / 2
             const meta = shape.meta as { rmPointData?: string }
@@ -3133,7 +3135,7 @@ export class StudioController {
                 })
             }
         }
-        if (items.length) ops.push({ type: 'transform-ink', items })
+        if (items.length) ops.push({ type: 'transform-ink', exactTranslation: true, items })
         return items
     }
 
@@ -3399,8 +3401,12 @@ function previousPageTransform(shape: TLShape, lookup: (id: TLShapeId) => TLShap
     return transform
 }
 
+function sameLinearTransform(a: Mat, b: Mat): boolean {
+    return (['a', 'b', 'c', 'd'] as const).every(axis => Math.abs(a[axis] - b[axis]) < 1e-9)
+}
+
 function sameTransform(a: Mat, b: Mat): boolean {
-    return (['a', 'b', 'c', 'd', 'e', 'f'] as const).every(axis => Math.abs(a[axis] - b[axis]) < 1e-9)
+    return sameLinearTransform(a, b) && Math.abs(a.e - b.e) < 1e-9 && Math.abs(a.f - b.f) < 1e-9
 }
 
 function sameNativeShapeGeometry(before: TLShape, after: TLShape): boolean {
