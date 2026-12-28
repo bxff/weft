@@ -1,7 +1,8 @@
 // Run after building apps/web with:
 // bun --no-env-file e2e/hosted-contention.ts [0|9|--visit-races|--stalled-probe] [--baseline]
 // The optional baseline switch measures an older web build against the same
-// relay. All HTTP statuses come from the real relay.
+// relay. The relay produces every conflict. One explicitly injected 503
+// tests recovery from a short outage after the conflicting visits.
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -15,6 +16,7 @@ import { jwt, jwtKey, issuer, owner } from '../apps/cloud/test/hosted-fixture'
 import { init, Library, MemoryStorage, Changes } from '../device/revisions/client'
 import { Pen, PenColor } from '../packages/rm-format/src/index'
 import { polylineToPoints } from '../packages/rm-ink/src/pure'
+import { textFromNode } from '../apps/web/src/lib/tldraw/richtext-plain'
 
 const channel = process.env.WEFT_E2E_FULL_CHROMIUM === '1' ? 'chromium' : undefined
 for (const key of Object.keys(process.env)) {
@@ -78,7 +80,9 @@ const proxy = Bun.serve({
         }
         const headers = new Headers(request.headers)
         headers.set('accept-encoding', 'identity')
-        const response = await fetch(target + path + url.search, { method: request.method, headers, body, redirect: 'manual' })
+        const response = visits && record && visit && times.length === 3
+            ? Response.json({ error: 'Temporary outage' }, { status: 503 })
+            : await fetch(target + path + url.search, { method: request.method, headers, body, redirect: 'manual' })
         if (events) return response
         if (record) {
             // No tokens, identifiers, request data or encrypted packets in logs.
@@ -157,6 +161,8 @@ try {
         assert(performance.now() < deadline, 'First activity was not published')
         await Bun.sleep(50)
     }
+    const authorUuid = crypto.randomUUID()
+    const points = polylineToPoints([{ x: -300, y: 400 }, { x: -230, y: 1050 }], { width: 50 })
     const { book, tip, library } = await writer.open(id)
     try {
         const sheet = (await book.pages(tip))[0]!
@@ -164,19 +170,19 @@ try {
         doc.appendLine({
             kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK,
             timestamp: { part1: 0, part2: 0 }, moveId: null, thicknessScale: 2, startingLength: 0,
-            points: polylineToPoints([{ x: -300, y: 400 }, { x: -230, y: 1050 }], { width: 50 }),
-        }, { authorUuid: crypto.randomUUID() })
+            points,
+        }, { authorUuid })
         const change = new Changes()
         change.put(sheet + '/ink', await book.read(tip, sheet + '/ink'), doc.serialize())
         await book.publish(await book.stage(library, tip, change))
     } finally { book.close() }
 
-    windowRaces = concurrent
+    windowRaces = stalled ? 7 : concurrent
     commitRaces = visits || stalled ? 0 : 1
-    let stalls = 0
+    const probes: number[] = []
     if (visits) {
         // Invalidate the exact child proof twice, including the queued retry.
-        // A hidden tab has no visible-page timer to finish the third visit.
+        // The proxy then fails one request. A hidden tab has no foreground timer.
         interleave = async operation => {
             if (operation !== 'visit' || times.length > 2) return
             if (times.length === 1) await page.evaluate(() => {
@@ -190,32 +196,64 @@ try {
             } finally { changed.book.close() }
         }
     } else if (stalled) {
-        // Only an attempted pre-policy inventory arms another race. A fresh
-        // policy-only pass can recover while this response is still delayed.
+        // The first pre-policy inventory consumes its deadline. The next
+        // pass must yield to the outbox once, even if all three policy
+        // attempts conflict. The following pass must show the new ink.
         await page.evaluate(() => {
             const timeout = AbortSignal.timeout.bind(AbortSignal)
-            AbortSignal.timeout = ms => timeout(ms === 20_000 ? 1200 : ms)
-        })
-        let race = true
-        interleave = async (operation, early) => {
-            if (!early) return
-            if (operation === 'root/window' && race && inserted < 3) {
-                race = false
-                await writer!.refresh()
-                await writer!.createItem('folder', 'Concurrent ' + ++inserted)
-            } else if (operation === 'child/inventory') {
-                race = true
-                stalls++
-                await Bun.sleep(1600)
+            AbortSignal.timeout = ms => {
+                if (ms !== 20_000) return timeout(ms)
+                AbortSignal.timeout = timeout
+                return timeout(1200)
             }
+        })
+        interleave = async (operation, early) => {
+            if (!early || operation !== 'child/inventory') return
+            probes.push(inserted)
+            if (probes.length === 1) await Bun.sleep(1600)
         }
     }
     start = performance.now()
     await open()
     const cached = elapsed()
-    // The previously blank page now has one actual stroke. Read the worker's
-    // displayed bitmap, not just the model, inventory, or history indicator.
-    await page.waitForFunction(() => {
+    // Count only queued saves. No account, document or record keys leave the tab.
+    const outbox = () => page.evaluate(async () => {
+        const result = <T>(r: IDBRequest<T>) => new Promise<T>((resolve, reject) => {
+            r.onsuccess = () => resolve(r.result)
+            r.onerror = () => reject(r.error)
+        })
+        const name = (await indexedDB.databases()).find(db => db.name?.startsWith('weft-encrypted/'))?.name
+        if (!name) throw Error('Missing browser journal')
+        const db = await result(indexedDB.open(name))
+        try {
+            return await result(db.transaction('pages').objectStore('pages').count(IDBKeyRange.bound('v3/send/', 'v3/send/\uffff')))
+        } finally { db.close() }
+    })
+    if (stalled) {
+        const canvas = page.locator('.tl-canvas')
+        await button('Text — T').click()
+        const box = (await canvas.boundingBox())!
+        await page.mouse.click(box.x + box.width / 2, box.y + 260)
+        await page.keyboard.type('Keep this pending')
+        await canvas.click({ position: { x: 210, y: 340 } })
+    }
+    // The text can sort behind the stroke, which puts the stroke in an SVG
+    // above the worker layer. Check pixels in the actual composited crop.
+    if (stalled) {
+        await page.waitForFunction(() => document.querySelectorAll('.tl-shape[data-shape-type=draw]').length === 1)
+        const stroke = page.locator('.tl-shape[data-shape-type=draw]')
+        const visible = async () => page.evaluate(async png => {
+            const bitmap = await createImageBitmap(new Blob([Uint8Array.from(png)]))
+            const { width, height } = bitmap
+            const ctx = new OffscreenCanvas(width, height).getContext('2d')!
+            ctx.drawImage(bitmap, 0, 0)
+            bitmap.close()
+            // The lone black line crosses each of these rows on white paper.
+            return [0.25, 0.5, 0.75].every(fraction =>
+                ctx.getImageData(0, height * fraction, width, 1).data.some((v, i) => i % 4 === 0 && v < 80))
+        }, Array.from(await stroke.screenshot()))
+        while (!await visible()) assert(elapsed() < 15_000, 'The stroke was not painted')
+    } else await page.waitForFunction(() => {
         if (document.querySelectorAll('.tl-shape[data-shape-type=draw]').length !== 1) return false
         const canvases = document.querySelectorAll<HTMLCanvasElement>('canvas[data-weft-paper-pro-ink][data-camera]')
         return [...canvases].some(canvas => {
@@ -229,11 +267,17 @@ try {
     })
     const painted = elapsed()
     const requestsBeforePaint = results.length
+    if (stalled) {
+        assert.deepEqual(probes, [1, 5], 'Only one pass may suppress a foreground retry')
+        assert(!granted, 'Show the remote ink while the local edit is still pending')
+        assert.equal(await outbox(), 1)
+        assert.equal(await page.locator('.tl-shape[data-shape-type=text]').innerText(), 'Keep this pending')
+    }
     await page.waitForFunction(() => [...document.querySelectorAll('[aria-live="polite"]')].some(
         node => node.getClientRects().length && node.textContent?.trim() === 'Synced with Weft.'))
     const confirmed = elapsed()
     await page.waitForFunction(() => document.querySelectorAll('.tl-shape[data-shape-type=draw]').length === 1)
-    const success = performance.now() + (visits ? 12_000 : 5000)
+    const success = performance.now() + (visits ? 17_000 : 5000)
     const accepted = (operation: string) => results.some(row => row.operation === operation && row.status === 200)
     while (!accepted('commit') || (visits || stalled) && !accepted('visit')) {
         assert(performance.now() < success, 'Guarded activity or visit retry did not complete')
@@ -249,14 +293,35 @@ try {
     assert.equal(Number(writer.list().find(i => i.document === id)?.metadata.lastOpened), times[0])
     if (visits) {
         assert(await page.evaluate(() => document.hidden))
-        assert.deepEqual(results.filter(row => row.operation === 'visit').map(row => row.status), [409, 409, 200])
+        assert.deepEqual(results.filter(row => row.operation === 'visit').map(row => row.status), [409, 409, 503, 200])
         assert(times[0]! > firstVisit)
-        assert.deepEqual(times, [times[0], times[0], times[0]])
+        assert.deepEqual(times, Array(4).fill(times[0]))
     } else if (stalled) {
-        assert.equal(stalls, 1, 'A stalled optional read must yield the next policy check')
+        assert.equal(await outbox(), 0)
+        assert.equal(await page.locator('.tl-shape[data-shape-type=text]').innerText(), 'Keep this pending')
+        assert.deepEqual(results.filter(row => row.operation === 'child/append').map(row => row.status), [200])
+        // Read both sides of the merge from the relay with no cached pages.
+        const reader = await Library.recover(file, target, async () => api, new MemoryStorage())
+        try {
+            const fresh = await reader.open(id)
+            try {
+                const [sheet] = await fresh.book.pages(fresh.tip)
+                const { doc, overlay } = await fresh.book.page(fresh.tip, sheet!)
+                const labels = overlay.shapes.filter(s => s.kind === 'text' && s.state === 'live')
+                assert.equal(labels.length, 1)
+                assert.equal(textFromNode((labels[0]!.props as { richText: unknown }).richText), 'Keep this pending')
+                const authors = doc.authorTable()
+                const ink = doc.blocks.flatMap(b => b.type === 'sceneLineItem' && b.line &&
+                    authors.get(b.itemId.part1) === authorUuid ? [b.line] : [])
+                assert.equal(ink.length, 1)
+                assert.equal(ink[0]!.tool, Pen.FINELINER_2)
+                assert.equal(ink[0]!.color, PenColor.BLACK)
+                assert.deepEqual(ink[0]!.points.map(p => [p.x, p.y]), points.map(p => [Math.fround(p.x), Math.fround(p.y)]))
+            } finally { fresh.book.close() }
+        } finally { reader.close() }
         const policy = results.filter(row => row.operation === 'root/window')
-        assert.deepEqual(policy.slice(0, 3).map(row => row.status), [409, 409, 200])
-        assert.equal(writer.list().filter(i => i.kind === 'folder').length, 2)
+        assert.deepEqual(policy.slice(0, 8).map(row => row.status), [...Array(7).fill(409), 200])
+        assert.equal(writer.list().filter(i => i.kind === 'folder').length, 7)
     } else {
         assert.equal(writer.list().filter(i => i.kind === 'folder').length, concurrent + 1)
         assert.equal(results.filter(row => row.status === 412 && row.error === 'History changed').length, 1)

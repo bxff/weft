@@ -159,6 +159,9 @@
     // Share only an invalidation, then read values from our own library.
     let captions = $state(0)
     let searchRevision = $state(0)
+    async function peerDirectory(open: Library) {
+        if (await open.browserDirectoryChanged().catch(() => true) && open === library) requestCheck(0)
+    }
     async function peerDownload(book: Session['book']) {
         // A sibling can verify a download even when our live feed missed
         // the update. Ignore unrelated Main journals. A branch may also
@@ -172,7 +175,7 @@
         // A hidden sibling can deliver the last edit of a tab that closed.
         if (field === 'content' || field === 'lastModified' || field === 'lastOpened') schedule(650, true)
         if (document.hidden) return
-        if (field === 'directory') requestCheck(0)
+        if (peer && field === 'directory' && library) void peerDirectory(library)
         const content = field === 'content' || field === 'received'
         if (peer && field === 'received' && watchedBook) void peerDownload(watchedBook)
         else if (content && watchedBook && !navigator.onLine) hint()
@@ -437,6 +440,8 @@
             // A hung foreground exchange can take the entire deadline. Let
             // the outbox have one fresh, policy-checked pass before retrying.
             const drainOnly = drainFirst && !!open
+            // Consume the turn even if another directory race rejects it.
+            drainFirst = false
             const foreground = !drainOnly && watchedBook && !branch && performance.now() >= nextPageProbe && session
             probing = !!foreground
             if (open && await open.refresh(signal, foreground ? {
@@ -456,7 +461,6 @@
             }
             probing = false
             if (!current() || canvas?.preview) return
-            drainFirst = false
             if (!drainOnly && !excluded && !active?.availability && canvas && session) {
                 const parent = displayed, owner = session
                 try {

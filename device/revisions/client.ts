@@ -1116,9 +1116,12 @@ export class Library {
         const snapshot = await Library.#read(root, key.library, tip, this.#current.proof)
         signal?.throwIfAborted()
         // A concurrent refresh may already have installed a newer snapshot.
-        if (this.#current.tip === tip || root.directoryHead(tip) === snapshot.tip) {
-            Object.assign(this.#current, snapshot)
+        const current = this.#current
+        if (current.tip !== snapshot.tip && (current.tip === tip || root.directoryHead(tip) === snapshot.tip)) {
+            Object.assign(current, snapshot)
             this.#directoryChanged = true
+            // A parent move or exclusion need not change the child's journal.
+            notifyBrowser(current.store, 'directory')
         }
         return true
     }
@@ -1309,6 +1312,11 @@ export class Library {
     watchBrowserChanges(refresh: (field: BrowserField, peer: boolean) => void) {
         const { store } = this.#current
         if (store instanceof BrowserStorage) return store.watch(this.id, refresh)
+    }
+
+    // Suppress echoes when another tab adopts a directory we already have.
+    async browserDirectoryChanged() {
+        return this.#current.root.main.localChanged()
     }
 
     // Search needs the book's own local change token. A directory revision
@@ -2134,9 +2142,9 @@ export class Library {
                 signal.throwIfAborted()
                 const code = (cause as { status?: number })?.status
                 if (code === 426) upgrade = cause
-                // A stale visit proof needs a fresh inventory, even with
-                // no edits to send and no other visible tab to wake us.
-                if (queued || reading && code === 409) waiting++
+                // A stale proof or temporary outage can outlive the last
+                // edit. Keep the original visit on the normal retry timer.
+                if (queued || reading && (code === 409 || cause instanceof RelayUnavailable)) waiting++
             }
         }
         if (upgrade) throw upgrade

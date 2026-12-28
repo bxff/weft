@@ -977,6 +977,23 @@ test('a foreground visit renews Free once, even if the tab closed offline', asyn
         cached.book.close()
         await owner.refresh()
         const signal = new AbortController().signal
+        // Losing the network keeps this read-only marker scheduled. A
+        // cancelled pass or denied grant must not start a background loop.
+        const cancelled = new AbortController()
+        let attempts = 0
+        const offline = interceptFetch(url => {
+            if (!url.endsWith('/window')) return
+            if (++attempts === 2) cancelled.abort(Error('Closed'))
+            if (attempts === 3) return new Response(null, { status: 403 })
+            throw new TypeError('Network disconnected')
+        })
+        try {
+            expect(await owner.resumeEdits(signal, undefined, true)).toBe(1)
+            await expect(owner.resumeEdits(cancelled.signal, undefined, true)).rejects.toThrow('Closed')
+            expect(await owner.resumeEdits(signal, undefined, true)).toBe(0)
+            expect(attempts).toBe(3)
+            expect(await disk.keys('visited/')).toHaveLength(1)
+        } finally { offline.mockRestore() }
         await owner.resumeEdits(signal)
         expect(opens).toBe(2)
         const viewed = await disk.get(url + '/api/encrypted/' + cached.library + '/view')
