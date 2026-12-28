@@ -2850,10 +2850,17 @@ export class StudioController {
     unsupportedPaste() {
         const { notebook } = this.opts
         if (this.disposed || !notebook.current() || this.editor.getIsReadonly()) return
-        notebook.status({ error: 'Couldn’t paste this tldraw selection. Copy supported shapes and uncropped, embedded PNG or JPEG images up to 20 MiB.' })
+        this.pasteFailed('Couldn’t paste this tldraw selection. Copy supported shapes and uncropped, embedded PNG or JPEG images up to 20 MiB.')
     }
 
-    pasteNotice: ((title: string) => void) | undefined
+    pasteNotice: ((title: string, severity?: 'error') => void) | undefined
+
+    // Saving the previous edit can finish after this paste has failed.
+    // The journal status must not dismiss the independent command error.
+    private pasteFailed(message: string) {
+        if (this.pasteNotice) this.pasteNotice(message, 'error')
+        else this.opts.notebook.status({ error: message })
+    }
 
     readonly pageChoice = atom<PageChoice | null>('Paste page', null)
     private readingPage?: AbortController
@@ -2887,7 +2894,7 @@ export class StudioController {
         const ready = () => {
             if (!current()) return false
             if (this.activeLayer === layer && (layer ? hasLayer(this.session.document, layer) : defaultKey() === destination)) return true
-            notebook.status({ error: 'The destination layer changed. Select a layer and paste again.' })
+            this.pasteFailed('The destination layer changed. Select a layer and paste again.')
             return false
         }
         const point = input.point ?? (input.type === 'tldraw' ? undefined : editor.getViewportPageBounds().center)
@@ -2942,7 +2949,7 @@ export class StudioController {
                 }
                 if (!ready()) return
                 if (editor.getCurrentPageShapeIds().size + content.shapes.length > editor.options.maxShapesPerPage) {
-                    notebook.status({ error: 'This page has too many shapes. Try pasting on a new page.' })
+                    this.pasteFailed('This page has too many shapes. Try pasting on a new page.')
                     return
                 }
                 if (lines) {
@@ -2983,14 +2990,14 @@ export class StudioController {
             if (!current()) return
             if (pageMark) editor.bailToMark(pageMark)
             else if (images.length) editor.deleteAssets(images.map(image => image.asset.id))
-            if (error instanceof CanvasPasteError) notebook.status({ error: error.message })
-            else if (signal) notebook.status({ error: 'Couldn’t paste this page. Check the file and try again, or use Import in the library.' })
+            if (error instanceof CanvasPasteError) this.pasteFailed(error.message)
+            else if (signal) this.pasteFailed('Couldn’t paste this page. Check the file and try again, or use Import in the library.')
             else if (input.type === 'tldraw') this.unsupportedPaste()
-            else notebook.status({ error: input.type === 'files'
+            else this.pasteFailed(input.type === 'files'
                 ? 'Couldn’t paste these files. Use PNG or JPEG up to 20 MiB, a static SVG, or a small text file.'
                 : input.type === 'excalidraw'
                 ? 'Couldn’t paste this Excalidraw selection. Try copying simpler shapes or copy as PNG.'
-                : 'Couldn’t paste this content. Try pasting as plain text.' })
+                : 'Couldn’t paste this content. Try pasting as plain text.')
         }
     }
 

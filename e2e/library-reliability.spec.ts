@@ -433,3 +433,205 @@ test('one unreadable outbox leaves other notebooks free to sync and keeps the or
             await expect(text).toHaveText('Recover me')
         } finally { await fresh.close() }
     })
+
+test('a stalled sibling yields to active ink and resumes its exact offline save', async ({ page, browser, context }) => {
+    const code = await createLibrary(page)
+    const creating = page.waitForRequest('**/api/encrypted/v3/commit')
+    await createItem(page, 'Stalled')
+    const stalled = (await creating).postDataJSON().items.find((item: { tag: string | null }) => item.tag === null).stream
+    await createItem(page, 'Foreground')
+    const peer = await browser.newPage()
+    let release!: () => void
+    const delayed = new Promise<void>(resolve => { release = resolve })
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Foreground')
+        await openNotebook(page, 'Stalled')
+        await context.setOffline(true)
+        await offlineText(page, 'Preserved offline')
+        await button(page, 'Close').click()
+        await openNotebook(page, 'Foreground')
+        let waiting = false
+        await page.route('**/' + stalled + '/inventory', async route => {
+            waiting = true
+            await delayed
+            await route.continue().catch(() => {})
+        })
+        await context.setOffline(false)
+        await expect.poll(() => waiting).toBe(true)
+        const text = '.tl-shape[data-shape-type=text]'
+        await addText(peer, 'Incoming')
+        // The sibling still has no reply. Waiting for the old, shared 20 s
+        // deadline would leave the active page stale.
+        await expect(page.locator(text)).toHaveText('Incoming', { timeout: 6000 })
+        // The same hold must not indefinitely postpone the unrelated
+        // foreground visit at the end of every outbox pass.
+        await expect.poll(() => activity(page), { timeout: 3000 }).toEqual({ views: 2, outgoing: 0 })
+        const accepted = page.waitForResponse(r => r.url().endsWith('/' + stalled + '/append') && r.ok())
+        release()
+        await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+        await accepted
+        await button(peer, 'Close').click()
+        await openNotebook(peer, 'Stalled')
+        await expect(peer.locator(text)).toHaveText('Preserved offline')
+    } finally { release(); await peer.close() }
+})
+
+test('damaged activity stays isolated across restart and two rejected directory writes', async ({ page, context, browser }) => {
+    const code = await createLibrary(page)
+    await createItem(page, 'Second')
+    await createItem(page, 'First')
+    await createItem(page, 'Archived', 'folder')
+    await button(page, 'Archived').click()
+    await createItem(page, 'Held')
+    await button(page, 'Back to Library').click()
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await context.setOffline(true)
+        await openNotebook(page, 'First')
+        await expect.poll(() => activity(page)).toEqual({ views: 1, outgoing: 1 })
+        await button(page, 'Close').click()
+        // One damaged packet and an older availability record without holders
+        // in this test's disposable browser journal. Neither grants a visit.
+        await page.evaluate(async () => {
+            const name = (await indexedDB.databases()).find(db => db.name?.startsWith('weft-encrypted/'))!.name!
+            await new Promise<void>((resolve, reject) => {
+                const open = indexedDB.open(name)
+                open.onerror = () => reject(open.error)
+                open.onsuccess = () => {
+                    const db = open.result
+                    const tx = db.transaction('pages', 'readwrite')
+                    const store = tx.objectStore('pages')
+                    const keys = store.getAllKeys()
+                    keys.onsuccess = () => {
+                        store.put(Uint8Array.of(0), keys.result.find(k => String(k).startsWith('activity/'))!)
+                        store.put(new TextEncoder().encode('{"plans":{},"status":{}}'), 'availability/' + location.origin)
+                    }
+                    tx.oncomplete = () => resolve()
+                    tx.onabort = () => reject(tx.error)
+                    db.close()
+                }
+            })
+        })
+        await button(page, 'Archived').click()
+        await openNotebook(page, 'Held')
+        await expect.poll(() => activity(page)).toEqual({ views: 2, outgoing: 2 })
+        await button(page, 'Close').click()
+        await button(page, 'Back to Library').click()
+        await openNotebook(page, 'Second')
+        await expect.poll(() => activity(page)).toEqual({ views: 3, outgoing: 3 })
+        await button(page, 'Close').click()
+        await page.goto('about:blank')
+        await context.setOffline(false)
+        const statuses: number[] = []
+        await page.route('**/api/encrypted/v3/commit', async route => {
+            if (!statuses.length) {
+                await button(peer, 'Actions for Archived').click()
+                peer.once('dialog', dialog => dialog.accept())
+                const trashed = peer.waitForResponse(r => r.ok() && r.url().endsWith('/api/encrypted/v3/commit'))
+                await peer.getByRole('menuitem', { name: 'Move to Trash', exact: true }).click()
+                await trashed
+            } else if (statuses.length === 1) await createItem(peer, 'Race', 'folder')
+            const response = await route.fetch()
+            statuses.push(response.status())
+            await route.fulfill({ response })
+        })
+        await page.goto('/library')
+        await expect.poll(() => statuses, { timeout: 12_000 }).toEqual([412, 412, 200])
+        await expect.poll(() => activity(page)).toEqual({ views: 3, outgoing: 2 })
+        await peer.reload()
+        await sort(peer, 'Last opened')
+        await expect(button(peer, 'Race')).toBeVisible()
+        await expect(peer.locator('.wf-library-card-title')).toHaveText(['Second', 'First'])
+        // The other two markers survive. Only restoration makes the
+        // archived one eligible. A new visit replaces the damaged packet.
+        await button(peer, 'Trash').click()
+        await button(peer, 'Restore Archived').click()
+        await expect.poll(() => activity(page)).toEqual({ views: 3, outgoing: 1 })
+        await openNotebook(page, 'First')
+        await expect.poll(() => activity(page)).toEqual({ views: 3, outgoing: 0 })
+    } finally { await peer.close() }
+})
+
+test('a hidden tab retries the same visit after two consecutive pairs of directory races', async ({ page, browser }) => {
+    const code = await createLibrary(page)
+    await createItem(page, 'Notebook')
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        const commits: number[] = []
+        await page.route('**/api/encrypted/v3/commit', async route => {
+            if (!commits.length) await page.evaluate(() => {
+                Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+                document.dispatchEvent(new Event('visibilitychange'))
+            })
+            if (commits.length < 4) await createItem(peer, 'Race ' + commits.length, 'folder')
+            const response = await route.fetch()
+            commits.push(response.status())
+            await route.fulfill({ response })
+        })
+        await openNotebook(page, 'Notebook')
+        await expect.poll(() => commits, { timeout: 20_000 }).toEqual([412, 412, 412, 412, 200])
+        await expect.poll(() => activity(page)).toEqual({ views: 1, outgoing: 0 })
+        expect(await page.evaluate(() => document.hidden)).toBe(true)
+    } finally { await peer.close() }
+})
+
+test('a timed-out active inventory yields to a closed save after a fresh directory check', async ({ page, context, browser }) => {
+    const code = await createLibrary(page)
+    const creating = page.waitForRequest('**/api/encrypted/v3/commit')
+    await createItem(page, 'Stalled')
+    const stalled = (await creating).postDataJSON().items.find((item: { tag: string | null }) => item.tag === null).stream
+    await createItem(page, 'Healthy')
+    await openNotebook(page, 'Stalled')
+    const synced = page.getByText('Synced with Weft.', { exact: true })
+    await expect(synced).toBeVisible()
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Healthy')
+    await expect(synced).toBeVisible()
+    await context.setOffline(true)
+    await offlineText(page, 'Survive the stall')
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Stalled')
+    // Shorten only the first pass. The next active inventory will hang
+    // for the full deadline unless the closed save gets a turn first.
+    await page.evaluate(() => {
+        const timeout = AbortSignal.timeout.bind(AbortSignal)
+        AbortSignal.timeout = ms => {
+            if (ms !== 20_000) return timeout(ms)
+            AbortSignal.timeout = timeout
+            return timeout(1000)
+        }
+    })
+    const directory = directoryId(page)
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    let stalls = 0, refreshed = false
+    await page.route('**/' + stalled + '/inventory', async route => {
+        stalls++
+        await held
+        await route.continue().catch(() => {})
+    })
+    const accepted: boolean[] = []
+    page.on('response', response => {
+        if (stalls && response.ok() && response.url().endsWith('/' + directory + '/inventory')) refreshed = true
+        if (response.ok() && notebookAppend(response.request(), directory)) accepted.push(refreshed)
+    })
+    const peer = await browser.newPage()
+    try {
+        await context.setOffline(false)
+        await expect.poll(() => stalls).toBeGreaterThan(0)
+        await expect.poll(() => accepted, { timeout: 8500 }).toEqual([true])
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Healthy')
+        await expect(peer.locator('.tl-shape[data-shape-type=text]')).toHaveText('Survive the stall')
+        await expect(synced).toBeHidden()
+    } finally { release(); await peer.close() }
+    await expect(synced).toBeVisible()
+    expect(accepted).toEqual([true])
+})

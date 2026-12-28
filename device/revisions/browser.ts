@@ -42,7 +42,7 @@ const validClock = (c: Clock) => Array.isArray(c) && c.length === 2 && c.every(c
 const queue = 'v3/send/'
 const random = () => crypto.getRandomValues(new Uint8Array(32))
 
-const fields = ['lastOpened', 'lastModified', 'size', 'content', 'directory'] as const
+const fields = ['lastOpened', 'lastModified', 'size', 'content', 'received', 'directory'] as const
 export type BrowserField = typeof fields[number]
 export class BrowserStorage extends IdbStorage {
     constructor(private readonly account: string, disposable?: string) { super(account, disposable) }
@@ -50,15 +50,15 @@ export class BrowserStorage extends IdbStorage {
 
     // Broadcast only invalidations, never dates, document identifiers, sizes
     // or content. Each tab reads its own unlocked, account-bound storage.
-    watch(library: string, refresh: (field: BrowserField) => void) {
+    watch(library: string, refresh: (field: BrowserField, peer: boolean) => void) {
         let tabs: BroadcastChannel | undefined
         try {
             tabs = new BroadcastChannel('weft-cards/' + this.account + '/' + library)
-            tabs.onmessage = event => { if (fields.includes(event.data)) refresh(event.data) }
+            tabs.onmessage = event => { if (fields.includes(event.data)) refresh(event.data, true) }
         } catch { /* Focus and periodic reconciliation still work. */ }
         const changed = (field: BrowserField) => {
             tabs?.postMessage(field)
-            refresh(field)
+            refresh(field, false)
         }
         this.changed = changed
         return () => {
@@ -499,7 +499,9 @@ export class LocalLog {
             writes.push([this.epoch, epoch])
             return { result: true, writes, require }
         }, { evict })
-        if (changed && !repair && !listing) notifyBrowser(this.store, 'content')
+        // A received save invalidates local pixels but creates no outbox.
+        // Hidden siblings must not treat every download as a new upload.
+        if (changed && !repair && !listing) notifyBrowser(this.store, 'received')
         return changed ? epoch : undefined
     }
 
