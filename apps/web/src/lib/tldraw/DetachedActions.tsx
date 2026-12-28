@@ -6,7 +6,8 @@ import type { DetachedPreview, StudioController } from './controller'
 import { textFromNode } from './richtext-plain'
 
 const bar: CSSProperties = {
-    position: 'absolute', bottom: 76, left: '50%', transform: 'translateX(-50%)', zIndex: 9999,
+    // Leave room for the toolbar and its second row of quick actions.
+    position: 'absolute', bottom: 'calc(108px + var(--tl-sab, 0px))', left: '50%', transform: 'translateX(-50%)', zIndex: 9999,
     maxWidth: 'calc(100% - 24px)', width: 'max-content', pointerEvents: 'auto',
     display: 'flex', alignItems: 'center', justifyContent: 'center', flexWrap: 'wrap',
     gap: 8, padding: 8, borderRadius: 8, color: 'var(--gray-b)', background: 'var(--gray-1)',

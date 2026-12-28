@@ -227,6 +227,10 @@ test('photo bytes and placement commit together, then a moved photo keeps its re
     }
     const bytes = Uint8Array.of(1, 2, 3)
     await expect(session.apply([placement])).rejects.toThrow('file')
+    const collapsed = [239.9997, 269.9996, 0, 0, 240.0003, 270.0004, 1, 0,
+        160.0003, 330.0004, 1, 1, 159.9997, 329.9996, 0, 1]
+    await expect(session.apply([{ ...placement, vertices: collapsed, file: bytes }])).rejects.toThrow('Invalid image placement')
+    expect(session.pendingCount).toBe(0)
     fail(true)
     await expect(session.insertJournalImage(placement, bytes)).rejects.toThrow('Storage full')
     expect(session.pendingCount).toBe(0)
@@ -283,7 +287,9 @@ test('retrying a failed mixed paste keeps the file, ink and a subsequent image m
     expect(journal.overlay.shapes.map(shape => shape.shapeId)).toEqual(['shape:line'])
     const live = [...journal.doc.tree().walk()].flatMap(([id, image]) => image.kind === 'image'
         ? [{ vertices: image.vertices, item: new RefResolver(journal.doc).toRef(id) }] : [])
-    expect(live).toEqual([{ vertices: move.vertices, item: session.nativeTarget(move) }])
+    const moved = session.nativeTarget(move)
+    expect(moved).toBeDefined()
+    expect(live).toEqual([{ vertices: move.vertices, item: moved! }])
     expect(live[0]!.item).not.toEqual(item)
 })
 

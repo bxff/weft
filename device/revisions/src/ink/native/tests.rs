@@ -631,8 +631,23 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
             let bound = reconcile_overlay(&original, &bytes, &serde_json::to_vec(&linked).unwrap())
                 .unwrap();
             let bound: serde_json::Value = serde_json::from_slice(&bound).unwrap();
-            assert_eq!(bound["shapes"].as_array().unwrap().len(), 1);
-            assert_eq!(bound["shapes"][0]["shapeId"], "b");
+            assert_eq!(bound["shapes"].as_array().unwrap().len(), 2);
+            assert_eq!(bound["shapes"][0]["shapeId"], "a");
+            assert_eq!(bound["shapes"][0]["state"], "detached");
+            assert_eq!(bound["shapes"][0]["x"], 1);
+            assert_eq!(bound["shapes"][0]["rendered"][0]["items"][0]["clock"], 16);
+            assert_eq!(bound["shapes"][1], linked["shapes"][1]);
+
+            // The link is not evidence that a pre-page-space pose is safe.
+            linked["shapes"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("coordinateSpace");
+            let legacy =
+                reconcile_overlay(&original, &bytes, &serde_json::to_vec(&linked).unwrap())
+                    .unwrap();
+            let legacy: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+            assert_eq!(legacy["shapes"], serde_json::json!([linked["shapes"][1]]));
         } else if matches!(case, "partial" | "deformed" | "mixed") {
             let s = &shape["shapes"][0];
             assert_eq!(s["state"], "detached", "{case}");
@@ -2778,4 +2793,173 @@ fn archive_append_requires_combined_history_readback() -> Result<(), &'static st
         Err("Page needs an earlier edit or an updated reader")
     );
     Ok(())
+}
+
+const DIAGRAM: &[u8] = include_bytes!("../../../../../fixtures/diagram-before.rm");
+const EDITED: &[u8] = include_bytes!("../../../../../fixtures/diagram-after.rm");
+const SOURCES: &[u8] = include_bytes!("../../../../../fixtures/diagram-overlay.json");
+
+#[test]
+fn pasted_diagram_keeps_each_stock_edit_for_review() {
+    use crate::overlay::{reconcile_edit, reconcile_overlay, Overlay};
+    let changes = line_changes(DIAGRAM, EDITED).unwrap();
+    assert_eq!(changes.moved.len(), 34);
+    assert_eq!(changes.split.len(), 4);
+    let bytes = reconcile_overlay(DIAGRAM, EDITED, SOURCES).unwrap();
+    let prior = Overlay::read(Some(SOURCES)).unwrap();
+    let page = Overlay::read(Some(&bytes)).unwrap();
+    assert_eq!(page.shapes.len(), 13);
+    let mut owned = HashSet::new();
+    let mut review = vec![];
+    for shape in &page.shapes {
+        let before = prior.shapes.iter().find(|s| s.id == shape.id).unwrap();
+        assert_eq!(shape.props.get(), before.props.get());
+        for field in [
+            "x", "y", "rotation", "parentId", "layer", "opacity", "version",
+        ] {
+            assert_eq!(shape.data[field], before.data[field]);
+        }
+        let count = owned.len();
+        shape.projections(|id| owned.insert(id)).unwrap();
+        if shape.data["state"] == "detached" {
+            review.push(owned.len() - count);
+        } else {
+            assert!(shape.same_source(before));
+        }
+    }
+    review.sort();
+    // Arrow head and split shaft, moved lettering, moved box, cut fill and both outlines.
+    assert_eq!(review, [3, 16, 20, 39]);
+    assert_eq!(owned, live_lines(EDITED).unwrap().into_keys().collect());
+    assert_eq!(reconcile_overlay(EDITED, EDITED, &bytes).unwrap(), bytes);
+    assert_eq!(
+        reconcile_edit(DIAGRAM, EDITED, SOURCES, Some(&bytes)).unwrap(),
+        bytes
+    );
+
+    // Older journals had no links to split-off ink. Reading one must not
+    // acquire the fragments on the user's behalf.
+    let mut old = page;
+    for s in &mut old.shapes {
+        s.data["rendered"].as_array_mut().unwrap().retain(|part| {
+            !matches!(
+                part["items"][0]["clock"].as_u64(),
+                Some(188..=205 | 234..=235)
+            )
+        });
+    }
+    let old = serde_json::to_vec(&old).unwrap();
+    assert_eq!(
+        reconcile_edit(DIAGRAM, EDITED, SOURCES, Some(&old)).unwrap(),
+        old
+    );
+}
+
+#[test]
+fn a_cut_is_not_proven_by_a_nearby_new_stroke() {
+    let table = authors(EDITED).unwrap();
+    let original = read(EDITED);
+    let id = (2, 235);
+    let Value::Line((data, _), _, _) = original.items[&id].value else {
+        unreachable!()
+    };
+    for case in [
+        "offset",
+        "sample",
+        "pen",
+        "speed",
+        "pressure",
+        "direction",
+        "stamp",
+        "left",
+        "branch",
+        "right",
+    ] {
+        let mut page = original.clone();
+        let mut part = data.to_vec();
+        let mut stamp = ROOT;
+        match case {
+            "offset" => part[21..25].copy_from_slice(&1f32.to_le_bytes()),
+            "sample" => part[34..38].copy_from_slice(&10f32.to_le_bytes()),
+            "pen" => part[7] = 1,
+            // In the old speed range (0..=543), but impossible here.
+            "speed" => part[38..40].copy_from_slice(&1u16.to_le_bytes()),
+            "pressure" => part[43] = 0,
+            "direction" => part[42] = 45,
+            "stamp" => stamp = id,
+            "left" => page.items[&id].links.left = (1, 187),
+            "branch" => page.items[&id].links.left = (1, 186),
+            "right" => page.items[&id].links.right = END,
+            _ => unreachable!(),
+        }
+        page.items[&id].value = Value::Line((&part, None), stamp, None);
+        let bytes = page.write(&table, &table, 0).unwrap();
+        let changes = line_changes(DIAGRAM, &bytes).unwrap();
+        assert_eq!(changes.split.len(), 3, "{case}");
+        assert!(changes.split.keys().all(|key| key.1 != 186));
+    }
+}
+
+#[test]
+fn cutting_the_second_piece_of_a_shaft_keeps_its_original_offset() {
+    use crate::overlay::{reconcile_overlay, Overlay};
+    let table = authors(EDITED).unwrap();
+    let mut page = read(EDITED);
+    let old = (2, 235);
+    let item = page.items[&old];
+    let Value::Line((data, _), _, _) = item.value else {
+        unreachable!()
+    };
+    let coord = |i| f32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+    let (start, x) = (coord(21), coord(30));
+    assert!(start > 80.);
+    page.items[&old] = item.erase(item.header);
+    let mut parts = [data.to_vec(), data.to_vec()];
+    // Model another middle erase across the reader's second piece.
+    parts[0][44..48].copy_from_slice(&(x + 10.).to_le_bytes());
+    parts[1][30..34].copy_from_slice(&(x + 20.).to_le_bytes());
+    parts[1][21..25].copy_from_slice(&(start + 20.).to_le_bytes());
+    let mut left = old;
+    for (clock, data) in (300..).zip(&parts) {
+        let id = (2, clock);
+        page.items.insert(
+            id,
+            Item {
+                links: Links {
+                    id,
+                    left,
+                    ..item.links
+                },
+                value: Value::Line((data, None), ROOT, None),
+                ..item
+            },
+        );
+        page.order.push(Record::Item(id));
+        left = id;
+    }
+    let next = page.write(&table, &table, 0).unwrap();
+    let first = reconcile_overlay(DIAGRAM, EDITED, SOURCES).unwrap();
+    let second = reconcile_overlay(EDITED, &next, &first).unwrap();
+    let sheet = Overlay::read(Some(&second)).unwrap();
+    let arrow = sheet
+        .shapes
+        .iter()
+        .find(|s| s.data["kind"] == "arrow" && s.data["state"] == "detached")
+        .unwrap();
+    let mut owned = vec![];
+    arrow
+        .projections(|(_, clock)| {
+            owned.push(clock);
+            true
+        })
+        .unwrap();
+    assert_eq!(owned, [234, 300, 301, 187]);
+
+    // An otherwise identical run at the end of the layer is unrelated.
+    assert_ne!(item.links.right, END);
+    for id in [(2, 300), (2, 301)] {
+        page.items[&id].links.right = END;
+    }
+    let elsewhere = page.write(&table, &table, 0).unwrap();
+    assert!(line_changes(EDITED, &elsewhere).unwrap().split.is_empty());
 }

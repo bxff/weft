@@ -91,7 +91,8 @@ import {
 import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
 import { ImageLoads, imageDataUrl } from './image-load'
 import { clipboardDrawing, prepareClipboardFiles, prepareClipboardImages, type ClipboardImage } from './clipboard'
-import { prepareCanvasPaste, type CanvasPaste } from './canvas-paste'
+import { CanvasPasteError, hasNativePage, prepareCanvasPaste, type CanvasPaste } from './canvas-paste'
+import type { PageChoice, PastedLine } from './native-page-paste'
 import {
     nativeTextFontSpecs,
     canvasMeasure,
@@ -109,7 +110,7 @@ import { canvasGroups, displayStack, validIndex } from './canvas-order'
 import { extractPlainText, projectionKeys, projectionRevision, RETRY_TEXT_PROJECTION, ShapeInkProjector } from './shape-projection'
 import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts'
 import { atom, getPointsFromDrawSegments, react } from 'tldraw'
-import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
+import { imageCorners, linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
 
 type InitialInk = [CrdtId, SceneItem][]
 
@@ -623,6 +624,7 @@ export class StudioController {
     dispose(): void {
         if (this.disposed) return
         this.disposed = true
+        this.cancelPagePaste()
         // editor is shared and persistent: drop the store listener so a
         // switched-away controller stops reacting to the next page's edits
         this.releaseHistory?.()
@@ -1071,13 +1073,17 @@ export class StudioController {
 
     private restoreOverlayArrowLinks(): void {
         for (const shape of this.session.currentOverlay.shapes) {
+            if (shape.kind !== 'arrow' || !shape.props || typeof shape.props !== 'object') continue
             const id = shape.shapeId as TLShapeId
-            if (shape.kind === 'arrow' && shape.state === 'live' && !this.pending.has(id) &&
-                shape.props && typeof shape.props === 'object') {
-                const targets = shape.inkTargets && new Map(shape.inkTargets.map(target =>
-                    [target.shapeId, this.inkShapes.get(itemRefKey(target.item))]))
-                restoreArrowLinks(this.editor, id, shape.props, targets)
-            }
+            // Restoring one endpoint can queue an SDK paint-order change.
+            // That write has no links of its own and must not block the
+            // other endpoint when its box is re-attached in the same session.
+            const edit = this.pending.get(id)
+            if (edit && !(edit.kind === 'overlay' && edit.projection === 'metadata')) continue
+            // A hidden source still needs current geometry for its Re-attach preview.
+            const targets = shape.inkTargets && new Map(shape.inkTargets.map(target =>
+                [target.shapeId, this.inkShapes.get(itemRefKey(target.item))]))
+            restoreArrowLinks(this.editor, id, shape.props, targets)
         }
     }
 
@@ -1939,6 +1945,7 @@ export class StudioController {
     /** Keep the outgoing editor alive until its completed edits reach local storage. */
     async saveBeforeNavigation(): Promise<void> {
         if (!this.session || this.disposed || this.opts.notebook.preview) return
+        this.cancelPagePaste()
         try {
             do {
                 this.editor.complete()
@@ -2848,24 +2855,45 @@ export class StudioController {
 
     pasteNotice: ((title: string) => void) | undefined
 
-    paste(input: CanvasPaste | TLTldrawExternalContent) {
-        return this.trackCommand(this.pasteContent(input))
+    readonly pageChoice = atom<PageChoice | null>('Paste page', null)
+    private readingPage?: AbortController
+    private readonly pastedLines = new WeakMap<TLDrawShape['props']['segments'], PastedLine>()
+
+    private cancelPagePaste() {
+        this.readingPage?.abort()
+        this.pageChoice.get()?.finish()
     }
 
-    private async pasteContent(input: CanvasPaste | TLTldrawExternalContent): Promise<void> {
+    paste(input: CanvasPaste | TLTldrawExternalContent) {
+        if (input.type !== 'files' || !hasNativePage(input.files)) return this.trackCommand(this.pasteContent(input))
+        if (this.readingPage) {
+            this.pasteNotice?.('Finish the current page paste first.')
+            return Promise.resolve()
+        }
+        this.readingPage = new AbortController()
+        return this.trackCommand(this.pasteContent(input, this.readingPage.signal).finally(() => { this.readingPage = undefined }))
+    }
+
+    private async pasteContent(input: CanvasPaste | TLTldrawExternalContent, signal?: AbortSignal): Promise<void> {
         const { notebook } = this.opts
         const editor = this.editor
-        const current = () => !this.disposed && notebook.current() && !editor.getIsReadonly()
+        const current = () => !this.disposed && !signal?.aborted && notebook.current() && !editor.getIsReadonly()
         if (!current() || notebook.preview) return
         const layer = this.activeLayer
+        // An implicit selection means the first live layer, which can
+        // change remotely while a page picker is open.
+        const defaultKey = () => signal && !layer ? this.activeLayerKey(this.session.document.layers()) : undefined
+        const destination = defaultKey()
         const ready = () => {
             if (!current()) return false
-            if (this.activeLayer === layer && (!layer || hasLayer(this.session.document, layer))) return true
+            if (this.activeLayer === layer && (layer ? hasLayer(this.session.document, layer) : defaultKey() === destination)) return true
             notebook.status({ error: 'The destination layer changed. Select a layer and paste again.' })
             return false
         }
         const point = input.point ?? (input.type === 'tldraw' ? undefined : editor.getViewportPageBounds().center)
         let images: ClipboardImage[] = []
+        let pageMark: string | undefined
+        const pagePhotos: TLShapeId[] = []
         try {
             const prepared = input.type === 'tldraw' ? { type: 'diagram' as const, content: input.content }
                 : await prepareCanvasPaste(editor, input, !!notebook.sharedEditor)
@@ -2876,7 +2904,23 @@ export class StudioController {
                 await defaultHandleExternalTextContent(editor, { ...prepared, ...point && { point } })
             } else {
                 let content: TLContent
-                if (prepared.type === 'photos') {
+                let lines: Map<TLShapeId, PastedLine> | undefined
+                if (prepared.type === 'native-page') {
+                    if (!signal) throw Error('Missing page reader')
+                    const { prepareNativePage } = await import('./native-page-paste')
+                    const batch = await prepareNativePage(editor, prepared.file, signal, pages => new Promise(resolve => {
+                        if (!ready()) return resolve(undefined)
+                        this.pageChoice.set({ pages, finish: index => {
+                            this.pageChoice.set(null)
+                            resolve(index)
+                        } })
+                    }))
+                    if (!batch) return
+                    content = batch.content
+                    images = batch.images
+                    lines = batch.lines
+                    if (batch.notice) prepared.notice = batch.notice
+                } else if (prepared.type === 'photos') {
                     const batch = await prepareClipboardFiles(editor, prepared.files, this.getPageGeometry().w)
                     content = batch.content
                     images = batch.images
@@ -2901,21 +2945,47 @@ export class StudioController {
                     notebook.status({ error: 'This page has too many shapes. Try pasting on a new page.' })
                     return
                 }
+                if (lines) {
+                    if (!this.listLayers().some(l => l.active && l.visible))
+                        throw new CanvasPasteError('Select a visible layer to paste this page.')
+                    pageMark = editor.markHistoryStoppingPoint('paste')
+                }
                 if (images.length) {
                     editor.createAssets(images.map(image => image.asset))
                     for (const image of images) {
                         this.clipboardImages.set(editor.getAsset(image.asset.id)!, { ...image, layer })
                     }
                 }
-                await defaultHandleExternalTldrawContent(editor, { content, ...point && { point } })
+                if (lines) {
+                    // Only this local reader creates fresh IDs. External SDK
+                    // clipboard records must still be duplicated and remapped.
+                    editor.putContentOntoCurrentPage(content, { point, select: true, preserveIds: true })
+                    for (const shape of content.shapes) {
+                        const created = editor.getShape(shape.id)
+                        if (!created) throw Error('Incomplete page paste')
+                        if (created.type === 'image') pagePhotos.push(created.id)
+                        const source = lines.get(shape.id)
+                        if (source && created.type === 'draw') this.pastedLines.set(created.props.segments, source)
+                    }
+                } else await defaultHandleExternalTldrawContent(editor, { content, ...point && { point } })
             }
             if (!current()) return
             if (!input.point) this.keepPasteOnPaper(selected)
+            // Translation can collapse an edge after native float32 rounding.
+            // Check the actual destination while the whole paste can roll back.
+            for (const id of pagePhotos) {
+                const op = this.projectImageMove(id)
+                if (op?.type !== 'insert-image' || !imageCorners(op.vertices, [0, 1, 2, 2, 3, 0]))
+                    throw new CanvasPasteError('A photo can’t be saved at this position. The page was not pasted.')
+            }
             if ('notice' in prepared && prepared.notice) this.pasteNotice?.(prepared.notice)
-        } catch {
+        } catch (error) {
             if (!current()) return
-            if (images.length) editor.deleteAssets(images.map(image => image.asset.id))
-            if (input.type === 'tldraw') this.unsupportedPaste()
+            if (pageMark) editor.bailToMark(pageMark)
+            else if (images.length) editor.deleteAssets(images.map(image => image.asset.id))
+            if (error instanceof CanvasPasteError) notebook.status({ error: error.message })
+            else if (signal) notebook.status({ error: 'Couldn’t paste this page. Check the file and try again, or use Import in the library.' })
+            else if (input.type === 'tldraw') this.unsupportedPaste()
             else notebook.status({ error: input.type === 'files'
                 ? 'Couldn’t paste these files. Use PNG or JPEG up to 20 MiB, a static SVG, or a small text file.'
                 : input.type === 'excalidraw'
@@ -2955,6 +3025,7 @@ export class StudioController {
             ) => void
         }
         editor.registerExternalContentHandler?.('files', (content) => {
+            if (hasNativePage(content.files)) return this.paste(content)
             const file = content.files.find((f) => /^image\/(png|jpeg)$/.test(f.type))
             if (!file || this.disposed) return Promise.resolve()
             const center = content.point ?? this.editor.getViewportPageBounds().center
@@ -3196,9 +3267,12 @@ export class StudioController {
             const props = shape.props as { segments: unknown; scaleX?: number; scaleY?: number }
             const sx = props.scaleX ?? 1
             const sy = props.scaleY ?? 1
+            const pasted = !key && !restore ? this.pastedLines.get(shape.props.segments) : undefined
             let rel: { x: number; y: number }[]
             try {
-                rel = getPointsFromDrawSegments(props.segments as never, sx, sy)
+                rel = pasted ? pasted.line.points.map(p => ({
+                    x: (p.x * RM_SCALE - pasted.x) * sx, y: (p.y * RM_SCALE - pasted.y) * sy,
+                })) : getPointsFromDrawSegments(props.segments as never, sx, sy)
             } catch {
                 continue
             }
@@ -3207,8 +3281,8 @@ export class StudioController {
             const off = key ? this.inkShapeOff.get(key) : restore && shapeAnchor(shape)
             const wScale = (Math.abs(sx) + Math.abs(sy)) / 2
             const meta = shape.meta as { rmPointData?: string }
-            const rm = meta.rmPointData ? decodeRmPointData(meta.rmPointData) : []
-            const orig = block?.line?.points ?? (restore?.source.kind === 'line' ? restore.source.points : rm)
+            const rm = !pasted && meta.rmPointData ? decodeRmPointData(meta.rmPointData) : []
+            const orig = pasted?.line.points ?? block?.line?.points ?? (restore?.source.kind === 'line' ? restore.source.points : rm)
             if (!orig.length) continue
             const points: Point[] = rel.map((v, i) => {
                 const abs = xf.applyToPoint(v)
@@ -3223,7 +3297,7 @@ export class StudioController {
                               pressure: Math.round(src.pressure),
                               width: Math.max(1, Math.round(src.width * wScale)),
                           }
-                        : { width: Math.max(1, Math.round(base.width * wScale)) }),
+                        : { width: pasted && wScale === 1 ? base.width : Math.max(1, Math.round(base.width * wScale)) }),
                     x: abs.x / RM_SCALE - (off?.dx ?? 0),
                     y: abs.y / RM_SCALE - (off?.dy ?? 0),
                 }
@@ -3239,7 +3313,7 @@ export class StudioController {
                 if (pen) placements.set(shapeId, {
                     type: 'paste-ink', argb: typeof argb === 'number' && argb === (argb >>> 0) ? argb : undefined,
                     ...(layer && { layer }),
-                    source: { kind: 'line', ...pen, points, startingLength: 0, moveId: null, timestamp: { part1: 0, part2: 0 } },
+                    source: { kind: 'line', ...pen, points, startingLength: pasted?.line.startingLength ?? 0, moveId: null, timestamp: { part1: 0, part2: 0 } },
                 })
             }
         }
@@ -3434,8 +3508,7 @@ export class StudioController {
         const base: Omit<OverlayShape, 'rendered' | 'state'> = {
             shapeId: shape.id,
             kind,
-            props: shape.type === 'arrow' ? arrowRecordProps(this.editor, shape,
-                prior?.props && typeof prior.props === 'object' ? prior.props : undefined) : shape.props,
+            props: shape.type === 'arrow' ? arrowRecordProps(this.editor, shape, prior) : shape.props,
             x: page?.e ?? shape.x,
             y: page?.f ?? shape.y,
             rotation: page ? Math.atan2(page.b, page.a) : shape.rotation,

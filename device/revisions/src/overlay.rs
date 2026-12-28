@@ -337,9 +337,12 @@ pub(crate) fn archived_labels(
 // A previously written edit can legitimately carry a live shortened
 // label. Folding or verifying its exact claims must not change its state.
 #[derive(Clone, Copy)]
-enum BindingMode {
+enum BindingMode<'a> {
     NewEdit,
     Replay,
+    // Older journals kept split fragments as independent ink. Never
+    // acquire those marks retroactively while checking a supplied edit.
+    Verify(&'a HashSet<Portable>),
 }
 
 impl Shape {
@@ -625,22 +628,38 @@ impl Shape {
                 usize::try_from(part.get("sourceLength").map_or(Some(1), Value::as_u64)?).ok()?;
             let pending = detached && part["contentHash"] == "";
             let items = part["items"].as_array_mut()?;
-            let n = items.len();
             let mut moved = false;
-            items.retain_mut(|item| {
-                let id = reference(item).unwrap(); // checked by projections
+            let mut erased = false;
+            for mut item in std::mem::take(items) {
+                let id = reference(&item)?;
                 if let Some(&((author, clock), delta)) = changes.moved.get(&id) {
                     uniform &= delta.include(&mut shift);
                     moved |= delta.delta != [0., 0.];
                     item["authorUuid"] = crate::ink::uuid_string(author).into();
                     item["clock"] = clock.into();
-                    true
-                } else {
-                    uniform = false;
-                    !changes.erased.contains(&id)
+                    items.push(item);
+                    continue;
                 }
-            });
-            let erased = n != items.len();
+                uniform = false;
+                if !changes.erased.contains(&id) {
+                    items.push(item);
+                    continue;
+                }
+                erased = true;
+                let Some(pieces) = changes.split.get(&id) else {
+                    continue;
+                };
+                if let BindingMode::Verify(claims) = mode {
+                    if !pieces.iter().any(|p| claims.contains(p)) {
+                        continue;
+                    }
+                }
+                for &(author, clock) in pieces {
+                    items.push(serde_json::json!({
+                        "authorUuid": crate::ink::uuid_string(author), "clock": clock
+                    }));
+                }
+            }
             let gone = items.is_empty();
             displaced |= moved || erased;
             if moved || erased {
@@ -1150,8 +1169,18 @@ fn project(
                         return None;
                     }
                     if projected.is_none() {
-                        let derived =
-                            project(current_ink, merged_ink, prior?, None, BindingMode::Replay)?.0;
+                        let mut claims = HashSet::new();
+                        for shape in Overlay::read(Some(overlay))?.shapes {
+                            shape.projections(|p| claims.insert(p))?;
+                        }
+                        let derived = project(
+                            current_ink,
+                            merged_ink,
+                            prior?,
+                            None,
+                            BindingMode::Verify(&claims),
+                        )?
+                        .0;
                         projected = Some(
                             derived
                                 .shapes
@@ -1188,17 +1217,28 @@ fn project(
         let changes = moves.get_or_insert_with(|| {
             crate::ink::line_changes(current_ink, merged_ink).unwrap_or_default()
         });
-        let movable = !bound.contains(&shape.id) && shape.data["coordinateSpace"] == "page";
+        let movable = shape.data["coordinateSpace"] == "page";
+        let mut moved = false;
         let proven = missing.iter().all(|id| {
             before.contains_key(id)
                 && (changes.erased.contains(id)
                     || changes.moved.get(id).is_some_and(|(to, shift)| {
+                        moved |= shift.delta != [0., 0.];
                         (movable || shift.delta == [0., 0.])
                             && after.contains_key(to)
                             && !before.contains_key(to)
                     }))
         });
+        // Keep the proven native successors but freeze the original pose.
+        // Repositioning a bound shape here would also move an endpoint
+        // the user didn't move on the tablet.
+        if moved && bound.contains(&shape.id) {
+            shape.data["state"] = "detached".into();
+        }
         if proven && shape.bind_lines(changes, mode).is_some() {
+            shape.projections(|id| {
+                before.contains_key(&id) || (after.contains_key(&id) && seen.insert(id))
+            })?;
             page.shapes.push(shape)
         } else {
             page.retire(shape.id, shape.data["version"].take())

@@ -1,7 +1,83 @@
 import { expect, test } from 'bun:test'
-import { Mat, TextShapeUtil, toRichText } from 'tldraw'
+import { createShapeId, Mat, TextShapeUtil, toRichText, type Editor, type TLArrowShape, type TLShapeId } from 'tldraw'
 import type { OverlayShape } from '@weft/sync-engine'
+import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
 import { StudioController } from './controller'
+
+test('an unbound end retains only its untouched link to a detached target', () => {
+    const link = { toId: createShapeId('box'), props: { terminal: 'start', normalizedAnchor: { x: 0.5, y: 0.5 },
+        isPrecise: false, isExact: false, snap: 'none' } } as const
+    const props = { start: { x: 4, y: 5 }, end: { x: 120, y: 5 } }
+    const prior: OverlayShape = {
+        shapeId: 'shape:arrow', kind: 'arrow', props: { ...props, weftArrowLinks: [link] },
+        x: 1, y: 2, rotation: 0, renderRevision: '', state: 'live', rendered: [],
+        version: { ts: 1, actor: 'browser' },
+    }
+    const links = (start = props.start, x = 1, detached = true, rotation = prior.rotation) => {
+        const editor = {
+            getBindingsFromShape: () => [],
+            getShapePageTransform: () => Mat.Translate(x, 2).rotate(rotation),
+            getShape: (id: string) => id === link.toId ? { meta: { detached } } : undefined,
+        } as unknown as Editor
+        const arrow = { type: 'arrow', props: { ...props, start, end: { x: 160, y: 0 } } } as TLArrowShape
+        return unpackArrowProps(arrowRecordProps(editor, arrow, prior)).links
+    }
+    expect(links()).toEqual([link])
+    expect(links({ x: 16, y: 5 })).toEqual([])
+    expect(links(props.start, 35)).toEqual([])
+    expect(links(props.start, 1, false)).toEqual([])
+    prior.rotation = 1.5 * Math.PI
+    expect(links()).toEqual([link])
+    expect(links(props.start, 1, true, 0)).toEqual([])
+})
+
+test('a detached arrow never binds to a photo that reused the old editor ID', () => {
+    const arrow = createShapeId('arrow'), old = createShapeId('photo'), actual = createShapeId('reopened')
+    const props = { weftArrowLinks: [{ toId: old, props: {
+        terminal: 'end', normalizedAnchor: { x: 0.25, y: 0.5 }, isPrecise: true, isExact: true, snap: 'edge',
+    } }] }
+    const created: TLShapeId[] = []
+    const editor = {
+        getShape: (id: TLShapeId) => id === arrow ? { id, type: 'arrow', meta: { detached: true } }
+            : { id, type: 'image', meta: { rmBrush: 'rm-image' } },
+        getCurrentPageShapeIds: () => new Set([old, actual, arrow]),
+        getBindingsFromShape: () => [], canBindShapes: () => true,
+        createBinding: ({ toId }: { toId: TLShapeId }) => created.push(toId),
+    } as unknown as Editor
+    restoreArrowLinks(editor, arrow, props, new Map([[old, undefined]]))
+    expect(created).toEqual([])
+    restoreArrowLinks(editor, arrow, props, new Map([[old, actual]]))
+    expect(created).toEqual([actual])
+})
+
+test('pending paint order allows an endpoint to return, but pending arrow edits take precedence', () => {
+    const arrow = createShapeId('arrow'), box = createShapeId('box')
+    const props = { weftArrowLinks: [{ toId: box, props: {
+        terminal: 'start', normalizedAnchor: { x: 0.5, y: 0.5 }, isPrecise: false, isExact: false, snap: 'none',
+    } }] }
+    const pending = new Map()
+    const created: TLShapeId[] = []
+    const controller = Object.assign(Object.create(StudioController.prototype), {
+        session: { currentOverlay: { shapes: [{ shapeId: arrow, kind: 'arrow', props }] } },
+        pending,
+        editor: {
+            getShape: (id: TLShapeId) => ({ id, type: id === arrow ? 'arrow' : 'geo', meta: {} }),
+            getCurrentPageShapeIds: () => new Set([arrow, box]),
+            getBindingsFromShape: () => [], canBindShapes: () => true,
+            createBinding: ({ toId }: { toId: TLShapeId }) => created.push(toId),
+        },
+    })
+    for (const edit of [{ kind: 'delete' }, ...['content', 'deferred', 'drawing'].map(projection => ({ kind: 'overlay', projection }))]) {
+        pending.set(arrow, edit)
+        controller.restoreOverlayArrowLinks()
+        expect(created).toEqual([])
+    }
+    const order = { kind: 'overlay', projection: 'metadata', index: 'a2' }
+    pending.set(arrow, order)
+    controller.restoreOverlayArrowLinks()
+    expect(created).toEqual([box])
+    expect(pending.get(arrow)).toBe(order)
+})
 
 test('a native label change updates the visible text once and replay preserves its derived index', () => {
     const record: OverlayShape = {

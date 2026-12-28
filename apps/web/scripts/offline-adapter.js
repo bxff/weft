@@ -47,7 +47,13 @@ export function withNotebookOfflineManifest(adapter) {
                 manifest[key].dynamicImports?.includes('../../device/revisions/branch-log.ts'))
             add(manifest[client] ? client : shared ?? client)
             add('../../device/target/revisions/weft_revisions_bg.wasm')
-            add('src/lib/tldraw/TldrawApp.tsx')
+            // The page reader shares editor helpers with the main canvas.
+            // Rollup can then key the dynamic entry by its generated chunk.
+            const editor = 'src/lib/tldraw/TldrawApp.tsx'
+            add(Object.keys(manifest).find(key => manifest[key].name === 'TldrawApp' &&
+                manifest[key].isDynamicEntry) ?? editor)
+            // A first native paste must also work after an offline reload.
+            add('src/lib/tldraw/native-page-paste.ts')
             for (const [key, entry] of Object.entries(manifest)) {
                 if (assets.has(`${paths.base}/${entry.file}`)) {
                     add(key)

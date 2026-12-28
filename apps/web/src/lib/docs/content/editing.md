@@ -12,6 +12,7 @@ Try drawing a rectangle in the browser and opening it on your tablet. The tablet
 Click the paper and press **⌘V** on Mac or **Ctrl+V** on Windows or Linux. While you’re typing, paste inserts text at the cursor. **Undo** removes the whole paste.
 
 - <span id="paste-from-tldraw"></span>**tldraw and tldraw Office** keep shapes, labels, strokes and groups editable. Copy arrows with the boxes they connect. Use embedded PNG or JPEG images at full opacity, without crops or links. **Copy as PNG** gives you one picture.
+- **reMarkable files** — In your own library, paste or drop a v6 `.rm` page (up to 32 MiB) or an `.rmdoc` notebook (up to 128 MiB). Use the complete notebook for photos. Choose one page if there are several. Strokes stay editable and typed text becomes a movable box. Weft asks before revealing hidden marks or combining layers. Weft can’t safely copy cropped photos. Remove them from a copy of the page first. Use **Import** for whole notebooks without cropped photos and for PDF or EPUB backgrounds.
 - **Excalidraw** supports basic shapes, labels, lines, arrows and freehand strokes. Styles can differ. Leave out frames and images.
 - **Text and links** stay editable, including numbers, JSON and supported formatting. Links don’t fetch previews. You can also paste one UTF-8 text, Markdown, JSON or Mermaid file up to 256 KiB.
 - **PNG and JPEG** become separate photos, up to 20 MiB each. Weft converts static, self-contained SVGs to PNG and tells you. If a file or drawing selection is unsupported, try copying the supported parts separately.
@@ -25,6 +26,8 @@ Idea --> Draft --> Publish
 ```
 
 To keep the code as text, use **⇧⌘V** or **Ctrl+Shift+V**. To place a paste at the pointer, turn on **Preferences → Paste at cursor**.
+
+If you edit a linked shape’s strokes on the tablet, **Edited on tablet** may appear. **Keep as ink** leaves your changes in place. **Re-attach** previews the editable original before replacing the linked strokes. A native file alone doesn’t contain Weft’s shape links.
 
 ## Find a page
 

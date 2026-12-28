@@ -6,7 +6,14 @@ type PreparedPaste = { notice?: string } & (
     | { type: 'text'; text: string; html?: string }
     | { type: 'diagram'; content: TLContent }
     | { type: 'photos'; files: Blob[] }
+    | { type: 'native-page'; file: File }
 )
+
+export class CanvasPasteError extends Error {}
+
+export function hasNativePage(files: File[]) {
+    return files.some(file => /\.(rm|rmdoc)$/i.test(file.name))
+}
 
 const svgSource = /^\s*(?:<\?xml[^>]*>\s*)?<svg(?:\s|>)/i
 const svgNotice = 'Pasted as a PNG image. SVG paths aren’t editable in Weft.'
@@ -15,6 +22,8 @@ const svgNotice = 'Pasted as a PNG image. SVG paths aren’t editable in Weft.'
  * overlapping bookmarks, and the async browser API can lose file URLs.
  * Read these during the native event, after the SDK's focus checks. */
 export function nativePaste(data: DataTransfer): CanvasPaste | undefined {
+    const files = Array.from(data.files)
+    if (hasNativePage(files)) return { type: 'files', files }
     const html = data.getData('text/html')
     const text = data.getData('text/plain')
     if (html.includes('<div data-tldraw') || text.trimStart().startsWith('<div data-tldraw')) return
@@ -24,7 +33,7 @@ export function nativePaste(data: DataTransfer): CanvasPaste | undefined {
             if (!html && !data.files.length) return { type: 'text', text }
         } catch { /* Let the SDK handle ordinary text. */ }
     }
-    if (data.files.length) return { type: 'files', files: Array.from(data.files) }
+    if (files.length) return { type: 'files', files }
     if (!html && /^\s*(?:https?:\/\/\S+\s+)+https?:\/\/\S+\s*$/i.test(text)) return { type: 'text', text }
     if (html && !text.trim() && /<(?:img|svg)\b/i.test(html)) {
         const template = document.createElement('template')
@@ -45,6 +54,11 @@ export async function prepareCanvasPaste(editor: Editor, input: CanvasPaste, gue
             return { type: 'diagram', content: await diagramContent(editor, { excalidraw: input.content }) }
         case 'files': {
             const [file] = input.files
+            if (file && hasNativePage(input.files)) {
+                if (input.files.length !== 1) throw new CanvasPasteError('Paste one .rm page or .rmdoc notebook at a time.')
+                if (guest) throw new CanvasPasteError('Paste reMarkable pages into a notebook in your own library.')
+                return { type: 'native-page', file }
+            }
             if (!file || input.files.length > editor.options.maxFilesAtOnce) throw Error('Unsupported files')
             if (input.files.length === 1 && (/^text\/(plain|markdown)$/.test(file.type) || /\.(txt|md|mmd|mermaid|json)$/i.test(file.name))) {
                 if (file.size > 256 * 1024) throw Error('Large text file')

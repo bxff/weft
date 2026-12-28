@@ -1,10 +1,12 @@
 import { arrowBindingProps, getArrowInfo, shapeIdValidator, T, type Editor, type TLArrowBinding, type TLArrowShape, type TLShapeId } from 'tldraw'
+import type { OverlayShape } from '@weft/sync-engine'
 
 type Link = Pick<TLArrowBinding, 'toId' | 'props'>
 const storedLinks = 'weftArrowLinks'
 const validLink = T.object({ toId: shapeIdValidator, props: T.object(arrowBindingProps) })
 
-export function arrowRecordProps(editor: Editor, shape: TLArrowShape, previous?: object) {
+export function arrowRecordProps(editor: Editor, shape: TLArrowShape, prior?: OverlayShape) {
+    const previous = prior?.props && typeof prior.props === 'object' ? prior.props : undefined
     const links = editor.getBindingsFromShape<TLArrowBinding>(shape, 'arrow')
     if (!links.length && !(previous && storedLinks in previous)) return shape.props
     const info = links.length ? getArrowInfo(editor, shape) : undefined
@@ -12,8 +14,23 @@ export function arrowRecordProps(editor: Editor, shape: TLArrowShape, previous?:
         const p = info?.isValid && info.bindings[key] ? info[key].point : shape.props[key]
         return { x: p.x, y: p.y }
     }
+    const saved = links.map(({ toId, props }) => ({ toId, props }))
+    // A detached target is temporarily absent from the SDK bindings.
+    // Editing the other end must not forget it. A deliberate move or
+    // replacement of this terminal, however, supersedes the old link.
+    if (prior && previous && saved.length < 2) {
+        const pose = editor.getShapePageTransform(shape)
+        const samePose = Math.abs(pose.e - prior.x) < 1e-6 && Math.abs(pose.f - prior.y) < 1e-6 &&
+            Math.abs(pose.a - Math.cos(prior.rotation)) < 1e-6 && Math.abs(pose.b - Math.sin(prior.rotation)) < 1e-6
+        if (samePose) for (const link of unpackArrowProps(previous).links ?? []) {
+            const key = link.props.terminal
+            const old = (previous as Partial<TLArrowShape['props']>)[key]
+            if (old?.x === shape.props[key].x && old.y === shape.props[key].y &&
+                !saved.some(b => b.props.terminal === key) && editor.getShape(link.toId)?.meta.detached) saved.push(link)
+        }
+    }
     return { ...shape.props, start: point('start'), end: point('end'),
-        [storedLinks]: links.map(({ toId, props }) => ({ toId, props })).sort((a, b) => a.props.terminal.localeCompare(b.props.terminal)) }
+        [storedLinks]: saved.sort((a, b) => a.props.terminal.localeCompare(b.props.terminal)) }
 }
 
 const parsed = new WeakMap<object, { props: object; links?: Link[] }>()
