@@ -595,7 +595,7 @@ async function retireCheckpoint(tx: SQL, user: string, stream: string, ordinal: 
 }
 
 export async function publishCheckpoint(tx: SQL, user: string, stream: string, generation: number, admit: Charge,
-  publication: ReturnType<typeof checkpoint>, initial: string | null = null) {
+  publication: ReturnType<typeof checkpoint>, guard: string | null = null) {
   if (publication.generation !== generation) fail(409, "Refresh key generation");
   const [existing] = await tx`SELECT publication=${publication}::jsonb AS same FROM pack_checkpoints
     WHERE user_id=${user} AND stream=${stream} AND id=${publication.id}`;
@@ -606,13 +606,16 @@ export async function publishCheckpoint(tx: SQL, user: string, stream: string, g
   const refs = [publication.id, ...publication.objects].map(id => ({ id, delta: 0, required: true }));
   // The account write lock serializes publishers. The latest checkpoint
   // is always retained, so the unique index supplies the next ordinal.
-  const [last] = await tx`SELECT coalesce(max(ordinal),0)::text AS n FROM pack_checkpoints
-    WHERE user_id=${user} AND stream=${stream}`;
-  // An import can finish staging after an edit or a regular checkpoint.
-  // Only the first, still-current import index may use this fast path.
-  if (initial !== null && (last.n !== "0" || initial !== await inventoryTag(tx, user, stream)))
-    fail(412, "History changed");
-  const ordinal = BigInt(last.n) + 1n;
+  const [last] = await tx`SELECT id,ordinal::text AS n FROM pack_checkpoints
+    WHERE user_id=${user} AND stream=${stream} ORDER BY ordinal DESC LIMIT 1`;
+  // An initial import names the history alone. A repair also names the
+  // exact latest manifest it inspected. Compare both under the same lock,
+  // before pinning any objects or charging the account.
+  if (guard !== null) {
+    const tag = await inventoryTag(tx, user, stream);
+    if (guard !== (last ? tag + ":" + last.id : tag)) fail(412, "History changed");
+  }
+  const ordinal = BigInt(last?.n ?? "0") + 1n;
   const objects = await pin(tx, user, stream, generation, refs, "checkpoint");
   const freed = await retireCheckpoint(tx, user, stream, olderCheckpoint(ordinal));
   await publish(tx, user, stream, admit, JSON.stringify(publication).length - freed, objects);

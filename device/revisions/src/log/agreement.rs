@@ -3,6 +3,11 @@
 //! encrypted bytes. It cannot use the report as a content fingerprint.
 use super::*;
 
+// Bump when the same signed saves can legitimately produce a different
+// result. Version 2 corrects native text formatting. Save and checkpoint
+// encodings remain readable, so their wire rules must stay independent.
+const AGREEMENT_RULES: u8 = 2;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Agreement {
@@ -63,7 +68,7 @@ impl Log {
             exact.update(&digest);
         }
         Ok(ResultHashes {
-            rules: RULES,
+            rules: AGREEMENT_RULES,
             normalized,
             exact: exact.finalize().into_bytes().into(),
         })
@@ -109,7 +114,7 @@ impl Log {
             &format!("{binding}\n{}", Vault::id(&wire::encode(&data)?)),
             &signature,
         )?;
-        if data.rules != RULES {
+        if data.rules != AGREEMENT_RULES {
             return Ok(Comparison::DifferentVersion);
         }
         let local = self.result_hashes()?;

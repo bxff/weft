@@ -3,6 +3,11 @@
 use super::*;
 use delta::Cached;
 
+#[cfg(all(test, unix, feature = "relay"))]
+mod legacy;
+#[cfg(all(test, unix, feature = "relay"))]
+mod replacement;
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub(super) struct Prefix {
     pub have: Vec<Have>,
@@ -11,13 +16,15 @@ pub(super) struct Prefix {
     pub last: BTreeMap<String, Rank>,
 }
 
+type Origins = BTreeMap<(String, String, u64), (Clock, String)>;
+
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
     rules: u8,
     tag: String,
     hash: String,
     timeline: Vec<(Rank, Receipt)>,
-    origins: BTreeMap<(String, String, u64), (Clock, String)>,
+    origins: Origins,
     prefix: Prefix,
     // Moves need an ordered prefix. Keep field assignments and unresolved
     // inputs when reducing them to their current value would lose evidence.
@@ -31,6 +38,67 @@ struct Signed {
     generation: u32,
     #[serde(with = "serde_bytes")]
     data: Vec<u8>,
+}
+
+#[cfg(all(unix, feature = "relay"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PublicationSummary {
+    Current {
+        have: Vec<Have>,
+        tag: String,
+        count: usize,
+    },
+    Obsolete(RefusedSelection),
+}
+
+// A refused summary cannot contribute coverage or cached pages.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RefusedSelection {
+    pub(super) have: Vec<Have>,
+    tag: String,
+    origins: Origins,
+}
+
+#[cfg(any(target_arch = "wasm32", all(unix, feature = "relay")))]
+impl RefusedSelection {
+    pub(crate) fn check(&self, confirmed: &Log) -> R<()> {
+        if confirmed.prefix.is_some() || !confirmed.can_checkpoint() {
+            return Err(HISTORY);
+        }
+        // Main's fingerprint authenticates the publication receipts. The
+        // inherited clocks and commitments also have to match our replay
+        // of the original merge bodies, even for the very same Main tag.
+        if confirmed.fingerprint(&self.have)? != self.tag {
+            return Err(INVALID);
+        }
+        if self.have == confirmed.index.have {
+            return (self.origins == confirmed.origins)
+                .then_some(())
+                .ok_or(INVALID);
+        }
+        if self
+            .origins
+            .iter()
+            .any(|(at, proof)| confirmed.origins.get(at) != Some(proof))
+        {
+            return Err(INVALID);
+        }
+        // A reduced page can omit its assignment history. Check the
+        // reverse direction against the local publications in this subset
+        // so a missing branch origin cannot evade the comparison above.
+        let scope = confirmed.scope();
+        for (at, row) in confirmed.paths.values().flatten() {
+            if at.stream != scope
+                && row.publications.iter().any(|p| p.in_set(&self.have))
+                && !self
+                    .origins
+                    .contains_key(&(at.stream.clone(), at.writer.clone(), at.seq))
+            {
+                return Err(INVALID);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn signature(scope: &str, who: &str, generation: u32, data: &[u8]) -> String {
@@ -49,6 +117,24 @@ impl Log {
             && self.waiting.is_empty()
             && self.fork.is_none()
             && !self.timeline.is_empty()
+    }
+
+    // pending_keys() already materializes these pages during an ordinary
+    // exchange. Only look for existing witnesses, never decode an entire
+    // notebook again just to schedule idle work.
+    #[cfg(any(target_arch = "wasm32", all(unix, feature = "relay")))]
+    pub(crate) fn revised_projection(&self) -> bool {
+        self.generation() > 0
+            || self
+                .paths
+                .range("native/".to_owned()..)
+                .next()
+                .is_some_and(|(name, _)| name.starts_with("native/"))
+            || self
+                .cache
+                .borrow()
+                .values()
+                .any(|v| matches!(v, Cached::Page(page) if page.extended_evidence()))
     }
 
     pub fn checkpoint(&self, seed: &[u8; 32], generation: u32) -> R<(Checkpoint, Objects)> {
@@ -184,7 +270,81 @@ impl Log {
         wire::frame_refs(&self.vault, "weft/snapshot/3", manifest)
     }
 
+    #[cfg(all(unix, feature = "relay"))]
+    pub(crate) fn summary_for_publication(
+        &mut self,
+        id: &str,
+        objects: &Objects,
+    ) -> R<PublicationSummary> {
+        match self.check_and_resume(id, objects, true)? {
+            Some(selection) => Ok(PublicationSummary::Obsolete(selection)),
+            None => Ok(PublicationSummary::Current {
+                have: self.have(),
+                tag: self.tag(),
+                count: self.timeline.len(),
+            }),
+        }
+    }
+
     pub fn resume(&mut self, id: &str, objects: &Objects) -> R<()> {
+        match self.check_and_resume(id, objects, false)? {
+            None => Ok(()),
+            Some(_) => Err(HISTORY),
+        }
+    }
+
+    // Inherited changes retain their branch rank. Main authenticates the
+    // publication that carried them, so the source and the signed receipt
+    // need not have the same rank. Mirror the checks in receive().
+    fn published_original(&self, scope: &str, key: &str) -> bool {
+        let Some(path) = self.paths.get(key) else {
+            return false;
+        };
+        let mut original = false;
+        for (at, row) in path {
+            let Change::Native(edit) = &row.data else {
+                continue;
+            };
+            if row.archive {
+                continue;
+            }
+            let origin = (at.stream.clone(), at.writer.clone(), at.seq);
+            if !at.valid()
+                || self
+                    .origins
+                    .get(&origin)
+                    .is_none_or(|(clock, id)| *clock != at.clock || !identifier(id, 64))
+                || row.publications.is_empty()
+            {
+                return false;
+            }
+            for published in &row.publications {
+                let Some(receipt) = self.timeline.get(published) else {
+                    return false;
+                };
+                if !receipt.changed.iter().any(|name| name == key)
+                    || at != published
+                        && (at.stream == scope
+                            || at.clock >= published.clock
+                            || !matches!(
+                                receipt.kind.as_str(),
+                                "update" | "merge" | "guest" | "import"
+                            ))
+                {
+                    return false;
+                }
+            }
+            original |= edit.original().is_some();
+        }
+        original
+    }
+
+    pub(super) fn check_and_resume(
+        &mut self,
+        id: &str,
+        objects: &Objects,
+        for_publication: bool,
+    ) -> R<Option<RefusedSelection>> {
         if !self.timeline.is_empty() {
             return Err(HISTORY);
         }
@@ -200,11 +360,6 @@ impl Log {
         )?;
         let snapshot: Snapshot = wire::decode(&signed.data)?;
         if snapshot.rules != RULES
-            || snapshot
-                .prefix
-                .values
-                .values()
-                .any(|v| matches!(v, Cached::Page(page) if page.needs_original_replay()))
             || snapshot.history.values().any(|path| {
                 path.values()
                     .any(|v| matches!(v.data, Change::ArchiveAppend(..)))
@@ -212,7 +367,33 @@ impl Log {
         {
             return Err(HISTORY);
         }
+        // The signed account generation can advance independently of
+        // this notebook's key. Verify its state hash with the key that
+        // authenticated the manifest. A superseded key can authorize no
+        // live prefix, only a check against a separate replay of originals.
+        let key = self.vault.generation(sealed)?;
+        let mut obsolete = key + 1 != self.vault.keys.len();
+        if obsolete && !for_publication {
+            return Err(HISTORY);
+        }
+        for value in snapshot.prefix.values.values() {
+            let Cached::Page(page) = value else { continue };
+            if page.needs_original_replay() {
+                // Either this predates movement witnesses or the prior
+                // projection is internally consistent. A broken modern
+                // witness never authorizes an early replacement.
+                if !for_publication
+                    || page.has_omitted_format()
+                    || !page.predates_move_evidence()
+                        && ink::native_apply(Some(page), &[]).as_ref() != Some(page)
+                {
+                    return Err(HISTORY);
+                }
+                obsolete = true;
+            }
+        }
         let mut result = Self::new(self.vault.clone());
+        result.vault.keys.truncate(key + 1);
         result.paths = snapshot.history;
         for (rank, receipt) in snapshot.timeline {
             if rank.stream != scope
@@ -246,22 +427,64 @@ impl Log {
             // resource to its last value. Replay its signed saves before
             // deciding whether it is safe to omit from installation.
             if name.starts_with("native/") {
-                return Err(HISTORY);
+                if !for_publication {
+                    return Err(HISTORY);
+                }
+                obsolete = true;
             }
             if !key_ok(name) || result.paths.insert(name.clone(), Path::new()).is_some() {
                 return Err(INVALID);
             }
         }
         result.prefix = Some(snapshot.prefix);
-        if result.state_hash()? != snapshot.hash {
+        let matches = result.state_hash()? == snapshot.hash;
+        if !matches && !for_publication {
             return Err(INVALID);
         }
         // Earlier summaries can retain the marker but lose the signed page
         // that owned it. Request the original saves before classifying it.
         if result.folded_photo_evidence() {
-            return Err(HISTORY);
+            if !for_publication {
+                return Err(HISTORY);
+            }
+            obsolete = true;
+        }
+        if !matches || obsolete {
+            // Never credit a refused summary with even one receipt. Check
+            // its origins before permitting publication from another log.
+            if !result.can_checkpoint()
+                || !identifier(&snapshot.hash, 64)
+                || result.timeline.iter().any(|(rank, receipt)| {
+                    result
+                        .origins
+                        .get(&(rank.stream.clone(), rank.writer.clone(), rank.seq))
+                        .is_none_or(|(clock, id)| *clock != rank.clock || id != &receipt.id)
+                })
+            {
+                return Err(INVALID);
+            }
+            if !matches {
+                // With retained ink (overlays, PDFs, backups), only the
+                // signed hash records the old projection. Require the
+                // replay itself to prove an omitted command starting
+                // from an original, never a witness in a cached prefix.
+                let rewritten = result.cache.borrow().iter().any(|(key, value)| {
+                    matches!(value, Cached::Page(page) if page.has_omitted_format())
+                        && key.ends_with("/ink")
+                        && result.base(key).is_none()
+                        && result.published_original(&scope, key)
+                });
+                if !rewritten {
+                    return Err(INVALID);
+                }
+            }
+            return Ok(Some(RefusedSelection {
+                have: result.index.have,
+                tag: snapshot.tag,
+                origins: result.origins,
+            }));
         }
         *self = result;
-        Ok(())
+        Ok(None)
     }
 }

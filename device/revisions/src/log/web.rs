@@ -181,6 +181,22 @@ impl EncryptedCheckpoint {
 #[wasm_bindgen]
 pub struct ClientLog(Log, Option<(wire::Chunks, Vec<u8>)>);
 
+// Keep the authenticated selection opaque. It cannot contribute a receipt,
+// a drawing, or a save to the live log. Only originals can verify it.
+#[wasm_bindgen]
+pub struct ObsoleteCheckpoint(String, checkpoint::RefusedSelection);
+
+#[wasm_bindgen]
+impl ObsoleteCheckpoint {
+    pub fn verified_by(&self, log: &ClientLog) -> bool {
+        self.0 == log.0.scope() && self.1.check(&log.0).is_ok()
+    }
+
+    pub fn covered_by(&self, available: &str) -> R<bool> {
+        Ok(missing(&self.1.have, &parse::<Vec<Have>>(available)?)?.is_empty())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Reservation {
@@ -637,6 +653,9 @@ impl ClientLog {
             .reseal(&key, generation, &s, &objects.0)
             .map(Outgoing)
     }
+    pub fn revised_projection(&self) -> bool {
+        self.0.revised_projection()
+    }
     pub fn can_checkpoint(&self) -> bool {
         self.0.can_checkpoint()
     }
@@ -648,20 +667,46 @@ impl ClientLog {
         self.0.checkpoint_objects(id, bytes)
     }
     pub fn resume(&mut self, id: &str, objects: &Blobs, available: Option<String>) -> R<()> {
+        self.resume_checked(id, objects, available, false)
+            .map(|_| ())
+    }
+    pub fn resume_or_obsolete(
+        &mut self,
+        id: &str,
+        objects: &Blobs,
+        available: Option<String>,
+    ) -> R<Option<ObsoleteCheckpoint>> {
+        self.resume_checked(id, objects, available, true)
+    }
+    fn resume_checked(
+        &mut self,
+        id: &str,
+        objects: &Blobs,
+        available: Option<String>,
+        for_publication: bool,
+    ) -> R<Option<ObsoleteCheckpoint>> {
         if !self.0.timeline.is_empty() {
             return Err(HISTORY);
         }
-        // Validate a remote snapshot before adopting its state. A stale
-        // inventory can list an index built from a newer selection.
+        // A relay inventory can list an index newer than the available
+        // saves. Apply the same coverage check to either kind of summary.
         let mut candidate = Self::new(&self.0.vault);
-        candidate.0.resume(id, &objects.0)?;
+        let obsolete = candidate
+            .0
+            .check_and_resume(id, &objects.0, for_publication)?;
         if let Some(ranges) = available {
-            if !candidate.checkpoint_covered(&ranges)? {
+            let have = obsolete
+                .as_ref()
+                .map_or(&candidate.0.index.have, |old| &old.have);
+            if !missing(have, &parse::<Vec<Have>>(&ranges)?)?.is_empty() {
                 return Err(HISTORY);
             }
         }
+        if let Some(selection) = obsolete {
+            return Ok(Some(ObsoleteCheckpoint(self.0.scope(), selection)));
+        }
         *self = candidate;
-        Ok(())
+        Ok(None)
     }
     // Only the verified prefix is confirmed by the checkpoint. Later
     // entries in the live inventory can include local, unsent changes.
