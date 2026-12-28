@@ -33,6 +33,25 @@ function stroke(
   };
 }
 
+test("a stationary marker or brush keeps the last nib setting before the first edge", async () => {
+  const { compiledInk } = await import("../src/paper-pro/compiled-ink");
+  const paint = compiledInk(new WebAssembly.Module(await Bun.file(new URL("../native/ink.wasm", import.meta.url)).arrayBuffer()));
+  for (const tool of [Pen.MARKER_2, Pen.PAINTBRUSH_2]) {
+    const { line } = stroke(tool);
+    const [start, ...tail] = line.points;
+    const first = { ...start!, width: 104, pressure: 255, speed: 6 };
+    const parked = { ...first, width: 4, pressure: 1, speed: 200 };
+    const actual = [{ line: { ...line, startingLength: 9.375, points: [parked, parked, first, ...tail] } }];
+    const moving = [{ line: { ...line, startingLength: 9.375, points: [first, ...tail] } }];
+    for (const landscape of [false, true]) {
+      const view = { ...camera, landscape };
+      const expected = rasterizePaperProInk(moving, view);
+      expect(rasterizePaperProInk(actual, view)).toEqual(expected);
+      expect(paint(actual, view)).toEqual(expected);
+    }
+  }
+});
+
 test("pencil grain follows the text anchor without changing the stored points", () => {
   const { line } = stroke(PaperProPen.PENCIL_2);
   const original = structuredClone(line);

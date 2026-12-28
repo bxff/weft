@@ -539,8 +539,10 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
             continue;
         }
         float dx = s.x - prev.x, dy = s.y - prev.y, dist = __builtin_sqrtf(madd(dx, dx, dy * dy));
-        if (!dist)
+        if (!dist) {
+            if (!active && grain(v->brush)) first = prev = s;
             continue;
+        }
         length += dist;
         s.len = length;
         float nx = -dy / dist, ny = dx / dist;

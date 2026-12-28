@@ -215,7 +215,15 @@ export function grainStrokeSpans(
         const dx = f32(point.x - previous.x);
         const dy = f32(point.y - previous.y);
         const length = f32(Math.sqrt(multiplyAdd(dx, dx, f32(dy * dy))));
-        if (!length) continue;
+        if (!length) {
+          // Pressure, width and speed can change while the nib is still
+          // stationary. Only the samples before the first edge replace it.
+          if (!previousSection) {
+            point.length = previous.length;
+            previous = point;
+          }
+          continue;
+        }
         point.length = f32(previous.length + length);
         const nx = f32(-dy / length);
         const ny = f32(dx / length);
