@@ -151,8 +151,8 @@ test('task toolbar, checked shortcut and third-level items survive a fresh profi
     })
 })
 
-async function importRows(page: Page, styles: number[], depths: (number | undefined)[] = [], sizes: (number | undefined)[] = []) {
-    await createLibrary(page)
+async function openRows(page: Page, styles: number[], depths: (number | undefined)[] = [], sizes: (number | undefined)[] = []) {
+    const key = await createLibrary(page)
     const authorUuid = crypto.randomUUID()
     const doc = RmDocument.empty(authorUuid)
     createRootText(doc, { width: 936 })
@@ -166,8 +166,66 @@ async function importRows(page: Page, styles: number[], depths: (number | undefi
     const buffer = Buffer.from(doc.serialize())
     await page.getByLabel('Import files').setInputFiles({ name: 'Structures.rm', mimeType: 'application/octet-stream', buffer })
     await openEditor(page, 'Structures')
+    return { lines, key, buffer }
+}
+
+async function importRows(page: Page, styles: number[], depths: (number | undefined)[] = [], sizes: (number | undefined)[] = []) {
+    const { lines } = await openRows(page, styles, depths, sizes)
     return { lines, start: await read(page) }
 }
+
+test('preserve imported styles until Keep headings, then survive native save, Undo, Redo and a fresh client', async ({ page, browser }) => {
+    const styles = [2, 3, 7, 10, 7, 2, 1]
+    const depths = [0, 0, 2, 1, 2, 1, undefined]
+    const sizes = [1, 2, 1, 2, 3, undefined, 1]
+    const { key, buffer, lines } = await openRows(page, styles, depths, sizes)
+    const action = page.getByRole('button', { name: 'Keep headings' })
+    const inspect = (bytes: Uint8Array) => {
+        const doc = RmDocument.parse(bytes, { strictFraming: true })
+        const root = doc.rootTextBlock!.text
+        const refs = new RefResolver(doc)
+        return {
+            rows: linearizeRootText(root).map(p => [p.style, p.sizeCode, p.indentLevel, p.spans]),
+            // Library import can renumber author slots. Identity is UUID plus clock.
+            ids: rootTextCharPositions(root).map(c => {
+                const id = refs.toRef(c.id)
+                if (!id) throw Error('Unknown character author')
+                return id
+            }),
+        }
+    }
+    const before = inspect(buffer)
+    await expect(action).toBeVisible()
+    const raw = await downloadProjection(page)
+    expect(inspect(raw.bytes)).toEqual(before)
+    if (raw.resaved) {
+        // This is the stock rewrite the notice promises to prevent.
+        expect(inspect(raw.resaved).rows.slice(0, 4).map(r => r.slice(0, 3))).toEqual([
+            [2, undefined, 0], [3, undefined, 0], [2, undefined, 2], [3, undefined, 1],
+        ])
+    }
+    await action.click()
+    await expect(action).toHaveCount(0)
+    await syncEditor(page)
+    const repaired = await read(page)
+    expect(repaired).toMatchObject({
+        lines, styles: [2, 3, 2, 3, 7, 2, 1],
+        depths: [undefined, undefined, undefined, undefined, 2, 1, undefined],
+        sizes: [undefined, undefined, undefined, undefined, 3, undefined, 1],
+    })
+    await page.evaluate(() => { (window as unknown as Debug).editor.undo() })
+    await expect(action).toBeVisible()
+    await syncEditor(page)
+    expect(inspect((await downloadProjection(page)).bytes)).toEqual(before)
+    await page.evaluate(() => { (window as unknown as Debug).editor.redo() })
+    await expect(action).toHaveCount(0)
+    await syncEditor(page)
+    expect(await read(page)).toEqual(repaired)
+    await freshEditor(browser, key, 'Structures', async other => {
+        await expect(other.getByRole('button', { name: 'Keep headings' })).toHaveCount(0)
+        expect(await read(other)).toEqual(repaired)
+    })
+})
 
 test('mixed native parents, skipped levels, explicit zero and numbering keep their positions and IDs', async ({ page }) => {
     const styles = [4, 9, 11, 5, 8, 10, 11, 10, 7, 11, 7, 1]

@@ -153,13 +153,23 @@ export function listForKind(kind: NodeKind): DeviceList | undefined {
     if (kind === 'bullet' || kind === 'bullet2') return 'bulletList'
 }
 
-export function paragraphsToRichText(paragraphs: TextParagraph[]): TLRichText {
+// The stock writer converts size 1/2 to style 2/3 but leaves a hidden
+// list property behind. On the next read even an explicit zero wins.
+export function unstableHeading(p: Pick<TextParagraph, 'sizeCode' | 'indentLevel'>) {
+    return (p.sizeCode === 1 || p.sizeCode === 2) && p.indentLevel !== undefined
+}
+
+export function paragraphsToRichText(paragraphs: TextParagraph[], options?: { keepHeadings: true }): TLRichText {
     return deviceBlocksToRichText(paragraphs.map(p => {
         const kind = nodeKindForParagraph(p)
         const block = paragraphNode(p)
         if (kind === 'heading1' || kind === 'heading2' || kind === 'heading3') {
             block.type = 'heading'
-            block.attrs = { level: headingLevel[kind], deviceStyle: p.style }
+            // A deliberate repair must create an SDK history edge even when
+            // the rendered heading and its legacy style number stay the same.
+            block.attrs = options?.keepHeadings && unstableHeading(p)
+                ? { level: headingLevel[kind] }
+                : { level: headingLevel[kind], deviceStyle: p.style }
         }
         return { kind, depth: listDepthForParagraph(p, kind), block }
     }))

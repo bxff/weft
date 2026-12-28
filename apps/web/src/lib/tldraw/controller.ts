@@ -84,6 +84,7 @@ import {
     paragraphsToRichText,
     richTextToLines,
     styleForNodeKind,
+    unstableHeading,
     listDepthForParagraph,
     type RichLine,
 } from './device-text-richtext'
@@ -191,8 +192,28 @@ function overlayShapeType({ kind, props }: OverlayShape): TLShape['type'] {
 export type PaintStroke = NativeStroke & { source: Line }
 export type DeviceTextConflict = { text: string; richText: TLRichText; problem?: string; editable?: boolean }
 type TextProjection = { state: symbol; richText: TLRichText }
-type TextCommand = { richText: TLRichText } & ({ base: TextProjection | null } | { from: TLRichText })
+type TextCommand = { richText: TLRichText } & ({ base: TextProjection | null; keepHeadings?: true } | { from: TLRichText })
 type RootTextEdit = Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>
+
+// Undo remembers the live style of each paragraph. A conflicting style
+// left on a deleted opener would otherwise be overwritten irreversibly.
+export function headingRisk(text: Text, rows: TextParagraph[]): number | 'blocked' {
+    const count = rows.filter(unstableHeading).length
+    if (!count) return 0
+    for (const [i, keys] of paragraphStyleShadows(text)) {
+        const row = rows[i]
+        if (!row) continue
+        for (const key of keys) {
+            const shadow = text.styles.get(key)
+            const extra = parseStyleExtra(shadow?.extra)
+            if (shadow?.value !== row.style || (extra.get(2) ?? 0) !== (row.sizeCode ?? 0) ||
+                extra.get(3) !== row.indentLevel) return 'blocked'
+        }
+    }
+    if (rows.some(p => p.spans.some(s => s.text.includes('\uFFFD'))) &&
+        rootTextCharPositions(text).some(c => c.displayOnly)) return 'blocked'
+    return count
+}
 
 function plainParagraph(line: RichLine) {
     return line.kind === 'paragraph' && (line.deviceStyle === null || line.deviceStyle === 0 || line.deviceStyle === 1) &&
@@ -247,6 +268,7 @@ export interface ControllerOptions {
     clientId: string
     fonts: ProjectionFontLoader
     onHiddenText?: (hidden: boolean) => void
+    onUnstableHeadings?: (count: ReturnType<typeof headingRisk>) => void
     onDeviceTextConflict?: (draft: DeviceTextConflict | null) => void
 }
 
@@ -2306,11 +2328,13 @@ export class StudioController {
         this.opts.onHiddenText?.(!!block && !text)
         const existing = this.editor.getShape(id)
         if (!text || !block) {
+            this.opts.onUnstableHeadings?.(0)
             this.projectedDeviceText = null
             if (existing) this.remote(() => this.editor.deleteShapes([id]))
             return
         }
         const paragraphs = linearizeRootText(text)
+        this.opts.onUnstableHeadings?.(headingRisk(text, paragraphs))
         const richText = paragraphsToRichText(paragraphs)
         const measure = canvasMeasure()
         const layout = layoutText(paragraphs, text.width, measure)
@@ -2398,6 +2422,28 @@ export class StudioController {
     private setDeviceTextConflict(conflict: StudioController['deviceTextConflict']): void {
         this.deviceTextConflict = conflict
         if (!this.disposed) this.opts.onDeviceTextConflict?.(conflict)
+    }
+
+    // Only an explicit user action should remove imported list properties.
+    // Use the same local journal, identity check and Undo as a text edit.
+    async keepDeviceHeadings(): Promise<void> {
+        const id = 'shape:device-text' as TLShapeId
+        const base = this.projectedDeviceText
+        if (!base || this.disposed || !this.opts.notebook.current() || !this.canEditDeviceText ||
+            this.editor.getIsReadonly() || this.editor.getEditingShapeId()) return
+        const text = this.session.visibleText
+        const shape = this.editor.getShape(id)
+        if (!text || shape?.type !== 'device-text' || shape.isLocked || shape.props.richText !== base.richText ||
+            this.textHistory.observe(this.session.document) !== base.state) return
+        const rows = linearizeRootText(text)
+        const risk = headingRisk(text, rows)
+        if (risk === 'blocked' || !risk) return
+        const richText = paragraphsToRichText(rows, { keepHeadings: true })
+        this.startDeviceTextEdit()
+        this.editor.updateShape({ id, type: 'device-text', props: { richText } })
+        const next = this.editor.getShape(id)
+        if (next?.type !== 'device-text' || next.props.richText === base.richText) return
+        await this.queueText({ base, richText: next.props.richText, keepHeadings: true })
     }
 
     startDeviceTextEdit() {
@@ -2493,6 +2539,10 @@ export class StudioController {
                 const { base } = command
                 if (base ? base.state !== this.textHistory.observe(before) : !!current) {
                     return !base || !isEqual(lines, richTextToLines(base.richText))
+                }
+                if (command.keepHeadings && current) {
+                    restore = linearizeRootText(current.text).map(p => unstableHeading(p)
+                        ? { style: p.sizeCode === 1 ? 2 : 3 } : p)
                 }
                 const original = pageText(before)
                 // A stored U+FFFD is ordinary text. Only a projected
