@@ -12,6 +12,7 @@ import {
 } from '@weft/rm-format'
 import { placeNativeLine, rasterizePaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
 import { view } from './text-view'
+import { canTranslateInk } from '@weft/sync-engine'
 import { addInkGroup } from '../../../../fixtures/text-group'
 
 const author = { authorUuid: '88d9ec19-979a-4d44-8056-bfd889d42f93' }
@@ -132,6 +133,37 @@ test('accepting a drag keeps the exact paint already sent to the worker', () => 
             expect(saved).toBe(preview)
         }
     }
+})
+
+test('native translation requires a known complete sample format and colour tag', () => {
+    const doc = anchored(Pen.PENCIL_2, 8, 464, 0, 10, 0)
+    const row = doc.blocks.find(b => b.type === 'sceneLineItem')!
+    expect(canTranslateInk(row)).toBe(true)
+    expect(canTranslateInk({ ...row, version: { min: 0, current: 3 } })).toBe(false)
+    expect(canTranslateInk({ ...row, headerExtension: Uint8Array.of(1) })).toBe(false)
+    expect(canTranslateInk({ ...row, extraData: Uint8Array.of(1) })).toBe(false)
+    for (const tail of [[0x84], [0x84, 1, 0], [0x94, 1, 1, 2, 3, 4], [0x84, 1, 1, 2, 3, 4, 5]]) {
+        expect(canTranslateInk({ ...row, extraValueData: Uint8Array.from(tail) })).toBe(false)
+    }
+    expect(canTranslateInk({ ...row, extraValueData: Uint8Array.of(0x84, 1, 1, 2, 3, 4) })).toBe(true)
+})
+
+test('Undo retains fractional native samples when a drag accompanies the restore', () => {
+    const initial = anchored(Pen.FINELINER_2, 15.875, 464, 0, 7.078125, 5.1328125)
+    const row = initial.blocks.find(b => b.type === 'sceneLineItem')!
+    row.version = { min: 0, current: 1 }
+    for (const p of row.line!.points) Object.assign(p, { speed: 70.375, direction: 10.125, pressure: 80.875, width: 15.875 })
+    const doc = RmDocument.parse(initial.serialize())
+    const source = doc.blocks.find(b => b.type === 'sceneLineItem')!.line!
+    const live = view(doc, author)
+    live.refresh()
+    const move = live.replace('restore-ink', 2, 0)
+    move.accept()
+    const saved = RmDocument.parse(doc.serialize()).blocks.find(b => b.type === 'sceneLineItem' && b.line)
+    expect(saved?.type === 'sceneLineItem' && saved.line?.points).toEqual(source.points.map(p => ({ ...p, x: p.x + 2 })))
+    live.move(2, 0).accept()
+    const again = RmDocument.parse(doc.serialize()).blocks.find(b => b.type === 'sceneLineItem' && b.line)
+    expect(again?.type === 'sceneLineItem' && again.line?.points).toEqual(source.points.map(p => ({ ...p, x: p.x + 4 })))
 })
 
 test('a drag while Undo is restoring a line survives the journal acknowledgement', () => {

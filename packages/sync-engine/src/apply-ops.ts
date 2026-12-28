@@ -273,6 +273,18 @@ function writeInkColor(block: SceneLineItemBlock, argb?: number) {
     block.extraValueData = data.getBytes()
 }
 
+/** A plain move can reuse v1 float samples or v2 packed samples verbatim.
+ * An optional ARGB tag is independent of point geometry. */
+export function canTranslateInk(block: SceneLineItemBlock): boolean {
+    const { min, current } = block.version
+    if (min > 1 || (current !== 1 && current !== 2) || block.headerExtension?.length || block.extraData.length) return false
+    if (!block.extraValueData.length) return true
+    const data = new DataStream(block.extraValueData)
+    if (!data.checkTag(8, TagType.Byte4)) return false
+    data.readTag(8, TagType.Byte4)
+    return data.remaining() === 4
+}
+
 function requireImageQuad(vertices: number[], indices: number[]) {
     if (!imageCorners(vertices, indices)) throw Error('Invalid image placement')
 }
@@ -821,8 +833,12 @@ function applyLocalOps(
                     const owner = { authorUuid: opts.authorUuid, parentId: block.parentId }
                     const restored = source.kind === 'line' ? doc.appendLine(nativeCopy(source), owner)
                         : doc.appendImage(source, owner)
-                    if (restored.type === 'sceneLineItem') writeInkColor(restored, op.argb)
-                    else if (block.type === 'sceneImageItem' && extra) keepImageFields(restored, block, extra)
+                    if (restored.type === 'sceneLineItem') {
+                        // The erased record still identifies v1's floating-point pen samples.
+                        // Writing them as packed v2 integers would change the stroke on reopen.
+                        if (block.version.current === 1) restored.version = block.version
+                        writeInkColor(restored, op.argb)
+                    } else if (block.type === 'sceneImageItem' && extra) keepImageFields(restored, block, extra)
                     if (op.type === 'restore-ink' && !op.paint) paintOrder(doc)(block, restored)
                     bind(op, restored)
                     break
@@ -917,8 +933,8 @@ function applyLocalOps(
                             if (!id) continue
                             const block = items.line(id)
                             if (!block || block.deletedLength > 0 || !block.line) continue
-                            const translation = block.version.current === 2 && !block.extraData.length &&
-                                (move.exactTranslation || block.version.min === 0 && !block.extraValueData.length) ? it.translation : undefined
+                            const translation = it.translation && (canTranslateInk(block) ||
+                                (move.exactTranslation && block.version.current === 2 && !block.extraData.length)) ? it.translation : undefined
                             const points = translation
                                 ? block.line.points.map((point) => ({
                                     ...point,

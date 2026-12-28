@@ -34,6 +34,7 @@ import {
 } from 'tldraw'
 import {
     OfflineSession,
+    canTranslateInk,
     hasLayer,
     itemRefKey,
     layerIdToRef,
@@ -3111,11 +3112,10 @@ export class StudioController {
             const id = ref && resolver.toId(ref)
             const block = id ? moves.size > 1 ? lines.get(crdtIdKey(id)) : doc.findLineItem(id) : null
             if (key && (!block?.line || block.deletedLength > 0)) continue
-            // Portable replay can represent a plain v2 block exactly.
-            // Other native records still use the existing transform path.
+            // Read movement from the gesture. Rebuilding points from the
+            // editor shape would also quantize the pen's original samples.
             if (key && ref && block?.line && before && before.parentId === shape.parentId && before.rotation === shape.rotation &&
-                sameNativeShapeGeometry(before, shape) && block.version.min === 0 && block.version.current === 2 &&
-                block.extraData.length === 0 && block.extraValueData.length === 0) {
+                sameNativeShapeGeometry(before, shape) && canTranslateInk(block)) {
                 const dx = shape.x - before.x
                 const dy = shape.y - before.y
                 if (dx !== 0 || dy !== 0) {
@@ -3161,7 +3161,13 @@ export class StudioController {
                 if (restore?.source.kind === 'line') {
                     const binding = this.erased.get(shapeId)?.binding
                     if (binding?.x !== undefined && binding.y !== undefined && binding.path === shape.props.segments[0]!.path) {
-                        positions = { x: binding.x, y: binding.y, xy: restore.source.points.flatMap(p => [p.x, p.y]) }
+                        // A drag during Undo changes only position. Preserve the original
+                        // pen samples, including v1 widths and pressures.
+                        const dx = (xf.e - binding.x) / RM_SCALE
+                        const dy = (xf.f - binding.y) / RM_SCALE
+                        const points = restore.source.points.map(p => ({ ...p, x: p.x + dx, y: p.y + dy }))
+                        placements.set(shapeId, { ...restore, source: { ...restore.source, points } })
+                        continue
                     }
                 } else if (shape.meta.weftCopyOf) {
                     positions = readPositions(shape, rel.length)

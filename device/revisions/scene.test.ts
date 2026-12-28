@@ -1,3 +1,5 @@
+import { applyOps } from '../../packages/sync-engine/src/apply-ops'
+import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { flowSeeds } from '../../scripts/flow-seeds'
 import { typedPageFlow } from '../../packages/rm-format/test/typed-page-flow'
 import { nativePage, widthPage } from '../../packages/rm-format/test/column-fixtures'
@@ -32,6 +34,84 @@ function branches(initial = RmDocument.empty(owner)) {
 
 const inkKey = owner + '/ink'
 const overlayKey = owner + '/overlay'
+
+test('Undo and copy keep native pen samples through signed delivery and a resumed checkpoint', () => {
+    for (const min of [0, 1]) for (const current of [1, 2]) for (const tool of [12, 13, 14, 15, 16, 17, 18, 21, 23]) {
+        const initial = RmDocument.empty(owner)
+        const fraction = current === 1 ? 0.875 : 0
+        const stroke = initial.appendLine({
+            ...line(0), tool, points: Array.from({ length: 3 }, (_, i) => ({
+                x: i * 7.078125, y: i * 5.1328125, speed: 70 + i + fraction,
+                direction: 10 + i + fraction, pressure: 80 + i + fraction, width: 15 + i + fraction,
+            })),
+        }, { authorUuid: owner })
+        stroke.version = { min, current }
+        using vault = new Vault(uuidToBytesLE(owner), Vault.generate_key())
+        using main = new ClientLog(vault)
+        using cold = new ClientLog(vault)
+        using resumed = new ClientLog(vault)
+        using blobs = new Blobs()
+        const history: string[] = []
+        const seed = () => Buffer.from(Vault.generate_key()).toString('hex')
+        const save = (before: Uint8Array | undefined, doc: RmDocument) => {
+            const edit = new EditSet()
+            edit.put(inkKey, before, doc.serialize())
+            const writer = { seed: seed(), seq: 1, previous: [0, 0], now: history.length + 1, generation: 0, kind: 'edit' }
+            const outgoing = main.prepare(JSON.stringify(writer), edit, '')
+            const signed = outgoing.save()
+            using data = outgoing.blobs()
+            for (const id of data.ids()) blobs.add(id, data.take(id))
+            expect(main.receive(signed, blobs)).toBeTrue()
+            history.push(signed)
+            return main.read('', inkKey, blobs)!
+        }
+        const first = save(undefined, initial)
+        const doc = RmDocument.parse(first)
+        const original = live(doc)[0]!
+        const source = original.line!
+        const item = new RefResolver(doc).toRef(original.itemId)!
+        applyOps(doc, { shapes: [] }, [{ type: 'remove-ink', items: [item] }], { authorUuid: tablet })
+        let bytes = save(first, doc)
+        const snapshot = main.checkpoint(seed(), 0)
+        const id = JSON.parse(snapshot.info()).id
+        using parts = snapshot.blobs()
+        resumed.resume(id, parts)
+        for (const type of ['restore-ink', 'copy-ink'] as const) {
+            const page = RmDocument.parse(bytes)
+            const ref = type === 'restore-ink' ? item : new RefResolver(page).toRef(live(page)[0]!.itemId)!
+            applyOps(page, { shapes: [] }, [{ type, item: ref, source, argb: min ? 0x808000ff : undefined }], { authorUuid: relay })
+            bytes = save(bytes, page)
+            for (const mark of live(RmDocument.parse(bytes))) {
+                expect(mark.version.current).toBe(current)
+                expect(mark.line).toEqual({ ...source, timestamp: mark.itemId })
+            }
+        }
+        const drag = RmDocument.parse(bytes)
+        const refs = new RefResolver(drag)
+        const items = live(drag).map(mark => ({
+            ref: refs.toRef(mark.itemId)!, points: source.points, translation: { x: 2, y: 0 },
+        }))
+        applyOps(drag, { shapes: [] }, [{ type: 'transform-ink', items }], { authorUuid: relay })
+        bytes = save(bytes, drag)
+        for (const signed of history.slice(2).reverse()) expect(resumed.receive(signed, blobs)).toBeTrue()
+        for (const signed of history.reverse()) {
+            expect(cold.receive(signed, blobs)).toBeTrue()
+            expect(cold.receive(signed, blobs)).toBeFalse()
+        }
+        for (const replica of [main, cold, resumed]) {
+            expect(replica.pending()).toEqual([])
+            expect(replica.read('', inkKey, blobs)).toEqual(bytes)
+        }
+        const marks = live(RmDocument.parse(bytes))
+        expect(marks).toHaveLength(2)
+        for (const mark of marks) {
+            expect(mark.version.current).toBe(current)
+            expect(mark.line!.points).toEqual(source.points.map(p => ({ ...p, x: p.x + 2 })))
+            expect(mark.line!.tool).toBe(tool)
+            expect(mark.extraValueData.length > 0).toBe(min === 1)
+        }
+    }
+})
 
 test('signed replay and checkpoint resume preserve every byte of untouched tablet pages', () => {
     using vault = new Vault(uuidToBytesLE(owner), Vault.generate_key())
