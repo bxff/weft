@@ -2,6 +2,9 @@ import staged from './native-font-profile.generated.json'
 
 type GlyphTable = Record<string, Record<string, number>>
 export type NativeNotesRaster = {
+    glyphIds?: true
+    weights?: Record<string, number>
+    decorations?: true
     fontBase: string
     wasmUrl: string
     faces: string[]

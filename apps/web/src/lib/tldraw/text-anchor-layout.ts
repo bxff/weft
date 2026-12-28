@@ -105,7 +105,12 @@ export function computeAnchorOffsets(
             const offset = c?.offset ?? 0
             const row = lf ? p.lineStarts.length - 1 : lineOf(p, offset)
             y = lineBox(p, row).baseline
-            if (g.anchorType === 1) {
+            const carets = p.glyphRows?.[row]?.carets
+            if (g.anchorType === 1 && carets) {
+                const stop = lf ? carets.at(-1) : carets.find(([i]) => i >= offset)
+                if (!stop) throw new Error('Missing shaped caret for the native anchor')
+                dx = text.posX + stop[1]
+            } else if (g.anchorType === 1) {
                 let rows = pens.get(i)
                 if (!rows) {
                     const src = ps[i]!

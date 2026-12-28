@@ -46,6 +46,20 @@ class ArchiveTest(unittest.TestCase):
                     expected.append(key + "/" + name)
             self.assertCountEqual(archive.namelist(), expected)
 
+    def test_text_pairs(self):
+        source = TESTS / json.loads((ROOT / "examples.json").read_text())[0]["file"]
+        order = ["2.rm", "2-reopened.rm", "10.rm", "10-reopened.rm"]
+        for name in order[:3]:
+            (self.folder / name).write_bytes(source.read_bytes())
+        missing = self.build("--histories", self.folder)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("direct and a reopened", missing.stderr)
+        self.assertFalse(self.target.exists())
+        (self.folder / order[3]).write_bytes(source.read_bytes())
+        result = self.build("--histories", self.folder, check=True)
+        self.assertEqual(result.stdout.splitlines(), [f"{i}\t{name}" for i, name in enumerate(order, 1)])
+        self.check_archive(self.folder, order)
+
     def test_upstream(self):
         result = self.build(check=True)
         first = list(dict.fromkeys(row["file"] for row in json.loads((ROOT / "examples.json").read_text())))

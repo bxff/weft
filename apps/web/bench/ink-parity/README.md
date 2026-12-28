@@ -170,6 +170,30 @@ bun run bench:ink:explore --text --seed 7 --runs 128 --out /tmp/reflow.json
 bun run bench:ink:explore --text --fresh --seed 7 --runs 128
 ```
 
+To check a history on a tablet, keep the pages that added coverage. Give
+`--pages` a directory that does not exist yet.
+
+```sh
+bun run bench:ink:explore --text --seed 44761 --runs 80 --pages /tmp/ink-pages
+bun run bench:ink:explore --replay /tmp/ink-pages/000001.json
+python3 apps/web/bench/ink-parity/tablet.py --histories /tmp/ink-pages /tmp/reflow.rmdoc > /tmp/reflow.tsv
+```
+
+Each retained history has three files. The JSON records the edits.
+`000001.rm` comes from the live page. `000001-reopened.rm` comes from
+entering the same text one Unicode scalar at a time and reopening the file
+after each edit. The number is the iteration, so gaps are normal. The two
+files can store different clocks and still draw the same page.
+
+The last command packages up to 325 pairs in a disposable notebook. The
+TSV maps each page number to its file. The command runs locally and needs
+the [revision bindings](../../../../device/revisions/build.sh). For a device
+check, open each page on both sides at the same zoom and position.
+Capture the page twice on each side, including a return visit. Compare the
+tablet to itself as well as to the browser. If only the second tablet image
+changes, try the same files in a different page order before changing the
+renderer.
+
 Each [history](text-scenes.ts) starts with a synthetic v6 page, one stroke and a text column. The generator types, erases, changes marks and paragraph styles, moves and resizes the column and changes what the stroke follows. It also moves, rotates, scales and replaces ink. Some histories measure a run of text, set the column to fit it exactly or miss by 1/64 of an ink unit, and keep typing. Others start with formatting marks from a second author. Anchors can follow the start or end of the text, a newline, a character, the second half of a UTF-16 pair or an absent ID. Erasing the target leaves its deleted record in the file.
 
 [After each operation](text-history.ts), we compare a live page with a copy edited one Unicode scalar at a time and reopened from the file. The two copies can allocate different IDs. We check the visible text against a plain string, track the marks on surviving characters, and check paragraph styles against the requested edits. Removing the first visual line must leave the same breaks and widths in the rest of that paragraph.

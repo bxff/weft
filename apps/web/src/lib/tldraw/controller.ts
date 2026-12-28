@@ -100,6 +100,7 @@ import {
     metricsFor,
     DEVICE_TEXT_LEFT_MARGIN_INK,
 } from './text-metrics'
+import { rowProvider } from './native-row-provider'
 import { computeAnchorOffsets, displayParagraphs } from './text-anchor-layout'
 import { PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT, LEGACY_NOTEBOOK_HEIGHT, LEGACY_NOTEBOOK_WIDTH,
     PDF_INK_PER_PT, notebookPaper, notebookWidth } from '@weft/rm-ink/sheet'
@@ -426,6 +427,7 @@ export class StudioController {
         // Pasted HTML can carry link marks or remote resources.
         if (notebook.sharedEditor) editor.registerExternalContentHandler('text', ({ text, point }) =>
             defaultHandleExternalTextContent(editor, { text, ...point && { point } }))
+        if (rowProvider.prepare) await rowProvider.prepare()
         const drawFont = this.ensureFont()
         this.registerImageDrop()
         // Select All bypasses the SDK visibility callback. Keep canvas

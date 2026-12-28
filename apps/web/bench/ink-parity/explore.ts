@@ -1,9 +1,11 @@
 import { parseArgs } from "node:util";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { coverage, functionSummary, instrument, record, resetHits } from "./feedback";
 import type { Scene } from "./scenes";
 import type { NativeRasterRegion } from "@weft/rm-ink/paper-pro";
 import type { TextScene } from "./text-scenes";
+import type { TextFrame } from "./text-history";
 
 const { values } = parseArgs({
   args: Bun.argv.slice(2),
@@ -16,6 +18,7 @@ const { values } = parseArgs({
     replay: { type: "string" },
     out: { type: "string" },
     coverage: { type: "string" },
+    pages: { type: "string" },
   },
 });
 const seed = Number(values.seed),
@@ -82,6 +85,9 @@ if (values.replay !== undefined && (!input || typeof input !== "object" ||
     (input.iteration !== undefined && (!Number.isSafeInteger(input.iteration) || input.iteration < 1))))
   throw Error("Invalid replay metadata");
 const textMode = !!(values.text || input?.history);
+const pages = values.pages;
+if (pages !== undefined && (!pages || !textMode || values.replay !== undefined || values.fresh))
+  throw Error("Use --pages with a guided --text run and a new directory");
 if (input?.profile !== undefined && (!textMode || typeof input.profile !== "string" || !/^[0-9a-f]{64}$/.test(input.profile)))
   throw Error("Invalid replay profile");
 if (textMode && (values.gpu || input?.gpu))
@@ -297,11 +303,16 @@ async function runText(replay?: TextScene & Origin & { profile?: string }) {
   console.debug = () => {}; // Skip the editor's per-frame timers in CLI output.
   const { inspectHistory } = await import("./text-history");
   const draw = textExplorer(seed), corpus: TextScene[] = [];
+  if (pages) mkdirSync(pages);
   resetHits();
   let covered = 0, textCovered = 0, editCovered = 0, frames = 0, declinedDeletes = 0;
   for (let i = 0; i < (replay ? 1 : runs); i++) {
     const scene = replay ?? draw(corpus);
-    const issue = inspectHistory(scene, check, () => { declinedDeletes++ });
+    let last: TextFrame | undefined;
+    const issue = inspectHistory(scene, pages ? (s, frame) => {
+      last = frame;
+      return check(s);
+    } : check, () => { declinedDeletes++ });
     const feedback = replay ? undefined : record();
     if (issue) {
       const small = replay ?? reduceText(scene, c => inspectHistory(c, check)?.mode === issue.mode);
@@ -323,7 +334,20 @@ async function runText(replay?: TextScene & Origin & { profile?: string }) {
       covered = feedback.covered;
       textCovered = feedback.textCovered;
       editCovered = feedback.editCovered;
-      if (feedback.novel && !values.fresh) corpus.push(scene);
+      if (feedback.novel && !values.fresh) {
+        corpus.push(scene);
+        if (pages) {
+          if (!last) throw Error("Missing page for retained history");
+          const file = join(pages, String(i + 1).padStart(6, "0"));
+          const meta = { ...scene, seed, iteration: i + 1, profile };
+          writeFileSync(file + ".rm", last.doc.serialize(), { flag: "wx" });
+          writeFileSync(file + "-reopened.rm", last.saved.serialize(), { flag: "wx" });
+          writeFileSync(file + ".json", JSON.stringify(meta) + "\n", { flag: "wx" });
+          // Exporting a file also calls instrumented code. Keep those visits
+          // out of the next history's coverage and parent selection.
+          resetHits();
+        }
+      }
     }
   }
   if (!replay && (!textCovered || !editCovered)) throw Error("Missing text or edit coverage");

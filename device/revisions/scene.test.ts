@@ -491,7 +491,8 @@ test('signed saves keep peer insertions and formatting on the same side of a spl
         return {
             spans: linearizeRootText(text).map(p => p.spans),
             ids: rootTextCharPositions(text, { includeSurrogateTails: true })
-                .map(({ id, value }) => [authors.get(id.part1), id.part2, value]),
+                .map(({ id, paragraphIndex, offset, deleted, displayOnly }) =>
+                    [authors.get(id.part1), id.part2, paragraphIndex, offset, deleted, displayOnly]),
         }
     }
     for (const prefix of ['A', 'ab🖋']) for (const tail of ['B', '\n']) {

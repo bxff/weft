@@ -1,6 +1,7 @@
 import { inkBitmapWriter, presentOnSheet } from './ink-bitmap'
 import { hasPaperProGrain, rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import { PenColor, type Line } from '@weft/rm-format'
+import { PAPER_PRO_SCREEN_WIDTH } from '@weft/rm-ink/sheet'
 import { clearOutsideViewport, createGlyphRaster } from './native-glyph-raster.mjs'
 import type { InkBand } from './ink-band.worker'
 import type { NotesTextPaint, NotesFacePhase } from './native-notes-text'
@@ -126,13 +127,13 @@ async function drawBrowserGlyphs(frame: ImageData, text: NotesTextPaint, x: numb
     return frame
 }
 
-// A Paper Pro paints a 1620 × 2160 logical sheet into a 1632 × 2154 framebuffer.
-// A native landscape viewport has the extra twelve rows outside the active
-// area. Use a bottom-aligned fit paint for the cold landscape cache seed.
+// The fit pass seeds the glyph cache. Its translation is independent of
+// the active framebuffer used for final presentation.
 function nativeNotesViewport(camera: NotesCamera) {
     const landscape = camera.landscape
     const fit = landscape ? {x:2160/2,y:1632-2160,scale:1} : {x:1620/2,y:0,scale:1}
-    const clip = landscape ? {left:0,top:1632-1620,right:2154,bottom:1632} : undefined
+    const clip = landscape && camera.width === 2154 && camera.height === 1632
+        ? {left:0,top:0,right:camera.width,bottom:PAPER_PRO_SCREEN_WIDTH} : undefined
     return { fit, clip, tileWidth: landscape ? 1080 : 810, tileHeight: landscape ? 810 : 1080 }
 }
 
@@ -141,6 +142,7 @@ function glyphRaster(config: NativeNotesRaster) {
         wasmUrl = config.wasmUrl
         drawNativeText = createGlyphRaster({
             wasmUrl,
+            weights: config.weights,
             fontUrl: (name: string) => config.fontBase + name + '.ttf',
         })
     }
@@ -166,7 +168,10 @@ async function paintNotes(text: NotesTextPaint, camera: NotesCamera, retain?: { 
         const fitY = (textY + y) * fit.scale
         return { ...glyph, x: fit.x + fitX, y: fit.y + fitY, tileX: Math.floor(fitX / tileWidth), tileY: Math.floor(fitY / tileHeight) }
     }).sort((a, b) => a.tileY - b.tileY || a.tileX - b.tileX || Number(a.marker) - Number(b.marker))
-    const boxes = text.boxes.map(box => ({ x: baseX + box.x * scale, y: baseY + box.y * scale, size: box.size * scale }))
+    const boxes = text.boxes.map(box => ({
+        x: baseX + box.x * scale, y: baseY + box.y * scale, size: box.size * scale,
+        checked: box.checked, height: box.height === undefined ? undefined : box.height * scale,
+    }))
     const captured = camera.facePhases
     const activeFaces = captured && new Set(text.glyphs.map(glyph => glyph.font))
     const phases = captured && Object.fromEntries(

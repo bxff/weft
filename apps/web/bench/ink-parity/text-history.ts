@@ -195,7 +195,7 @@ function apply(doc: RmDocument, e: Edit, split: boolean) {
 
 // Count visible UTF-16 clocks and look them up in the actual painted
 // runs. Ignore the paragraph indices and binary search used by the renderer.
-function paintedOrigin(doc: RmDocument, lines: ReturnType<typeof buildSvgLines>) {
+function paintedOrigin(doc: RmDocument, lines: ReturnType<typeof buildSvgLines>, input: string) {
   const text = doc.rootTextBlock!.text;
   const a = doc.anchoredGroups()[0]!;
   const chars = rootTextCharPositions(text, { includeSurrogateTails: true });
@@ -207,6 +207,9 @@ function paintedOrigin(doc: RmDocument, lines: ReturnType<typeof buildSvgLines>)
     ({ dx: a.anchorType === 1 ? text.posX + x : a.originX!, dy: text.posY + y });
   const visible = chars.filter(c => !c.deleted).length;
   let at = Math.min(Math.max(0, visible - 1), chars.slice(0, target).filter(c => !c.deleted).length);
+  // A discretionary hyphen painted at an explicit break has no advance
+  // for the newline anchor. A literal hyphen still takes its full width.
+  if (input[at] === "\n" && input[at - 1] === "\u00ad") at--;
   for (const [i, line] of lines.entries()) {
     const last = lines[i + 1]?.source.paragraph !== line.source.paragraph;
     const length = line.source.to - line.source.from;
@@ -243,10 +246,11 @@ function paintedOrigin(doc: RmDocument, lines: ReturnType<typeof buildSvgLines>)
 
 // External comparisons get this frame before the next edit mutates the
 // working page. Snapshot the values you need inside the callback.
-type Check = (s: Scene, frame: Readonly<{
+export type TextFrame = Readonly<{
   doc: RmDocument; saved: RmDocument; paragraphs: readonly TextParagraph[];
   lines: ReturnType<typeof buildSvgLines>; attached: boolean; dx: number; dy: number;
-}>) => { mode: string } | undefined;
+}>;
+type Check = (s: Scene, frame: TextFrame) => { mode: string } | undefined;
 
 // A hyphen in the middle of a word can change to an initial hyphen
 // after removal. Compare the suffix only when it retains the same breaks.
@@ -363,7 +367,9 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
     if (caret) return caret;
     const paint = prepareNotesTextPaint(shape, raster);
     if (paint) {
-      const expected = lines.flatMap(l => l.runs.flatMap(r => {
+      const expected = lines.flatMap(l => l.shaped
+        ? l.shaped.glyphs.map(g => [g.ch, g.x, l.y + g.dy, l.emInk, true, g.font, g.glyphId])
+        : l.runs.flatMap(r => {
         const chars = r.xs.length === 1 ? [r.text] : Array.from(r.text);
         return r.xs.map((x, i) => {
           const ch = chars[i]!;
@@ -375,7 +381,8 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
           return [native || ch, x, l.y, l.emInk, !!native];
         });
       }));
-      const positions = paint.glyphs.filter(g => !g.marker).map(g => [g.ch, g.x, g.y, g.em, true]);
+      const positions = paint.glyphs.filter(g => !g.marker).map(g => g.glyphId === undefined
+        ? [g.ch, g.x, g.y, g.em, true] : [g.ch, g.x, g.y, g.em, true, g.font, g.glyphId]);
       for (const g of paint.browserGlyphs) if ("ch" in g) positions.push([g.ch, g.x, g.y, g.em, false]);
       // The worker separates native glyphs and browser fallbacks.
       if (!same(expected.sort(), positions.sort())) return { mode: "native glyphs" };
@@ -393,7 +400,7 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
   if (!samePaint(cold, s))
     return { mode: "placed history", ...disagreement(cold, s) };
   const attached = raw?.type === "sceneLineItem" && crdtIdKey(raw.parentId) === crdtIdKey(a.nodeId);
-  const { dx, dy } = attached ? paintedOrigin(doc, lines) : { dx: 0, dy: 0 };
+  const { dx, dy } = attached ? paintedOrigin(doc, lines, content(paragraphs)) : { dx: 0, dy: 0 };
   for (const [i, p] of line.points.entries()) {
     const q = s.points[i]!;
     if (p.x + dx !== q.x || p.y + dy !== q.y)

@@ -1,13 +1,13 @@
 type Point = { x: number; y: number }
-type Glyph = Point & { ch: string; font: string; em: number }
+type Glyph = { glyphId?: number } & Point & { ch: string; font: string; em: number }
 type FacePhase = { delta: [number, number]; transform: [number, number, number, number] }
 type Clip = { left: number; top: number; right: number; bottom: number }
 
-export function createGlyphRaster(config: { wasmUrl: string; fontUrl: (font: string) => string }):
+export function createGlyphRaster(config: { wasmUrl: string; fontUrl: (font: string) => string; weights?: Record<string, number> }):
     ((paint: {
         rows: (Glyph & { glyphX: number; glyphY: number })[]
         fitRows: Glyph[]
-        boxes: (Point & { size: number })[]
+        boxes: (Point & { size: number; checked?: boolean; height?: number })[]
         textOrigin: Point
         camera: Point
         w: number
