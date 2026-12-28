@@ -6,6 +6,7 @@
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     import SyncFeature from '$lib/features/SyncFeature.svelte'
     import McpFeature from '$lib/features/McpFeature.svelte'
+    import PasteFeature from '$lib/features/PasteFeature.svelte'
     import heroManifest from '$lib/home-hero.json'
 
     const heroImage = heroManifest.at(-1)
@@ -84,6 +85,7 @@
 
                 <SyncFeature />
                 <McpFeature />
+                <PasteFeature />
 
                 <section id="pricing" aria-labelledby="pricing-heading" class="my-8">
                     <h2 id="pricing-heading" class="mb-2 text-xl text-[var(--gray-f)]">Pricing</h2>
