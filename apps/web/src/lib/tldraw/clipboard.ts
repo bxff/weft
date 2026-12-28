@@ -75,13 +75,18 @@ async function readImage({ src, mimeType, isAnimated }: Pick<TLImageAsset['props
     const file = new Uint8Array(binary.length)
     for (let i = 0; i < binary.length; i++) file[i] = binary.charCodeAt(i)
 
-    const assetUuid = crypto.randomUUID()
-    const name = assetUuid + (mimeType === 'image/jpeg' ? '.jpg' : '.png')
     const { valid_image } = await import('../../../../../device/target/revisions/weft_revisions.js')
-    if (!valid_image(name, file)) throw Error('Invalid image')
+    const assetUuid = crypto.randomUUID()
+    if (!valid_image(assetUuid + (mimeType === 'image/jpeg' ? '.jpg' : '.png'), file)) throw Error('Invalid image')
     const bitmap = await createImageBitmap(new Blob([file], { type: mimeType }))
     const { width: w, height: h } = bitmap
     bitmap.close()
+    return clipboardImage(file, mimeType, src, w, h, assetUuid)
+}
+
+/** Only for bytes and dimensions already checked by the image reader. */
+export function clipboardImage(file: Uint8Array, mimeType: string, src: string, w: number, h: number, assetUuid = crypto.randomUUID()): ClipboardImage {
+    const name = assetUuid + (mimeType === 'image/jpeg' ? '.jpg' : '.png')
     return {
         assetUuid, file,
         asset: {
@@ -117,7 +122,7 @@ export async function prepareClipboardImages(content: TLContent, missingPhoto: s
     return { content: { ...content, shapes, assets: [] }, images: [...images.values()] }
 }
 
-function imagePlacement(shape: TLImageShape, image: ClipboardImage): TLImageShape {
+export function imagePlacement(shape: TLImageShape, image: ClipboardImage): TLImageShape {
     return {
         ...shape, props: { ...shape.props, assetId: image.asset.id },
         meta: { rmBrush: 'rm-image', weftNativeImageUuid: image.assetUuid, weftCopyOf: true },

@@ -1,3 +1,4 @@
+import { imageSize } from './image-size'
 import type { Library } from '../../../../device/revisions/client'
 import { inspectPdf } from './pdf-render'
 import type { PrintedBook } from './epub'
@@ -18,18 +19,10 @@ export async function importFile(library: Library, item: ImportItem, name: strin
         await library.importBook(name, parent, document, file, { type: 'epub', ...book })
         return
     }
-    const imageSize = async (bytes: Uint8Array) => {
-        signal.throwIfAborted()
-        const bitmap = await createImageBitmap(new Blob([bytes.slice()]))
-        const { width, height } = bitmap
-        bitmap.close()
-        signal.throwIfAborted()
-        if (!width || !height) throw Error('Empty image')
-        return { width, height }
-    }
+    const measure = (bytes: Uint8Array) => imageSize(bytes, signal)
     if (/\.jpe?g$|\.png$/i.test(file.name)) {
         await library.importBook(name, parent, document, file, {
-            type: 'photo', extension: /\.png$/i.test(file.name) ? 'png' : 'jpg', imageSize,
+            type: 'photo', extension: /\.png$/i.test(file.name) ? 'png' : 'jpg', imageSize: measure,
         })
         return
     }
@@ -39,7 +32,7 @@ export async function importFile(library: Library, item: ImportItem, name: strin
         await inArchive(file, signal, async archive => {
             opened = true
             await library.importBook(name, parent, document, file, {
-                type: 'rmdoc', imageSize, archive: {
+                type: 'rmdoc', imageSize: measure, archive: {
                     ...archive,
                     // PDF.js can transfer its input. Keep the original for the encrypted import.
                     pdfSheets: async pdf => (await inspectPdf(async () => pdf.slice(), signal))?.dimensions.map(({ w, h }) =>

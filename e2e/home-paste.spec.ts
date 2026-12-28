@@ -15,6 +15,12 @@ test('the homepage and the paste guide give the reader the same two lines to cop
     await expect(page).toHaveURL(/\/docs\/editing#paste-on-the-canvas$/)
     const section = page.getByRole('heading', { name: 'Paste on the canvas' })
     await expect(section).toBeInViewport()
+    await expect(page.locator('main h2').filter({ hasText: /paste/i })).toHaveCount(1)
+    await expect(page.locator('main #paste-from-tldraw')).toHaveCount(1)
+    const files = page.locator('main li').filter({ hasText: 'reMarkable files' })
+    await expect(files).toContainText('.rm')
+    await expect(files).toContainText('.rmdoc')
+    await expect(files).toContainText('complete notebook for photos')
     expect(await page.locator('main pre code').first().innerText()).toBe(source)
 })
 

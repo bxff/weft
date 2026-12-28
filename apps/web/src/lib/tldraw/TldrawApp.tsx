@@ -3,6 +3,7 @@ import { downloadBytes } from '../download'
 import { PaperProInk } from './PaperProInk'
 import { DeviceTextDraft } from './DeviceTextDraft'
 import { DetachedActions } from './DetachedActions'
+import { PagePasteDialog } from './PagePasteDialog'
 
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
@@ -750,7 +751,10 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
 
     const components = useMemo(
         () => ({
-            InFrontOfTheCanvas: preview ? null : () => <DetachedActions controller={controller} />,
+            InFrontOfTheCanvas: preview ? null : () => <>
+                <DetachedActions controller={controller} />
+                <PagePasteDialog controller={controller} />
+            </>,
             OnTheCanvas: CanvasPageChrome,
             SharePanel: null,
             // weft edits ONE reMarkable page per editor instance (RM pages are
