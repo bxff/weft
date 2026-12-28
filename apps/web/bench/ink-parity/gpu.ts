@@ -1,7 +1,7 @@
 // Render in an isolated browser without a server, credentials or tablet.
 import { strictEqual } from "node:assert";
 import { join } from "node:path";
-import { openInkBrowser } from "./browser";
+import { checkInkSurfaces, openInkBrowser } from "./browser";
 import type { NativeCamera } from "@weft/rm-ink/paper-pro";
 import { END_MARKER, PaperProPen, Pen, PenColor, RmDocument } from "@weft/rm-format";
 import type { Render } from "./gpu-render";
@@ -126,6 +126,8 @@ try {
   console.log(
     `${mesh} WebGL crops matched Paper Pro. ${worker} anchored page uses the worker and is checked by bench:ink.`,
   );
+  await checkInkSurfaces(page);
+  console.log("Worker bands, a retained page turn and the landscape cover matched fresh renders.");
 } finally {
   await browser.close();
 }
